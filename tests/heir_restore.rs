@@ -9531,3 +9531,1003 @@ fn a_signal_while_a_list_is_written_ends_the_run_with_its_status() {
         }
     }
 }
+
+// ---- #611 K1, K2: a list cut inside its last row reaches no verdict ----
+
+/// One failed check of a many-legged test, kept so that the test reports
+/// every leg that failed, not the first alone.
+fn leg(bad: &mut Vec<String>, ok: bool, what: &str, why: &str) {
+    if !ok {
+        bad.push(format!("{what}: {why}"));
+    }
+}
+
+/// A stand-in awk: the awk whose program holds `mark`, while `armed` (shell
+/// text) holds, runs the host's into a file, writes all of that output but
+/// the end of its last line (it keeps `keep` bytes of that line, a shell
+/// expression in its length `L` with the newline: less than `L`, so the cut
+/// falls inside the last row and its newline is lost), writes `status` to
+/// `acted`, and ends `status`: 137 as an awk killed (KILL), 153 as one
+/// killed by a file-size limit (SIGXFSZ), 134 as mawk 1.3.4's abort on a
+/// failed write, 0 as BusyBox awk after one.
+fn cutting_awk(mark: &str, armed: &str, acted: &str, keep: &str, status: i32) -> String {
+    let real = heir::host_tool("awk").unwrap();
+    format!(
+        r#"#!/bin/bash
+case "$*" in
+*'{mark}'*)
+  if {armed}; then
+    t="{acted}.full"
+    "{real}" "$@" >"$t"
+    n=$(wc -c <"$t")
+    L=$(tail -n 1 "$t" | wc -c)
+    head -c $((n - L + {keep})) "$t"
+    echo {status} >"{acted}"
+    exit {status}
+  fi ;;
+esac
+exec "{real}" "$@"
+"#,
+        real = real.display()
+    )
+}
+
+/// The marks of the check's three list-writing awks.
+const FAST_AWK: &str = r#""  ./" $7"#;
+const SLOW_AWK: &str = r#"print $6 "\t" $7"#;
+const APPEND_AWK: &str = "ok[FNR] != 1";
+
+/// #611 K1 and K2 (ADR-0012 item 313): a list of the check cut inside its
+/// LAST row has no newline there, but sha256sum and awk still read the row,
+/// under a cut hash or a cut name, so the end's count (rows passed plus rows
+/// failing) still adds up: a damaged file read as matching (its cut name a
+/// file with the same bytes), an empty name on the failed list in place of
+/// the damaged one. An awk ends so with 137 or 153 (killed alone: a
+/// file-size limit's SIGXFSZ), 134 (mawk's abort on a failed write), which
+/// the status guard leaves to the counts, or 0 (BusyBox awk after a failed
+/// write). The lines of `check.fast` and `check.slow` must be the table's
+/// rows, and the lines after the append what the fast pass did not pass:
+/// each leg ends with the work directory's FATAL (the count's words), no
+/// verdict, and nothing written to the failed list. `check.fast` cut in its
+/// last row's hash and in its last row's name, `check.slow` and the append
+/// each cut in their last row's name; each ending; one piece and four. The
+/// control of each: the same tree, no stand-in, the truth.
+#[test]
+fn a_list_cut_inside_its_last_row_ends_the_check_before_any_verdict() {
+    let cut = "they hold 9 whole line(s) for the 10 regular file(s) the table lists";
+    // (case, the awk's mark, the list it writes, bytes of its last line
+    // kept, the damaged rows, a file at the cut name with row 5's bytes,
+    // the FATAL's detail).
+    let cases: [(&str, &str, &str, &str, &[usize], bool, &str); 4] = [
+        (
+            "check.fast cut in its last row's hash",
+            FAST_AWK,
+            "check.fast",
+            "20",
+            &[5],
+            false,
+            cut,
+        ),
+        (
+            "check.fast cut in its last row's name",
+            FAST_AWK,
+            "check.fast",
+            "$((L - 2))",
+            &[5],
+            true,
+            cut,
+        ),
+        (
+            "check.slow cut in its last row",
+            SLOW_AWK,
+            "check.slow",
+            "$((L - 2))",
+            &[7],
+            false,
+            cut,
+        ),
+        (
+            "the append cut in its last row",
+            APPEND_AWK,
+            "check.slow",
+            "$((L - 2))",
+            &[2, 4],
+            false,
+            "the list of the files to hash one by one does not hold the 2 row(s) the fast pass did not pass",
+        ),
+    ];
+    let pad = "p".repeat(94);
+    let name = |i: usize| {
+        if i <= 5 {
+            format!("f{i:04}-{pad}")
+        } else {
+            format!("b{i:04}\\\\{pad}")
+        }
+    };
+    let mut bad = Vec::new();
+    let mut legs = 0;
+    for (case, mark, list, keep, damaged, twin, detail) in cases {
+        for pieces in [1usize, 4] {
+            let tree = |root: &Path| {
+                let table = g3_tree(root, 5, 5, damaged);
+                if twin {
+                    std::fs::write(
+                        root.join("dest").join(format!("f0005-{}", "p".repeat(93))),
+                        "content 5\n",
+                    )
+                    .unwrap();
+                }
+                table
+            };
+            // The control: the truth.
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let table = tree(root);
+            let bin = root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let o = file_check_run(root, &table, pieces, "w", &bin, "");
+            let what = format!("{case}, {pieces} piece(s), control");
+            leg(
+                &mut bad,
+                String::from_utf8_lossy(&o.stdout).trim()
+                    == format!("rows=10 failed={}", damaged.len()),
+                &what,
+                &String::from_utf8_lossy(&o.stderr),
+            );
+            let failed = std::fs::read_to_string(root.join("w").join("failed")).unwrap();
+            let mut got: Vec<&str> = failed.lines().collect();
+            got.sort_unstable();
+            let want: Vec<String> = damaged.iter().map(|&i| name(i)).collect();
+            leg(&mut bad, got == want, &what, &failed);
+            for status in [137, 153, 134, 0] {
+                legs += 1;
+                let what = format!("{case}, {pieces} piece(s), the awk ends {status}");
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let table = tree(root);
+                let bin = root.join("bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                let acted = root.join("acted");
+                let awk = cutting_awk(
+                    mark,
+                    &format!("[ ! -e \"{}\" ]", acted.display()),
+                    &acted.display().to_string(),
+                    keep,
+                    status,
+                );
+                std::fs::write(bin.join("awk"), awk).unwrap();
+                std::fs::set_permissions(
+                    bin.join("awk"),
+                    std::os::unix::fs::PermissionsExt::from_mode(0o755),
+                )
+                .unwrap();
+                let o = file_check_run(root, &table, pieces, "w", &bin, "");
+                let out = String::from_utf8_lossy(&o.stdout);
+                let err = String::from_utf8_lossy(&o.stderr);
+                // The stand-in acted, and the list ends inside a row.
+                leg(
+                    &mut bad,
+                    std::fs::read_to_string(&acted).unwrap_or_default().trim()
+                        == status.to_string(),
+                    &what,
+                    &format!("the stand-in did not act: {err}"),
+                );
+                let text = std::fs::read(root.join("w").join(list)).unwrap_or_default();
+                leg(
+                    &mut bad,
+                    !text.is_empty() && text.last() != Some(&b'\n'),
+                    &what,
+                    &format!("{list} does not end inside a row"),
+                );
+                leg(
+                    &mut bad,
+                    o.status.code() == Some(1),
+                    &what,
+                    &format!("status {:?}: {out}\n{err}", o.status.code()),
+                );
+                leg(
+                    &mut bad,
+                    !out.contains("rows="),
+                    &what,
+                    &format!("a verdict: {out}"),
+                );
+                leg(
+                    &mut bad,
+                    err.contains(&format!(
+                        "FATAL: the per-file check's lists were cut short in the work directory: {detail}"
+                    )) && err.contains("cannot take it"),
+                    &what,
+                    &format!("not the count's FATAL: {err}"),
+                );
+                let failed = std::fs::read(root.join("w").join("failed")).unwrap_or_default();
+                leg(
+                    &mut bad,
+                    failed.is_empty(),
+                    &what,
+                    &format!(
+                        "the failed list was written: {:?}",
+                        String::from_utf8_lossy(&failed)
+                    ),
+                );
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s) over {legs} leg(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// #611 K1 and K2 (ADR-0012 item 313), a whole run: the later unit's
+/// `check.fast` cut inside its last row (its hash, or its name: the cut name
+/// is no file), the awk then ending 137, 153, 134 or 0. The run ends with
+/// the work directory's FATAL: no "File check:" line for the later unit, no
+/// RESTORE COMPLETE or INCOMPLETE, and no damaged-file list for it (never
+/// one with an empty or cut name). The control: `twin_control`.
+#[test]
+fn a_fast_list_cut_inside_its_last_row_gives_the_later_unit_no_verdict() {
+    let mut bad = Vec::new();
+    let mut legs = 0;
+    for pieces in [1usize, 4] {
+        let n = twin_control(pieces);
+        for (cut, keep) in [("hash", "20"), ("name", "$((L - 2))")] {
+            for status in [137, 153, 134, 0] {
+                legs += 1;
+                let what = format!("cut in the {cut}, the awk ends {status}, {pieces} piece(s)");
+                let h = twin_heir(pieces, Some(&twin_tar("    : >\"$S/cut.armed\"")));
+                h.put_tool(
+                    "awk",
+                    &cutting_awk(
+                        FAST_AWK,
+                        r#"[ -e "$FAKE_TAPE/cut.armed" ] && rm -f "$FAKE_TAPE/cut.armed""#,
+                        "$FAKE_TAPE/cut.acted",
+                        keep,
+                        status,
+                    ),
+                );
+                let (o, dest) = twin_run(&h);
+                let all = o.all();
+                leg(
+                    &mut bad,
+                    state_mark(&h, "cut.acted").trim() == status.to_string(),
+                    &what,
+                    "the stand-in did not act",
+                );
+                leg(&mut bad, o.code == 1, &what, &all);
+                leg(
+                    &mut bad,
+                    o.stderr.contains(
+                        "FATAL: the per-file check's lists were cut short in the work directory: they hold ",
+                    ) && o.stderr.contains("cannot take it"),
+                    &what,
+                    &all,
+                );
+                leg(
+                    &mut bad,
+                    o.stdout.matches("File check:").count() == 1
+                        && o.stdout
+                            .contains(&format!("File check: all {n} regular file(s) match")),
+                    &what,
+                    &format!("a verdict for the later unit: {all}"),
+                );
+                leg(
+                    &mut bad,
+                    !o.stdout.contains("RESTORE COMPLETE")
+                        && !o.stdout.contains("RESTORE INCOMPLETE"),
+                    &what,
+                    &all,
+                );
+                leg(
+                    &mut bad,
+                    !dest
+                        .join(UNIT_B)
+                        .join(".tapectl-damaged-files.txt")
+                        .exists(),
+                    &what,
+                    &format!(
+                        "a damaged-file list: {:?}",
+                        std::fs::read_to_string(
+                            dest.join(UNIT_B).join(".tapectl-damaged-files.txt")
+                        )
+                        .unwrap_or_default()
+                    ),
+                );
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s) over {legs} leg(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+// ---- #611 K3: the lists of what was left out are this unit's own ----
+
+/// A tar stand-in for `twins()`: the real tar runs; for each unit it
+/// restored (`-C <to>/<unit>`), the files of `damage` named under that unit
+/// get bytes added; after the later unit, `act` runs as `twin_tar`'s does
+/// (`$w` each work directory, `$S` the state directory).
+fn twins_tar(damage: &[(&str, &str)], act: &str) -> String {
+    let real = heir::host_tool("tar").unwrap();
+    let hurt = |unit: &str| {
+        damage
+            .iter()
+            .filter(|(u, _)| *u == unit)
+            .map(|(_, p)| format!("  chmod u+w \"$dest/{p}\" && echo damaged >>\"$dest/{p}\"\n"))
+            .collect::<String>()
+    };
+    format!(
+        r#"#!/bin/bash
+dest=""
+args=("$@")
+for ((i = 0; i < ${{#args[@]}}; i++)); do
+  if [ "${{args[$i]}}" = -C ]; then dest=${{args[$((i + 1))]}}; fi
+done
+"{real}" "$@"
+rc=$?
+S=$FAKE_TAPE
+case $dest in
+*/{a})
+{hurt_a}  ;;
+*/{b})
+{hurt_b}  for w in "$(dirname "$dest")"/.tapectl-work.*; do
+    : "$w"
+{act}
+  done ;;
+esac
+exit $rc
+"#,
+        real = real.display(),
+        a = UNIT_A,
+        b = UNIT_B,
+        hurt_a = hurt(UNIT_A),
+        hurt_b = hurt(UNIT_B),
+        act = act
+    )
+}
+
+/// Flip a byte of the first slice of `unit` of `twins()`: that slice fails
+/// its check and is left out, and its members are listed.
+fn leave_out_first_slice(h: &Heir, unit: &str) {
+    let t = twins();
+    let na = unit_slices(t, UNIT_A);
+    let slices = t.slice_positions();
+    let first = if unit == UNIT_A {
+        slices[0]
+    } else {
+        slices[na]
+    };
+    h.flip(first, 200);
+}
+
+/// What a run of `twins()` into `dest` decided: the verdict lines (the
+/// destination named DEST) and each unit's damaged-file list (None: none).
+fn twin_outcome(o: &heir::Out, dest: &Path) -> (i32, Vec<String>, Vec<Option<String>>) {
+    let d = dest.to_str().unwrap();
+    let lines = o
+        .stdout
+        .lines()
+        .filter(|l| {
+            l.starts_with("File check:")
+                || l.starts_with("RESTORE ")
+                || l.starts_with("DAMAGED:")
+                || l.starts_with("  ")
+        })
+        .map(|l| l.replace(d, "DEST"))
+        .collect();
+    let lists = [UNIT_A, UNIT_B]
+        .iter()
+        .map(|u| std::fs::read_to_string(dest.join(u).join(".tapectl-damaged-files.txt")).ok())
+        .collect();
+    (o.code, lines, lists)
+}
+
+/// The rows of a damaged-file list after its header.
+fn damaged_rows(list: &Option<String>) -> Vec<String> {
+    list.as_deref()
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .map(str::to_string)
+        .collect()
+}
+
+/// `assert_bit`'s checks, kept as a leg's.
+fn bit_leg(bad: &mut Vec<String>, h: &Heir, what: &str) {
+    leg(
+        bad,
+        state_mark(h, "no-bite").is_empty(),
+        what,
+        "the permission change did not bite (uid 0?): this test cannot run here",
+    );
+    leg(
+        bad,
+        state_mark(h, "missing").is_empty(),
+        what,
+        &format!("a list was not there: {}", state_mark(h, "missing")),
+    );
+    leg(
+        bad,
+        !state_mark(h, "acted").is_empty(),
+        what,
+        "the stand-in did not act",
+    );
+}
+
+/// #611 K3 (ADR-0012 item 313): `members_in_slices` writes `bad.numbers`
+/// and its caller `left.out` in the one work directory of the run, behind a
+/// `|| true` (so that `set -e` is off in it), and nothing removed them
+/// between units: where the open of one failed, the one the unit before
+/// left was read as this unit's. Each is made readable but not writable
+/// after the earlier unit's restore, in two directions: the earlier unit's
+/// slice left out and the later unit sound (the later unit was given the
+/// earlier one's left-out paths, or its own members of the slice numbers the
+/// earlier one left out), and the earlier unit sound and the later unit's
+/// slice left out (the earlier unit's empty list hid the later unit's
+/// left-out members that the check does not hash: its folders). Each is
+/// removed and written again: the outcome is the control's, the truth.
+#[test]
+fn a_list_of_what_was_left_out_is_never_the_unit_befores() {
+    let mut bad = Vec::new();
+    let mut legs = 0;
+    for (way, flipped) in [
+        ("the earlier unit's slice left out", UNIT_A),
+        ("the later unit's slice left out", UNIT_B),
+    ] {
+        let h = twin_heir(1, Some(&twins_tar(&[], "    echo tar >>\"$S/acted\"")));
+        leave_out_first_slice(&h, flipped);
+        let (o, dest) = twin_run(&h);
+        let truth = twin_outcome(&o, &dest);
+        // The control says what each direction must show.
+        assert_eq!(truth.0, 1, "{way}: control: {}", o.all());
+        assert!(!o.all().contains("FATAL"), "{way}: control: {}", o.all());
+        if flipped == UNIT_A {
+            assert!(truth.2[1].is_none(), "{way}: control: {}", o.all());
+            assert!(!damaged_rows(&truth.2[0]).is_empty(), "{}", o.all());
+        } else {
+            assert!(truth.2[0].is_none(), "{way}: control: {}", o.all());
+            assert!(
+                damaged_rows(&truth.2[1]).contains(&"inner".to_string()),
+                "{way}: control: {:?}",
+                truth.2[1]
+            );
+        }
+        for name in ["left.out", "bad.numbers"] {
+            legs += 1;
+            let what = format!("{way}, {name} unwritable");
+            let h = twin_heir(1, Some(&twins_tar(&[], &unwritable(&[name]))));
+            leave_out_first_slice(&h, flipped);
+            let (o, dest) = twin_run(&h);
+            bit_leg(&mut bad, &h, &what);
+            let got = twin_outcome(&o, &dest);
+            leg(&mut bad, !o.all().contains("FATAL"), &what, &o.all());
+            leg(
+                &mut bad,
+                got == truth,
+                &what,
+                &format!("not the truth:\n  got {got:?}\n  truth {truth:?}"),
+            );
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s) over {legs} leg(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// A stand-in for the host's `tool` that, while `$FAKE_TAPE/<tool>.armed`
+/// is there and its arguments match the shell pattern `args`, runs `body`
+/// (and notes `acted`); else it runs the host's.
+fn armed_tool(tool: &str, args: &str, body: &str) -> String {
+    let real = heir::host_tool(tool).unwrap();
+    format!(
+        r#"#!/bin/bash
+if [ -e "$FAKE_TAPE/{tool}.armed" ]; then
+  case "$*" in
+  {args})
+    echo {tool} >>"$FAKE_TAPE/acted"
+{body}
+    ;;
+  esac
+fi
+exec "{real}" "$@"
+"#,
+        real = real.display()
+    )
+}
+
+/// An `rm` that, armed, cannot remove a path ending in `/<name>`: it ends 1
+/// and the path stays, as where the directory or the file system refuses.
+fn refusing_rm(name: &str) -> String {
+    armed_tool("rm", &format!("*/{name}"), "    exit 1")
+}
+
+/// #611 K3 (ADR-0012 item 313): where `left.out` or `bad.numbers` cannot be
+/// removed before it is written, or cannot be written, the run ends with
+/// the work directory's FATAL, never on a list another unit left or one cut
+/// short: `rm` cannot remove it (an `rm` stand-in; the work directory made
+/// read-only, as the script lists the slices left out); a dangling link of
+/// that name, pointing outside the work directory, that `rm` cannot remove
+/// (nothing is made at its target); the awk that lists the members ends 2,
+/// `cut` ends 1, each having written nothing. The later unit's slice is left
+/// out, so that a list read empty would hide its folders. No "File check:"
+/// line for the later unit, no RESTORE line, no damaged-file list for it.
+#[test]
+fn a_list_of_what_was_left_out_that_cannot_be_made_anew_ends_the_run() {
+    let removal = "FATAL: could not remove a list the unit before left: ";
+    let left = "FATAL: could not write the list of the paths in the slices left out: ";
+    let numbers = "FATAL: could not write the numbers of the slices left out: ";
+    // (case, the tar stand-in's act, stand-ins (tool, body), the FATAL's
+    // start, the list it names).
+    type Case<'a> = (&'a str, &'a str, Vec<(&'a str, String)>, &'a str, &'a str);
+    let ro_awk = format!(
+        r#"#!/bin/bash
+case "$*" in
+*'slice %s: %s'*)
+  if [ -e "$FAKE_TAPE/ro.armed" ]; then
+    rm -f "$FAKE_TAPE/ro.armed"
+    w=$(dirname "${{@: -1}}")
+    chmod 555 "$w"
+    if ( : >"$w/bite.probe" ) 2>/dev/null; then echo w >>"$FAKE_TAPE/no-bite"; else echo "$w" >>"$FAKE_TAPE/acted"; fi
+  fi ;;
+esac
+exec "{}" "$@"
+"#,
+        heir::host_tool("awk").unwrap().display()
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "rm cannot remove left.out",
+            "    : >\"$S/rm.armed\"",
+            vec![("rm", refusing_rm("left.out"))],
+            removal,
+            "/left.out",
+        ),
+        (
+            "rm cannot remove bad.numbers",
+            "    : >\"$S/rm.armed\"",
+            vec![("rm", refusing_rm("bad.numbers"))],
+            removal,
+            "/bad.numbers",
+        ),
+        (
+            "a dangling link left.out that rm cannot remove",
+            "    rm -f \"$w/left.out\"; ln -s \"$S/outside.left\" \"$w/left.out\"; : >\"$S/rm.armed\"",
+            vec![("rm", refusing_rm("left.out"))],
+            removal,
+            "/left.out",
+        ),
+        (
+            "the work directory made read-only",
+            "    : >\"$S/ro.armed\"",
+            vec![("awk", ro_awk.clone())],
+            removal,
+            "/left.out",
+        ),
+        (
+            "the awk that lists the members ends 2",
+            "    : >\"$S/awk.armed\"",
+            vec![("awk", armed_tool("awk", r#"*'bad[$1 ""] = 1'*"#, "    exit 2"))],
+            left,
+            "/left.out",
+        ),
+        (
+            "cut ends 1",
+            "    : >\"$S/cut.armed\"",
+            vec![("cut", armed_tool("cut", "*'-f1 '*/bad.slices", "    exit 1"))],
+            numbers,
+            "/bad.numbers",
+        ),
+    ];
+    // The control: the later unit's slice left out, the truth.
+    let h = twin_heir(1, Some(&twins_tar(&[], "    echo tar >>\"$S/acted\"")));
+    leave_out_first_slice(&h, UNIT_B);
+    let (o, dest) = twin_run(&h);
+    assert_eq!(o.code, 1, "control: {}", o.all());
+    assert!(!o.all().contains("FATAL"), "control: {}", o.all());
+    assert!(
+        damaged_rows(&twin_outcome(&o, &dest).2[1]).contains(&"inner".to_string()),
+        "control: {}",
+        o.all()
+    );
+    let mut bad = Vec::new();
+    let legs = cases.len();
+    for (what, act, tools, words, list) in cases {
+        let h = twin_heir(1, Some(&twins_tar(&[], act)));
+        for (tool, body) in &tools {
+            h.put_tool(tool, body);
+        }
+        leave_out_first_slice(&h, UNIT_B);
+        let (o, dest) = twin_run(&h);
+        for w in std::fs::read_dir(&dest).unwrap() {
+            let p = w.unwrap().path();
+            if p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".tapectl-work")
+            {
+                let _ = std::fs::set_permissions(
+                    &p,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o755),
+                );
+            }
+        }
+        let all = o.all();
+        leg(
+            &mut bad,
+            state_mark(&h, "no-bite").is_empty(),
+            what,
+            "the read-only work directory did not bite (uid 0?): this test cannot run here",
+        );
+        leg(
+            &mut bad,
+            !state_mark(&h, "acted").is_empty(),
+            what,
+            "the stand-in did not act",
+        );
+        leg(&mut bad, o.code == 1, what, &all);
+        let fatal = o
+            .stderr
+            .lines()
+            .find(|l| l.starts_with("FATAL"))
+            .unwrap_or_default();
+        leg(
+            &mut bad,
+            fatal.starts_with(words)
+                && fatal.ends_with(list)
+                && o.stderr.contains("cannot take it"),
+            what,
+            &format!("not this FATAL ({words}...{list}): {all}"),
+        );
+        leg(
+            &mut bad,
+            o.stdout.matches("File check:").count() == 1
+                && !o.stdout.contains("RESTORE COMPLETE")
+                && !o.stdout.contains("RESTORE INCOMPLETE"),
+            what,
+            &format!("a verdict for the later unit: {all}"),
+        );
+        leg(
+            &mut bad,
+            !dest
+                .join(UNIT_B)
+                .join(".tapectl-damaged-files.txt")
+                .exists(),
+            what,
+            "a damaged-file list for the later unit",
+        );
+        leg(
+            &mut bad,
+            !h.root.path().join("state").join("outside.left").exists(),
+            what,
+            "a file was made at the link's target, outside the work directory",
+        );
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s) over {legs} leg(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// A stand-in awk for a continuation of `twins()` into `to`: when the
+/// continuation lists a unit's other rows and `listed.paths` is already in
+/// the work directory (the later unit's turn: the earlier one wrote it), it
+/// runs `act`, `$w` the work directory, then the host's awk.
+fn continuing_awk(to: &Path, act: &str) -> String {
+    format!(
+        r#"#!/bin/bash
+case "$*" in
+*'$1 != "f" && $1 != "h" {{ print $7 }}'*)
+  for w in "{to}"/.tapectl-work.*; do
+    if [ -f "$w/listed.paths" ] && [ ! -e "$FAKE_TAPE/continued" ]; then
+      : >"$FAKE_TAPE/continued"
+{act}
+    fi
+  done ;;
+esac
+exec "{real}" "$@"
+"#,
+        to = to.display(),
+        real = heir::host_tool("awk").unwrap().display()
+    )
+}
+
+/// #611 K3 (ADR-0012 item 313): a continued unit lists the paths its
+/// damaged-file list names in `listed.paths` (the paths that now pass leave
+/// the list by it), in the one work directory, behind a `|| true` (grep ends
+/// 1 when the list names no path): where its open failed, the list of the
+/// unit continued before was read. Two units continued in one run: the
+/// first run left a list in each (the later unit's names two files), one of
+/// the later unit's files is mended by hand, the other is restored by the
+/// continuation. The truth: both lists removed, RESTORE COMPLETE. Legs:
+/// `listed.paths` made readable but not writable before the later unit
+/// writes it (it is removed and written again: the truth); `sed` ending 4
+/// on the list, and `rm` unable to remove `listed.paths` (the work
+/// directory's FATAL, the later unit's list as it was); a list that names
+/// no path (grep's 1, the one status let through: the truth).
+#[test]
+fn a_continued_units_listed_paths_are_never_the_unit_befores() {
+    let t = twins();
+    // Files with no hard link: a damaged one is one row of the list.
+    let a_deep = format!("inner/{UNIT_A}-deep.dat");
+    let b_empty = "empty".to_string();
+    let b_deep = twin_victim();
+    let real_tar = heir::host_tool("tar").unwrap();
+    // The first run: a list in each unit; then the later unit's empty file
+    // mended (or, for `header`, its list made to name no path).
+    let first = |header: bool| {
+        let h = twin_heir(
+            1,
+            Some(&twins_tar(
+                &[
+                    (UNIT_A, a_deep.as_str()),
+                    (UNIT_B, b_deep.as_str()),
+                    (UNIT_B, b_empty.as_str()),
+                ],
+                "    echo tar >>\"$S/tar\"",
+            )),
+        );
+        let (o, dest) = twin_run(&h);
+        assert_eq!(o.code, 1, "the first run: {}", o.all());
+        let blist = dest.join(UNIT_B).join(".tapectl-damaged-files.txt");
+        let rows = damaged_rows(&std::fs::read_to_string(&blist).ok());
+        assert_eq!(rows.len(), 2, "the first run: {}", o.all());
+        assert!(
+            dest.join(UNIT_A)
+                .join(".tapectl-damaged-files.txt")
+                .exists(),
+            "{}",
+            o.all()
+        );
+        if header {
+            let text = std::fs::read_to_string(&blist).unwrap();
+            std::fs::write(&blist, format!("{}\n", text.lines().next().unwrap())).unwrap();
+        } else {
+            let p = dest.join(UNIT_B).join(&b_empty);
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+                .unwrap();
+            let bytes = &unit_files(t, UNIT_B)
+                .iter()
+                .find(|(n, _)| *n == b_empty)
+                .unwrap()
+                .1;
+            std::fs::write(&p, bytes).unwrap();
+        }
+        h.link_tool("tar", &real_tar);
+        (h, dest)
+    };
+    let second = |h: &Heir, dest: &Path| {
+        let args = twin_args(h, dest);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        h.run(&args)
+    };
+    let truth = |bad: &mut Vec<String>, o: &heir::Out, dest: &Path, what: &str| {
+        let all = o.all();
+        leg(bad, o.code == 0, what, &all);
+        leg(bad, !all.contains("FATAL"), what, &all);
+        leg(bad, o.stdout.contains("RESTORE COMPLETE"), what, &all);
+        for u in [UNIT_A, UNIT_B] {
+            let list = dest.join(u).join(".tapectl-damaged-files.txt");
+            leg(
+                bad,
+                !list.exists(),
+                what,
+                &format!(
+                    "{u} keeps a list: {:?}",
+                    std::fs::read_to_string(&list).unwrap_or_default()
+                ),
+            );
+            let got = heir::tree(&dest.join(u));
+            for (path, bytes) in unit_files(t, u) {
+                leg(
+                    bad,
+                    got.get(path) == Some(bytes),
+                    what,
+                    &format!("{u}/{path} is not whole"),
+                );
+            }
+        }
+    };
+    let mut bad = Vec::new();
+    // The control.
+    let (h, dest) = first(false);
+    let o = second(&h, &dest);
+    truth(&mut bad, &o, &dest, "control");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    let probe = r#"      chmod 444 "$w/listed.paths"
+      if ( : >>"$w/listed.paths" ) 2>/dev/null; then echo listed.paths >>"$FAKE_TAPE/no-bite"; else echo listed.paths >>"$FAKE_TAPE/acted"; fi"#;
+    let legs = 4;
+    // listed.paths unwritable: the truth.
+    let what = "listed.paths unwritable";
+    let (h, dest) = first(false);
+    h.put_tool("awk", &continuing_awk(&dest, probe));
+    let o = second(&h, &dest);
+    bit_leg(&mut bad, &h, what);
+    truth(&mut bad, &o, &dest, what);
+    // The list names no path: the truth.
+    let what = "the later unit's list names no path";
+    let (h, dest) = first(true);
+    let o = second(&h, &dest);
+    truth(&mut bad, &o, &dest, what);
+    // sed ends 4, rm cannot remove listed.paths: the FATAL.
+    for (what, tool, body, words) in [
+        (
+            "sed ends 4 on the list",
+            "sed",
+            armed_tool(
+                "sed",
+                "*'2,$p '*/.tapectl-damaged-files.txt",
+                "    rm -f \"$FAKE_TAPE/sed.armed\"\n    exit 4",
+            ),
+            "FATAL: could not write the list of the paths the damaged-file list names: ",
+        ),
+        (
+            "rm cannot remove listed.paths",
+            "rm",
+            refusing_rm("listed.paths"),
+            "FATAL: could not remove a list the unit before left: ",
+        ),
+    ] {
+        let (h, dest) = first(false);
+        let blist = dest.join(UNIT_B).join(".tapectl-damaged-files.txt");
+        let before = std::fs::read_to_string(&blist).unwrap();
+        h.put_tool(
+            "awk",
+            &continuing_awk(&dest, &format!("      : >\"$FAKE_TAPE/{tool}.armed\"")),
+        );
+        h.put_tool(tool, &body);
+        let o = second(&h, &dest);
+        let all = o.all();
+        leg(
+            &mut bad,
+            !state_mark(&h, "acted").is_empty(),
+            what,
+            "the stand-in did not act",
+        );
+        leg(&mut bad, o.code == 1, what, &all);
+        let fatal = o
+            .stderr
+            .lines()
+            .find(|l| l.starts_with("FATAL"))
+            .unwrap_or_default();
+        leg(
+            &mut bad,
+            fatal.starts_with(words)
+                && fatal.ends_with("/listed.paths")
+                && o.stderr.contains("cannot take it"),
+            what,
+            &format!("not this FATAL ({words}): {all}"),
+        );
+        leg(
+            &mut bad,
+            !o.stdout.contains("RESTORE COMPLETE") && !o.stdout.contains("RESTORE INCOMPLETE"),
+            what,
+            &all,
+        );
+        leg(
+            &mut bad,
+            std::fs::read_to_string(&blist).unwrap_or_default() == before,
+            what,
+            "the later unit's list was written",
+        );
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s) over {legs} leg(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+// ---- #611 K4(d): a dangling link among the check's lists ----
+
+/// #611 K4(d) (ADR-0012 item 313): a dangling symbolic link named
+/// `check.fast` or `check.out`, pointing outside the work directory, planted
+/// between the two units' checks, is removed with the rest of the check's
+/// lists: the verdict is the truth, and nothing is made at the link's
+/// target (a list written through it would be).
+#[test]
+fn a_dangling_link_named_as_a_check_list_makes_nothing_at_its_target() {
+    let mut bad = Vec::new();
+    let mut legs = 0;
+    for pieces in [1usize, 4] {
+        let n = twin_control(pieces);
+        for name in ["check.fast", "check.out"] {
+            legs += 1;
+            let what = format!("{name}, {pieces} piece(s)");
+            let act = format!(
+                "    rm -f \"$w/{name}\"; ln -s \"$S/outside.{name}\" \"$w/{name}\" && echo {name} >>\"$S/acted\""
+            );
+            let h = twin_heir(pieces, Some(&twin_tar(&act)));
+            let (o, dest) = twin_run(&h);
+            leg(
+                &mut bad,
+                !state_mark(&h, "acted").is_empty(),
+                &what,
+                "the stand-in did not act",
+            );
+            let r = std::panic::catch_unwind(|| assert_twin_truth(&o, &dest, n, &what));
+            leg(&mut bad, r.is_ok(), &what, "not the truth (above)");
+            leg(
+                &mut bad,
+                !h.root
+                    .path()
+                    .join("state")
+                    .join(format!("outside.{name}"))
+                    .exists(),
+                &what,
+                "a file was made at the link's target",
+            );
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s) over {legs} leg(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// #611 K4(d) (ADR-0012 item 313): the check's still-there test takes a
+/// symbolic link for a list still there (`[ -L ]`; `[ -e ]` follows a link
+/// and says a dangling one is not there): with the work directory made
+/// read-only and a dangling link `check.x` in it, `rm` cannot remove it, and
+/// the check ends the run with the FATAL that says so, before any list is
+/// written; nothing is made at the link's target.
+#[test]
+fn a_dangling_link_the_check_cannot_remove_ends_the_run() {
+    for pieces in [1usize, 4] {
+        let what = format!("{pieces} piece(s)");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let table = g3_tree(root, 5, 5, &[2]);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let outside = root.join("outside.x");
+        let pre = format!(
+            r#": >"$WORK/failed"
+ln -s "{}" "$WORK/check.x"
+chmod 555 "$WORK"
+if ( : >"$WORK/bite.probe" ) 2>/dev/null; then echo NO-BITE >&2; fi"#,
+            outside.display()
+        );
+        let o = file_check_run(root, &table, pieces, "w", &bin, &pre);
+        let out = String::from_utf8_lossy(&o.stdout);
+        let err = String::from_utf8_lossy(&o.stderr);
+        std::fs::set_permissions(
+            root.join("w"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(
+            !err.contains("NO-BITE"),
+            "{what}: the read-only work directory did not bite (uid 0?): this test cannot run here"
+        );
+        assert!(
+            std::fs::symlink_metadata(root.join("w").join("check.x")).is_ok(),
+            "{what}: the link was removed: {err}"
+        );
+        assert!(!out.contains("rows="), "{what}: a verdict: {out}\n{err}");
+        assert_eq!(o.status.code(), Some(1), "{what}: {out}\n{err}");
+        let fatal = err
+            .lines()
+            .find(|l| l.starts_with("FATAL"))
+            .unwrap_or_default();
+        assert!(
+            fatal.starts_with(
+                "FATAL: the per-file check could not remove a list an earlier check left: "
+            ) && fatal.ends_with("/check.x")
+                && err.contains("cannot take it"),
+            "{what}: {err}"
+        );
+        assert!(!outside.exists(), "{what}");
+    }
+}
