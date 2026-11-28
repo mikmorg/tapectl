@@ -4181,9 +4181,11 @@ stated options. Each item below gives the option chosen in the CTO's words.
        read before the landing. The lines of the check's two lists are counted against the
        table's rows before any file is hashed, and again after the rows the fast pass did
        not pass are added. Each of the three lists is removed before it is written, and a
-       write of one that fails ends the run. The smaller findings of that read stay
-       recorded and unfixed. No count sees a row altered inside its line with no newline
-       lost.
+       failed open of one, or a tool that ends non-zero while it writes one, ends the run.
+       BusyBox awk ends 0 after a failed write: the list of the paths in the slices left
+       out is then this unit's own, and short. That is older than this item and stays, by
+       the rule below. The smaller findings of that read stay recorded and unfixed. No
+       count sees a row altered inside its line with no newline lost.
        **Ruled with it, a stopping rule:** a fault older than this item that needs the work
        directory to fail during a run is recorded for 2.0.1 and starts no further round
        before the tag. One is known under that rule and is not fixed: the lists through
