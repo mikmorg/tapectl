@@ -9598,7 +9598,16 @@ fn a_list_cut_inside_its_last_row_ends_the_check_before_any_verdict() {
     // (case, the awk's mark, the list it writes, bytes of its last line
     // kept, the damaged rows, a file at the cut name with row 5's bytes,
     // the FATAL's detail).
-    let cases: [(&str, &str, &str, &str, &[usize], bool, &str); 4] = [
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [usize],
+        bool,
+        &'a str,
+    );
+    let cases: [Case; 4] = [
         (
             "check.fast cut in its last row's hash",
             FAST_AWK,
@@ -9968,8 +9977,9 @@ fn bit_leg(bad: &mut Vec<String>, h: &Heir, what: &str) {
 /// earlier one's left-out paths, or its own members of the slice numbers the
 /// earlier one left out), and the earlier unit sound and the later unit's
 /// slice left out (the earlier unit's empty list hid the later unit's
-/// left-out members that the check does not hash: its folders). Each is
-/// removed and written again: the outcome is the control's, the truth.
+/// left-out members that the check does not hash: its root `.`, its folder
+/// `inner` and its symbolic link). Each is removed and written again: the
+/// outcome is the control's, the truth.
 #[test]
 fn a_list_of_what_was_left_out_is_never_the_unit_befores() {
     let mut bad = Vec::new();
