@@ -4125,16 +4125,16 @@ stated options. Each item below gives the option chosen in the CTO's words.
      the machine's cores (C-4). The pin moves in a commit of its own, and the hash it moves to
      is added to this item when it is known.
 
-     **The hash it moved to:** `588764052013e84989f80fd56965250c34f407c8e03a003d9bc8e3a6363a19eb`
-     (4,562 lines), in five commits that each change that one constant (`e3d94879`,
-     `d901aed2`, `a93f85f1`, `4d5ec342`, `fe7924e8`): the fixes, a follow-up to D-4, and the
-     fixes of three independent reads.
+     **The hash it moved to:** `60218f017920846641cab60119628e0d341427ce76f49c362e4bafae828b4552`
+     (4,597 lines), in six commits that each change that one constant (`e3d94879`,
+     `d901aed2`, `a93f85f1`, `4d5ec342`, `fe7924e8`, `56230241`): the fixes, a follow-up to
+     D-4, and four rounds of fixes that followed independent reads.
 
      **What the independent reads added.** The go asks for an independent read of the fix's
      own diff. Each round of fixes got one, by an agent that had not written the lines it
-     read. The first four each found something in the lines read, and those were fixed in a
-     later pin move or recorded on #611; the outcome of the fifth, which read the last
-     round's one fix alone, is in the run record of the landing. Further readings of the coordinator's, for the CTO to
+     read. The first five each found something in the lines read, and those were fixed in a
+     later pin move or recorded on #611; the outcome of the sixth, which read the last
+     round's lines alone, is in the run record of the landing. Further readings of the coordinator's, for the CTO to
      overrule:
      - **Three defects older than the fixes are fixed with them.** The second read found
        them beside the lines it read. They are not on #611's first list. "Fix all before
@@ -4162,7 +4162,34 @@ stated options. Each item below gives the option chosen in the CTO's words.
        of `sha256sum` alone); the count's fix above had widened it to the lists of rows.
        **Ruled:** told of it, the CTO chose one more round of fix and read before the landing
        (the same answer). The check now removes every list of its own first, ends the run
-       when one cannot be removed or made, and ends it where an awk ends non-zero on a list.
+       when one cannot be removed or made, and ends it where an awk ends on a list with a
+       status from 1 to 128. A status above 128 is left to the signal's trap and to the
+       counts of the next reading.
+     - **A list cut inside its last row reaches no verdict, and three more lists are each
+       unit's own.** The fifth read found, in the lines of the round before it, that an awk
+       can end with a status above 128 where no signal was sent to the run (a file-size
+       limit, 153; mawk's abort on a failed write, 134), and that such an awk was left to the
+       count. A list cut inside its last row loses one newline and no row, so it passed the
+       count: a damaged file was reported whole, or under a name that is not its own. The
+       candidate before this item ended those runs under gawk and mawk, and had the fault
+       already under BusyBox awk, which ends 0. The same read found the fault of the reading
+       above, older than this item, in three lists outside the check: the paths in the
+       slices left out, the numbers of those slices, and the paths a continued unit's
+       damaged-file list names. Where the open of one failed, a sound unit was given the
+       damaged paths of the unit before it, or a unit's own list lost paths.
+       **Ruled** (2026-11-28, "Go with the recommendation"): one more round and one more
+       read before the landing. The lines of the check's two lists are counted against the
+       table's rows before any file is hashed, and again after the rows the fast pass did
+       not pass are added. Each of the three lists is removed before it is written, and a
+       write of one that fails ends the run. The smaller findings of that read stay
+       recorded and unfixed. No count sees a row altered inside its line with no newline
+       lost.
+       **Ruled with it, a stopping rule:** a fault older than this item that needs the work
+       directory to fail during a run is recorded for 2.0.1 and starts no further round
+       before the tag. One is known under that rule and is not fixed: the lists through
+       which a continued unit's damaged-file list is merged are of the same kind, and a
+       failed open there can put the paths of the unit before on a unit's damaged-file
+       list. It is recorded on #611 with the other lines of that shape.
      - **One fixture of the write path's tests is changed on this branch**, which item 314's
        letter does not name. `budget()`, in the tests of `src/volume/write.rs`, set a fill
        ceiling by a division, and the budget made from it came to the figure asked or to one
