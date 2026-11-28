@@ -10260,7 +10260,8 @@ exec "{real}" "$@"
 /// continuation. The truth: both lists removed, RESTORE COMPLETE. Legs:
 /// `listed.paths` made readable but not writable before the later unit
 /// writes it (it is removed and written again: the truth); `sed` ending 4
-/// on the list, and `rm` unable to remove `listed.paths` (the work
+/// on the list, grep ending 2 on it (no status of grep's but 1 is let
+/// through), and `rm` unable to remove `listed.paths` (the work
 /// directory's FATAL, the later unit's list as it was); a list that names
 /// no path (grep's 1, the one status let through: the truth).
 #[test]
@@ -10354,7 +10355,7 @@ fn a_continued_units_listed_paths_are_never_the_unit_befores() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     let probe = r#"      chmod 444 "$w/listed.paths"
       if ( : >>"$w/listed.paths" ) 2>/dev/null; then echo listed.paths >>"$FAKE_TAPE/no-bite"; else echo listed.paths >>"$FAKE_TAPE/acted"; fi"#;
-    let legs = 4;
+    let legs = 5;
     // listed.paths unwritable: the truth.
     let what = "listed.paths unwritable";
     let (h, dest) = first(false);
@@ -10367,7 +10368,7 @@ fn a_continued_units_listed_paths_are_never_the_unit_befores() {
     let (h, dest) = first(true);
     let o = second(&h, &dest);
     truth(&mut bad, &o, &dest, what);
-    // sed ends 4, rm cannot remove listed.paths: the FATAL.
+    // sed ends 4, grep ends 2, rm cannot remove listed.paths: the FATAL.
     for (what, tool, body, words) in [
         (
             "sed ends 4 on the list",
@@ -10376,6 +10377,16 @@ fn a_continued_units_listed_paths_are_never_the_unit_befores() {
                 "sed",
                 "*'2,$p '*/.tapectl-damaged-files.txt",
                 "    rm -f \"$FAKE_TAPE/sed.armed\"\n    exit 4",
+            ),
+            "FATAL: could not write the list of the paths the damaged-file list names: ",
+        ),
+        (
+            "grep ends 2 on the list",
+            "grep",
+            armed_tool(
+                "grep",
+                "'-v ^$'",
+                "    rm -f \"$FAKE_TAPE/grep.armed\"\n    cat >/dev/null\n    exit 2",
             ),
             "FATAL: could not write the list of the paths the damaged-file list names: ",
         ),
