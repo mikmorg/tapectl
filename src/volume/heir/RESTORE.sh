@@ -2517,15 +2517,26 @@ tar_status_note() { # <status>
   fi
 }
 
+# A list the run writes again for each unit in its one work directory is
+# removed before it is written, so that where its open fails the list the
+# unit before left is never read as this unit's; one still there (a link
+# too) ends the run.
+fresh_list() { # <a list in the work directory>
+  rm -f -- "$1" 2>/dev/null || true
+  if [ -e "$1" ] || [ -L "$1" ]; then die_io "could not remove a list the unit before left" "$1"; fi
+}
+
 # The paths (escaped) of every member of a table that begins in the slices
 # listed in $2 (one number at the start of each line): a folder is a member
 # like another and is listed too. A listed folder brings back its own entry
 # (its mode, owner and times) and nothing under it: the repair reads members
 # by their offsets and never extracts by name. A hard-linked name whose first
 # name begins in one of those slices is listed too: tar cannot make it, and a
-# run with no file check must never leave it silently missing.
+# run with no file check must never leave it silently missing. Its caller
+# ends the run when it ends non-zero (set -e is off in it there).
 members_in_slices() { # <table> <bad.slices file: number|why>
-  cut -d'|' -f1 "$2" >"$WORK/bad.numbers"
+  fresh_list "$WORK/bad.numbers"
+  cut -d'|' -f1 "$2" >"$WORK/bad.numbers" || die_io "could not write the numbers of the slices left out" "$WORK/bad.numbers"
   awk -F'\t' '
     FILENAME == ARGV[1] { bad[$1 ""] = 1; next }
     /^#/ { next }
@@ -2671,19 +2682,32 @@ file_check() { # <table> <destination> <out: escaped paths that fail>
   # or a non-ASCII byte under LC_ALL=C, GNU's does not):
   # --strict prints exactly one line per entry, in order, so the k-th line
   # ending ": OK" is the k-th row's pass. The rest are done one by one.
-  # The lists are files in the work directory, and BusyBox awk ends 0 when a
-  # write to one fails (a full disk): a row lost from them is never hashed.
-  # So the rows are counted through a pipe too, and the rows passed plus the
-  # rows listed as failing must be that count (below). A list whose open
-  # fails, or an awk that ends non-zero on a failed write (gawk, mawk), ends
-  # the run there: the count cannot see a row altered inside its line. A
-  # status above 128 is a signal's, left to the trap and the count. Each
-  # fast row's size goes to check.size, by which check_split deals the rows.
+  # The lists are files in the work directory, and a write to one can fail
+  # (a full disk). gawk then ends non-zero and mawk ends 2, but mawk may
+  # abort with 134 instead (the awk with two outputs), and BusyBox awk ends
+  # 0. A list whose open fails, or an awk that ends non-zero up to 128, ends
+  # the run there; a status above 128 is left to the trap (a signal) and to
+  # the counts. The counts catch what no status shows (mawk's abort,
+  # BusyBox awk's 0, an awk killed alone by a file-size limit or the
+  # out-of-memory killer): a list cut short loses a newline, and one cut
+  # inside its last row loses only that one, while sha256sum and awk still
+  # read the row, under a cut hash or name. So the rows are counted through
+  # a pipe, the lines of the two lists must be that count, the lines of
+  # check.slow after the append what it held plus the fast rows that did not
+  # pass, and the rows passed plus the rows listed as failing that count
+  # (below). No count sees a row altered inside its line with no newline
+  # lost. Each fast row's size goes to check.size, by which check_split
+  # deals the rows.
   CHECK="$WORK/check" awk -F'\t' '!/^#/ && ($1 == "f" || $1 == "h") && $6 ~ /^[0-9a-f]+$/ && index($7, "\\") == 0 { print $6 "  ./" $7; print $5 > (ENVIRON["CHECK"] ".size") }' "$table" >"$WORK/check.fast" ||
     [ "$?" -gt 128 ] || die_io "the per-file check could not write its list of the files to hash" "$WORK/check.fast"
   awk -F'\t' '!/^#/ && ($1 == "f" || $1 == "h") && $6 ~ /^[0-9a-f]+$/ && index($7, "\\") > 0 { print $6 "\t" $7 }' "$table" >"$WORK/check.slow" ||
     [ "$?" -gt 128 ] || die_io "the per-file check could not write its list of the files to hash one by one" "$WORK/check.slow"
   CHECK_ROWS=$(awk -F'\t' '!/^#/ && ($1 == "f" || $1 == "h") && $6 ~ /^[0-9a-f]+$/ { n++ } END { print n + 0 }' "$table")
+  local nfast nslow
+  nfast=$(wc -l <"$WORK/check.fast" | tr -d ' ')
+  nslow=$(wc -l <"$WORK/check.slow" | tr -d ' ')
+  [ $((nfast + nslow)) -eq "$CHECK_ROWS" ] ||
+    die_io "the per-file check's lists were cut short in the work directory" "they hold $((nfast + nslow)) whole line(s) for the $CHECK_ROWS regular file(s) the table lists"
   if [ -s "$WORK/check.fast" ]; then
     # A file counts as checked only when sha256sum SAID it matches: what the
     # check did not positively pass is damaged, so a sha256sum that printed
@@ -2715,6 +2739,12 @@ file_check() { # <table> <destination> <out: escaped paths that fail>
         { p = $0; sub(/^[0-9a-f]+  \.\//, "", p); if (ok[FNR] != 1) print substr($0, 1, index($0, "  ") - 1) "\t" p }
       ' "$WORK/check.out" "$WORK/check.fast" >>"$WORK/check.slow" ||
         [ "$?" -gt 128 ] || die_io "the per-file check could not add to its list of the files to hash one by one" "$WORK/check.slow"
+      # The append gives each of the nfast rows whose line in check.out does
+      # not end ": OK", and passed counts the lines that do: nfast - passed
+      # rows. check.out holds nfast lines (frc 0 with fewer passes, or frc
+      # not 0), or was emptied for a wrong count and passed is 0 (every row).
+      [ "$(wc -l <"$WORK/check.slow" | tr -d ' ')" -eq $((nslow + nfast - passed)) ] ||
+        die_io "the per-file check's lists were cut short in the work directory" "the list of the files to hash one by one does not hold the $((nfast - passed)) row(s) the fast pass did not pass"
     fi
   fi
   if [ -s "$WORK/check.slow" ]; then
@@ -3166,7 +3196,9 @@ restore_one() { # <chosen row> <destination>
     warn "$nbad slice(s) of unit $(safe_str "$name") were left out; their files are listed as damaged:"
     awk -F'|' '{ printf "         slice %s: %s\n", $1, $2 }' "$WORK/bad.slices" >&2
   fi
-  members_in_slices "$table" "$WORK/bad.slices" >"$WORK/left.out" || true
+  fresh_list "$WORK/left.out"
+  members_in_slices "$table" "$WORK/bad.slices" >"$WORK/left.out" ||
+    die_io "could not write the list of the paths in the slices left out" "$WORK/left.out"
   : >"$WORK/failed.paths"
   if [ "$NO_FILE_CHECK" = 0 ]; then
     file_check "$table" "$dest" "$WORK/failed.paths"
@@ -3232,7 +3264,10 @@ continue_unit() { # <destination>
   # folder or link) is whole whether or not this run fed it: it leaves the list.
   : >"$WORK/passes.paths"
   if [ "$NO_FILE_CHECK" = 0 ]; then
-    sed -n '2,$p' "$dest/.tapectl-damaged-files.txt" | grep -v '^$' | sort -u >"$WORK/listed.paths" || true
+    # grep ends 1 when the list names no path, and that alone is let through.
+    fresh_list "$WORK/listed.paths"
+    sed -n '2,$p' "$dest/.tapectl-damaged-files.txt" | { grep -v '^$' || [ "$?" -eq 1 ]; } | sort -u >"$WORK/listed.paths" ||
+      die_io "could not write the list of the paths the damaged-file list names" "$WORK/listed.paths"
     awk 'FILENAME == ARGV[1] { no[$0 ""] = 1; next } !(($0 "") in no)' "$WORK/want.paths" "$WORK/listed.paths" >"$WORK/passes.paths"
   fi
   if [ ! -s "$WORK/want.paths" ] && [ "$NO_FILE_CHECK" = 1 ]; then
