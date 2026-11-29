@@ -4206,6 +4206,10 @@ stated options. Each item below gives the option chosen in the CTO's words.
        processor is the limit): 8 GiB with four 1 GiB files first, 63 s in one piece, 57 s in eight
        runs, 10 s in eight pieces by size. A destination limited by one disk is not
        measured, nor is home2; a one-against-many timing on home2 is owed before the tag.
+       **Measured on home2 on 2026-11-29** (`docs/runs/2026-11-29-split-check-home2.md`): on
+       103 GB of 22,004 files on a RAID 0 of three spinning disks, one piece took 798 s
+       (129 MB/s) and eight took 390 s (264 MB/s), each with the right verdict. There the
+       disks, not the processor, are the limit.
      - **The piece count comes from the machine alone** (`nproc`, else `getconf`, at most
        eight). The variable the first form read in its place is removed, by item 318: File
        2 gains no new input.
