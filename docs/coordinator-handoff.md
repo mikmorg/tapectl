@@ -23,8 +23,9 @@ This page is the entry. Everything it names holds the detail, and is not repeate
   - the heir's script's speed (`2026-11-25-restore-sh-speed.md`, and
     `2026-11-29-split-check-home2.md` for its final check on home2).
 - **The design is ruled**: ADR-0012 items 235 to 321, gathered for the format in ADR-0014.
-- **What is left is Stage 7**, the CTO's and the operator's: the tag `v2.0.0`, the fresh
-  start on the production host, and the drill (#548, #554, #559).
+- **`v2.0.0` is tagged** on `07b0b240` (2026-11-30, ADR-0012 item 322); the release carries its
+  static binary. **What is left of Stage 7** is the operator's and the CTO's: the fresh start on
+  the production host, and the drill (#548, #554, #559).
 - **A review of the candidate** is `docs/audits/2026-11-26-pragmatic-design-and-defect-review.md`.
   The CTO ruled its nine decisions on 2026-11-26 (items 313 to 321). Item 313, RESTORE.sh's
   fixes, landed on 2026-11-29. The rest is 2.0.1's (#613), and the feature freeze holds from

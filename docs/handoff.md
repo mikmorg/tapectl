@@ -36,7 +36,7 @@ build, the drill and the reads (items 248 and 262); the real-drive runs are the 
 
 | | Step | Who |
 |---|---|---|
-| 1 | Tag `v2.0.0`, once the build is complete and proven on test cartridges; CI builds the static binary (the coordinator prepares it; the tag is the CTO's call) | the CTO |
+| 1 | Tag `v2.0.0`, once the build is complete and proven on test cartridges; CI builds the static binary (the coordinator prepares it; the tag is the CTO's call). **Done 2026-11-30** on `07b0b240` (ADR-0012 item 322) | the CTO |
 | 2 | The fresh start on home2: the host's tar, the old state aside, `first-run.sh` | **you** (sudo, the escrow paper, the cartridges) |
 | 3 | Erase L6-0001 and L6-0002 with the typed label, and write both at real scale | **you** |
 | 4 | The drill: a whole-tape restore at real scale with the Heir Kit's keys, and File 1's steps on a real cartridge; record it | **you** |

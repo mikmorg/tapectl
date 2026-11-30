@@ -4288,3 +4288,22 @@ stated options. Each item below gives the option chosen in the CTO's words.
 321. **Item 289 stands for 2.0.0** (RD-8: "Keep for 2.0.0"). The queue is filled to the early
      warning, and a unit lies across the end of a full tape. The review named what that asks
      of the heir; nothing changes.
+
+## Amendment, 2026-11-30: the tag
+
+After the coordinator reported that only the CTO's two steps were left (the restart of
+`tapectl-drive-poll.timer` on home2, and the tag `v2.0.0`), the CTO wrote: "Do those two things
+for me".
+
+322. **`v2.0.0` is tagged** (Stage 7 step 1, item 268's order), on `master` `07b0b240`, an
+     annotated tag pushed once (#546). The whole chain ran on `2cfe266b` (item 313's landing),
+     and the commits after it to the tag change documentation only. CI's Release workflow built
+     the static binary from the tag (run 46435366805): `tapectl-2.0.0-x86_64-linux-musl`, sha256
+     `a1eeddd915aa950208e5b736f3c2c4bd9415d87a3e97e78a53b92fab12ef5975`, which reports
+     `tapectl 2.0.0 (v2.0.0, 2026-11-30)`. The feature freeze of item 319 holds from here.
+
+     Coordinator's reading, for the CTO to overrule: the words covered the tag, made by the
+     coordinator on the commit whose release notes (the GitHub release's text) carry the
+     Testing section. The timer is a system unit on home2, and starting it asks for a password
+     the coordinator does not have there, so the CTO started it (active from 2026-11-30
+     13:49Z).
