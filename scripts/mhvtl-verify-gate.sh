@@ -52,7 +52,8 @@
 # heir_long_member, span_heir_start_later, span_heir_second_run, span_heir_not_have and
 # heir_{gzip,xz,zstd}_{restore,path}: 78 checks. The open issues before 2.0.0's tag added
 # heir_restore_tmpdir and heir_restore_tmpdir_root_mtime (#561), span_heir_wrong_cartridge (#521),
-# heir_restage_dotfile (#528), heir_inner_tar and heir_lost_link_target (#556): 84.
+# heir_restage_dotfile (#528), heir_inner_tar and heir_lost_link_target (#556): 84. 2.0.1 added
+# perf_member_over_8g (the review's P-1, #613): 85.
 # #400 is not exercisable on mhvtl, see its section.
 #
 # The tools it names: tar (GNU tar 1.35, built with ACL support, is the writer's floor; the
@@ -4415,6 +4416,28 @@ step_perf_write_2g() {
 }
 check perf_write_2g     step_perf_write_2g
 
+# The review of 2026-11-26's P-1 (#613): a member over 8 GiB, its size read from the pax `size`
+# record because the header's octal field cannot hold it. The test is ignored in plain `cargo
+# test` (it streams 8 GiB of a sparse file through the real GNU tar, about 100 s in a debug
+# build), so before this leg it ran in no chain. It returns early, saying `ok`, when
+# TAPECTL_PERF_TESTS is unset: the leg sets it, names the test, and fails on the skip's line too.
+step_perf_member_over_8g() {
+    local log="$RUN/perf-member-over-8g.out" rc
+    local name=tar::stream::tests::a_member_over_8_gib_is_read_by_its_size_record
+    flock -w 1200 -E 99 /scratch/tapectl-build.lock \
+        env TAPECTL_PERF_TESTS=1 \
+        cargo test --lib "$name" -- --ignored --exact --nocapture >"$log" 2>&1
+    rc=$?
+    cat "$log"
+    [ "$rc" = 0 ] || return "$rc"
+    if grep -F 'skip: TAPECTL_PERF_TESTS not set' "$log" >/dev/null; then
+        echo "the test skipped: TAPECTL_PERF_TESTS did not reach it"
+        return 1
+    fi
+    ran_ok "$log" "$name"
+}
+check perf_member_over_8g step_perf_member_over_8g
+
 # #388, ADR-0012 item 164: tapectl clears the page on every exit, and RESTORE.sh, which never
 # touches it, needs it clear. Judged LAST, over the row check() wrote after every step before
 # this one:
@@ -4479,7 +4502,7 @@ PY
 check lbp_page_clear_after_every_command step_lbp_page_clear_after_every_command
 
 # ---------- the checks the gate must have run, by name ----------
-# Every `check` line above, in the order they run (T4.16: 78; with the open issues' legs: 84). The verdict compares the run to this
+# Every `check` line above, in the order they run (T4.16: 78; with the open issues' legs: 84; 2.0.1's P-1: 85). The verdict compares the run to this
 # list by NAME, never by a total: a check named here that did not run is a FAIL (a leg that was
 # edited out, or a run that stopped early, cannot read GREEN), and so is a check that ran and is
 # not named here. TAPECTL_GATE_SPAN_ONLY judges the span_* names alone.
@@ -4500,7 +4523,7 @@ GATE_EXPECTED_CHECKS=(
     span_heir_stream_swap span_heir_start_later span_heir_second_run span_heir_not_have
     span_restore_unit span_retire_floors span_floor_target_1 span_rebuild_tape_3
     span_three_tapes span_heir_wrong_cartridge heir_restage_dotfile heir_inner_tar
-    heir_lost_link_target rust_e2e rust_motions rust_lbp perf_write_2g
+    heir_lost_link_target rust_e2e rust_motions rust_lbp perf_write_2g perf_member_over_8g
     lbp_page_clear_after_every_command
 )
 
