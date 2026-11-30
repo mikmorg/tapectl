@@ -152,10 +152,9 @@ jobs:
     name: Dependency audit
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Red today by a known cause: quick-xml RUSTSEC-2026-0194/0195, reachable
-    # only via the dead catalog_xml module. Becomes blocking when #42 lands
-    # (remove this line then).
-    continue-on-error: true
+    # Blocking (ADR-0012 item 323; the review's S-6): quick-xml, the reason it
+    # was not, left with #42. An advisory tapectl does not reach is ignored in
+    # .cargo/audit.toml with its reason, never here.
     steps:
       - uses: actions/checkout@v4
 
