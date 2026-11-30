@@ -10,22 +10,25 @@ This page is the entry. Everything it names holds the detail, and is not repeate
 
 ## Where things stand
 
-*This section was brought up to date on 2026-11-26. The rest of the page is as written on
+*This section was brought up to date on 2026-11-30. The rest of the page is as written on
 2026-11-17, and its "On the go" order is how the build ran.*
 
 - **The build is done through Stage 6.** `master` writes Layout 3 and is the 2.0.0 candidate.
   Stages 2 to 6 of `docs/design/v3-implementation-plan.md` are on it, with the golden pins,
   the recorded tape and every fix from the Stage 6 reads.
 - **The proof of the candidate** is in `docs/runs/`:
-  - the whole chain (`2026-11-22-2.0.0-t65-chain.md`, and
-    `2026-11-25-2.0.0-chain-07144179.md` for the code as it stands);
-  - the real drive (`2026-11-24-2.0.0-real-drive.md`);
-  - the heir's script's speed (`2026-11-25-restore-sh-speed.md`).
-- **The design is ruled**: ADR-0012 items 235 to 312, gathered for the format in ADR-0014.
+  - the whole chain (`2026-11-22-2.0.0-t65-chain.md`, `2026-11-25-2.0.0-chain-07144179.md`,
+    and `2026-11-29-restore-sh-611-landing.md` for the code as it stands, `2cfe266b`);
+  - the real drive (`2026-11-24-2.0.0-real-drive.md`, and `2026-11-29-heir2-c2-load.md`);
+  - the heir's script's speed (`2026-11-25-restore-sh-speed.md`, and
+    `2026-11-29-split-check-home2.md` for its final check on home2).
+- **The design is ruled**: ADR-0012 items 235 to 321, gathered for the format in ADR-0014.
 - **What is left is Stage 7**, the CTO's and the operator's: the tag `v2.0.0`, the fresh
   start on the production host, and the drill (#548, #554, #559).
 - **A review of the candidate** is `docs/audits/2026-11-26-pragmatic-design-and-defect-review.md`.
-  Its decision list is for the CTO, before the tag.
+  The CTO ruled its nine decisions on 2026-11-26 (items 313 to 321). Item 313, RESTORE.sh's
+  fixes, landed on 2026-11-29. The rest is 2.0.1's (#613), and the feature freeze holds from
+  the tag (item 319).
 - The production host still runs 1.9.2; its two cartridges and its catalog are test articles
   (items 235 to 238).
 
