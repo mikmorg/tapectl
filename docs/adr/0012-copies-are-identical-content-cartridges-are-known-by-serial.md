@@ -4336,3 +4336,34 @@ After the tag, the CTO wrote: "Continue with next work".
        by PR after the whole chain, `scripts/upgrade-mhvtl.sh` from `v2.0.0` included (#604).
        The version moves to 2.0.1 last.
 
+## Amendment, 2026-11-30 (later still): RESTORE.sh before the production run
+
+The coordinator asked when the RESTORE.sh fixes still owed should be built: heir2-C2's wait for
+a cartridge that is still loading (`docs/runs/2026-11-29-heir2-c2-load.md`), and the older
+faults #611 left as found. A change to RESTORE.sh changes File 2, so by item 201 it is a minor
+release. The options were a 2.1.0 after 2.0.1 with the operator going ahead on `v2.0.0`
+(recommended), holding the operator, or leaving them as recorded. The CTO chose "Hold the
+operator": build 2.1.0 with the fixes first, so the production cartridges carry the fixed
+script; the fresh start and the drill wait until it is tagged.
+
+324. **The production run waits for 2.1.0, which carries RESTORE.sh's fixes.** This amends
+     item 323 and the order of Stage 7: `v2.0.0` stays tagged and released, and the fresh
+     start, the cartridges and the drill (Stage 7 steps 2 to 4, #548) are done with 2.1.0.
+     Item 243's on-tape authorization is still open (it ends when the drill passes, item 268),
+     so File 2's pin moves under it, each move in a commit of its own. The coordinator's
+     reading, for the CTO to overrule:
+     - **One release, 2.1.0.** Item 323's 2.0.1 work and the RESTORE.sh fixes are built on the
+       one branch (`r201`) and released together as 2.1.0. A 2.0.1 that no production host
+       installs would be no release under item 201's rule, and the operator installs one
+       build.
+     - **The RESTORE.sh fixes:** the wait for a loading cartridge (a `setblk` that answers "No
+       medium found" is retried, bounded, after a `rewind`, at the start of a run and at the
+       prompt), and the older faults #611 lists under "Older faults that need the work
+       directory to fail during a run" (`merge_damaged_list`'s three lists; `continue_unit`'s
+       `failed.paths` under `--no-file-check`; `read_repair_list`'s `want.paths`; the appends
+       inside `feed_from` and `feed_members`; an awk that ends 0 after a failed write). The
+       wordings and the other lows #611 lists stay recorded and unfixed, as item 313's rulings
+       left them. Item 318 holds: no new mode, no new mechanism.
+     - **The proof** is item 313's: a failing test per fix, the u26 container as uid 1000, an
+       independent read of each round of the script's diff, the whole chain, PR CI.
+
