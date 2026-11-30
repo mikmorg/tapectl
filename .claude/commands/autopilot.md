@@ -19,6 +19,14 @@ the normative design set named in the Policy block below.
 
 ## Policy (edit this block as reality changes — nowhere else)
 
+- **QUEUE STATE 2026-11-30 — v2.0.0 IS TAGGED (07b0b240, ADR-0012 item 322); 2.0.1 IS BEING
+  BUILT (item 323, #613). READ THIS ENTRY FIRST; the entries below are history.** The feature
+  freeze of item 319 holds. 2.0.1 is built on the integration branch `r201`, in waves of at
+  most three file-disjoint workers, and lands on `master` by PR after the whole chain (with
+  `upgrade-mhvtl.sh` from `v2.0.0`). Nothing in it changes a byte on tape: a RESTORE.sh change
+  is a minor (item 201) and waits on the CTO. Stage 7's remaining steps (the fresh start on
+  home2, the cartridges, the drill #548) are the operator's; while they run, vm-desk1's heavy
+  work waits on the broker.
 - **QUEUE STATE 2026-11-13 — THE PRE-PRODUCTION QUEUE OF THE 2026-11-12 REVIEW. READ THIS
   ENTRY FIRST; every entry below it is history.** home2 runs 1.9.2 and holds `keepsake` on
   L6-0001 and L6-0002, which the CTO ruled test articles, disposable, with home2's catalog

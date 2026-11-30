@@ -4307,3 +4307,32 @@ for me".
      Testing section. The timer is a system unit on home2, and starting it asks for a password
      the coordinator does not have there, so the CTO started it (active from 2026-11-30
      13:49Z).
+
+## Amendment, 2026-11-30 (later): 2.0.1 starts
+
+After the tag, the CTO wrote: "Continue with next work".
+
+323. **2.0.1 is built** (#613), the first work after the tag by item 319's order. The
+     coordinator's reading of the scope, for the CTO to overrule:
+     - **What it holds:** item 314's seven mediums (A-1, A-2 with LC-1, A-3, S-2, DI-2, DI-5,
+       DI-8), items 315, 316 and 320, item 317's second half, and the proof items of #613
+       (P-1, D-1's Rust side, P-9). The review's lows (§5 and §7) are triaged when it starts,
+       each verified in the code; S-6 among them: the dependency audit becomes blocking, with
+       RUSTSEC-2026-0620 ignored for its stated reason (curve25519-dalek 4.1.3 compiles its
+       AVX-512 backend only under `cfg(nightly)`, and tapectl builds on stable) until `age`
+       moves to curve25519-dalek 5.
+     - **DI-2, DI-5 and DI-8 need no new ruling.** `volume-format-v3.md` settles them: a
+       damaged File 0 is warned about, not refused, and the seal's own `layout_version` and
+       `requires` decide (§1.2 rule 2); verify hashes File 3 against the seal before it parses
+       it, and a mismatch is a quarantine (§6 steps 2 and 3).
+     - **A-2 with LC-1 is fixed in place.** The floor is read again inside the transaction
+       that commits the change. Moving the destructive commands into one module is R3, after
+       2.0.1 (item 319).
+     - **It changes no byte on tape, so RESTORE.sh is not in it.** The fixes left for it
+       (heir2-C2's wait for a loading cartridge; `merge_damaged_list` and the other faults
+       #611 left as found) change File 2, so by item 201 they are a minor release, not a patch.
+       They are asked of the CTO.
+     - **How it lands:** on an integration branch, `r201`, cut from `master` after the tag,
+       by PR after the whole chain, `scripts/upgrade-mhvtl.sh` from `v2.0.0` included (#604).
+       The version moves to 2.0.1 last.
+
