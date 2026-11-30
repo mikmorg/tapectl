@@ -32,6 +32,13 @@ run below passes, **the cartridges L6-0001 and L6-0002 and home2's catalog are t
 build, the drill and the reads (items 248 and 262); the real-drive runs are the operator's, and
 `docs/design/v3-implementation-plan.md` (Stage 7) is the plan this file carries out on home2.
 
+## Hold: the production run waits for 2.1.0
+
+**Do not start step 2 on `v2.0.0`.** On 2026-11-30 the CTO held the production run until
+2.1.0 is tagged (ADR-0012 item 324): 2.1.0 carries RESTORE.sh's last fixes, so that the
+production cartridges carry the fixed script. Steps 2 to 4 below are done with 2.1.0; read
+`v2.0.0` there as the tag 2.1.0 gets (`v2.1.0`). This paragraph is removed when 2.1.0 is tagged.
+
 ## Who does what
 
 | | Step | Who |
