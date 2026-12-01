@@ -2373,50 +2373,63 @@ mod tests {
             .unwrap();
     }
 
-    /// A-4 (#613): `cartridge add`, `cartridge relabel` and `cartridge edit
-    /// --serial` each write their change and its audit row in one
-    /// transaction: with the row refused, nothing changes; without it, the
-    /// same call commits both.
+    fn rows_with_barcode(conn: &Connection, barcode: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM cartridges WHERE barcode = ?1",
+            [barcode],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// A-4 (#613): `cartridge add` writes the row and its audit row in one
+    /// transaction: with the audit row refused, no cartridge is recorded.
     #[test]
-    fn add_relabel_and_serial_are_rolled_back_when_their_audit_row_fails() {
+    fn add_is_rolled_back_when_its_audit_row_fails() {
         let conn = crate::db::open_memory().unwrap();
-        let rows = |conn: &Connection, barcode: &str| -> i64 {
-            conn.query_row(
-                "SELECT COUNT(*) FROM cartridges WHERE barcode = ?1",
-                [barcode],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
         refuse_audit_rows(&conn);
         let err = register(&conn, "A4-001", "LTO-6", None, None).expect_err("refused");
         assert!(err.to_string().contains("cannot be written"), "{err}");
-        assert_eq!(rows(&conn, "A4-001"), 0, "add: the row is rolled back");
+        assert_eq!(rows_with_barcode(&conn, "A4-001"), 0);
         allow_audit_rows(&conn);
-        register(&conn, "A4-001", "LTO-6", None, Some("SER-OLD")).unwrap();
+        register(&conn, "A4-001", "LTO-6", None, None).expect("the control");
+        assert_eq!(rows_with_barcode(&conn, "A4-001"), 1);
+    }
 
+    /// A-4 (#613): `cartridge relabel`, the same.
+    #[test]
+    fn relabel_is_rolled_back_when_its_audit_row_fails() {
+        let conn = crate::db::open_memory().unwrap();
+        register(&conn, "A4-001", "LTO-6", None, None).unwrap();
         refuse_audit_rows(&conn);
         let err = relabel(&conn, "A4-001", "A4-002", false).expect_err("refused");
         assert!(err.to_string().contains("cannot be written"), "{err}");
         assert_eq!(
-            (rows(&conn, "A4-001"), rows(&conn, "A4-002")),
+            (
+                rows_with_barcode(&conn, "A4-001"),
+                rows_with_barcode(&conn, "A4-002")
+            ),
             (1, 0),
-            "relabel: the barcode is unchanged"
+            "the barcode is unchanged"
         );
+        allow_audit_rows(&conn);
+        relabel(&conn, "A4-001", "A4-002", false).expect("the control");
+        assert_eq!(rows_with_barcode(&conn, "A4-002"), 1);
+    }
 
+    /// A-4 (#613): `cartridge edit --serial`, the same.
+    #[test]
+    fn serial_edit_is_rolled_back_when_its_audit_row_fails() {
+        let conn = crate::db::open_memory().unwrap();
+        register(&conn, "A4-001", "LTO-6", None, Some("SER-OLD")).unwrap();
+        refuse_audit_rows(&conn);
         let err = edit_serial(&conn, "A4-001", "SER-NEW", true).expect_err("refused");
         assert!(err.to_string().contains("cannot be written"), "{err}");
         let (_, _, _, operator_serial) = stored_row(&conn, "A4-001");
-        assert_eq!(
-            operator_serial.as_deref(),
-            Some("SER-OLD"),
-            "serial: unchanged"
-        );
-
+        assert_eq!(operator_serial.as_deref(), Some("SER-OLD"), "unchanged");
         allow_audit_rows(&conn);
-        relabel(&conn, "A4-001", "A4-002", false).unwrap();
-        edit_serial(&conn, "A4-002", "SER-NEW", true).unwrap();
-        let (_, _, _, operator_serial) = stored_row(&conn, "A4-002");
+        edit_serial(&conn, "A4-001", "SER-NEW", true).expect("the control");
+        let (_, _, _, operator_serial) = stored_row(&conn, "A4-001");
         assert_eq!(operator_serial.as_deref(), Some("SER-NEW"));
     }
 

@@ -8808,44 +8808,56 @@ mod tests {
             assert_eq!(after, 0, "the row must be gone, not merely flagged");
         }
 
+        const REFUSE_AUDIT_ROWS: &str =
+            "CREATE TEMP TRIGGER refuse_the_audit_row BEFORE INSERT ON main.events
+             BEGIN SELECT RAISE(ABORT, 'the audit row cannot be written'); END;";
+
+        fn deposits(conn: &Connection) -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM volume_deposits", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        fn remove(conn: &Connection) -> Result<()> {
+            run_deposit(
+                conn,
+                &DepositCommands::Remove {
+                    label: "L6-0003".into(),
+                    from: "glacier".into(),
+                },
+                true,
+                false,
+            )
+        }
+
         /// A-4 (#613): a deposit's row and its audit row are one
-        /// transaction, recorded and un-recorded alike: with the audit row
-        /// refused (a trigger in the test catalog), the deposit is as it was.
+        /// transaction: with the audit row refused (a trigger in the test
+        /// catalog), no deposit is recorded.
         #[test]
         fn a_deposit_is_rolled_back_when_its_audit_row_fails() {
             let conn = fixture();
-            let deposits = |conn: &Connection| -> i64 {
-                conn.query_row("SELECT COUNT(*) FROM volume_deposits", [], |r| r.get(0))
-                    .unwrap()
-            };
-            let refuse = "CREATE TEMP TRIGGER refuse_the_audit_row BEFORE INSERT ON main.events
-                          BEGIN SELECT RAISE(ABORT, 'the audit row cannot be written'); END;";
-            let remove = |conn: &Connection| {
-                run_deposit(
-                    conn,
-                    &DepositCommands::Remove {
-                        label: "L6-0003".into(),
-                        from: "glacier".into(),
-                    },
-                    true,
-                    false,
-                )
-            };
-            conn.execute_batch(refuse).unwrap();
+            conn.execute_batch(REFUSE_AUDIT_ROWS).unwrap();
             let err = add(&conn, "L6-0003", "glacier").expect_err("the audit row is refused");
             assert!(err.to_string().contains("cannot be written"), "{err}");
-            assert_eq!(deposits(&conn), 0, "add: the deposit is rolled back");
+            assert_eq!(deposits(&conn), 0, "the deposit is rolled back");
             conn.execute_batch("DROP TRIGGER temp.refuse_the_audit_row")
                 .unwrap();
-            add(&conn, "L6-0003", "glacier").unwrap();
+            add(&conn, "L6-0003", "glacier").expect("the control");
+            assert_eq!(deposits(&conn), 1);
+        }
 
-            conn.execute_batch(refuse).unwrap();
+        /// A-4 (#613): un-recording a deposit, the same: with the audit row
+        /// refused, the deposit is still recorded.
+        #[test]
+        fn a_deposit_removal_is_rolled_back_when_its_audit_row_fails() {
+            let conn = fixture();
+            add(&conn, "L6-0003", "glacier").unwrap();
+            conn.execute_batch(REFUSE_AUDIT_ROWS).unwrap();
             let err = remove(&conn).expect_err("the audit row is refused");
             assert!(err.to_string().contains("cannot be written"), "{err}");
-            assert_eq!(deposits(&conn), 1, "remove: the deposit is still recorded");
+            assert_eq!(deposits(&conn), 1, "the deposit is still recorded");
             conn.execute_batch("DROP TRIGGER temp.refuse_the_audit_row")
                 .unwrap();
-            remove(&conn).expect("the control: both are written");
+            remove(&conn).expect("the control");
             assert_eq!(deposits(&conn), 0);
         }
 

@@ -8955,6 +8955,19 @@ mod tests {
                         })
                         .unwrap();
                     assert_eq!(status, "active", "{released}, force {force}");
+                    // The remedy is a recipe the CLI accepts as printed.
+                    let lines = crate::cli::operations::remedy_commands::named_commands(&msg, &[]);
+                    assert!(
+                        lines
+                            .iter()
+                            .any(|l| l.starts_with("tapectl snapshot create"))
+                            && lines.iter().any(|l| l.starts_with("tapectl stage create"))
+                            && lines.iter().any(|l| l.starts_with("tapectl volume write")),
+                        "{lines:?}"
+                    );
+                    for line in &lines {
+                        crate::cli::operations::remedy_commands::assert_parses(line);
+                    }
                 }
             }
         }
