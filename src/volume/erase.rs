@@ -313,13 +313,14 @@ impl EraseReport {
     /// The volume's label: File 0's, or (DI-8, #613) on a tapectl volume
     /// whose File 0 is damaged, the one its seal names. The consent word.
     fn label(&self) -> Option<&str> {
+        let sealed = match (self.medium, &self.sealed) {
+            (MediumKind::Tapectl, Some(s)) => Some(s.volume.as_str()),
+            _ => None,
+        };
         self.file0
             .as_ref()
             .and_then(|f| f.label.as_deref())
-            .or_else(|| match (self.medium, &self.sealed) {
-                (MediumKind::Tapectl, Some(s)) => Some(s.volume.as_str()),
-                _ => None,
-            })
+            .or(sealed)
     }
 
     /// Whose volume the tape holds: this catalog's (found by File 0's uuid,
