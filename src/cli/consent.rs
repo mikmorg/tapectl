@@ -119,7 +119,8 @@ pub(crate) fn confirm_with(
 
 /// Gate an act on a WORD the operator types, never on y/n — `cartridge
 /// erase` (ADR-0012 2026-10-12 item 51): the label just read from the
-/// tape's File 0 (for a tape tapectl did not write, its chip serial). Typing
+/// tape's File 0, or, when File 0 is damaged, the one its seal names (DI-8,
+/// #613); for a tape tapectl did not write, its chip serial. Typing
 /// the name of the thing about to be destroyed is the consent; `--yes`
 /// cannot stand in for it, so this takes no `assume_yes` at all.
 ///
