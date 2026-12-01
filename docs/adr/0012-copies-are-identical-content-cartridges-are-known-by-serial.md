@@ -4367,3 +4367,54 @@ script; the fresh start and the drill wait until it is tagged.
      - **The proof** is item 313's: a failing test per fix, the u26 container as uid 1000, an
        independent read of each round of the script's diff, the whole chain, PR CI.
 
+## Amendment, 2026-12-01: 2.1.0's second RESTORE.sh round, a new command's name, and readings
+
+An independent read of the first round of item 324's RESTORE.sh fixes (`1e33267c..43b5f90a`)
+found nothing Medium or worse in the changed lines, three lows in them, and one older Medium:
+under BusyBox awk a refused write of `list.kept` in `merge_damaged_list` ends 0, so a `--path`
+restore removes the destination's damaged-file list while a listed file is still missing and
+says RESTORE COMPLETE. Three lines have the same shape (`other.rows` and `passes.paths` in
+`continue_unit`, `wanted.rows` in `resolve_paths`). The options were one more round for the
+whole class (recommended), one for that line only, the lows only, or landing as it was. The
+CTO chose "One round, whole class". Item 316's new command needed a name; the CTO chose
+`volume unretire`.
+
+325. **RESTORE.sh gets one more round in 2.1.0, for the whole class.** This amends item 324.
+     - **What it holds:** the guard on the second pass of the count of the paths left out
+       (L1), the comment above `members_in_slices` made true (L3), and a lost write that an
+       awk ending 0 hides, closed by a line count against a figure that is known (the same
+       selection run again through a pipe), at `list.kept` (M1) and, wherever a figure is
+       known, at `other.rows`, `passes.paths` and `wanted.rows`. Where no figure is known,
+       nothing is added (item 318: no new mechanism).
+     - **Not in it:** an empty drive's three `mt` calls where it made one (L2), recorded.
+     - File 2's pin moves once more, last, in a commit of its own, under item 243's
+       authorization.
+     - **The proof** is item 324's, the independent read covering the new lines only. After
+       it the stopping rule of item 313 holds again: an older fault that needs the work
+       directory to fail during a run is recorded for a later release and starts no round.
+
+326. **The command that returns a retired volume to service is `volume unretire`** (item
+     316's third bullet). It is the inverse of `volume retire`, refused once the volume's
+     cartridge is erased or marked erased, and it takes the retire family's lock.
+
+     The coordinator's readings in building 2.1.0, for the CTO to overrule:
+     - **`volume verify` records only against a tape the contact identified** (DI-5 with
+       issue #164). A session row, and so a failed verification or a quarantine, is made
+       only when File 0 parsed and its uuid matched the catalog's volume, the drive's chip
+       serial matched the bound cartridge's, or the seal read and its `volume` names the
+       label typed. Where the catalog's row has no uuid, a File 0 that parsed and names the
+       label typed counts too, a label alone, the strength of the seal's. Otherwise the
+       verify ends in an error that records nothing, exit 3. On `v2.0.0` a tape whose File 0
+       gave a read error already recorded a failed session against the volume typed; DI-2's
+       fix would have turned that into a quarantine of it. Both are closed.
+     - **A File 3 that does not read is a failed verification, not a quarantine.** §6 step 2
+       quarantines when File 3 and the seal disagree; an unreadable file proves no medium bad.
+     - **`cartridge erase` of a tape whose File 0 is damaged refuses a volume the catalog
+       still holds, found by the label its seal names,** as the intact path refuses it by
+       uuid. A given-up volume found only by that label is noted and not recorded as erased.
+     - **A floor read again at the commit (A-2 with LC-1)** that no longer holds refuses the
+       change and changes nothing; for `volume rewrite`, the new copy stays written and the
+       source is neither retired nor erased.
+     - **`db import` takes and holds the locks a session holds** (the staging admission lock,
+       every drive lock, every volume and stage-set lock the catalog names) across the
+       replace, and refuses while any is held. No other command gains a lock.
