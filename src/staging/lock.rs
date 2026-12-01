@@ -785,7 +785,11 @@ mod tests {
             },
             parse,
         );
-        assert_eq!((found.len(), reads), (0, 1), "an unreadable file is not retried");
+        assert_eq!(
+            (found.len(), reads),
+            (0, 1),
+            "an unreadable file is not retried"
+        );
     }
 
     /// The real `/proc/locks`, against a lock this very process holds: its
