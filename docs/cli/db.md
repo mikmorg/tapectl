@@ -79,6 +79,8 @@ Put a backup in the live catalog's place, keeping the one it replaces
 
 Runs when the live catalog is missing, empty, or damaged, as well as when it opens. The backup is checked first: it must pass SQLite's integrity check, be a catalog of tapectl's, and be of a schema version this tapectl can open (an older one is migrated by the next command; a newer one is refused). The catalog it replaces is kept beside it as `tapectl-replaced-<UTC stamp>.db`, and the output names it. Asks first (`--yes` answers); run `db fsck` after it.
 
+Refused, with nothing changed, while a tapectl command is running against the catalog (a write, a verify, a stage, anything in contact with a drive): it takes the locks every such session holds before it asks, and holds them until the new catalog is in place, so nothing goes on recording into the catalog it replaces. A tape written after the backup was made is not in it: `catalog rebuild --from-volume` puts each back from the tape.
+
 ```text
 tapectl db import [OPTIONS] <PATH>
 ```

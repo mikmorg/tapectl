@@ -20,6 +20,7 @@ tapectl volume [OPTIONS] <COMMAND>
 - [`identify`](#tapectl-volume-identify) — Identify the loaded tape: print its File 0 and what this catalog makes of it
 - [`move`](#tapectl-volume-move) — Move a volume to a location
 - [`retire`](#tapectl-volume-retire) — Retire a volume (with impact analysis)
+- [`unretire`](#tapectl-volume-unretire) — Return a retired volume to service: the inverse of `volume retire`
 - [`read-slices`](#tapectl-volume-read-slices) — Read encrypted slices from a volume into staging (then use `volume write` to write them)
 - [`compact-read`](#tapectl-volume-compact-read) — Read live encrypted slices from a volume to staging (compaction step 1)
 - [`compact-write`](#tapectl-volume-compact-write) — Write compaction slices from staging to destination (compaction step 2)
@@ -307,6 +308,24 @@ Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy.
 
 ```text
 tapectl volume retire [OPTIONS] <LABEL>
+```
+
+**Arguments**
+
+- `<LABEL>` — Volume label
+
+### tapectl volume unretire
+
+Return a retired volume to service: the inverse of `volume retire`
+
+Takes back a `volume retire` while the volume's cartridge is not yet erased. The volume's status goes back to the one it had before the retirement (sealed, initialized or active), and a cartridge the retirement moved to pending_erase goes back to in_use, each with an audit row: what `volume retire` recorded, undone. No question is asked: returning a volume to service removes no copy.
+
+Refused, with nothing changed: a volume that is not retired; one whose cartridge was erased or marked erased (`cartridge erase`, `cartridge mark-erased`); one retired another way (`cartridge retire`, whose way back is `cartridge unretire`; `volume rewrite` and `volume compact-finish`, which retire a source once its data is on another volume; a catalog rebuilt from tape, which records no retirement); one on a retired_permanent cartridge; and, as `volume retire` is, a volume a write, resume or verify holds right now.
+
+Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy, or a session holds the volume.
+
+```text
+tapectl volume unretire [OPTIONS] <LABEL>
 ```
 
 **Arguments**

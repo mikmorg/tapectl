@@ -13,7 +13,7 @@ Examples:
     tapectl cartridge erase --dry-run
   Erase it, typing its label when asked:
     tapectl cartridge erase
-  Erase unattended, giving the label File 0 shows:
+  Erase unattended, giving the label the tape shows:
     tapectl cartridge erase --confirm-label L6-0001";
 
 #[derive(Subcommand, Debug)]
@@ -148,16 +148,24 @@ pub enum CartridgeCommands {
     ///    chip serial). A live one is refused, naming `cartridge
     ///    mark-erased`; a `retired` one is owed the record of its erase, so
     ///    the erase runs as below, confirmed by the chip serial.
-    /// 2. Cross-checks the catalog by File 0's uuid and by the chip serial.
-    ///    A volume the catalog still holds — anything not `retired` or
-    ///    `erased`, a live copy above all — is refused, naming `volume
-    ///    retire`, the only way to give one up. `--dry-run` stops here.
+    /// 2. Cross-checks the catalog by File 0's uuid and by the chip serial
+    ///    (for a damaged File 0, by the label its seal names). A volume the
+    ///    catalog still holds — anything not `retired` or `erased`, a live
+    ///    copy above all — is refused, naming `volume retire`, the only way
+    ///    to give one up. For a volume the catalog has given up, it lists
+    ///    each version on the tape that no other copy counts for now (one
+    ///    quarantined, retired or erased since no longer counts), or says in
+    ///    one line that every version has another. For a tapectl tape whose
+    ///    volume the catalog does not hold, it says so and names `catalog
+    ///    rebuild --from-volume`: after a `db import` of an older backup, that
+    ///    is this catalog's own newest tape. `--dry-run` stops here.
     /// 3. Refuses if the chip serial could not be read (the MAM read on the
     ///    drive's `device_sg` failed): nothing else proves afterwards which
-    ///    cartridge was erased. Otherwise asks for the label just read from
-    ///    File 0 to be typed (for a tape tapectl did not write: its chip
-    ///    serial). Unattended, `--confirm-label` must equal it. `--yes`
-    ///    never gives this consent.
+    ///    cartridge was erased. Otherwise asks for the volume's label to be
+    ///    typed: the one File 0 names, or, when File 0 is damaged, the one its
+    ///    seal names (for a tape tapectl did not write: its chip serial).
+    ///    Unattended, `--confirm-label` must equal it. `--yes` never gives
+    ///    this consent.
     /// 4. Reads the chip again, the drive open read-write: a different
     ///    serial (a cartridge swapped while consent was asked) is refused.
     ///    Then erases: by default SHORT — one filemark at the beginning of the
@@ -203,11 +211,12 @@ pub enum CartridgeCommands {
         /// For a cartridge that leaves your hands.
         #[arg(long)]
         long: bool,
-        /// The label read from File 0 (or the chip serial), for an unattended erase.
+        /// The label read from the tape (or the chip serial), for an unattended erase.
         ///
-        /// The label read from the tape's File 0 (for a tape tapectl did not
-        /// write, its chip serial), for an unattended erase. It must equal
-        /// what the tape says; `--dry-run` prints it.
+        /// The volume's label read from the tape: the one File 0 names, or,
+        /// when File 0 is damaged, the one its seal names (for a tape tapectl
+        /// did not write, its chip serial), for an unattended erase. It must
+        /// equal what the tape says; `--dry-run` prints it.
         #[arg(long, value_name = "LABEL")]
         confirm_label: Option<String>,
     },

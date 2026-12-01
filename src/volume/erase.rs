@@ -25,11 +25,16 @@
 //!    volume is on are refused too. Every fact is gathered before any of
 //!    these refusals, so the facts are complete when they are shown.
 //!    `--dry-run` stops here.
-//! 3. **Consent** is the label just read from File 0, typed (for a tape
-//!    tapectl did not write, the chip serial): at a terminal, or as
+//! 3. **Consent** is the volume's label just read from the tape, typed:
+//!    File 0's, or (DI-8) when File 0 is damaged, the one its seal names
+//!    (for a tape tapectl did not write, the chip serial): at a terminal, or as
 //!    `--confirm-label`, which must equal it. `--yes` never gives it
 //!    ([`crate::cli::consent::confirm_typed`]). The prompt names whose
-//!    volume the tape holds ([`EraseReport::consent_action`]).
+//!    volume the tape holds ([`EraseReport::consent_action`]). Before it,
+//!    with the facts, a given-up volume's versions that no other copy
+//!    counts for now are named, and a tapectl tape whose volume the
+//!    catalog does not hold is said to be so, naming `catalog rebuild
+//!    --from-volume` (ADR-0012 item 316).
 //!
 //! The facts ([`EraseReport::lines`]) are shown once, through the caller's
 //! `show` ([`cartridge_erase_showing`]), before any refusal from step 2 on

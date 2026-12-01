@@ -588,6 +588,14 @@ Examples:
     /// newer one is refused). The catalog it replaces is kept beside it as
     /// `tapectl-replaced-<UTC stamp>.db`, and the output names it. Asks
     /// first (`--yes` answers); run `db fsck` after it.
+    ///
+    /// Refused, with nothing changed, while a tapectl command is running
+    /// against the catalog (a write, a verify, a stage, anything in contact
+    /// with a drive): it takes the locks every such session holds before it
+    /// asks, and holds them until the new catalog is in place, so nothing
+    /// goes on recording into the catalog it replaces. A tape written after
+    /// the backup was made is not in it: `catalog rebuild --from-volume`
+    /// puts each back from the tape.
     Import {
         /// The backup file to put in the catalog's place
         path: String,

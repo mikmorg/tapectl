@@ -3429,6 +3429,20 @@ tells you what you're trusting. `report verify-status` before the fact remains
 the right way to check coverage across the fleet, not just at the one volume
 you're about to retire.
 
+A `volume retire` can be taken back while the cartridge is not yet erased:
+
+```bash
+tapectl volume unretire L6-0001 --dry-run   # what would go back
+tapectl volume unretire L6-0001
+```
+
+The volume returns to the status it had before the retirement, and a cartridge
+the retirement moved to `pending_erase` returns to `in_use`, each with an audit
+row. It is refused, with nothing changed, for a volume whose cartridge was
+erased or marked erased, for one retired another way (`cartridge retire`, whose
+way back is `cartridge unretire`; `volume rewrite` and `volume compact-finish`),
+for one on a `retired_permanent` cartridge, and while a session holds the volume.
+
 ## Compaction
 
 When tapes become underutilized (snapshots superseded and marked reclaimable),
@@ -3700,14 +3714,22 @@ hands. In order, it:
    refused, naming the `cartridge mark-erased` (or `volume retire`) that records
    it; a given-up volume there is erased again and recorded, so that `volume
    init` has a real erase to rely on.
-2. **checks the catalog**, by File 0's uuid and by the chip serial. A volume
+2. **checks the catalog**, by File 0's uuid and by the chip serial (and, when
+   File 0 is damaged, by the label its seal names). A volume
    the catalog still holds is refused, naming `volume retire`: retiring is the
    only way to give a volume up, and the retire is where its last-copy floor
-   is enforced. `--dry-run` stops here and prints the label to confirm with.
-3. **asks for the label** it just read from File 0 to be typed (for a tape
-   tapectl did not write, its chip serial). The question names whose volume
+   is enforced. For a volume the catalog has given up, it lists each version
+   on the tape that no other copy counts for now (a copy quarantined, retired
+   or erased since the retirement no longer counts), or says in one line that
+   every version has another copy. For a tapectl tape whose volume the catalog
+   does not hold, it says so, and names `tapectl catalog rebuild --from-volume`:
+   after a `db import` of an older backup, that is this catalog's own newest
+   tape. `--dry-run` stops here and prints the label to confirm with.
+3. **asks for the volume's label** to be typed: the one File 0 names, or, when
+   File 0 is damaged, the one its seal names (for a tape tapectl did not write,
+   its chip serial). The question names whose volume
    the tape holds: this catalog's own given-up volume (with its status),
-   another catalog's, or none. Unattended, `--confirm-label`
+   one the catalog does not hold, or none. Unattended, `--confirm-label`
    gives it and must match. `--yes` never does. If the chip serial could not
    be read (the MAM read on the drive's `device_sg` failed), it refuses here
    instead: nothing else proves afterwards which cartridge was erased.
@@ -3932,7 +3954,11 @@ repair leaves the database exactly as it was.
 pass SQLite's integrity check, be a catalog of tapectl's, and be no newer than this
 binary. It runs even when the live catalog is missing or will not open, and it keeps the
 catalog it replaces, byte for byte with its journals, as `tapectl-replaced-<UTC>.db` beside
-the new one. It validates no foreign keys of its own, so run `db fsck` on what it brought
+the new one. It refuses, changing nothing, while a tapectl command is running against the
+catalog: it takes the locks every session holds (the staging admission lock, every drive's
+lock, every volume's and every stage set's) and keeps them until the new catalog is in
+place, so a write cannot go on recording into the catalog it replaces. Its last line names
+`catalog rebuild --from-volume`, for each tape written after the backup was made. It validates no foreign keys of its own, so run `db fsck` on what it brought
 in before you use it. `db fsck --repair` refuses a database that fails the integrity
 check (item 249): that one is replaced from a backup with `db import`, never repaired in
 place. A repair names each row it deletes.

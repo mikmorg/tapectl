@@ -99,6 +99,7 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`volume identify`](volume.md#tapectl-volume-identify) | Identify the loaded tape: print its File 0 and what this catalog makes of it |
 | &nbsp;&nbsp;[`volume move`](volume.md#tapectl-volume-move) | Move a volume to a location |
 | &nbsp;&nbsp;[`volume retire`](volume.md#tapectl-volume-retire) | Retire a volume (with impact analysis) |
+| &nbsp;&nbsp;[`volume unretire`](volume.md#tapectl-volume-unretire) | Return a retired volume to service: the inverse of `volume retire` |
 | &nbsp;&nbsp;[`volume read-slices`](volume.md#tapectl-volume-read-slices) | Read encrypted slices from a volume into staging (then use `volume write` to write them) |
 | &nbsp;&nbsp;[`volume compact-read`](volume.md#tapectl-volume-compact-read) | Read live encrypted slices from a volume to staging (compaction step 1) |
 | &nbsp;&nbsp;[`volume compact-write`](volume.md#tapectl-volume-compact-write) | Write compaction slices from staging to destination (compaction step 2) |
