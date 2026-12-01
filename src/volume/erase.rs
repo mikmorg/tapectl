@@ -786,6 +786,13 @@ fn cross_check(
             volumes.push(v);
         }
     }
+    if let Some(c) = &cartridge {
+        for v in mounted_on(conn, c.id)? {
+            if !volumes.iter().any(|known| known.id == v.id) {
+                volumes.push(v);
+            }
+        }
+    }
     // DI-8 (#613): a tapectl volume whose File 0 is damaged gave no uuid; the
     // label its seal names finds the volume instead, so a volume the catalog
     // has not given up is refused here as it is by the uuid of a whole File 0.
@@ -808,7 +815,7 @@ fn cross_check(
                 },
             )
             .optional()?;
-        if let Some(v) = row {
+        if let Some(v) = row.filter(|v| !volumes.iter().any(|known| known.id == v.id)) {
             if coverage::is_given_up(conn, v.id)? {
                 report.notes.push(format!(
                     "this catalog's {} volume \"{}\" wears the label the seal names; File 0 \
@@ -817,13 +824,6 @@ fn cross_check(
                     v.status, v.label
                 ));
             } else {
-                volumes.push(v);
-            }
-        }
-    }
-    if let Some(c) = &cartridge {
-        for v in mounted_on(conn, c.id)? {
-            if !volumes.iter().any(|known| known.id == v.id) {
                 volumes.push(v);
             }
         }
