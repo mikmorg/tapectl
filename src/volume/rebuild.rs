@@ -1014,6 +1014,9 @@ fn rebuild_contacted(
         format::SealVerdict::Unsealed(why) => Some(why.clone()),
         _ => None,
     };
+    // Said only of a tape the rebuild records unsealed: a sealed tape
+    // refuses a write by being one.
+    let seal_refuses_write = seal_refuses_write && unsealed_reason.is_some();
     let operator = opened.iter().find(|e| e.is_operator()).ok_or_else(|| {
         TapectlError::Other(
             "no operator envelope could be opened on this tape — \

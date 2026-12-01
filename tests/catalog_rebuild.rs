@@ -4609,6 +4609,10 @@ fn a_sound_file0_seal_pointer_is_read_as_it_always_was() {
     let report = rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
     assert_eq!(report.unsealed_reason, None);
     assert_eq!(report.seal_found_by_front_index, None);
+    assert!(
+        !report.seal_refuses_write,
+        "said only of a tape recorded unsealed"
+    );
     // And a tape with no seal at all stays unsealed by either plan.
     let mut vol = build_sealed_volume(true);
     drop_seal_marker(&mut vol);

@@ -3132,8 +3132,11 @@ that has no row for the label to record it as `sealed`.
 ```
 
 The rebuild reads the seal marker before it says a tape is sealed (ADR-0012,
-#458). The seal must read at File 0's `seal_marker` position, parse, name this
-volume, and bind the front index beside it. Without one the tape is an
+#458). The seal must read where the tape plans it, parse, name this volume, and
+bind the front index beside it. The planned position is File 0's `seal_marker`;
+where File 0 disagrees with the front index (file 3), the seal is also looked for
+where the front index plans it, and a seal found there is recorded with a warning
+that File 0 is damaged (`--json`: `seal_found_by_front_index`). Without one the tape is an
 interrupted or aborted write: its envelopes and front index are laid down before
 its slices, so the catalog can describe slices that were never written. The rows
 are recorded as the catalog records any aborted write (`initialized`, writes
@@ -3150,7 +3153,15 @@ volume; a seal that did not READ is the section above, and none of these):
   key.
 
 Do not `volume verify` it first: a verify records its failures against those
-positions, and `volume write` will not delete positions that hold results. A seal
+positions, and `volume write` will not delete positions that hold results.
+
+When a seal marker does read but does not seal the tape (it binds another front
+index, or names another volume), `volume write` refuses the tape: a seal that
+parses is never written over (ADR-0003). The warning says so and names what works
+instead: `tapectl volume verify <label>` reads the tape against its seal (it may
+be a sealed tape whose file 3 or File 0 is damaged), RESTORE.sh reads what it
+holds, and `tapectl volume retire <label>` then `tapectl cartridge erase` gives
+the cartridge up for reuse. `--json` carries `seal_refuses_write`. A seal
 marker that requires a feature this tapectl does not know is not "unsealed": the
 rebuild refuses it, by name, and the tape is read with a newer tapectl or its own
 RESTORE.sh. `--json` carries `seal_valid`, `unsealed_reason` and
