@@ -1323,7 +1323,9 @@ fn key_import_dry_run_inserts_nothing() {
     let keyfile = home.path().join("imported.pub");
     std::fs::write(
         &keyfile,
-        "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\n",
+        // A real age recipient (S-4, #613: import parses the key, so the
+        // fixture must be one; the age specification's example key).
+        "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n",
     )
     .unwrap();
 

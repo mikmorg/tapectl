@@ -166,6 +166,70 @@ fn key_row(home: &Path, tenant: &str, alias: &str) -> serde_json::Value {
         .clone()
 }
 
+/// S-4 (#613): a tenant key whose text starts `age1` but is not an age
+/// recipient is refused at import, by name, dry run and `--reactivate`
+/// included, and nothing is stored; tapectl's encrypt path could never have
+/// used it. A real recipient still imports (the control).
+#[test]
+fn import_refuses_a_key_that_is_not_an_age_recipient_by_name() {
+    let home = init_home_with_family();
+    let h = home.path();
+    let good = tapectl::crypto::keys::generate_keypair().public_key;
+    let mut chars: Vec<char> = good.chars().collect();
+    let last = chars.len() - 1;
+    chars[last] = if chars[last] == 'q' { 'p' } else { 'q' };
+    let one_changed: String = chars.into_iter().collect();
+    for (what, bad) in [
+        ("one character changed", one_changed.clone()),
+        ("too long", format!("age1{}", "q".repeat(65))),
+        ("only the prefix", "age1".to_string()),
+    ] {
+        let path = h.join("bad.pub");
+        std::fs::write(&path, format!("{bad}\n")).unwrap();
+        let path = path.to_str().unwrap();
+        for prefix in [&[][..], &["--dry-run"][..]] {
+            let mut args: Vec<&str> = prefix.to_vec();
+            args.extend([
+                "key", "import", "--tenant", "family", "--alias", "bad", path,
+            ]);
+            let err = refused(h, &args);
+            assert!(err.contains("not an age recipient"), "{what}: {err}");
+            assert!(
+                err.contains(&bad),
+                "{what}: the refusal names the key: {err}"
+            );
+            assert!(err.contains(path), "{what}: and its file: {err}");
+        }
+        let err = refused(
+            h,
+            &["key", "import", "--tenant", "family", "--reactivate", path],
+        );
+        assert!(err.contains("not an age recipient"), "{what}: {err}");
+    }
+    let json: serde_json::Value = serde_json::from_str(&stdout(&ok(
+        h,
+        &["--json", "key", "list", "--tenant", "family"],
+    )))
+    .unwrap();
+    assert!(
+        json.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["alias"] != "family-bad"),
+        "nothing was stored: {json}"
+    );
+
+    // The control: a real recipient imports.
+    let new_pub = fresh_pub_file(h, "new.pub");
+    ok(
+        h,
+        &[
+            "key", "import", "--tenant", "family", "--alias", "good", &new_pub,
+        ],
+    );
+    assert_eq!(key_row(h, "family", "family-good")["is_active"], true);
+}
+
 /// Re-importing a key that is already registered and active used to fail
 /// with `UNIQUE constraint failed: encryption_keys.fingerprint`. Now it says
 /// which key it already is, dry run included; and an alias that is taken by
