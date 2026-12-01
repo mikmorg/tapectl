@@ -4019,12 +4019,14 @@ pub fn snapshot_mark_reclaimable(
         }
     }
 
-    conn.execute(
+    // A-4 (#613): the change and its audit row in one transaction.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "UPDATE snapshots SET status = 'reclaimable' WHERE id = ?1",
         params![snap_id],
     )?;
     events::log_field_change(
-        conn,
+        &tx,
         "snapshot",
         snap_id,
         &format!("{unit_name}/v{version}"),
@@ -4034,6 +4036,7 @@ pub fn snapshot_mark_reclaimable(
         "reclaimable",
         Some(unit.tenant_id),
     )?;
+    tx.commit()?;
 
     if json_output {
         crate::render::print_json(
@@ -5174,7 +5177,9 @@ pub fn volume_import(
         }
         return Ok(());
     }
-    conn.execute(
+    // A-4 (#613): the row and its audit row in one transaction.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status, notes)
          VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6)",
         rusqlite::params![
@@ -5186,8 +5191,9 @@ pub fn volume_import(
             notes
         ],
     )?;
-    let vol_id = conn.last_insert_rowid();
-    crate::db::events::log_created(conn, "volume", vol_id, label, None)?;
+    let vol_id = tx.last_insert_rowid();
+    crate::db::events::log_created(&tx, "volume", vol_id, label, None)?;
+    tx.commit()?;
     if json_output {
         crate::render::print_json(
             &serde_json::json!({"id": vol_id, "label": label, "status": "imported"}),
@@ -7127,6 +7133,39 @@ mod tests {
             )
             .unwrap();
             assert_eq!(backend_name_of(&conn, "L6-IMP"), "lto-b");
+        }
+
+        /// A-4 (#613): the new volume row and its audit row are one
+        /// transaction. With the audit row refused, no volume is recorded.
+        #[test]
+        fn import_records_no_volume_when_its_audit_row_fails() {
+            let conn = crate::db::open_memory().unwrap();
+            let mut config = Config::default();
+            config.backends.lto.push(backend("lto-a", "/dev/null"));
+            let import = |conn: &Connection| {
+                volume_import(
+                    conn,
+                    &config,
+                    "L6-IMP",
+                    "LTO-6",
+                    Some("2500G"),
+                    None,
+                    None,
+                    false,
+                    false,
+                )
+            };
+            let volumes = |conn: &Connection| -> i64 {
+                conn.query_row("SELECT COUNT(*) FROM volumes", [], |r| r.get(0))
+                    .unwrap()
+            };
+            super::audit_row_with_its_change::refuse_audit_rows(&conn);
+            let err = import(&conn).expect_err("the audit row is refused");
+            assert!(err.to_string().contains("cannot be written"), "{err}");
+            assert_eq!(volumes(&conn), 0, "the volume row is rolled back");
+            super::audit_row_with_its_change::allow_audit_rows(&conn);
+            import(&conn).expect("the control: both are written");
+            assert_eq!(volumes(&conn), 1);
         }
 
         /// No flag, one drive: unchanged from before #151.
@@ -9805,6 +9844,51 @@ mod tests {
             crate::volume::write::compact_finish(&conn, &Config::default(), "L6-A", true).unwrap();
             assert_eq!(status_of(&conn, "volumes", a), "retired");
             assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
+        }
+    }
+
+    /// A-4 (#613): a change and its audit row are one transaction. With
+    /// the audit row refused (a trigger in the test catalog), the change is
+    /// rolled back; without the trigger, the same call commits both.
+    mod audit_row_with_its_change {
+        use super::*;
+
+        pub(in crate::cli::operations) fn refuse_audit_rows(conn: &Connection) {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER refuse_the_audit_row BEFORE INSERT ON main.events
+                 BEGIN SELECT RAISE(ABORT, 'the audit row cannot be written'); END;",
+            )
+            .unwrap();
+        }
+
+        pub(in crate::cli::operations) fn allow_audit_rows(conn: &Connection) {
+            conn.execute_batch("DROP TRIGGER temp.refuse_the_audit_row")
+                .unwrap();
+        }
+
+        fn snapshot_status(conn: &Connection) -> String {
+            conn.query_row("SELECT status FROM snapshots", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        #[test]
+        fn mark_reclaimable_is_rolled_back_when_its_audit_row_fails() {
+            let (conn, _) =
+                super::volume_retire_consent::setup_volume_with_one_unit("L6-REC", true);
+            let mark = |conn: &Connection| {
+                snapshot_mark_reclaimable(conn, &Config::default(), "unitA", 1, true, false, false)
+            };
+            refuse_audit_rows(&conn);
+            let err = mark(&conn).expect_err("the audit row is refused");
+            assert!(err.to_string().contains("cannot be written"), "{err}");
+            assert_eq!(
+                snapshot_status(&conn),
+                "current",
+                "the change is rolled back"
+            );
+            allow_audit_rows(&conn);
+            mark(&conn).expect("the control: both are written");
+            assert_eq!(snapshot_status(&conn), "reclaimable");
         }
     }
 
