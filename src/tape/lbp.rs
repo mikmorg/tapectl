@@ -218,7 +218,18 @@ impl ProtectionPage {
                 page[1]
             ));
         }
-        let declared = u16::from_be_bytes([page[2], page[3]]) as usize + 4;
+        // DI-12 (#613): the page's own length must cover the bytes read from
+        // it (the method, its length and the flags, bytes 4 to 6) and the
+        // 8 a MODE SELECT sends back; a shorter one is refused here, never
+        // kept and indexed past its end.
+        let page_length = u16::from_be_bytes([page[2], page[3]]);
+        let declared = usize::from(page_length) + 4;
+        if declared < 8 {
+            return Err(format!(
+                "the page length is {page_length}, so the page is {declared} bytes; a Control \
+                 Data Protection page is at least 8 (page length 4 or more)"
+            ));
+        }
         let len = declared.min(page.len());
         Ok(Self {
             bytes: page[..len].to_vec(),
@@ -1143,6 +1154,29 @@ mod tests {
         );
         assert!(ProtectionPage::from_mode_sense10(&mode_sense10(&HP_PAGE[..6], false)).is_err());
         assert!(ProtectionPage::from_mode_sense10(&[0; 4]).is_err());
+    }
+
+    /// DI-12 (#613): a page whose own length says it holds fewer than the
+    /// bytes the method, its length and the flags sit in is refused by name,
+    /// never kept and indexed past its end.
+    #[test]
+    fn a_page_whose_length_says_under_the_flags_byte_is_refused_by_name() {
+        for declared in 0u8..4 {
+            let mut short = HP_PAGE;
+            short[3] = declared;
+            let parsed = std::panic::catch_unwind(|| {
+                ProtectionPage::from_page_bytes(&short).map(|p| (p.method(), p.flags()))
+            });
+            let err = parsed
+                .unwrap_or_else(|_| panic!("page length {declared}: the parser panicked"))
+                .expect_err("a page too short to hold its flags is refused");
+            assert!(err.contains("page length"), "{err}");
+            assert!(err.contains(&format!("{declared}")), "{err}");
+            let via_sense = ProtectionPage::from_mode_sense10(&mode_sense10(&short, false));
+            assert!(via_sense.is_err(), "page length {declared}");
+        }
+        // The control: the HP's own page (length 4, 8 bytes) still reads.
+        assert!(ProtectionPage::from_page_bytes(&HP_PAGE).is_ok());
     }
 
     #[test]
