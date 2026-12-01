@@ -1301,7 +1301,7 @@ _a="$(sha256sum "$_kb" | cut -d' ' -f1)"; _b="$(sha256sum "$INSTALL_BIN" | cut -
 [ "$_a" = "$_b" ] || die "the kit's tapectl-$NEW_VER ($_a) is not the installed binary ($_b)"
 grep -F "$_a" "$KIT_OUT/COVER.txt" >/dev/null || die "$KIT_OUT/COVER.txt does not name tapectl-$NEW_VER's sha256 $_a"
 ok "the kit's tapectl-$NEW_VER is the installed binary, and COVER.txt names its sha256"
-note "Yours now: print $KIT_OUT/COVER.txt, put the new catalog.db.age and tapectl-$NEW_VER on the media in each envelope, and destroy the sheets they replace."
+note "Yours now: print $KIT_OUT/COVER.txt, put the new catalog.db.age, RESTORE.sh and tapectl-$NEW_VER on the media in each envelope, and destroy the sheets they replace."
 }
 
 # ---------------------------------------------------------------- upgrade 11
@@ -1968,7 +1968,7 @@ fi
 hdr 9 "The Heir Kit"
 skip_if || {
 explain <<'EOF'
-`key escrow-kit` writes four files: COVER.txt (the escrow key in retypable Bech32 plus instructions — the decades-scale artifact, readable with cat), escrow-kit.html (the same with a QR, for printing from a browser) and catalog.db.age (the whole catalog encrypted to the escrow key), and from 1.5.0 a fourth, tapectl-<version> (a copy of the installed binary, whose size and sha256 COVER.txt prints). Yours to do afterwards: PRINT COVER.txt, put the handwritten escrow SECRET from step 7 in the same envelope (the kit prints only the public key; without the secret it opens nothing), seal it tamper-evident, and keep copies in at least two independent failure domains. Generate it now, before any data — `audit` will remind you (escrow_kit_stale, a warning) after every write, which is the cue to regenerate with the real catalog.
+`key escrow-kit` writes five files: COVER.txt (the escrow key in retypable Bech32 plus instructions — the decades-scale artifact, readable with cat), escrow-kit.html (the same with a QR, for printing from a browser) catalog.db.age (the whole catalog encrypted to the escrow key) and, from 2.1.0, RESTORE.sh (the restore script this release writes to every tape; it reads every older Layout 3 tape too, so it stands in when a tape's own script does not read), and from 1.5.0 a fifth, tapectl-<version> (a copy of the installed binary, whose size and sha256 COVER.txt prints). Yours to do afterwards: PRINT COVER.txt, put the handwritten escrow SECRET from step 7 in the same envelope (the kit prints only the public key; without the secret it opens nothing), seal it tamper-evident, and keep copies in at least two independent failure domains. Generate it now, before any data — `audit` will remind you (escrow_kit_stale, a warning) after every write, which is the cue to regenerate with the real catalog.
 EOF
 ask KIT_OUT "kit output directory" "${KIT_OUT:-$HOME/heir-kit}"
 if [ -f "$KIT_OUT/COVER.txt" ] && ! confirm "A kit already exists in $KIT_OUT — regenerate?"; then ok "keeping the existing kit"; else
