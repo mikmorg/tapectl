@@ -283,6 +283,15 @@ impl EraseReport {
                 v.label, v.status, v.condition, v.matched_by
             ));
         }
+        if self.catalog_lacks_the_volume() && self.sealed.is_some() {
+            out.push(format!(
+                "  catalog:      the catalog does not hold this volume. If it is this \
+                 catalog's own (written after the backup a `db import` put back, or recorded \
+                 in a catalog that was lost), `tapectl catalog rebuild --from-volume --device \
+                 {} --key <KEY>` puts it back from the tape: erase it only if it is not",
+                self.device
+            ));
+        }
         for n in &self.notes {
             out.push(format!("  note: {n}"));
         }
@@ -298,9 +307,29 @@ impl EraseReport {
         )
     }
 
+    /// Whether the tape is a tapectl volume this catalog does not hold
+    /// (ADR-0012 item 316): it is named (File 0's label, or its seal's), and
+    /// no volume of the catalog was found by File 0's uuid or by its seal's
+    /// label, where there is a uuid or a seal to find it by. Not "another
+    /// catalog's volume": after a `db import` of an older backup it is this
+    /// catalog's own newest tape, which `catalog rebuild --from-volume` puts
+    /// back.
+    fn catalog_lacks_the_volume(&self) -> bool {
+        let identified = self.file0.as_ref().and_then(|f| f.uuid.as_ref()).is_some()
+            || self.sealed.is_some();
+        self.medium == MediumKind::Tapectl
+            && self.label().is_some()
+            && identified
+            && !self.notes.iter().any(|n| n.contains(WEARS_THE_SEALS_LABEL))
+            && !self
+                .catalog_volumes
+                .iter()
+                .any(|v| v.matched_by == "uuid" || v.matched_by == "seal label")
+    }
+
     /// What consent is asked for, naming whose volume the tape holds as the
-    /// facts say (ADR-0012 item 216): `short ERASE the tape in <device>
-    /// (UPG-1, another catalog's volume)`.
+    /// facts say (ADR-0012 items 216 and 316): `short ERASE the tape in
+    /// <device> (UPG-1, the catalog does not hold this volume)`.
     pub fn consent_action(&self) -> String {
         format!(
             "{} ERASE the tape in {} ({})",
@@ -324,10 +353,9 @@ impl EraseReport {
     }
 
     /// Whose volume the tape holds: this catalog's (found by File 0's uuid,
-    /// with its status), another catalog's (a uuid this catalog does not
-    /// know), or what the medium is when it holds no volume at all.
+    /// with its status), one the catalog does not hold (a uuid or a seal it
+    /// does not know), or what the medium is when it holds no volume at all.
     fn whose(&self) -> String {
-        let file0 = self.file0.as_ref();
         let label = self.label();
         match (self.medium, label) {
             (MediumKind::Tapectl, Some(label)) => {
@@ -339,8 +367,8 @@ impl EraseReport {
                         "{label}, this catalog's {} volume \"{}\"",
                         v.status, v.label
                     ),
-                    None if file0.and_then(|f| f.uuid.as_ref()).is_some() => {
-                        format!("{label}, another catalog's volume")
+                    None if self.catalog_lacks_the_volume() => {
+                        format!("{label}, the catalog does not hold this volume")
                     }
                     None => format!("{label}, {}", self.medium.describe()),
                 }
@@ -695,6 +723,11 @@ fn seal_by_front_index(store: &mut dyn Store) -> Option<(u32, format::ParsedSeal
         .then_some((position, seal))
 }
 
+/// The words of the note that says a given-up volume of this catalog wears
+/// the label a damaged File 0's seal names: the catalog may then hold the
+/// tape's volume, and is not said not to ([`EraseReport::catalog_lacks_the_volume`]).
+const WEARS_THE_SEALS_LABEL: &str = "wears the label the seal names";
+
 /// What step 2 found, with the session locks it holds.
 struct CrossChecked {
     cartridge: Option<binding::CartridgeRow>,
@@ -796,8 +829,9 @@ fn cross_check(
     // DI-8 (#613): a tapectl volume whose File 0 is damaged gave no uuid; the
     // label its seal names finds the volume instead, so a volume the catalog
     // has not given up is refused here as it is by the uuid of a whole File 0.
-    // A label is not an identity (another catalog's volume may wear it), so a
-    // given-up volume found only by it is said, and not recorded erased.
+    // A label is not an identity (a volume this catalog does not hold may
+    // wear it), so a given-up volume found only by it is said, and not
+    // recorded erased.
     if let (None, Some(seal)) = (&file0_uuid, &report.sealed) {
         let row = conn
             .query_row(
@@ -818,9 +852,9 @@ fn cross_check(
         if let Some(v) = row.filter(|v| !volumes.iter().any(|known| known.id == v.id)) {
             if coverage::is_given_up(conn, v.id)? {
                 report.notes.push(format!(
-                    "this catalog's {} volume \"{}\" wears the label the seal names; File 0 \
-                     gives no uuid to show it is the volume on this tape, so the erase does not \
-                     record it erased",
+                    "this catalog's {} volume \"{}\" {WEARS_THE_SEALS_LABEL}; File 0 gives no \
+                     uuid to show it is the volume on this tape, so the erase does not record it \
+                     erased",
                     v.status, v.label
                 ));
             } else {
@@ -1075,6 +1109,28 @@ fn erase_in_contact(
             return Err(e);
         }
     };
+    // What the erase would cost (ADR-0012 item 316): every volume found is
+    // given up by now, so none counts as a copy; each version on the tape
+    // that no OTHER copy counts for today is lost with it. Asked of a tape
+    // with something on it, and shown with the facts, before the typed label.
+    if !matches!(report.medium, MediumKind::Blank | MediumKind::Empty)
+        && !checked.volumes.is_empty()
+    {
+        let mut lost = Vec::new();
+        for v in &checked.volumes {
+            for c in coverage::versions_with_no_other_copy(conn, v.id)? {
+                lost.push(format!(
+                    "unit \"{}\" v{} (volume {}) has no other copy that counts now: erasing \
+                     this tape loses it",
+                    c.unit_name, c.version, v.label
+                ));
+            }
+        }
+        if lost.is_empty() {
+            lost.push("every version on this tape has another copy that counts now".to_string());
+        }
+        report.notes.extend(lost);
+    }
     // Without the chip serial nothing proves afterwards that the cartridge
     // erased is the one identified, and nothing records it by serial (item
     // 51), so no erase runs. A dry run still reports what the tape is, with
@@ -2540,10 +2596,10 @@ mod tests {
         assert_eq!(shown.len(), 1, "{shown:?}");
     }
 
-    /// ADR-0012 item 216: the consent names whose volume the tape holds, as
-    /// the facts say — another catalog's (a uuid this catalog does not
-    /// know), this catalog's own (given up, with its status), or no volume
-    /// at all.
+    /// ADR-0012 items 216 and 316: the consent names whose volume the tape
+    /// holds, as the facts say — one the catalog does not hold (a uuid this
+    /// catalog does not know), this catalog's own (given up, with its
+    /// status), or no volume at all.
     #[test]
     fn the_consent_names_whose_volume_the_tape_holds() {
         let consent = |conn: &Connection, fake: &FakeTape| {
@@ -2561,7 +2617,8 @@ mod tests {
         let err = consent(&conn, &sealed_tape("UPG-1"));
         assert!(
             err.starts_with(&format!(
-                "short ERASE the tape in {DEVICE} (UPG-1, another catalog's volume) refused"
+                "short ERASE the tape in {DEVICE} (UPG-1, the catalog does not hold this volume) \
+                 refused"
             )),
             "{err}"
         );
@@ -3105,6 +3162,194 @@ mod tests {
                 assert_eq!(fake.state().files, before);
                 assert!(writes(&fake).is_empty());
             }
+        }
+    }
+
+    // ---- Item 316 (DP-2, DP-3; #613): what the erase would cost, and a
+    // sealed tape the catalog does not hold.
+
+    /// One version `version` of unit `unit` (made on first use), written
+    /// whole to each of `volumes`.
+    fn add_version_on(conn: &Connection, unit: &str, version: i64, volumes: &[i64]) {
+        conn.execute(
+            "INSERT OR IGNORE INTO tenants (name, is_operator, status) VALUES ('t', 0, 'active')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
+             VALUES (?1, ?1, (SELECT id FROM tenants WHERE name = 't'), 'mtime_size', 1,
+                     'active')",
+            params![unit],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+             VALUES ((SELECT id FROM units WHERE name = ?1), ?2, 'full', 'current', '/src')",
+            params![unit, version],
+        )
+        .unwrap();
+        let snap = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO stage_sets (snapshot_id, status, slice_size) VALUES (?1, 'cleaned', 524288)",
+            params![snap],
+        )
+        .unwrap();
+        let set = conn.last_insert_rowid();
+        for v in volumes {
+            conn.execute(
+                "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 VALUES (?1, ?2, ?3, 'completed')",
+                params![set, snap, v],
+            )
+            .unwrap();
+        }
+    }
+
+    /// The facts the erase showed before it asked for the typed label: the
+    /// one block, from a run that reached the consent and was refused there
+    /// (no label given, stdin not a terminal).
+    fn shown_before_the_label(conn: &Connection, fake: &FakeTape) -> Vec<String> {
+        let (r, shown) = run_showing(
+            conn,
+            fake,
+            opts(EraseMode::Short, None, false),
+            &[Some(SERIAL)],
+            None,
+        );
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("non-interactive session"), "{err}");
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        shown.into_iter().next().unwrap()
+    }
+
+    /// Item 316's first bullet (DP-2): a given-up volume whose other copy
+    /// was quarantined AFTER the retirement. The erase names, before the
+    /// typed label, each version on the tape with no other copy that counts
+    /// now, and so does the dry run's report; the tape is untouched.
+    #[test]
+    fn the_erase_of_a_given_up_volume_names_each_version_with_no_other_copy_now() {
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge(&conn, "L6-0001", SERIAL, "pending_erase");
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        let other = add_volume(&conn, "L6-0002", "other-uuid", "sealed");
+        add_version_on(&conn, "photos", 1, &[v, other]);
+        add_version_on(&conn, "docs", 3, &[v, other]);
+        // After the retirement, the other copy of photos v1 is found bad.
+        conn.execute(
+            "UPDATE volumes SET observed_condition = 'quarantined' WHERE id = ?1",
+            params![other],
+        )
+        .unwrap();
+        add_volume(&conn, "L6-0003", "third-uuid", "sealed");
+        let third: i64 = conn
+            .query_row("SELECT id FROM volumes WHERE label = 'L6-0003'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+             SELECT ss.id, ss.snapshot_id, ?1, 'completed' FROM stage_sets ss
+              JOIN snapshots s ON s.id = ss.snapshot_id
+              JOIN units u ON u.id = s.unit_id WHERE u.name = 'docs'",
+            params![third],
+        )
+        .unwrap();
+        let fake = sealed_tape("L6-0001");
+        let before = fake.state().files.clone();
+
+        let shown = shown_before_the_label(&conn, &fake);
+        let text = shown.join("\n");
+        assert!(
+            shown
+                .iter()
+                .any(|l| l.contains("unit \"photos\" v1") && l.contains("no other copy")),
+            "{text}"
+        );
+        assert!(
+            !text.contains("unit \"docs\""),
+            "docs v3 still has a copy that counts (L6-0003): {text}"
+        );
+        let report = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, None, true),
+            &[Some(SERIAL)],
+        )
+        .expect("a dry run");
+        assert!(
+            report
+                .lines()
+                .iter()
+                .any(|l| l.contains("unit \"photos\" v1")),
+            "{:?}",
+            report.lines()
+        );
+        assert_eq!(fake.state().files, before);
+        assert!(writes(&fake).is_empty());
+    }
+
+    /// Item 316's first bullet, the control: every version on the tape has
+    /// another copy that counts now, and one line says so.
+    #[test]
+    fn the_erase_says_in_one_line_when_every_version_has_another_copy() {
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge(&conn, "L6-0001", SERIAL, "pending_erase");
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        let other = add_volume(&conn, "L6-0002", "other-uuid", "sealed");
+        add_version_on(&conn, "photos", 1, &[v, other]);
+        let shown = shown_before_the_label(&conn, &sealed_tape("L6-0001"));
+        let text = shown.join("\n");
+        let said: Vec<&String> = shown
+            .iter()
+            .filter(|l| l.contains("has another copy that counts"))
+            .collect();
+        assert_eq!(said.len(), 1, "{text}");
+        assert!(!text.contains("no other copy"), "{text}");
+    }
+
+    /// Item 316's second bullet (DP-3): a sealed tape whose volume the
+    /// catalog does not hold is not called "another catalog's volume" (after
+    /// a `db import` of an older backup it is this catalog's own newest
+    /// tape): the facts and the consent say "the catalog does not hold this
+    /// volume", and the facts name `catalog rebuild --from-volume`.
+    #[test]
+    fn a_sealed_tape_the_catalog_does_not_hold_names_catalog_rebuild() {
+        for (what, fake) in [
+            ("whole File 0", sealed_tape("UPG-1")),
+            ("damaged File 0", damaged_file0_tape("UPG-1")),
+        ] {
+            let conn = crate::db::open_memory().unwrap();
+            let shown = shown_before_the_label(&conn, &fake);
+            let text = shown.join("\n");
+            assert!(
+                text.contains("the catalog does not hold this volume"),
+                "{what}: {text}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "tapectl catalog rebuild --from-volume --device {DEVICE}"
+                )),
+                "{what}: {text}"
+            );
+            assert!(!text.contains("another catalog"), "{what}: {text}");
+            let err = run(
+                &conn,
+                &fake,
+                opts(EraseMode::Short, None, false),
+                &[Some(SERIAL)],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.starts_with(&format!(
+                    "short ERASE the tape in {DEVICE} (UPG-1, the catalog does not hold this \
+                     volume) refused"
+                )),
+                "{what}: {err}"
+            );
         }
     }
 }

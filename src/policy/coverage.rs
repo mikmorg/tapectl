@@ -2565,6 +2565,61 @@ pub fn versions_at_stake(
     Ok(rows)
 }
 
+/// One version a tape holds that no other volume holds a copy of now
+/// ([`versions_with_no_other_copy`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionWithNoOtherCopy {
+    pub unit_name: String,
+    /// `snapshots.version` of the version's snapshot.
+    pub version: i64,
+}
+
+/// The versions on `volume_id` that no other copy counts for now: what
+/// erasing that volume's tape loses (ADR-0012 item 316, `cartridge erase` of
+/// a given-up volume).
+///
+/// A version is on the volume when the volume carries a write of it that
+/// reached the tape ([`write_reaches_tape`]). It is listed when it is in
+/// service (neither `reclaimable` nor `purged`: item 315's reading, as in
+/// [`has_a_copy_of_a_version_in_service`]) and [`copy_count_expr`], asked of
+/// that one version with the volume excluded, is zero. The count is today's:
+/// a copy elsewhere quarantined, retired or erased since the volume was given
+/// up no longer counts.
+///
+/// Not [`versions_at_stake`], which asks what giving a volume up REMOVES and
+/// so returns nothing for a volume already given up (its condition 3).
+pub fn versions_with_no_other_copy(
+    conn: &Connection,
+    volume_id: i64,
+) -> crate::error::Result<Vec<VersionWithNoOtherCopy>> {
+    let copies = copy_count_expr(&CoverageQuery {
+        scope: CoverageScope::Snapshot { id_expr: "s.id" },
+        exclude_volume: Some("?1"),
+    });
+    let sql = format!(
+        "SELECT DISTINCT u.name, s.version
+         FROM snapshots s
+         JOIN units u ON u.id = s.unit_id
+         JOIN stage_sets ss ON ss.snapshot_id = s.id
+         JOIN writes w ON w.stage_set_id = ss.id
+         WHERE w.volume_id = ?1 AND {reaches}
+           AND s.status NOT IN ('reclaimable', 'purged')
+           AND {copies} = 0
+         ORDER BY u.name, s.version",
+        reaches = write_reaches_tape("w"),
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params![volume_id], |row| {
+            Ok(VersionWithNoOtherCopy {
+                unit_name: row.get(0)?,
+                version: row.get(1)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 // ── What a `volume rewrite` asks of the catalog (ADR-0012 2026-10-19 item 106) ──
 
 /// A SQL boolean: the slice `slice_expr` (a `stage_slices` id) has a
