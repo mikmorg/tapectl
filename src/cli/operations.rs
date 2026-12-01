@@ -710,6 +710,317 @@ pub fn volume_retire(
     Ok(())
 }
 
+/// How `volume retire` gave a volume up, read back from what it recorded,
+/// and what [`volume_unretire`] puts back ([`plan_volume_return`]).
+struct VolumeReturn {
+    /// The status the volume had before the retirement, to write back.
+    status_before: String,
+    /// The cartridge the retirement moved `in_use` -> `pending_erase`
+    /// (`free_cartridge_if_last_live`), to move back: its id and barcode.
+    cartridge_back: Option<(i64, String)>,
+}
+
+/// Read what `volume retire` recorded of `vol_id`'s retirement and decide
+/// whether [`volume_unretire`] may undo it, or refuse, naming why. Read
+/// again inside the transaction that writes the change.
+fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<VolumeReturn> {
+    let status: String = conn.query_row(
+        "SELECT status FROM volumes WHERE id = ?1",
+        params![vol_id],
+        |r| r.get(0),
+    )?;
+    match status.as_str() {
+        "retired" => {}
+        "erased" => {
+            return Err(TapectlError::Other(format!(
+                "volume \"{label}\" is erased: its cartridge was erased or marked erased, and \
+                 the bytes are gone. Nothing returns it to service. Nothing was changed."
+            )))
+        }
+        other => {
+            return Err(TapectlError::Other(format!(
+                "volume \"{label}\" is not retired (status: {other}): there is no retirement \
+                 to take back. Nothing was changed."
+            )))
+        }
+    }
+
+    // The event that moved it INTO retired: the newest status change to
+    // `retired` from anything else. A `retired -> retired` row is a later
+    // retirement of a volume already retired (`volume retire` accepts any
+    // status; `cartridge retire` logs every volume on its cartridge), which
+    // records no status to return to.
+    let retirement: Option<(i64, String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT id, action, old_value, details FROM events
+             WHERE entity_type = 'volume' AND entity_id = ?1
+               AND field = 'status' AND new_value = 'retired'
+               AND (old_value IS NULL OR old_value <> 'retired')
+             ORDER BY id DESC LIMIT 1",
+            params![vol_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((event_id, action, before, details)) = retirement else {
+        return Err(TapectlError::Other(format!(
+            "volume \"{label}\" is retired, but the catalog has no record of how: no event \
+             moved it to retired (a catalog rebuilt from tape keeps no history). `volume \
+             unretire` takes back only a `volume retire`, from what that recorded. Nothing \
+             was changed."
+        )));
+    };
+    let by = match (action.as_str(), details.as_deref()) {
+        ("retired", None) => None,
+        ("retired", Some(d)) if d.contains("\"by\":\"volume rewrite\"") => Some(
+            "`volume rewrite`, which retired it once its copy was written to the new \
+             volume"
+                .to_string(),
+        ),
+        ("retired", Some(d)) if d.contains("was retired permanently") => Some(
+            "`cartridge retire`, with its cartridge; `tapectl cartridge unretire <barcode>` is \
+             that one's way back"
+                .to_string(),
+        ),
+        ("compact_finish", _) => Some(
+            "`volume compact-finish`, which retired it once its slices were written to \
+             another volume"
+                .to_string(),
+        ),
+        (other, _) => Some(format!("a `{other}` event, not `volume retire`")),
+    };
+    if let Some(by) = by {
+        return Err(TapectlError::Other(format!(
+            "volume \"{label}\" was retired by {by}. `volume unretire` takes back only a \
+             `volume retire`. Nothing was changed."
+        )));
+    }
+    let status_before = match before.as_deref() {
+        Some(s @ ("initialized" | "active" | "sealed")) => s.to_string(),
+        other => {
+            return Err(TapectlError::Other(format!(
+                "volume \"{label}\" was {} when `volume retire` gave it up, which is no \
+                 status to return to. Nothing was changed.",
+                other.unwrap_or("(no status recorded)")
+            )))
+        }
+    };
+
+    // Its cartridge: not erased or marked erased since, and not retired
+    // permanently. An erase or a mark-erased closes the mount and records an
+    // `erased` event on the cartridge.
+    let mounts: Vec<(i64, String, String, bool)> = {
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.barcode, c.status, cv.unmounted_at IS NULL
+             FROM cartridge_volumes cv JOIN cartridges c ON c.id = cv.cartridge_id
+             WHERE cv.volume_id = ?1 ORDER BY cv.id",
+        )?;
+        let rows = stmt
+            .query_map(params![vol_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    let open = mounts.iter().find(|m| m.3);
+    if open.is_none() {
+        if let Some((_, barcode, _, _)) = mounts.last() {
+            return Err(TapectlError::Other(format!(
+                "volume \"{label}\" is no longer on cartridge {barcode}: its mount was closed \
+                 (the cartridge was erased or marked erased, or bound to another volume), so \
+                 the bytes are not there to return to service. Nothing was changed."
+            )));
+        }
+    }
+    let mut cartridge_back = None;
+    if let Some((cartridge_id, barcode, cartridge_status, _)) = open {
+        let erased_since: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events
+                            WHERE entity_type = 'cartridge' AND entity_id = ?1
+                              AND action = 'erased' AND id > ?2)",
+            params![cartridge_id, event_id],
+            |r| r.get(0),
+        )?;
+        if erased_since || cartridge_status == "available" {
+            return Err(TapectlError::Other(format!(
+                "cartridge {barcode}, which volume \"{label}\" is on, was erased or marked \
+                 erased since the retirement, so the bytes are not there to return to \
+                 service. Nothing was changed."
+            )));
+        }
+        if cartridge_status == "retired_permanent" {
+            return Err(TapectlError::Other(format!(
+                "cartridge {barcode}, which volume \"{label}\" is on, is retired_permanent: \
+                 its medium is declared unfit, and a volume on it does not return to service \
+                 while it is. `tapectl cartridge unretire {barcode}` is the cartridge's way \
+                 back. Nothing was changed."
+            )));
+        }
+        // The retirement freed the cartridge (it was the last live volume on
+        // it): the cartridge's own status change, at or after the
+        // retirement's, is undone with it. A volume in service is never on a
+        // `pending_erase` cartridge the retirement made so.
+        if cartridge_status == "pending_erase" {
+            let freed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events
+                                WHERE entity_type = 'cartridge' AND entity_id = ?1
+                                  AND field = 'status' AND old_value = 'in_use'
+                                  AND new_value = 'pending_erase' AND id > ?2)",
+                params![cartridge_id, event_id],
+                |r| r.get(0),
+            )?;
+            if freed {
+                cartridge_back = Some((*cartridge_id, barcode.clone()));
+            }
+        }
+    }
+    Ok(VolumeReturn {
+        status_before,
+        cartridge_back,
+    })
+}
+
+/// Return a volume `volume retire` gave up to service: `volume unretire`,
+/// `volume retire`'s inverse while the volume's cartridge is not yet erased
+/// (ADR-0012 items 316 and 326).
+///
+/// What `volume retire` records is all this reads ([`plan_volume_return`]):
+/// the volume's move to `retired` (an `events` row, action `retired`, field
+/// `status`, the status before as `old_value`, no details) and, when the
+/// volume was the last live one on its cartridge, the cartridge's move
+/// `in_use` -> `pending_erase` (a row of its own,
+/// [`free_cartridge_if_last_live`]). Both are put back, each with its own
+/// audit row (`unretired` for the volume, `updated` for the cartridge), in
+/// one IMMEDIATE transaction that reads the plan again inside it and whose
+/// UPDATEs restate the statuses they change from.
+///
+/// Refused, with nothing changed: a volume that is not `retired` (an
+/// `erased` one: its cartridge was erased or marked erased); one retired by
+/// another path (`cartridge retire`, whose way back is `cartridge
+/// unretire`; `volume rewrite` and `volume compact-finish`, which retire a
+/// source once its data is on another volume; or no recorded retirement at
+/// all, as in a catalog rebuilt from tape); a status before the retirement
+/// that is no status to return to; a cartridge erased or marked erased
+/// since (the mount closed, an `erased` event after the retirement, or the
+/// cartridge `available`); a `retired_permanent` cartridge.
+///
+/// It takes the retire family's lock
+/// ([`crate::staging::lock::acquire_volume_to_change`]) before it reads
+/// anything, as `volume retire` does; a dry run takes none. No floor and no prompt: returning a volume to
+/// service removes no copy (ADR-0008 Tier 1, as `cartridge unretire`).
+pub fn volume_unretire(
+    conn: &Connection,
+    label: &str,
+    dry_run: bool,
+    json_output: bool,
+) -> Result<()> {
+    let vol_id: i64 = conn
+        .query_row(
+            "SELECT id FROM volumes WHERE label = ?1",
+            params![label],
+            |row| row.get(0),
+        )
+        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+    let _volume_lock = if dry_run {
+        None
+    } else {
+        Some(crate::staging::lock::acquire_volume_to_change(
+            conn,
+            vol_id,
+            label,
+            &format!("unretire volume \"{label}\""),
+        )?)
+    };
+
+    let plan = plan_volume_return(conn, vol_id, label)?;
+    if dry_run {
+        if json_output {
+            crate::render::print_json(&serde_json::json!({
+                "volume": label,
+                "status": "retired",
+                "restored_status": plan.status_before,
+                "cartridge_back_in_use": plan.cartridge_back.as_ref().map(|(_, b)| b),
+                "dry_run": true,
+            }));
+        } else {
+            println!(
+                "  would return volume \"{label}\" to service: retired -> {}",
+                plan.status_before
+            );
+            if let Some((_, barcode)) = &plan.cartridge_back {
+                println!("  would return cartridge {barcode}: pending_erase -> in_use");
+            }
+            println!("\n  DRY RUN — no changes made.");
+        }
+        return Ok(());
+    }
+
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    let plan = plan_volume_return(&tx, vol_id, label)?;
+    let changed = tx.execute(
+        "UPDATE volumes SET status = ?2 WHERE id = ?1 AND status = 'retired'",
+        params![vol_id, plan.status_before],
+    )?;
+    if changed != 1 {
+        return Err(TapectlError::Other(format!(
+            "volume \"{label}\" changed while it was being returned to service. Nothing was \
+             changed."
+        )));
+    }
+    events::log_field_change(
+        &tx,
+        "volume",
+        vol_id,
+        label,
+        "unretired",
+        "status",
+        Some("retired"),
+        &plan.status_before,
+        None,
+    )?;
+    if let Some((cartridge_id, barcode)) = &plan.cartridge_back {
+        let changed = tx.execute(
+            "UPDATE cartridges SET status = 'in_use' WHERE id = ?1 AND status = 'pending_erase'",
+            params![cartridge_id],
+        )?;
+        if changed != 1 {
+            return Err(TapectlError::Other(format!(
+                "cartridge {barcode} changed while volume \"{label}\" was being returned to \
+                 service. Nothing was changed."
+            )));
+        }
+        events::log_field_change(
+            &tx,
+            "cartridge",
+            *cartridge_id,
+            barcode,
+            "updated",
+            "status",
+            Some("pending_erase"),
+            "in_use",
+            None,
+        )?;
+    }
+    tx.commit()?;
+
+    if json_output {
+        crate::render::print_json(&serde_json::json!({
+            "volume": label,
+            "status": plan.status_before,
+            "cartridge_back_in_use": plan.cartridge_back.as_ref().map(|(_, b)| b),
+            "changed": true,
+        }));
+    } else {
+        println!(
+            "  Volume \"{label}\" returned to service: retired -> {}.",
+            plan.status_before
+        );
+        if let Some((_, barcode)) = &plan.cartridge_back {
+            println!("  Cartridge {barcode} is in_use again: it holds a live volume.");
+        }
+    }
+    Ok(())
+}
+
 /// What `volume retire` says when it frees a cartridge. `cartridge erase`
 /// comes first: it erases, reads the tape back and records the erase, and
 /// that record is what lets the next `volume init` go ahead without `--force`
@@ -11620,6 +11931,262 @@ mod tests {
                 "dest-original",
                 "a rejected import must not touch the destination"
             );
+        }
+    }
+
+    /// ADR-0012 items 316 and 326: `volume unretire` is `volume retire`'s
+    /// inverse while the cartridge is not erased. Retire then return puts
+    /// every row back as it was, with an audit row for each change; each
+    /// case it refuses changes nothing.
+    mod volume_unretire_inverse {
+        use super::*;
+
+        const LABEL: &str = "L6-BACK";
+        const BARCODE: &str = "BC-BACK";
+
+        /// A volume `LABEL` of `status` on cartridge `BARCODE` (`in_use`),
+        /// mounted; returns `(conn, volume_id, cartridge_id)`.
+        fn setup(status: &str) -> (Connection, i64, i64) {
+            let conn = crate::db::open_memory().unwrap();
+            conn.execute(
+                "INSERT INTO volumes (label, uuid, backend_type, backend_name, media_type,
+                                      capacity_bytes, status)
+                 VALUES (?1, 'uuid-back', 'lto', 'lto0', 'LTO-6', 2500000000000, ?2)",
+                params![LABEL, status],
+            )
+            .unwrap();
+            let v = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status,
+                                         serial_number)
+                 VALUES (?1, 'LTO-6', 2500000000000, 'in_use', 'SER-BACK')",
+                params![BARCODE],
+            )
+            .unwrap();
+            let c = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO cartridge_volumes (cartridge_id, volume_id, identity_source)
+                 VALUES (?1, ?2, 'mam')",
+                params![c, v],
+            )
+            .unwrap();
+            (conn, v, c)
+        }
+
+        /// Every row `volume retire` and `volume unretire` could touch:
+        /// the volume's, the cartridge's and the mount's, whole.
+        fn rows(conn: &Connection, v: i64, c: i64) -> Vec<String> {
+            let mut out = Vec::new();
+            for (table, id) in [("volumes", v), ("cartridges", c)] {
+                let cols: Vec<String> = {
+                    let mut stmt = conn
+                        .prepare(&format!("SELECT * FROM {table} WHERE id = ?1"))
+                        .unwrap();
+                    let n = stmt.column_count();
+                    stmt.query_row([id], |r| {
+                        Ok((0..n)
+                            .map(|i| format!("{:?}", r.get_ref(i).unwrap()))
+                            .collect())
+                    })
+                    .unwrap()
+                };
+                out.push(format!("{table}: {}", cols.join(", ")));
+            }
+            let mount: String = conn
+                .query_row(
+                    "SELECT cartridge_id || '/' || volume_id || '/' || mounted_at || '/' ||
+                            COALESCE(unmounted_at, 'open')
+                     FROM cartridge_volumes WHERE volume_id = ?1",
+                    [v],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            out.push(format!("mount: {mount}"));
+            out
+        }
+
+        fn events(conn: &Connection) -> Vec<(String, String, String, Option<String>, Option<String>)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT entity_type, COALESCE(entity_label, ''), action, old_value, new_value
+                     FROM events ORDER BY id",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        }
+
+        fn retire(conn: &Connection) {
+            volume_retire(conn, &Config::default(), LABEL, true, false, false).expect("retired");
+        }
+
+        fn refused(conn: &Connection, says: &str) {
+            let before = events(conn).len();
+            let status: String = conn
+                .query_row("SELECT status FROM volumes WHERE label = ?1", [LABEL], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let err = volume_unretire(conn, LABEL, false, false)
+                .expect_err("refused")
+                .to_string();
+            assert!(err.contains(says), "{err}");
+            assert!(err.contains("Nothing was changed"), "{err}");
+            assert_eq!(events(conn).len(), before, "no audit row: {err}");
+            let after: String = conn
+                .query_row("SELECT status FROM volumes WHERE label = ?1", [LABEL], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(after, status, "{err}");
+        }
+
+        /// Retire, then return: the volume, the cartridge and the mount are
+        /// as they were before the retirement, and each change back has its
+        /// audit row.
+        #[test]
+        fn retire_then_unretire_puts_every_row_back_with_its_audit_rows() {
+            for status in ["sealed", "initialized"] {
+                let (conn, v, c) = setup(status);
+                let before = rows(&conn, v, c);
+                retire(&conn);
+                assert_ne!(rows(&conn, v, c), before, "the retire changed the rows");
+                assert_eq!(status_of(&conn, "cartridges", c), "pending_erase");
+
+                // A dry run says and changes nothing.
+                let retired = rows(&conn, v, c);
+                let n = events(&conn).len();
+                volume_unretire(&conn, LABEL, true, false).expect("a dry run");
+                assert_eq!(rows(&conn, v, c), retired);
+                assert_eq!(events(&conn).len(), n);
+
+                volume_unretire(&conn, LABEL, false, false).expect("returned to service");
+                assert_eq!(rows(&conn, v, c), before, "{status}");
+                let audit = events(&conn);
+                assert_eq!(
+                    audit[n..],
+                    [
+                        (
+                            "volume".to_string(),
+                            LABEL.to_string(),
+                            "unretired".to_string(),
+                            Some("retired".to_string()),
+                            Some(status.to_string()),
+                        ),
+                        (
+                            "cartridge".to_string(),
+                            BARCODE.to_string(),
+                            "updated".to_string(),
+                            Some("pending_erase".to_string()),
+                            Some("in_use".to_string()),
+                        ),
+                    ],
+                    "{status}"
+                );
+                // It is not retired any more: a second return is refused.
+                refused(&conn, "is not retired");
+            }
+        }
+
+        fn status_of(conn: &Connection, table: &str, id: i64) -> String {
+            conn.query_row(
+                &format!("SELECT status FROM {table} WHERE id = ?1"),
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn a_volume_that_is_not_retired_is_refused() {
+            let (conn, _, _) = setup("sealed");
+            refused(&conn, "is not retired");
+        }
+
+        /// The cartridge was erased or marked erased: the volume is `erased`.
+        #[test]
+        fn a_volume_whose_cartridge_was_marked_erased_is_refused() {
+            let (conn, _, _) = setup("sealed");
+            retire(&conn);
+            cartridge_mark_erased(&conn, BARCODE, true, false, false, false).unwrap();
+            refused(&conn, "is erased");
+        }
+
+        /// The mount closed since the retirement, or an `erased` event on
+        /// the cartridge after it: the bytes are not there to return.
+        #[test]
+        fn a_cartridge_erased_since_the_retirement_is_refused() {
+            let (conn, v, _) = setup("sealed");
+            retire(&conn);
+            conn.execute(
+                "UPDATE cartridge_volumes SET unmounted_at = datetime('now') WHERE volume_id = ?1",
+                [v],
+            )
+            .unwrap();
+            refused(&conn, "mount was closed");
+
+            let (conn, _, c) = setup("sealed");
+            retire(&conn);
+            crate::db::events::log_event(
+                &conn, "cartridge", c, Some(BARCODE), "erased", Some("status"),
+                Some("pending_erase"), Some("pending_erase"), None, None,
+            )
+            .unwrap();
+            refused(&conn, "was erased or marked erased since the retirement");
+        }
+
+        /// Retired by another path: `cartridge retire`, `volume rewrite`,
+        /// `volume compact-finish`, or with no record at all.
+        #[test]
+        fn a_volume_retired_by_another_path_is_refused_naming_it() {
+            let (conn, _, _) = setup("sealed");
+            cartridge_retire(&conn, &Config::default(), BARCODE, None, true, true, false, false)
+                .unwrap();
+            refused(&conn, "`cartridge retire`");
+
+            let (conn, _, _) = setup("sealed");
+            crate::volume::write::compact_finish(&conn, &Config::default(), LABEL, true).unwrap();
+            refused(&conn, "`volume compact-finish`");
+
+            // `volume rewrite`'s own record of retiring its source.
+            let (conn, v, _) = setup("sealed");
+            conn.execute("UPDATE volumes SET status = 'retired' WHERE id = ?1", [v])
+                .unwrap();
+            crate::db::events::log_event(
+                &conn, "volume", v, Some(LABEL), "retired", Some("status"), Some("sealed"),
+                Some("retired"),
+                Some(&serde_json::json!({"by": "volume rewrite", "destination": "L6-NEW",
+                                         "consent": "typed"}).to_string()),
+                None,
+            )
+            .unwrap();
+            refused(&conn, "`volume rewrite`");
+
+            // No record: a catalog rebuilt from tape keeps no history.
+            let (conn, v, _) = setup("sealed");
+            conn.execute("UPDATE volumes SET status = 'retired' WHERE id = ?1", [v])
+                .unwrap();
+            refused(&conn, "no record");
+        }
+
+        /// A `volume retire`d volume whose cartridge was then retired
+        /// permanently: `cartridge unretire` is the cartridge's way back.
+        #[test]
+        fn a_volume_on_a_retired_permanent_cartridge_is_refused() {
+            let (conn, _, _) = setup("sealed");
+            retire(&conn);
+            cartridge_retire(&conn, &Config::default(), BARCODE, None, true, true, false, false)
+                .unwrap();
+            refused(&conn, "cartridge unretire");
+        }
+
+        #[test]
+        fn an_unknown_label_is_volume_not_found() {
+            let conn = crate::db::open_memory().unwrap();
+            let err = volume_unretire(&conn, "NOPE", false, false).unwrap_err();
+            assert!(matches!(err, TapectlError::VolumeNotFound(_)), "{err}");
         }
     }
 

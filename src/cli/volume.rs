@@ -536,6 +536,31 @@ pub enum VolumeCommands {
         label: String,
     },
 
+    /// Return a retired volume to service: the inverse of `volume retire`
+    ///
+    /// Takes back a `volume retire` while the volume's cartridge is not yet
+    /// erased. The volume's status goes back to the one it had before the
+    /// retirement (sealed, initialized or active), and a cartridge the
+    /// retirement moved to pending_erase goes back to in_use, each with an
+    /// audit row: what `volume retire` recorded, undone. No question is
+    /// asked: returning a volume to service removes no copy.
+    ///
+    /// Refused, with nothing changed: a volume that is not retired; one whose
+    /// cartridge was erased or marked erased (`cartridge erase`, `cartridge
+    /// mark-erased`); one retired another way (`cartridge retire`, whose way
+    /// back is `cartridge unretire`; `volume rewrite` and `volume
+    /// compact-finish`, which retire a source once its data is on another
+    /// volume; a catalog rebuilt from tape, which records no retirement); one
+    /// on a retired_permanent cartridge; and, as `volume retire` is, a volume
+    /// a write, resume or verify holds right now.
+    ///
+    /// Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was
+    /// busy, or a session holds the volume.
+    Unretire {
+        /// Volume label
+        label: String,
+    },
+
     /// Read encrypted slices from a volume into staging (then use `volume write` to write them)
     ///
     /// Reads the unit's slices off the loaded tape, checks each against its
@@ -3259,6 +3284,10 @@ pub fn run(
 
         VolumeCommands::Retire { label } => {
             crate::cli::operations::volume_retire(conn, config, label, yes, dry_run, json_output)?;
+        }
+
+        VolumeCommands::Unretire { label } => {
+            crate::cli::operations::volume_unretire(conn, label, dry_run, json_output)?;
         }
 
         VolumeCommands::ReadSlices {

@@ -14,7 +14,9 @@
 //! process, exactly as a second process's would.
 
 use rusqlite::{params, Connection};
-use tapectl::cli::operations::{cartridge_mark_erased, cartridge_retire, volume_retire};
+use tapectl::cli::operations::{
+    cartridge_mark_erased, cartridge_retire, volume_retire, volume_unretire,
+};
 use tapectl::cli::volume::VolumeCommands;
 use tapectl::config::{Config, TapectlPaths};
 use tapectl::db;
@@ -296,4 +298,33 @@ fn volume_move_is_refused_while_a_session_holds_the_volume() {
     )
     .expect("a free lock does not refuse");
     assert!(f.location().is_some(), "now it moved");
+}
+
+/// ADR-0012 item 326: `volume unretire` belongs to the retire family and
+/// takes its lock: a live session on the volume refuses it, and nothing
+/// changes.
+#[test]
+fn volume_unretire_is_refused_while_a_session_holds_the_volume_and_changes_nothing() {
+    let f = fixture("initialized", "in_use");
+    volume_retire(&f.conn, &Config::default(), LABEL, true, false, false).expect("retired");
+    assert_eq!(f.volume_status(), "retired");
+    assert_eq!(f.cartridge_status(), "pending_erase");
+    let held = f.hold();
+    let events_before = f.events();
+
+    let err = volume_unretire(&f.conn, LABEL, false, false)
+        .expect_err("returning a volume under a live session must be refused");
+    assert_busy(err, "unretire volume");
+    assert_eq!(f.volume_status(), "retired", "the volume is untouched");
+    assert_eq!(f.cartridge_status(), "pending_erase", "the cartridge too");
+    assert_eq!(f.events(), events_before, "no audit row was written");
+
+    // A dry run changes nothing and is not refused.
+    volume_unretire(&f.conn, LABEL, true, false).expect("a dry run takes no lock");
+
+    // Positive control: with the session gone, the same call returns it.
+    drop(held);
+    volume_unretire(&f.conn, LABEL, false, false).expect("a free lock does not refuse");
+    assert_eq!(f.volume_status(), "initialized");
+    assert_eq!(f.cartridge_status(), "in_use");
 }

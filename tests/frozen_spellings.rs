@@ -213,3 +213,13 @@ fn the_checks_catch_a_removed_spelling() {
     assert!(check_mention(&mentions[1]).is_none());
     assert!(check_line("tapectl restore unit --unit U --to /d --bogus").is_some());
 }
+
+/// ADR-0012 item 326: `volume unretire` is the spelling of the command that
+/// returns a `volume retire`d volume to service, and it stays.
+#[test]
+fn volume_unretire_is_a_live_spelling() {
+    assert_eq!(check_line("tapectl volume unretire L6-0001"), None);
+    assert_eq!(check_mention("tapectl volume unretire"), None);
+    // The positive control: a spelling that is not a command is caught.
+    assert!(check_line("tapectl volume unretired L6-0001").is_some());
+}

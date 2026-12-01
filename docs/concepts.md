@@ -767,8 +767,8 @@ stateDiagram-v2
     initialized --> initialized : write interrupted, then volume resume or volume abort
     initialized --> retired : volume retire, compact-finish, cartridge retire
     sealed --> retired : volume retire, compact-finish, cartridge retire
-    retired --> initialized : cartridge unretire (back to the prior status)
-    retired --> sealed : cartridge unretire (back to the prior status)
+    retired --> initialized : volume unretire or cartridge unretire (back to the prior status)
+    retired --> sealed : volume unretire or cartridge unretire (back to the prior status)
     initialized --> erased : cartridge mark-erased, or the cartridge is re-initialized
     sealed --> erased : cartridge mark-erased, or the cartridge is re-initialized
     retired --> erased : cartridge mark-erased, or the cartridge is re-initialized
@@ -780,12 +780,16 @@ The retire and erase commands do not look at a volume's status.
 volume on it. So an `active` volume (below) leaves the same ways a
 `sealed` one does. `cartridge unretire` restores only the volumes that were
 retired with the cartridge, each to the status it had before.
+`volume unretire` takes back a `volume retire` while the cartridge is not yet
+erased: the volume returns to the status it had, and a cartridge the retirement
+moved to `pending_erase` returns to `in_use`. It refuses a volume retired any other
+way, and one whose cartridge was erased or marked erased.
 
 | Status | Meaning |
 |---|---|
 | `initialized` | `volume init` wrote the ID file. This is the only status `volume write` or `volume resume` accepts. An interrupted write leaves the volume here; the session's own progress is tracked separately. |
 | `sealed` | Written, sealed, confirmed. Immutable. The only status that counts as a copy. |
-| `retired` | You took it out of service (`volume retire` shows the impact first; `compact-finish` and `cartridge retire` also retire volumes). Not a copy. `volume retire` accepts a volume in any status. |
+| `retired` | You took it out of service (`volume retire` shows the impact first; `compact-finish` and `cartridge retire` also retire volumes). Not a copy. `volume retire` accepts a volume in any status, and `volume unretire` takes it back until the cartridge is erased. |
 | `erased` | Its cartridge was erased (`cartridge mark-erased`) or re-initialized with a new volume. The bytes are gone. |
 | `active` | Set only by [`volume import`](cli/volume.md#tapectl-volume-import), for a volume written outside this catalog. |
 

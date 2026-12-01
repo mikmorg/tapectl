@@ -431,6 +431,10 @@ const TABLE: &[(&[&str], Verdict)] = &[
         },
     ),
     (&["volume", "retire"], Verdict::Honours),
+    // ADR-0012 item 326: `--dry-run` says what would go back and changes
+    // nothing (`cli::operations` tests: retire_then_unretire_puts_every_row_
+    // back_with_its_audit_rows, and retire_family_locks' unretire case).
+    (&["volume", "unretire"], Verdict::Honours),
     (
         &["volume", "verify"],
         Verdict::Refuses {
