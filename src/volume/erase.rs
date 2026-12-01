@@ -310,12 +310,24 @@ impl EraseReport {
         )
     }
 
+    /// The volume's label: File 0's, or (DI-8, #613) on a tapectl volume
+    /// whose File 0 is damaged, the one its seal names. The consent word.
+    fn label(&self) -> Option<&str> {
+        self.file0
+            .as_ref()
+            .and_then(|f| f.label.as_deref())
+            .or_else(|| match (self.medium, &self.sealed) {
+                (MediumKind::Tapectl, Some(s)) => Some(s.volume.as_str()),
+                _ => None,
+            })
+    }
+
     /// Whose volume the tape holds: this catalog's (found by File 0's uuid,
     /// with its status), another catalog's (a uuid this catalog does not
     /// know), or what the medium is when it holds no volume at all.
     fn whose(&self) -> String {
         let file0 = self.file0.as_ref();
-        let label = file0.and_then(|f| f.label.as_deref());
+        let label = self.label();
         match (self.medium, label) {
             (MediumKind::Tapectl, Some(label)) => {
                 match self.catalog_volumes.iter().find(|v| v.matched_by == "uuid") {
@@ -494,6 +506,17 @@ fn identify(
         (ContactOutcome::IdentityMismatch { found: None }, None) => File0Read::Oversized,
         _ => File0Read::Unreadable,
     };
+    // DI-8 (#613): a File 0 that read, is not empty and is no ID thunk may be
+    // a damaged one; its seal, found by File 3's plan, is asked. Every other
+    // outcome reads nothing more here.
+    let seal_by_plan = match (&outcome, &file0_read) {
+        (ContactOutcome::IdentityMismatch { found: None }, File0Read::Bytes(b))
+            if !b.is_empty() =>
+        {
+            seal_by_front_index(store)
+        }
+        _ => None,
+    };
     let mut report = EraseReport {
         device: device.to_string(),
         mode: mode.as_str(),
@@ -523,6 +546,24 @@ fn identify(
                  or the medium or the drive has an error. The first block's size is not \
                  measured."
             ));
+        }
+        // DI-8 (#613; `volume-format-v3.md` §1.2 rules 2 and 6): a File 0
+        // that reads and does not parse, on a tape whose seal reads where its
+        // front index plans it, is a damaged File 0 of a tapectl volume, not
+        // a foreign tape. The label the seal names is the consent word, as
+        // File 0's is for a tape whose File 0 reads (#587's treatment of
+        // another layout).
+        ContactOutcome::IdentityMismatch { found: None } if seal_by_plan.is_some() => {
+            report.medium = MediumKind::Tapectl;
+            if let Some((position, seal)) = &seal_by_plan {
+                report.detail = Some(format!(
+                    "File 0 does not parse as a tapectl ID thunk: a damaged File 0 \
+                     (volume-format-v3.md §1.2 rule 2). The seal marker at tape position \
+                     {position}, found by the front index's (File 3's) plan (§1.2 rule 6), names volume \
+                     \"{}\": this is a tapectl volume",
+                    seal.volume
+                ));
+            }
         }
         ContactOutcome::IdentityMismatch { found: None } => {
             report.medium = MediumKind::Foreign;
@@ -596,23 +637,26 @@ fn identify(
             f0.layout_version = Some(other.layout);
         }
     }
-    if let ContactOutcome::AlreadySealed { seal_position } = outcome {
-        if let Some(seal) = facts
+    // The seal File 0 points to, or (DI-8) the one File 3's plan found.
+    let sealed = match outcome {
+        ContactOutcome::AlreadySealed { seal_position } => facts
             .seal_bytes(seal_position)
             .and_then(|b| format::parse_seal_marker(&String::from_utf8_lossy(&b)).ok())
-        {
-            report.sealed = Some(SealReport {
-                position: seal_position,
-                volume: seal.volume,
-                sealed_at: seal.sealed_at,
-                file_count: seal.file_count,
-                front_index_files: seal.files.len(),
-                front_index_bytes: seal.files.iter().filter_map(|f| f.size_bytes).sum(),
-            });
-        }
+            .map(|seal| (seal_position, seal)),
+        _ => seal_by_plan,
+    };
+    if let Some((seal_position, seal)) = sealed {
+        report.sealed = Some(SealReport {
+            position: seal_position,
+            volume: seal.volume,
+            sealed_at: seal.sealed_at,
+            file_count: seal.file_count,
+            front_index_files: seal.files.len(),
+            front_index_bytes: seal.files.iter().filter_map(|f| f.size_bytes).sum(),
+        });
     }
-    report.confirm_label = match (&report.file0, serial) {
-        (Some(File0Report { label: Some(l), .. }), _) => Some(l.clone()),
+    report.confirm_label = match (report.label(), serial) {
+        (Some(l), _) => Some(l.to_string()),
         (_, Some(s)) => Some(s.to_string()),
         _ => None,
     };
@@ -620,6 +664,34 @@ fn identify(
         report,
         file0: file0_read,
     }
+}
+
+/// DI-8 (#613): the seal of a tape whose File 0 does not parse, found by
+/// `volume-format-v3.md` §1.2 rule 6 at the planned position File 3's
+/// `seal_marker` entry gives (File 0's own pointer is part of the damage),
+/// and accepted as rule 6 accepts one: at the planned position, or before it
+/// as a short seal. A seal this tapectl must not interpret (a feature it does
+/// not know) still names a tapectl volume. `None` when File 3 is no front
+/// index, plans no seal, or no seal reads there: the tape is then reported as
+/// it was. Files are found by spacing filemarks, never by READ POSITION.
+fn seal_by_front_index(store: &mut dyn Store) -> Option<(u32, format::ParsedSeal)> {
+    let SmallRead::Bytes(fi) = crate::store::read_small(store, 3).ok()? else {
+        return None;
+    };
+    let fi = String::from_utf8_lossy(format::without_nul_padding(&fi)).into_owned();
+    let planned = format::parse_front_index(&fi)
+        .ok()?
+        .iter()
+        .find(|e| e.type_label == "seal_marker")
+        .and_then(|e| u32::try_from(e.position).ok())?;
+    let crate::store::SealLocation::File { position, bytes } =
+        crate::store::locate_seal(store, planned)
+    else {
+        return None;
+    };
+    let seal = format::parse_seal_marker(&String::from_utf8_lossy(&bytes)).ok()?;
+    (position == planned || seal.refusal().is_some() || seal.is_short_seal_at(position))
+        .then_some((position, seal))
 }
 
 /// What step 2 found, with the session locks it holds.
@@ -2731,6 +2803,121 @@ mod tests {
             assert!(writes(&fake).is_empty(), "{what}");
             assert_eq!(count(&conn, "SELECT COUNT(*) FROM events"), 0, "{what}");
         }
+    }
+
+    // ---- DI-8 (#613; `volume-format-v3.md` §1.2 rules 2 and 6): a Layout 3
+    // tape whose File 0 is damaged is named by its seal.
+
+    /// [`sealed_tape`] with File 0 damaged: it reads, and does not parse.
+    fn damaged_file0_tape(label: &str) -> FakeTape {
+        let fake = sealed_tape(label);
+        fake.state().files[0] = pad(b"[volume]\n!! damaged !!\n".to_vec());
+        fake
+    }
+
+    /// DI-8 (#613; `volume-format-v3.md` §1.2 rules 2 and 6): a Layout 3
+    /// tape whose File 0 reads but does not parse is not "not written by
+    /// tapectl". The seal is probed at the position File 3 plans for it; a
+    /// seal that reads names the volume, and the tape is a tapectl volume
+    /// whose consent word is that label, not the chip serial.
+    #[test]
+    fn a_tape_whose_file0_is_damaged_is_named_by_its_seal() {
+        let conn = crate::db::open_memory().unwrap();
+        let fake = damaged_file0_tape("L6-0001");
+        let report = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, None, true),
+            &[Some(SERIAL)],
+        )
+        .expect("a dry run succeeds");
+        assert_eq!(report.medium, MediumKind::Tapectl);
+        assert_eq!(report.confirm_label.as_deref(), Some("L6-0001"));
+        let sealed = report.sealed.as_ref().expect("the seal was read");
+        assert_eq!(sealed.volume, "L6-0001");
+        assert_eq!(sealed.position, 5);
+        let detail = report.detail.as_deref().expect("the damage is said");
+        assert!(detail.contains("does not parse"), "{detail}");
+        assert!(!detail.contains("not written by tapectl"), "{detail}");
+        assert!(
+            report.consent_action().contains("L6-0001"),
+            "{}",
+            report.consent_action()
+        );
+        assert!(writes(&fake).is_empty());
+    }
+
+    /// DI-8: the typed label erases it; the chip serial, the consent of a
+    /// tape not written by tapectl, does not.
+    #[test]
+    fn a_tape_whose_file0_is_damaged_is_erased_with_the_label_its_seal_names() {
+        let conn = crate::db::open_memory().unwrap();
+        let fake = damaged_file0_tape("L6-0001");
+        let before = fake.state().files.clone();
+        let err = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some(SERIAL), false),
+            &[Some(SERIAL)],
+        )
+        .unwrap_err();
+        assert_eq!(exit_code(err), 2);
+        assert_eq!(fake.state().files, before);
+        let report = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some("L6-0001"), false),
+            &[Some(SERIAL)],
+        )
+        .expect("erased with the label");
+        assert_eq!(report.outcome, EraseOutcome::Erased);
+    }
+
+    /// DI-8's positive control: a File 0 that is not tapectl's, on a tape
+    /// whose File 3 is no front index, stays "not written by tapectl",
+    /// confirmed by the chip serial.
+    #[test]
+    fn a_damaged_file0_with_no_front_index_behind_it_stays_foreign() {
+        let conn = crate::db::open_memory().unwrap();
+        let fake = damaged_file0_tape("L6-0001");
+        fake.state().files[3] = pad(b"not a front index".to_vec());
+        let report = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, None, true),
+            &[Some(SERIAL)],
+        )
+        .expect("a dry run succeeds");
+        assert_eq!(report.medium, MediumKind::Foreign);
+        assert_eq!(report.confirm_label.as_deref(), Some(SERIAL));
+        assert!(report.sealed.is_none());
+    }
+
+    /// DI-8's other control: a damaged File 0 names no uuid, so the catalog
+    /// finds the volume through the chip serial alone, and a volume it still
+    /// holds on this cartridge is refused, naming `volume retire`, with the
+    /// label the seal names typed as the consent word. Nothing is written,
+    /// and no "also labelled" note is made of a uuid nobody read.
+    #[test]
+    fn a_damaged_file0_tape_the_catalog_still_holds_by_its_chip_is_refused() {
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge(&conn, "L6-0001", SERIAL, "in_use");
+        let v = add_volume(&conn, "L6-0001", UUID, "sealed");
+        mount(&conn, c, v);
+        let fake = damaged_file0_tape("L6-0001");
+        let (r, shown) = run_showing(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some("L6-0001"), false),
+            &[Some(SERIAL)],
+            None,
+        );
+        let msg = r.unwrap_err().to_string();
+        assert!(msg.contains("tapectl volume retire L6-0001"), "{msg}");
+        assert!(msg.contains("chip serial"), "{msg}");
+        assert!(writes(&fake).is_empty());
+        let facts = shown.concat().join("\n");
+        assert!(!facts.contains("also labelled"), "{facts}");
     }
 
     // ---- `volume-format-v3.md` §7.6 (item 269; #560): a volume of
