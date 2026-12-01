@@ -659,14 +659,17 @@ pub fn run(
             // 2026-09-16; issue #197): this command records only the
             // operator's claim. `serial_number` is left NULL and is written
             // only from a real MAM read (`volume::binding::record_medium_serial`).
-            conn.execute(
+            // A-4 (#613): the row and its audit row in one transaction.
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
                 "INSERT INTO cartridges
                     (barcode, media_type, nominal_capacity, operator_serial, notes, total_load_count)
                  VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
                 params![barcode, canonical_generation, cap, serial, notes],
             )?;
-            let id = conn.last_insert_rowid();
-            events::log_created(conn, "cartridge", id, barcode, None)?;
+            let id = tx.last_insert_rowid();
+            events::log_created(&tx, "cartridge", id, barcode, None)?;
+            tx.commit()?;
             if json_output {
                 crate::render::print_json(&serde_json::json!({"id": id, "barcode": barcode}));
             } else {
@@ -1111,7 +1114,9 @@ pub fn run(
                 }
                 return Ok(());
             }
-            conn.execute(
+            // A-4 (#613): the change and its audit row in one transaction.
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
                 "UPDATE cartridges SET barcode = ?1 WHERE id = ?2",
                 params![new_barcode, id],
             )?;
@@ -1119,7 +1124,7 @@ pub fn run(
             // action "renamed", entity_label the NEW label, old/new value in
             // old_value/new_value.
             events::log_field_change(
-                conn,
+                &tx,
                 "cartridge",
                 id,
                 new_barcode,
@@ -1129,6 +1134,7 @@ pub fn run(
                 new_barcode,
                 None,
             )?;
+            tx.commit()?;
             if json_output {
                 crate::render::print_json(&serde_json::json!({"old": barcode, "new": new_barcode}));
             } else {
@@ -1661,12 +1667,14 @@ fn cartridge_edit_serial(
     }
     crate::cli::consent::confirm(&action, &facts, assume_yes)?;
 
-    conn.execute(
+    // A-4 (#613): the change and its audit row in one transaction.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "UPDATE cartridges SET operator_serial = ?1 WHERE id = ?2",
         params![serial, id],
     )?;
     events::log_field_change(
-        conn,
+        &tx,
         "cartridge",
         id,
         barcode,
@@ -1676,6 +1684,7 @@ fn cartridge_edit_serial(
         serial,
         None,
     )?;
+    tx.commit()?;
 
     Ok(SerialEditOutcome {
         changed: true,
@@ -2347,6 +2356,68 @@ mod tests {
             Some("SER-1"),
             "both the barcode lookup and the stored serial must be trimmed"
         );
+    }
+
+    /// A-4 (#613): a trigger in the test catalog that refuses every audit
+    /// row, so a change written apart from its row shows.
+    fn refuse_audit_rows(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER refuse_the_audit_row BEFORE INSERT ON main.events
+             BEGIN SELECT RAISE(ABORT, 'the audit row cannot be written'); END;",
+        )
+        .unwrap();
+    }
+
+    fn allow_audit_rows(conn: &Connection) {
+        conn.execute_batch("DROP TRIGGER temp.refuse_the_audit_row")
+            .unwrap();
+    }
+
+    /// A-4 (#613): `cartridge add`, `cartridge relabel` and `cartridge edit
+    /// --serial` each write their change and its audit row in one
+    /// transaction: with the row refused, nothing changes; without it, the
+    /// same call commits both.
+    #[test]
+    fn add_relabel_and_serial_are_rolled_back_when_their_audit_row_fails() {
+        let conn = crate::db::open_memory().unwrap();
+        let rows = |conn: &Connection, barcode: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM cartridges WHERE barcode = ?1",
+                [barcode],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        refuse_audit_rows(&conn);
+        let err = register(&conn, "A4-001", "LTO-6", None, None).expect_err("refused");
+        assert!(err.to_string().contains("cannot be written"), "{err}");
+        assert_eq!(rows(&conn, "A4-001"), 0, "add: the row is rolled back");
+        allow_audit_rows(&conn);
+        register(&conn, "A4-001", "LTO-6", None, Some("SER-OLD")).unwrap();
+
+        refuse_audit_rows(&conn);
+        let err = relabel(&conn, "A4-001", "A4-002", false).expect_err("refused");
+        assert!(err.to_string().contains("cannot be written"), "{err}");
+        assert_eq!(
+            (rows(&conn, "A4-001"), rows(&conn, "A4-002")),
+            (1, 0),
+            "relabel: the barcode is unchanged"
+        );
+
+        let err = edit_serial(&conn, "A4-001", "SER-NEW", true).expect_err("refused");
+        assert!(err.to_string().contains("cannot be written"), "{err}");
+        let (_, _, _, operator_serial) = stored_row(&conn, "A4-001");
+        assert_eq!(
+            operator_serial.as_deref(),
+            Some("SER-OLD"),
+            "serial: unchanged"
+        );
+
+        allow_audit_rows(&conn);
+        relabel(&conn, "A4-001", "A4-002", false).unwrap();
+        edit_serial(&conn, "A4-002", "SER-NEW", true).unwrap();
+        let (_, _, _, operator_serial) = stored_row(&conn, "A4-002");
+        assert_eq!(operator_serial.as_deref(), Some("SER-NEW"));
     }
 
     // ---- #160: `cartridge relabel` ----------------------------------------

@@ -4077,13 +4077,16 @@ fn run_deposit(
                 return Ok(());
             }
 
-            conn.execute(
+            // A-4 (#613): the deposit and its audit row in one transaction.
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
                 "INSERT INTO volume_deposits (volume_id, location_id, receipt, storage_class, notes)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![vol_id, loc_id, receipt, storage_class, notes],
             )?;
-            let id = conn.last_insert_rowid();
-            crate::db::events::log_created(conn, "volume_deposit", id, label, None)?;
+            let id = tx.last_insert_rowid();
+            crate::db::events::log_created(&tx, "volume_deposit", id, label, None)?;
+            tx.commit()?;
 
             if json_output {
                 crate::render::print_json(
@@ -4177,7 +4180,9 @@ fn run_deposit(
                 }
                 return Ok(());
             }
-            let deleted = conn.execute(
+            // A-4 (#613): the delete and its audit row in one transaction.
+            let tx = conn.unchecked_transaction()?;
+            let deleted = tx.execute(
                 "DELETE FROM volume_deposits
                   WHERE volume_id = (SELECT id FROM volumes WHERE label = ?1)
                     AND location_id = (SELECT id FROM locations WHERE name = ?2)",
@@ -4189,7 +4194,7 @@ fn run_deposit(
                 )));
             }
             crate::db::events::log_event(
-                conn,
+                &tx,
                 "volume_deposit",
                 0,
                 Some(label),
@@ -4200,6 +4205,7 @@ fn run_deposit(
                 Some(&format!("deposit at {from} un-recorded")),
                 None,
             )?;
+            tx.commit()?;
 
             if json_output {
                 crate::render::print_json(
@@ -8800,6 +8806,47 @@ mod tests {
                 .query_row("SELECT COUNT(*) FROM volume_deposits", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(after, 0, "the row must be gone, not merely flagged");
+        }
+
+        /// A-4 (#613): a deposit's row and its audit row are one
+        /// transaction, recorded and un-recorded alike: with the audit row
+        /// refused (a trigger in the test catalog), the deposit is as it was.
+        #[test]
+        fn a_deposit_is_rolled_back_when_its_audit_row_fails() {
+            let conn = fixture();
+            let deposits = |conn: &Connection| -> i64 {
+                conn.query_row("SELECT COUNT(*) FROM volume_deposits", [], |r| r.get(0))
+                    .unwrap()
+            };
+            let refuse = "CREATE TEMP TRIGGER refuse_the_audit_row BEFORE INSERT ON main.events
+                          BEGIN SELECT RAISE(ABORT, 'the audit row cannot be written'); END;";
+            let remove = |conn: &Connection| {
+                run_deposit(
+                    conn,
+                    &DepositCommands::Remove {
+                        label: "L6-0003".into(),
+                        from: "glacier".into(),
+                    },
+                    true,
+                    false,
+                )
+            };
+            conn.execute_batch(refuse).unwrap();
+            let err = add(&conn, "L6-0003", "glacier").expect_err("the audit row is refused");
+            assert!(err.to_string().contains("cannot be written"), "{err}");
+            assert_eq!(deposits(&conn), 0, "add: the deposit is rolled back");
+            conn.execute_batch("DROP TRIGGER temp.refuse_the_audit_row")
+                .unwrap();
+            add(&conn, "L6-0003", "glacier").unwrap();
+
+            conn.execute_batch(refuse).unwrap();
+            let err = remove(&conn).expect_err("the audit row is refused");
+            assert!(err.to_string().contains("cannot be written"), "{err}");
+            assert_eq!(deposits(&conn), 1, "remove: the deposit is still recorded");
+            conn.execute_batch("DROP TRIGGER temp.refuse_the_audit_row")
+                .unwrap();
+            remove(&conn).expect("the control: both are written");
+            assert_eq!(deposits(&conn), 0);
         }
 
         /// Removing something that was never recorded is an error, not a

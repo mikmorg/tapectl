@@ -272,7 +272,9 @@ pub fn run(
                 .prepare("SELECT current_path FROM units WHERE tenant_id = ?1")?
                 .query_map(rusqlite::params![src.id], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?;
-            let moved: usize = conn.execute(
+            // A-4 (#613): the move and its audit row in one transaction.
+            let tx = conn.unchecked_transaction()?;
+            let moved: usize = tx.execute(
                 "UPDATE units SET tenant_id = ?1 WHERE tenant_id = ?2",
                 rusqlite::params![dst.id, src.id],
             )?;
@@ -283,7 +285,7 @@ pub fn run(
             // supposed to spare them, and an id here would name nothing at
             // all once either tenant is renamed or deleted.
             crate::db::events::log_field_change(
-                conn,
+                &tx,
                 "tenant",
                 src.id,
                 source,
@@ -293,6 +295,7 @@ pub fn run(
                 to,
                 None,
             )?;
+            tx.commit()?;
             // #383: each moved unit's dotfile names its new tenant, so the
             // dotfile and the catalog agree (since #378 the dotfile is not
             // content: this mints no version). Warned, never fatal.
@@ -457,6 +460,66 @@ mod tests {
 
         assert_eq!(old_value.as_deref(), Some("acme"));
         assert_eq!(new_value.as_deref(), Some("othertenant"));
+    }
+
+    /// A-4 (#613): a trigger in the test catalog that refuses every audit
+    /// row, so a change written apart from its row shows.
+    fn refuse_audit_rows(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER refuse_the_audit_row BEFORE INSERT ON main.events
+             BEGIN SELECT RAISE(ABORT, 'the audit row cannot be written'); END;",
+        )
+        .unwrap();
+    }
+
+    fn allow_audit_rows(conn: &Connection) {
+        conn.execute_batch("DROP TRIGGER temp.refuse_the_audit_row")
+            .unwrap();
+    }
+
+    /// A-4 (#613): the units' move and its audit row are one transaction:
+    /// with the row refused, every unit stays with its tenant.
+    #[test]
+    fn reassign_is_rolled_back_when_its_audit_row_fails() {
+        let conn = crate::db::open_memory().unwrap();
+        queries::insert_tenant(&conn, "acme", None, false).unwrap();
+        queries::insert_tenant(&conn, "othertenant", None, false).unwrap();
+        conn.execute(
+            "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
+             SELECT 'u-a4', 'unit-a4', id, 'mtime_size', 1, 'active'
+               FROM tenants WHERE name = 'acme'",
+            [],
+        )
+        .unwrap();
+        let paths = TapectlPaths::new(std::path::PathBuf::from("/nonexistent-a4-test"));
+        let reassign = |conn: &Connection| {
+            run(
+                conn,
+                &paths,
+                &TenantCommands::Reassign {
+                    source: "acme".to_string(),
+                    to: "othertenant".to_string(),
+                },
+                false,
+                false,
+            )
+        };
+        let owner = |conn: &Connection| -> String {
+            conn.query_row(
+                "SELECT t.name FROM units u JOIN tenants t ON t.id = u.tenant_id
+                  WHERE u.name = 'unit-a4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        refuse_audit_rows(&conn);
+        let err = reassign(&conn).expect_err("the audit row is refused");
+        assert!(err.to_string().contains("cannot be written"), "{err}");
+        assert_eq!(owner(&conn), "acme", "the move is rolled back");
+        allow_audit_rows(&conn);
+        reassign(&conn).expect("the control: both are written");
+        assert_eq!(owner(&conn), "othertenant");
     }
 
     /// #383: a reassign rewrites each moved unit's dotfile to name its new
