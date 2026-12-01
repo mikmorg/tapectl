@@ -5001,23 +5001,13 @@ fn db_import_stepping(
 
 /// Take every session lock of the catalog at `live` for `db import`
 /// ([`crate::staging::lock::take_every_session_lock`]): the volumes are the
-/// ones the live catalog names, read when it opens read-only, and otherwise
-/// none (it may be missing or damaged, the states it is replaced in; the
-/// lockfiles already there are taken either way). One held refuses, naming
-/// it and its holder, before anything is asked, kept or replaced.
+/// ones the live catalog names ([`volumes_the_live_catalog_names`]), and
+/// none when it will not read (it may be missing or damaged, the states it
+/// is replaced in; the lockfiles already there are taken either way). One
+/// held refuses, naming it and its holder, before anything is asked, kept or
+/// replaced.
 fn take_the_session_locks(live: &Path) -> Result<crate::staging::lock::SessionLocks> {
-    let volumes: Vec<(i64, String)> = if live.is_file() {
-        crate::db::with_read_only(live, |conn| {
-            let mut stmt = conn.prepare("SELECT id, label FROM volumes ORDER BY id")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
-        .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let volumes = volumes_the_live_catalog_names(live);
     match crate::staging::lock::take_every_session_lock(live, &volumes)? {
         Ok(locks) => Ok(locks),
         Err(held) => Err(TapectlError::Other(format!(
@@ -5031,6 +5021,39 @@ fn take_the_session_locks(live: &Path) -> Result<crate::staging::lock::SessionLo
             held.holders
         ))),
     }
+}
+
+/// The `(id, label)` of every volume the live catalog at `live` names, read
+/// as an IMMUTABLE file (`immutable=1`): no lock taken, and no `-wal` or
+/// `-shm` made beside it, which a read-only open makes and then removes
+/// ([`crate::db::with_read_only`]), and which a session opening the catalog
+/// in that moment would be using. The main file alone is read: a volume
+/// still only in a live `-wal` is missed, and is found by its lockfile. Any
+/// failure (no file, not a database, a page torn by a writer) reads as none.
+fn volumes_the_live_catalog_names(live: &Path) -> Vec<(i64, String)> {
+    use rusqlite::OpenFlags;
+    if !live.is_file() {
+        return Vec::new();
+    }
+    let path = live.to_string_lossy();
+    let escaped = path
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    let read = || -> rusqlite::Result<Vec<(i64, String)>> {
+        let conn = Connection::open_with_flags(
+            format!("file:{escaped}?immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut stmt = conn.prepare("SELECT id, label FROM volumes ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    };
+    read().unwrap_or_default()
 }
 
 /// What `db import` says when it has put `import_path` in the catalog's
@@ -12437,6 +12460,45 @@ mod tests {
             for p in &paths {
                 assert!(free(p), "let go after the import: {}", p.display());
             }
+        }
+
+        /// The live catalog is read as an immutable file: the volumes it
+        /// names are found, under a path with `%`, `?` and `#` too, and no
+        /// `-wal` or `-shm` is made (and removed) beside a catalog a session
+        /// may be opening in that moment.
+        #[test]
+        fn the_live_catalog_is_read_without_a_sidecar() {
+            let tmp = TempDir::new().unwrap();
+            let paths = TapectlPaths::new(tmp.path().join("odd %3f?#home"));
+            paths.ensure_dirs().unwrap();
+            let conn = crate::db::open(&paths.db_file).unwrap();
+            conn.execute(
+                "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                      capacity_bytes, status)
+                 VALUES (?1, 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed')",
+                params![LABEL],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            drop(conn);
+            let listing = || {
+                let mut names: Vec<String> = fs::read_dir(&paths.home)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            };
+            let before = listing();
+            assert_eq!(
+                volumes_the_live_catalog_names(&paths.db_file),
+                vec![(id, LABEL.to_string())]
+            );
+            assert_eq!(listing(), before, "nothing made beside the catalog");
+            assert!(
+                volumes_the_live_catalog_names(&paths.home.join("none.db")).is_empty(),
+                "no catalog names no volume"
+            );
         }
 
         /// Item 316: `db import`'s closing lines name `catalog rebuild
