@@ -775,10 +775,11 @@ pub(crate) fn fire_risk_rows(conn: &Connection, config: &Config) -> Result<Vec<F
                 {} as locations,
                 {} as deposits
          FROM units u
-         WHERE u.status IN ('active', 'tape_only', 'missing')",
+         WHERE {}",
         crate::policy::coverage::copy_count_expr(&scope),
         crate::policy::coverage::location_count_expr(&scope),
         crate::policy::coverage::deposit_count_expr(&scope),
+        judged_unit_status("u"),
     );
     let mut stmt = conn.prepare(&sql)?;
     let counts: std::collections::HashMap<i64, (String, String, i64, i64, i64)> = stmt
@@ -1250,6 +1251,19 @@ fn report_needs(
 /// it, never folded into this list.
 pub(crate) type CopyRow = (String, i64, i64, Option<String>, i64, Option<String>);
 
+/// `u.status IN (...)` for the units `audit` judges
+/// ([`crate::cli::audit::ACTIVE_TAPE_ONLY_MISSING`]: active, tape-only and
+/// missing), so `report copies`, `report fire-risk` and `report needs` list
+/// the units `audit` does (LC-2, #613: `report copies` left out `missing`).
+fn judged_unit_status(unit_alias: &str) -> String {
+    let list = crate::cli::audit::ACTIVE_TAPE_ONLY_MISSING
+        .iter()
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{unit_alias}.status IN ({list})")
+}
+
 pub(crate) fn copies_rows(conn: &Connection, unit_filter: Option<&str>) -> Result<Vec<CopyRow>> {
     let eligible = crate::policy::coverage::eligible("v");
     // Issue #236 finding 2: this label is "tapes holding any version", the
@@ -1289,8 +1303,9 @@ pub(crate) fn copies_rows(conn: &Connection, unit_filter: Option<&str>) -> Resul
          LEFT JOIN stage_sets ss ON ss.snapshot_id = s.id
          LEFT JOIN writes w ON w.stage_set_id = ss.id AND w.status IN ('completed', 'range')
          LEFT JOIN volumes v ON v.id = w.volume_id
-         WHERE u.status IN ('active', 'tape_only')",
+         WHERE ",
     );
+    sql.push_str(&judged_unit_status("u"));
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
     if let Some(name) = unit_filter {
         sql.push_str(" AND u.name = ?");
@@ -1340,7 +1355,7 @@ impl RangeHolding {
 /// The tapes holding a `range` of each unit's current versions, per unit
 /// name, in version and slice order: the same population as
 /// [`copies_rows`]' tape list (a current version, an in-service volume, a
-/// unit `active` or `tape_only`), each with the run of slices its range
+/// unit `audit` judges: active, tape-only or missing), each with the run of slices its range
 /// `written` (#478; `volume-format-v3.md` §5.3). `report copies` prints them
 /// under the unit, so a tape in the list that holds only part of a version
 /// says which part.
@@ -1358,10 +1373,11 @@ pub(crate) fn range_holdings_by_unit(
          JOIN volumes v ON v.id = w.volume_id
          JOIN write_positions wp ON wp.write_id = w.id AND wp.status = 'written'
          JOIN stage_slices sl ON sl.id = wp.stage_slice_id
-         WHERE u.status IN ('active', 'tape_only') AND {in_service}
+         WHERE {judged} AND {in_service}
            AND (?1 IS NULL OR u.name = ?1)
          GROUP BY w.id
          ORDER BY u.name, s.version, MIN(sl.slice_number), v.label",
+        judged = judged_unit_status("u"),
         in_service = crate::policy::coverage::in_service("v"),
     ))?;
     let mut out: std::collections::BTreeMap<String, Vec<RangeHolding>> = Default::default();
@@ -8012,6 +8028,44 @@ Read error counter page  [0x3]
             assert!(range_holdings_by_unit(&c.conn, Some("other"))
                 .unwrap()
                 .is_empty());
+        }
+
+        /// LC-2 (#613): `report copies` lists every unit `audit`, `report
+        /// needs` and `report fire-risk` judge, a `missing` one among them
+        /// (its source is gone and the tapes are what is left), with its
+        /// copies and the tapes holding a range of it.
+        #[test]
+        fn report_copies_lists_a_missing_unit_as_audit_judges_it() {
+            let c = item_93();
+            c.conn
+                .execute(
+                    "UPDATE units SET status = 'missing' WHERE name = 'span'",
+                    [],
+                )
+                .unwrap();
+            let rows = copies_rows(&c.conn, None).unwrap();
+            let span = rows
+                .iter()
+                .find(|r| r.0 == "span")
+                .unwrap_or_else(|| panic!("a missing unit is listed: {rows:?}"));
+            assert_eq!(span.1, 2, "its copies are counted as for any unit");
+            assert_eq!(span.3.as_deref(), Some("SPAN-1,SPAN-2,SPAN-3"));
+            let held = range_holdings_by_unit(&c.conn, Some("span")).unwrap();
+            assert_eq!(held["span"].len(), 2, "{held:?}");
+            // Every status `audit` judges is listed.
+            for status in crate::cli::audit::ACTIVE_TAPE_ONLY_MISSING {
+                c.conn
+                    .execute(
+                        "UPDATE units SET status = ?1 WHERE name = 'span'",
+                        params![status],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    copies_rows(&c.conn, Some("span")).unwrap().len(),
+                    1,
+                    "{status}"
+                );
+            }
         }
     }
 
