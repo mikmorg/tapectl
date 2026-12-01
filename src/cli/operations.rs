@@ -12005,9 +12005,10 @@ mod tests {
             out
         }
 
-        fn events(
-            conn: &Connection,
-        ) -> Vec<(String, String, String, Option<String>, Option<String>)> {
+        /// One audit row: entity type, label, action, old and new value.
+        type Audit = (String, String, String, Option<String>, Option<String>);
+
+        fn events(conn: &Connection) -> Vec<Audit> {
             let mut stmt = conn
                 .prepare(
                     "SELECT entity_type, COALESCE(entity_label, ''), action, old_value, new_value
