@@ -717,7 +717,8 @@ heir kit written to ~/heir-kit
   COVER.txt        the printable cover sheet (print this)
   escrow-kit.html  same content with a QR, for a browser's print dialog
   catalog.db.age   encrypted catalog, 776.5 KiB, covering 1 sealed volume
-  tapectl-2.0.0    the program that made this kit, 89.5 MiB, sha256 f52a1c894bed… (named on the sheet) (named on the sheet)
+  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 202.6 KiB, sha256 1712d7968b13… (named on the sheet)
+  tapectl-2.0.0    the program that made this kit, 89.5 MiB, sha256 f52a1c894bed… (named on the sheet)
 note: this tapectl is not static; the sheet names the release's static build, https://github.com/mikmorg/tapectl/releases/download/v2.0.0/tapectl-2.0.0-x86_64-linux-musl. To put it in the kit, download it, check it against that release's SHA256SUMS, and run this again with --static-binary FILE
 
 still to do, and only you can do it:
@@ -729,7 +730,7 @@ still to do, and only you can do it:
   4. store copies in at least TWO independent failure domains
 ```
 
-The kit also carries a copy of the tapectl program that made it (the fourth file, with
+The kit also carries a copy of the tapectl program that made it (the fifth file, with
 its size and sha256 on the cover sheet), so the heir's one tool that reads a tape the way tapectl does
 (and asks for the next cartridge of a unit that spans) does not depend on a repository still existing.
 

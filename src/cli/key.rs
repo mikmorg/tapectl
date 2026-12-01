@@ -532,95 +532,120 @@ pub fn run(
                 static_binary.as_deref(),
             )?;
             if json_output {
-                crate::render::print_json(&serde_json::json!({
-                    "out_dir": report.out_dir,
-                    "cover_txt": report.cover_txt,
-                    "html": report.html,
-                    "catalog_age": report.catalog_age,
-                    "tapectl_copy": report.tapectl_copy,
-                    "tapectl_sha256": report.tapectl_sha256,
-                    "tapectl_bytes": report.tapectl_bytes,
-                    "program_is_static": report.program_is_static,
-                    "static_copy": report.static_copy.as_ref().map(|c| serde_json::json!({
-                        "path": c.path,
-                        "sha256": c.sha256,
-                        "bytes": c.bytes,
-                    })),
-                    "static_url": report.static_url,
-                    "catalog_bytes": report.catalog_bytes,
-                    "sealed_volumes": report.sealed_volumes,
-                    "escrow_public_key": report.escrow_public_key,
-                }));
+                crate::render::print_json(&escrow_kit_json(&report));
             } else {
-                println!("heir kit written to {}", report.out_dir.display());
-                println!("  COVER.txt        the printable cover sheet (print this)");
-                println!("  escrow-kit.html  same content with a QR, for a browser's print dialog");
-                println!(
-                    "  catalog.db.age   encrypted catalog, {}, covering {}",
-                    crate::progress::format_bytes(report.catalog_bytes as u64),
-                    crate::render::plural(
-                        report.sealed_volumes as i64,
-                        "sealed volume",
-                        "sealed volumes"
-                    )
-                );
-                println!(
-                    "  {:<16} the program that made this kit, {}, sha256 {} (named on the sheet)",
-                    report
-                        .tapectl_copy
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    crate::progress::format_bytes(report.tapectl_bytes as u64),
-                    report.tapectl_sha256
-                );
-                // #486: where the heir's static tapectl is.
-                if let Some(c) = &report.static_copy {
-                    println!(
-                        "  {} the release's static build, to try first on a different Linux, {}, sha256 {} (named on the sheet)",
-                        c.path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        crate::progress::format_bytes(c.bytes),
-                        c.sha256
-                    );
-                } else if report.program_is_static {
-                    println!(
-                        "  this tapectl is static, so its copy is the static binary: it runs on any Linux on {} machines",
-                        std::env::consts::ARCH
-                    );
+                for line in escrow_kit_lines(&report) {
+                    println!("{line}");
                 }
-                if let Some(url) = &report.static_url {
-                    println!(
-                        "note: this tapectl is not static; the sheet names the release's static build, {url}. \
-                         To put it in the kit, download it, check it against that release's SHA256SUMS, \
-                         and run this again with --static-binary FILE"
-                    );
-                }
-                println!();
-                // ADR-0005 puts the custody requirements on the printed sheet,
-                // but the operator is standing here now — and the kit has no
-                // value at all until these three things happen.
-                // The kit prints only the escrow PUBLIC key; the secret was
-                // shown once by `init` and is stored nowhere (ADR-0005), so
-                // the sheet has a box for it and this list must name that
-                // step or the printed kit opens nothing (issue #341).
-                println!("still to do, and only you can do it:");
-                println!("  1. print COVER.txt (or the HTML page)");
-                println!(
-                    "  2. copy the escrow SECRET (AGE-SECRET-KEY-1..., shown once by `tapectl init`)"
-                );
-                println!(
-                    "     by hand into the box marked WRITE IT HERE -- the kit prints only the"
-                );
-                println!("     public half, and without the secret the sheet opens nothing");
-                println!("  3. seal it in a tamper-evident envelope");
-                println!("  4. store copies in at least TWO independent failure domains");
             }
         }
     }
     Ok(())
+}
+
+/// `key escrow-kit --json`'s object: each file the kit holds, with what the
+/// command reports of it.
+fn escrow_kit_json(report: &crate::crypto::escrow_kit::KitReport) -> serde_json::Value {
+    serde_json::json!({
+        "out_dir": report.out_dir,
+        "cover_txt": report.cover_txt,
+        "html": report.html,
+        "catalog_age": report.catalog_age,
+        "restore_sh": report.restore_sh,
+        "restore_sh_sha256": report.restore_sh_sha256,
+        "restore_sh_bytes": report.restore_sh_bytes,
+        "tapectl_copy": report.tapectl_copy,
+        "tapectl_sha256": report.tapectl_sha256,
+        "tapectl_bytes": report.tapectl_bytes,
+        "program_is_static": report.program_is_static,
+        "static_copy": report.static_copy.as_ref().map(|c| serde_json::json!({
+            "path": c.path,
+            "sha256": c.sha256,
+            "bytes": c.bytes,
+        })),
+        "static_url": report.static_url,
+        "catalog_bytes": report.catalog_bytes,
+        "sealed_volumes": report.sealed_volumes,
+        "escrow_public_key": report.escrow_public_key,
+    })
+}
+
+/// `key escrow-kit`'s listing: each file the kit holds, then what only the
+/// operator can do. Separate from the printing so a test pins it.
+fn escrow_kit_lines(report: &crate::crypto::escrow_kit::KitReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!("heir kit written to {}", report.out_dir.display()));
+    lines.push("  COVER.txt        the printable cover sheet (print this)".to_string());
+    lines.push(
+        "  escrow-kit.html  same content with a QR, for a browser's print dialog".to_string(),
+    );
+    lines.push(format!(
+        "  catalog.db.age   encrypted catalog, {}, covering {}",
+        crate::progress::format_bytes(report.catalog_bytes),
+        crate::render::plural(report.sealed_volumes, "sealed volume", "sealed volumes")
+    ));
+    // Item 317: the kit's RESTORE.sh, as the cover sheet names it.
+    lines.push(format!(
+        "  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, \
+         {}, sha256 {} (named on the sheet)",
+        crate::progress::format_bytes(report.restore_sh_bytes),
+        report.restore_sh_sha256
+    ));
+    lines.push(format!(
+        "  {:<16} the program that made this kit, {}, sha256 {} (named on the sheet)",
+        report
+            .tapectl_copy
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        crate::progress::format_bytes(report.tapectl_bytes),
+        report.tapectl_sha256
+    ));
+    // #486: where the heir's static tapectl is.
+    if let Some(c) = &report.static_copy {
+        lines.push(format!(
+            "  {} the release's static build, to try first on a different Linux, {}, sha256 {} (named on the sheet)",
+            c.path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            crate::progress::format_bytes(c.bytes),
+            c.sha256
+        ));
+    } else if report.program_is_static {
+        lines.push(format!(
+            "  this tapectl is static, so its copy is the static binary: it runs on any Linux on {} machines",
+            std::env::consts::ARCH
+        ));
+    }
+    if let Some(url) = &report.static_url {
+        lines.push(format!(
+            "note: this tapectl is not static; the sheet names the release's static build, {url}. \
+             To put it in the kit, download it, check it against that release's SHA256SUMS, \
+             and run this again with --static-binary FILE"
+        ));
+    }
+    lines.push(String::new());
+    // ADR-0005 puts the custody requirements on the printed sheet,
+    // but the operator is standing here now — and the kit has no
+    // value at all until these three things happen.
+    // The kit prints only the escrow PUBLIC key; the secret was
+    // shown once by `init` and is stored nowhere (ADR-0005), so
+    // the sheet has a box for it and this list must name that
+    // step or the printed kit opens nothing (issue #341).
+    lines.push("still to do, and only you can do it:".to_string());
+    lines.push("  1. print COVER.txt (or the HTML page)".to_string());
+    lines.push(
+        "  2. copy the escrow SECRET (AGE-SECRET-KEY-1..., shown once by `tapectl init`)"
+            .to_string(),
+    );
+    lines.push(
+        "     by hand into the box marked WRITE IT HERE -- the kit prints only the".to_string(),
+    );
+    lines.push("     public half, and without the secret the sheet opens nothing".to_string());
+    lines.push("  3. seal it in a tamper-evident envelope".to_string());
+    lines.push("  4. store copies in at least TWO independent failure domains".to_string());
+    lines
 }
 
 /// `key generate --escrow`: mint the permanent escrow identity (ADR-0005).
@@ -1121,6 +1146,63 @@ fn truncate_fingerprint(fp: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kit as `escrow_kit::generate` reports one, for the listing's tests.
+    fn kit_report() -> crate::crypto::escrow_kit::KitReport {
+        let dir = std::path::PathBuf::from("/home/op/heir-kit");
+        crate::crypto::escrow_kit::KitReport {
+            out_dir: dir.clone(),
+            cover_txt: dir.join("COVER.txt"),
+            html: dir.join("escrow-kit.html"),
+            catalog_age: dir.join("catalog.db.age"),
+            restore_sh: dir.join("RESTORE.sh"),
+            restore_sh_sha256: "5e".repeat(32),
+            restore_sh_bytes: 123_456,
+            tapectl_copy: dir.join("tapectl-2.1.0"),
+            tapectl_sha256: "f5".repeat(32),
+            tapectl_bytes: 93_847_552,
+            program_is_static: false,
+            static_copy: None,
+            static_url: None,
+            catalog_bytes: 795_136,
+            escrow_public_key: "age1escrow".to_string(),
+            sealed_volumes: 1,
+        }
+    }
+
+    /// The kit's RESTORE.sh (item 317) is listed with the other files, its
+    /// size and sha256 as the cover sheet names them, and the `--json`
+    /// object names it in the shape the program's copy has.
+    #[test]
+    fn the_kit_listing_and_its_json_name_the_kits_restore_sh() {
+        let report = kit_report();
+        let lines = escrow_kit_lines(&report);
+        let line = lines
+            .iter()
+            .find(|l| l.trim_start().starts_with("RESTORE.sh "))
+            .unwrap_or_else(|| panic!("RESTORE.sh is listed: {lines:#?}"));
+        assert!(line.contains(&"5e".repeat(32)), "{line}");
+        assert!(line.contains("120.6 KiB"), "{line}");
+        assert!(line.contains("(named on the sheet)"), "{line}");
+        // In the files' column, as the others are.
+        let column = |l: &str| l.len() - l.trim_start().len();
+        assert_eq!(column(line), column(&lines[1]), "{lines:#?}");
+        let after = line.find("RESTORE.sh").unwrap() + "RESTORE.sh".len();
+        let cover = &lines[1];
+        let cover_after = cover.find("COVER.txt").unwrap() + "COVER.txt".len();
+        assert_eq!(
+            after + line[after..].len() - line[after..].trim_start().len(),
+            cover_after + cover[cover_after..].len() - cover[cover_after..].trim_start().len(),
+            "the description starts in the same column: {lines:#?}"
+        );
+
+        let json = escrow_kit_json(&report);
+        assert_eq!(json["restore_sh"], "/home/op/heir-kit/RESTORE.sh");
+        assert_eq!(json["restore_sh_sha256"], "5e".repeat(32));
+        assert_eq!(json["restore_sh_bytes"], 123_456);
+        // The copy of the program keeps its keys.
+        assert_eq!(json["tapectl_bytes"], 93_847_552);
+    }
 
     /// `KeyRow`'s own `Serialize` shape (issue: C2 row-listing drift). Not
     /// wired into `key list --json`, which already serializes

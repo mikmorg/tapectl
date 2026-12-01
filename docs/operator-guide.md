@@ -536,6 +536,7 @@ heir kit written to ~/heir-kit
   COVER.txt        the printable cover sheet (print this)
   escrow-kit.html  same content with a QR, for a browser's print dialog
   catalog.db.age   encrypted catalog, 776.5 KiB, covering 1 sealed volume
+  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 202.6 KiB, sha256 1712d7968b13beeb391bc3ae0a43371801d47a0e9c67f3ee8486f39f15557a18 (named on the sheet)
   tapectl-2.0.0    the program that made this kit, 89.5 MiB, sha256 f52a1c894bed709c265d406d7c2ca4c8e38659ae1df25617805eb584cbd08555 (named on the sheet)
 note: this tapectl is not static; the sheet names the release's static build, https://github.com/mikmorg/tapectl/releases/download/v2.0.0/tapectl-2.0.0-x86_64-linux-musl. To put it in the kit, download it, check it against that release's SHA256SUMS, and run this again with --static-binary FILE
 
