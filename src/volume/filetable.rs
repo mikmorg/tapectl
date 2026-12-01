@@ -96,13 +96,21 @@ impl Kind {
 
 /// Whether `escaped`, a member's path (or a hard link's target) as the file
 /// table and the catalog hold it, is one the writer makes (§1.5; #606 C-2):
-/// relative, with no `..` component, no `/` written as `\x2f`, and in the
-/// writer's own escape of its bytes (unescaped and escaped again, the same
-/// text). A path that is not could lead a reader out of the destination it
-/// joins the path to, or to a name the writer did not mean, so every reader
-/// refuses it, naming it, before it touches the disk. The root `.` passes.
+/// with no NUL byte (raw or written `\x00`), relative, with no `..`
+/// component, no `/` written as `\x2f`, and in the writer's own escape of
+/// its bytes (unescaped and escaped again, the same text). A path that is
+/// not could lead a reader out of the destination it joins the path to, or
+/// to a name the writer did not mean, so every reader refuses it, naming it,
+/// before it touches the disk. The root `.` passes. No name on a disk holds
+/// a NUL, and the system refuses one whole, so the NUL is refused first, by
+/// name, as RESTORE.sh refuses its row first (#613 D-1, ADR-0012 items 313, 314).
 pub fn check_member_path(escaped: &str) -> std::result::Result<(), String> {
     let bytes = unescape(escaped).map_err(|e| format!("{escaped:?}: {e}"))?;
+    if bytes.contains(&0) {
+        return Err(format!(
+            "{escaped:?} holds a NUL byte, which no name on a disk holds"
+        ));
+    }
     let slashes = |b: &[u8]| b.iter().filter(|&&c| c == b'/').count();
     if slashes(&bytes) != slashes(escaped.as_bytes()) {
         return Err(format!("{escaped:?} holds a `/` written as `\\x2f`"));
@@ -850,6 +858,28 @@ mod tests {
             "{H}f\t1\t0\t1024\t5\t{HASH}\tcaf\\xe9/a..b\t\nf\t1\t1024\t2048\t5\t{HASH}\t\\\\x2f\t\n"
         );
         assert_eq!(read_all(ok.as_bytes()).unwrap().1.len(), 2);
+    }
+
+    /// D-1 (#613, item 314): a NUL in a path, raw or written `\x00`, is
+    /// refused by name. No name on a disk holds one, and the system would
+    /// refuse the name whole; RESTORE.sh's shell drops it instead, so
+    /// `..<NUL>/x` would become `../x`. A link target is held to the same.
+    #[test]
+    fn a_path_holding_a_nul_is_refused_by_name() {
+        for path in ["..\0/victim", "a\0b", "\0", "a/\\x00/b"] {
+            let e = check_member_path(path).unwrap_err();
+            assert!(
+                e.contains("a NUL") && e.contains(&format!("{path:?}")),
+                "{path:?}: {e}"
+            );
+            let text = format!("{H}f\t1\t0\t1024\t5\t{HASH}\t{path}\t\n");
+            let e = refused(&text);
+            assert!(e.contains("`path`") && e.contains("a NUL"), "{path:?}: {e}");
+        }
+        let text =
+            format!("{H}f\t1\t0\t1024\t5\t{HASH}\ta\t\nh\t1\t1024\t1536\t0\t{HASH}\tb\ta\0\n");
+        let e = refused(&text);
+        assert!(e.contains("`link target`") && e.contains("a NUL"), "{e}");
     }
 
     /// A row holds its path escaped: a raw TAB, LF or CR, or a text that is
