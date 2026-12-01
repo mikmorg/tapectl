@@ -56,3 +56,18 @@ argument that this re-litigates ADR-0005's rejection, but a fact nobody is shown
 moment it matters is a fact nobody acts on); and printing nothing but the cover sheet, with
 tapectl tracking no state at all (honors the rejection literally and leaves the named
 failure mode undefended).
+
+## Amendment, 2026-12-01: the kit carries the current RESTORE.sh
+
+*Ruled by the CTO in ADR-0012 item 317 (RD-5, "Test now, kit in 2.0.1"), built in 2.1.0.*
+
+The kit gains a file, `RESTORE.sh`: exactly the bytes the build that made the kit writes to
+tape as File 2, mode 0755. The cover sheet and the HTML page name it with its size and sha256,
+as they name the copy of `tapectl`. A RESTORE.sh reads every older Layout 3 tape (item 317's
+first half, held by `tests/recorded_tape.rs`), so when a tape's own File 2 does not read, the
+heir runs the kit's copy in its place with the same options. The kit's list is now `COVER.txt`,
+`escrow-kit.html`, `catalog.db.age`, `RESTORE.sh` and `tapectl-<version>`.
+
+The plaintext snapshot of the catalog that the bundle is encrypted from is made in the home's
+work directory (mode 0700, swept by `stage clean`), never in the kit's directory, which is often
+removable media (the review's S-2).
