@@ -530,6 +530,17 @@ tape_init() {
   why=$(head -n 1 "$WORK/mt.err" 2>/dev/null || true)
   case "$ver $why" in
   *mt-st*)
+    # mt-st's setblk answers "No medium found" while a cartridge still loads,
+    # where a rewind waits for the load (measured on an HP LTO-6, heir2-C2):
+    # one rewind, and the setblk once more.
+    case $why in
+    *"No medium found"*)
+      note "$DEVICE has no cartridge ready: waiting once for one still loading (mt rewind)."
+      "$MT" -f "$DEVICE" rewind 2>/dev/null || true
+      if "$MT" -f "$DEVICE" setblk "$BLOCK" 2>"$WORK/mt.err"; then return 0; fi
+      why=$(head -n 1 "$WORK/mt.err" 2>/dev/null || true)
+      ;;
+    esac
     die "cannot set the block size on $DEVICE: ${why:-mt failed}
        mt-st itself refused, so the device is the problem: is $DEVICE a tape drive with a cartridge loaded?
        List the drives: ls -l /dev/tape/by-id/"

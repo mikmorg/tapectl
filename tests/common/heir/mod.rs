@@ -898,6 +898,12 @@ impl Tape {
 /// Every call appends a line to `$FAKE_TAPE/ops`. `FAKE_MT_GNU=1` makes it
 /// GNU cpio's mt (no setblk, its own status wording); `FAKE_MT_STATUS_LIE=1`
 /// makes `status` report one file further on than the head really is.
+/// `$FAKE_TAPE/loading` holding N: the next N `setblk` calls answer "No
+/// medium found" (exit 2), as mt-st does while a cartridge loads
+/// ([`Heir::loading`]); `$FAKE_TAPE/no-medium`: every call answers it
+/// (`setblk` exit 2, the rest exit 1), as for an empty drive
+/// ([`Heir::no_medium`]). Both were measured on home2's HP LTO-6
+/// (docs/runs/2026-11-29-heir2-c2-load.md).
 const FAKE_MT: &str = r#"#!/bin/sh
 T="$FAKE_TAPE"
 D="$FAKE_FILES"
@@ -912,6 +918,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 echo "mt $op${n:+ $n}" >>"$T/ops"
+if [ -e "$T/no-medium" ]; then
+  echo "/dev/nst0: No medium found" >&2
+  if [ "$op" = setblk ]; then exit 2; fi
+  exit 1
+fi
+if [ "$op" = setblk ] && [ -s "$T/loading" ] && [ "$(cat "$T/loading")" -gt 0 ]; then
+  echo $(($(cat "$T/loading") - 1)) >"$T/loading"
+  echo "/dev/nst0: No medium found" >&2
+  exit 2
+fi
 pos=$(cat "$T/pos")
 count=$(ls "$D/" | wc -l)
 case "$op" in
@@ -982,6 +998,10 @@ for a in "$@"; do
 done
 pos=$(cat "$T/pos")
 echo "dd $pos" >>"$T/ops"
+if [ -e "$T/no-medium" ]; then
+  echo "dd: failed to open '/dev/nst0': No medium found" >&2
+  exit 1
+fi
 # The read of a tape file with a count (#596 C-2) stops after that many blocks,
 # as dd does; what was asked is written to dd.counts, "<file> <count>".
 if [ -n "$count" ]; then echo "$pos $count" >>"$T/dd.counts"; fi
@@ -1323,6 +1343,23 @@ impl Heir {
             .open(r.join("state/ops"))
             .unwrap();
         writeln!(ops, "swap").unwrap();
+    }
+
+    /// The next `n` `setblk` calls answer "No medium found", as mt-st does
+    /// while a cartridge is still loading; then the drive behaves.
+    pub fn loading(&self, n: usize) {
+        fs::write(self.root.path().join("state/loading"), n.to_string()).unwrap();
+    }
+
+    /// Every `mt` and `dd` call answers "No medium found" (`on`), as with no
+    /// cartridge in the drive, or the drive behaves again.
+    pub fn no_medium(&self, on: bool) {
+        let p = self.root.path().join("state/no-medium");
+        if on {
+            fs::write(p, "").unwrap();
+        } else {
+            let _ = fs::remove_file(p);
+        }
     }
 
     /// The name of the cartridge in the drive.

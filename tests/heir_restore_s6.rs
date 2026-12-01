@@ -3501,3 +3501,223 @@ fn a_cartridge_whose_first_file_is_64_mib_is_read_no_further_than_16_mib() {
     every_read_of_file_is_capped(&h, 0, "after done");
     every_read_of_file_is_capped(&h, 3, "after done");
 }
+
+// ---- heir2-C2 (ADR-0012 item 324): a cartridge still loading ----
+
+const SETBLK: &str = "mt setblk 524288";
+const REFUSED: &str = "mt-st itself refused, so the device is the problem";
+
+/// The ops after the last `swap` line (the cartridge loaded at the prompt),
+/// up to `end` ops of the whole log.
+fn ops_after_swap(h: &Heir, end: usize) -> Vec<String> {
+    let ops = h.ops();
+    let ops = &ops[..end.min(ops.len())];
+    let at = ops
+        .iter()
+        .rposition(|l| l == "swap")
+        .expect("a cartridge was loaded");
+    ops[at + 1..].to_vec()
+}
+
+/// heir2-C2: a `setblk` given while the cartridge loads answers "No medium
+/// found" (measured on home2's HP LTO-6, docs/runs/2026-11-29-heir2-c2-load.md).
+/// At the start of a run the drive is given the load (one `rewind`, which
+/// waits for it) and the `setblk` is asked once more: the restore completes
+/// with the truth, the tree of a run on a ready drive.
+#[test]
+fn a_cartridge_still_loading_at_the_start_is_waited_for() {
+    let t = two();
+    let base = Heir::of(t);
+    let want = base.dest("out");
+    let ke = key(&base, Who::Escrow);
+    let o = base.run(&["--restore", "--key", &ke, "--all", "--to", dstr(&want)]);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    let h = Heir::of(t);
+    h.loading(1);
+    let dest = h.dest("out");
+    let o = h.run(&["--restore", "--key", &ke, "--all", "--to", dstr(&dest)]);
+    let all = o.all();
+    assert_eq!(o.code, 0, "{all}");
+    assert!(o.stdout.contains("RESTORE COMPLETE: 2 unit(s)"), "{all}");
+    assert!(!all.contains("FATAL"), "{all}");
+    assert_eq!(heir::tree(&dest), heir::tree(&want), "{all}");
+    assert_eq!(
+        h.ops()[..3],
+        [SETBLK, "mt rewind", SETBLK],
+        "setblk, the rewind that waits for the load, setblk: {:?}",
+        h.ops()
+    );
+}
+
+/// heir2-C2 at the prompt: the cartridge loaded and ENTER pressed at once,
+/// its first `setblk` answered "No medium found": the probe gives the drive
+/// the load (one `rewind`) and asks again, and the cartridge is taken at the
+/// first ENTER. The unit completes as on a ready drive.
+#[test]
+fn a_cartridge_still_loading_at_the_prompt_is_taken_at_the_first_enter() {
+    let t = span2();
+    let second = t[1].label.as_str();
+    let base = Heir::of_series(&[&t[0], &t[1]]);
+    let want = base.dest("out");
+    let o = restore_span(&base, &want, &[second]);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    let h = Heir::of_series(&[&t[0], &t[1]]);
+    let dest = h.dest("out");
+    let ka = key(&h, Who::TenantA);
+    let o = h.run_prompted(
+        &["--restore", "--key", &ka, "--all", "--to", dstr(&dest)],
+        |k, _| {
+            if k == 1 {
+                h.load(second);
+                h.loading(1);
+                Some(String::new())
+            } else {
+                Some("done".into())
+            }
+        },
+    );
+    let all = o.all();
+    assert_eq!(all.matches(heir::PROMPT).count(), 1, "taken at once: {all}");
+    assert_eq!(o.code, 0, "{all}");
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{all}");
+    assert!(
+        all.contains(&format!("This cartridge identifies as: {second}")),
+        "{all}"
+    );
+    assert_eq!(heir::tree(&dest), heir::tree(&want), "{all}");
+    let after = ops_after_swap(&h, usize::MAX);
+    assert_eq!(
+        after[..3],
+        [SETBLK, "mt rewind", SETBLK],
+        "the probe: setblk, the rewind that waits, setblk: {after:?}"
+    );
+}
+
+/// The controls of heir2-C2's wait. An empty drive (every `mt` answers "No
+/// medium found") ends the run with today's FATAL, after one `rewind` tried
+/// and one `setblk` more; a `setblk` refused for another reason dies at once,
+/// with no rewind; a ready drive's calls are exactly today's (the sequence of
+/// a `--info` run, the script's before the wait).
+#[test]
+fn an_empty_drive_or_another_refusal_ends_as_before_and_a_ready_drive_is_unchanged() {
+    let t = two();
+    // A ready drive: today's calls, exactly.
+    let h = Heir::of(t);
+    let o = h.run(&["--info"]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_eq!(h.ops(), READY_INFO_OPS, "{}", o.all());
+    // An empty drive.
+    let h = Heir::of(t);
+    h.no_medium(true);
+    let o = h.run(&["--info"]);
+    let all = o.all();
+    assert_eq!(o.code, 1, "{all}");
+    assert!(
+        o.stderr
+            .contains("FATAL: cannot set the block size on /dev/nst0: /dev/nst0: No medium found")
+            && o.stderr.contains(REFUSED)
+            && o.stderr
+                .contains("is /dev/nst0 a tape drive with a cartridge loaded?"),
+        "{all}"
+    );
+    assert_eq!(
+        h.ops(),
+        [SETBLK, "mt rewind", SETBLK],
+        "one rewind tried, then the refusal: {all}"
+    );
+    // Another refusal: no rewind.
+    let h = Heir::of(t);
+    let o = h.run_with(&["--info"], &[("FAKE_MT_SETBLK_FAILS", "1")]);
+    let all = o.all();
+    assert_eq!(o.code, 1, "{all}");
+    assert!(
+        o.stderr.contains("FATAL: cannot set the block size on /dev/nst0: mt: /dev/nst0: setblk failed: No such device")
+            && o.stderr.contains(REFUSED),
+        "{all}"
+    );
+    assert_eq!(h.ops(), [SETBLK], "no rewind: {all}");
+    // Loading, then refused for another reason: the refusal quotes the last
+    // answer, not the first.
+    let h = Heir::of(t);
+    h.loading(1);
+    let o = h.run_with(&["--info"], &[("FAKE_MT_SETBLK_FAILS", "1")]);
+    let all = o.all();
+    assert_eq!(o.code, 1, "{all}");
+    assert!(
+        o.stderr.contains(
+            "FATAL: cannot set the block size on /dev/nst0: mt: /dev/nst0: setblk failed: No such device"
+        ) && o.stderr.contains(REFUSED),
+        "{all}"
+    );
+    assert_eq!(h.ops(), [SETBLK, "mt rewind", SETBLK], "{all}");
+}
+
+/// The calls of `--info` on `two()` in a ready drive, as the script made them
+/// before the wait for a loading cartridge.
+const READY_INFO_OPS: &[&str] = &[
+    "mt setblk 524288",
+    "mt rewind",
+    "dd 0",
+    "mt status",
+    "mt fsf 2",
+    "dd 3",
+    "mt eod",
+    "mt bsfm 2",
+    "dd 19",
+];
+
+/// The control at the prompt: a cartridge loaded into a drive that answers
+/// "No medium found" to every call is refused as before (the probe's NOTE,
+/// the prompt asks again), after one `rewind` tried; nothing is taken from
+/// it, and `done` goes on without it. A ready cartridge's probe makes today's
+/// calls.
+#[test]
+fn an_empty_drive_at_the_prompt_is_refused_as_before_after_one_rewind() {
+    let t = span2();
+    let second = t[1].label.as_str();
+    let h = Heir::of_series(&[&t[0], &t[1]]);
+    let dest = h.dest("out");
+    let ka = key(&h, Who::TenantA);
+    let mut at_second = 0;
+    let o = h.run_prompted(
+        &["--restore", "--key", &ka, "--all", "--to", dstr(&dest)],
+        |k, _| match k {
+            1 => {
+                h.load(second);
+                h.no_medium(true);
+                Some(String::new())
+            }
+            2 => {
+                at_second = h.ops().len();
+                Some("done".into())
+            }
+            _ => Some("quit".into()),
+        },
+    );
+    let all = o.all();
+    assert_eq!(all.matches(heir::PROMPT).count(), 2, "{all}");
+    assert_eq!(o.code, 1, "{all}");
+    assert!(
+        all.contains("NOTE: cannot set the block size on /dev/nst0: /dev/nst0: No medium found")
+            && all.contains(REFUSED),
+        "the probe's NOTE: {all}"
+    );
+    assert!(!all.contains("This cartridge identifies as"), "{all}");
+    assert_eq!(
+        ops_after_swap(&h, at_second),
+        [SETBLK, "mt rewind", SETBLK],
+        "one rewind tried at the prompt: {all}"
+    );
+    // A ready cartridge at the prompt: today's probe.
+    let h = Heir::of_series(&[&t[0], &t[1]]);
+    let dest = h.dest("out");
+    let o = restore_span(&h, &dest, &[second]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let after = ops_after_swap(&h, usize::MAX);
+    assert_eq!(after[..2], [SETBLK, "mt rewind"], "{after:?}");
+    assert_eq!(
+        after.iter().filter(|l| l.as_str() == SETBLK).count(),
+        1,
+        "{after:?}"
+    );
+}
