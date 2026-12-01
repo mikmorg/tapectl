@@ -6533,7 +6533,10 @@ impl SealedHolder {
             ),
             SealedHolder::NotHeld => format!(
                 "This catalog holds no volume of that identity (`tapectl volume identify` shows \
-                 what the tape says). {ERASE} {NEVER_DEGAUSS}"
+                 what the tape says). If it is a volume this catalog lost (a tape written after \
+                 the catalog's backup, ADR-0012 item 316), `tapectl catalog rebuild \
+                 --from-volume --device <DEVICE> --key <KEY>` attaches it from the tape; erase \
+                 nothing then. {ERASE} {NEVER_DEGAUSS}"
             ),
             SealedHolder::NotAsked => format!(
                 "If this cartridge should be reused: retire its current volume if this catalog \
@@ -19483,6 +19486,25 @@ mod tests {
             assert!(!msg.contains("live copy"), "{msg}");
             assert!(!msg.contains("mt -f"), "{msg}");
         }
+
+        // ADR-0012 item 316 (DP-3): a sealed volume this catalog does not
+        // hold may be one it lost (a tape written after the catalog's
+        // backup), so the refusal names the rebuild before the erase; a
+        // given-up volume the catalog holds is not that case.
+        let not_held = refuse(SealedHolder::NotHeld);
+        assert!(
+            not_held.contains("`tapectl catalog rebuild --from-volume --device <DEVICE>"),
+            "{not_held}"
+        );
+        assert!(
+            not_held.find("catalog rebuild") < not_held.find("`tapectl cartridge erase`"),
+            "the rebuild is named before the erase: {not_held}"
+        );
+        let given_up = refuse(SealedHolder::GivenUp {
+            label: "L6-0003".into(),
+            status: "retired".into(),
+        });
+        assert!(!given_up.contains("catalog rebuild"), "{given_up}");
     }
 
     /// ADR-0012 item 216: [`SealedHolder::of`] reads the catalog by File 0's

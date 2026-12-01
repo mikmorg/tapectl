@@ -904,7 +904,10 @@ fn this_catalogs_own_sealed_volume_is_ejected_never_erased() {
         "init.out",
         &format!(
             "{sealed}This catalog holds no volume of that identity (`tapectl volume identify` \
-             shows what the tape says). To reuse the cartridge: `tapectl cartridge erase` erases \
+             shows what the tape says). If it is a volume this catalog lost (a tape written \
+             after the catalog's backup, ADR-0012 item 316), `tapectl catalog rebuild \
+             --from-volume --device <DEVICE> --key <KEY>` attaches it from the tape; erase \
+             nothing then. To reuse the cartridge: `tapectl cartridge erase` erases \
              the tape in the drive, reads it back and records it.\n"
         ),
     )
