@@ -260,8 +260,9 @@ pub fn classify_seal_ending(seal: &ParsedSeal, planned_file_count: u64) -> SealE
 // --- serde-facing shapes -----------------------------------------------
 //
 // Every integer is deserialized as i64 (TOML's native integer width) and
-// narrowed by an explicit `as` cast afterward, sidestepping any question of
-// whether the `toml` crate's Deserializer narrows i64 -> i32/u32 on its own.
+// narrowed afterward, sidestepping any question of whether the `toml`
+// crate's Deserializer narrows i64 -> i32/u32 on its own. A file list's
+// values are narrowed by checked conversions ([`index_entries`], DI-11).
 
 #[derive(Debug, Deserialize)]
 struct FileEntryToml {
@@ -272,15 +273,50 @@ struct FileEntryToml {
     sha256_encrypted: Option<String>,
 }
 
-impl From<FileEntryToml> for ParsedIndexEntry {
-    fn from(t: FileEntryToml) -> Self {
-        ParsedIndexEntry {
-            position: t.position as i32,
-            type_label: t.type_label,
-            size_bytes: t.size_bytes.map(|v| v as u64),
-            sha256_encrypted: t.sha256_encrypted,
-        }
-    }
+/// The `[[files]]` entries of `what` (the front index, or the seal marker's
+/// copy of it), each value checked as it is narrowed (DI-11, #613): a
+/// `position` no i32 holds, a negative `size_bytes`, and sizes whose total no
+/// u64 holds are refused by name. An `as` cast made `size_bytes = -1` the
+/// u64's largest value, and a sum of the sizes then overflowed. A sound tape
+/// states none of them: its positions count its files, and its sizes sum to
+/// what one cartridge holds.
+fn index_entries(what: &str, files: Vec<FileEntryToml>) -> Result<Vec<ParsedIndexEntry>> {
+    let mut total: u64 = 0;
+    files
+        .into_iter()
+        .map(|t| {
+            let position = i32::try_from(t.position).map_err(|_| {
+                TapectlError::Other(format!(
+                    "{what}: a file states position = {}, which no file on a tape has",
+                    t.position
+                ))
+            })?;
+            let size_bytes = t
+                .size_bytes
+                .map(|v| {
+                    let size = u64::try_from(v).map_err(|_| {
+                        TapectlError::Other(format!(
+                            "{what}: the file at position {position} states size_bytes = {v}, \
+                             and no file has a negative size"
+                        ))
+                    })?;
+                    total = total.checked_add(size).ok_or_else(|| {
+                        TapectlError::Other(format!(
+                            "{what}: the files' size_bytes, through the file at position \
+                             {position}, total more than any count of bytes holds (2^64)"
+                        ))
+                    })?;
+                    Ok::<u64, TapectlError>(size)
+                })
+                .transpose()?;
+            Ok(ParsedIndexEntry {
+                position,
+                type_label: t.type_label,
+                size_bytes,
+                sha256_encrypted: t.sha256_encrypted,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -377,7 +413,7 @@ pub fn parse_front_index_document(raw: &str) -> Result<ParsedFrontIndex> {
     Ok(ParsedFrontIndex {
         volume: doc.index.volume,
         may_end_early: doc.index.may_end_early,
-        files: doc.files.into_iter().map(Into::into).collect(),
+        files: index_entries("front index", doc.files)?,
     })
 }
 
@@ -401,7 +437,8 @@ pub fn parse_seal_marker(raw: &str) -> Result<ParsedSeal> {
     let doc: SealDoc = toml::from_str(body)
         .map_err(|e| TapectlError::Other(format!("seal marker: TOML parse failed: {e}")))?;
     let stated_ended_after = doc.seal.ended_after;
-    let seal = ParsedSeal {
+    let files = index_entries("seal marker", doc.files);
+    let mut seal = ParsedSeal {
         volume: doc.seal.volume,
         layout_version: doc.seal.layout_version,
         file_count: doc.seal.file_count as i32,
@@ -410,11 +447,16 @@ pub fn parse_seal_marker(raw: &str) -> Result<ParsedSeal> {
         front_index_sha256: doc.seal.front_index_sha256,
         requires_stated: doc.seal.requires.is_some(),
         requires: doc.seal.requires.unwrap_or_default(),
-        files: doc.files.into_iter().map(Into::into).collect(),
+        files: Vec::new(),
     };
+    // A seal this tapectl must not read comes back uninterpreted, whatever
+    // its file list states (DI-11): every caller refuses it by name, and a
+    // write's contact check still sees a seal there (§1.2 rule 1).
     if seal.refusal().is_some() {
+        seal.files = files.unwrap_or_default();
         return Ok(seal);
     }
+    seal.files = files?;
     let broken = match stated_ended_after {
         // S1's "non-negative": a value u64 cannot hold is no ended_after.
         Some(k) if k < 0 => Some(SealRuleViolation::EndedAfterNotFileCountLessTwo {
@@ -2408,6 +2450,72 @@ mod tests {
         assert_eq!(self_entry.sha256_encrypted, None);
 
         assert!(validate_consistency(&parsed).is_empty());
+    }
+
+    /// DI-11 (#613): a `size_bytes` no file can have (negative), a set of
+    /// sizes whose total no u64 holds, and a `position` no i32 holds are
+    /// refused by name, in the front index and in the seal's copy of it,
+    /// never cast to a number the file does not state.
+    #[test]
+    fn a_negative_or_overflowing_value_in_the_file_list_is_refused_by_name() {
+        let files = sample_files();
+        let fi = generate_front_index("RT01", &files);
+        let seal = generate_seal_marker("RT01", files.len() as i32, "deadbeef", &files);
+        let huge = i64::MAX.to_string();
+        for (doc, what) in [(&fi, "front index"), (&seal, "seal marker")] {
+            let parse = |text: &str| -> std::result::Result<Vec<ParsedIndexEntry>, String> {
+                match what {
+                    "front index" => parse_front_index(text).map_err(|e| e.to_string()),
+                    _ => parse_seal_marker(text)
+                        .map(|s| s.files)
+                        .map_err(|e| e.to_string()),
+                }
+            };
+            assert!(parse(doc).is_ok(), "{what}: the control parses");
+
+            let negative = doc.replacen("size_bytes = 1000\n", "size_bytes = -1\n", 1);
+            assert_ne!(&negative, doc, "premise: {what} states size_bytes = 1000");
+            let err = parse(&negative).expect_err("a negative size is refused");
+            assert!(err.contains(what), "{err}");
+            assert!(err.contains("size_bytes = -1"), "{err}");
+            assert!(err.contains("position 0"), "{err}");
+
+            let overflowing = [
+                "size_bytes = 1000\n",
+                "size_bytes = 2000\n",
+                "size_bytes = 3000\n",
+            ]
+            .iter()
+            .fold(doc.clone(), |d, line| {
+                d.replacen(line, &format!("size_bytes = {huge}\n"), 1)
+            });
+            let err = parse(&overflowing).expect_err("a total past u64 is refused");
+            assert!(err.contains(what), "{err}");
+            assert!(err.contains("size_bytes"), "{err}");
+            assert!(err.contains("total"), "{err}");
+
+            let far = doc.replacen("position = 4\n", "position = 4294967300\n", 1);
+            assert_ne!(&far, doc, "premise: {what} states position = 4");
+            let err = parse(&far).expect_err("a position past i32 is refused");
+            assert!(err.contains(what), "{err}");
+            assert!(err.contains("position = 4294967300"), "{err}");
+        }
+    }
+
+    /// DI-11's other half: a seal this tapectl must not read still comes
+    /// back uninterpreted, so every caller refuses it by name (§1.2 rule 1),
+    /// whatever its file list says.
+    #[test]
+    fn a_seal_this_tapectl_must_not_read_is_refused_by_name_whatever_its_file_list() {
+        let files = sample_files();
+        let seal = generate_seal_marker("RT01", files.len() as i32, "deadbeef", &files);
+        assert_eq!(seal.matches("requires = []").count(), 1, "{seal}");
+        let required = seal
+            .replacen("requires = []", "requires = [\"future-feature\"]", 1)
+            .replacen("size_bytes = 1000\n", "size_bytes = -1\n", 1);
+        let parsed = parse_seal_marker(&required).expect("returned uninterpreted");
+        let why = parsed.refusal().expect("refused by name");
+        assert!(why.contains("future-feature"), "{why}");
     }
 
     #[test]
