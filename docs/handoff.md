@@ -39,14 +39,14 @@ this file carries out on home2.
 
 On 2026-11-30 the CTO held the production run for 2.1.0 (ADR-0012 item 324): 2.1.0 carries
 RESTORE.sh's last fixes, so that the production cartridges carry the fixed script. Steps 2 to 4
-are done with `v2.1.0`, and **step 2 does not start before that tag exists** (step 1). `v2.0.0`
-stays tagged and released; home2 never installs it.
+are done with `v2.1.0`, tagged on 2026-12-01 (step 1, item 328). `v2.0.0` stays tagged and
+released; home2 never installs it.
 
 ## Who does what
 
 | | Step | Who |
 |---|---|---|
-| 1 | Tag `v2.1.0`, once PR #615 is merged; CI builds the static binary (the coordinator prepares it; the tag is the CTO's call). `v2.0.0` was tagged on 2026-11-30 on `07b0b240` (ADR-0012 item 322), and the production run waits for 2.1.0 (item 324) | the CTO |
+| 1 | Tag `v2.1.0`, once PR #615 is merged; CI builds the static binary (the coordinator prepares it; the tag is the CTO's call). **Done 2026-12-01** on `6f0a9851` (ADR-0012 item 328; `v2.0.0` was tagged on 2026-11-30, item 322, and home2 never installs it) | the CTO |
 | 2 | The fresh start on home2: the host's tar, the old state aside, `first-run.sh` | **you** (sudo, the escrow paper, the cartridges) |
 | 3 | Erase L6-0001 and L6-0002 with the typed label, and write both at real scale | **you** |
 | 4 | The drill: a whole-tape restore at real scale with the Heir Kit's keys, and File 1's steps on a real cartridge; record it | **you** |

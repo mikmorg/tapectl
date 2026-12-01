@@ -4496,3 +4496,19 @@ CTO chose "Last round, swept".
 
        A `drive poll` holding a drive lock for seconds can refuse an import, and running it
        again works.
+
+## Amendment, 2026-12-01 (last): `v2.1.0` is tagged
+
+After the coordinator reported 2.1.0 ready, with the merge and the tag left as the CTO's, the
+CTO wrote: "Merge and tag".
+
+328. **`v2.1.0` is tagged** on `master` `6f0a9851`, an annotated tag pushed once. PR #615
+     (`r201`) landed on `master` by fast-forward, as #607 did for 2.0.0. The whole chain ran on
+     `1fb5ee89`, the version bump (`docs/runs/2026-12-01-2.1.0-chain-1fb5ee89.md`; the gate
+     GREEN 85/85 on its second run), and the commits after it to the tag change documentation
+     only. CI on `master` at the tag passed (run 46762240088), and CI's Release workflow built
+     the static binary from the tag (run 46762255840): `tapectl-2.1.0-x86_64-linux-musl`,
+     sha256 `cc61ca10b84e57be02712db461f14f073411c9e0dfe230efc0b4b20099d2d537`, static-pie,
+     which reports `tapectl 2.1.0 (v2.1.0, 2026-12-01)`. Item 324's hold ends: the production
+     run (Stage 7 steps 2 to 4, `docs/handoff.md`) is done with `v2.1.0`. Item 243's on-tape
+     authorization stays open until the drill passes (item 268).
