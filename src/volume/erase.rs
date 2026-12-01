@@ -786,6 +786,41 @@ fn cross_check(
             volumes.push(v);
         }
     }
+    // DI-8 (#613): a tapectl volume whose File 0 is damaged gave no uuid; the
+    // label its seal names finds the volume instead, so a volume the catalog
+    // has not given up is refused here as it is by the uuid of a whole File 0.
+    // A label is not an identity (another catalog's volume may wear it), so a
+    // given-up volume found only by it is said, and not recorded erased.
+    if let (None, Some(seal)) = (&file0_uuid, &report.sealed) {
+        let row = conn
+            .query_row(
+                "SELECT id, label, uuid, status, observed_condition FROM volumes WHERE label = ?1",
+                params![seal.volume],
+                |r| {
+                    Ok(CatalogVolume {
+                        id: r.get(0)?,
+                        label: r.get(1)?,
+                        uuid: r.get(2)?,
+                        status: r.get(3)?,
+                        condition: r.get(4)?,
+                        matched_by: "seal label",
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(v) = row {
+            if coverage::is_given_up(conn, v.id)? {
+                report.notes.push(format!(
+                    "this catalog's {} volume \"{}\" wears the label the seal names; File 0 \
+                     gives no uuid to show it is the volume on this tape, so the erase does not \
+                     record it erased",
+                    v.status, v.label
+                ));
+            } else {
+                volumes.push(v);
+            }
+        }
+    }
     if let Some(c) = &cartridge {
         for v in mounted_on(conn, c.id)? {
             if !volumes.iter().any(|known| known.id == v.id) {
@@ -2919,6 +2954,44 @@ mod tests {
         assert!(writes(&fake).is_empty());
         let facts = shown.concat().join("\n");
         assert!(!facts.contains("also labelled"), "{facts}");
+    }
+
+    /// DI-8 parity (#613): on an intact File 0, a volume the catalog has not
+    /// given up is refused by its uuid, with or without `--dry-run`, even
+    /// when no cartridge row records the chip's serial. With File 0 damaged
+    /// there is no uuid; the label the seal names finds the same volume, and
+    /// the same refusal follows: the damaged road is never laxer.
+    #[test]
+    fn a_volume_the_catalog_holds_is_refused_by_the_label_its_seal_names() {
+        for damaged in [false, true] {
+            for dry_run in [false, true] {
+                let conn = crate::db::open_memory().unwrap();
+                add_volume(&conn, "L6-0001", UUID, "sealed");
+                let fake = if damaged {
+                    damaged_file0_tape("L6-0001")
+                } else {
+                    sealed_tape("L6-0001")
+                };
+                let err = run(
+                    &conn,
+                    &fake,
+                    opts(EraseMode::Short, Some("L6-0001"), dry_run),
+                    &[Some(SERIAL)],
+                )
+                .expect_err("a volume the catalog holds is refused");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("tapectl volume retire L6-0001"),
+                    "damaged {damaged}, dry run {dry_run}: {msg}"
+                );
+                let by = if damaged { "seal label" } else { "uuid" };
+                assert!(
+                    msg.contains(&format!("matched by {by}")),
+                    "damaged {damaged}, dry run {dry_run}: {msg}"
+                );
+                assert!(writes(&fake).is_empty());
+            }
+        }
     }
 
     // ---- `volume-format-v3.md` §7.6 (item 269; #560): a volume of
