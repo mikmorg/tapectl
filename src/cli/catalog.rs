@@ -867,6 +867,15 @@ fn dispatch(
                 // finished the record an earlier rebuild began on a seal it
                 // could not read: the volume is now `sealed`.
                 obj["seal_promoted"] = serde_json::json!(report.seal_promoted);
+                // DI-6 and DI-7 (#613): additive. A seal marker that refuses
+                // `volume write` though it did not seal the tape, and a seal
+                // found where the front index plans it, not where File 0
+                // points.
+                obj["seal_refuses_write"] = serde_json::json!(report.seal_refuses_write);
+                obj["seal_found_by_front_index"] =
+                    serde_json::json!(report.seal_found_by_front_index.map(|(file0, plan)| {
+                        serde_json::json!({"file0_seal_marker": file0, "front_index_seal_marker": plan})
+                    }));
                 // #420: additive. Where a short tape ended, the units it
                 // took none of (planned and not written: no row), and what
                 // was recorded of the ending on a found row.
@@ -1006,6 +1015,11 @@ fn dispatch(
                     println!("{line}");
                 }
                 for line in seal_promoted_lines(&report) {
+                    println!("{line}");
+                }
+                // DI-7, outside the is_noop() branch for the same reason: a
+                // damaged File 0 is said on every run.
+                for line in seal_pointer_lines(&report) {
                     println!("{line}");
                 }
                 // #420, outside the is_noop() branch for the same reason: a
@@ -1527,6 +1541,22 @@ fn unsealed_tape_lines(report: &RebuildReport) -> Vec<String> {
              copies."
         )),
     }
+    if report.seal_refuses_write {
+        // DI-6 (#613): a seal marker reads on this tape and does not seal it
+        // as this rebuild reads it. The write path's contact check takes it
+        // for a seal all the same, so `volume write` refuses the tape
+        // (ADR-0003): the way to reuse the cartridge is retire, then erase.
+        lines.push(format!(
+            "    A seal marker does read on this tape, so `tapectl volume write {label}` refuses \
+             it (a sealed tape is never written over, ADR-0003). It may be the seal of a sealed \
+             tape whose front index (file 3) or File 0 is damaged: `tapectl volume verify \
+             {label}` reads the tape against its seal. What the tape holds restores with \
+             RESTORE.sh at its file 2. To give the cartridge up and reuse it: retire the volume \
+             (`tapectl volume retire {label}`), then run `tapectl cartridge erase`, which asks \
+             for the tape's label."
+        ));
+        return lines;
+    }
     lines.push(
         "    A full `volume verify` cannot seal it, and its slices may be missing or incomplete \
          (the envelopes and the front index are laid down before them). A verify records what \
@@ -1541,6 +1571,21 @@ fn unsealed_tape_lines(report: &RebuildReport) -> Vec<String> {
          file 2."
     ));
     lines
+}
+
+/// DI-7 (#613): what `catalog rebuild` says when the seal was found where
+/// the front index plans it, not where File 0 points. Empty otherwise.
+fn seal_pointer_lines(report: &RebuildReport) -> Vec<String> {
+    let Some((file0, plan)) = report.seal_found_by_front_index else {
+        return Vec::new();
+    };
+    vec![format!(
+        "  warning: volume \"{}\": File 0 says the seal marker is file {file0}, and none \
+         seals the tape there; the front index (file 3) plans it at file {plan}, where it was \
+         read and binds the front index (volume-format-v3.md §1.2 rule 6). File 0 is damaged: \
+         the tape was recorded as its seal says.",
+        report.label
+    )]
 }
 
 /// What `catalog rebuild` says when this run read the seal and finished the
@@ -2403,6 +2448,78 @@ mod tests {
         assert!(text.contains("already holds"), "{text}");
         assert!(text.contains("\"sealed\""), "{text}");
         assert!(text.contains("left that row alone"), "{text}");
+    }
+
+    /// DI-6 (#613): a tape whose seal marker reads but does not seal it (it
+    /// binds another front index, or names another volume) is one `volume
+    /// write` refuses (ADR-0003). The advice names what works: retire, then
+    /// `cartridge erase`; never "write over it", never "starts over".
+    #[test]
+    fn a_seal_that_refuses_a_write_is_never_advised_to_be_written_over() {
+        use crate::volume::rebuild::RebuildReport;
+        let base = RebuildReport {
+            label: "L6-0009".to_string(),
+            volume_inserted: true,
+            unsealed_reason: Some(
+                "the seal marker binds a front index hashing to 00, but the front index (file 3) \
+                 on this tape hashes to ab"
+                    .to_string(),
+            ),
+            seal_refuses_write: true,
+            ..Default::default()
+        };
+        for found in [None, Some("initialized"), Some("sealed")] {
+            let report = RebuildReport {
+                found_volume_status: found.map(str::to_string),
+                volume_inserted: found.is_none(),
+                ..base.clone()
+            };
+            let text = super::unsealed_tape_lines(&report).join("\n");
+            assert!(!text.contains("starts over"), "{found:?}: {text}");
+            assert!(!text.contains("write over the tape"), "{found:?}: {text}");
+            assert!(
+                text.contains("`tapectl volume write L6-0009` refuses"),
+                "{found:?}: {text}"
+            );
+            assert!(text.contains("ADR-0003"), "{found:?}: {text}");
+            assert!(
+                text.contains("tapectl volume retire L6-0009"),
+                "{found:?}: {text}"
+            );
+            assert!(
+                text.contains("tapectl cartridge erase"),
+                "{found:?}: {text}"
+            );
+            assert!(text.contains("RESTORE.sh"), "{found:?}: {text}");
+        }
+        // The control: with no seal that parses, the advice is as it was.
+        let absent = RebuildReport {
+            seal_refuses_write: false,
+            ..base
+        };
+        let text = super::unsealed_tape_lines(&absent).join("\n");
+        assert!(text.contains("starts over from the beginning"), "{text}");
+    }
+
+    /// DI-7 (#613): a seal found where the front index plans it, after File
+    /// 0's pointer found none, is said, naming both positions.
+    #[test]
+    fn a_seal_found_by_the_front_index_plan_is_said() {
+        use crate::volume::rebuild::RebuildReport;
+        let plain = RebuildReport {
+            label: "L6-0009".to_string(),
+            ..Default::default()
+        };
+        assert!(super::seal_pointer_lines(&plain).is_empty());
+        let found = RebuildReport {
+            seal_found_by_front_index: Some((12, 52)),
+            ..plain
+        };
+        let text = super::seal_pointer_lines(&found).join("\n");
+        assert!(text.contains("file 12"), "{text}");
+        assert!(text.contains("file 52"), "{text}");
+        assert!(text.contains("File 0"), "{text}");
+        assert!(text.contains("front index"), "{text}");
     }
 
     /// Issue #305: the tape's dates are printed, and an absent one is named

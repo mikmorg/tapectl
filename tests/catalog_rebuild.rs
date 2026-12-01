@@ -4454,6 +4454,173 @@ fn a_seal_marker_naming_another_volume_does_not_seal_the_tape() {
     assert!(!tapectl::policy::coverage::counts_as_copy(&conn, LABEL).unwrap());
 }
 
+/// DI-6 (#613): whether the rebuild says a seal marker on the tape refuses a
+/// write is what the write path's own contact check finds on the same tape:
+/// a seal that parses refuses `volume write` (ADR-0003) whether or not it
+/// binds this tape, so a rebuild that reads it as "no valid seal" must not
+/// advise writing over it. Held across a seal that binds another front
+/// index, one that names another volume, one that does not parse, and none.
+#[test]
+fn the_rebuild_says_a_seal_refuses_a_write_exactly_when_the_write_path_refuses() {
+    use tapectl::volume::session::{check_tape_contact, ContactOutcome};
+    let line_of = |text: &str, key: &str| {
+        text.lines()
+            .find(|l| l.starts_with(key))
+            .unwrap_or_else(|| panic!("the seal states {key}: {text}"))
+            .to_string()
+    };
+    type Edit = Box<dyn Fn(&mut SealedVolume)>;
+    let variants: Vec<(&str, Edit, bool)> = vec![
+        (
+            "binds another front index",
+            Box::new(move |vol: &mut SealedVolume| {
+                edit_seal_marker(vol, |text| {
+                    let line = line_of(text, "front_index_sha256 = ");
+                    text.replacen(
+                        &line,
+                        &format!("front_index_sha256 = \"{}\"", "0".repeat(64)),
+                        1,
+                    )
+                })
+            }),
+            true,
+        ),
+        (
+            "names another volume",
+            Box::new(|vol: &mut SealedVolume| {
+                edit_seal_marker(vol, |text| {
+                    text.replacen(
+                        &format!("volume = \"{LABEL}\""),
+                        "volume = \"SOMEONEELSE\"",
+                        1,
+                    )
+                })
+            }),
+            true,
+        ),
+        (
+            "does not parse (its file_count breaks rule S1)",
+            Box::new(move |vol: &mut SealedVolume| {
+                edit_seal_marker(vol, |text| {
+                    let line = line_of(text, "file_count = ");
+                    text.replacen(&line, "file_count = 9999", 1)
+                })
+            }),
+            false,
+        ),
+        ("is not there", Box::new(drop_seal_marker), false),
+    ];
+    for (what, edit, refuses) in variants {
+        let mut vol = build_sealed_volume(true);
+        edit(&mut vol);
+        let dir = tempfile::tempdir().unwrap();
+        let conn = fresh_db(dir.path());
+        let scratch = tempfile::tempdir().unwrap();
+        let secret = vol.operator_secret.clone();
+        let report = rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
+        assert!(report.unsealed_reason.is_some(), "{what}: {report:?}");
+        let contact = check_tape_contact(&mut vol.store, LABEL, VOL_UUID, None);
+        let write_refused = matches!(contact, ContactOutcome::AlreadySealed { .. });
+        assert_eq!(write_refused, refuses, "{what}: premise: {contact:?}");
+        assert_eq!(report.seal_refuses_write, refuses, "{what}: {report:?}");
+    }
+}
+
+/// Rewrite File 0's `[layout] seal_marker` pointer to `to`, returning what
+/// it said.
+fn set_file0_seal_pointer(vol: &mut SealedVolume, to: impl FnOnce(i64) -> i64) -> i64 {
+    let text = String::from_utf8_lossy(&vol.store.files[0]).into_owned();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("seal_marker = "))
+        .expect("File 0 states its seal pointer")
+        .to_string();
+    let was: i64 = line["seal_marker = ".len()..].trim().parse().unwrap();
+    let edited = text.replacen(&line, &format!("seal_marker = {}", to(was)), 1);
+    assert_ne!(edited, text, "premise: the edit changed File 0");
+    vol.store.files[0] = edited.into_bytes();
+    was
+}
+
+/// DI-7 (#613; `volume-format-v3.md` §1.2 rule 6, whose planned position is
+/// File 0's `[layout] seal_marker` OR File 3's `seal_marker` entry): a File 0
+/// whose pointer lost a digit no longer makes a rebuild record a sealed tape
+/// unsealed. Where File 0's pointer finds no seal and the front index plans
+/// it elsewhere, the seal is looked for there, by filemarks, and the tape is
+/// recorded as its seal says, naming both positions.
+#[test]
+fn a_lowered_file0_seal_pointer_does_not_make_a_sealed_tape_unsealed() {
+    let mut vol = build_sealed_volume(true);
+    let planned = set_file0_seal_pointer(&mut vol, |_| 4);
+    assert!(planned > 4, "premise: the seal is past file 4 ({planned})");
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = vol.operator_secret.clone();
+
+    let report = rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
+    assert_eq!(report.unsealed_reason, None, "{report:?}");
+    assert_eq!(report.ended_after, None, "a full seal");
+    assert_eq!(
+        report.seal_found_by_front_index,
+        Some((4, planned as u32)),
+        "{report:?}"
+    );
+    let (status, condition, sealed_at) = volume_state(&conn, LABEL);
+    assert_eq!((status.as_str(), condition.as_str()), ("sealed", "ok"));
+    assert_eq!(sealed_at.as_deref(), Some(tape_sealed_at(&vol).as_str()));
+    for (unit_name, _, _) in UNITS {
+        assert_eq!(copies(&conn, unit_name), 1, "{unit_name}");
+    }
+}
+
+/// DI-7, the other direction: a pointer past the end of the tape makes rule
+/// 6 read the last file, a full seal, as a SHORT one ending before it. The
+/// front index's plan says where the seal is, so the tape is recorded full.
+#[test]
+fn a_raised_file0_seal_pointer_does_not_make_a_full_tape_short() {
+    let mut vol = build_sealed_volume(true);
+    let planned = set_file0_seal_pointer(&mut vol, |p| p + 10);
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = vol.operator_secret.clone();
+
+    let report = rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
+    assert_eq!(report.unsealed_reason, None, "{report:?}");
+    assert_eq!(report.ended_after, None, "a full seal: {report:?}");
+    assert_eq!(
+        report.seal_found_by_front_index,
+        Some((planned + 10, planned as u32)),
+        "{report:?}"
+    );
+    assert_eq!(volume_state(&conn, LABEL).0, "sealed");
+}
+
+/// DI-7's control: with File 0 and File 3 agreeing (every sound tape), the
+/// seal is read once where they plan it and nothing is said of a pointer.
+#[test]
+fn a_sound_file0_seal_pointer_is_read_as_it_always_was() {
+    let mut vol = build_sealed_volume(true);
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = vol.operator_secret.clone();
+    let report = rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
+    assert_eq!(report.unsealed_reason, None);
+    assert_eq!(report.seal_found_by_front_index, None);
+    // And a tape with no seal at all stays unsealed by either plan.
+    let mut vol = build_sealed_volume(true);
+    drop_seal_marker(&mut vol);
+    set_file0_seal_pointer(&mut vol, |_| 4);
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let secret = vol.operator_secret.clone();
+    let report = rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
+    assert!(report.unsealed_reason.is_some(), "{report:?}");
+    assert_eq!(report.seal_found_by_front_index, None);
+}
+
 /// A seal marker requiring a feature this tapectl does not know is REFUSED,
 /// as every other reader of the tape refuses it (`volume-format-v2.md` §1.2
 /// rule 1): it is not an unsealed tape, it may be a sealed one a newer
