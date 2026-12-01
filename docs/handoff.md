@@ -1,11 +1,13 @@
-# Handoff: tapectl 2.0.0 on home2, and what only you can do
+# Handoff: tapectl 2.1.0 on home2, and what only you can do
 
-Rewritten for tapectl 2.0.0 (Layout Version 3). The earlier versions, which carried the
+Rewritten for tapectl 2.0.0 (Layout Version 3), and brought to 2.1.0, the release the
+production run is done with (ADR-0012 item 324). The earlier versions, which carried the
 1.x installs and upgrades of home2 (the fresh start on 1.1.0, the in-place upgrades to 1.5.0
 and 1.8.0, and the fresh start on 1.8.1), are in git history (`git log -- docs/handoff.md`),
 and what each run did is in `docs/runs/`. The file answers one question: **which remaining
 work needs a person, and which does not?** What 2.0.0 changes is in
-[releases/2.0.0.md](releases/2.0.0.md); what each step creates on the host is in
+[releases/2.0.0.md](releases/2.0.0.md), and what 2.1.0 changes after it in
+[releases/2.1.0.md](releases/2.1.0.md); what each step creates on the host is in
 [install.md](install.md).
 
 ## History: the 1.x steps
@@ -27,23 +29,24 @@ ADR-0014 gathers the rulings). Production is **home2**
 (`contrib/hosts/home2.profile`); its drive is not on the development VM. Until the acceptance
 run below passes, **the cartridges L6-0001 and L6-0002 and home2's catalog are test articles**
 (items 235 to 238): they hold Layout 2 volumes of `keepsake` written by 1.9.2, and home2 runs
-1.9.2. **There is no upgrade from 1.x** (item 258): 2.0.0 reaches home2 by a fresh start (item
-244), and the order of the acceptance run is item 268. Production is gated on the whole of the
-build, the drill and the reads (items 248 and 262); the real-drive runs are the operator's, and
-`docs/design/v3-implementation-plan.md` (Stage 7) is the plan this file carries out on home2.
+1.9.2. **There is no upgrade from 1.x** (item 258): 2.x reaches home2 by a fresh start (item
+244), with 2.1.0 (item 324), and the order of the acceptance run is item 268. Production is
+gated on the whole of the build, the drill and the reads (items 248 and 262); the real-drive
+runs are the operator's, and `docs/design/v3-implementation-plan.md` (Stage 7) is the plan
+this file carries out on home2.
 
-## Hold: the production run waits for 2.1.0
+## The release: 2.1.0, not 2.0.0
 
-**Do not start step 2 on `v2.0.0`.** On 2026-11-30 the CTO held the production run until
-2.1.0 is tagged (ADR-0012 item 324): 2.1.0 carries RESTORE.sh's last fixes, so that the
-production cartridges carry the fixed script. Steps 2 to 4 below are done with 2.1.0; read
-`v2.0.0` there as the tag 2.1.0 gets (`v2.1.0`). This paragraph is removed when 2.1.0 is tagged.
+On 2026-11-30 the CTO held the production run for 2.1.0 (ADR-0012 item 324): 2.1.0 carries
+RESTORE.sh's last fixes, so that the production cartridges carry the fixed script. Steps 2 to 4
+are done with `v2.1.0`, and **step 2 does not start before that tag exists** (step 1). `v2.0.0`
+stays tagged and released; home2 never installs it.
 
 ## Who does what
 
 | | Step | Who |
 |---|---|---|
-| 1 | Tag `v2.0.0`, once the build is complete and proven on test cartridges; CI builds the static binary (the coordinator prepares it; the tag is the CTO's call). **Done 2026-11-30** on `07b0b240` (ADR-0012 item 322) | the CTO |
+| 1 | Tag `v2.1.0`, once PR #615 is merged; CI builds the static binary (the coordinator prepares it; the tag is the CTO's call). `v2.0.0` was tagged on 2026-11-30 on `07b0b240` (ADR-0012 item 322), and the production run waits for 2.1.0 (item 324) | the CTO |
 | 2 | The fresh start on home2: the host's tar, the old state aside, `first-run.sh` | **you** (sudo, the escrow paper, the cartridges) |
 | 3 | Erase L6-0001 and L6-0002 with the typed label, and write both at real scale | **you** |
 | 4 | The drill: a whole-tape restore at real scale with the Heir Kit's keys, and File 1's steps on a real cartridge; record it | **you** |
@@ -51,8 +54,8 @@ production cartridges carry the fixed script. Steps 2 to 4 below are done with 2
 
 ## Before you start
 
-- **Work inside tmux, on home2, with `v2.0.0` checked out.** `git fetch --tags && git checkout
-  v2.0.0`; `git describe --tags` must read `v2.0.0`.
+- **Work inside tmux, on home2, with `v2.1.0` checked out.** `git fetch --tags && git checkout
+  v2.1.0`; `git describe --tags` must read `v2.1.0`.
 - **The escrow paper.** The escrow identity is kept if the paper passes its check: the secret
   written on it gives, through `age-keygen -y`, the public key in
   `~/.config/tapectl/home2.local.profile` (`ESCROW_PUBLIC_KEY=age1…`, kept out of git by
@@ -71,8 +74,8 @@ production cartridges carry the fixed script. Steps 2 to 4 below are done with 2
   245), and `keepsake`'s originals stay on disk. The cartridges are reused one at a time, so
   while copy 1 is written L6-0002 still holds the Layout 2 copy, and it is erased only once
   copy 1 has read back. That copy is read with tapectl 1.9.2 and the old keys, so both are
-  kept aside until the tidy; 2.0.0 knows such a tape by its label and reads nothing else of it
-  (item 269).
+  kept aside until the tidy; tapectl 2.x knows such a tape by its label and reads nothing else
+  of it (item 269).
 - **Keep the development VM quiet.** It shares home2's CPUs: no builds there while a tape
   write or its read-back runs. Tell the coordinator ahead of each write.
 
@@ -118,15 +121,15 @@ escrow identity, its secret prints there once.
    sudo find "$D" -name .tapectl-unit.toml -delete
    ```
 
-5. **Install 2.0.0 and build the new home:**
+5. **Install 2.1.0 and build the new home:**
 
    ```bash
    scripts/first-run.sh --profile contrib/hosts/home2.profile --to 12
    ```
 
    - **step 2** checks the tar against the floor and refuses an older one;
-   - **step 3** builds the release binary from the `v2.0.0` checkout and installs it;
-     `tapectl --version` reads `tapectl 2.0.0 (v2.0.0, <date>)`;
+   - **step 3** builds the release binary from the `v2.1.0` checkout and installs it;
+     `tapectl --version` reads `tapectl 2.1.0 (v2.1.0, <date>)`;
    - **step 5** creates the service user's home, **step 7** adopts the escrow key from
      `ESCROW_PUBLIC_KEY`, mints the new operator key, writes `[tar] binary`, and with
      `OPS_GROUP` writes `[ops] group` again;
@@ -210,7 +213,7 @@ tape as soon as the first one reads back.
    ```
 
    Copy 2's step 13 regenerated the Heir Kit with both tapes in its catalog. It holds a copy
-   of the installed binary, `tapectl-2.0.0`, which needs this host's C library; the release's
+   of the installed binary, `tapectl-2.1.0`, which needs this host's C library; the release's
    static build goes in beside it with `key escrow-kit … --static-binary FILE`, and
    `first-run.sh`'s step 9 does not pass that flag
    ([Keys and recovery](keys-and-recovery.md#the-heir-kit) says how). Print the new
@@ -270,6 +273,7 @@ Send the coordinator the session's output (step 7's excepted) for the run record
 | What | Where |
 |---|---|
 | What 2.0.0 changes, for an operator | [releases/2.0.0.md](releases/2.0.0.md) |
+| What 2.1.0 changes after it | [releases/2.1.0.md](releases/2.1.0.md) |
 | The format, byte by byte | `docs/design/volume-format-v3.md` |
 | The build, task by task, and the acceptance run | `docs/design/v3-implementation-plan.md` (Stage 7) |
 | The coordinator's own entry | `docs/coordinator-handoff.md` |
