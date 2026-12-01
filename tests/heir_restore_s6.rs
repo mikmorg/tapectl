@@ -3721,3 +3721,101 @@ fn an_empty_drive_at_the_prompt_is_refused_as_before_after_one_rewind() {
         "{after:?}"
     );
 }
+
+// ---- #611's older faults (ADR-0012 item 324): a lost append in the feed ----
+
+/// #611 (ADR-0012 items 313, 324): `feed_from` lists each slice it leaves out
+/// in `bad.slices` (and one not on the cartridge in `absent.slices`) by an
+/// append, and its caller lets it end non-zero (`|| true`, so `set -e` is off
+/// in it): a failed append was lost silently. Under `--no-file-check`
+/// nothing else lists the members of a slice whose row was lost, and a lost
+/// row of `absent.slices` drops the words that say which tapes hold the
+/// rest. The run starts on the first tape of two and the heir answers `done`
+/// at the prompt; at the prompt, the list is made readable but not writable.
+/// Each ends the run with the work directory's FATAL naming the list.
+#[test]
+fn a_lost_append_to_the_slices_left_out_ends_the_run() {
+    let t = span2();
+    let run = |h: &Heir, dest: &std::path::Path, name: Option<&str>| {
+        let ka = key(h, Who::TenantA);
+        h.run_prompted(
+            &[
+                "--restore",
+                "--key",
+                &ka,
+                "--all",
+                "--no-file-check",
+                "--to",
+                dstr(dest),
+            ],
+            |k, _| {
+                assert_eq!(k, 1, "asked {k} times");
+                if let Some(name) = name {
+                    let w = std::fs::read_dir(dest)
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .find(|p| {
+                            p.file_name()
+                                .unwrap()
+                                .to_string_lossy()
+                                .starts_with(".tapectl-work.")
+                        })
+                        .expect("the work directory");
+                    let l = w.join(name);
+                    assert!(l.is_file(), "{name} is not there");
+                    std::fs::set_permissions(
+                        &l,
+                        std::os::unix::fs::PermissionsExt::from_mode(0o444),
+                    )
+                    .unwrap();
+                    assert!(
+                        std::fs::OpenOptions::new().append(true).open(&l).is_err(),
+                        "{name}: the permission change did not bite (uid 0?): this test cannot run here"
+                    );
+                }
+                Some("done".into())
+            },
+        )
+    };
+    let h = Heir::of_series(&[&t[0], &t[1]]);
+    let dest = h.dest("out");
+    let o = run(&h, &dest, None);
+    let all = o.all();
+    assert_eq!(o.code, 1, "control: {all}");
+    assert!(
+        all.contains("NOT ON THIS CARTRIDGE: slices"),
+        "control: {all}"
+    );
+    assert!(!damaged_list(&dest).is_empty(), "control: {all}");
+    for (name, words) in [
+        (
+            "bad.slices",
+            "FATAL: could not add to the list of the slices left out: ",
+        ),
+        (
+            "absent.slices",
+            "FATAL: could not add to the list of the slices not on this cartridge: ",
+        ),
+    ] {
+        let h = Heir::of_series(&[&t[0], &t[1]]);
+        let dest = h.dest("out");
+        let o = run(&h, &dest, Some(name));
+        let all = o.all();
+        assert_eq!(o.code, 1, "{name}: {all}");
+        let fatal = all
+            .lines()
+            .find(|l| l.starts_with("FATAL"))
+            .unwrap_or_default();
+        assert!(
+            fatal.starts_with(words)
+                && fatal.ends_with(&format!("/{name}"))
+                && all.contains("cannot take it"),
+            "{name}: {all}"
+        );
+        assert!(!all.contains("RESTORE "), "{name}: {all}");
+        assert!(
+            !dest.join(".tapectl-damaged-files.txt").exists(),
+            "{name}: a damaged-file list"
+        );
+    }
+}

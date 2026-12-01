@@ -10552,3 +10552,616 @@ if ( : >"$WORK/bite.probe" ) 2>/dev/null; then echo NO-BITE >&2; fi"#,
         assert!(!outside.exists(), "{what}");
     }
 }
+
+// ---- #611's older faults (ADR-0012 item 324): every list is this unit's own ----
+
+/// A stand-in for the host's `tool`: the `n`-th call whose arguments match
+/// the shell pattern `args` runs `body` first (`$S` the state directory, `$w`
+/// the work directory, the script's TMPDIR) and writes `<tool>` to
+/// `$S/acted`; every call then runs the host's tool, unless `body` ended it.
+fn nth_tool(tool: &str, args: &str, n: usize, body: &str) -> String {
+    let real = heir::host_tool(tool).unwrap();
+    format!(
+        r#"#!/bin/bash
+case "$*" in
+{args})
+  S=$FAKE_TAPE
+  w=$TMPDIR
+  c=0
+  [ ! -f "$S/{tool}.count" ] || read -r c <"$S/{tool}.count"
+  c=$((c + 1))
+  echo "$c" >"$S/{tool}.count"
+  if [ "$c" -eq {n} ]; then
+    echo {tool} >>"$S/acted"
+{body}
+  fi ;;
+esac
+exec "{real}" "$@"
+"#,
+        real = real.display()
+    )
+}
+
+const A_DEEP: &str = "inner/alpha-unit-deep.dat";
+const B_EMPTY: &str = "empty";
+
+/// `twins()` restored once with a damaged file in each unit (the later unit
+/// two), so that each unit's directory holds its damaged-file list; the
+/// host's tar is then put back for the run under test.
+fn twins_with_lists() -> (Heir, std::path::PathBuf) {
+    let b_deep = twin_victim();
+    let h = twin_heir(
+        1,
+        Some(&twins_tar(
+            &[
+                (UNIT_A, A_DEEP),
+                (UNIT_B, b_deep.as_str()),
+                (UNIT_B, B_EMPTY),
+            ],
+            "    :",
+        )),
+    );
+    let (o, dest) = twin_run(&h);
+    assert_eq!(o.code, 1, "the first run: {}", o.all());
+    let rows = |u: &str| {
+        damaged_rows(&std::fs::read_to_string(dest.join(u).join(".tapectl-damaged-files.txt")).ok())
+    };
+    assert_eq!(rows(UNIT_A), vec![A_DEEP.to_string()], "{}", o.all());
+    assert_eq!(rows(UNIT_B).len(), 2, "{}", o.all());
+    h.link_tool("tar", &heir::host_tool("tar").unwrap());
+    (h, dest)
+}
+
+/// The continuation of `twins_with_lists()`, with `--no-file-check` when `nfc`.
+fn twin_continue(h: &Heir, dest: &Path, nfc: bool) -> heir::Out {
+    let mut args = twin_args(h, dest);
+    if nfc {
+        args.push("--no-file-check".into());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    h.run(&args)
+}
+
+/// The later unit's damaged-file list of a `twins()` restore into `dest`,
+/// and its text now.
+fn b_list(dest: &Path) -> (std::path::PathBuf, String) {
+    let p = dest.join(UNIT_B).join(".tapectl-damaged-files.txt");
+    let text = std::fs::read_to_string(&p).unwrap_or_default();
+    (p, text)
+}
+
+/// A leg that must end with the work directory's FATAL whose first line
+/// starts with `words` and ends with `list`, give no verdict, and leave the
+/// later unit's damaged-file list as it was (`before`, from [`b_list`]).
+fn fatal_leg(
+    bad: &mut Vec<String>,
+    h: &Heir,
+    o: &heir::Out,
+    before: &(std::path::PathBuf, String),
+    what: &str,
+    words: &str,
+    list: &str,
+) {
+    let all = o.all();
+    leg(
+        bad,
+        !state_mark(h, "acted").is_empty(),
+        what,
+        "the stand-in did not act",
+    );
+    leg(bad, o.code == 1, what, &all);
+    let fatal = o
+        .stderr
+        .lines()
+        .find(|l| l.starts_with("FATAL"))
+        .unwrap_or_default();
+    leg(
+        bad,
+        fatal.starts_with(words) && fatal.ends_with(list) && o.stderr.contains("cannot take it"),
+        what,
+        &format!("not this FATAL ({words}...{list}): {all}"),
+    );
+    leg(
+        bad,
+        !o.stdout.contains("RESTORE COMPLETE") && !o.stdout.contains("RESTORE INCOMPLETE"),
+        what,
+        &format!("a verdict: {all}"),
+    );
+    let now = std::fs::read_to_string(&before.0).unwrap_or_default();
+    leg(
+        bad,
+        now == before.1,
+        what,
+        &format!("the later unit's list was written: {now:?}"),
+    );
+}
+
+const NAMES_WORDS: &str =
+    "FATAL: could not write the list of the paths the damaged-file list names: ";
+const REMOVAL_WORDS: &str = "FATAL: could not remove a list the unit before left: ";
+const B_LIST_SED: &str = "*'2,$p '*/bravo-unit/.tapectl-damaged-files.txt";
+
+/// #611 (ADR-0012 items 313, 324): `merge_damaged_list` wrote `list.old`,
+/// `list.kept` and `list.new` in the one work directory of the run, with
+/// `set -e` off in it and no check: where the open of one failed, the list
+/// the unit before left was read in its place, and the paths of the unit
+/// before landed on this unit's damaged-file list (or its own were lost).
+/// Two units continued in one run under `--no-file-check` (no path leaves a
+/// list: the truth keeps each unit's own paths on its own list). Each of the
+/// three lists the earlier unit left is made readable but not writable just
+/// before the later unit's turn: each is removed and written again, and the
+/// outcome is the truth.
+#[test]
+fn a_merged_damaged_file_list_is_never_the_unit_befores() {
+    let (h, dest) = twins_with_lists();
+    let o = twin_continue(&h, &dest, true);
+    let truth = twin_outcome(&o, &dest);
+    assert_eq!(truth.0, 1, "control: {}", o.all());
+    assert!(!o.all().contains("FATAL"), "control: {}", o.all());
+    assert_eq!(
+        damaged_rows(&truth.2[0]),
+        vec![A_DEEP.to_string()],
+        "control"
+    );
+    assert_eq!(
+        damaged_rows(&truth.2[1]).len(),
+        2,
+        "control: {:?}",
+        truth.2[1]
+    );
+    assert!(
+        !damaged_rows(&truth.2[1]).contains(&A_DEEP.to_string()),
+        "control"
+    );
+    let mut bad = Vec::new();
+    let names = ["list.old", "list.kept", "list.new"];
+    for name in names {
+        let what = format!("{name} unwritable");
+        let (h, dest) = twins_with_lists();
+        h.put_tool("sed", &nth_tool("sed", B_LIST_SED, 1, &unwritable(&[name])));
+        let o = twin_continue(&h, &dest, true);
+        bit_leg(&mut bad, &h, &what);
+        leg(&mut bad, !o.all().contains("FATAL"), &what, &o.all());
+        let got = twin_outcome(&o, &dest);
+        leg(
+            &mut bad,
+            got == truth,
+            &what,
+            &format!("not the truth:\n  got {got:?}\n  truth {truth:?}"),
+        );
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s) over {} leg(s):\n{}",
+        bad.len(),
+        names.len(),
+        bad.join("\n")
+    );
+}
+
+/// #611 (ADR-0012 items 313, 324): where a list of `merge_damaged_list`
+/// cannot be removed before it is written, or a tool ends non-zero while it
+/// writes one, the run ends with the work directory's FATAL naming that list,
+/// and the later unit's damaged-file list is left as it was: `rm` cannot
+/// remove each of the three; `sed` ends 4 and grep ends 2 on the later unit's
+/// list (no status of grep's but 1 is let through); `cat` ends 1 on
+/// `list.old` and `sort` ends 2 (each under `--no-file-check`); the awk that
+/// keeps the paths ends 2 (with the check). A list that names no path
+/// (grep's 1, the one status let through) is the truth.
+#[test]
+fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
+    let kept = "FATAL: could not write the list of the paths the damaged-file list keeps: ";
+    let merged = "FATAL: could not write the merged damaged-file list: ";
+    // (case, --no-file-check, tool, stand-in, words, list)
+    type Case<'a> = (&'a str, bool, &'a str, String, &'a str, &'a str);
+    let cases: Vec<Case> = vec![
+        (
+            "rm cannot remove list.old",
+            true,
+            "rm",
+            nth_tool("rm", "*/list.old", 2, "    exit 1"),
+            REMOVAL_WORDS,
+            "/list.old",
+        ),
+        (
+            "rm cannot remove list.kept",
+            true,
+            "rm",
+            nth_tool("rm", "*/list.kept", 2, "    exit 1"),
+            REMOVAL_WORDS,
+            "/list.kept",
+        ),
+        (
+            "rm cannot remove list.new",
+            true,
+            "rm",
+            nth_tool("rm", "*/list.new", 2, "    exit 1"),
+            REMOVAL_WORDS,
+            "/list.new",
+        ),
+        (
+            "sed ends 4 on the later unit's list",
+            true,
+            "sed",
+            nth_tool("sed", B_LIST_SED, 2, "    exit 4"),
+            NAMES_WORDS,
+            "/list.old",
+        ),
+        (
+            "grep ends 2 on the later unit's list",
+            true,
+            "grep",
+            nth_tool("grep", "'-v ^$'", 4, "    cat >/dev/null\n    exit 2"),
+            NAMES_WORDS,
+            "/list.old",
+        ),
+        (
+            "cat ends 1 on list.old",
+            true,
+            "cat",
+            nth_tool("cat", "*/list.old", 2, "    exit 1"),
+            kept,
+            "/list.kept",
+        ),
+        (
+            "sort ends 2 on list.kept",
+            true,
+            "sort",
+            nth_tool("sort", "*/list.kept*", 2, "    exit 2"),
+            merged,
+            "/list.new",
+        ),
+        (
+            "the awk that keeps the paths ends 2",
+            false,
+            "awk",
+            nth_tool("awk", r#"*'drop[$0 ""] = 1'*"#, 2, "    exit 2"),
+            kept,
+            "/list.kept",
+        ),
+    ];
+    let mut bad = Vec::new();
+    let legs = cases.len() + 1;
+    for (what, nfc, tool, body, words, list) in cases {
+        let (h, dest) = twins_with_lists();
+        let before = b_list(&dest);
+        h.put_tool(tool, &body);
+        let o = twin_continue(&h, &dest, nfc);
+        fatal_leg(&mut bad, &h, &o, &before, what, words, list);
+    }
+    // The later unit's list names no path: grep's 1 is let through, and the
+    // list (the merge keeps nothing and adds nothing) is removed.
+    let what = "the later unit's list names no path";
+    let (h, dest) = twins_with_lists();
+    let blist = dest.join(UNIT_B).join(".tapectl-damaged-files.txt");
+    let text = std::fs::read_to_string(&blist).unwrap();
+    std::fs::write(&blist, format!("{}\n", text.lines().next().unwrap())).unwrap();
+    let o = twin_continue(&h, &dest, false);
+    let all = o.all();
+    leg(&mut bad, !all.contains("FATAL"), what, &all);
+    leg(&mut bad, o.code == 0, what, &all);
+    leg(&mut bad, o.stdout.contains("RESTORE COMPLETE"), what, &all);
+    leg(
+        &mut bad,
+        !blist.exists(),
+        what,
+        "the later unit's list is kept",
+    );
+    assert!(
+        bad.is_empty(),
+        "{} failure(s) over {legs} leg(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// #611 (ADR-0012 items 313, 324): a continuation under `--no-file-check`
+/// feeds every path the unit's damaged-file list names, read into
+/// `failed.paths` by `sed | grep` behind a `|| true` (grep ends 1 when the
+/// list names no path): a `sed` that failed left the list read short, and
+/// the later unit was said to name no path to restore, its list kept as it
+/// was, while the run counted none of its paths. Now `sed` ending 4 or grep
+/// ending 2 on the later unit's list ends the run with the work directory's
+/// FATAL naming `failed.paths`; a list that names no path (grep's 1) is kept,
+/// as before.
+#[test]
+fn a_continued_units_list_read_short_under_no_file_check_ends_the_run() {
+    let mut bad = Vec::new();
+    for (what, tool, body) in [
+        (
+            "sed ends 4",
+            "sed",
+            nth_tool("sed", B_LIST_SED, 1, "    exit 4"),
+        ),
+        (
+            "grep ends 2",
+            "grep",
+            nth_tool("grep", "'-v ^$'", 3, "    cat >/dev/null\n    exit 2"),
+        ),
+    ] {
+        let (h, dest) = twins_with_lists();
+        let before = b_list(&dest);
+        h.put_tool(tool, &body);
+        let o = twin_continue(&h, &dest, true);
+        fatal_leg(
+            &mut bad,
+            &h,
+            &o,
+            &before,
+            what,
+            NAMES_WORDS,
+            "/failed.paths",
+        );
+    }
+    // A list that names no path: the note, the list kept.
+    let what = "the later unit's list names no path";
+    let (h, dest) = twins_with_lists();
+    let blist = dest.join(UNIT_B).join(".tapectl-damaged-files.txt");
+    let text = std::fs::read_to_string(&blist).unwrap();
+    std::fs::write(&blist, format!("{}\n", text.lines().next().unwrap())).unwrap();
+    let o = twin_continue(&h, &dest, true);
+    let all = o.all();
+    leg(&mut bad, !all.contains("FATAL"), what, &all);
+    leg(
+        &mut bad,
+        all.contains("names no path to restore: it is kept"),
+        what,
+        &all,
+    );
+    leg(
+        &mut bad,
+        blist.exists(),
+        what,
+        "the later unit's list was removed",
+    );
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// A `tr` that, the first time it runs with the script's work directory as
+/// its TMPDIR (before `--paths-from` is read), leaves an empty `want.paths`
+/// there, readable but not writable, and says whether that bit.
+fn planting_tr() -> String {
+    format!(
+        r#"#!/bin/bash
+S=$FAKE_TAPE
+case $TMPDIR in
+*/.tapectl-work.*)
+  if [ ! -e "$S/planted" ]; then
+    : >"$S/planted"
+    : >"$TMPDIR/want.paths"
+    chmod 444 "$TMPDIR/want.paths"
+    if ( : >>"$TMPDIR/want.paths" ) 2>/dev/null; then echo want.paths >>"$S/no-bite"; else echo tr >>"$S/acted"; fi
+  fi ;;
+esac
+exec "{}" "$@"
+"#,
+        heir::host_tool("tr").unwrap().display()
+    )
+}
+
+/// #611 (ADR-0012 items 313, 324): `--paths-from` read the list's paths into
+/// `want.paths` by `sed | grep` behind a `|| true` (grep ends 1 when the list
+/// names no path): where its open failed, or `sed` failed, the repair said
+/// the list names no path and RESTORE COMPLETE, the damaged file still
+/// damaged and still listed. Now each ends the run with the work directory's
+/// FATAL naming `want.paths`: the open fails (an empty `want.paths` left
+/// unwritable), `sed` ends 4, grep ends 2. The control: the repair of the
+/// later unit's list restores its two files (the truth); a list that names
+/// no path is "nothing to restore", as before.
+#[test]
+fn a_repair_list_read_short_ends_the_run() {
+    let repair = |h: &Heir, dest: &Path| {
+        let to = dest.join(UNIT_B);
+        let list = to.join(".tapectl-damaged-files.txt");
+        let ke = key(h, Who::Escrow);
+        let o = h.run(&[
+            "--restore",
+            "--key",
+            &ke,
+            "--paths-from",
+            dest_str(&list),
+            "--to",
+            dest_str(&to),
+        ]);
+        (o, list)
+    };
+    let (h, dest) = twins_with_lists();
+    let (o, list) = repair(&h, &dest);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE"),
+        "control: {}",
+        o.all()
+    );
+    assert!(!list.exists(), "control: {}", o.all());
+    let mut bad = Vec::new();
+    for (what, tool, body) in [
+        ("want.paths cannot be opened", "tr", planting_tr()),
+        (
+            "sed ends 4",
+            "sed",
+            nth_tool("sed", "*'2,$p '*", 1, "    exit 4"),
+        ),
+        (
+            "grep ends 2",
+            "grep",
+            nth_tool("grep", "'-v ^$'", 1, "    cat >/dev/null\n    exit 2"),
+        ),
+    ] {
+        let (h, dest) = twins_with_lists();
+        let before = b_list(&dest);
+        h.put_tool(tool, &body);
+        let (o, _) = repair(&h, &dest);
+        leg(
+            &mut bad,
+            state_mark(&h, "no-bite").is_empty(),
+            what,
+            "the permission change did not bite (uid 0?): this test cannot run here",
+        );
+        fatal_leg(&mut bad, &h, &o, &before, what, NAMES_WORDS, "/want.paths");
+    }
+    let what = "a list that names no path";
+    let (h, dest) = twins_with_lists();
+    let blist = dest.join(UNIT_B).join(".tapectl-damaged-files.txt");
+    let text = std::fs::read_to_string(&blist).unwrap();
+    std::fs::write(&blist, format!("{}\n", text.lines().next().unwrap())).unwrap();
+    let (o, _) = repair(&h, &dest);
+    let all = o.all();
+    leg(&mut bad, o.code == 0 && !all.contains("FATAL"), what, &all);
+    leg(
+        &mut bad,
+        o.stdout
+            .contains("The damaged-file list names no path: nothing to restore."),
+        what,
+        &all,
+    );
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// #611 (ADR-0012 items 313, 324): a path restore lists the member whose
+/// slice is bad in `left.out` by an append inside `feed_members`, whose
+/// caller lets it end non-zero (`|| true`, so `set -e` is off in it): where
+/// the append failed, the member was not listed, and under
+/// `--no-file-check` (nothing else lists it) the run said RESTORE COMPLETE
+/// with the file missing. Every slice of the later unit is bad; `left.out`
+/// is made readable but not writable just before the member is fed. Now the
+/// run ends with the work directory's FATAL naming `left.out`.
+#[test]
+fn a_lost_append_to_the_paths_left_out_ends_the_run() {
+    let t = twins();
+    let victim = twin_victim();
+    let run = |h: &Heir| {
+        let na = unit_slices(t, UNIT_A);
+        for p in &t.slice_positions()[na..] {
+            h.flip(*p, 200);
+        }
+        let to = h.dest("out");
+        let ke = key(h, Who::Escrow);
+        let o = h.run(&[
+            "--restore",
+            "--key",
+            &ke,
+            "--unit",
+            UNIT_B,
+            "--path",
+            &victim,
+            "--no-file-check",
+            "--to",
+            dest_str(&to),
+        ]);
+        (o, to)
+    };
+    let h = Heir::of(t);
+    let (o, to) = run(&h);
+    assert_eq!(o.code, 1, "control: {}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE INCOMPLETE: 1 path(s)"),
+        "control: {}",
+        o.all()
+    );
+    assert_eq!(damaged_list(&to), vec![victim.clone()], "control");
+    let h = Heir::of(t);
+    h.put_tool(
+        "awk",
+        &nth_tool(
+            "awk",
+            "*'exit f ? 0 : 1'*/bad.slices",
+            1,
+            &unwritable(&["left.out"]),
+        ),
+    );
+    let (o, _) = run(&h);
+    let all = o.all();
+    assert_bit(&h, "left.out");
+    assert_eq!(o.code, 1, "{all}");
+    let fatal = o
+        .stderr
+        .lines()
+        .find(|l| l.starts_with("FATAL"))
+        .unwrap_or_default();
+    assert!(
+        fatal.starts_with("FATAL: could not add to the list of the paths left out: ")
+            && fatal.ends_with("/left.out")
+            && o.stderr.contains("cannot take it"),
+        "{all}"
+    );
+    assert!(!o.stdout.contains("RESTORE "), "{all}");
+}
+
+/// #611 (ADR-0012 items 313, 324): a later slice of a long member whose
+/// first slice is not on the cartridge is added to `absent.slices` by
+/// `absent_follows`, inside the feed (`|| true`, `set -e` off): a lost append
+/// dropped it from the words that say which slices are not on this
+/// cartridge. A start on the third tape of `span3()`, answered `done`: the
+/// file of slices 2 to 4 is not here. `absent.slices` is made readable but
+/// not writable as `absent_follows` reads it for slice 3, and writable again
+/// as it reads it for slice 4 (so that only slice 3's append can fail, and
+/// no later append stands in for its check); the run ends with the work
+/// directory's FATAL naming it.
+#[test]
+fn a_lost_append_for_a_long_members_later_slice_ends_the_run() {
+    let t = span3();
+    let h = Heir::of_series(&[&t[2], &t[0], &t[1]]);
+    let dest = h.dest("out");
+    let ka = key(&h, Who::TenantA);
+    let o = h.run_prompted(&restore_all(&ka, &dest), |_, _| Some("done".to_string()));
+    assert_eq!(o.code, 1, "control: {}", o.all());
+    assert!(
+        o.stdout
+            .contains("NOT ON THIS CARTRIDGE: slices 1-5 of 8 of unit"),
+        "control: {}",
+        o.all()
+    );
+    let h = Heir::of_series(&[&t[2], &t[0], &t[1]]);
+    let real = heir::host_tool("grep").unwrap();
+    h.put_tool(
+        "grep",
+        &format!(
+            r#"#!/bin/bash
+case "$*" in
+'-x '*/absent.slices)
+  S=$FAKE_TAPE
+  w=$TMPDIR
+  c=0
+  [ ! -f "$S/grep.count" ] || read -r c <"$S/grep.count"
+  c=$((c + 1))
+  echo "$c" >"$S/grep.count"
+  if [ "$c" -eq 1 ]; then
+{lock}
+  else
+    chmod 644 "$w/absent.slices"
+  fi ;;
+esac
+exec "{real}" "$@"
+"#,
+            lock = unwritable(&["absent.slices"]),
+            real = real.display()
+        ),
+    );
+    let dest = h.dest("out");
+    let o = h.run_prompted(&restore_all(&ka, &dest), |_, _| Some("done".to_string()));
+    let all = o.all();
+    assert_bit(&h, "absent.slices");
+    assert_eq!(o.code, 1, "{all}");
+    let fatal = all
+        .lines()
+        .find(|l| l.starts_with("FATAL"))
+        .unwrap_or_default();
+    assert!(
+        fatal.starts_with("FATAL: could not add to the list of the slices not on this cartridge: ")
+            && fatal.ends_with("/absent.slices")
+            && all.contains("cannot take it"),
+        "{all}"
+    );
+    assert!(!all.contains("RESTORE "), "{all}");
+}

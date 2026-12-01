@@ -2229,8 +2229,14 @@ $(awk -v want="$2" "$AWK_SLICES" "$WORK/env.$1/MANIFEST.toml")
 EOF
 }
 
+# A line added to a list of the unit's (in the feed, set -e is off): a lost
+# one ends the run.
+add_line() { # <list> <line> <what the list is>
+  printf '%s\n' "$2" >>"$1" || die_io "could not add to the list of $3" "$1"
+}
+
 mark_bad() { # <slice> <why>
-  printf '%s|%s\n' "$1" "$2" >>"$WORK/bad.slices"
+  add_line "$WORK/bad.slices" "$1|$2" "the slices left out"
 }
 
 feeder_fatal() {
@@ -2267,14 +2273,14 @@ absent_slice() { # <slice number>
   elif [ "$GAVE_UP" = 1 ] && [ "$DRIVE_HOLDS" != "$k" ]; then
     why="$why; no cartridge that holds it was given"
   fi
-  printf '%s\n' "$k" >>"$WORK/absent.slices"
+  add_line "$WORK/absent.slices" "$k" "the slices not on this cartridge"
   mark_bad "$k" "$why"
 }
 
 # Slice $1 is absent because slice $2, the first of its long member's run, is.
 absent_follows() { # <slice> <slice it follows>
   if [ -z "${SL_HERE[$1]:-}" ] && grep -x "$2" "$WORK/absent.slices" >/dev/null 2>&1; then
-    printf '%s\n' "$1" >>"$WORK/absent.slices"
+    add_line "$WORK/absent.slices" "$1" "the slices not on this cartridge"
     if grep -x "$2" "$WORK/outdrive.slices" >/dev/null 2>&1 && [ -n "${SL_DESC[$1]:-}" ]; then
       printf '%s\n' "$1" >>"$WORK/outdrive.slices"
     elif grep -x "$2" "$WORK/outstart.slices" >/dev/null 2>&1 && start_holds "$1"; then
@@ -3260,7 +3266,9 @@ continue_unit() { # <destination>
     # Nothing can say which of the files pass, so none is taken to: every path
     # the list names is fed again, as the repair feeds them, and what this run
     # does not read stays on the list (#574).
-    sed -n '2,$p' "$dest/.tapectl-damaged-files.txt" | grep -v '^$' >"$WORK/failed.paths" || true
+    # grep ends 1 when the list names no path, and that alone is let through.
+    sed -n '2,$p' "$dest/.tapectl-damaged-files.txt" | { grep -v '^$' || [ "$?" -eq 1 ]; } >"$WORK/failed.paths" ||
+      die_io "could not write the list of the paths the damaged-file list names" "$WORK/failed.paths"
   fi
   # A folder, a link or a special file is wanted when it is not there.
   awk -F'\t' '!/^#/ && $1 != "f" && $1 != "h" { print $7 }' "$U_TABLE" >"$WORK/other.rows"
@@ -3399,7 +3407,7 @@ emit_part() { # <member> <slice>
 }
 
 mark_left() { # <member>
-  printf '%s\n' "${M_PATH[$1]}" >>"$WORK/left.out"
+  add_line "$WORK/left.out" "${M_PATH[$1]}" "the paths left out"
 }
 
 # Feed the wanted members from member $1 on, in stream order, to our standard
@@ -3467,13 +3475,16 @@ LIST_EXISTED=0 # 1 when the destination held this unit's list before the merge
 ADD_ASKED=0    # 1 for a repair under --no-file-check: what it asked for was not checked, so it goes on the list
 merge_damaged_list() { # <destination> <requested and brought paths file>
   local list="$1/.tapectl-damaged-files.txt" first
-  : >"$WORK/list.old"
+  # set -e is off here (the caller reads the 2): each list is made anew and
+  # checked, never one the unit before left (fresh_list).
+  fresh_list "$WORK/list.old"
+  fresh_list "$WORK/list.kept"
+  fresh_list "$WORK/list.new"
   LIST_EXISTED=0
   if [ -f "$list" ]; then
     first=$(head -n 1 "$list" 2>/dev/null || true)
     case $first in
     "#tapectl-damaged-files"$'\t'1$'\t'"unit=$U_NAME"$'\t'"uuid=$U_UUID"$'\t'"version=$U_VER")
-      sed -n '2,$p' "$list" | grep -v '^$' >"$WORK/list.old" || true
       LIST_EXISTED=1
       ;;
     *)
@@ -3482,15 +3493,19 @@ merge_damaged_list() { # <destination> <requested and brought paths file>
       ;;
     esac
   fi
+  # grep ends 1 when the list names no path, and that alone is let through.
+  if [ "$LIST_EXISTED" = 1 ]; then
+    sed -n '2,$p' "$list" | { grep -v '^$' || [ "$?" -eq 1 ]; }
+  fi >"$WORK/list.old" || die_io "could not write the list of the paths the damaged-file list names" "$WORK/list.old"
   if [ "$NO_FILE_CHECK" = 1 ]; then
     # Nothing is checked, so no path is known to be whole: none leaves the
     # list. A run with the check (or the repair) removes each that passes.
-    cp "$WORK/list.old" "$WORK/list.kept"
-    if [ "$ADD_ASKED" = 1 ]; then cat "$2" >>"$WORK/list.kept"; fi
+    cat "$WORK/list.old" && if [ "$ADD_ASKED" = 1 ]; then cat "$2"; fi
   else
-    awk 'FILENAME == ARGV[1] { drop[$0 ""] = 1; next } !(($0 "") in drop)' "$2" "$WORK/list.old" >"$WORK/list.kept"
-  fi
-  sort -u "$WORK/list.kept" "$WORK/damaged.paths" >"$WORK/list.new"
+    awk 'FILENAME == ARGV[1] { drop[$0 ""] = 1; next } !(($0 "") in drop)' "$2" "$WORK/list.old"
+  fi >"$WORK/list.kept" || die_io "could not write the list of the paths the damaged-file list keeps" "$WORK/list.kept"
+  sort -u "$WORK/list.kept" "$WORK/damaged.paths" >"$WORK/list.new" ||
+    die_io "could not write the merged damaged-file list" "$WORK/list.new"
   if [ -s "$WORK/list.new" ]; then
     write_damaged_list "$1" "$U_NAME" "$U_UUID" "$U_VER" "$WORK/list.new"
     LIST_LEFT=$(wc -l <"$WORK/list.new" | tr -d ' ')
@@ -3746,7 +3761,9 @@ read_repair_list() {
   { [ -n "$LIST_UNIT" ] && [ -n "$LIST_UUID" ] && is_uint "$LIST_VER"; } ||
     die "the damaged-file list $(safe_str "$PATHS_FROM") has a header this RESTORE.sh cannot read (it names the unit, its uuid and its version)."
   LIST_VER=$((10#$LIST_VER))
-  sed -n '2,$p' "$PATHS_FROM" | grep -v '^$' >"$WORK/want.paths" || true
+  # grep ends 1 when the list names no path, and that alone is let through.
+  sed -n '2,$p' "$PATHS_FROM" | { grep -v '^$' || [ "$?" -eq 1 ]; } >"$WORK/want.paths" ||
+    die_io "could not write the list of the paths the damaged-file list names" "$WORK/want.paths"
 }
 
 # Choose the unit the list is for: the row with its uuid and version, by what
