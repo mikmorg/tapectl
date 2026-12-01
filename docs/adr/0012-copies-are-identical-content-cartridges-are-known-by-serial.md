@@ -4418,3 +4418,81 @@ CTO chose "One round, whole class". Item 316's new command needed a name; the CT
      - **`db import` takes and holds the locks a session holds** (the staging admission lock,
        every drive lock, every volume and stage-set lock the catalog names) across the
        replace, and refuses while any is held. No other command gains a lock.
+
+## Amendment, 2026-12-01 (later): RESTORE.sh's last 2.1.0 round, and readings
+
+An independent read of item 325's round (`43b5f90a..5f757cd7`) found nothing Medium or worse
+in its lines. It did find three lows, and an older Medium of the same class: lists written by
+an awk ending 0 after a lost write that the round had not reached, and the read-back of a
+held list's count unguarded. The options were a last round that sweeps the whole class
+(recommended), one round for the named lines only, the lows only, or landing as it was. The
+CTO chose "Last round, swept".
+
+327. **RESTORE.sh's last 2.1.0 round sweeps the whole class.** This amends item 325.
+     - **The class:** every work-directory list written by a tool that can end 0 after a
+       lost write (BusyBox awk and, measured in this round, BusyBox grep), that a later step
+       reads to decide what is fed, checked, kept on the damaged-file list, or said.
+     - **What it holds:** every such list whose figure is known is held to a count by item
+       325's `write_held`, and the read-back of each count ends the run when it fails.
+       Fourteen lists were held, among them the front index's and the seal's maps, the units
+       of the envelopes, the holders, the slices on a cartridge, and the lists of a
+       continuation and of a damaged-file list. The index modes' outputs (`--where`,
+       `--find`), which only say where things are and have no figure, are recorded. So are
+       `tr` and `sed` whose status is ignored (front_index.stripped, index.toml, seal.toml)
+       and the probe's `vars`.
+     - File 2's pin moved last, in a commit of its own (`e39b03ec…`, 208,483 bytes, still
+       51 blocks of 4 KiB), under item 243's authorization.
+     - **Its read** (`5f757cd7..15a862ea`) found one Medium in the lines: the new
+       `|| return` in `units_rows` was caught by no test. Its remedy is a test alone, with no
+       change to the script. Three lows are recorded:
+       - the read-back of the named paths' counts sees only its last list;
+       - a lost map inside the cartridge probe refuses the cartridge with a NOTE and asks
+         again;
+       - BusyBox sed, tee and sha256sum also end 0 after a lost write. No list escapes the
+         sweep through them.
+
+       Older faults that need the work directory to fail are recorded: `stream.sha` under
+       BusyBox sha256sum, the raw appends of `outdrive.slices` and `outstart.slices`, and the
+       `slices.want` loop. Sound runs are unchanged: 78 of 78 whole restores, 90 of 90 runs
+       of the other modes, and 76 signal runs.
+     - **The stopping rule of item 313 is now absolute for 2.1.0.** An older fault that
+       needs the work directory to fail during a run is recorded for a later release, and
+       starts no round.
+
+     The coordinator's further readings in building 2.1.0, for the CTO to overrule:
+     - **`volume unretire`** (item 326):
+       - It returns only a volume `volume retire` retired: action `retired`, no details. A
+         volume given up by `cartridge retire`, `volume rewrite` or compaction's finish, or
+         with no recorded retirement (a rebuilt catalog), is refused by name.
+       - The volume's status goes back to the one its retirement recorded, and a cartridge
+         the retirement freed goes back to `in_use`, in one transaction with an audit row for
+         each.
+       - It is refused for a cartridge that is `available` (it was erased) or
+         `retired_permanent`, and when an erase was recorded after the retirement. An erase
+         the catalog never recorded leaves the volume returnable.
+     - **`cartridge erase`'s cost** (item 316's first bullet) lists each version on the tape
+       that has no other copy that counts now, by item 315's meaning: a copy of a
+       `reclaimable` or `purged` version does not count. A given-up volume found only by its
+       seal's label gets no cost lines.
+     - **`tenant delete`** (LC-3, item 323) refuses while the tenant has any unit `audit`
+       judges: active, tape-only or missing. A missing unit may still have copies its keys
+       open. The way out is `tenant reassign`.
+     - **`key import`** of a tenant's key (S-4) parses it with the parser the encrypt path
+       uses, and refuses by name what it cannot use.
+     - **A seal whose file list states a negative or overflowing value is no valid seal**
+       (DI-11), as a seal that breaks §5's other rules already is. A write's contact check
+       treats it as absent, as it treats those.
+     - **`catalog rebuild` finds the seal by File 3's plan when File 0's pointer differs**
+       (DI-7), in both directions: a lowered pointer no longer records a sealed tape
+       unsealed, and a raised one no longer records a full tape short.
+     - **`db import` (A-3) still leaves these open**, recorded and not closed by a new
+       mechanism:
+       - a process that opened the catalog before the import;
+       - `stage create`'s admission, which waits rather than refuses;
+       - a contact that goes ahead without the drive lock after 60 s;
+       - writers that take no lock (`snapshot create`, `unit init`, `collection sync`);
+       - a drive whose lockfile does not exist yet;
+       - a dry run, which takes no lock.
+
+       A `drive poll` holding a drive lock for seconds can refuse an import, and running it
+       again works.
