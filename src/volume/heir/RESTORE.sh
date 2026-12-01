@@ -1108,7 +1108,7 @@ try_front_index() {
   tr -d '\0' <"$WORK/front_index.raw" >"$WORK/front_index.stripped"
   grep '^\[index\]' "$WORK/front_index.stripped" >/dev/null 2>&1 || return 1
   sed -n '/^\[index\]/,$p' "$WORK/front_index.stripped" >"$WORK/index.toml"
-  awk "$AWK_FILES" "$WORK/index.toml" >"$WORK/files_from_index.txt"
+  write_held "$WORK/files_from_index.txt" "the front index's map" awk "$AWK_FILES" "$WORK/index.toml"
   [ -s "$WORK/files_from_index.txt" ] || return 1
   awk -v total="$TOTAL_FILES" "$AWK_CONSISTENT" "$WORK/files_from_index.txt" 2>"$WORK/consistent.err" || {
     note "the front index is not consistent: $(head -n 1 "$WORK/consistent.err")"
@@ -1170,7 +1170,7 @@ seal_valid() {
     note "the seal marker's ended_after is not file_count - 2 (rule S1); it is not a valid seal and the tape is read as unsealed."
     return 1
   fi
-  awk "$AWK_FILES" "$WORK/seal.toml" >"$WORK/files_from_seal.txt"
+  write_held "$WORK/files_from_seal.txt" "the seal marker's map" awk "$AWK_FILES" "$WORK/seal.toml"
   if ! awk -v total="$((10#$fc))" "$AWK_CONSISTENT" "$WORK/files_from_seal.txt" 2>"$WORK/consistent.err"; then
     note "the seal marker's copy of the front index is not consistent ($(head -n 1 "$WORK/consistent.err")); the tape is read as unsealed."
     return 1
@@ -1638,12 +1638,14 @@ EOF
   check_space "the envelopes are unpacked into the work directory $WORK, which needs room for them" "$WORK" $((total + biggest + BLOCK))
 }
 
-collect_units() {
-  : >"$WORK/units.txt"
+units_rows() {
   local pos
   for pos in $OPENED; do
-    awk -v pos="$pos" "$AWK_UNITS" "$WORK/env.$pos/MANIFEST.toml" >>"$WORK/units.txt"
+    awk -v pos="$pos" "$AWK_UNITS" "$WORK/env.$pos/MANIFEST.toml" || return
   done
+}
+collect_units() {
+  write_held "$WORK/units.txt" "the list of the units in the envelopes" units_rows
 }
 
 # The versions an opened envelope lists that this tape holds only some of
@@ -1808,7 +1810,11 @@ holders_of() { # [slice]
   local f="$WORK/env.$U_POS/index/units.tsv"
   : >"$WORK/holders.txt"
   [ -f "$f" ] || return 1
-  U_START_IN=$(start_tape_in_drive && echo 1 || echo 0) U_ID="$U_UUID" U_V="$U_VER" U_K="${1:-}" awk -F'\t' '
+  write_held "$WORK/holders.txt" "the list of the tapes that hold the unit" holders_rows "$f" "${1:-}"
+  [ -s "$WORK/holders.txt" ]
+}
+holders_rows() { # <units.tsv> [slice]
+  U_START_IN=$(start_tape_in_drive && echo 1 || echo 0) U_ID="$U_UUID" U_V="$U_VER" U_K="${2:-}" awk -F'\t' '
     NR == 1 {
       for (i = 1; i <= NF; i++) col[$i] = i
       ok = ("unit_uuid" in col) && ("version" in col) && ("state" in col) && ("first_slice" in col) && ("last_slice" in col) && ("volume" in col)
@@ -1827,8 +1833,7 @@ holders_of() { # [slice]
       ser = ("cartridge_serial" in col) ? $(col["cartridge_serial"]) : ""
       printf "%s\t%s\t%s\t%s\t%s\n", $(col["volume"]), f, l, st, ser
     }
-  ' "$f" >"$WORK/holders.txt"
-  [ -s "$WORK/holders.txt" ]
+  ' "$1"
 }
 
 # $WORK/holders.txt as lines of words, each starting with $1.
@@ -2128,10 +2133,10 @@ locate_described() {
   fi
   [ -n "$FILES_TXT" ] && [ -f "$FILES_TXT" ] && is_uint "$ENDED_AFTER" || return 0
   for ((k = 1; k <= NSL; k++)); do printf '%s|%s|%s\n' "$k" "${SL_ENC[$k]}" "${SL_SHAE[$k]}"; done >"$WORK/slices.want"
-  awk -F'|' -v end="$ENDED_AFTER" '
+  write_held "$WORK/slices.here" "the list of the slices on the cartridge in the drive" awk -F'|' -v end="$ENDED_AFTER" '
     FILENAME == ARGV[1] { if ($2 == "data_slice" && $1 ~ /^[0-9]+$/ && $1 + 0 <= end + 0 && !(($4 "|" $3) in at)) at[$4 "|" $3] = $1; next }
     { key = $3 "|" $2; if (key in at) print $1 "|" at[key] }
-  ' "$FILES_TXT" "$WORK/slices.want" >"$WORK/slices.here"
+  ' "$FILES_TXT" "$WORK/slices.want"
   while IFS='|' read -r num pos; do SL_HERE[$num]=$pos; done <"$WORK/slices.here"
 }
 
@@ -2551,8 +2556,14 @@ write_held() { # <list> <what the list is> <command...>
   shift 2
   "$@" >"$list" || die_io "could not write $what" "$list"
   n=$("$@" | wc -l | tr -d ' ') || die_io "could not count what belongs in $what" "the count ended with status $?"
-  have=$(wc -l <"$list" | tr -d ' ')
+  have=$(wc -l <"$list" | tr -d ' ') || die_io "could not read back $what" "$list"
   [ "$have" = "$n" ] || die_io "$what was cut short in the work directory" "it holds $have whole line(s) where the count is $n"
+}
+
+# The paths a damaged-file list names: its lines after the header, the empty
+# ones left out. grep ends 1 when it names no path, and that alone passes.
+listed_lines() { # <damaged-file list>
+  sed -n '2,$p' "$1" | { grep -v '^$' || [ "$?" -eq 1 ]; }
 }
 
 # The paths (escaped) of every member of a table that begins in the slices
@@ -3073,7 +3084,8 @@ report_absent() { # <damaged paths file>
     say "NOT IN THE DRIVE: slices $(ranges_of "$WORK/outstart.slices") of $NSL of unit $(safe_str "$U_NAME") (version $U_VER) are on the tape $(safe_str "${START_LABEL:-the run started on}"), the one this restore started on, which is not in the drive now. Nothing was read from what is in the drive. Load $(safe_str "${START_LABEL:-that tape}") and $(absent_remedy)"
   fi
   cat "$WORK/outdrive.slices" "$WORK/outstart.slices" >"$WORK/outall.slices"
-  awk 'FILENAME == ARGV[1] { o[$1 + 0] = 1; next } !(($1 + 0) in o)' "$WORK/outall.slices" "$WORK/absent.slices" >"$WORK/absent.other"
+  write_held "$WORK/absent.other" "the list of the slices not on this cartridge" \
+    awk 'FILENAME == ARGV[1] { o[$1 + 0] = 1; next } !(($1 + 0) in o)' "$WORK/outall.slices" "$WORK/absent.slices"
   if [ -s "$WORK/absent.other" ]; then
     ranges=$(ranges_of "$WORK/absent.other")
     say "NOT ON THIS CARTRIDGE: slices $ranges of $NSL of unit $(safe_str "$U_NAME") (version $U_VER). Read from this tape's MANIFEST: it gives those slices no place on this tape, or a place after the end its seal marker states. Their files are on the damaged-file list."
@@ -3111,6 +3123,10 @@ report_absent() { # <damaged paths file>
       print c + 0
     }
   ' "$WORK/absent.slices" "$1" "$U_TABLE")
+  # The file holds the first 20 the count names, as write_held holds a list.
+  if is_uint "$nh" && [ "$(wc -l <"$WORK/hardlinks.absent" | tr -d ' ')" != "$((nh < 20 ? nh : 20))" ]; then
+    die_io "the list of the hard-linked names whose first name was not read was cut short in the work directory" "the count is $nh"
+  fi
   if is_uint "$nh" && [ "$nh" -gt 0 ]; then
     say "Hard-linked names whose first name is in a slice that was not read (restored by the repair once that tape has been read):"
     while IFS=$'\t' read -r hp ht sl; do
@@ -3277,9 +3293,7 @@ continue_unit() { # <destination>
     # Nothing can say which of the files pass, so none is taken to: every path
     # the list names is fed again, as the repair feeds them, and what this run
     # does not read stays on the list (#574).
-    # grep ends 1 when the list names no path, and that alone is let through.
-    sed -n '2,$p' "$dest/.tapectl-damaged-files.txt" | { grep -v '^$' || [ "$?" -eq 1 ]; } >"$WORK/failed.paths" ||
-      die_io "could not write the list of the paths the damaged-file list names" "$WORK/failed.paths"
+    write_held "$WORK/failed.paths" "the list of the paths the damaged-file list names" listed_lines "$dest/.tapectl-damaged-files.txt"
   fi
   # A folder, a link or a special file is wanted when it is not there.
   write_held "$WORK/other.rows" "the list of the unit's folders, links and special files" \
@@ -3485,11 +3499,6 @@ resolve_paths() { # <wanted paths file> <table> [count=1]
   ' "$1" "$2"
 }
 
-# Merge this run into the destination's damaged-file list. The list keeps what
-# an earlier restore of THIS unit and version left damaged, less the paths this
-# run was asked for (whole now, or still damaged: the latter are in
-# damaged.paths), plus what is still damaged. Another unit's list is never
-# touched (returns 2). The list is removed when nothing is left.
 # The paths of list.old that stay on the list, the run asked for $1.
 keep_paths() { # <requested and brought paths file>
   if [ "$NO_FILE_CHECK" = 1 ]; then
@@ -3500,6 +3509,15 @@ keep_paths() { # <requested and brought paths file>
     awk 'FILENAME == ARGV[1] { drop[$0 ""] = 1; next } !(($0 "") in drop)' "$1" "$WORK/list.old"
   fi
 }
+# The paths on the destination's list $1, when it is this unit's.
+old_paths() { # <damaged-file list>
+  [ "$LIST_EXISTED" = 0 ] || listed_lines "$1"
+}
+# Merge this run into the destination's damaged-file list. The list keeps what
+# an earlier restore of THIS unit and version left damaged, less the paths this
+# run was asked for (whole now, or still damaged: the latter are in
+# damaged.paths), plus what is still damaged. Another unit's list is never
+# touched (returns 2). The list is removed when nothing is left.
 LIST_LEFT=0
 LIST_EXISTED=0 # 1 when the destination held this unit's list before the merge
 ADD_ASKED=0    # 1 for a repair under --no-file-check: what it asked for was not checked, so it goes on the list
@@ -3523,10 +3541,7 @@ merge_damaged_list() { # <destination> <requested and brought paths file>
       ;;
     esac
   fi
-  # grep ends 1 when the list names no path, and that alone is let through.
-  if [ "$LIST_EXISTED" = 1 ]; then
-    sed -n '2,$p' "$list" | { grep -v '^$' || [ "$?" -eq 1 ]; }
-  fi >"$WORK/list.old" || die_io "could not write the list of the paths the damaged-file list names" "$WORK/list.old"
+  write_held "$WORK/list.old" "the list of the paths the damaged-file list names" old_paths "$list"
   write_held "$WORK/list.kept" "the list of the paths the damaged-file list keeps" keep_paths "$2"
   sort -u "$WORK/list.kept" "$WORK/damaged.paths" >"$WORK/list.new" ||
     die_io "could not write the merged damaged-file list" "$WORK/list.new"
@@ -3571,21 +3586,22 @@ restore_paths() { # <destination> <how>
   # A path holding a raw control byte is printed with it written \xHH
   # (--list, --find): that printed form names the table's own text. Every other
   # path is matched as it is given.
-  awk -F'\t' "$AWK_INDEX_COMMON"'
+  write_held "$WORK/want.canon" "the list of the named paths" awk -F'\t' "$AWK_INDEX_COMMON"'
     FILENAME == ARGV[1] { if (!/^#/ && $7 ~ /[[:cntrl:]]/) canon[vis($7)] = $7; next }
     { print ((($0 "") in canon) ? canon[$0 ""] : $0) }
-  ' "$U_TABLE" "$WORK/want.paths" >"$WORK/want.canon"
+  ' "$U_TABLE" "$WORK/want.paths"
   sort -u "$WORK/want.canon" >"$WORK/want.sorted"
   npaths=$(wc -l <"$WORK/want.sorted" | tr -d ' ')
   : >"$WORK/wanted.rows"
   : >"$WORK/brought.paths"
   : >"$WORK/missing.paths"
-  resolve_paths "$WORK/want.sorted" "$U_TABLE"
+  resolve_paths "$WORK/want.sorted" "$U_TABLE" || die_io "could not write the lists of the named paths" "the awk ended with status $?"
   # The three lists held to their counts, as write_held holds one.
   local counts held
   counts=$(resolve_paths "$WORK/want.sorted" "$U_TABLE" count=1) ||
     die_io "could not count what belongs in the lists of the named paths" "the count ended with status $?"
-  held="$(wc -l <"$WORK/wanted.rows" | tr -d ' ') $(wc -l <"$WORK/brought.paths" | tr -d ' ') $(wc -l <"$WORK/missing.paths" | tr -d ' ')"
+  held="$(wc -l <"$WORK/wanted.rows" | tr -d ' ') $(wc -l <"$WORK/brought.paths" | tr -d ' ') $(wc -l <"$WORK/missing.paths" | tr -d ' ')" ||
+    die_io "could not read back the lists of the named paths" "$WORK"
   [ "$held" = "$counts" ] ||
     die_io "the lists of the named paths were cut short in the work directory" "rows, brought and missing hold $held whole line(s) where the count is $counts"
   if [ -s "$WORK/missing.paths" ]; then
@@ -3615,7 +3631,8 @@ restore_paths() { # <destination> <how>
       unesc "$p"
       if [ -f "$dest/$REPLY" ]; then printf '%s\n' "$p" >>"$WORK/skip.paths"; fi
     done <"$WORK/brought.paths"
-    awk -F'\t' 'FILENAME == ARGV[1] { skip[$0] = 1; next } !(($7 "") in skip)' "$WORK/skip.paths" "$WORK/wanted.rows" >"$WORK/wanted.rows.new"
+    write_held "$WORK/wanted.rows.new" "the list of the rows to feed" \
+      awk -F'\t' 'FILENAME == ARGV[1] { skip[$0] = 1; next } !(($7 "") in skip)' "$WORK/skip.paths" "$WORK/wanted.rows"
     mv "$WORK/wanted.rows.new" "$WORK/wanted.rows"
   fi
   load_members "$WORK/wanted.rows"
@@ -3706,7 +3723,8 @@ restore_paths() { # <destination> <how>
   # failed is in failed.paths and stays).
   sort -u "$WORK/left.out" "$WORK/absent.paths" >"$WORK/notread.paths"
   if [ -s "$WORK/linked.paths" ]; then
-    awk 'FILENAME == ARGV[1] { made[$0] = 1; next } !(($0 "") in made)' "$WORK/linked.paths" "$WORK/notread.paths" >"$WORK/notread.new"
+    write_held "$WORK/notread.new" "the list of the paths not read" \
+      awk 'FILENAME == ARGV[1] { made[$0] = 1; next } !(($0 "") in made)' "$WORK/linked.paths" "$WORK/notread.paths"
     mv "$WORK/notread.new" "$WORK/notread.paths"
   fi
   sort -u "$WORK/notread.paths" "$WORK/failed.paths" >"$WORK/damaged.paths"
@@ -3792,20 +3810,18 @@ read_repair_list() {
   { [ -n "$LIST_UNIT" ] && [ -n "$LIST_UUID" ] && is_uint "$LIST_VER"; } ||
     die "the damaged-file list $(safe_str "$PATHS_FROM") has a header this RESTORE.sh cannot read (it names the unit, its uuid and its version)."
   LIST_VER=$((10#$LIST_VER))
-  # grep ends 1 when the list names no path, and that alone is let through.
-  sed -n '2,$p' "$PATHS_FROM" | { grep -v '^$' || [ "$?" -eq 1 ]; } >"$WORK/want.paths" ||
-    die_io "could not write the list of the paths the damaged-file list names" "$WORK/want.paths"
+  write_held "$WORK/want.paths" "the list of the paths the damaged-file list names" listed_lines "$PATHS_FROM"
 }
 
 # Choose the unit the list is for: the row with its uuid and version, by what
 # the envelope says. Another version or another unit is refused, naming it,
 # and the list is left as it is.
 choose_repair_unit() {
-  LIST_ID="$LIST_UUID" awk -F'|' -v ver="$LIST_VER" '
+  write_held "$WORK/chosen.txt" "the list of the unit chosen" env LIST_ID="$LIST_UUID" awk -F'|' -v ver="$LIST_VER" '
     $9 == "" { next }
     ($6 "") == (ENVIRON["LIST_ID"] "") && ($4 + 0) == (ver + 0) { if (!n++ || ($5 + 0) > best) { best = $5 + 0; row = $0 } }
     END { if (n) print row }
-  ' "$WORK/units.txt" >"$WORK/chosen.txt"
+  ' "$WORK/units.txt"
   [ -s "$WORK/chosen.txt" ] && return 0
   local others same
   others=$(LIST_ID="$LIST_UUID" awk -F'|' '$9 != "" && ($6 "") == (ENVIRON["LIST_ID"] "") { printf "%s ", $4 }' "$WORK/units.txt")

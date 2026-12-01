@@ -10748,8 +10748,10 @@ fn a_merged_damaged_file_list_is_never_the_unit_befores() {
 /// `list.old` and `sort` ends 2 (each under `--no-file-check`); the awk that
 /// keeps the paths ends 2 (with the check). The list that keeps the paths is
 /// written once and counted once for each unit (write_held), so the later
-/// unit's write is the third call of `cat` or of that awk. A list that names no path
-/// (grep's 1, the one status let through) is the truth.
+/// unit's write is the third call of `cat` or of that awk; so is each list of
+/// the damaged-file list's paths (the later unit's merge read is the third
+/// `sed` on its list, and the seventh grep of the run). A list that names no
+/// path (grep's 1, the one status let through) is the truth.
 #[test]
 fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
     let kept = "FATAL: could not write the list of the paths the damaged-file list keeps: ";
@@ -10785,7 +10787,7 @@ fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
             "sed ends 4 on the later unit's list",
             true,
             "sed",
-            nth_tool("sed", B_LIST_SED, 2, "    exit 4"),
+            nth_tool("sed", B_LIST_SED, 3, "    exit 4"),
             NAMES_WORDS,
             "/list.old",
         ),
@@ -10793,7 +10795,7 @@ fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
             "grep ends 2 on the later unit's list",
             true,
             "grep",
-            nth_tool("grep", "'-v ^$'", 4, "    cat >/dev/null\n    exit 2"),
+            nth_tool("grep", "'-v ^$'", 7, "    cat >/dev/null\n    exit 2"),
             NAMES_WORDS,
             "/list.old",
         ),
@@ -10865,7 +10867,8 @@ fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
 /// was, while the run counted none of its paths. Now `sed` ending 4 or grep
 /// ending 2 on the later unit's list ends the run with the work directory's
 /// FATAL naming `failed.paths`; a list that names no path (grep's 1) is kept,
-/// as before.
+/// as before. Each list is written and counted (write_held): the later
+/// unit's read is the fifth grep of the run.
 #[test]
 fn a_continued_units_list_read_short_under_no_file_check_ends_the_run() {
     let mut bad = Vec::new();
@@ -10878,7 +10881,7 @@ fn a_continued_units_list_read_short_under_no_file_check_ends_the_run() {
         (
             "grep ends 2",
             "grep",
-            nth_tool("grep", "'-v ^$'", 3, "    cat >/dev/null\n    exit 2"),
+            nth_tool("grep", "'-v ^$'", 5, "    cat >/dev/null\n    exit 2"),
         ),
     ] {
         let (h, dest) = twins_with_lists();
@@ -11308,7 +11311,7 @@ fn io_fatal_leg(bad: &mut Vec<String>, h: &Heir, o: &heir::Out, what: &str, word
     leg(bad, o.code == 1, what, &format!("exit {}: {all}", o.code));
     leg(
         bad,
-        fatal_of(o).starts_with(words) && o.stderr.contains("cannot take it"),
+        fatal_of(o).starts_with(words) && all.contains("cannot take it"),
         what,
         &format!("not this FATAL ({words}...): {all}"),
     );
@@ -11687,6 +11690,521 @@ fn the_lists_of_the_named_paths_lost_by_an_awk_that_ends_0_end_the_run() {
         let (o, _) = run(&h, &paths);
         io_fatal_leg(&mut bad, &h, &o, what, words);
     }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+// ---- round 3 (items 324 and 325, the CTO's ruling "Last round, swept"):
+// the rest of the class ----
+
+/// A stand-in for the host's `tool`, as [`awk_when`] is for awk.
+fn tool_when(tool: &str, mark: &str, when: &str, body: &str) -> String {
+    format!(
+        r#"#!/bin/bash
+real="{real}"
+case "$*" in
+*'{mark}'*)
+  if {when}; then
+    echo {tool} >>"$FAKE_TAPE/acted"
+{body}
+  fi ;;
+esac
+exec "$real" "$@"
+"#,
+        real = heir::host_tool(tool).unwrap().display()
+    )
+}
+
+/// The call of `tool` that `mark` and `when` pick has its writes to files
+/// refused, as BusyBox does on a full disk: BusyBox's own `tool` under
+/// `ulimit -f 0` (SIGXFSZ ignored; it ends 0) where the host has busybox,
+/// else `emulate`, which loses the writes and ends 0 too.
+fn refused(tool: &str, mark: &str, when: &str, emulate: &str) -> String {
+    let body = match heir::host_tool("busybox") {
+        Some(bb) => format!(
+            "    trap '' XFSZ\n    ulimit -f 0\n    exec \"{}\" {tool} \"$@\"",
+            bb.display()
+        ),
+        None => emulate.to_string(),
+    };
+    tool_when(tool, mark, when, &body)
+}
+
+fn cut_short(what: &str) -> String {
+    format!("FATAL: {what} was cut short in the work directory: ")
+}
+
+/// A path restore of the later unit of `twins()` into a fresh directory.
+fn path_fresh(h: &Heir, paths: &[&str]) -> (heir::Out, std::path::PathBuf) {
+    let to = h.dest("fresh");
+    let ke = key(h, Who::Escrow);
+    let mut args = vec![
+        "--restore".to_string(),
+        "--key".into(),
+        ke,
+        "--unit".into(),
+        UNIT_B.into(),
+        "--to".into(),
+        dest_str(&to).into(),
+    ];
+    for p in paths {
+        args.push("--path".into());
+        args.push((*p).into());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    (h.run(&args), to)
+}
+
+/// The hard-linked name of the later unit (the table's sort makes
+/// `hardlink.txt` the first name and `small.txt` the link).
+fn b_link() -> String {
+    format!("{UNIT_B}-small.txt")
+}
+
+/// Round 3: a path restore's lists. `want.canon` (the named paths, by awk)
+/// lost: nothing was restored and the run said RESTORE COMPLETE. The first
+/// pass of resolve_paths had no `||`: an awk that ended 2 there ended the run
+/// with a bare 2. N2: no test lost `brought.paths` alone (`--path` of a
+/// hard-linked name brings its first name). N1: `missing.paths` made
+/// unreadable between the write and its count ended the run bare. Each now
+/// ends with die_io's FATAL. The control: both named files restored.
+#[test]
+fn round3_the_lists_of_a_path_restore_end_the_run_when_lost() {
+    let deep = twin_victim();
+    let link = b_link();
+    let h = Heir::of(twins());
+    let (o, to) = path_fresh(&h, &[deep.as_str(), link.as_str()]);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE"),
+        "control: {}",
+        o.all()
+    );
+    assert!(
+        o.stderr.contains("hard link(s) among them"),
+        "control: the link brings its first name: {}",
+        o.all()
+    );
+    assert!(to.join(&deep).is_file() && to.join(&link).is_file());
+    let rows = r#"rows = ENVIRON["ROWS_OUT"]"#;
+    let write = r#"case "$*" in *count=1*) false ;; *) true ;; esac"#;
+    let count = r#"case "$*" in *count=1*) true ;; *) false ;; esac"#;
+    let legs: Vec<(&str, String, String)> = vec![
+        (
+            "want.canon refused",
+            refused("awk", "canon[vis($7)] = $7", WRITE, LOST_WRITE),
+            cut_short("the list of the named paths"),
+        ),
+        (
+            "the first pass of resolve_paths ends 2",
+            awk_when(rows, write, "    exit 2"),
+            "FATAL: could not write the lists of the named paths: ".into(),
+        ),
+        (
+            "brought.paths alone lost",
+            awk_when(
+                rows,
+                write,
+                "    \"$real\" \"$@\"\n    : >\"$BROUGHT_OUT\"\n    exit 0",
+            ),
+            "FATAL: the lists of the named paths were cut short in the work directory: ".into(),
+        ),
+        (
+            "missing.paths removed between the write and the count",
+            awk_when(rows, count, "    rm -f \"$MISSING_OUT\""),
+            "FATAL: could not read back the lists of the named paths: ".into(),
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (what, body, words) in legs {
+        let h = Heir::of(twins());
+        h.put_tool("awk", &body);
+        let (o, _) = path_fresh(&h, &[deep.as_str(), link.as_str()]);
+        io_fatal_leg(&mut bad, &h, &o, what, &words);
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// Round 3: a continuation's lists. `wanted.rows.new` (the rows left once a
+/// first name already here is skipped, moved over the held `wanted.rows`)
+/// lost: nothing was fed, the listed files left the list, RESTORE COMPLETE.
+/// `failed.paths` (under `--no-file-check`, written by grep, which BusyBox
+/// ends 0 after a refused write) lost: the unit named no path to restore.
+/// N1: `other.rows` removed between its write and its count ended the run
+/// with a bare status 1. Each now ends with die_io's FATAL. The controls:
+/// the continuation restores what the list names.
+#[test]
+fn round3_the_lists_of_a_continuation_end_the_run_when_lost() {
+    let link = b_link();
+    // The later unit's list names its hard-linked name too, which is gone:
+    // its first name, here and whole, is brought and skipped.
+    let with_link = || {
+        let (h, dest) = twins_with_lists();
+        let (p, text) = b_list(&dest);
+        std::fs::write(&p, format!("{text}{link}\n")).unwrap();
+        std::fs::remove_file(dest.join(UNIT_B).join(&link)).unwrap();
+        (h, dest)
+    };
+    let (h, dest) = with_link();
+    let o = continue_b(&h, &dest);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE"),
+        "control: {}",
+        o.all()
+    );
+    assert!(!b_list(&dest).0.exists(), "control: {}", o.all());
+    assert!(dest.join(UNIT_B).join(&link).is_file(), "control");
+    let (h, dest) = twins_with_lists();
+    let o = twin_continue(&h, &dest, true);
+    assert_eq!(o.code, 1, "control: {}", o.all());
+    assert!(!o.all().contains("FATAL"), "control: {}", o.all());
+    let mut bad = Vec::new();
+    // (case, --no-file-check, the link listed, tool, stand-in, words)
+    type Leg = (&'static str, bool, bool, &'static str, String, String);
+    let legs: Vec<Leg> = vec![
+        (
+            "wanted.rows.new refused",
+            false,
+            true,
+            "awk",
+            refused("awk", "skip[$0] = 1", WRITE, LOST_WRITE),
+            cut_short("the list of the rows to feed"),
+        ),
+        (
+            "failed.paths refused (grep)",
+            true,
+            false,
+            "grep",
+            refused("grep", "-v ^$", WRITE, LOST_WRITE),
+            cut_short("the list of the paths the damaged-file list names"),
+        ),
+        (
+            "other.rows removed between the write and the count",
+            false,
+            false,
+            "awk",
+            awk_when(
+                r#"$1 != "f" && $1 != "h" { print $7 }"#,
+                COUNT,
+                "    rm -f \"$TMPDIR/other.rows\"",
+            ),
+            "FATAL: could not read back the list of the unit's folders, links and special files: "
+                .into(),
+        ),
+    ];
+    for (what, nfc, linked, tool, body, words) in legs {
+        let (h, dest) = if linked {
+            with_link()
+        } else {
+            twins_with_lists()
+        };
+        h.put_tool(tool, &body);
+        let o = if nfc {
+            twin_continue(&h, &dest, true)
+        } else {
+            continue_b(&h, &dest)
+        };
+        io_fatal_leg(&mut bad, &h, &o, what, &words);
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// Round 3: a repair's and a path restore's lists of a damaged-file list.
+/// `want.paths` of `--paths-from` (grep) lost: the repair said the list
+/// names no path and RESTORE COMPLETE. `chosen.txt` of the repair (awk)
+/// lost: the unit was said not to be in the envelope. `list.old` of the
+/// merge (grep) lost: a path restore removed the destination's list while a
+/// listed file was still damaged, RESTORE COMPLETE. Each now ends with
+/// die_io's FATAL. The controls: the repair completes; the path restore
+/// keeps the other file on the list.
+#[test]
+fn round3_the_lists_read_from_a_damaged_file_list_end_the_run_when_lost() {
+    let repair = |h: &Heir, dest: &Path| {
+        let to = dest.join(UNIT_B);
+        let list = to.join(".tapectl-damaged-files.txt");
+        let ke = key(h, Who::Escrow);
+        h.run(&[
+            "--restore",
+            "--key",
+            &ke,
+            "--paths-from",
+            dest_str(&list),
+            "--to",
+            dest_str(&to),
+        ])
+    };
+    let (h, dest) = twins_with_lists();
+    let o = repair(&h, &dest);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE"),
+        "control: {}",
+        o.all()
+    );
+    let (h, dest) = twins_with_lists();
+    let o = path_into_list(&h, &dest, &[B_EMPTY]);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert_eq!(
+        damaged_rows(&std::fs::read_to_string(b_list(&dest).0).ok()),
+        vec![twin_victim()],
+        "control"
+    );
+    let names = cut_short("the list of the paths the damaged-file list names");
+    let mut bad = Vec::new();
+    for (what, repairing, tool, body, words) in [
+        (
+            "want.paths of --paths-from refused (grep)",
+            true,
+            "grep",
+            refused("grep", "-v ^$", WRITE, LOST_WRITE),
+            names.clone(),
+        ),
+        (
+            "chosen.txt of the repair refused",
+            true,
+            "awk",
+            refused("awk", "!n++ || ($5 + 0) > best", WRITE, LOST_WRITE),
+            cut_short("the list of the unit chosen"),
+        ),
+        (
+            "list.old of a path restore refused (grep)",
+            false,
+            "grep",
+            refused("grep", "-v ^$", WRITE, LOST_WRITE),
+            names.clone(),
+        ),
+    ] {
+        let (h, dest) = twins_with_lists();
+        let before = b_list(&dest);
+        h.put_tool(tool, &body);
+        let o = if repairing {
+            repair(&h, &dest)
+        } else {
+            path_into_list(&h, &dest, &[B_EMPTY])
+        };
+        io_fatal_leg(&mut bad, &h, &o, what, &words);
+        leg(
+            &mut bad,
+            std::fs::read_to_string(&before.0).unwrap_or_default() == before.1,
+            what,
+            "the damaged-file list was changed",
+        );
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// Round 3: the list of the units in the envelopes (`units.txt`, one awk per
+/// envelope) lost for the second envelope: `--all` restored one unit of two
+/// and said RESTORE COMPLETE: 1 unit(s). The maps of the front index and of
+/// the seal marker (`files_from_index.txt`, `files_from_seal.txt`) lost:
+/// `--info` said the seal does not read, or warned of a front index that is
+/// sound. Each now ends with die_io's FATAL. The controls: two units; a
+/// sealed tape.
+#[test]
+fn round3_the_units_and_the_maps_end_the_run_when_lost() {
+    let h = twin_heir(1, None);
+    let (o, _) = twin_run(&h);
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE: 2 unit(s)"),
+        "{}",
+        o.all()
+    );
+    let h = Heir::of(twins());
+    let o = h.run(&["--info"]);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    let mut bad = Vec::new();
+    let units = r#"[ ! -p /dev/stdout ] && [ -s "$TMPDIR/units.txt" ]"#;
+    let index = r#"[ ! -p /dev/stdout ] && case "$*" in *index.toml) true ;; *) false ;; esac"#;
+    let seal = r#"[ ! -p /dev/stdout ] && case "$*" in *seal.toml) true ;; *) false ;; esac"#;
+    for (what, info, when, words) in [
+        (
+            "units.txt of the second envelope refused",
+            false,
+            units,
+            cut_short("the list of the units in the envelopes"),
+        ),
+        (
+            "files_from_index.txt refused",
+            true,
+            index,
+            cut_short("the front index's map"),
+        ),
+        (
+            "files_from_seal.txt refused",
+            true,
+            seal,
+            cut_short("the seal marker's map"),
+        ),
+    ] {
+        let mark = if info {
+            "sha256_encrypted = /"
+        } else {
+            "snapshot_version = /"
+        };
+        let h = twin_heir(1, None);
+        h.put_tool("awk", &refused("awk", mark, when, LOST_WRITE));
+        let o = if info {
+            h.run(&["--info"])
+        } else {
+            twin_run(&h).0
+        };
+        io_fatal_leg(&mut bad, &h, &o, what, &words);
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// Round 3: the lists of a unit across cartridges. `slices.here` (the
+/// slices on a cartridge taken at the prompt) lost: the cartridge was taken
+/// and held none. `holders.txt` (the tapes the index names) lost: the prompt
+/// said no tape holds the slice. `absent.other` lost: the slices not on this
+/// cartridge were not named. `hardlinks.absent` lost: the hard-linked names
+/// whose first name was not read were not named. `notread.new` (the paths
+/// not read, less the names made from their first name) lost: the paths in
+/// slices not read left the list. Each now ends with die_io's FATAL.
+#[test]
+fn round3_the_lists_of_a_unit_across_cartridges_end_the_run_when_lost() {
+    let t3 = span3();
+    let t2 = span2();
+    let mut bad = Vec::new();
+    let ka = |h: &Heir| key(h, Who::TenantA);
+    // slices.here, at the second cartridge.
+    let h = Heir::of_series(&[&t3[0], &t3[1], &t3[2]]);
+    h.put_tool(
+        "awk",
+        &refused("awk", r#"key = $3 "|" $2"#, WRITE, LOST_WRITE),
+    );
+    let dest = h.dest("out");
+    let k = ka(&h);
+    let o = h.run_prompted(&restore_all(&k, &dest), |n, _| {
+        if n <= 2 {
+            h.load(["HEIR02", "HEIR03"][n - 1]);
+            Some(String::new())
+        } else {
+            Some("done".into())
+        }
+    });
+    io_fatal_leg(
+        &mut bad,
+        &h,
+        &o,
+        "slices.here refused",
+        &cut_short("the list of the slices on the cartridge in the drive"),
+    );
+    // holders.txt and absent.other: a start on the third tape (its index
+    // names the two written before it), done.
+    for (what, mark, words) in [
+        (
+            "holders.txt refused",
+            "cartridge_serial",
+            cut_short("the list of the tapes that hold the unit"),
+        ),
+        (
+            "absent.other refused",
+            "!(($1 + 0) in o)",
+            cut_short("the list of the slices not on this cartridge"),
+        ),
+    ] {
+        let h = Heir::of_series(&[&t3[2], &t3[0], &t3[1]]);
+        h.put_tool("awk", &refused("awk", mark, WRITE, LOST_WRITE));
+        let dest = h.dest("out");
+        let k = ka(&h);
+        let o = h.run_prompted(&restore_all(&k, &dest), |_, _| Some("done".into()));
+        io_fatal_leg(&mut bad, &h, &o, what, &words);
+    }
+    // hardlinks.absent: a start on the tape of slices 2-8, done (the first
+    // name of the hard link is in slice 1).
+    let h = Heir::of_series(&[&t2[1], &t2[0]]);
+    h.put_tool(
+        "awk",
+        &refused(
+            "awk",
+            r#"out = ENVIRON["ABSENT_OUT"]"#,
+            "true",
+            "    \"$real\" \"$@\"\n    rc=$?\n    : >\"$ABSENT_OUT\"\n    exit $rc",
+        ),
+    );
+    let dest = h.dest("out");
+    let k = ka(&h);
+    let o = h.run_prompted(&restore_all(&k, &dest), |_, _| Some("done".into()));
+    io_fatal_leg(
+        &mut bad,
+        &h,
+        &o,
+        "hardlinks.absent refused",
+        &cut_short("the list of the hard-linked names whose first name was not read"),
+    );
+    // notread.new: a path restore on the tape of slice 1, done, with no file
+    // check (which would list the file not read by itself): the link's own
+    // member is on the other tape, its first name here.
+    let mid = "inner/mid-0.dat";
+    let link = format!("{UNIT_A}-small.txt");
+    let named = |h: &Heir| {
+        let dest = h.dest("named");
+        let k = ka(h);
+        let args = [
+            "--restore",
+            "--key",
+            k.as_str(),
+            "--unit",
+            UNIT_A,
+            "--path",
+            link.as_str(),
+            "--path",
+            mid,
+            "--no-file-check",
+            "--to",
+            dest_str(&dest),
+        ];
+        (h.run_prompted(&args, |_, _| Some("done".into())), dest)
+    };
+    let h = Heir::of_series(&[&t2[0], &t2[1]]);
+    let (o, dest) = named(&h);
+    assert!(
+        o.all().contains("made the hard-linked name"),
+        "control: the link is made from its first name: {}",
+        o.all()
+    );
+    assert_eq!(
+        damaged_list(&dest),
+        vec![mid.to_string()],
+        "control: {}",
+        o.all()
+    );
+    let h = Heir::of_series(&[&t2[0], &t2[1]]);
+    h.put_tool("awk", &refused("awk", "made[$0] = 1", WRITE, LOST_WRITE));
+    let (o, _) = named(&h);
+    io_fatal_leg(
+        &mut bad,
+        &h,
+        &o,
+        "notread.new refused",
+        &cut_short("the list of the paths not read"),
+    );
     assert!(
         bad.is_empty(),
         "{} failure(s):\n{}",
