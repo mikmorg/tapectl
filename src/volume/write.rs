@@ -7534,16 +7534,19 @@ fn verify_contacted(
     // #613 (#164's rule, after DI-2 and DI-5): a verify records a session,
     // and so a failed one or a quarantine, only against a tape this contact
     // positively identified as this volume: (a) File 0's uuid is the
-    // catalog's for it, or (b) the drive's chip serial is the one the
+    // catalog's for it (its label, where the catalog has no uuid), or (b) the drive's chip serial is the one the
     // catalog records for its bound cartridge, or (c) the seal reads and
     // names this label (asked below, only when (a) and (b) do not hold).
     // Taken before corroboration, which may teach a serial-less row the
     // medium's serial: a serial learnt now identifies nothing.
     let claim = binding::claim_for_volume(conn, volume_id, label)?;
-    let by_uuid = matches!(
-        (&file0.uuid, &claim.volume_uuid),
-        (Some(tape), Some(catalog)) if tape == catalog
-    );
+    // (a) also holds, where the catalog records no uuid for the volume, when
+    // File 0 parsed and names this label: the label alone, as the seal's (c).
+    let by_uuid = match (&file0.uuid, &claim.volume_uuid) {
+        (Some(tape), Some(catalog)) => tape == catalog,
+        (Some(_), None) => file0.label.as_deref() == Some(label),
+        (None, _) => false,
+    };
     let by_serial = matches!(
         (
             site.medium_serial(),
