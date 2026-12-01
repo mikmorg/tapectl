@@ -1015,6 +1015,54 @@ fn an_unreadable_file0_is_not_a_new_refusal() {
     assert!(r.unwrap_err().to_string().contains("requires"));
 }
 
+/// DI-2 (#613; `volume-format-v3.md` §1.2 rule 2): a File 0 that reads but
+/// does not parse is a damaged File 0, warned about and not refused, so the
+/// restore takes the road an unreadable File 0 takes and the unit restores, on
+/// the unit path and the volume path. Rule 1 still refuses what the damaged
+/// File 0 states and this tapectl does not know (the positive control).
+#[test]
+fn a_file0_that_does_not_parse_is_warned_about_and_the_restore_proceeds() {
+    const DAMAGED: &str = "\nrequires = []\n!! damaged !!\n";
+    let mut h = one();
+    rewrite(&mut h, "RQ-1", STATED, DAMAGED);
+    let (r, dest, reads) = restore_one(&h, false);
+    r.unwrap_or_else(|e| panic!("a damaged File 0 stopped the restore: {e}"));
+    assert_restored(&h, "rq-unit", dest.path(), &[]);
+    assert!(
+        reads.borrow().iter().any(|p| *p > 0),
+        "the slices were read"
+    );
+    assert_eq!(rows(&h.conn).unwrap()[0].outcome, "ok");
+
+    let mut h = three("RQ-1");
+    rewrite(&mut h, "RQ-1", STATED, DAMAGED);
+    let root = TempDir::new().unwrap();
+    let (mut bay, _reads) = spied_bay(&h, "RQ-1");
+    let report = run_set(
+        &h,
+        "RQ-1",
+        &requests(&["ua", "ub", "uc"], root.path()),
+        false,
+        &mut bay,
+    )
+    .unwrap_or_else(|e| panic!("a damaged File 0 stopped the restore: {e}"));
+    assert_eq!(report.failed(), 0, "{report:?}");
+    assert_set_restored(&h, root.path(), &["ua", "ub", "uc"]);
+
+    // The positive control: the same damage, stating an unknown feature.
+    let mut h = one();
+    rewrite(
+        &mut h,
+        "RQ-1",
+        STATED,
+        "\nrequires = [\"unknown-feature\"]\n!! damaged !!\n",
+    );
+    let (r, _dest, reads) = restore_one(&h, false);
+    let err = r.unwrap_err().to_string();
+    assert!(err.contains("\"unknown-feature\""), "{err}");
+    assert_only_file0_was_read(&reads);
+}
+
 // ── the tape that is loaded, named by no label (#435) ──
 
 /// `restore unit` with no `--from`: File 0 is read ONCE (by `identify`) and

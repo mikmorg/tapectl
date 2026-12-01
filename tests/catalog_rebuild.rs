@@ -7309,3 +7309,68 @@ fn volume_resume_of_an_aborted_write_does_not_just_say_run_volume_write() {
     assert!(msg.contains("volume verify"), "{msg}");
     assert!(msg.contains("cartridge erase"), "{msg}");
 }
+
+// ── DI-2 (#613; `volume-format-v3.md` §1.2 rule 2): a damaged File 0 ──
+
+/// File 0 of `vol` with `from` replaced by `to`, asserting `from` is there.
+fn damage_file0(vol: &mut SealedVolume, from: &str, to: &str) {
+    let file0 = String::from_utf8(vol.store.files[0].clone()).unwrap();
+    assert!(file0.contains(from), "premise: File 0 states {from:?}");
+    vol.store.files[0] = file0.replacen(from, to, 1).into_bytes();
+}
+
+/// A File 0 whose `layout_version` does not read (a damaged File 0: rule 2's
+/// absent `layout_version`) is warned about, not refused. Its label, uuid,
+/// `[layout]` and `[media]` all read, so the rebuild has what it needs from
+/// File 0 and rebuilds the volume. Before DI-2 the claims parser's error
+/// stopped it.
+#[test]
+fn a_file_0_whose_layout_version_does_not_read_is_rebuilt() {
+    let mut vol = build_sealed_volume(true);
+    damage_file0(
+        &mut vol,
+        "\nlayout_version = 3\n",
+        "\nlayout_version = \"3\"\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = vol.operator_secret.clone();
+    let report = rebuild(&conn, &mut vol, &secret, scratch.path())
+        .unwrap_or_else(|e| panic!("a damaged File 0 stopped the rebuild: {e}"));
+    assert_eq!(report.label, LABEL);
+    assert!(report.volume_inserted, "{report:?}");
+}
+
+/// The controls. Rule 1 still refuses what a damaged File 0 states and this
+/// tapectl does not know, by name, recording nothing. And a File 0 so
+/// damaged that its label, uuid and `[media]` do not read stops the rebuild
+/// as an unreadable File 0 does (item 258(d): rebuild takes the volume's row
+/// from File 0), recording nothing.
+#[test]
+fn a_damaged_file_0_that_states_an_unknown_feature_or_names_nothing_records_nothing() {
+    for (to, says) in [
+        (
+            "\nlayout_version = \"3\"\nrequires = [\"unknown-feature\"]\n",
+            "\"unknown-feature\"",
+        ),
+        ("\n!! damaged !!\n", "TOML parse failed"),
+    ] {
+        let mut vol = build_sealed_volume(true);
+        damage_file0(&mut vol, "\nlayout_version = 3\nrequires = []\n", to);
+        let dir = tempfile::tempdir().unwrap();
+        let conn = fresh_db(dir.path());
+        let scratch = tempfile::tempdir().unwrap();
+        let secret = vol.operator_secret.clone();
+        let err = rebuild(&conn, &mut vol, &secret, scratch.path())
+            .expect_err("refused")
+            .to_string();
+        assert!(err.contains(says), "{to:?}: {err}");
+        for (table, n) in row_counts(&conn) {
+            assert_eq!(
+                n, 0,
+                "{to:?}: nothing was written, but {table} has {n} row(s)"
+            );
+        }
+    }
+}

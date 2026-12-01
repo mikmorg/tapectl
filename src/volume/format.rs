@@ -819,9 +819,43 @@ fn absent_claims_warning(claims: &FormatClaims) -> Option<String> {
     ))
 }
 
-/// Refuse File 0 `raw` if it claims a format this tapectl cannot read. A
-/// File 0 whose claims do not parse (say, a `requires` that is not a list)
-/// is refused too: it cannot be shown to be readable.
+/// The `requires` line of File 0's `[volume]` table, read on its own, for a
+/// File 0 whose whole document does not parse: `Ok(None)` when the table
+/// has no such line, `Ok(Some(list))` when the line reads as a list of
+/// strings, and the parse error when it is there and does not.
+fn lenient_requires(raw: &str) -> Result<Option<Vec<String>>> {
+    #[derive(Deserialize)]
+    struct Line {
+        requires: Vec<String>,
+    }
+    let mut in_volume = false;
+    for line in raw.trim_end_matches('\0').lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_volume = line == "[volume]";
+            continue;
+        }
+        if !in_volume || line.split_once('=').map(|(k, _)| k.trim()) != Some("requires") {
+            continue;
+        }
+        return toml::from_str::<Line>(line)
+            .map(|l| Some(l.requires))
+            .map_err(|e| TapectlError::Other(format!("id thunk: TOML parse failed: {e}")));
+    }
+    Ok(None)
+}
+
+/// Refuse File 0 `raw` if it claims a format this tapectl cannot read
+/// (`volume-format-v3.md` §1.2 rule 1).
+///
+/// A File 0 that reads but does not parse is a damaged File 0 (rule 2;
+/// DI-2, #613): it is warned about, naming the damage, and the seal's own
+/// `layout_version` and `requires` decide, as for a File 0 that does not
+/// read at all. What its `[volume]` table still states is held to rule 1
+/// line by line: a `magic`, a `layout_version` or a `requires` feature this
+/// tapectl does not know is refused by name, and a `requires` line that is
+/// there but is not a list of strings cannot be shown to be readable, and
+/// is refused with its parse error.
 pub fn check_id_thunk_readable(raw: &str) -> Result<()> {
     let claims = match parse_id_thunk_claims(raw) {
         Ok(claims) => claims,
@@ -829,7 +863,7 @@ pub fn check_id_thunk_readable(raw: &str) -> Result<()> {
         // body is not this layout's TOML (§7.6; #587).
         Err(e) => match recognise_other_layout(raw) {
             Some(_) => lenient_volume_claims(raw),
-            None => return Err(e),
+            None => return damaged_file0_readable(raw, &e),
         },
     };
     match claims.refusal("File 0") {
@@ -844,6 +878,32 @@ pub fn check_id_thunk_readable(raw: &str) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// [`check_id_thunk_readable`] for a File 0 that does not parse (`why`), and
+/// is not a volume of another layout: rule 1 on what its `[volume]` table
+/// still states, else rule 2's warning.
+fn damaged_file0_readable(raw: &str, why: &TapectlError) -> Result<()> {
+    let mut claims = lenient_volume_claims(raw);
+    // A `requires` line that is there and does not read is refused, as from
+    // a File 0 that parses (`a_requires_that_is_not_a_list_is_refused`).
+    // One that is not there is part of the damage: the seal's decides.
+    claims.requires = lenient_requires(raw)?.unwrap_or_default();
+    claims.requires_stated = true;
+    if let Some(refusal) = claims.refusal("File 0") {
+        return Err(TapectlError::Other(refusal));
+    }
+    // The parser's error, on one line: it names where File 0 is damaged.
+    let why = why
+        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    tracing::warn!(
+        "File 0 does not parse ({why}): a damaged File 0, which this tapectl reads on; the \
+         seal's own `layout_version` and `requires` decide (volume-format-v3.md §1.2 rule 2)"
+    );
+    Ok(())
 }
 
 /// The two identity fields of the ID thunk (File 0) that resume compares
@@ -1661,6 +1721,62 @@ mod forward_compat_tests {
         let (read, heard) = crate::progress::heard::during(|| check_id_thunk_readable(&thunk()));
         read.unwrap();
         assert!(heard.stderr.is_empty(), "{:?}", heard.stderr);
+    }
+
+    /// DI-2 (#613; `volume-format-v3.md` §1.2 rule 2): a File 0 that reads
+    /// but does not parse is a damaged File 0. It is warned about, naming the
+    /// damage, not refused: the seal's own `layout_version` and `requires`
+    /// then decide, as for a File 0 that does not read at all.
+    #[test]
+    fn a_file_0_that_does_not_parse_is_warned_about_not_refused() {
+        let damaged = set_requires(&thunk(), "requires = []\n!! damaged !!");
+        assert!(
+            parse_id_thunk_claims(&damaged).is_err(),
+            "premise: no parse"
+        );
+        assert_eq!(recognise_other_layout(&damaged), None, "premise: ours");
+        let (read, heard) = crate::progress::heard::during(|| check_id_thunk_readable(&damaged));
+        read.expect("warned about, not refused");
+        assert_eq!(
+            heard.count("File 0 does not parse").0,
+            1,
+            "{:?}",
+            heard.stderr
+        );
+        assert_eq!(heard.count("§1.2 rule 2").0, 1, "{:?}", heard.stderr);
+        // Damage that took the `[volume]` header, or the whole text, with it.
+        for text in ["\u{1}\u{2} not toml at all", "[volu"] {
+            check_id_thunk_readable(text).expect("a damaged File 0 is warned about");
+        }
+    }
+
+    /// DI-2's positive controls (rule 1): what a damaged File 0 still states
+    /// is refused by name when this tapectl does not know it, as from a whole
+    /// File 0. A `requires` line that is there but cannot be read cannot be
+    /// shown to be readable, and is refused as before.
+    #[test]
+    fn a_damaged_file_0_still_refuses_what_it_states_and_this_tapectl_does_not_know() {
+        let damaged = |line: &str| set_requires(&thunk(), &format!("{line}\n!! damaged !!"));
+        let t = damaged("requires = [\"unknown-feature\"]");
+        assert!(parse_id_thunk_claims(&t).is_err(), "premise: no parse");
+        let err = check_id_thunk_readable(&t).unwrap_err().to_string();
+        assert!(err.contains("\"unknown-feature\""), "{err}");
+        let t = damaged("requires = []").replace("tapectl-volume-v3", "some-other-format");
+        let err = check_id_thunk_readable(&t).unwrap_err().to_string();
+        assert!(err.contains("some-other-format"), "{err}");
+        let t = damaged("requires = []").replace("layout_version = 3", "layout_version = 4");
+        let err = check_id_thunk_readable(&t).unwrap_err().to_string();
+        assert!(err.contains("layout_version = 4"), "{err}");
+        let t = damaged("requires = []")
+            .replace("magic = \"tapectl-volume-v3\"\n", "")
+            .replace("layout_version = 3", "layout_version = 4");
+        let err = check_id_thunk_readable(&t).unwrap_err().to_string();
+        assert!(err.contains("layout_version = 4"), "{err}");
+        let t = damaged("requires = \"parts\"");
+        let err = check_id_thunk_readable(&t).unwrap_err().to_string();
+        assert!(err.contains("TOML parse failed"), "{err}");
+        // The control's control: the same damage with nothing unknown reads on.
+        check_id_thunk_readable(&damaged("requires = []")).unwrap();
     }
 
     /// #593 (the remedy string at `format.rs`): a File 3 of an OLDER layout is
