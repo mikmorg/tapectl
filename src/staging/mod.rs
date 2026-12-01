@@ -2403,7 +2403,7 @@ pub struct EncryptedSliceInfo {
 /// Force `file`'s bytes, then the directory entry that names it, to stable
 /// storage (issue #409). The entry matters as much as the bytes: a new file
 /// whose data is synced but whose name is not can vanish whole after a crash.
-fn make_durable(file: &fs::File, path: &Path) -> Result<()> {
+pub(crate) fn make_durable(file: &fs::File, path: &Path) -> Result<()> {
     file.sync_all()
         .map_err(|e| staging_io_error("cannot sync", path, e))?;
     if let Some(dir) = path.parent() {

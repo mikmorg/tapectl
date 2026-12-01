@@ -8068,21 +8068,30 @@ fn stream_verify_slice_to_staging(
     dest_path: &Path,
 ) -> Result<SliceStreamOutcome> {
     let file = fs::File::create(dest_path)?;
-    let mut bounded = TruncatingWriter::new(HashingWriter::new(file), true_len);
+    let mut bounded = TruncatingWriter::new(HashingWriter::new(&file), true_len);
     // Issue #386: every byte off the tape counts toward the caller's phase.
     let read_result = store.read_file(position, &mut progress::CountingWriter(&mut bounded));
-    let hashing = bounded.into_inner();
-    let actual = hashing.finalize_hex();
-    drop(hashing); // close dest_path's handle before any removal below
+    let actual = bounded.into_inner().finalize_hex();
 
     if let Err(e) = read_result {
+        drop(file); // close dest_path's handle before the removal
         let _ = fs::remove_file(dest_path);
         return Err(e);
     }
 
     if expected_hashes.iter().any(|h| *h == actual) {
+        // A-1 (#613): durable, with its directory entry, before it is called
+        // verified, as `stage create` makes each slice (#409). `volume
+        // rewrite` erases the source once its staged slices verify, and a
+        // read-back the page cache serves proves nothing after a power loss.
+        if let Err(e) = crate::staging::make_durable(&file, dest_path) {
+            drop(file);
+            let _ = fs::remove_file(dest_path);
+            return Err(e);
+        }
         Ok(SliceStreamOutcome::Verified)
     } else {
+        drop(file);
         let _ = fs::remove_file(dest_path);
         Ok(SliceStreamOutcome::ChecksumMismatch { actual })
     }
@@ -11051,6 +11060,42 @@ mod tests {
         assert_eq!(
             on_disk, true_bytes,
             "staged file must hold exactly the true (unpadded) bytes, not the padded tail"
+        );
+    }
+
+    /// A-1 (#613): a slice a recovery read stages is synced, with its
+    /// directory entry, before it is called verified. `volume rewrite`
+    /// erases its source once the staged slices verify; the page cache alone
+    /// would hold the only copy until writeback.
+    #[test]
+    fn a_verified_staged_slice_is_synced_with_its_directory() {
+        let mut store = MemStore::new(4096);
+        let true_bytes = b"a slice a recovery read stages".repeat(10);
+        let hash = direct_hash(&true_bytes);
+        store
+            .execute(
+                &mut Cursor::new(true_bytes.clone()),
+                true_bytes.len() as u64,
+                false,
+            )
+            .unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dest = tmp.path().join("slice.dat");
+        crate::staging::durability::take();
+
+        let outcome = stream_verify_slice_to_staging(
+            &mut store,
+            0,
+            true_bytes.len() as u64,
+            &[hash.as_str()],
+            &dest,
+        )
+        .unwrap();
+        assert!(matches!(outcome, SliceStreamOutcome::Verified));
+        assert_eq!(
+            crate::staging::durability::take(),
+            vec![crate::staging::durability::Event::Synced(dest.clone())],
+            "the staged slice and its directory were not synced before it was called verified"
         );
     }
 

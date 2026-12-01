@@ -2733,6 +2733,8 @@ mod tests {
         /// (A-2, #613): the hours-long read is when an operator retires a
         /// copy elsewhere in another terminal.
         during_read: RefCell<Option<CatalogChange<'a>>>,
+        /// A-1: the staged slices' paths, and what was synced when the erase ran.
+        durable: RefCell<(Vec<PathBuf>, Vec<crate::staging::durability::Event>)>,
     }
 
     impl<'a> Fake<'a> {
@@ -2756,6 +2758,7 @@ mod tests {
                 capacity: Cell::new(None),
                 capacity_refusal: Cell::new(None),
                 during_read: RefCell::new(None),
+                durable: RefCell::default(),
             }
         }
 
@@ -2858,6 +2861,7 @@ mod tests {
             if let Some(change) = self.during_read.borrow_mut().take() {
                 change(&self.w.conn);
             }
+            (self.durable.borrow_mut().0).extend(report.staged.iter().map(|s| s.path.clone()));
             if self.corrupt_a_staged_slice.get() {
                 let victim = &report.staged[0].path;
                 let mut bytes = std::fs::read(victim).unwrap();
@@ -2873,6 +2877,7 @@ mod tests {
             _cartridge_serial: Option<&str>,
         ) -> Result<EraseReport> {
             self.log.borrow_mut().push(format!("erase {confirm_label}"));
+            self.durable.borrow_mut().1 = crate::staging::durability::take();
             // The real erase refuses a volume the catalog has not given up.
             if !coverage::is_given_up(&self.w.conn, self.source_id)? {
                 return Err(TapectlError::Other(
@@ -5058,6 +5063,30 @@ mod tests {
         );
         for v in [&s.keepsake, &s.docs] {
             assert_eq!(set_status(&s.w.conn, v.stage_set_id), "cleaned");
+        }
+    }
+
+    /// A-1 (#613): every slice the read staged is synced, with its directory
+    /// entry, before the erase takes the source's copy away. A power loss in
+    /// writeback after the erase must not leave the only copy short.
+    #[test]
+    fn every_staged_slice_is_synced_before_the_erase() {
+        let s = scene(1);
+        let fake = Fake::new(&s);
+        crate::staging::durability::take();
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap();
+        assert_eq!(fake.calls(), ["read", "erase SRC", "init NEW", "write NEW"]);
+
+        let (staged, at_erase) = fake.durable.take();
+        assert_eq!(staged.len(), 3, "keepsake's two slices and docs' one");
+        for path in &staged {
+            assert!(
+                at_erase.contains(&crate::staging::durability::Event::Synced(path.clone())),
+                "{} was not synced before the erase; synced then: {at_erase:?}",
+                path.display()
+            );
         }
     }
 }
