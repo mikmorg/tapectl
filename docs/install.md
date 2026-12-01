@@ -964,8 +964,8 @@ With neither, the upgrade refuses before anything changes.
 What the script does not know stays in each release's notes: the migration
 numbers, config keys to set, new tool dependencies, which releases may be
 skipped, and what an older reader of the tapes refuses. After step 10, print the
-new `COVER.txt`, put the new `catalog.db.age` and `tapectl-<new>` on the media in
-each envelope ([Keys and recovery, "The Heir Kit"](keys-and-recovery.md#the-heir-kit)),
+new `COVER.txt`, put the new `catalog.db.age`, `RESTORE.sh` and `tapectl-<new>` on the
+media in each envelope ([Keys and recovery, "The Heir Kit"](keys-and-recovery.md#the-heir-kit)),
 and destroy the sheets they replace: an older kit's tapectl may refuse the tapes
 the new one writes.
 

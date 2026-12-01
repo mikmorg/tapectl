@@ -14,7 +14,7 @@
 //! | `COVER.txt` | The plain-text cover sheet. The artifact with the decades-scale claim: no browser, no tooling, readable with `cat`. Carries the escrow IDENTITY (the public half, in retypable Bech32) and a boxed hand-fill area for the escrow SECRET, which `tapectl init` printed once and nothing on this machine holds (ADR-0005, issue #341). The public half decrypts nothing; the sheet says so and tells the operator to write the secret in. It also names the drives that read the sealed volumes' media generations ([`Generation::can_read`], issue #448), lists the places the catalog shelves them beside a hand-fill "Tapes are at" box, and gives RESTORE.sh's tool list. |
 //! | `escrow-kit.html` | The same content, self-contained, with the identity as an inline SVG QR and print styling. Exists so the ceremony is one keystroke, because ADR-0005 requires repeating it after every write session and a ceremony with friction is one that gets skipped. |
 //! | `catalog.db.age` | The **full** `tapectl.db`, age-encrypted to the escrow recipient. |
-//! | `RESTORE.sh` | The heir's restore script exactly as this build writes it as File 2 of every tape ([`crate::volume::heir::RESTORE_SH`], never a second copy), mode 0755 (ADR-0012 item 317). A RESTORE.sh reads every Layout 3 tape written before it (`tests/recorded_tape.rs` holds that), so when a tape's own File 2 does not read, the heir runs the kit's in its place. The cover sheet and the HTML page name it with its size and sha256. |
+//! | `RESTORE.sh` | The heir's restore script exactly as this build writes it as File 2 of every tape ([`crate::volume::heir::RESTORE_SH`], never a second copy), mode 0755 (ADR-0012 item 317). It reads every Layout 3 tape written by its own release or an earlier one (`tests/recorded_tape.rs` holds that for an older tape), so when a tape's own File 2 does not read, the heir runs the kit's in its place. The cover sheet and the HTML page name it with its size and sha256. |
 //! | `tapectl-<version>` | A copy of the tapectl program that generated the kit (`std::env::current_exe`), mode 0755, so the heir's one tool for reading around a damaged slice does not depend on a repository still existing (ADR-0012 item 109, #485). The cover sheet and the HTML page name it with its size and sha256. |
 //! | `tapectl-<version>-x86_64-linux-musl` | Only with `--static-binary FILE`: the release's static build of the same version (ADR-0012 items 230, 234; #486), checked to be a static ELF for x86_64 whose `--version` is this tapectl's, mode 0755. The sheets name it first, with its size and sha256, as the one to try on a different Linux. |
 //!
@@ -1274,11 +1274,11 @@ fn restore_entry(r: Option<&ScriptFact>) -> String {
   RESTORE.sh       The heir's restore script: the file tapectl
                    {version} writes as File 2 of every tape, in the
                    same folder as catalog.db.age (it is not on
-                   paper). A RESTORE.sh reads every Layout 3 tape
-                   written before it, so when a tape's own
-                   RESTORE.sh does not read that tape, run this one
-                   in its place, with the same options. Check the
-                   copy against this sheet:
+                   paper). It reads every Layout 3 tape written by
+                   tapectl {version} or an earlier release, so when a
+                   tape's own RESTORE.sh does not read that tape,
+                   run this one in its place, with the same options.
+                   Check the copy against this sheet:
 
     sha256sum RESTORE.sh
 
@@ -1712,8 +1712,9 @@ mod tests {
 
     /// Item 317's second half: the kit carries this build's RESTORE.sh, the
     /// bytes it writes as File 2 of every tape, mode 0755, and both pages name
-    /// it with the sha256 and size of the file as the kit holds it. A newer
-    /// RESTORE.sh reads every older Layout 3 tape (`tests/recorded_tape.rs`),
+    /// it with the sha256 and size of the file as the kit holds it. A
+    /// RESTORE.sh reads every Layout 3 tape of its own release or an earlier
+    /// one (`tests/recorded_tape.rs` for an older tape),
     /// so an heir whose tape's own File 2 does not read can use this one. A
     /// kit made again over an older one replaces the script, mode and all.
     #[test]
@@ -1780,7 +1781,10 @@ mod tests {
             for needle in [
                 "RESTORE.sh The heir's restore script",
                 "File 2 of every tape",
-                "reads every Layout 3 tape written before it",
+                &format!(
+                    "reads every Layout 3 tape written by tapectl {} or an earlier release",
+                    env!("CARGO_PKG_VERSION")
+                ),
                 "run this one in its place",
             ] {
                 assert!(flat.contains(needle), "{what} lacks {needle:?}:\n{text}");
