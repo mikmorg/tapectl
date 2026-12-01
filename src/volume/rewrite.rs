@@ -805,7 +805,11 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
     )?;
 
     // The consent the run will need, decided now.
-    let (sole, last_copy_versions, impacts) = held_only_by_source(conn, source_id)?;
+    let HeldOnlyBySource {
+        sole,
+        last_copy_versions,
+        impacts,
+    } = held_only_by_source(conn, source_id)?;
     let mut tier2_facts = Vec::new();
     if sole.is_empty() && last_copy_versions.is_empty() {
         tier2_facts = crate::cli::operations::below_policy_facts(conn, config, &impacts)?;
@@ -854,14 +858,7 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
 /// from these before the read ([`Plan::sole`], [`Plan::last_copy_versions`]),
 /// and the retirement reads them again in its own transaction (A-2, #613).
 /// The impacts are returned for the Tier-2 facts.
-fn held_only_by_source(
-    conn: &Connection,
-    source_id: i64,
-) -> Result<(
-    Vec<coverage::SoleSlice>,
-    Vec<(String, i64)>,
-    Vec<crate::cli::operations::RetireImpact>,
-)> {
+fn held_only_by_source(conn: &Connection, source_id: i64) -> Result<HeldOnlyBySource> {
     let sole = coverage::sole_slices(conn, source_id)?;
     let impacts = crate::cli::operations::retire_impacts(conn, source_id)?;
     let mut last_copy_versions: Vec<(String, i64)> = Vec::new();
@@ -876,7 +873,18 @@ fn held_only_by_source(
             }
         }
     }
-    Ok((sole, last_copy_versions, impacts))
+    Ok(HeldOnlyBySource {
+        sole,
+        last_copy_versions,
+        impacts,
+    })
+}
+
+/// [`held_only_by_source`]'s answer.
+struct HeldOnlyBySource {
+    sole: Vec<coverage::SoleSlice>,
+    last_copy_versions: Vec<(String, i64)>,
+    impacts: Vec<crate::cli::operations::RetireImpact>,
 }
 
 /// For each version the source holds only some slices of (a range), the
@@ -1728,16 +1736,17 @@ pub fn rewrite(
         // here, inside the transaction that retires it; a version it now
         // holds the only copy of, which the consent did not name, refuses:
         // the source is neither retired nor erased.
-        let (sole_now, last_now, _) = held_only_by_source(&tx, plan.source_id)?;
+        let now = held_only_by_source(&tx, plan.source_id)?;
         let consented: std::collections::BTreeSet<(String, i64)> = plan
             .sole_versions()
             .into_iter()
             .map(|(unit, version, _, _)| (unit, version))
             .collect();
-        let unnamed: std::collections::BTreeSet<(String, i64)> = sole_now
+        let unnamed: std::collections::BTreeSet<(String, i64)> = now
+            .sole
             .iter()
             .map(|s| (s.unit_name.clone(), s.version))
-            .chain(last_now)
+            .chain(now.last_copy_versions)
             .filter(|at| !consented.contains(at))
             .collect();
         if !unnamed.is_empty() {
@@ -2690,6 +2699,10 @@ mod tests {
         files
     }
 
+    /// Another command's change to the catalog, run on the rewrite's own
+    /// connection at a step of the fake drive.
+    type CatalogChange<'a> = Box<dyn FnOnce(&Connection) + 'a>;
+
     /// The scripted drive.
     struct Fake<'a> {
         w: &'a World,
@@ -2719,7 +2732,7 @@ mod tests {
         /// Another command's change to the catalog while the slices are read
         /// (A-2, #613): the hours-long read is when an operator retires a
         /// copy elsewhere in another terminal.
-        during_read: RefCell<Option<Box<dyn FnOnce(&Connection) + 'a>>>,
+        during_read: RefCell<Option<CatalogChange<'a>>>,
     }
 
     impl<'a> Fake<'a> {
