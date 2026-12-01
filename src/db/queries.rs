@@ -723,6 +723,25 @@ pub fn count_active_units_for_tenant(conn: &Connection, tenant_id: i64) -> Resul
     Ok(count)
 }
 
+/// The tenant's units whose data may still exist anywhere: every status
+/// `audit` judges ([`crate::cli::audit::ACTIVE_TAPE_ONLY_MISSING`]), a
+/// tape-only or a missing unit as much as an active one, since tape copies
+/// made under the tenant's keys may still exist (LC-3, #613; ADR-0012 item
+/// 323). `tenant delete` refuses while this is above zero.
+pub fn count_judged_units_for_tenant(conn: &Connection, tenant_id: i64) -> Result<i64> {
+    let statuses = crate::cli::audit::ACTIVE_TAPE_ONLY_MISSING
+        .iter()
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let count: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM units WHERE tenant_id = ?1 AND status IN ({statuses})"),
+        params![tenant_id],
+        |row| row.get(0),
+    )?;
+    Ok(count)
+}
+
 /// Check if any unit in the database has a path that is a parent or child of the given path.
 pub fn check_nesting_conflict(conn: &Connection, path: &str) -> Result<Option<String>> {
     check_nesting_conflict_excluding(conn, path, None)
@@ -1048,6 +1067,43 @@ mod tests {
         conn.execute("UPDATE units SET status='missing' WHERE name='u2'", [])
             .unwrap();
         assert_eq!(count_active_units_for_tenant(&conn, tid).unwrap(), 1);
+    }
+
+    /// LC-3 (#613): every unit `audit` judges counts against `tenant
+    /// delete`, whatever its status; another tenant's units do not.
+    #[test]
+    fn count_judged_units_for_tenant_counts_every_status_audit_judges() {
+        let conn = fresh_conn();
+        let tid = insert_tenant(&conn, "op", None, true).unwrap();
+        let other = insert_tenant(&conn, "other", None, false).unwrap();
+        for (i, status) in crate::cli::audit::ACTIVE_TAPE_ONLY_MISSING
+            .iter()
+            .enumerate()
+        {
+            let name = format!("u{i}");
+            insert_unit(
+                &conn,
+                &name,
+                &name,
+                tid,
+                None,
+                &format!("/{name}"),
+                "mtime_size",
+                true,
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE units SET status = ?1 WHERE name = ?2",
+                params![status, name],
+            )
+            .unwrap();
+        }
+        insert_unit(&conn, "x", "x", other, None, "/x", "mtime_size", true).unwrap();
+        assert_eq!(
+            count_judged_units_for_tenant(&conn, tid).unwrap(),
+            crate::cli::audit::ACTIVE_TAPE_ONLY_MISSING.len() as i64
+        );
+        assert_eq!(count_judged_units_for_tenant(&conn, other).unwrap(), 1);
     }
 
     #[test]

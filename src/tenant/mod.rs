@@ -228,12 +228,12 @@ pub fn require_tenant_by_id(conn: &Connection, id: i64) -> Result<crate::db::mod
 }
 
 /// Delete a tenant (soft delete — marks as 'deleted').
-/// Fails if the tenant has active units.
+/// Fails while the tenant has any unit `audit` judges (active, tape-only or
+/// missing: LC-3, #613), whose data its keys may still open.
 pub fn delete_tenant(conn: &Connection, name: &str) -> Result<()> {
     let tenant = require_tenant(conn, name)?;
 
-    let active_count = queries::count_active_units_for_tenant(conn, tenant.id)?;
-    if active_count > 0 {
+    if queries::count_judged_units_for_tenant(conn, tenant.id)? > 0 {
         return Err(TapectlError::TenantHasActiveUnits);
     }
 

@@ -399,7 +399,13 @@ pub enum TapectlError {
     #[error("tenant already exists: {0}")]
     TenantAlreadyExists(String),
 
-    #[error("cannot delete tenant with active units")]
+    /// The tenant still has units `audit` judges (active, tape-only or
+    /// missing; LC-3, #613). The name is kept; the exit code is unchanged.
+    #[error(
+        "cannot delete tenant: it still has units (active, tape-only or missing) whose copies \
+         its keys may open; move them to another tenant first with `tapectl tenant reassign \
+         <TENANT> --to <OTHER>`"
+    )]
     TenantHasActiveUnits,
 
     // Key management

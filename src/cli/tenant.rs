@@ -319,12 +319,12 @@ pub fn run(
         }
         TenantCommands::Delete { name } => {
             // Issue #241: reproduces `delete_tenant`'s own precondition
-            // (no active units) so a dry run refuses exactly what the
-            // real delete would refuse, without writing the soft-delete.
+            // (no unit `audit` judges: active, tape-only or missing, LC-3)
+            // so a dry run refuses exactly what the real delete would
+            // refuse, without writing the soft-delete.
             if dry_run {
                 let tenant = crate::tenant::require_tenant(conn, name)?;
-                let active_count = queries::count_active_units_for_tenant(conn, tenant.id)?;
-                if active_count > 0 {
+                if queries::count_judged_units_for_tenant(conn, tenant.id)? > 0 {
                     return Err(crate::error::TapectlError::TenantHasActiveUnits);
                 }
                 if json_output {
@@ -393,6 +393,61 @@ fn add_adopting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LC-3 (#613; item 323): `tenant delete`, and its dry run, refuse while
+    /// the tenant has any unit `audit` judges, a tape-only or a missing one
+    /// as much as an active one: tape copies made under the tenant's keys
+    /// may still exist, and a deleted tenant's keys leave `key list`. The
+    /// refusal names `tenant reassign`.
+    #[test]
+    fn tenant_delete_refuses_while_any_unit_audit_judges_is_left() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = TapectlPaths::new(tmp.path().join(".tapectl"));
+        for status in crate::cli::audit::ACTIVE_TAPE_ONLY_MISSING {
+            for dry_run in [true, false] {
+                let conn = crate::db::open_memory().unwrap();
+                let tid = queries::insert_tenant(&conn, "family", None, false).unwrap();
+                queries::insert_unit(&conn, "u1", "u1", tid, None, "/a", "mtime_size", true)
+                    .unwrap();
+                conn.execute("UPDATE units SET status = ?1", [status])
+                    .unwrap();
+                let delete = TenantCommands::Delete {
+                    name: "family".to_string(),
+                };
+                let err = run(&conn, &paths, &delete, false, dry_run)
+                    .expect_err("a tenant with a unit is not deleted")
+                    .to_string();
+                assert!(err.contains("tenant reassign"), "{status} {dry_run}: {err}");
+                let tenant_status: String = conn
+                    .query_row("SELECT status FROM tenants WHERE id = ?1", [tid], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(tenant_status, "active", "{status} {dry_run}");
+            }
+        }
+    }
+
+    /// LC-3's control: a tenant with no unit is deleted, and its dry run
+    /// says it would be.
+    #[test]
+    fn tenant_delete_deletes_a_tenant_with_no_unit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = TapectlPaths::new(tmp.path().join(".tapectl"));
+        let conn = crate::db::open_memory().unwrap();
+        let tid = queries::insert_tenant(&conn, "family", None, false).unwrap();
+        let delete = TenantCommands::Delete {
+            name: "family".to_string(),
+        };
+        run(&conn, &paths, &delete, false, true).expect("the dry run passes");
+        run(&conn, &paths, &delete, false, false).expect("deleted");
+        let tenant_status: String = conn
+            .query_row("SELECT status FROM tenants WHERE id = ?1", [tid], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(tenant_status, "deleted");
+    }
 
     /// `TenantRow`'s own `Serialize` shape (issue: C2 row-listing drift).
     /// Not wired into `tenant list --json`, which already serializes
