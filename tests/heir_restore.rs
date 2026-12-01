@@ -12212,3 +12212,47 @@ fn round3_the_lists_of_a_unit_across_cartridges_end_the_run_when_lost() {
         bad.join("\n")
     );
 }
+
+/// Round 3, P1 (item 325): `units_rows` runs on the left of `||` inside
+/// write_held, so `set -e` is off in it, and its `|| return` is all that
+/// carries an awk's failure on one envelope's MANIFEST out of the loop.
+/// Without it, an awk that ended 2 on the first envelope (not the last
+/// opened) in both passes left that envelope's units out of the list and its
+/// count alike: the list held to the count, and `--all` restored one unit of
+/// two and said RESTORE COMPLETE. The run ends with die_io's FATAL. The
+/// control: two units restored.
+#[test]
+fn an_awk_that_fails_on_one_envelope_of_several_ends_the_run() {
+    let h = twin_heir(1, None);
+    let (o, _) = twin_run(&h);
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE: 2 unit(s)"),
+        "control: {}",
+        o.all()
+    );
+    let h = twin_heir(1, None);
+    // The envelope the first call reads is the one that fails, in each pass.
+    h.put_tool(
+        "awk",
+        &awk_when(
+            "snapshot_version = /",
+            r#"m=${@: -1}; [ -f "$FAKE_TAPE/first.manifest" ] || echo "$m" >"$FAKE_TAPE/first.manifest"; [ "$m" = "$(cat "$FAKE_TAPE/first.manifest")" ]"#,
+            "    exit 2",
+        ),
+    );
+    let (o, _) = twin_run(&h);
+    let mut bad = Vec::new();
+    io_fatal_leg(
+        &mut bad,
+        &h,
+        &o,
+        "the first envelope's awk ends 2",
+        "FATAL: could not write the list of the units in the envelopes: ",
+    );
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
