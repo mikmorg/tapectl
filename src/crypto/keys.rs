@@ -41,7 +41,10 @@ pub fn save_public_key(path: &Path, public_key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Save a secret key to a file with restrictive permissions.
+/// Save a secret key to a file with restrictive permissions, synced with its
+/// directory entry before it returns (A-6, #613): `key rotate` deactivates the
+/// old keys once the mint returns, and a key a power loss can take would leave
+/// the tenant's next slices sealed to a key nobody holds.
 pub fn save_secret_key(path: &Path, secret_key: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -54,7 +57,7 @@ pub fn save_secret_key(path: &Path, secret_key: &str) -> Result<()> {
         .mode(0o600)
         .open(path)?;
     file.write_all(format!("{secret_key}\n").as_bytes())?;
-    Ok(())
+    crate::staging::make_durable(&file, path)
 }
 
 /// Resolve a public key argument that may be either a literal `age1...`
@@ -984,6 +987,23 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, TapectlError::KeyAlreadyExists(_)));
+    }
+
+    /// A-6 (#613): the mint returns only once the new secret key and its
+    /// directory entry are synced, so `key rotate`, which deactivates the old
+    /// keys after it, never commits a rotation to a key a power loss can take.
+    #[test]
+    fn a_minted_secret_key_is_synced_with_its_directory_before_the_mint_returns() {
+        let tmp = TempDir::new().unwrap();
+        crate::staging::durability::take();
+        generate_and_save(tmp.path(), "alice", "rotated-primary-1").unwrap();
+        let (_, key_path) = key_paths(tmp.path(), "alice", "rotated-primary-1");
+        assert!(
+            crate::staging::durability::take()
+                .contains(&crate::staging::durability::Event::Synced(key_path.clone())),
+            "{} was not synced with its directory",
+            key_path.display()
+        );
     }
 
     /// The catalog a restore sees, as far as key ownership goes: tenant rows,
