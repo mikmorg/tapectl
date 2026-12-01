@@ -6973,6 +6973,97 @@ fn layout_from_front_index(label: &str, block_size: u64, fi_trimmed: &str) -> Re
     })
 }
 
+/// A File 3 that [`verify_contacted`] could not make its Layout of (DI-5,
+/// #613): its true length when its bytes came back, and why.
+struct DamagedFrontIndex {
+    /// The bytes read, NUL padding stripped (`volume-format-v3.md` §5);
+    /// `None` when the read failed and no length is known.
+    true_len: Option<u64>,
+    why: String,
+}
+
+impl DamagedFrontIndex {
+    /// The finding this first read is: `front_index_unreadable`, which
+    /// proves nothing about the medium (`MismatchKind::proves_medium_bad`).
+    fn finding(&self) -> crate::store::Mismatch {
+        crate::store::Mismatch {
+            position: 3,
+            kind: crate::store::MismatchKind::FrontIndexUnreadable,
+            expected: "front index present, readable and parseable".to_string(),
+            actual: self.why.clone(),
+        }
+    }
+}
+
+/// The Layout a verify walks when File 3 is damaged (`volume-format-v3.md`
+/// §6 steps 1 and 2; DI-5, #613): File 3 at the true length its first read
+/// gave, and the seal at its planned position, so the chain walk reads the
+/// seal and hashes File 3 against the seal's `front_index_sha256` before it
+/// parses it. A File 3 that does not match is `front_index_diverges_from_seal`,
+/// the quarantine the walk makes of it wherever it meets it; one that
+/// matches and still does not parse is `front_index_unreadable`.
+///
+/// The planned position (§1.2 rule 6) is File 0's `[layout] seal_marker`
+/// (File 0 read again: only a damaged File 3 costs that read), else the file
+/// after the catalog's `ended_after`; the walk reads the seal at
+/// `ended_after + 1` when the catalog records one. `None`, and no seal read,
+/// when File 3 did not read (no true length is known, and a later read
+/// hashed at a guessed length could make a quarantine of a transient error)
+/// or when no source plans a seal: File 3 is then not judged against the
+/// seal, and the first read's finding is the verdict.
+fn damaged_front_index(
+    store: &mut dyn Store,
+    label: &str,
+    block_size: u64,
+    ended_after: Option<u32>,
+    damaged: &DamagedFrontIndex,
+) -> Option<Layout> {
+    warn!(
+        label,
+        "{}: verify reads the seal and judges File 3 by the hash the seal binds \
+         (volume-format-v3.md §6)",
+        damaged.why
+    );
+    let true_len = damaged.true_len?;
+    let pointer = crate::store::read_small_bytes(store, 0, "ID thunk")
+        .ok()
+        .and_then(|raw| format::parse_id_thunk_layout_pointers(&String::from_utf8_lossy(&raw)).ok())
+        .and_then(|p| u32::try_from(p.seal_marker).ok())
+        .filter(|&p| p > 3 && ended_after.is_none_or(|k| k < p));
+    let Some(planned) = pointer.or_else(|| ended_after.map(|k| k + 1)) else {
+        warn!(
+            label,
+            "no seal position is known (File 0 states none, and the catalog records no \
+             ended_after): File 3 is not judged against the seal"
+        );
+        return None;
+    };
+    let entry = |position: u32, kind: ZoneKind, size_bytes: Option<u64>| LayoutEntry {
+        position: position as i32,
+        size_bytes,
+        sha256: None,
+        kind,
+        source: ContentSource::Generated,
+    };
+    Some(Layout {
+        label: label.to_string(),
+        volume_uuid: String::new(),
+        media_type: String::new(),
+        block_size,
+        // Unused by `chain_walk`, as in `layout_from_front_index`.
+        budget: CapacityBudget {
+            available_bytes: 0,
+            reserve_bytes: 0,
+            plan_bound_bytes: None,
+            span_tail_from: None,
+        },
+        entries: vec![
+            entry(3, ZoneKind::FrontIndex, Some(true_len)),
+            entry(planned, ZoneKind::SealMarker, None),
+        ],
+    })
+}
+
 /// The bytes a full readback of `layout`'s tape reads, block-padded: the
 /// one sum behind a confirm's and a verify's progress total (issue #386)
 /// and a verify's read-error rates (issue #495), so the two cannot drift
@@ -7439,10 +7530,28 @@ fn verify_contacted(
     // (`volume-format-v3.md` §5: "a reader recovering File 3 from a padded
     // tape read obtains the same bytes by stripping trailing NUL padding").
     // Bounded (issue #400): read no further than `SMALL_FILE_CAP`.
-    let fi_raw = crate::store::read_small_bytes(store, 3, "front index")?;
-    let fi_text = String::from_utf8_lossy(&fi_raw);
-    let fi_trimmed = fi_text.trim_end_matches('\0');
-    let layout = layout_from_front_index(label, block_size as u64, fi_trimmed)?;
+    //
+    // DI-5 (#613; `volume-format-v3.md` §6 steps 1 and 2): a File 3 that does
+    // not read, or that this tapectl cannot make its Layout of, is no `Err`
+    // here. The verify makes its session, reads the seal and hashes File 3
+    // against the seal's `front_index_sha256` before it parses it
+    // ([`damaged_front_index`] below), and records what it found.
+    let front = match crate::store::read_small_bytes(store, 3, "front index") {
+        Ok(fi_raw) => {
+            let fi_text = String::from_utf8_lossy(&fi_raw);
+            let fi_trimmed = fi_text.trim_end_matches('\0');
+            layout_from_front_index(label, block_size as u64, fi_trimmed).map_err(|e| {
+                DamagedFrontIndex {
+                    true_len: Some(format::without_nul_padding(&fi_raw).len() as u64),
+                    why: e.to_string(),
+                }
+            })
+        }
+        Err(e) => Err(DamagedFrontIndex {
+            true_len: None,
+            why: format!("volume \"{label}\": front index (File 3) did not read: {e}"),
+        }),
+    };
 
     phase.done();
 
@@ -7491,14 +7600,25 @@ fn verify_contacted(
             })
         })
         .transpose()?;
+    // DI-5: the Layout the walk compares, and, when File 3 could not be made
+    // one, what its first read found. That Layout is then
+    // [`damaged_front_index`]'s (File 3 and the seal), or none when File 3
+    // cannot be judged against the seal at all.
+    let (layout, damaged) = match front {
+        Ok(layout) => (Some(layout), None),
+        Err(d) => (
+            damaged_front_index(store, label, block_size as u64, ended_after, &d),
+            Some(d.finding()),
+        ),
+    };
     // Issue #386: the readback is the phase that takes hours; a quick
     // verify reads no content file, so only a full one has a byte total —
     // on a short tape, of the files the walk reads (#420). This Layout is
     // the front index's, whose seal is unsized: the total leaves it out
     // (#496), where it once made the whole total `None`.
-    let total = match tier {
-        Tier::Integrity => readback_bytes(&layout, ended_after),
-        Tier::Navigable => None,
+    let total = match (tier, &layout, &damaged) {
+        (Tier::Integrity, Some(layout), None) => readback_bytes(layout, ended_after),
+        _ => None,
     };
     // Issue #495: what this contact's readback reads, for the read-error
     // rates — only when it reads the whole tape (a full verify that
@@ -7534,7 +7654,15 @@ fn verify_contacted(
     };
 
     let phase = progress::phase("verify", total);
-    let evidence = match store.confirm_with(&layout, plan) {
+    let walked = match &layout {
+        Some(layout) => store.confirm_with(layout, plan),
+        None => Ok(crate::store::Evidence {
+            tier,
+            files_checked: 0,
+            mismatches: Vec::new(),
+        }),
+    };
+    let mut evidence = match walked {
         Ok(evidence) => evidence,
         Err(e) => {
             // Stopped (a signal, issue #404) or failed before a verdict:
@@ -7551,6 +7679,16 @@ fn verify_contacted(
         }
     };
     phase.done();
+    // DI-5: a File 3 whose first read this verify could not make its Layout
+    // of never passes. When the walk found nothing of its own (File 3 not
+    // judged at all, or a second read that read whole), the first read's
+    // finding is the verdict: `front_index_unreadable`, which says nothing
+    // about the medium.
+    if let Some(finding) = damaged {
+        if evidence.mismatches.is_empty() {
+            evidence.mismatches.push(finding);
+        }
+    }
 
     let outcome = if evidence.mismatches.is_empty() {
         "passed"
@@ -7614,13 +7752,15 @@ fn verify_contacted(
     // full readback walks the tape to its end, so every `written` slice of a
     // range was read; its `pending` positions were never on the tape.
     let mut figures = None;
-    if tier == Tier::Integrity && evidence.mismatches.is_empty() {
+    // A verify passes only on File 3's own Layout (DI-5: a damaged one never
+    // passes, above), so `layout` is that Layout here.
+    if let (Tier::Integrity, true, Some(layout)) = (tier, evidence.mismatches.is_empty(), &layout) {
         tx.execute(
             "UPDATE writes SET write_verified = 1
              WHERE volume_id = ?1 AND status IN ('completed', 'range')",
             params![volume_id],
         )?;
-        figures = super::figures::record_after_verify(&tx, volume_id, label, &layout, session_id)?;
+        figures = super::figures::record_after_verify(&tx, volume_id, label, layout, session_id)?;
     }
     tx.commit()?;
 
@@ -20804,6 +20944,185 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(outcome, "passed");
+        }
+
+        /// DI-2 (#613; `volume-format-v3.md` §1.2 rule 2): a File 0 that
+        /// reads but does not parse is a damaged File 0, warned about and not
+        /// refused. The verify runs, by the seal, as it does when File 0 does
+        /// not read. The quick verify reads no content file and passes; the
+        /// full one hashes File 0 against File 3 (§6 step 4) and finds the
+        /// damage as the bytes it is, a content hash mismatch at file 0,
+        /// which quarantines as any file whose bytes changed on the tape does.
+        #[test]
+        fn verify_of_a_tape_whose_file0_does_not_parse_is_warned_about_and_runs() {
+            for (tier, outcome_wanted, condition_wanted) in [
+                (Tier::Navigable, "passed", "ok"),
+                (Tier::Integrity, "failed", "quarantined"),
+            ] {
+                let (conn, volume_id, fake) = fixture("RQ-VD", "\nrequires = []\n!! damaged !!\n");
+                let mut store = fake_store(&fake);
+                let (report, heard) = crate::progress::heard::during(|| {
+                    volume_verify_with_store(
+                        &conn,
+                        &mut store,
+                        "RQ-VD",
+                        volume_id,
+                        4096,
+                        tier,
+                        site(Operation::VolumeVerify),
+                    )
+                });
+                let report =
+                    report.unwrap_or_else(|e| panic!("{tier:?}: a damaged File 0 stopped it: {e}"));
+                assert_eq!(
+                    heard.count("File 0 does not parse").0,
+                    1,
+                    "{:?}",
+                    heard.stderr
+                );
+                let (outcome, kinds, condition) = verify_left(&conn, volume_id, &report);
+                assert_eq!(outcome, outcome_wanted, "{tier:?}: {:?}", report.mismatches);
+                assert_eq!(condition, condition_wanted, "{tier:?}");
+                match tier {
+                    Tier::Navigable => assert!(kinds.is_empty(), "{kinds:?}"),
+                    Tier::Integrity => {
+                        assert_eq!(kinds, ["content_hash_mismatch"], "{:?}", report.mismatches);
+                        assert_eq!(report.mismatches[0].position, 0);
+                    }
+                }
+            }
+        }
+
+        /// DI-2's rule 2, second half: with File 0 damaged, the seal's own
+        /// `requires` decides. A seal that states a feature this tapectl does
+        /// not know is the chain walk's `SealUnreadable`: the verify runs,
+        /// records its session, and quarantines nothing (rule 1: a refusal is
+        /// never evidence against the medium).
+        #[test]
+        fn verify_of_a_damaged_file0_leaves_the_seals_requires_to_decide() {
+            let (conn, volume_id, fake) = fixture("RQ-VDS", "\nrequires = []\n!! damaged !!\n");
+            let seal_position = fake.state().files.len() - 1;
+            let old = fake.state().files[seal_position].clone();
+            fake.state().files[seal_position] = rewrite_file0(&old, STATED, UNKNOWN);
+            let mut store = fake_store(&fake);
+            let report = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "RQ-VDS",
+                volume_id,
+                4096,
+                Tier::Navigable,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap_or_else(|e| panic!("a damaged File 0 stopped it: {e}"));
+            assert_eq!(report.failed, 1, "{:?}", report.mismatches);
+            assert_eq!(report.mismatches[0].kind, MismatchKind::SealUnreadable);
+            assert!(
+                report.mismatches[0].actual.contains("unknown-feature"),
+                "{:?}",
+                report.mismatches
+            );
+            assert!(
+                report.quarantine.is_none(),
+                "never evidence of a bad medium"
+            );
+            assert_eq!(count(&conn, "verification_sessions"), 1);
+        }
+
+        /// The state verify left: the session's outcome and the volume's
+        /// condition; and the mismatch kinds the report carries (a mismatch
+        /// at a metadata position has no `verification_results` row).
+        fn verify_left(
+            conn: &Connection,
+            volume_id: i64,
+            report: &VerifyReport,
+        ) -> (String, Vec<&'static str>, String) {
+            let outcome: String = conn
+                .query_row("SELECT outcome FROM verification_sessions", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let kinds = report.mismatches.iter().map(|m| m.kind.label()).collect();
+            let condition: String = conn
+                .query_row(
+                    "SELECT observed_condition FROM volumes WHERE id = ?1",
+                    params![volume_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (outcome, kinds, condition)
+        }
+
+        /// DI-5 (#613; `volume-format-v3.md` §6 steps 1 and 2): a File 3 that
+        /// reads but is not the one the seal binds (here: altered so it no
+        /// longer parses) is the tape's two ends disagreeing. Verify makes its
+        /// session, hashes File 3 against the seal BEFORE parsing it, records
+        /// a failed verification and quarantines, as the chain walk does for
+        /// `front_index_diverges_from_seal` wherever it meets it.
+        #[test]
+        fn verify_of_a_tape_whose_file3_was_altered_fails_and_quarantines() {
+            for tier in [Tier::Integrity, Tier::Navigable] {
+                let (conn, volume_id, fake) = fixture("RQ-F3", STATED);
+                {
+                    // Its `[index]` header damaged in place, same length: File 3
+                    // still reads, and no longer parses.
+                    let mut state = fake.state();
+                    let f3 = &mut state.files[3];
+                    let at = f3
+                        .windows(7)
+                        .position(|w| w == b"[index]")
+                        .expect("premise: File 3 has its [index] table");
+                    f3[at..at + 7].copy_from_slice(b"!!!!!!!");
+                }
+                let mut store = fake_store(&fake);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RQ-F3",
+                    volume_id,
+                    4096,
+                    tier,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_or_else(|e| panic!("{tier:?}: no verdict was recorded: {e}"));
+                assert!(report.failed > 0, "{tier:?}: {report:?}");
+                let (outcome, kinds, condition) = verify_left(&conn, volume_id, &report);
+                assert_eq!(outcome, "failed", "{tier:?}");
+                assert!(
+                    kinds.contains(&"front_index_diverges_from_seal"),
+                    "{tier:?}: {kinds:?}"
+                );
+                assert_eq!(condition, "quarantined", "{tier:?}");
+            }
+        }
+
+        /// DI-5: a File 3 that does not read at all is a failed verification
+        /// recorded with `front_index_unreadable`, which (like every read that
+        /// never delivered the bytes, issue #239) says nothing about what the
+        /// bytes are: the session fails and the volume is NOT quarantined, as
+        /// the chain walk already judges this kind (`proves_medium_bad`).
+        #[test]
+        fn verify_of_a_tape_whose_file3_does_not_read_records_a_failed_session() {
+            for tier in [Tier::Integrity, Tier::Navigable] {
+                let (conn, volume_id, fake) = fixture("RQ-F3U", STATED);
+                fake.state().unreadable.push(3);
+                let mut store = fake_store(&fake);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RQ-F3U",
+                    volume_id,
+                    4096,
+                    tier,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_or_else(|e| panic!("{tier:?}: no verdict was recorded: {e}"));
+                assert!(report.failed > 0, "{tier:?}: {report:?}");
+                let (outcome, kinds, condition) = verify_left(&conn, volume_id, &report);
+                assert_eq!(outcome, "failed", "{tier:?}");
+                assert_eq!(kinds, ["front_index_unreadable"], "{tier:?}");
+                assert_eq!(condition, "ok", "{tier:?}: not evidence against the medium");
+            }
         }
 
         /// A seal marker (not File 0) that requires an unknown feature is
