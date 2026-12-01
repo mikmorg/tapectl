@@ -302,8 +302,9 @@ coverage for unit "<unit>" rests on <label>, last verified <d> days ago
 
 A unit that no tape holds is not asked about: it is refused at Tier 3, whatever
 the flags (ADR-0008; the ruling of 2026-11-24). That is a unit never archived,
-one snapshotted or staged but never written, and one whose every copy is on a
-volume that is retired, erased or quarantined. The refusal names the write to
+one snapshotted or staged but never written, one whose every copy is on a
+volume that is retired, erased or quarantined, and one whose only copies are of
+versions given up (`reclaimable` or `purged`). The refusal names the write to
 make first:
 
 ```text

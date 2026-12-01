@@ -2065,9 +2065,11 @@ coverage for unit "family/letters" rests on L8-0001, last verified 0 days ago
 Two things no flag passes (ADR-0008 Tier 3): a unit that no tape holds, and a
 unit whose policy cannot be resolved, such as one with a malformed dotfile. The
 gate will not guess at a policy. "No tape holds it" means no copy of any of its
-versions on a volume that is not retired, erased or quarantined: a unit never
-archived, one snapshotted or staged but never written, and one whose every copy
-is on such a volume. `--force` and `--yes` do not pass it, and neither does a
+versions still in service on a volume that is not retired, erased or
+quarantined: a unit never archived, one snapshotted or staged but never written,
+one whose every copy is on such a volume, and one whose only copies are of
+versions given up (`reclaimable` or `purged`), which no floor counts.
+`--force` and `--yes` do not pass it, and neither does a
 snapshot: the refusal names the write to make first, and once one tape holds the
 unit, a shortfall below the floor is a question again.
 
