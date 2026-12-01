@@ -10746,7 +10746,9 @@ fn a_merged_damaged_file_list_is_never_the_unit_befores() {
 /// remove each of the three; `sed` ends 4 and grep ends 2 on the later unit's
 /// list (no status of grep's but 1 is let through); `cat` ends 1 on
 /// `list.old` and `sort` ends 2 (each under `--no-file-check`); the awk that
-/// keeps the paths ends 2 (with the check). A list that names no path
+/// keeps the paths ends 2 (with the check). The list that keeps the paths is
+/// written once and counted once for each unit (write_held), so the later
+/// unit's write is the third call of `cat` or of that awk. A list that names no path
 /// (grep's 1, the one status let through) is the truth.
 #[test]
 fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
@@ -10799,7 +10801,7 @@ fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
             "cat ends 1 on list.old",
             true,
             "cat",
-            nth_tool("cat", "*/list.old", 2, "    exit 1"),
+            nth_tool("cat", "*/list.old", 3, "    exit 1"),
             kept,
             "/list.kept",
         ),
@@ -10815,7 +10817,7 @@ fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
             "the awk that keeps the paths ends 2",
             false,
             "awk",
-            nth_tool("awk", r#"*'drop[$0 ""] = 1'*"#, 2, "    exit 2"),
+            nth_tool("awk", r#"*'drop[$0 ""] = 1'*"#, 3, "    exit 2"),
             kept,
             "/list.kept",
         ),
@@ -11248,4 +11250,447 @@ exec "{real}" "$@"
         "{all}"
     );
     assert!(!all.contains("RESTORE "), "{all}");
+}
+
+// ---- round 2 (ADR-0012 item 324, the CTO's ruling of 2026-12-01): every list
+// an awk writes is held to a count where one is known ----
+
+/// A stand-in awk: a call whose program holds `mark` and for which the shell
+/// test `when` holds runs `body` (it writes `awk` to `$FAKE_TAPE/acted`
+/// first); every other call is the host's awk. `$real` is the host's awk.
+/// `when` tells a list's write (its standard output a file) from its count
+/// (a pipe) by `[ -p /dev/stdout ]`.
+fn awk_when(mark: &str, when: &str, body: &str) -> String {
+    format!(
+        r#"#!/bin/bash
+real="{real}"
+case "$*" in
+*'{mark}'*)
+  if {when}; then
+    echo awk >>"$FAKE_TAPE/acted"
+{body}
+  fi ;;
+esac
+exec "$real" "$@"
+"#,
+        real = heir::host_tool("awk").unwrap().display()
+    )
+}
+
+/// The body that stands for BusyBox awk after a refused write: the program
+/// runs, nothing it prints to its standard output reaches the list, and it
+/// ends 0.
+const LOST_WRITE: &str = "    \"$real\" \"$@\" >/dev/null\n    exit 0";
+/// The write of a list (its standard output is a file).
+const WRITE: &str = "[ ! -p /dev/stdout ]";
+/// The count of a list (its standard output is a pipe).
+const COUNT: &str = "[ -p /dev/stdout ]";
+
+/// The FATAL line of a run, or "".
+fn fatal_of(o: &heir::Out) -> String {
+    o.all()
+        .lines()
+        .find(|l| l.starts_with("FATAL"))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A leg that must end with die_io's FATAL starting with `words`, exit 1,
+/// and give no RESTORE verdict.
+fn io_fatal_leg(bad: &mut Vec<String>, h: &Heir, o: &heir::Out, what: &str, words: &str) {
+    let all = o.all();
+    leg(
+        bad,
+        !state_mark(h, "acted").is_empty(),
+        what,
+        "the stand-in did not act",
+    );
+    leg(bad, o.code == 1, what, &format!("exit {}: {all}", o.code));
+    leg(
+        bad,
+        fatal_of(o).starts_with(words) && o.stderr.contains("cannot take it"),
+        what,
+        &format!("not this FATAL ({words}...): {all}"),
+    );
+    leg(
+        bad,
+        !o.stdout.contains("RESTORE COMPLETE") && !o.stdout.contains("RESTORE INCOMPLETE"),
+        what,
+        &format!("a verdict: {all}"),
+    );
+}
+
+/// Round 2, L1: the count of the list of the paths in the slices left out
+/// (the second pass of `members_in_slices`, through a pipe) had no guard: an
+/// awk that ended 2 there, or was killed, ended the run with a bare status 2
+/// or 137 under `set -e`, and no FATAL said why. Now each ends with die_io's
+/// FATAL.
+#[test]
+fn a_count_of_the_paths_left_out_that_fails_ends_the_run_with_the_fatal() {
+    let mut bad = Vec::new();
+    for (what, body) in [
+        ("the count's awk ends 2", "    exit 2"),
+        ("the count's awk is killed", "    kill -9 $$"),
+    ] {
+        let h = twin_heir(1, None);
+        leave_out_first_slice(&h, UNIT_B);
+        h.put_tool(
+            "awk",
+            &awk_when(
+                r#"bad[$1 ""] = 1"#,
+                &format!(r#"{COUNT} && [ -s "$TMPDIR/bad.slices" ]"#),
+                body,
+            ),
+        );
+        let (o, _) = twin_run(&h);
+        io_fatal_leg(
+            &mut bad,
+            &h,
+            &o,
+            what,
+            "FATAL: could not count what belongs in the list of the paths in the slices left out: ",
+        );
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// The later unit's directory of `twins_with_lists()` and a path restore of
+/// `paths` into it, with the check (`--overwrite`: the named file is there).
+fn path_into_list(h: &Heir, dest: &Path, paths: &[&str]) -> heir::Out {
+    let to = dest.join(UNIT_B);
+    let ke = key(h, Who::Escrow);
+    let mut args = vec![
+        "--restore".to_string(),
+        "--key".into(),
+        ke,
+        "--unit".into(),
+        UNIT_B.into(),
+        "--overwrite".into(),
+        "--to".into(),
+        dest_str(&to).into(),
+    ];
+    for p in paths {
+        args.push("--path".into());
+        args.push((*p).into());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    h.run(&args)
+}
+
+/// Round 2, M1 (OLDER): BusyBox awk ends 0 after a refused write, and the
+/// list of the paths a damaged-file list keeps (`list.kept`, the paths this
+/// run did not name) is written by awk. A path restore of one listed file,
+/// with the check, into a directory whose list names two: where the write
+/// of `list.kept` was lost, the list was removed while the other listed file
+/// is still damaged, and the run said RESTORE COMPLETE. Now the list is held
+/// to the same selection counted through a pipe: the run ends with die_io's
+/// FATAL and the list is left as it was. Legs: a stand-in that loses the
+/// write and ends 0; BusyBox awk itself with only that write refused (where
+/// the host has busybox). The control: the sound run keeps the other file on
+/// the list.
+#[test]
+fn a_kept_list_lost_by_an_awk_that_ends_0_never_removes_the_damaged_file_list() {
+    let deep = twin_victim();
+    let (h, dest) = twins_with_lists();
+    let o = path_into_list(&h, &dest, &[B_EMPTY]);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE"),
+        "control: {}",
+        o.all()
+    );
+    assert_eq!(
+        damaged_rows(&std::fs::read_to_string(b_list(&dest).0).ok()),
+        vec![deep.clone()],
+        "control: {}",
+        o.all()
+    );
+    let mut legs: Vec<(&str, String)> = vec![(
+        "the write of list.kept lost, awk ends 0",
+        awk_when(r#"drop[$0 ""] = 1"#, WRITE, LOST_WRITE),
+    )];
+    if let Some(bb) = heir::host_tool("busybox") {
+        legs.push((
+            "BusyBox awk, the write of list.kept refused",
+            format!(
+                r#"#!/bin/bash
+case "$*" in
+*'drop[$0 ""] = 1'*)
+  if [ ! -p /dev/stdout ]; then echo awk >>"$FAKE_TAPE/acted"; trap '' XFSZ; ulimit -f 0; fi ;;
+esac
+exec "{}" awk "$@"
+"#,
+                bb.display()
+            ),
+        ));
+    } else {
+        eprintln!("no busybox on this host: the BusyBox leg is not run");
+    }
+    let mut bad = Vec::new();
+    for (what, body) in legs {
+        let (h, dest) = twins_with_lists();
+        let before = b_list(&dest);
+        h.put_tool("awk", &body);
+        let o = path_into_list(&h, &dest, &[B_EMPTY]);
+        io_fatal_leg(
+            &mut bad,
+            &h,
+            &o,
+            what,
+            "FATAL: the list of the paths the damaged-file list keeps was cut short in the work directory: ",
+        );
+        let now = std::fs::read_to_string(&before.0).unwrap_or_default();
+        leg(
+            &mut bad,
+            now == before.1,
+            what,
+            &format!("the damaged-file list was changed: {now:?}"),
+        );
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// Every entry under `dir` (files, folders, links), by relative path.
+fn entries(dir: &Path) -> std::collections::BTreeSet<String> {
+    fn walk(base: &Path, d: &Path, out: &mut std::collections::BTreeSet<String>) {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            let rel = p.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+            if rel.starts_with(".tapectl") {
+                continue;
+            }
+            out.insert(rel);
+            if std::fs::symlink_metadata(&p).unwrap().is_dir() {
+                walk(base, &p, out);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// The continuation of the later unit alone, into its own directory.
+fn continue_b(h: &Heir, dest: &Path) -> heir::Out {
+    let to = dest.join(UNIT_B);
+    let ke = key(h, Who::Escrow);
+    h.run(&[
+        "--restore",
+        "--key",
+        &ke,
+        "--unit",
+        UNIT_B,
+        "--to",
+        dest_str(&to),
+    ])
+}
+
+/// Round 2 (OLDER): a continuation lists the unit's folders, links and
+/// special files in `other.rows` by awk, and wants each that is not there.
+/// Where BusyBox awk lost that write and ended 0, a link the first run left
+/// out was never wanted, passed as "present", left the list, and the run
+/// said RESTORE COMPLETE without it. The first run leaves the later unit's
+/// first slice out (its root, its folder and its link are on the list); the
+/// continuation reads a sound copy. Now the list is held to its count: the
+/// FATAL. The control: the continuation restores every entry.
+#[test]
+fn a_list_of_the_other_rows_lost_by_an_awk_that_ends_0_ends_the_run() {
+    let first = || {
+        let h = twin_heir(1, None);
+        leave_out_first_slice(&h, UNIT_B);
+        let (o, dest) = twin_run(&h);
+        assert_eq!(o.code, 1, "the first run: {}", o.all());
+        assert!(b_list(&dest).0.exists(), "the first run: {}", o.all());
+        // The second run reads the slice as written.
+        leave_out_first_slice(&h, UNIT_B);
+        (h, dest)
+    };
+    let sound = twin_heir(1, None);
+    let (o, whole) = twin_run(&sound);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let want = entries(&whole.join(UNIT_B));
+    let (h, dest) = first();
+    assert_ne!(
+        entries(&dest.join(UNIT_B)),
+        want,
+        "the first run left entries out"
+    );
+    let o = continue_b(&h, &dest);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE"),
+        "control: {}",
+        o.all()
+    );
+    assert_eq!(entries(&dest.join(UNIT_B)), want, "control: {}", o.all());
+    assert!(!b_list(&dest).0.exists(), "control");
+    let mut bad = Vec::new();
+    let what = "the write of other.rows lost, awk ends 0";
+    let (h, dest) = first();
+    h.put_tool(
+        "awk",
+        &awk_when(r#"$1 != "f" && $1 != "h" { print $7 }"#, WRITE, LOST_WRITE),
+    );
+    let o = continue_b(&h, &dest);
+    io_fatal_leg(
+        &mut bad,
+        &h,
+        &o,
+        what,
+        "FATAL: the list of the unit's folders, links and special files was cut short in the work directory: ",
+    );
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// Round 2 (OLDER): with the check, a continuation lists in `passes.paths`
+/// (by awk) the listed paths that now pass, which leave the damaged-file
+/// list. Where BusyBox awk lost that write and ended 0, a file mended since
+/// stayed on the list. The later unit's list names two files; one is mended
+/// by hand. Now the list is held to its count: the FATAL. The control: the
+/// list is removed, RESTORE COMPLETE.
+#[test]
+fn a_list_of_the_paths_that_pass_lost_by_an_awk_that_ends_0_ends_the_run() {
+    let first = || {
+        let (h, dest) = twins_with_lists();
+        let p = dest.join(UNIT_B).join(B_EMPTY);
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        let bytes = &unit_files(twins(), UNIT_B)
+            .iter()
+            .find(|(n, _)| n == B_EMPTY)
+            .unwrap()
+            .1;
+        std::fs::write(&p, bytes).unwrap();
+        (h, dest)
+    };
+    let (h, dest) = first();
+    let o = continue_b(&h, &dest);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE"),
+        "control: {}",
+        o.all()
+    );
+    assert!(!b_list(&dest).0.exists(), "control: {}", o.all());
+    let mut bad = Vec::new();
+    let what = "the write of passes.paths lost, awk ends 0";
+    let (h, dest) = first();
+    h.put_tool("awk", &awk_when(r#"no[$0 ""] = 1"#, WRITE, LOST_WRITE));
+    let o = continue_b(&h, &dest);
+    io_fatal_leg(
+        &mut bad,
+        &h,
+        &o,
+        what,
+        "FATAL: the list of the listed paths that pass was cut short in the work directory: ",
+    );
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// Round 2 (OLDER): a path restore resolves the named paths by one awk that
+/// writes three lists (`wanted.rows`, `brought.paths`, `missing.paths`) with
+/// `print >`. Where BusyBox awk lost those writes and ended 0, a named file
+/// was not fed and not checked and the run said RESTORE COMPLETE, or a
+/// path not in the table was not refused. Now the three are held to the
+/// same selection counted through a pipe: die_io's FATAL. Legs: the rows
+/// lost; the missing paths lost (a path not in the table is named); the
+/// count's awk ends 2. The controls: the two files restored; the path not
+/// in the table refused.
+#[test]
+fn the_lists_of_the_named_paths_lost_by_an_awk_that_ends_0_end_the_run() {
+    let deep = twin_victim();
+    let run = |h: &Heir, paths: &[&str]| {
+        let to = h.dest("fresh");
+        let ke = key(h, Who::Escrow);
+        let mut args = vec![
+            "--restore".to_string(),
+            "--key".into(),
+            ke,
+            "--unit".into(),
+            UNIT_B.into(),
+            "--to".into(),
+            dest_str(&to).into(),
+        ];
+        for p in paths {
+            args.push("--path".into());
+            args.push((*p).into());
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        (h.run(&args), to)
+    };
+    let named = [deep.as_str(), B_EMPTY];
+    let h = Heir::of(twins());
+    let (o, to) = run(&h, &named);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE"),
+        "control: {}",
+        o.all()
+    );
+    assert!(to.join(&deep).is_file() && to.join(B_EMPTY).is_file());
+    let h = Heir::of(twins());
+    let (o, _) = run(&h, &[deep.as_str(), "no/such/file"]);
+    assert_eq!(o.code, 1, "control: {}", o.all());
+    assert!(
+        fatal_of(&o).starts_with("FATAL: 1 path(s) are not in the file table"),
+        "control: {}",
+        o.all()
+    );
+    let mark = r#"rows = ENVIRON["ROWS_OUT"]"#;
+    let write = r#"case "$*" in *count=1*) false ;; *) true ;; esac"#;
+    let short = "FATAL: the lists of the named paths were cut short in the work directory: ";
+    let mut bad = Vec::new();
+    for (what, paths, when, body, words) in [
+        (
+            "wanted.rows lost, awk ends 0",
+            vec![deep.as_str(), B_EMPTY],
+            write,
+            "    \"$real\" \"$@\"\n    : >\"$ROWS_OUT\"\n    exit 0",
+            short,
+        ),
+        (
+            "missing.paths lost, awk ends 0",
+            vec![deep.as_str(), "no/such/file"],
+            write,
+            "    \"$real\" \"$@\"\n    : >\"$MISSING_OUT\"\n    exit 0",
+            short,
+        ),
+        (
+            "the count's awk ends 2",
+            vec![deep.as_str(), B_EMPTY],
+            r#"case "$*" in *count=1*) true ;; *) false ;; esac"#,
+            "    exit 2",
+            "FATAL: could not count what belongs in the lists of the named paths: ",
+        ),
+    ] {
+        let h = Heir::of(twins());
+        h.put_tool("awk", &awk_when(mark, when, body));
+        let (o, _) = run(&h, &paths);
+        io_fatal_leg(&mut bad, &h, &o, what, words);
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
 }

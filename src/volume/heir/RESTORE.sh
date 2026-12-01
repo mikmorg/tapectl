@@ -2543,14 +2543,26 @@ fresh_list() { # <a list in the work directory>
   if [ -e "$1" ] || [ -L "$1" ]; then die_io "could not remove a list the unit before left" "$1"; fi
 }
 
+# Write a list by a command, and hold its lines to the same command counted
+# through a pipe: BusyBox awk ends 0 after a failed write, and a row cut
+# inside loses its newline. Any failure, or a short list, ends the run.
+write_held() { # <list> <what the list is> <command...>
+  local list=$1 what=$2 n have
+  shift 2
+  "$@" >"$list" || die_io "could not write $what" "$list"
+  n=$("$@" | wc -l | tr -d ' ') || die_io "could not count what belongs in $what" "the count ended with status $?"
+  have=$(wc -l <"$list" | tr -d ' ')
+  [ "$have" = "$n" ] || die_io "$what was cut short in the work directory" "it holds $have whole line(s) where the count is $n"
+}
+
 # The paths (escaped) of every member of a table that begins in the slices
-# listed in $2 (one number at the start of each line): a folder is a member
+# listed in $WORK/bad.numbers (one number a line): a folder is a member
 # like another and is listed too. A listed folder brings back its own entry
 # (its mode, owner and times) and nothing under it: the repair reads members
 # by their offsets and never extracts by name. A hard-linked name whose first
 # name begins in one of those slices is listed too: tar cannot make it, and a
 # run with no file check must never leave it silently missing. Its caller
-# ends the run when it ends non-zero. It reads $WORK/bad.numbers.
+# writes it with write_held.
 members_in_slices() { # <table>
   awk -F'\t' '
     FILENAME == ARGV[1] { bad[$1 ""] = 1; next }
@@ -3214,15 +3226,7 @@ restore_one() { # <chosen row> <destination>
   fresh_list "$WORK/left.out"
   fresh_list "$WORK/bad.numbers"
   cut -d'|' -f1 "$WORK/bad.slices" >"$WORK/bad.numbers" || die_io "could not write the numbers of the slices left out" "$WORK/bad.numbers"
-  members_in_slices "$table" >"$WORK/left.out" ||
-    die_io "could not write the list of the paths in the slices left out" "$WORK/left.out"
-  # BusyBox awk ends 0 after a failed write: the list's lines are held to its
-  # rows, counted through a pipe (a row cut inside loses its newline).
-  local nleft have
-  nleft=$(members_in_slices "$table" | wc -l | tr -d ' ')
-  have=$(wc -l <"$WORK/left.out" | tr -d ' ')
-  [ "$have" = "$nleft" ] ||
-    die_io "the list of the paths in the slices left out was cut short in the work directory" "it holds $have whole line(s) for the $nleft path(s) in those slices"
+  write_held "$WORK/left.out" "the list of the paths in the slices left out" members_in_slices "$table"
   : >"$WORK/failed.paths"
   if [ "$NO_FILE_CHECK" = 0 ]; then
     file_check "$table" "$dest" "$WORK/failed.paths"
@@ -3278,7 +3282,8 @@ continue_unit() { # <destination>
       die_io "could not write the list of the paths the damaged-file list names" "$WORK/failed.paths"
   fi
   # A folder, a link or a special file is wanted when it is not there.
-  awk -F'\t' '!/^#/ && $1 != "f" && $1 != "h" { print $7 }' "$U_TABLE" >"$WORK/other.rows"
+  write_held "$WORK/other.rows" "the list of the unit's folders, links and special files" \
+    awk -F'\t' '!/^#/ && $1 != "f" && $1 != "h" { print $7 }' "$U_TABLE"
   : >"$WORK/other.missing"
   local esc
   while IFS= read -r esc; do
@@ -3294,7 +3299,8 @@ continue_unit() { # <destination>
     fresh_list "$WORK/listed.paths"
     sed -n '2,$p' "$dest/.tapectl-damaged-files.txt" | { grep -v '^$' || [ "$?" -eq 1 ]; } | sort -u >"$WORK/listed.paths" ||
       die_io "could not write the list of the paths the damaged-file list names" "$WORK/listed.paths"
-    awk 'FILENAME == ARGV[1] { no[$0 ""] = 1; next } !(($0 "") in no)' "$WORK/want.paths" "$WORK/listed.paths" >"$WORK/passes.paths"
+    write_held "$WORK/passes.paths" "the list of the listed paths that pass" \
+      awk 'FILENAME == ARGV[1] { no[$0 ""] = 1; next } !(($0 "") in no)' "$WORK/want.paths" "$WORK/listed.paths"
   fi
   if [ ! -s "$WORK/want.paths" ] && [ "$NO_FILE_CHECK" = 1 ]; then
     note "--no-file-check: the restored files were not checked against the file table, and the damaged-file list in $dest names no path to restore: it is kept."
@@ -3455,9 +3461,10 @@ feed_members() { # <member number>
 # Writes $WORK/wanted.rows (the table rows of those paths, plus the first name
 # of each hard link among them, in stream order), $WORK/brought.paths (the
 # paths brought only as a hard link's first name) and $WORK/missing.paths (the
-# wanted paths the table does not have).
-resolve_paths() { # <wanted paths file> <table>
-  ROWS_OUT="$WORK/wanted.rows" BROUGHT_OUT="$WORK/brought.paths" MISSING_OUT="$WORK/missing.paths" awk -F'\t' '
+# wanted paths the table does not have). With count=1 it writes nothing and
+# prints the lines each of the three should hold, for write_held's rule.
+resolve_paths() { # <wanted paths file> <table> [count=1]
+  ROWS_OUT="$WORK/wanted.rows" BROUGHT_OUT="$WORK/brought.paths" MISSING_OUT="$WORK/missing.paths" awk -F'\t' -v "${3:-count=0}" '
     BEGIN { rows = ENVIRON["ROWS_OUT"]; brought = ENVIRON["BROUGHT_OUT"]; missing = ENVIRON["MISSING_OUT"] }
     FILENAME == ARGV[1] { want[$0 ""] = 1; next }
     /^#/ { next }
@@ -3465,6 +3472,12 @@ resolve_paths() { # <wanted paths file> <table>
     END {
       for (i = 1; i <= n; i++) if (path[i] in want) { take[i] = 1; found[path[i]] = 1 }
       for (i = 1; i <= n; i++) if (take[i] == 1 && kind[i] == "h" && (target[i] in at) && !take[at[target[i]]]) take[at[target[i]]] = 2
+      if (count) {
+        for (i = 1; i <= n; i++) if (take[i]) { r++; if (take[i] == 2) b++ }
+        for (w in want) if (!(w in found)) m++
+        print r + 0, b + 0, m + 0
+        exit
+      }
       for (i = 1; i <= n; i++) if (take[i]) { print line[i] > rows; if (take[i] == 2) print path[i] > brought }
       for (w in want) if (!(w in found)) print w > missing
       close(rows); close(brought); close(missing)
@@ -3477,6 +3490,16 @@ resolve_paths() { # <wanted paths file> <table>
 # run was asked for (whole now, or still damaged: the latter are in
 # damaged.paths), plus what is still damaged. Another unit's list is never
 # touched (returns 2). The list is removed when nothing is left.
+# The paths of list.old that stay on the list, the run asked for $1.
+keep_paths() { # <requested and brought paths file>
+  if [ "$NO_FILE_CHECK" = 1 ]; then
+    # Nothing is checked, so no path is known to be whole: none leaves the
+    # list. A run with the check (or the repair) removes each that passes.
+    cat "$WORK/list.old" && if [ "$ADD_ASKED" = 1 ]; then cat "$1"; fi
+  else
+    awk 'FILENAME == ARGV[1] { drop[$0 ""] = 1; next } !(($0 "") in drop)' "$1" "$WORK/list.old"
+  fi
+}
 LIST_LEFT=0
 LIST_EXISTED=0 # 1 when the destination held this unit's list before the merge
 ADD_ASKED=0    # 1 for a repair under --no-file-check: what it asked for was not checked, so it goes on the list
@@ -3504,13 +3527,7 @@ merge_damaged_list() { # <destination> <requested and brought paths file>
   if [ "$LIST_EXISTED" = 1 ]; then
     sed -n '2,$p' "$list" | { grep -v '^$' || [ "$?" -eq 1 ]; }
   fi >"$WORK/list.old" || die_io "could not write the list of the paths the damaged-file list names" "$WORK/list.old"
-  if [ "$NO_FILE_CHECK" = 1 ]; then
-    # Nothing is checked, so no path is known to be whole: none leaves the
-    # list. A run with the check (or the repair) removes each that passes.
-    cat "$WORK/list.old" && if [ "$ADD_ASKED" = 1 ]; then cat "$2"; fi
-  else
-    awk 'FILENAME == ARGV[1] { drop[$0 ""] = 1; next } !(($0 "") in drop)' "$2" "$WORK/list.old"
-  fi >"$WORK/list.kept" || die_io "could not write the list of the paths the damaged-file list keeps" "$WORK/list.kept"
+  write_held "$WORK/list.kept" "the list of the paths the damaged-file list keeps" keep_paths "$2"
   sort -u "$WORK/list.kept" "$WORK/damaged.paths" >"$WORK/list.new" ||
     die_io "could not write the merged damaged-file list" "$WORK/list.new"
   if [ -s "$WORK/list.new" ]; then
@@ -3564,6 +3581,13 @@ restore_paths() { # <destination> <how>
   : >"$WORK/brought.paths"
   : >"$WORK/missing.paths"
   resolve_paths "$WORK/want.sorted" "$U_TABLE"
+  # The three lists held to their counts, as write_held holds one.
+  local counts held
+  counts=$(resolve_paths "$WORK/want.sorted" "$U_TABLE" count=1) ||
+    die_io "could not count what belongs in the lists of the named paths" "the count ended with status $?"
+  held="$(wc -l <"$WORK/wanted.rows" | tr -d ' ') $(wc -l <"$WORK/brought.paths" | tr -d ' ') $(wc -l <"$WORK/missing.paths" | tr -d ' ')"
+  [ "$held" = "$counts" ] ||
+    die_io "the lists of the named paths were cut short in the work directory" "rows, brought and missing hold $held whole line(s) where the count is $counts"
   if [ -s "$WORK/missing.paths" ]; then
     echo "FATAL: $(wc -l <"$WORK/missing.paths" | tr -d ' ') path(s) are not in the file table of unit $(safe_str "$U_NAME") version $U_VER on this tape (a path is written as '$0 --list' shows it, relative to the unit's root):" >&2
     sort "$WORK/missing.paths" | awk 'NR <= 10' | while IFS= read -r p; do printf '         %s\n' "$(safe_str "$p")" >&2; done
