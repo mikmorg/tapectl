@@ -11098,6 +11098,90 @@ fn a_lost_append_to_the_paths_left_out_ends_the_run() {
     assert!(!o.stdout.contains("RESTORE "), "{all}");
 }
 
+/// #611 K2 (ADR-0012 items 313, 324): BusyBox awk ends 0 after a failed
+/// write, so the list of the paths in the slices left out could be cut short
+/// with no status to show it: a member of a slice left out was then not
+/// listed, or listed under a name that is not its own. The list's lines are
+/// now held to the same selection counted through a pipe. A stand-in awk
+/// cuts the later unit's list and ends 0: inside its last row (its newline
+/// lost) and at the start of its last row (the row lost). Each ends the run
+/// with the work directory's FATAL; the stand-in that cuts nothing gives the
+/// truth.
+#[test]
+fn a_list_of_the_paths_left_out_cut_short_by_an_awk_that_ends_0_ends_the_run() {
+    let control = twin_heir(1, Some(&twins_tar(&[], "    :")));
+    leave_out_first_slice(&control, UNIT_B);
+    let (o, dest) = twin_run(&control);
+    let truth = twin_outcome(&o, &dest);
+    assert_eq!(truth.0, 1, "control: {}", o.all());
+    assert!(
+        damaged_rows(&truth.2[1]).contains(&"inner".to_string()),
+        "control: {:?}",
+        truth.2[1]
+    );
+    let mut bad = Vec::new();
+    for (what, keep) in [
+        ("cut inside its last row", "L - 1"),
+        ("its last row lost", "0"),
+        ("nothing cut", "L"),
+    ] {
+        let h = twin_heir(1, Some(&twins_tar(&[], "    :")));
+        leave_out_first_slice(&h, UNIT_B);
+        h.put_tool(
+            "awk",
+            &cutting_awk(
+                r#"bad[$1 ""] = 1"#,
+                r#"[ -s "$TMPDIR/bad.slices" ] && [ ! -e "$FAKE_TAPE/awk.cut" ]"#,
+                "$FAKE_TAPE/awk.cut",
+                keep,
+                0,
+            ),
+        );
+        let (o, dest) = twin_run(&h);
+        let all = o.all();
+        leg(
+            &mut bad,
+            !state_mark(&h, "awk.cut").is_empty(),
+            what,
+            "the stand-in did not act",
+        );
+        if keep == "L" {
+            leg(&mut bad, twin_outcome(&o, &dest) == truth, what, &all);
+            continue;
+        }
+        let fatal = o
+            .stderr
+            .lines()
+            .find(|l| l.starts_with("FATAL"))
+            .unwrap_or_default();
+        leg(&mut bad, o.code == 1, what, &all);
+        leg(
+            &mut bad,
+            fatal.starts_with(
+                "FATAL: the list of the paths in the slices left out was cut short in the work directory: ",
+            ) && o.stderr.contains("cannot take it"),
+            what,
+            &all,
+        );
+        leg(&mut bad, !o.stdout.contains("RESTORE "), what, &all);
+        leg(
+            &mut bad,
+            !dest
+                .join(UNIT_B)
+                .join(".tapectl-damaged-files.txt")
+                .exists(),
+            what,
+            "a damaged-file list for the later unit",
+        );
+    }
+    assert!(
+        bad.is_empty(),
+        "{} failure(s):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
 /// #611 (ADR-0012 items 313, 324): a later slice of a long member whose
 /// first slice is not on the cartridge is added to `absent.slices` by
 /// `absent_follows`, inside the feed (`|| true`, `set -e` off): a lost append

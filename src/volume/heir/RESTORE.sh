@@ -2550,10 +2550,8 @@ fresh_list() { # <a list in the work directory>
 # by their offsets and never extracts by name. A hard-linked name whose first
 # name begins in one of those slices is listed too: tar cannot make it, and a
 # run with no file check must never leave it silently missing. Its caller
-# ends the run when it ends non-zero (set -e is off in it there).
-members_in_slices() { # <table> <bad.slices file: number|why>
-  fresh_list "$WORK/bad.numbers"
-  cut -d'|' -f1 "$2" >"$WORK/bad.numbers" || die_io "could not write the numbers of the slices left out" "$WORK/bad.numbers"
+# ends the run when it ends non-zero. It reads $WORK/bad.numbers.
+members_in_slices() { # <table>
   awk -F'\t' '
     FILENAME == ARGV[1] { bad[$1 ""] = 1; next }
     /^#/ { next }
@@ -3214,8 +3212,17 @@ restore_one() { # <chosen row> <destination>
     awk -F'|' '{ printf "         slice %s: %s\n", $1, $2 }' "$WORK/bad.slices" >&2
   fi
   fresh_list "$WORK/left.out"
-  members_in_slices "$table" "$WORK/bad.slices" >"$WORK/left.out" ||
+  fresh_list "$WORK/bad.numbers"
+  cut -d'|' -f1 "$WORK/bad.slices" >"$WORK/bad.numbers" || die_io "could not write the numbers of the slices left out" "$WORK/bad.numbers"
+  members_in_slices "$table" >"$WORK/left.out" ||
     die_io "could not write the list of the paths in the slices left out" "$WORK/left.out"
+  # BusyBox awk ends 0 after a failed write: the list's lines are held to its
+  # rows, counted through a pipe (a row cut inside loses its newline).
+  local nleft have
+  nleft=$(members_in_slices "$table" | wc -l | tr -d ' ')
+  have=$(wc -l <"$WORK/left.out" | tr -d ' ')
+  [ "$have" = "$nleft" ] ||
+    die_io "the list of the paths in the slices left out was cut short in the work directory" "it holds $have whole line(s) for the $nleft path(s) in those slices"
   : >"$WORK/failed.paths"
   if [ "$NO_FILE_CHECK" = 0 ]; then
     file_check "$table" "$dest" "$WORK/failed.paths"
