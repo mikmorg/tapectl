@@ -3720,8 +3720,9 @@ hands. In order, it:
    only way to give a volume up, and the retire is where its last-copy floor
    is enforced. For a volume the catalog has given up, it lists each version
    on the tape that no other copy counts for now (a copy quarantined, retired
-   or erased since the retirement no longer counts), or says in one line that
-   every version has another copy. For a tapectl tape whose volume the catalog
+   or erased since the retirement no longer counts; a version released with
+   `snapshot mark-reclaimable` is not listed), or says in one line that every
+   version in service has another copy. For a tapectl tape whose volume the catalog
    does not hold, it says so, and names `tapectl catalog rebuild --from-volume`:
    after a `db import` of an older backup, that is this catalog's own newest
    tape. `--dry-run` stops here and prints the label to confirm with.

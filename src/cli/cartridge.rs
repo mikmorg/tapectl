@@ -155,7 +155,7 @@ pub enum CartridgeCommands {
     ///    to give one up. For a volume the catalog has given up, it lists
     ///    each version on the tape that no other copy counts for now (one
     ///    quarantined, retired or erased since no longer counts), or says in
-    ///    one line that every version has another. For a tapectl tape whose
+    ///    one line that every version in service has another. For a tapectl tape whose
     ///    volume the catalog does not hold, it says so and names `catalog
     ///    rebuild --from-volume`: after a `db import` of an older backup, that
     ///    is this catalog's own newest tape. `--dry-run` stops here.

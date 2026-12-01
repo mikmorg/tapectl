@@ -1132,7 +1132,10 @@ fn erase_in_contact(
             }
         }
         if lost.is_empty() {
-            lost.push("every version on this tape has another copy that counts now".to_string());
+            lost.push(
+                "every version in service on this tape has another copy that counts now"
+                    .to_string(),
+            );
         }
         report.notes.extend(lost);
     }
@@ -3295,8 +3298,8 @@ mod tests {
         assert!(writes(&fake).is_empty());
     }
 
-    /// Item 316's first bullet, the control: every version on the tape has
-    /// another copy that counts now, and one line says so.
+    /// Item 316's first bullet, the control: every version in service on
+    /// the tape has another copy that counts now, and one line says so.
     #[test]
     fn the_erase_says_in_one_line_when_every_version_has_another_copy() {
         let conn = crate::db::open_memory().unwrap();
@@ -3309,7 +3312,7 @@ mod tests {
         let text = shown.join("\n");
         let said: Vec<&String> = shown
             .iter()
-            .filter(|l| l.contains("has another copy that counts"))
+            .filter(|l| l.contains("every version in service on this tape has another copy"))
             .collect();
         assert_eq!(said.len(), 1, "{text}");
         assert!(!text.contains("no other copy"), "{text}");
