@@ -39,9 +39,10 @@ You do not need this repository to get the data back.
 
 ## Status
 
-tapectl 2.0.0 writes **Layout Version 3** and is a new start: it reads and writes nothing
+tapectl 2.x writes **Layout Version 3** and is a new start: it reads and writes nothing
 else, opens no catalog of tapectl 1.x, and has no upgrade from it ([release
-notes](docs/releases/2.0.0.md)). It is young: its predecessors were in real use since 1.0.0
+notes](docs/releases/2.0.0.md)). 2.1.0 is the current release ([its
+notes](docs/releases/2.1.0.md)): the heir's RESTORE.sh and the review's fixes. It is young: its predecessors were in real use since 1.0.0
 (2026-10-01), proven on one drive model, an HP LTO-6, and other drives have been exercised
 only in a virtual tape library (mhvtl). The cartridges of a 2.0.0 install count as
 production when the acceptance run's restore drill passes on the real drive
