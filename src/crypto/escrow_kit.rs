@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
+use crate::config::TapectlPaths;
 use crate::db::{events, queries};
 use crate::error::{Result, TapectlError};
 use crate::media::Generation;
@@ -294,7 +295,7 @@ fn check_static_binary(file: &Path, version_of: &dyn Fn(&Path) -> Result<String>
 /// static, after [`check_static_binary`] runs it with `--version`.
 pub fn generate(
     conn: &Connection,
-    db_path: &Path,
+    paths: &TapectlPaths,
     out_dir: &Path,
     static_binary: Option<&Path>,
 ) -> Result<KitReport> {
@@ -306,7 +307,7 @@ pub fn generate(
     })?;
     generate_with_programs(
         conn,
-        db_path,
+        paths,
         out_dir,
         &exe,
         static_binary,
@@ -319,11 +320,11 @@ pub fn generate(
 /// hundreds of megabytes, once for each test). No `--static-binary`.
 pub fn generate_with_program(
     conn: &Connection,
-    db_path: &Path,
+    paths: &TapectlPaths,
     out_dir: &Path,
     program: &Path,
 ) -> Result<KitReport> {
-    generate_with_programs(conn, db_path, out_dir, program, None, &version_by_running)
+    generate_with_programs(conn, paths, out_dir, program, None, &version_by_running)
 }
 
 /// [`generate`] with everything it runs named: the program to copy, the
@@ -331,7 +332,7 @@ pub fn generate_with_program(
 /// in production; the tests' stand-in ELF headers do not run).
 pub fn generate_with_programs(
     conn: &Connection,
-    db_path: &Path,
+    paths: &TapectlPaths,
     out_dir: &Path,
     program: &Path,
     static_binary: Option<&Path>,
@@ -366,7 +367,7 @@ pub fn generate_with_programs(
     let html = out_dir.join("escrow-kit.html");
     let catalog_age = out_dir.join("catalog.db.age");
 
-    let catalog_bytes = write_encrypted_catalog(conn, db_path, &catalog_age, &escrow)?;
+    let catalog_bytes = write_encrypted_catalog(conn, paths, &catalog_age, &escrow)?;
 
     // The program that made the kit, beside the sheet that names it (#485).
     // Copied before the sheet is rendered: the sheet carries the sha256 and
@@ -506,28 +507,32 @@ fn copy_and_hash(program: &Path, dest: &Path) -> std::io::Result<(String, u64)> 
 /// copy: the source may be mid-transaction under WAL, and copying the `.db`
 /// alone would produce a torn database whose `-wal` sidecar is missing.
 ///
-/// The intermediate plaintext is a `NamedTempFile` created **inside
-/// `out_dir`** — same filesystem, mode 0600, and removed when the guard
-/// drops on every path out, including an error. It is not placed in the
-/// system temp dir on purpose: that is a different filesystem (often a
-/// tmpfs), and this is the operator's whole catalog in plaintext.
+/// The intermediate plaintext is a `NamedTempFile` (mode 0600) in a fresh
+/// work directory of the home ([`crate::staging::home_work_dir`]: under
+/// `<home>/tmp`, mode 0700, swept by `stage clean`), removed when the guards
+/// drop on every path out, including an error. It is never made in the kit's
+/// directory (S-2 of the 2026-11-26 review, #613): that is often a USB stick,
+/// and this is the operator's whole catalog in plaintext, which a crash there
+/// would leave behind. Nor in the system temp dir, often a world-readable
+/// tmpfs. Only the encrypted bundle lands at `out_path`.
 fn write_encrypted_catalog(
     conn: &Connection,
-    db_path: &Path,
+    paths: &TapectlPaths,
     out_path: &Path,
     escrow_public_key: &str,
 ) -> Result<u64> {
-    let out_dir = out_path.parent().unwrap_or(Path::new("."));
+    let work = crate::staging::home_work_dir(paths, ".catalog-snapshot-")?;
     let plain = tempfile::Builder::new()
         .prefix(".catalog-snapshot-")
         .suffix(".db")
-        .tempfile_in(out_dir)?;
+        .tempfile_in(work.path())?;
+    #[cfg(test)]
+    SNAPSHOT_MADE_AT.with(|c| *c.borrow_mut() = Some(plain.path().to_path_buf()));
 
     {
-        // `db_path` is accepted rather than derived so a caller with an
-        // already-open connection cannot disagree with this function about
-        // which database is being escrowed.
-        debug_assert!(db_path.exists() || cfg!(test));
+        // The snapshot is of `conn`, the open catalog; `paths` names the
+        // home it belongs to, whose work directory holds the snapshot.
+        debug_assert!(paths.db_file.exists() || cfg!(test));
         let mut dst = Connection::open(plain.path())?;
         let backup = rusqlite::backup::Backup::new(conn, &mut dst)?;
         backup
@@ -551,7 +556,18 @@ fn write_encrypted_catalog(
         .map_err(|e| TapectlError::Encryption(format!("finish failed: {e}")))?;
 
     crate::config::secure_path(out_path, 0o600);
+    drop(plain);
+    drop(work);
     Ok(fs::metadata(out_path)?.len())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Where the last plaintext snapshot on this thread was made (S-2): the
+    /// tests' one view of a file that exists only while the bundle is
+    /// encrypted.
+    static SNAPSHOT_MADE_AT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 struct KitFacts<'a> {
@@ -1408,6 +1424,12 @@ mod tests {
         f
     }
 
+    /// A home for a test kit: its work directory (`<home>/tmp`) is where the
+    /// plaintext snapshot is made (S-2). The catalog is `conn`, in memory.
+    fn home_in(tmp: &TempDir) -> TapectlPaths {
+        TapectlPaths::new(tmp.path().join("home"))
+    }
+
     fn sha256_of(path: &Path) -> String {
         use sha2::Digest;
         format!("{:x}", sha2::Sha256::digest(fs::read(path).unwrap()))
@@ -1417,13 +1439,8 @@ mod tests {
     fn refuses_when_no_escrow_recipient_is_registered() {
         let conn = crate::db::open_memory().unwrap();
         let tmp = TempDir::new().unwrap();
-        let err = generate_with_program(
-            &conn,
-            Path::new("/nonexistent.db"),
-            tmp.path(),
-            fake_program().path(),
-        )
-        .expect_err("a kit with nobody to address it to must not be produced");
+        let err = generate_with_program(&conn, &home_in(&tmp), tmp.path(), fake_program().path())
+            .expect_err("a kit with nobody to address it to must not be produced");
         let msg = err.to_string();
         assert!(
             msg.contains("key generate --escrow"),
@@ -1437,13 +1454,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("kit");
 
-        let report = generate_with_program(
-            &conn,
-            Path::new("/nonexistent.db"),
-            &out,
-            fake_program().path(),
-        )
-        .expect("kit generation");
+        let report = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
+            .expect("kit generation");
 
         assert!(report.cover_txt.exists(), "COVER.txt must exist");
         assert!(report.html.exists(), "the HTML page must exist");
@@ -1471,13 +1483,7 @@ mod tests {
         let conn = conn_with_escrow();
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("kit");
-        generate_with_program(
-            &conn,
-            Path::new("/nonexistent.db"),
-            &out,
-            fake_program().path(),
-        )
-        .unwrap();
+        generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path()).unwrap();
 
         let leftovers: Vec<String> = fs::read_dir(&out)
             .unwrap()
@@ -1490,6 +1496,47 @@ mod tests {
         );
     }
 
+    /// S-2: the plaintext snapshot is made in the home's work directory
+    /// (`<home>/tmp`, mode 0700, swept), never in the kit's directory, which
+    /// is often a USB stick: a crash there would leave every tenant's names
+    /// and hashes in the clear. A listing after success cannot see the file,
+    /// so the snapshot's path is recorded as it is made.
+    #[test]
+    fn the_plaintext_snapshot_is_made_in_the_homes_work_dir_not_the_kit_dir() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let out = tmp.path().join("kit");
+        SNAPSHOT_MADE_AT.with(|c| *c.borrow_mut() = None);
+        generate_with_program(
+            &conn,
+            &TapectlPaths::new(home.clone()),
+            &out,
+            fake_program().path(),
+        )
+        .unwrap();
+        let made_at = SNAPSHOT_MADE_AT
+            .with(|c| c.borrow().clone())
+            .expect("the snapshot was made (positive control)");
+        let dir = made_at.parent().unwrap();
+        assert_ne!(
+            dir,
+            out.as_path(),
+            "snapshot made in the kit's directory: {made_at:?}"
+        );
+        assert!(
+            !made_at.starts_with(&out),
+            "snapshot made under the kit's directory: {made_at:?}"
+        );
+        assert!(
+            made_at.starts_with(home.join("tmp")),
+            "snapshot not under the home's work dir: {made_at:?}"
+        );
+        assert!(!made_at.exists(), "the snapshot is gone after the run");
+        assert!(!dir.exists(), "its work directory is gone after the run");
+    }
+
     /// The bundle must actually be age ciphertext addressed to the escrow
     /// recipient — not the plaintext database renamed, which would pass every
     /// existence assertion above.
@@ -1498,13 +1545,7 @@ mod tests {
         let conn = conn_with_escrow();
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("kit");
-        generate_with_program(
-            &conn,
-            Path::new("/nonexistent.db"),
-            &out,
-            fake_program().path(),
-        )
-        .unwrap();
+        generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path()).unwrap();
 
         let bytes = fs::read(out.join("catalog.db.age")).unwrap();
         assert!(
@@ -1530,9 +1571,8 @@ mod tests {
         let out = tmp.path().join("kit");
         let program = fake_program();
 
-        let report =
-            generate_with_program(&conn, Path::new("/nonexistent.db"), &out, program.path())
-                .expect("kit generation");
+        let report = generate_with_program(&conn, &home_in(&tmp), &out, program.path())
+            .expect("kit generation");
 
         let name = format!("tapectl-{}", env!("CARGO_PKG_VERSION"));
         assert_eq!(report.tapectl_copy, out.join(&name));
@@ -1663,7 +1703,7 @@ mod tests {
         let st = elf_stand_in(false, X86_64);
         let report = generate_with_programs(
             &conn,
-            Path::new("/nonexistent.db"),
+            &home_in(&tmp),
             &out,
             program.path(),
             Some(st.path()),
@@ -1739,7 +1779,7 @@ mod tests {
         ] {
             let err = generate_with_programs(
                 &conn,
-                Path::new("/nonexistent.db"),
+                &home_in(&tmp),
                 &out,
                 fake_program().path(),
                 Some(file),
@@ -1763,7 +1803,7 @@ mod tests {
         let st = elf_stand_in(false, X86_64);
         let err = generate_with_programs(
             &conn,
-            Path::new("/nonexistent.db"),
+            &home_in(&tmp),
             &out,
             fake_program().path(),
             Some(st.path()),
@@ -1789,13 +1829,8 @@ mod tests {
         let conn = conn_with_escrow();
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("kit");
-        let report = generate_with_program(
-            &conn,
-            Path::new("/nonexistent.db"),
-            &out,
-            fake_program().path(),
-        )
-        .unwrap();
+        let report =
+            generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path()).unwrap();
         let url = format!(
             "https://github.com/mikmorg/tapectl/releases/download/v{0}/tapectl-{0}-x86_64-linux-musl",
             env!("CARGO_PKG_VERSION")
@@ -1837,7 +1872,7 @@ mod tests {
             let out = tmp.path().join("kit");
             let report = generate_with_programs(
                 &conn,
-                Path::new("/nonexistent.db"),
+                &home_in(&tmp),
                 &out,
                 running.path(),
                 given,
@@ -1911,8 +1946,7 @@ mod tests {
         let conn = conn_with_escrow();
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("kit");
-        let report =
-            generate(&conn, Path::new("/nonexistent.db"), &out, None).expect("kit generation");
+        let report = generate(&conn, &home_in(&tmp), &out, None).expect("kit generation");
         let exe = std::env::current_exe().unwrap();
         assert_eq!(report.tapectl_sha256, sha256_of(&exe));
         assert_eq!(report.tapectl_bytes, fs::metadata(&exe).unwrap().len());
@@ -1926,7 +1960,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("kit");
         let missing = tmp.path().join("no-such-program");
-        let err = generate_with_program(&conn, Path::new("/nonexistent.db"), &out, &missing)
+        let err = generate_with_program(&conn, &home_in(&tmp), &out, &missing)
             .expect_err("a kit without the program it names must not be produced");
         let msg = err.to_string();
         assert!(msg.contains("could not copy the tapectl program"), "{msg}");
@@ -2482,13 +2516,8 @@ mod tests {
         )
         .unwrap();
         let tmp = TempDir::new().unwrap();
-        generate_with_program(
-            &conn,
-            Path::new("/nonexistent.db"),
-            tmp.path(),
-            fake_program().path(),
-        )
-        .unwrap();
+        let home = TempDir::new().unwrap();
+        generate_with_program(&conn, &home_in(&home), tmp.path(), fake_program().path()).unwrap();
         let prose = flat(&fs::read_to_string(tmp.path().join("COVER.txt")).unwrap());
 
         assert!(
@@ -2670,13 +2699,8 @@ mod tests {
         )
         .unwrap();
         let tmp = TempDir::new().unwrap();
-        generate_with_program(
-            &conn,
-            Path::new("/nonexistent.db"),
-            tmp.path(),
-            fake_program().path(),
-        )
-        .unwrap();
+        let home = TempDir::new().unwrap();
+        generate_with_program(&conn, &home_in(&home), tmp.path(), fake_program().path()).unwrap();
         let txt = fs::read_to_string(tmp.path().join("COVER.txt")).unwrap();
         assert!(txt.contains("home-rack: L6-0001 (BC0001L6)"), "{txt}");
         assert!(txt.contains("offsite: L6-0002 (BC0002L6)"), "{txt}");

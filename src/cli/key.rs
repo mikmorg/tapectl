@@ -527,7 +527,7 @@ pub fn run(
             }
             let report = crate::crypto::escrow_kit::generate(
                 conn,
-                &paths.db_file,
+                paths,
                 std::path::Path::new(out),
                 static_binary.as_deref(),
             )?;

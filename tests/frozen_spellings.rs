@@ -126,7 +126,8 @@ fn cover_sheet() -> String {
     let program = root.path().join("stand-in");
     std::fs::write(&program, b"a stand-in for the tapectl program").unwrap();
     let kit = root.path().join("kit");
-    tapectl::crypto::escrow_kit::generate_with_program(&conn, &db_path, &kit, &program).unwrap();
+    let paths = tapectl::config::TapectlPaths::new(root.path().join("home"));
+    tapectl::crypto::escrow_kit::generate_with_program(&conn, &paths, &kit, &program).unwrap();
     std::fs::read_to_string(kit.join("COVER.txt")).unwrap()
 }
 
