@@ -14,7 +14,7 @@ EXAMPLES:
 
   Take every default, naming what has none:
     tapectl setup --yes --staging /srv/staging --device /dev/tape/by-id/<DRIVE>-nst \\
-        --collection-root /media/photos
+        --collection-root /media/photos --mint-escrow
 
   See what each step would do, and change nothing:
     tapectl setup --dry-run
@@ -58,11 +58,20 @@ pub struct SetupArgs {
     /// Adopt this escrow public key instead of minting a new escrow identity
     ///
     /// An age1… literal, or a path to a .pub file, as for `init
-    /// --escrow-public-key`. Left out, setup mints one as `init` does: its
-    /// secret is printed once on stderr (under --yes too, terminal or not),
-    /// to copy onto paper, and stored nowhere (ADR-0005).
+    /// --escrow-public-key`. Left out, setup asks whether to mint one; under
+    /// --yes it mints one only with --mint-escrow, and refuses otherwise.
     #[arg(long, value_name = "KEY_OR_FILE")]
     pub escrow_public_key: Option<String>,
+
+    /// Mint a new escrow identity; under --yes, setup mints one only with this
+    ///
+    /// The escrow identity is permanent: no command replaces it (ADR-0005),
+    /// so an unattended run never mints one unasked (ADR-0012 item 320, as
+    /// `first-run.sh --auto --mint-escrow`, item 188). Minted as `init` does:
+    /// its secret is printed once on stderr (terminal or not), to copy onto
+    /// paper, and stored nowhere. Interactively it answers the question.
+    #[arg(long, conflicts_with = "escrow_public_key")]
+    pub mint_escrow: bool,
 
     /// A place cartridges are kept; give it twice (default: home, offsite)
     #[arg(long = "location", value_name = "NAME")]

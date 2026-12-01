@@ -67,11 +67,13 @@ impl World {
             .expect("spawn tapectl")
     }
 
-    /// `setup --yes` with every answer that has no default.
+    /// `setup --yes` with every answer that has no default, minting the
+    /// escrow identity (item 320: under --yes, only when asked to).
     fn setup_args(&self) -> Vec<String> {
         vec![
             "setup".into(),
             "--yes".into(),
+            "--mint-escrow".into(),
             "--staging".into(),
             self.p("staging").display().to_string(),
             "--device".into(),
@@ -347,15 +349,91 @@ fn yes_refuses_a_question_without_a_default_and_a_rerun_finishes() {
     assert!(stdout.contains("added collection \"photos\""), "{stdout}");
 }
 
-/// Adopting an escrow public key prints no secret.
+/// `setup_args` without `--mint-escrow`, with `extra` after it.
+fn setup_args_without_mint(w: &World, extra: &[&str]) -> Vec<String> {
+    let mut args = w.setup_args();
+    args.retain(|a| a != "--mint-escrow");
+    args.extend(extra.iter().map(|s| s.to_string()));
+    args
+}
+
+/// The escrow rows in `home`'s catalog.
+fn escrow_rows(home: &Path) -> i64 {
+    let conn = rusqlite::Connection::open(home.join("tapectl.db")).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM encryption_keys WHERE is_escrow = 1",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Whether `home`'s keys/ holds an escrow public key file.
+fn escrow_key_files(home: &Path) -> Vec<PathBuf> {
+    let Ok(dir) = std::fs::read_dir(home.join("keys")) else {
+        return Vec::new();
+    };
+    dir.map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains("escrow"))
+        .collect()
+}
+
+/// Item 320 (#613): unattended, setup mints the permanent escrow identity
+/// only when `--mint-escrow` asks for it, as `first-run.sh --auto` does
+/// (item 188). Without it, `--yes` refuses at the keys step, naming the
+/// flag and the alternative, and mints nothing: no secret shown, no escrow
+/// row, no escrow key file. The run after it, with the flag, mints as before.
+#[test]
+fn yes_without_mint_escrow_refuses_and_mints_nothing() {
+    let w = World::new();
+    let args = setup_args_without_mint(&w, &[]);
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = w.tapectl(&args_ref);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{stdout}\n{stderr}");
+    assert!(stderr.contains("--mint-escrow"), "{stderr}");
+    assert!(stderr.contains("--escrow-public-key"), "{stderr}");
+    for out in [&stdout, &stderr] {
+        assert!(!out.contains("AGE-SECRET-KEY-"), "{out}");
+        assert!(!out.contains("ESCROW IDENTITY GENERATED"), "{out}");
+    }
+    assert_eq!(escrow_rows(&w.home()), 0, "an escrow row was written");
+    assert!(
+        escrow_key_files(&w.home()).is_empty(),
+        "{:?}",
+        escrow_key_files(&w.home())
+    );
+
+    // With the flag, the next run mints it, as before.
+    let (stdout, stderr) = assert_ok(&w.setup(&[]), "setup --yes --mint-escrow");
+    assert!(stderr.contains("AGE-SECRET-KEY-"), "{stderr}");
+    assert!(stdout.contains("escrow:   age1"), "{stdout}");
+    assert_eq!(escrow_rows(&w.home()), 1);
+    assert_eq!(escrow_key_files(&w.home()).len(), 1);
+}
+
+/// `--mint-escrow` and `--escrow-public-key` are two answers to one
+/// question: clap refuses the pair before anything is made.
+#[test]
+fn mint_escrow_and_an_adopted_key_conflict() {
+    let w = World::new();
+    let kp = tapectl::crypto::keys::generate_keypair();
+    let out = w.setup(&["--escrow-public-key", &kp.public_key]);
+    let (_, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+    assert!(!w.home().exists());
+}
+
+/// Adopting an escrow public key prints no secret, and under `--yes` needs
+/// no `--mint-escrow`.
 #[test]
 fn an_adopted_escrow_key_prints_no_secret() {
     let w = World::new();
     let kp = tapectl::crypto::keys::generate_keypair();
-    let (stdout, stderr) = assert_ok(
-        &w.setup(&["--escrow-public-key", &kp.public_key]),
-        "setup --escrow-public-key",
-    );
+    let args = setup_args_without_mint(&w, &["--escrow-public-key", &kp.public_key]);
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (stdout, stderr) = assert_ok(&w.tapectl(&args_ref), "setup --escrow-public-key");
     assert!(stdout.contains(&format!("adopted the escrow public key {}", kp.public_key)));
     assert!(!stderr.contains("ESCROW IDENTITY GENERATED"), "{stderr}");
     for out in [&stdout, &stderr] {

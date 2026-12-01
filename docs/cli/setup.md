@@ -6,7 +6,7 @@
 
 Set up tapectl for one drive on your own account, step by step
 
-For one person with one tape drive on their own Linux account (a host with a service user is set up by scripts/first-run.sh instead). Each step says what it is about to do, then what it did: the home (~/.tapectl unless --home names another; a config.toml already there is kept, never replaced); a staging directory; the drive, found under /dev/tape/by-id/ with its generation read from its model (the tape is never opened); the operator's keys and a new escrow identity, whose secret is printed once on stderr, as `init` prints it (under --yes too), to copy onto paper, and stored nowhere; two locations; a first collection, its units registered on yes; weekly catalog-backup and audit timers as systemd user units (files only); `config check`. Then what needs root, as one block for you to run (setup never runs sudo), and the commands for the first two copies.
+For one person with one tape drive on their own Linux account (a host with a service user is set up by scripts/first-run.sh instead). Each step says what it is about to do, then what it did: the home (~/.tapectl unless --home names another; a config.toml already there is kept, never replaced); a staging directory; the drive, found under /dev/tape/by-id/ with its generation read from its model (the tape is never opened); the operator's keys and a new escrow identity, whose secret is printed once on stderr, as `init` prints it, to copy onto paper, and stored nowhere (under --yes, only with --mint-escrow; --escrow-public-key adopts one you hold instead); two locations; a first collection, its units registered on yes; weekly catalog-backup and audit timers as systemd user units (files only); `config check`. Then what needs root, as one block for you to run (setup never runs sudo), and the commands for the first two copies.
 
 A step already done is skipped, so a run that stopped is finished by running setup again, and a run on a finished home changes nothing. Each question has its flag; --yes takes every default and refuses a question that has none, naming its flag; --dry-run says what each step would do and changes nothing. Without a terminal, setup needs --yes or --dry-run.
 
@@ -28,7 +28,10 @@ tapectl setup [OPTIONS]
 - `--operator <NAME>` — The operator's name (default: this account's login name)
 - `--escrow-public-key <KEY_OR_FILE>` — Adopt this escrow public key instead of minting a new escrow identity
   
-    An age1… literal, or a path to a .pub file, as for `init --escrow-public-key`. Left out, setup mints one as `init` does: its secret is printed once on stderr (under --yes too, terminal or not), to copy onto paper, and stored nowhere (ADR-0005).
+    An age1… literal, or a path to a .pub file, as for `init --escrow-public-key`. Left out, setup asks whether to mint one; under --yes it mints one only with --mint-escrow, and refuses otherwise.
+- `--mint-escrow` — Mint a new escrow identity; under --yes, setup mints one only with this
+  
+    The escrow identity is permanent: no command replaces it (ADR-0005), so an unattended run never mints one unasked (ADR-0012 item 320, as `first-run.sh --auto --mint-escrow`, item 188). Minted as `init` does: its secret is printed once on stderr (terminal or not), to copy onto paper, and stored nowhere. Interactively it answers the question.
 - `--location <NAME>` — A place cartridges are kept; give it twice (default: home, offsite)
 - `--collection-root <DIR>` — The folder whose subfolders are the units, e.g. /media/photos
   

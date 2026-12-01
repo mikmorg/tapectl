@@ -249,8 +249,9 @@ pub enum Commands {
     /// is kept, never replaced); a staging directory; the
     /// drive, found under /dev/tape/by-id/ with its generation read from its
     /// model (the tape is never opened); the operator's keys and a new escrow
-    /// identity, whose secret is printed once on stderr, as `init` prints it
-    /// (under --yes too), to copy onto paper, and stored nowhere; two
+    /// identity, whose secret is printed once on stderr, as `init` prints it,
+    /// to copy onto paper, and stored nowhere (under --yes, only with
+    /// --mint-escrow; --escrow-public-key adopts one you hold instead); two
     /// locations; a first collection, its units registered on yes; weekly
     /// catalog-backup and audit timers as systemd user units (files only);
     /// `config check`. Then what needs root, as one

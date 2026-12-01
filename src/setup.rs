@@ -1178,6 +1178,20 @@ impl Setup<'_> {
         }
         let adopt = match &self.args.escrow_public_key {
             Some(k) => Some(k.clone()),
+            None if self.args.mint_escrow => None,
+            // Item 320 (amending 188): unattended, the permanent identity is
+            // minted only when asked for, as `first-run.sh --auto` refuses
+            // without `--mint-escrow`. No command replaces it (ADR-0005).
+            None if self.mode == Mode::Yes => {
+                return Err(TapectlError::Other(
+                    "setup --yes: the escrow identity is permanent and no command replaces it \
+                     (ADR-0005), so --yes mints one only when asked: pass --mint-escrow to mint \
+                     it (its secret is shown once, to copy onto paper), or --escrow-public-key \
+                     KEY_OR_FILE to adopt the public key of one you already hold. No escrow \
+                     identity was minted; run setup again with one of them to finish"
+                        .to_string(),
+                ));
+            }
             None => {
                 println!(
                     "  the escrow identity is the one key that reads every tape if everything \
@@ -1197,10 +1211,18 @@ impl Setup<'_> {
         if self.dry() {
             match adopt {
                 Some(k) => println!("  would adopt the escrow public key {k}"),
-                None => println!(
-                    "  would mint the escrow identity for \"{operator}\" and show its secret \
-                     once, to copy onto paper; it is stored nowhere"
-                ),
+                None => {
+                    println!(
+                        "  would mint the escrow identity for \"{operator}\" and show its \
+                         secret once, to copy onto paper; it is stored nowhere"
+                    );
+                    if !self.args.mint_escrow {
+                        println!(
+                            "  (under --yes, only with --mint-escrow; or adopt one with \
+                             --escrow-public-key)"
+                        );
+                    }
+                }
             }
             return Ok(());
         }

@@ -208,10 +208,13 @@ staging: '/srv/staging' exists and is writable
 
 Every question has a flag (`tapectl setup --help` lists them). `--yes` takes every
 default and refuses only a question that has none, naming its flag; `--dry-run` says
-what each step would do and changes nothing:
+what each step would do and changes nothing. The escrow identity is permanent, so
+`--yes` never mints one unasked: pass `--mint-escrow` to mint it, or
+`--escrow-public-key` to adopt the public key of one you already hold (without either,
+setup refuses at step 4 and mints nothing):
 
 ```bash
-tapectl setup --yes --staging /srv/staging --collection-root /media/photos
+tapectl setup --yes --staging /srv/staging --collection-root /media/photos --mint-escrow
 ```
 
 Setup is safe to run again. A step already done is skipped, so a run you stopped is
@@ -221,7 +224,7 @@ finished by the next one, and a run on a finished home changes nothing and says 
 
 The escrow secret is the one key that reads every tape if this machine, its catalog
 and your own keys are all lost. Setup mints it as `tapectl init` does: it prints the
-secret **once**, in the box above (on the terminal's error stream, under `--yes`
+secret **once**, in the box above (on the terminal's error stream, under `--yes --mint-escrow`
 too), and stores it nowhere, not in the catalog and not in any file. Copy it onto
 paper before you go on, check the copy character by character, and keep the paper in
 two places, as [Keys and recovery](keys-and-recovery.md#the-escrow-recipient) says.
