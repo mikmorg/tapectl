@@ -549,14 +549,15 @@ pub fn live_volume_sessions(conn: &Connection) -> Vec<i64> {
 /// Every caller asks just after finding the lock held, so a read that finds
 /// no holder is read again, up to [`PROC_LOCKS_READS`] reads in all (#610
 /// P-9). `/proc/locks` is not one snapshot: the kernel hands it out about a
-/// page per `read`, and each `read` starts again at the next line's place
-/// (its count from the top) in the list. A lock released between two reads,
-/// on a line before that place, moves every later line up by one, and the
-/// line at the seam is skipped, ours included. The file is read into one
-/// large buffer so a `read` takes a whole page (fewer seams than std's small
-/// first reads). Measured on vm-desk1, 3,000 lookups of one held flock
-/// beside 320 churned ones, twice: `fs::read_to_string` missed the holder
-/// 177 and 526 times, one large-buffer read 11 and 24, these reads none.
+/// page per `read`, and, as we read its seq_file, each `read` starts again
+/// at the next line's place (its count from the top) in the list, so a lock
+/// released between two reads, on a line before that place, moves every
+/// later line up by one and the line at the seam is skipped, ours included.
+/// The file is read into one large buffer so a `read` takes a whole page
+/// (fewer seams than std's small first reads). Measured on vm-desk1, 3,000
+/// lookups of one held flock beside 320 churned ones: `fs::read_to_string`
+/// missed the holder 177 and 526 times (two runs), one large-buffer read 11,
+/// 15 and 24, the four reads none (one run).
 pub fn lock_holder_pids(lockfile: &Path) -> Vec<u32> {
     use std::os::unix::fs::MetadataExt;
     let Ok(meta) = fs::metadata(lockfile) else {
