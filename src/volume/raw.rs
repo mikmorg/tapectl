@@ -303,8 +303,13 @@ pub fn restore_raw_selected(
     for (i, entry) in entries.iter().enumerate() {
         let filename = format!("{:04}_{}.bin", entry.position, entry.type_label);
         let path = dest.join(&filename);
-        let out = BufWriter::new(File::create(&path)?);
-        let mut hashing = HashingWriter::new(out);
+        // DI-10 (#613): written under a temporary name beside the final one,
+        // and renamed only once the file is read whole and synced, so a read
+        // error never leaves a cut-short dump under a name that says it is
+        // the file.
+        let partial = dest.join(format!("{filename}.partial"));
+        let file = File::create(&partial)?;
+        let mut hashing = HashingWriter::new(BufWriter::new(&file));
 
         let read = if let Some(true_len) = entry.size_bytes {
             // Content files carry a known true length; trim block padding as
@@ -321,12 +326,14 @@ pub fn restore_raw_selected(
             store.read_file(entry.position as u32, &mut hashing)
         };
         if let Err(e) = read {
+            let read_bytes = hashing.bytes_written();
+            drop(hashing);
+            drop(file);
+            fs::remove_file(&partial)?;
             if !(r2 && store.eod_at_or_before(entry.position as u32)?) {
-                return Err(e);
+                return Err(not_kept(e, entry, read_bytes, &path));
             }
             // Not on the tape: no dump of it, and nothing read after it.
-            drop(hashing);
-            fs::remove_file(&path)?;
             end_of_data_at = Some(entry.position);
             not_on_tape.extend(
                 entries[i..]
@@ -336,8 +343,20 @@ pub fn restore_raw_selected(
             break;
         }
         let bytes_written = hashing.bytes_written();
-        hashing.flush()?;
         let actual_hash = hashing.finalize_hex();
+        let kept = hashing
+            .flush()
+            .map_err(TapectlError::from)
+            .and_then(|()| crate::staging::make_durable(&file, &partial))
+            .and_then(|()| fs::rename(&partial, &path).map_err(TapectlError::from))
+            .and_then(|()| crate::staging::make_durable(&file, &path));
+        drop(hashing);
+        drop(file);
+        if let Err(e) = kept {
+            let _ = fs::remove_file(&partial);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
 
         let verified = entry.sha256_encrypted.as_deref().map(|expected| {
             let ok = expected == actual_hash;
@@ -383,6 +402,28 @@ pub fn restore_raw_selected(
         not_on_tape,
         end_of_data_at,
     })
+}
+
+/// A read error part-way through a dumped file (DI-10, #613): the drive's
+/// words, then how much was read and that the cut-short dump was not kept.
+/// A tape I/O error stays one.
+fn not_kept(
+    e: TapectlError,
+    entry: &format::ParsedIndexEntry,
+    read_bytes: u64,
+    path: &Path,
+) -> TapectlError {
+    let what = format!(
+        "file {} ({}) failed after {read_bytes} bytes; the cut-short dump was not kept \
+         ({} was not written), and the files before it are dumped",
+        entry.position,
+        entry.type_label,
+        path.display()
+    );
+    match e {
+        TapectlError::TapeIo(m) => TapectlError::TapeIo(format!("{m}: {what}")),
+        other => TapectlError::Other(format!("{other}: {what}")),
+    }
 }
 
 /// Where a tape ended (#420; every Layout 3 tape may end early): `Some(K)`
@@ -693,6 +734,103 @@ pub(crate) mod tests {
         assert_eq!(slice_result.verified, Some(false));
         // Kept as forensic evidence, not deleted.
         assert!(slice_result.path.exists());
+    }
+
+    /// A store whose read of file `at` hands over `given` bytes and then
+    /// fails as a drive's read error does, with no END OF DATA evidence.
+    struct FailsPartWay {
+        inner: MemStore,
+        at: u32,
+        given: usize,
+    }
+
+    impl Store for FailsPartWay {
+        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
+            self.inner.capacity()
+        }
+        fn execute(&mut self, src: &mut dyn std::io::Read, len: u64, sync: bool) -> Result<u64> {
+            self.inner.execute(src, len, sync)
+        }
+        fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
+            if position != self.at {
+                return self.inner.read_file(position, sink);
+            }
+            let mut whole = Vec::new();
+            self.inner.read_file(position, &mut whole)?;
+            sink.write_all(&whole[..self.given])?;
+            Err(TapectlError::TapeIo(
+                "read: Input/output error (os error 5)".to_string(),
+            ))
+        }
+        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
+            self.inner.reposition_for_resume(file_index)
+        }
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// DI-10 (#613): a read error part-way through a file leaves nothing
+    /// under that file's name, and no cut-short file at all; the error keeps
+    /// the drive's words, says how much was read and that it was not kept.
+    /// The control: the same tape with no fault dumps every file under its
+    /// final name and leaves nothing else.
+    #[test]
+    fn a_read_error_part_way_through_a_file_keeps_no_cut_short_dump() {
+        let data = b"the data slice, long enough to be cut part-way. ".repeat(20);
+        let mut store = FailsPartWay {
+            inner: build_synthetic_tape("RAWCUT", &data),
+            at: 4,
+            given: 400,
+        };
+        let tmp = TempDir::new().unwrap();
+        let err = restore_raw(&mut store, tmp.path(), None)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            !tmp.path().join("0004_data_slice.bin").exists(),
+            "a cut-short dump was left under its final name"
+        );
+        assert_eq!(
+            names_in(tmp.path()),
+            [
+                "0000_id_thunk.bin",
+                "0001_system_guide.bin",
+                "0002_restore_sh.bin",
+                "0003_front_index.bin",
+            ],
+            "only the files read whole are left"
+        );
+        assert!(err.contains("Input/output error"), "{err}");
+        assert!(err.contains("after 400 bytes"), "{err}");
+        assert!(err.contains("not kept"), "{err}");
+
+        let mut whole = build_synthetic_tape("RAWCUT", &data);
+        let tmp = TempDir::new().unwrap();
+        let report = restore_raw(&mut whole, tmp.path(), None).unwrap();
+        assert!(report.all_verified());
+        assert_eq!(
+            fs::read(tmp.path().join("0004_data_slice.bin")).unwrap(),
+            data
+        );
+        assert_eq!(
+            names_in(tmp.path()),
+            [
+                "0000_id_thunk.bin",
+                "0001_system_guide.bin",
+                "0002_restore_sh.bin",
+                "0003_front_index.bin",
+                "0004_data_slice.bin",
+                "0005_seal_marker.bin",
+            ]
+        );
     }
 
     /// ADR-0012 amendment item 15: a tape whose File 0 requires a feature
