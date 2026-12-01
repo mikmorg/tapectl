@@ -6995,42 +6995,40 @@ impl DamagedFrontIndex {
     }
 }
 
-/// The Layout a verify walks when File 3 is damaged (`volume-format-v3.md`
-/// §6 steps 1 and 2; DI-5, #613): File 3 at the true length its first read
-/// gave, and the seal at its planned position, so the chain walk reads the
-/// seal and hashes File 3 against the seal's `front_index_sha256` before it
-/// parses it. A File 3 that does not match is `front_index_diverges_from_seal`,
-/// the quarantine the walk makes of it wherever it meets it; one that
-/// matches and still does not parse is `front_index_unreadable`.
-///
-/// The planned position (§1.2 rule 6) is File 0's `[layout] seal_marker`
-/// (File 0 read again: only a damaged File 3 costs that read), else the file
-/// after the catalog's `ended_after`; the walk reads the seal at
-/// `ended_after + 1` when the catalog records one. `None`, and no seal read,
-/// when File 3 did not read (no true length is known, and a later read
-/// hashed at a guessed length could make a quarantine of a transient error)
-/// or when no source plans a seal: File 3 is then not judged against the
-/// seal, and the first read's finding is the verdict.
-fn damaged_front_index(
-    store: &mut dyn Store,
-    label: &str,
-    block_size: u64,
-    ended_after: Option<u32>,
-    damaged: &DamagedFrontIndex,
-) -> Option<Layout> {
-    warn!(
-        label,
-        "{}: verify reads the seal and judges File 3 by the hash the seal binds \
-         (volume-format-v3.md §6)",
-        damaged.why
-    );
-    let true_len = damaged.true_len?;
-    let pointer = crate::store::read_small_bytes(store, 0, "ID thunk")
+/// Where the seal is planned when File 3 is damaged (`volume-format-v3.md`
+/// §1.2 rule 6; DI-5, #613): File 0's `[layout] seal_marker` (File 0 read
+/// again: only a damaged File 3 costs that read), else the file after the
+/// catalog's `ended_after`. `None` when neither says.
+fn planned_seal_of_damaged(store: &mut dyn Store, ended_after: Option<u32>) -> Option<u32> {
+    crate::store::read_small_bytes(store, 0, "ID thunk")
         .ok()
         .and_then(|raw| format::parse_id_thunk_layout_pointers(&String::from_utf8_lossy(&raw)).ok())
         .and_then(|p| u32::try_from(p.seal_marker).ok())
-        .filter(|&p| p > 3 && ended_after.is_none_or(|k| k < p));
-    let Some(planned) = pointer.or_else(|| ended_after.map(|k| k + 1)) else {
+        .filter(|&p| p > 3 && ended_after.is_none_or(|k| k < p))
+        .or_else(|| ended_after.map(|k| k + 1))
+}
+
+/// The Layout a verify walks when File 3 is damaged (`volume-format-v3.md`
+/// §6 steps 1 and 2; DI-5, #613): File 3 at the true length its first read
+/// gave, and the seal at its `planned` position
+/// ([`planned_seal_of_damaged`]), so the chain walk reads the seal and
+/// hashes File 3 against the seal's `front_index_sha256` before it parses
+/// it. A File 3 that does not match is `front_index_diverges_from_seal`, the
+/// quarantine the walk makes of it wherever it meets it; one that matches
+/// and still does not parse is `front_index_unreadable`.
+///
+/// `None` when File 3 did not read (no true length is known, and a later
+/// read hashed at a guessed length could make a quarantine of a transient
+/// error) or when no seal is planned: File 3 is then not judged against the
+/// seal, and the first read's finding is the verdict.
+fn damaged_front_index(
+    label: &str,
+    block_size: u64,
+    damaged: &DamagedFrontIndex,
+    planned: Option<u32>,
+) -> Option<Layout> {
+    let true_len = damaged.true_len?;
+    let Some(planned) = planned else {
         warn!(
             label,
             "no seal position is known (File 0 states none, and the catalog records no \
@@ -7062,6 +7060,21 @@ fn damaged_front_index(
             entry(planned, ZoneKind::SealMarker, None),
         ],
     })
+}
+
+/// Whether the seal at `position` (§1.2 rule 6: there, or the last file
+/// when the medium ends before it) reads and names volume `label`: the
+/// third way a verify's contact identifies its tape (#613, #164). The seal
+/// carries the label only. A seal that states what this tapectl does not
+/// know still names its volume; the walk judges the rest of it.
+fn seal_names(store: &mut dyn Store, position: u32, label: &str) -> bool {
+    match crate::store::locate_seal(store, position) {
+        crate::store::SealLocation::File { bytes, .. } => {
+            format::parse_seal_marker(&String::from_utf8_lossy(&bytes))
+                .is_ok_and(|seal| seal.volume == label)
+        }
+        _ => false,
+    }
 }
 
 /// The bytes a full readback of `layout`'s tape reads, block-padded: the
@@ -7517,10 +7530,28 @@ fn verify_contacted(
     // an unknown feature is the chain walk's own finding (`SealUnreadable`)
     // and stays so.
     let phase = progress::phase("identify", None);
-    let medium = binding::MediumFacts::new(
-        site.medium_serial().map(str::to_string),
-        binding::read_file0_facts(store).readable()?,
+    let file0 = binding::read_file0_facts(store).readable()?;
+    // #613 (#164's rule, after DI-2 and DI-5): a verify records a session,
+    // and so a failed one or a quarantine, only against a tape this contact
+    // positively identified as this volume: (a) File 0's uuid is the
+    // catalog's for it, or (b) the drive's chip serial is the one the
+    // catalog records for its bound cartridge, or (c) the seal reads and
+    // names this label (asked below, only when (a) and (b) do not hold).
+    // Taken before corroboration, which may teach a serial-less row the
+    // medium's serial: a serial learnt now identifies nothing.
+    let claim = binding::claim_for_volume(conn, volume_id, label)?;
+    let by_uuid = matches!(
+        (&file0.uuid, &claim.volume_uuid),
+        (Some(tape), Some(catalog)) if tape == catalog
     );
+    let by_serial = matches!(
+        (
+            site.medium_serial(),
+            claim.bound.as_ref().and_then(|b| b.serial_number.as_deref()),
+        ),
+        (Some(medium), Some(recorded)) if medium == recorded
+    );
+    let medium = binding::MediumFacts::new(site.medium_serial().map(str::to_string), file0);
     binding::corroborate_volume(conn, volume_id, label, &medium)?;
 
     // Read File 3 (front index) raw; its true (pre-padding) length is
@@ -7604,13 +7635,51 @@ fn verify_contacted(
     // one, what its first read found. That Layout is then
     // [`damaged_front_index`]'s (File 3 and the seal), or none when File 3
     // cannot be judged against the seal at all.
-    let (layout, damaged) = match front {
-        Ok(layout) => (Some(layout), None),
-        Err(d) => (
-            damaged_front_index(store, label, block_size as u64, ended_after, &d),
-            Some(d.finding()),
-        ),
+    let (layout, damaged, damaged_planned) = match front {
+        Ok(layout) => (Some(layout), None, None),
+        Err(d) => {
+            warn!(
+                label,
+                "{}: verify reads the seal and judges File 3 by the hash the seal binds \
+                 (volume-format-v3.md §6)",
+                d.why
+            );
+            let planned = planned_seal_of_damaged(store, ended_after);
+            (
+                damaged_front_index(label, block_size as u64, &d, planned),
+                Some(d),
+                planned,
+            )
+        }
     };
+    // #613: (c), the seal, asked only of a tape neither File 0's uuid nor the
+    // chip serial identified. Its position is where the walk reads it: the
+    // file after `ended_after`, else the planned one (File 3's, or File 0's
+    // when File 3 is damaged). A tape nothing identified records nothing:
+    // an `Err`, as before the session row exists, exit 3.
+    if !(by_uuid || by_serial) {
+        let seal_at = ended_after.map(|k| k + 1).or(damaged_planned).or_else(|| {
+            layout.as_ref().and_then(|l| {
+                l.entries
+                    .iter()
+                    .find(|e| matches!(e.kind, ZoneKind::SealMarker))
+                    .and_then(|e| u32::try_from(e.position).ok())
+            })
+        });
+        if !seal_at.is_some_and(|p| seal_names(store, p, label)) {
+            let found = damaged
+                .as_ref()
+                .map(|d| format!("{}. ", d.why))
+                .unwrap_or_default();
+            return Err(TapectlError::Other(format!(
+                "{found}volume \"{label}\": nothing on the tape showed it to be volume \
+                 \"{label}\" (File 0 gave no uuid the catalog has for it, the drive reported \
+                 no serial the catalog records for its cartridge, and no seal read that names \
+                 it), so nothing is recorded against it"
+            )));
+        }
+    }
+    let damaged = damaged.map(|d| d.finding());
     // Issue #386: the readback is the phase that takes hours; a quick
     // verify reads no content file, so only a full one has a byte total —
     // on a short tape, of the files the walk reads (#420). This Layout is
@@ -21027,6 +21096,137 @@ mod tests {
                 "never evidence of a bad medium"
             );
             assert_eq!(count(&conn, "verification_sessions"), 1);
+        }
+
+        /// How File 0 fails to identify the tape in the tests below.
+        #[derive(Debug, Clone, Copy)]
+        enum File0Fails {
+            /// It reads, and does not parse (DI-2's damaged File 0).
+            Damaged,
+            /// Its read fails.
+            Unreadable,
+        }
+
+        const DAMAGED_FILE0: &str = "\nrequires = []\n!! damaged !!\n";
+
+        fn fail_file0(fake: &FakeTape, how: File0Fails) {
+            match how {
+                File0Fails::Damaged => {
+                    let old = fake.state().files[0].clone();
+                    fake.state().files[0] = rewrite_file0(&old, STATED, DAMAGED_FILE0);
+                }
+                File0Fails::Unreadable => fake.state().unreadable.push(0),
+            }
+        }
+
+        /// What any verify left in the catalog, for every volume: sessions,
+        /// result rows, and quarantined volumes.
+        fn recorded(conn: &Connection) -> (i64, i64, i64) {
+            (
+                count(conn, "verification_sessions"),
+                count(conn, "verification_results"),
+                conn.query_row(
+                    "SELECT COUNT(*) FROM volumes WHERE observed_condition = 'quarantined'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            )
+        }
+
+        /// #164 with File 0 unable to say which volume this is (#613, after
+        /// DI-2): verify `L6-B` with the tape of another volume, `L6-A`, in
+        /// the drive, its File 0 damaged or unreadable, and no chip serial.
+        /// Nothing on the tape shows it to be `L6-B` (its seal names `L6-A`),
+        /// so the verify ends in an `Err` and records NOTHING against either
+        /// volume: no session, no result, no quarantine.
+        #[test]
+        fn a_verify_of_another_volumes_tape_whose_file0_fails_records_nothing() {
+            const OTHER_UUID: &str = "99999999-8888-7777-6666-555555555555";
+            for how in [File0Fails::Damaged, File0Fails::Unreadable] {
+                for tier in [Tier::Integrity, Tier::Navigable] {
+                    let (conn, b, _own) = loaded_fixture("L6-B");
+                    // The innocent volume whose tape is actually loaded.
+                    conn.execute(
+                        "INSERT INTO volumes (label, uuid, backend_type, backend_name, media_type,
+                                              capacity_bytes, status)
+                         VALUES ('L6-A', ?1, 'lto', 'lto0', 'LTO-6', 2500000000000, 'active')",
+                        params![OTHER_UUID],
+                    )
+                    .unwrap();
+                    let good = b"intact slice bytes, repeated a few times. ".repeat(4);
+                    let mem = mem_store_v2_tape_identified("L6-A", OTHER_UUID, None, &good, &good);
+                    let fake = FakeTape::with_files(mem.files.clone(), 4096);
+                    fail_file0(&fake, how);
+                    let mut store = fake_store(&fake);
+                    let err = volume_verify_with_store(
+                        &conn,
+                        &mut store,
+                        "L6-B",
+                        b,
+                        4096,
+                        tier,
+                        site(Operation::VolumeVerify),
+                    )
+                    .expect_err("nothing showed the tape to be L6-B")
+                    .to_string();
+                    assert!(
+                        err.contains("nothing on the tape showed it to be volume \"L6-B\""),
+                        "{how:?} {tier:?}: {err}"
+                    );
+                    assert_eq!(recorded(&conn), (0, 0, 0), "{how:?} {tier:?}: recorded");
+                }
+            }
+        }
+
+        /// The seal's half of the rule: on this volume's own tape with File 0
+        /// damaged or unreadable and no chip serial, a seal whose `volume`
+        /// names ANOTHER label does not identify it, and nothing is recorded.
+        /// The positive control: the same tape with the seal naming `L6-B`
+        /// is identified by it, and the verify records its session.
+        #[test]
+        fn a_seal_that_names_another_label_does_not_identify_the_tape() {
+            for how in [File0Fails::Damaged, File0Fails::Unreadable] {
+                let (conn, b, fake) = loaded_fixture("L6-B");
+                fail_file0(&fake, how);
+                let seal_position = fake.state().files.len() - 1;
+                let old = fake.state().files[seal_position].clone();
+                fake.state().files[seal_position] =
+                    rewrite_file0(&old, "volume = \"L6-B\"", "volume = \"L6-A\"");
+                let mut store = fake_store(&fake);
+                let err = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "L6-B",
+                    b,
+                    4096,
+                    Tier::Navigable,
+                    site(Operation::VolumeVerify),
+                )
+                .expect_err("a seal naming L6-A does not identify L6-B")
+                .to_string();
+                assert!(
+                    err.contains("nothing on the tape showed it to be volume \"L6-B\""),
+                    "{how:?}: {err}"
+                );
+                assert_eq!(recorded(&conn), (0, 0, 0), "{how:?}");
+
+                let (conn, b, fake) = loaded_fixture("L6-B");
+                fail_file0(&fake, how);
+                let mut store = fake_store(&fake);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "L6-B",
+                    b,
+                    4096,
+                    Tier::Navigable,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_or_else(|e| panic!("{how:?}: the seal names L6-B: {e}"));
+                assert_eq!(report.failed, 0, "{how:?}: {:?}", report.mismatches);
+                assert_eq!(count(&conn, "verification_sessions"), 1, "{how:?}");
+            }
         }
 
         /// The state verify left: the session's outcome and the volume's
