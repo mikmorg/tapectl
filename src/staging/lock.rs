@@ -540,6 +540,150 @@ pub fn live_volume_sessions(conn: &Connection) -> Vec<i64> {
     ids
 }
 
+// ── Every session lock, for `db import` (A-3; ADR-0012 items 316 and 326) ──
+
+/// The session locks of one catalog, held: what `db import` takes, without
+/// waiting, before it replaces the catalog and keeps until the new one is in
+/// place ([`take_every_session_lock`]). Unlocks on drop.
+#[allow(dead_code)]
+pub struct SessionLocks(Vec<Flock<File>>);
+
+/// A session lock [`take_every_session_lock`] could not take: what it is,
+/// its lockfile, and who holds it where the kernel says (` (held by pid N:
+/// `tapectl volume write L6-0001`)`, or empty).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldLock {
+    pub what: String,
+    pub path: PathBuf,
+    pub holders: String,
+}
+
+/// Take every lock a session on the catalog at `db_file` holds, each
+/// exclusive and without waiting, and hold them all; or, at the first one
+/// another open file description holds, let go of those taken and say which
+/// (`Ok(Err(..))`). No single lock covers every session, so it is all of:
+///
+/// - the staging admission lock ([`admission_lock_path`]): every new `stage
+///   create` passes it before it records its stage set;
+/// - every drive lock (`drive-*.lock`): every command in contact with a
+///   drive holds its drive's ([`hold_drive_for_contact`]);
+/// - the session lock of each volume in `volumes` (the catalog's, by id and
+///   label; the lockfile made if it is not there yet, so a session that
+///   starts on one meanwhile is refused), and of every `volume-*.lock`
+///   already there;
+/// - every stage set's staging lock already there (`stage-<id>.lock`). A
+///   stage set's lock is taken only by the `stage create` that inserted it,
+///   after the admission lock, so one whose lockfile is not there is held by
+///   nobody and cannot be while the admission lock is held here.
+///
+/// A lockfile that cannot be opened is an `Err`: nothing is known of it, and
+/// the caller refuses. Not through [`try_hold_drive`]'s registry, which keeps
+/// a drive's lock until the process exits.
+pub fn take_every_session_lock(
+    db_file: &Path,
+    volumes: &[(i64, String)],
+) -> Result<std::result::Result<SessionLocks, HeldLock>> {
+    let locks_dir = db_file
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("locks");
+    let mut wanted: Vec<(String, PathBuf)> = vec![(
+        "the staging admission lock".to_string(),
+        admission_lock_path(db_file),
+    )];
+    for (name, path) in lockfiles_in(&locks_dir) {
+        if let Some(node) = name.strip_prefix("drive-").and_then(|n| n.strip_suffix(".lock")) {
+            wanted.push((format!("the drive lock of {node}"), path));
+        }
+    }
+    for (id, label) in volumes {
+        wanted.push((
+            format!("volume \"{label}\"'s session lock"),
+            volume_lock_path(db_file, *id),
+        ));
+    }
+    for (name, path) in lockfiles_in(&locks_dir) {
+        let id = |prefix: &str| {
+            name.strip_prefix(prefix)?
+                .strip_suffix(".lock")?
+                .parse::<i64>()
+                .ok()
+        };
+        if let Some(id) = id("volume-") {
+            wanted.push((format!("the session lock of volume id {id}"), path));
+        } else if let Some(id) = id("stage-") {
+            wanted.push((format!("stage set {id}'s staging lock"), path));
+        }
+    }
+
+    let mut held = Vec::new();
+    let mut taken: Vec<PathBuf> = Vec::new();
+    for (what, path) in wanted {
+        if taken.contains(&path) {
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| {
+                TapectlError::Other(format!("could not open the lockfile {}: {e}", path.display()))
+            })?;
+        match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(flock) => {
+                held.push(flock);
+                taken.push(path);
+            }
+            Err(_) => {
+                let holders = holders_of(&path);
+                return Ok(Err(HeldLock {
+                    what,
+                    path,
+                    holders,
+                }));
+            }
+        }
+    }
+    Ok(Ok(SessionLocks(held)))
+}
+
+/// `(file name, path)` of every entry of `dir`, sorted by name; none when
+/// `dir` cannot be read (it is made when a lock is first taken).
+fn lockfiles_in(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| {
+            let e = e.ok()?;
+            Some((e.file_name().into_string().ok()?, e.path()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// ` (held by pid N: `cmd`)` for the holders of `lockfile`, as
+/// [`volume_holders`] says it; empty when the kernel does not say.
+fn holders_of(lockfile: &Path) -> String {
+    let pids = lock_holder_pids(lockfile);
+    if pids.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = pids
+        .iter()
+        .map(|pid| match process_command_line(*pid) {
+            Some(cmd) => format!("pid {pid}: `{cmd}`"),
+            None => format!("pid {pid}"),
+        })
+        .collect();
+    format!(" (held by {})", named.join("; "))
+}
+
 /// The pids of the processes holding an `flock` on `lockfile`, from the
 /// kernel's `/proc/locks`. An `flock` has no owner API, so this is the only
 /// way to put a pid to "held"; it is best-effort and says so by returning

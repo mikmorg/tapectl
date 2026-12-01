@@ -1104,6 +1104,10 @@ tapectl audit
   replaces is kept beside it as `tapectl-replaced-<UTC stamp>.db`, and the
   output names it; delete it once the imported catalog has proved itself.
   It asks before it replaces anything. `-y` answers for you.
+- `db import` refuses while any tapectl command is running against the
+  catalog (a write, a verify, a stage, anything in contact with a drive),
+  naming the lock it found held and the process holding it, and changes
+  nothing: run it again once that command has finished.
 - `db import` copies the backup as it is and checks no foreign keys, which is
   why `db fsck` follows. If `db fsck` reports that the integrity check fails,
   `db fsck --repair` refuses and deletes nothing: import an older backup

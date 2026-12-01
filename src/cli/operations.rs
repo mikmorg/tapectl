@@ -4588,6 +4588,14 @@ fn db_import_stepping(
         return Ok(());
     }
 
+    // A-3 (#613; ADR-0012 items 316 and 326): a session running against the
+    // catalog would go on committing to the file this replaces, and what it
+    // records would be in neither the new catalog nor the kept copy. So the
+    // locks every session holds are taken here, without waiting, before
+    // anything is asked or kept, and held until the new catalog is in place:
+    // a probe alone would let a session start between it and the rename.
+    let _session_locks = take_the_session_locks(live)?;
+
     let action = format!("import \"{import_path}\" over the live database");
     let facts = vec![
         format!(
@@ -4671,12 +4679,65 @@ fn db_import_stepping(
             "kept": live_exists.then_some(&kept_display),
         }));
     } else {
-        println!("database imported from {import_path}");
-        if live_exists {
-            println!("the catalog it replaced is kept at {kept_display}");
+        for line in
+            db_import_closing_lines(import_path, live_exists.then_some(kept_display.as_str()))
+        {
+            println!("{line}");
         }
     }
     Ok(())
+}
+
+/// Take every session lock of the catalog at `live` for `db import`
+/// ([`crate::staging::lock::take_every_session_lock`]): the volumes are the
+/// ones the live catalog names, read when it opens read-only, and otherwise
+/// none (it may be missing or damaged, the states it is replaced in; the
+/// lockfiles already there are taken either way). One held refuses, naming
+/// it and its holder, before anything is asked, kept or replaced.
+fn take_the_session_locks(live: &Path) -> Result<crate::staging::lock::SessionLocks> {
+    let volumes: Vec<(i64, String)> = if live.is_file() {
+        crate::db::with_read_only(live, |conn| {
+            let mut stmt = conn.prepare("SELECT id, label FROM volumes ORDER BY id")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    match crate::staging::lock::take_every_session_lock(live, &volumes)? {
+        Ok(locks) => Ok(locks),
+        Err(held) => Err(TapectlError::Other(format!(
+            "db import refused: {} ({}) is held{}. A tapectl command is running against this \
+             catalog right now, and it would go on recording into the catalog this import \
+             replaces: what it records would be in neither the new catalog nor the kept copy. \
+             Nothing was changed. Run `db import` again once that command has finished; if it \
+             was killed, the kernel has already let its lock go.",
+            held.what,
+            held.path.display(),
+            held.holders
+        ))),
+    }
+}
+
+/// What `db import` says when it has put `import_path` in the catalog's
+/// place, `kept` naming where the catalog it replaced is kept, and (ADR-0012
+/// item 316) how a tape written after the backup comes back.
+fn db_import_closing_lines(import_path: &str, kept: Option<&str>) -> Vec<String> {
+    let mut lines = vec![format!("database imported from {import_path}")];
+    if let Some(kept) = kept {
+        lines.push(format!("the catalog it replaced is kept at {kept}"));
+    }
+    // ADR-0012 item 316: a tape written after the backup was made is this
+    // catalog's own, and the catalog now does not hold it.
+    lines.push(
+        "a tape written after this backup was made is not in it: for each, `tapectl catalog \
+         rebuild --from-volume --device <DEVICE> --key <KEY>` puts its volume back from the tape"
+            .to_string(),
+    );
+    lines
 }
 
 /// SQLite's online backup of `src` into `dst` in ONE step (issue #377).
@@ -11558,6 +11619,232 @@ mod tests {
                 marker_tenant_name(&dest_paths),
                 "dest-original",
                 "a rejected import must not touch the destination"
+            );
+        }
+    }
+
+    /// A-3 (#613; ADR-0012 items 316 and 326): `db import` takes and holds
+    /// the locks a session holds (the staging admission lock, every drive
+    /// lock, the session lock of every volume and the staging lock of every
+    /// stage set) across the replace, and refuses, changing nothing, while
+    /// any of them is held. A held lock here is a second open file
+    /// description's `flock`, which conflicts with the import's even inside
+    /// one process, as a second process's would.
+    mod db_import_locks {
+        use super::*;
+        use crate::staging::lock;
+        use nix::fcntl::{Flock, FlockArg};
+
+        const LABEL: &str = "L6-LIVE";
+
+        /// A home whose catalog names one volume, `LABEL`, and one tenant
+        /// `marker`; returns its volume id too.
+        fn home(marker: &str) -> (TempDir, TapectlPaths, i64) {
+            let tmp = TempDir::new().unwrap();
+            let paths = TapectlPaths::new(tmp.path().to_path_buf());
+            paths.ensure_dirs().unwrap();
+            let conn = crate::db::open(&paths.db_file).unwrap();
+            conn.execute(
+                "INSERT INTO tenants (name, is_operator, status) VALUES (?1, 0, 'active')",
+                params![marker],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                      capacity_bytes, status)
+                 VALUES (?1, 'lto', 'lto0', 'LTO-6', 2500000000000, 'initialized')",
+                params![LABEL],
+            )
+            .unwrap();
+            let volume_id = conn.last_insert_rowid();
+            drop(conn);
+            (tmp, paths, volume_id)
+        }
+
+        fn marker(paths: &TapectlPaths) -> String {
+            let conn = rusqlite::Connection::open_with_flags(
+                &paths.db_file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            conn.query_row("SELECT name FROM tenants LIMIT 1", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        fn kept_copies(paths: &TapectlPaths) -> Vec<String> {
+            fs::read_dir(&paths.home)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("tapectl-replaced-") || n.contains(".import-"))
+                .collect()
+        }
+
+        /// An exclusive `flock` on `path` (created) through a file
+        /// description of its own: a session's hold, as another process has it.
+        fn hold(path: &Path) -> Flock<fs::File> {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let f = fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+                .unwrap();
+            Flock::lock(f, FlockArg::LockExclusiveNonblock).unwrap()
+        }
+
+        /// Whether `path`'s lock can be taken now (and is let go at once).
+        fn free(path: &Path) -> bool {
+            let f = fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+                .unwrap();
+            Flock::lock(f, FlockArg::LockExclusiveNonblock).is_ok()
+        }
+
+        fn import(dest: &TapectlPaths, src: &TapectlPaths) -> Result<()> {
+            db_import(dest, src.db_file.to_str().unwrap(), true, false, false)
+        }
+
+        /// The refusal: names the lock and this process as its holder, says
+        /// nothing changed; the live catalog is as it was and no kept copy
+        /// was made.
+        fn assert_refused(err: TapectlError, dest: &TapectlPaths, names: &str) {
+            let text = err.to_string();
+            assert!(text.contains("db import refused"), "{text}");
+            assert!(text.contains(names), "names the lock: {text}");
+            assert!(
+                text.contains(&format!("pid {}", std::process::id())),
+                "names the holder: {text}"
+            );
+            assert!(text.contains("Nothing was changed"), "{text}");
+            assert_eq!(marker(dest), "dest-original", "the catalog is unchanged");
+            assert!(kept_copies(dest).is_empty(), "{:?}", kept_copies(dest));
+        }
+
+        /// A `volume write` holds its volume's session lock for the whole
+        /// session: the import is refused.
+        #[test]
+        fn a_held_volume_lock_refuses_and_changes_nothing() {
+            let (_d, dest, volume_id) = home("dest-original");
+            let (_s, src, _) = home("source-marker");
+            let holder = crate::db::open(&dest.db_file).unwrap();
+            let held = lock::acquire_volume(&holder, volume_id, LABEL).unwrap();
+            let err = import(&dest, &src).expect_err("a live session refuses the import");
+            assert_refused(err, &dest, LABEL);
+            drop(held);
+            drop(holder);
+            import(&dest, &src).expect("the lock let go, the import runs");
+            assert_eq!(marker(&dest), "source-marker");
+        }
+
+        /// A `stage create` passes the admission lock: held, the import is
+        /// refused.
+        #[test]
+        fn a_held_admission_lock_refuses_and_changes_nothing() {
+            let (_d, dest, _) = home("dest-original");
+            let (_s, src, _) = home("source-marker");
+            let held = hold(&lock::admission_lock_path(&dest.db_file));
+            let err = import(&dest, &src).expect_err("a stage being admitted refuses it");
+            assert_refused(err, &dest, "admission");
+            drop(held);
+            import(&dest, &src).expect("the lock let go, the import runs");
+        }
+
+        /// Every tape session holds its drive's lock: held, the import is
+        /// refused.
+        #[test]
+        fn a_held_drive_lock_refuses_and_changes_nothing() {
+            let (_d, dest, _) = home("dest-original");
+            let (_s, src, _) = home("source-marker");
+            let held = hold(&lock::drive_lock_path(&dest.db_file, "/dev/nst7"));
+            let err = import(&dest, &src).expect_err("a tape session refuses it");
+            assert_refused(err, &dest, "drive-nst7.lock");
+            drop(held);
+            import(&dest, &src).expect("the lock let go, the import runs");
+        }
+
+        /// A `stage create` holds its stage set's lock while it stages.
+        #[test]
+        fn a_held_stage_lock_refuses_and_changes_nothing() {
+            let (_d, dest, _) = home("dest-original");
+            let (_s, src, _) = home("source-marker");
+            let held = lock::acquire(&dest.db_file, 41).unwrap();
+            let err = import(&dest, &src).expect_err("a stage in progress refuses it");
+            assert_refused(err, &dest, "stage set 41");
+            drop(held);
+            import(&dest, &src).expect("the lock let go, the import runs");
+        }
+
+        /// The control: every kind of lockfile is there and none is held;
+        /// the import runs.
+        #[test]
+        fn lockfiles_nobody_holds_do_not_refuse() {
+            let (_d, dest, volume_id) = home("dest-original");
+            let (_s, src, _) = home("source-marker");
+            drop(hold(&lock::admission_lock_path(&dest.db_file)));
+            drop(hold(&lock::drive_lock_path(&dest.db_file, "/dev/nst7")));
+            drop(hold(&lock::volume_lock_path(&dest.db_file, volume_id)));
+            drop(lock::acquire(&dest.db_file, 41).unwrap());
+            import(&dest, &src).expect("no live session, no refusal");
+            assert_eq!(marker(&dest), "source-marker");
+            assert_eq!(kept_copies(&dest).len(), 1);
+        }
+
+        /// The locks are held across the replace: at the seam between the
+        /// kept copy and the rename, a second take of each fails; once the
+        /// import is done, each is free again.
+        #[test]
+        fn the_locks_are_held_across_the_replace() {
+            let (_d, dest, volume_id) = home("dest-original");
+            let (_s, src, _) = home("source-marker");
+            let drive = lock::drive_lock_path(&dest.db_file, "/dev/nst7");
+            drop(hold(&drive));
+            drop(lock::acquire(&dest.db_file, 41).unwrap());
+            let paths = [
+                lock::admission_lock_path(&dest.db_file),
+                drive,
+                lock::volume_lock_path(&dest.db_file, volume_id),
+                lock::lock_path(&dest.db_file, 41),
+            ];
+            let mut seen = Vec::new();
+            db_import_stepping(
+                &dest,
+                src.db_file.to_str().unwrap(),
+                true,
+                false,
+                false,
+                &mut || {
+                    seen = paths.iter().map(|p| free(p)).collect();
+                    Ok(())
+                },
+            )
+            .expect("imported");
+            assert_eq!(seen, [false; 4], "held at the seam: {paths:?}");
+            assert_eq!(marker(&dest), "source-marker");
+            for p in &paths {
+                assert!(free(p), "let go after the import: {}", p.display());
+            }
+        }
+
+        /// Item 316: `db import`'s closing lines name `catalog rebuild
+        /// --from-volume`, for the tapes written after the imported backup.
+        #[test]
+        fn the_closing_lines_name_catalog_rebuild_for_later_tapes() {
+            let lines = db_import_closing_lines("old.db", Some("/h/tapectl-replaced-x.db"));
+            let text = lines.join("\n");
+            assert!(text.contains("database imported from old.db"), "{text}");
+            assert!(text.contains("/h/tapectl-replaced-x.db"), "{text}");
+            assert!(
+                text.contains("tapectl catalog rebuild --from-volume --device"),
+                "{text}"
+            );
+            assert!(text.contains("written after"), "{text}");
+            let lines = db_import_closing_lines("old.db", None);
+            assert!(
+                lines.join("\n").contains("catalog rebuild --from-volume"),
+                "{lines:?}"
             );
         }
     }
