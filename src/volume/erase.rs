@@ -312,7 +312,7 @@ impl EraseReport {
         )
     }
 
-    /// Whether the tape is a tapectl volume this catalog does not hold
+    /// Whether the tape holds a volume tapectl wrote that this catalog does not hold
     /// (ADR-0012 item 316): it is named (File 0's label, or its seal's), and
     /// no volume of the catalog was found by File 0's uuid or by its seal's
     /// label, where there is a uuid or a seal to find it by. Not "another
