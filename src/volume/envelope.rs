@@ -330,8 +330,7 @@ fn unpack_envelope(
                 // small next to a slice but is still a whole SQLite file,
                 // and rusqlite wants a path anyway.
                 let path = scratch.join(format!("{:04}_catalog.db", entry.position));
-                let mut out = BufWriter::new(File::create(&path).map_err(TapectlError::from)?);
-                std::io::copy(&mut member, &mut out).map_err(TapectlError::from)?;
+                extract_member_to(&mut member, &path)?;
                 catalog_db = Some(path);
             }
             // The cross-volume index's unit map (§1.5), operator envelope
@@ -339,9 +338,7 @@ fn unpack_envelope(
             // lacks. Streamed to disk like `catalog.db`.
             crate::volume::index::UNITS_MEMBER if from_operator => {
                 let path = scratch.join(format!("{:04}_index_units.tsv", entry.position));
-                let mut out = BufWriter::new(File::create(&path).map_err(TapectlError::from)?);
-                std::io::copy(&mut member, &mut out).map_err(TapectlError::from)?;
-                out.flush().map_err(TapectlError::from)?;
+                extract_member_to(&mut member, &path)?;
                 index_units = Some(path);
             }
             // A staging's file table or id map (§1.6), tenant envelope only:
@@ -353,9 +350,7 @@ fn unpack_envelope(
                     let dir = scratch.join(format!("{:04}_tables", entry.position));
                     fs::create_dir_all(&dir).map_err(TapectlError::from)?;
                     let path = dir.join(file_name);
-                    let mut out = BufWriter::new(File::create(&path).map_err(TapectlError::from)?);
-                    std::io::copy(&mut member, &mut out).map_err(TapectlError::from)?;
-                    out.flush().map_err(TapectlError::from)?;
+                    extract_member_to(&mut member, &path)?;
                     tables.push(ExtractedTable {
                         member: other.to_string(),
                         path,
@@ -385,6 +380,44 @@ fn unpack_envelope(
         tables,
         index_units,
     })
+}
+
+/// Extract one envelope member to `path` under the scratch directory (DI-13,
+/// #613): every write checked, flushed, then synced, so a disk that fills
+/// is an error naming the file before anything opens it, never a cut-short
+/// `catalog.db` read as a whole one.
+fn extract_member_to(member: &mut dyn Read, path: &Path) -> Result<()> {
+    let out = File::create(path).map_err(TapectlError::from)?;
+    let out = extract_member(member, out, path)?;
+    out.sync_all().map_err(|e| scratch_write_error(path, e))
+}
+
+/// [`extract_member_to`]'s copy, apart so a test can hand it a disk that
+/// fills: every byte read from the member written and flushed, or an error
+/// naming the file. A read error is the envelope's, reported as before.
+fn extract_member<W: Write>(member: &mut dyn Read, out: W, path: &Path) -> Result<W> {
+    let mut out = BufWriter::new(out);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match member.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(TapectlError::from(e)),
+        };
+        out.write_all(&buf[..n])
+            .map_err(|e| scratch_write_error(path, e))?;
+    }
+    out.into_inner()
+        .map_err(|e| scratch_write_error(path, e.into_error()))
+}
+
+fn scratch_write_error(path: &Path, e: std::io::Error) -> TapectlError {
+    TapectlError::Other(format!(
+        "cannot write {} on the scratch directory's disk (not the tape): {e}; the \
+         envelope's member is cut short there and was not used",
+        path.display()
+    ))
 }
 
 #[cfg(test)]
@@ -537,6 +570,57 @@ mod tests {
             size_bytes: Some(ct.len() as u64),
             sha256_encrypted: Some(format!("{:x}", sha2::Sha256::digest(&ct))),
         }
+    }
+
+    /// A scratch writer with room for `room` bytes, then a full disk.
+    struct Room {
+        room: usize,
+    }
+
+    impl Write for Room {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.room == 0 {
+                return Err(std::io::Error::from_raw_os_error(28));
+            }
+            let n = buf.len().min(self.room);
+            self.room -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// DI-13 (#613): a member extracted to scratch onto a disk that fills is
+    /// an error naming the file and the scratch disk, never a cut-short file
+    /// handed on as whole. The member is smaller than a `BufWriter`'s buffer,
+    /// so nothing reaches the disk until the flush, which must be checked;
+    /// a member that fits is the control.
+    #[test]
+    fn a_member_extracted_onto_a_full_scratch_disk_is_an_error_naming_the_file() {
+        let path = Path::new("/scratch-dir/0004_catalog.db");
+        // A plain reader, as a tar member is: a byte slice would take
+        // `io::copy`'s buffered-reader path, which the real one never does.
+        struct Member(std::io::Cursor<Vec<u8>>);
+        impl Read for Member {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        let member = || Member(std::io::Cursor::new(vec![7u8; 1000]));
+        for room in [0, 10, 999] {
+            let err = extract_member(&mut member(), Room { room }, path)
+                .err()
+                .unwrap_or_else(|| panic!("room {room}: a cut-short member was accepted"))
+                .to_string();
+            assert!(err.contains("/scratch-dir/0004_catalog.db"), "{err}");
+            assert!(err.contains("scratch"), "{err}");
+            assert!(
+                err.contains("No space left on device"),
+                "room {room}: {err}"
+            );
+        }
+        extract_member(&mut member(), Room { room: 1000 }, path).unwrap();
     }
 
     /// §1.6 (D4, D5): a tenant envelope's `tables/` members read back as the
