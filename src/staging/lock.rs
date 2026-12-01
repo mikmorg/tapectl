@@ -592,7 +592,10 @@ pub fn take_every_session_lock(
         admission_lock_path(db_file),
     )];
     for (name, path) in lockfiles_in(&locks_dir) {
-        if let Some(node) = name.strip_prefix("drive-").and_then(|n| n.strip_suffix(".lock")) {
+        if let Some(node) = name
+            .strip_prefix("drive-")
+            .and_then(|n| n.strip_suffix(".lock"))
+        {
             wanted.push((format!("the drive lock of {node}"), path));
         }
     }
@@ -631,7 +634,10 @@ pub fn take_every_session_lock(
             .write(true)
             .open(&path)
             .map_err(|e| {
-                TapectlError::Other(format!("could not open the lockfile {}: {e}", path.display()))
+                TapectlError::Other(format!(
+                    "could not open the lockfile {}: {e}",
+                    path.display()
+                ))
             })?;
         match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
             Ok(flock) => {

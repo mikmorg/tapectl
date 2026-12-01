@@ -320,8 +320,8 @@ impl EraseReport {
     /// catalog's own newest tape, which `catalog rebuild --from-volume` puts
     /// back.
     fn catalog_lacks_the_volume(&self) -> bool {
-        let identified = self.file0.as_ref().and_then(|f| f.uuid.as_ref()).is_some()
-            || self.sealed.is_some();
+        let identified =
+            self.file0.as_ref().and_then(|f| f.uuid.as_ref()).is_some() || self.sealed.is_some();
         self.medium == MediumKind::Tapectl
             && self.label().is_some()
             && identified

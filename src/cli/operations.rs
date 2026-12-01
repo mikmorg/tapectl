@@ -12005,17 +12005,21 @@ mod tests {
             out
         }
 
-        fn events(conn: &Connection) -> Vec<(String, String, String, Option<String>, Option<String>)> {
+        fn events(
+            conn: &Connection,
+        ) -> Vec<(String, String, String, Option<String>, Option<String>)> {
             let mut stmt = conn
                 .prepare(
                     "SELECT entity_type, COALESCE(entity_label, ''), action, old_value, new_value
                      FROM events ORDER BY id",
                 )
                 .unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-                .unwrap()
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .unwrap()
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
         }
 
         fn retire(conn: &Connection) {
@@ -12025,9 +12029,11 @@ mod tests {
         fn refused(conn: &Connection, says: &str) {
             let before = events(conn).len();
             let status: String = conn
-                .query_row("SELECT status FROM volumes WHERE label = ?1", [LABEL], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT status FROM volumes WHERE label = ?1",
+                    [LABEL],
+                    |r| r.get(0),
+                )
                 .unwrap();
             let err = volume_unretire(conn, LABEL, false, false)
                 .expect_err("refused")
@@ -12036,9 +12042,11 @@ mod tests {
             assert!(err.contains("Nothing was changed"), "{err}");
             assert_eq!(events(conn).len(), before, "no audit row: {err}");
             let after: String = conn
-                .query_row("SELECT status FROM volumes WHERE label = ?1", [LABEL], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT status FROM volumes WHERE label = ?1",
+                    [LABEL],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(after, status, "{err}");
         }
@@ -12130,8 +12138,16 @@ mod tests {
             let (conn, _, c) = setup("sealed");
             retire(&conn);
             crate::db::events::log_event(
-                &conn, "cartridge", c, Some(BARCODE), "erased", Some("status"),
-                Some("pending_erase"), Some("pending_erase"), None, None,
+                &conn,
+                "cartridge",
+                c,
+                Some(BARCODE),
+                "erased",
+                Some("status"),
+                Some("pending_erase"),
+                Some("pending_erase"),
+                None,
+                None,
             )
             .unwrap();
             refused(&conn, "was erased or marked erased since the retirement");
@@ -12142,8 +12158,17 @@ mod tests {
         #[test]
         fn a_volume_retired_by_another_path_is_refused_naming_it() {
             let (conn, _, _) = setup("sealed");
-            cartridge_retire(&conn, &Config::default(), BARCODE, None, true, true, false, false)
-                .unwrap();
+            cartridge_retire(
+                &conn,
+                &Config::default(),
+                BARCODE,
+                None,
+                true,
+                true,
+                false,
+                false,
+            )
+            .unwrap();
             refused(&conn, "`cartridge retire`");
 
             let (conn, _, _) = setup("sealed");
@@ -12155,10 +12180,19 @@ mod tests {
             conn.execute("UPDATE volumes SET status = 'retired' WHERE id = ?1", [v])
                 .unwrap();
             crate::db::events::log_event(
-                &conn, "volume", v, Some(LABEL), "retired", Some("status"), Some("sealed"),
+                &conn,
+                "volume",
+                v,
+                Some(LABEL),
+                "retired",
+                Some("status"),
+                Some("sealed"),
                 Some("retired"),
-                Some(&serde_json::json!({"by": "volume rewrite", "destination": "L6-NEW",
-                                         "consent": "typed"}).to_string()),
+                Some(
+                    &serde_json::json!({"by": "volume rewrite", "destination": "L6-NEW",
+                                         "consent": "typed"})
+                    .to_string(),
+                ),
                 None,
             )
             .unwrap();
@@ -12177,8 +12211,17 @@ mod tests {
         fn a_volume_on_a_retired_permanent_cartridge_is_refused() {
             let (conn, _, _) = setup("sealed");
             retire(&conn);
-            cartridge_retire(&conn, &Config::default(), BARCODE, None, true, true, false, false)
-                .unwrap();
+            cartridge_retire(
+                &conn,
+                &Config::default(),
+                BARCODE,
+                None,
+                true,
+                true,
+                false,
+                false,
+            )
+            .unwrap();
             refused(&conn, "cartridge unretire");
         }
 
