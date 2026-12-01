@@ -207,9 +207,9 @@ tape as soon as the first one reads back.
    static build goes in beside it with `key escrow-kit … --static-binary FILE`, and
    `first-run.sh`'s step 9 does not pass that flag
    ([Keys and recovery](keys-and-recovery.md#the-heir-kit) says how). Print the new
-   `COVER.txt` and replace the one in each envelope, with the new `catalog.db.age` and the
-   binaries on the media; the handwritten secret stays. A new escrow identity also goes into
-   the local profile for the next rebuild.
+   `COVER.txt` and replace the one in each envelope, with the new `catalog.db.age`, the
+   kit's `RESTORE.sh` and the binaries on the media; the handwritten secret stays. A new
+   escrow identity also goes into the local profile for the next rebuild.
 
 ## The drill (step 4 of the plan; #548)
 

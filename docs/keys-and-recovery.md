@@ -470,6 +470,7 @@ same directory is the routine refresh: it writes the kit's files over the old on
 | `COVER.txt` | The cover sheet in plain text. It is the part meant to last decades: readable with `cat` long after browsers change. It prints the escrow **identity** (the public `age1…`, which decrypts nothing) and a boxed area headed `THE ESCROW SECRET -- WRITE IT HERE`. Its example commands say `/dev/nst0`, and the sheet says that is only an example: `ls -l /dev/tape/by-id/` lists the drives on the machine at hand |
 | `escrow-kit.html` | The same words, with the identity also as a QR code. Self-contained; print it from any browser |
 | `catalog.db.age` | The **whole** `tapectl.db`, encrypted to the escrow recipient: units, versions, which volume is on which cartridge, and which location it is in. It holds no private keys |
+| `RESTORE.sh` | From 2.1.0: the heir's restore script, the same bytes this tapectl writes as File 2 of every tape (mode 0755). The sheet prints its size and sha256 (check it with `sha256sum`). A RESTORE.sh reads every Layout 3 tape written before it, so when a tape's own RESTORE.sh does not read that tape, run the kit's in its place, with the same options |
 | `tapectl-<version>` | A copy of the tapectl program that made the kit (mode 0755), for Linux on the machine type the cover sheet names. The sheet prints its size and sha256 (check it with `sha256sum`). It is the heir's tool for reading around a damaged slice (`restore unit --key escrow.key`), so that does not depend on the repository surviving. A kit made before 1.5.0 has none. The kit copies whichever binary runs `key escrow-kit`, so run the installed production build. Regenerating a kit after an upgrade leaves the older `tapectl-<oldversion>` beside the new one: delete it |
 | `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version (mode 0755). It needs no library from the machine, so it runs on any Linux on x86_64 machines, where the copy above runs only where its C library does. The kit refuses a file that is not a static x86_64 program, or whose `--version` is not the running tapectl's. The sheet names it first, with its size and sha256 |
 
@@ -504,7 +505,7 @@ The command stops at the files. The rest of the ceremony is yours:
    age-keygen -y escrow.key      # must print the sheet's age1… exactly
    shred -u escrow.key
    ```
-4. **Seal** the sheet, with `catalog.db.age` and `tapectl-<version>` on a USB
+4. **Seal** the sheet, with `catalog.db.age`, `RESTORE.sh` and `tapectl-<version>` on a USB
    stick or disc, in a tamper-evident envelope.
 5. **Store two copies in independent failure domains**, not two shelves in one
    building. Paper belongs in a UL-350 rated safe, or Class-125 if it shares the
@@ -552,8 +553,8 @@ and how many sealed cartridges it knew (under GENERATED), so an old sheet beside
 a new catalog states the wrong size and count, and a wrong size can look like
 tampering. The identity and the secret do not change. For each envelope:
 
-1. Put the new `catalog.db.age` in (and the new `tapectl-<version>`, if tapectl was
-   upgraded since the last kit), with the newly printed `COVER.txt` in front.
+1. Put the new `catalog.db.age` in (and the new `RESTORE.sh` and `tapectl-<version>`, if
+   tapectl was upgraded since the last kit), with the newly printed `COVER.txt` in front.
 2. Either copy the secret into the new sheet's box, check the pair again, and
    shred the old sheet; or keep the old hand-filled sheet behind the new one for
    its secret, with its byte count and cartridge count struck out. The new sheet

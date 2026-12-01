@@ -3339,13 +3339,14 @@ is the operator's routine.
 tapectl key escrow-kit ~/heir-kit
 ```
 
-It writes four files, and a fifth with `--static-binary` (below):
+It writes five files, and a sixth with `--static-binary` (below):
 
 | file | what to do with it |
 |---|---|
 | `COVER.txt` | **Print this.** The plain-text cover sheet. It carries the escrow *identity* (the public half, `age1…`, in retypable Bech32) and a boxed hand-fill area for the escrow *secret* (`AGE-SECRET-KEY-1…`), which `init` printed once and nothing on the machine holds. The printed `age1…` decrypts nothing by itself; the sheet says so. It is the artifact with the decades-scale claim — readable with `cat` when no browser exists. |
 | `escrow-kit.html` | Same content with the identity as a QR, captioned as the identity. Open it and use the browser's print dialog. Self-contained: it renders with no network. |
 | `catalog.db.age` | The whole catalog, encrypted to the escrow recipient. Put it on the media that travels with the paper. |
+| `RESTORE.sh` | From 2.1.0: the heir's restore script, the same bytes this tapectl writes as File 2 of every tape (mode 0755). The cover sheet names it with its size and sha256. A RESTORE.sh reads every Layout 3 tape written before it, so when a tape's own RESTORE.sh does not read that tape, the heir runs the kit's in its place. Put it on the same media as `catalog.db.age`. |
 | `tapectl-<version>` | A copy of the tapectl binary that ran the command (mode 0755), from 1.5.0. The cover sheet names it with its size and sha256 and says it is for Linux on one machine type; File 1 on every tape sends an heir there first. Put it on the same media as `catalog.db.age`. Run the installed production binary to make the kit, since the copy is whatever binary ran; after an upgrade, delete the older `tapectl-<oldversion>` the new kit leaves beside it. |
 | `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version, which runs on any Linux on x86_64 machines (the copy above runs only where its C library does). The kit refuses a file that is not a static x86_64 program or whose `--version` is not the running tapectl's. The cover sheet names it first, with its size and sha256. Put it on the same media. |
 
@@ -3355,7 +3356,7 @@ tapectl is not static and no `--static-binary` is given, the cover sheet names
 that asset's URL and says to check it against the release's `SHA256SUMS` (the
 kit states a sha256 only for a file it holds), and the command prints one line
 saying how to put it in the kit. When the running tapectl is itself static, its
-copy is the static binary and there is no fifth file.
+copy is the static binary and there is no sixth file.
 
 ```bash
 tapectl key escrow-kit ~/heir-kit --static-binary ~/Downloads/tapectl-X.Y.Z-x86_64-linux-musl

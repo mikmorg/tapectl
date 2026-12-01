@@ -7,13 +7,14 @@
 //! deferred on the belief that the whole of it needed a person; that covered
 //! only the second half.
 //!
-//! Four artifacts land in the output directory:
+//! Five artifacts land in the output directory:
 //!
 //! | file | what it is |
 //! |---|---|
 //! | `COVER.txt` | The plain-text cover sheet. The artifact with the decades-scale claim: no browser, no tooling, readable with `cat`. Carries the escrow IDENTITY (the public half, in retypable Bech32) and a boxed hand-fill area for the escrow SECRET, which `tapectl init` printed once and nothing on this machine holds (ADR-0005, issue #341). The public half decrypts nothing; the sheet says so and tells the operator to write the secret in. It also names the drives that read the sealed volumes' media generations ([`Generation::can_read`], issue #448), lists the places the catalog shelves them beside a hand-fill "Tapes are at" box, and gives RESTORE.sh's tool list. |
 //! | `escrow-kit.html` | The same content, self-contained, with the identity as an inline SVG QR and print styling. Exists so the ceremony is one keystroke, because ADR-0005 requires repeating it after every write session and a ceremony with friction is one that gets skipped. |
 //! | `catalog.db.age` | The **full** `tapectl.db`, age-encrypted to the escrow recipient. |
+//! | `RESTORE.sh` | The heir's restore script exactly as this build writes it as File 2 of every tape ([`crate::volume::heir::RESTORE_SH`], never a second copy), mode 0755 (ADR-0012 item 317). A RESTORE.sh reads every Layout 3 tape written before it (`tests/recorded_tape.rs` holds that), so when a tape's own File 2 does not read, the heir runs the kit's in its place. The cover sheet and the HTML page name it with its size and sha256. |
 //! | `tapectl-<version>` | A copy of the tapectl program that generated the kit (`std::env::current_exe`), mode 0755, so the heir's one tool for reading around a damaged slice does not depend on a repository still existing (ADR-0012 item 109, #485). The cover sheet and the HTML page name it with its size and sha256. |
 //! | `tapectl-<version>-x86_64-linux-musl` | Only with `--static-binary FILE`: the release's static build of the same version (ADR-0012 items 230, 234; #486), checked to be a static ELF for x86_64 whose `--version` is this tapectl's, mode 0755. The sheets name it first, with its size and sha256, as the one to try on a different Linux. |
 //!
@@ -52,6 +53,12 @@ pub struct KitReport {
     pub cover_txt: PathBuf,
     pub html: PathBuf,
     pub catalog_age: PathBuf,
+    /// `RESTORE.sh` in the output directory: this build's File 2 (item 317).
+    pub restore_sh: PathBuf,
+    /// Its sha256 (hex), read back from the file, as the cover sheet names it.
+    pub restore_sh_sha256: String,
+    /// Its size in bytes, as the cover sheet names it.
+    pub restore_sh_bytes: u64,
     /// The copy of the tapectl program that generated the kit (#485), in the
     /// output directory as `tapectl-<version>`.
     pub tapectl_copy: PathBuf,
@@ -369,6 +376,12 @@ pub fn generate_with_programs(
 
     let catalog_bytes = write_encrypted_catalog(conn, paths, &catalog_age, &escrow)?;
 
+    // Item 317: the heir's script as this build writes it as File 2. It reads
+    // every older Layout 3 tape, so it stands in for a tape's own that does
+    // not read. Written before the sheet, which names its sha256 and size.
+    let restore_sh = out_dir.join("RESTORE.sh");
+    let (restore_sh_sha256, restore_sh_bytes) = write_restore_sh(&restore_sh)?;
+
     // The program that made the kit, beside the sheet that names it (#485).
     // Copied before the sheet is rendered: the sheet carries the sha256 and
     // size of the file as it now lies in the kit, read back from the disk.
@@ -412,6 +425,11 @@ pub fn generate_with_programs(
         warehouse_deposits,
         generations: &generations,
         places: &places,
+        restore_sh: Some(ScriptFact {
+            version: env!("CARGO_PKG_VERSION"),
+            sha256: restore_sh_sha256.clone(),
+            bytes: restore_sh_bytes,
+        }),
         program: Some(ProgramFact {
             file_name: program_file_name(),
             version: env!("CARGO_PKG_VERSION"),
@@ -460,6 +478,9 @@ pub fn generate_with_programs(
         cover_txt,
         html,
         catalog_age,
+        restore_sh,
+        restore_sh_sha256,
+        restore_sh_bytes,
         tapectl_copy,
         tapectl_sha256,
         tapectl_bytes,
@@ -499,6 +520,30 @@ fn copy_and_hash(program: &Path, dest: &Path) -> std::io::Result<(String, u64)> 
     let mut hashing = crate::util::HashingReader::new(fs::File::open(dest)?);
     let bytes = std::io::copy(&mut hashing, &mut std::io::sink())?;
     Ok((hashing.finalize_hex(), bytes))
+}
+
+/// Write this build's RESTORE.sh ([`crate::volume::heir::RESTORE_SH`], the
+/// bytes the volume builder writes as File 2) to `dest` as an executable
+/// (mode 0755, failing if that cannot be set), over any older one, and return
+/// the sha256 and size of the file as it now lies in the kit (item 317). A
+/// half-written file is removed.
+fn write_restore_sh(dest: &Path) -> Result<(String, u64)> {
+    write_and_hash(crate::volume::heir::RESTORE_SH.as_bytes(), dest).map_err(|e| {
+        let _ = fs::remove_file(dest);
+        TapectlError::Other(format!(
+            "could not write RESTORE.sh into the kit as {}: {e}",
+            dest.display()
+        ))
+    })
+}
+
+fn write_and_hash(bytes: &[u8], dest: &Path) -> std::io::Result<(String, u64)> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(dest, bytes)?;
+    fs::set_permissions(dest, fs::Permissions::from_mode(0o755))?;
+    let mut hashing = crate::util::HashingReader::new(fs::File::open(dest)?);
+    let n = std::io::copy(&mut hashing, &mut std::io::sink())?;
+    Ok((hashing.finalize_hex(), n))
 }
 
 /// Snapshot the live database and encrypt it to the escrow recipient.
@@ -586,6 +631,9 @@ struct KitFacts<'a> {
     /// Where the catalog says the sealed volumes are (#448), grouped by
     /// place, as a starting point for the hand-filled "Tapes are at" box.
     places: &'a [PlaceFact],
+    /// The RESTORE.sh in the kit (item 317); `None` renders no mention of
+    /// one (the unit tests of the other paragraphs).
+    restore_sh: Option<ScriptFact>,
     /// The copy of the tapectl program in the kit (#485); `None` renders no
     /// mention of one (the unit tests of the other paragraphs).
     program: Option<ProgramFact>,
@@ -603,6 +651,17 @@ enum StaticFact {
     InKit(ProgramFact),
     /// The kit holds none; the release does, at this URL.
     AtRelease { url: String },
+}
+
+/// The RESTORE.sh the kit carries (item 317), as the cover sheet names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScriptFact {
+    /// The release whose File 2 it is: `CARGO_PKG_VERSION`.
+    version: &'static str,
+    /// Hex sha256 of the file in the kit, read back from the disk.
+    sha256: String,
+    /// Its size in bytes.
+    bytes: u64,
 }
 
 /// The tapectl program the kit carries, as the cover sheet names it.
@@ -1095,7 +1154,7 @@ WHAT ELSE IS IN THIS ENVELOPE
                    location. {bytes} bytes. Decrypt it with the
                    SECRET from the box above (see HOW TO CHECK
                    THE PAIR for the command).
-{program_entry}
+{restore_entry}{program_entry}
 WHAT TO DO FIRST
 ----------------
 1. Do NOT bulk-erase, degauss, or reformat the cartridges.
@@ -1198,8 +1257,37 @@ GENERATED
         warehouse = warehouse_section(f.warehouse_deposits),
         generations = generations_text(f.generations),
         places = places_text(f.places),
+        restore_entry = restore_entry(f.restore_sh.as_ref()),
         program_entry = program_entry(f.program.as_ref(), f.static_binary.as_ref()),
         program_hint = program_hint(f.program.as_ref(), f.static_binary.as_ref()),
+    )
+}
+
+/// The list entry for the RESTORE.sh in the kit's folder (item 317), with the
+/// sha256 and size an heir checks it against. Empty when the kit carries none.
+fn restore_entry(r: Option<&ScriptFact>) -> String {
+    let Some(r) = r else {
+        return String::new();
+    };
+    format!(
+        "
+  RESTORE.sh       The heir's restore script: the file tapectl
+                   {version} writes as File 2 of every tape, in the
+                   same folder as catalog.db.age (it is not on
+                   paper). A RESTORE.sh reads every Layout 3 tape
+                   written before it, so when a tape's own
+                   RESTORE.sh does not read that tape, run this one
+                   in its place, with the same options. Check the
+                   copy against this sheet:
+
+    sha256sum RESTORE.sh
+
+      sha256  {sha}
+      size    {bytes} bytes
+",
+        version = r.version,
+        sha = r.sha256,
+        bytes = r.bytes,
     )
 }
 
@@ -1622,6 +1710,84 @@ mod tests {
         }
     }
 
+    /// Item 317's second half: the kit carries this build's RESTORE.sh, the
+    /// bytes it writes as File 2 of every tape, mode 0755, and both pages name
+    /// it with the sha256 and size of the file as the kit holds it. A newer
+    /// RESTORE.sh reads every older Layout 3 tape (`tests/recorded_tape.rs`),
+    /// so an heir whose tape's own File 2 does not read can use this one. A
+    /// kit made again over an older one replaces the script, mode and all.
+    #[test]
+    fn the_kit_carries_restore_sh_and_both_pages_name_it_with_its_hash() {
+        use sha2::Digest;
+        use std::os::unix::fs::PermissionsExt;
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let script = out.join("RESTORE.sh");
+        // An older kit's script, not executable: the new one replaces it.
+        fs::create_dir_all(&out).unwrap();
+        fs::write(&script, b"#!/bin/sh\necho an older RESTORE.sh\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let report = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
+            .expect("kit generation");
+
+        let file_2 = crate::volume::heir::RESTORE_SH.as_bytes();
+        assert_eq!(report.restore_sh, script);
+        assert!(script.is_file(), "the kit holds RESTORE.sh");
+        assert_eq!(
+            fs::read(&script).unwrap(),
+            file_2,
+            "the kit's RESTORE.sh is File 2, byte for byte"
+        );
+        assert_eq!(
+            fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "an heir runs it as it lies"
+        );
+        // The hash the sheets name, computed here from the constant the
+        // volume builder writes, independently of the code under test.
+        let want = format!("{:x}", sha2::Sha256::digest(file_2));
+        assert_eq!(sha256_of(&script), want);
+        assert_eq!(report.restore_sh_sha256, want);
+        assert_eq!(report.restore_sh_bytes, file_2.len() as u64);
+        let size_line = format!("size    {} bytes", file_2.len());
+        for (what, text) in [
+            (
+                "COVER.txt",
+                fs::read_to_string(out.join("COVER.txt")).unwrap(),
+            ),
+            (
+                "escrow-kit.html",
+                fs::read_to_string(out.join("escrow-kit.html")).unwrap(),
+            ),
+        ] {
+            // The sha256 and size stand right under the script's own check
+            // line, not under another file's.
+            let at = text
+                .find("sha256sum RESTORE.sh")
+                .unwrap_or_else(|| panic!("{what} lacks `sha256sum RESTORE.sh`:\n{text}"));
+            let entry: String = text[at..].lines().take(4).collect::<Vec<_>>().join("\n");
+            assert!(
+                entry.contains(&want),
+                "{what} carries the sha256 {want}: {entry}"
+            );
+            assert!(
+                entry.contains(&size_line),
+                "{what} carries {size_line:?}: {entry}"
+            );
+            let flat = flat(&text);
+            for needle in [
+                "RESTORE.sh The heir's restore script",
+                "File 2 of every tape",
+                "reads every Layout 3 tape written before it",
+                "run this one in its place",
+            ] {
+                assert!(flat.contains(needle), "{what} lacks {needle:?}:\n{text}");
+            }
+        }
+    }
+
     /// A stand-in ELF64 (little-endian) with two program headers: a PT_LOAD,
     /// and a PT_INTERP when `interp` (a dynamically linked program) or a
     /// PT_NOTE when not (a static one). It does not run; the tests that need a
@@ -1717,6 +1883,7 @@ mod tests {
             files_in(&out),
             [
                 "COVER.txt",
+                "RESTORE.sh",
                 "catalog.db.age",
                 "escrow-kit.html",
                 running.as_str(),
@@ -1853,8 +2020,9 @@ mod tests {
         );
         assert_eq!(
             text.matches("sha256  ").count(),
-            1,
-            "a sha256 for the file the kit holds, none for the download: {text}"
+            2,
+            "a sha256 for each file the kit holds (RESTORE.sh, item 317, and the \
+             program's copy), none for the download: {text}"
         );
         assert!(fs::read_to_string(&report.html).unwrap().contains(&url));
     }
@@ -1886,6 +2054,7 @@ mod tests {
                 files_in(&out),
                 [
                     "COVER.txt",
+                    "RESTORE.sh",
                     "catalog.db.age",
                     "escrow-kit.html",
                     name.as_str()
@@ -1985,6 +2154,7 @@ mod tests {
         assert!(!txt.contains("sha256sum tapectl-"), "{txt}");
         assert!(!txt.contains("github.com/mikmorg/tapectl"), "{txt}");
         assert!(!txt.contains("A copy of tapectl is in this kit"), "{txt}");
+        assert!(!txt.contains("sha256sum RESTORE.sh"), "{txt}");
     }
 
     /// Renamed from `the_cover_sheet_carries_the_key_and_the_custody_rules`
@@ -2001,6 +2171,7 @@ mod tests {
             warehouse_deposits: 0,
             generations: &[],
             places: &[],
+            restore_sh: None,
             program: None,
             static_binary: None,
         };
@@ -2041,6 +2212,7 @@ mod tests {
             warehouse_deposits: 0,
             generations: &[],
             places: &[],
+            restore_sh: None,
             program: None,
             static_binary: None,
         };
@@ -2079,6 +2251,7 @@ mod tests {
             warehouse_deposits: 0,
             generations: &[],
             places: &[],
+            restore_sh: None,
             program: None,
             static_binary: None,
         };
@@ -2133,6 +2306,7 @@ mod tests {
             warehouse_deposits: 2,
             generations: &[],
             places: &[],
+            restore_sh: None,
             program: None,
             static_binary: None,
         };
@@ -2159,6 +2333,7 @@ mod tests {
             warehouse_deposits: 0,
             generations: &[],
             places: &[],
+            restore_sh: None,
             program: None,
             static_binary: None,
         };
@@ -2186,6 +2361,7 @@ mod tests {
             warehouse_deposits: 0,
             generations: &[],
             places: &[],
+            restore_sh: None,
             program: None,
             static_binary: None,
         };
@@ -2248,6 +2424,7 @@ mod tests {
             warehouse_deposits: 0,
             generations,
             places,
+            restore_sh: None,
             program: None,
             static_binary: None,
         }
@@ -2759,6 +2936,7 @@ mod tests {
             warehouse_deposits: 0,
             generations: &[],
             places: &[],
+            restore_sh: None,
             program: None,
             static_binary: None,
         };
