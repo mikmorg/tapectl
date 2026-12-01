@@ -989,6 +989,42 @@ pub fn location_count_expr(q: &CoverageQuery) -> String {
     scope_sum(q, Counted::Places)
 }
 
+/// Whether some version of `unit_id` that is still in service has a copy:
+/// `unit mark-tape-only`'s Tier 3 (ADR-0012 item 310, amended by item 315)
+/// holds when this is false.
+///
+/// A version is in service unless it is `reclaimable` or `purged`: those
+/// were given up by the operator (`snapshot mark-reclaimable`), and no floor
+/// counts their copies ([`versions_at_stake`]'s condition 1 says the same).
+/// A copy is [`copy_count_expr`]'s, asked of ONE version
+/// ([`CoverageScope::Snapshot`]): a tape counts while it is [`eligible`].
+///
+/// Asked per version and true when ANY version has a copy, on purpose. Not
+/// [`CoverageQuery::current_unit`], which is the MIN over the current
+/// versions: a unit with v1 on tape and a current v2 on none would read 0
+/// there, and item 310 makes that Tier 2 (the newest version's fact), never
+/// Tier 3. Before item 315 this was the count over every version of the
+/// unit (`current_only: false`), released ones included.
+pub fn has_a_copy_of_a_version_in_service(
+    conn: &Connection,
+    unit_id: i64,
+) -> crate::error::Result<bool> {
+    let copies = copy_count_expr(&CoverageQuery {
+        scope: CoverageScope::Snapshot { id_expr: "isv.id" },
+        exclude_volume: None,
+    });
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM snapshots isv
+                             WHERE isv.unit_id = ?1
+                               AND isv.status NOT IN ('reclaimable', 'purged')
+                               AND {copies} > 0)"
+        ),
+        params![unit_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// How many of the copies counted by [`copy_count_expr`] are warehouse
 /// deposits. Purely for DISPLAY: the advisory surfaces print it beside the
 /// total so a warehouse copy is visibly distinguishable rather than

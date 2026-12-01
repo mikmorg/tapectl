@@ -9288,8 +9288,25 @@ pub fn compact_finish(
         crate::cli::consent::confirm(&action, &facts, assume_yes)?;
     }
 
-    // Retire volume + update cartridge atomically
-    let tx = conn.unchecked_transaction()?;
+    // Retire volume + update cartridge atomically.
+    //
+    // A-2 (#613; ADR-0012 item 323): IMMEDIATE, and both guards above read
+    // again inside it before anything is written -- the slices held
+    // elsewhere, then the floor -- since the prompt can wait while another
+    // command gives up the copy they counted.
+    crate::cli::operations::before_the_commit();
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    let sole_now = coverage::sole_slices(&tx, vol_id)?;
+    if !sole_now.is_empty() {
+        return Err(TapectlError::Other(format!(
+            "cannot {action}: the catalog changed since the question was answered. A copy \
+             that counted then no longer counts (another command retired, erased or \
+             quarantined it in the meantime): {} live slice(s) on \"{label}\" have no copy on \
+             another volume now. Nothing was changed.",
+            sole_now.len()
+        )));
+    }
+    crate::cli::operations::refuse_if_the_floor_moved(&tx, &action, &[(vol_id, label)])?;
     tx.execute(
         "UPDATE volumes SET status = 'retired' WHERE id = ?1",
         params![vol_id],

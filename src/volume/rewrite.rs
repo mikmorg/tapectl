@@ -805,20 +805,7 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
     )?;
 
     // The consent the run will need, decided now.
-    let sole = coverage::sole_slices(conn, source_id)?;
-    let impacts = crate::cli::operations::retire_impacts(conn, source_id)?;
-    let mut last_copy_versions: Vec<(String, i64)> = Vec::new();
-    for impact in &impacts {
-        for v in &impact.at_stake {
-            if v.copies_after == 0
-                && !sole
-                    .iter()
-                    .any(|s| s.unit_name == impact.unit_name && s.version == v.version)
-            {
-                last_copy_versions.push((impact.unit_name.clone(), v.version));
-            }
-        }
-    }
+    let (sole, last_copy_versions, impacts) = held_only_by_source(conn, source_id)?;
     let mut tier2_facts = Vec::new();
     if sole.is_empty() && last_copy_versions.is_empty() {
         tier2_facts = crate::cli::operations::below_policy_facts(conn, config, &impacts)?;
@@ -858,6 +845,38 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
         compact_dir,
         partly_held,
     })
+}
+
+/// What the source alone holds: its live slices with no copy on another
+/// eligible volume ([`coverage::sole_slices`]), and the `(unit, version)`s
+/// whose last counted copy it is though every slice has a copy elsewhere
+/// (the retire floor's `at_stake` rows at zero). The consent is decided
+/// from these before the read ([`Plan::sole`], [`Plan::last_copy_versions`]),
+/// and the retirement reads them again in its own transaction (A-2, #613).
+/// The impacts are returned for the Tier-2 facts.
+fn held_only_by_source(
+    conn: &Connection,
+    source_id: i64,
+) -> Result<(
+    Vec<coverage::SoleSlice>,
+    Vec<(String, i64)>,
+    Vec<crate::cli::operations::RetireImpact>,
+)> {
+    let sole = coverage::sole_slices(conn, source_id)?;
+    let impacts = crate::cli::operations::retire_impacts(conn, source_id)?;
+    let mut last_copy_versions: Vec<(String, i64)> = Vec::new();
+    for impact in &impacts {
+        for v in &impact.at_stake {
+            if v.copies_after == 0
+                && !sole
+                    .iter()
+                    .any(|s| s.unit_name == impact.unit_name && s.version == v.version)
+            {
+                last_copy_versions.push((impact.unit_name.clone(), v.version));
+            }
+        }
+    }
+    Ok((sole, last_copy_versions, impacts))
 }
 
 /// For each version the source holds only some slices of (a range), the
@@ -1702,7 +1721,43 @@ pub fn rewrite(
             &format!("rewrite volume \"{source}\""),
         )
         .inspect_err(|_| abandon("the source volume has a live session"))?;
-        let tx = conn.unchecked_transaction()?;
+        let tx = crate::db::busy::immediate_tx(conn)?;
+        // A-2 with LC-1 (#613; ADR-0012 item 323): the consent was decided
+        // before the hours-long read, and another command may have given up
+        // a copy elsewhere since. What the source alone holds is read again
+        // here, inside the transaction that retires it; a version it now
+        // holds the only copy of, which the consent did not name, refuses:
+        // the source is neither retired nor erased.
+        let (sole_now, last_now, _) = held_only_by_source(&tx, plan.source_id)?;
+        let consented: std::collections::BTreeSet<(String, i64)> = plan
+            .sole_versions()
+            .into_iter()
+            .map(|(unit, version, _, _)| (unit, version))
+            .collect();
+        let unnamed: std::collections::BTreeSet<(String, i64)> = sole_now
+            .iter()
+            .map(|s| (s.unit_name.clone(), s.version))
+            .chain(last_now)
+            .filter(|at| !consented.contains(at))
+            .collect();
+        if !unnamed.is_empty() {
+            drop(tx);
+            abandon("a copy elsewhere stopped counting after the consent");
+            let named = unnamed
+                .iter()
+                .map(|(unit, version)| format!("unit \"{unit}\" v{version}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(TapectlError::Other(format!(
+                "volume rewrite refused: the catalog changed since the question was answered. \
+                 A copy that counted then no longer counts (another command retired, erased or \
+                 quarantined it while the slices were read), and \"{source}\" now holds the \
+                 only copy of {named}, which the consent did not name. Nothing destructive was \
+                 done: the source is untouched and staging was put back as it was. Run \
+                 `tapectl volume rewrite {source} --label {destination}` again to be asked \
+                 about it."
+            )));
+        }
         // Still a copy, as the preflight found it: an update that matches
         // nothing means the volume changed while the slices were read.
         let changed = tx.execute(
@@ -2661,6 +2716,10 @@ mod tests {
         capacity: Cell<Option<write::CapacityNumbers>>,
         /// A capacity refusal the fake rehearsal reports (its real text).
         capacity_refusal: Cell<Option<write::CapacityNumbers>>,
+        /// Another command's change to the catalog while the slices are read
+        /// (A-2, #613): the hours-long read is when an operator retires a
+        /// copy elsewhere in another terminal.
+        during_read: RefCell<Option<Box<dyn FnOnce(&Connection) + 'a>>>,
     }
 
     impl<'a> Fake<'a> {
@@ -2683,6 +2742,7 @@ mod tests {
                 fail_write_preflight: Cell::new(false),
                 capacity: Cell::new(None),
                 capacity_refusal: Cell::new(None),
+                during_read: RefCell::new(None),
             }
         }
 
@@ -2782,6 +2842,9 @@ mod tests {
                     Medium::NoBackend,
                 ),
             )?;
+            if let Some(change) = self.during_read.borrow_mut().take() {
+                change(&self.w.conn);
+            }
             if self.corrupt_a_staged_slice.get() {
                 let victim = &report.staged[0].path;
                 let mut bytes = std::fs::read(victim).unwrap();
@@ -3611,6 +3674,68 @@ mod tests {
             staged_files(&s.w.config)
         );
         assert_eq!(set_status(&s.w.conn, s.keepsake.stage_set_id), "cleaned");
+    }
+
+    /// A-2 with LC-1 (#613; ADR-0012 item 323): the consent is planned
+    /// before the hours-long read, and every live slice had a copy elsewhere
+    /// then. During the read another terminal retires `docs`'s copy
+    /// elsewhere, so the source becomes its last copy. The retirement reads
+    /// the floor again in its own transaction and refuses: the source is
+    /// neither retired nor erased, under a consent that named copies
+    /// elsewhere.
+    #[test]
+    fn a_copy_elsewhere_retired_during_the_read_stops_the_retirement_and_the_erase() {
+        let s = scene(1);
+        copy_elsewhere(&s, &s.keepsake, &[1, 2], true, "OTHER-A");
+        copy_elsewhere(&s, &s.docs, &[3], true, "OTHER-B");
+        let fake = Fake::new(&s);
+        *fake.during_read.borrow_mut() = Some(Box::new(|c: &Connection| {
+            c.execute(
+                "UPDATE volumes SET status = 'retired' WHERE label = 'OTHER-B'",
+                [],
+            )
+            .unwrap();
+        }));
+        let mut o = opts("SRC", "NEW");
+        o.assume_yes = true;
+        let msg = rewrite(&s.w.conn, &s.w.config, &fake, &o)
+            .expect_err("the source is now docs's last copy, which the consent did not name")
+            .to_string();
+        assert!(
+            msg.contains("since the question was answered")
+                && msg.contains("unit \"docs\" v1")
+                && msg.contains("Nothing destructive was done"),
+            "{msg}"
+        );
+        assert_eq!(
+            volume_status(&s.w.conn, "OTHER-B"),
+            "retired",
+            "the race ran"
+        );
+        assert_eq!(fake.calls(), ["read"], "no erase, no init, no write");
+        assert_eq!(volume_status(&s.w.conn, "SRC"), "sealed");
+        let cartridge: String =
+            s.w.conn
+                .query_row(
+                    "SELECT status FROM cartridges WHERE id = ?1",
+                    params![s.cart],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert_eq!(cartridge, "in_use");
+        let outcome: String = scalar(&s.w.conn, "SELECT outcome FROM pending_rewrites");
+        assert_eq!(
+            outcome, "abandoned",
+            "the record is closed: nothing to resume"
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &s.w.conn,
+                "SELECT COUNT(*) FROM events WHERE entity_type = 'volume'
+                  AND entity_label = 'SRC' AND action = 'retired'"
+            ),
+            0
+        );
     }
 
     /// #420 (layout-session.md "Later contacts"): the destination's write

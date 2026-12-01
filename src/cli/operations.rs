@@ -429,6 +429,68 @@ pub fn unit_check_integrity(conn: &Connection, unit_name: &str, json_output: boo
     Ok(report.exit_code())
 }
 
+// A test's step between a destructive command's prompt and the transaction
+// that commits it (A-2 with LC-1, #613; ADR-0012 item 323): another command,
+// on another connection, changing what the prompt was answered on. One-shot:
+// the step is taken before it runs, so a step that itself runs a retirement
+// does not run again inside it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_THE_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn before_the_commit() {
+    if let Some(step) = BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take()) {
+        step();
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) fn before_the_commit() {}
+
+/// **The retire family's floor, read again inside the transaction that
+/// commits the change** (A-2 with LC-1, #613; ADR-0012 item 323).
+///
+/// The floor before the prompt ([`refuse_last_eligible_copy`]) is what the
+/// operator answers, and it stays as it is. But a prompt can wait for
+/// minutes, and another command can retire, erase or quarantine the unit's
+/// other copy meanwhile: two retirements of a unit's last two copies, run
+/// together, each passed the floor before this. So each of `volume retire`,
+/// `cartridge retire`, `cartridge mark-erased` and `volume compact-finish`
+/// begins an IMMEDIATE transaction after the prompt (a second writer waits
+/// for it; `db::busy` rule 2) and calls this first, inside it, for every
+/// volume it gives up: the same [`retire_impacts`] and
+/// [`refuse_last_eligible_copy`] the prompt's check ran. A refusal here is
+/// returned before anything is written, the caller drops the transaction,
+/// and the words say what changed since the prompt and that nothing was
+/// changed, then the floor's own reading with its remedies.
+///
+/// Like the floor, it takes no `force`: nothing reaches past it.
+pub(crate) fn refuse_if_the_floor_moved(
+    tx: &Connection,
+    act: &str,
+    volumes: &[(i64, &str)],
+) -> Result<()> {
+    for (vol_id, label) in volumes {
+        let impacts = retire_impacts(tx, *vol_id)?;
+        if let Err(floor) = refuse_last_eligible_copy(tx, act, label, &impacts) {
+            return Err(TapectlError::Other(format!(
+                "cannot {act}: the catalog changed since the question was answered. A copy \
+                 that counted then no longer counts (another command retired, erased or \
+                 quarantined it in the meantime), and the last-copy floor, read again just \
+                 before the change was written, now refuses. Nothing was changed.\n\
+                 \n\
+                 What the floor says now:\n\
+                 \n\
+                 {floor}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Retire a volume with impact analysis.
 ///
 /// **Two gates, in ADR-0008's tier order** (ADR-0012, issue #147 — this
@@ -584,11 +646,7 @@ pub fn volume_retire(
         }
     }
 
-    if json_output {
-        crate::render::print_json(
-            &serde_json::json!({"volume": label, "affected_units": retire_impacts_json(&impacts)}),
-        );
-    } else {
+    if !json_output {
         print_retire_impact(label, &status, &condition, &impacts, &at_risk);
     }
 
@@ -597,7 +655,28 @@ pub fn volume_retire(
     // volume frees its cartridge"), and a crash between them would leave a
     // cartridge marked in_use with nothing live on it — a tape the operator
     // is told not to reuse and has no reason not to.
-    let tx = conn.unchecked_transaction()?;
+    //
+    // A-2 (#613): IMMEDIATE, and the floor read again inside it before
+    // anything is written, since the prompt above can wait while another
+    // command gives up the unit's other copy.
+    before_the_commit();
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    if let Err(e) = refuse_if_the_floor_moved(&tx, &action, &[(vol_id, label)]) {
+        drop(tx);
+        if json_output {
+            let now = retire_impacts(conn, vol_id)?;
+            let at_risk_now: Vec<String> = now
+                .iter()
+                .filter(|impact| impact.other_copies == 0)
+                .map(|impact| impact.unit_name.clone())
+                .collect();
+            return Err(TapectlError::with_json(
+                retire_refusal_json(label, &now, &at_risk_now, &e.to_string()),
+                e,
+            ));
+        }
+        return Err(e);
+    }
     tx.execute(
         "UPDATE volumes SET status = 'retired' WHERE id = ?1",
         params![vol_id],
@@ -616,7 +695,13 @@ pub fn volume_retire(
     let freed = free_cartridge_if_last_live(&tx, vol_id)?;
     tx.commit()?;
 
-    if !json_output {
+    // `--json` speaks once the change is written: a refusal above is its
+    // own JSON object, never a second one after this.
+    if json_output {
+        crate::render::print_json(
+            &serde_json::json!({"volume": label, "affected_units": retire_impacts_json(&impacts)}),
+        );
+    } else {
         println!("  Volume \"{label}\" retired.");
         if let Some(barcode) = &freed {
             println!("{}", freed_cartridge_hint(barcode));
@@ -1669,7 +1754,29 @@ pub fn cartridge_retire(
         return Err(e);
     }
 
-    let tx = conn.unchecked_transaction()?;
+    // A-2 (#613): the floor read again, per volume, inside the IMMEDIATE
+    // transaction that writes the change, as `volume_retire` does.
+    before_the_commit();
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    let giving_up: Vec<(i64, &str)> = mounted
+        .iter()
+        .map(|(vol_id, label, _)| (*vol_id, label.as_str()))
+        .collect();
+    if let Err(e) = refuse_if_the_floor_moved(&tx, &action, &giving_up) {
+        drop(tx);
+        if json_output {
+            return Err(TapectlError::with_json(
+                serde_json::json!({
+                    "barcode": barcode,
+                    "status": status,
+                    "consent": "refused",
+                    "reason": e.to_string(),
+                }),
+                e,
+            ));
+        }
+        return Err(e);
+    }
     tx.execute(
         "UPDATE cartridges SET status = 'retired_permanent' WHERE id = ?1",
         params![id],
@@ -2135,7 +2242,29 @@ pub fn cartridge_mark_erased(
         }
     }
 
-    let tx = conn.unchecked_transaction()?;
+    // A-2 (#613): the floor read again, per volume, inside the IMMEDIATE
+    // transaction that records the erase, as `volume_retire` does. Here and
+    // not in `record_cartridge_erased`, which `cartridge erase` and `volume
+    // rewrite` share and which writes only.
+    before_the_commit();
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    let giving_up: Vec<(i64, &str)> = mounted_volumes
+        .iter()
+        .map(|(vol_id, label)| (*vol_id, label.as_str()))
+        .collect();
+    if let Err(e) = refuse_if_the_floor_moved(&tx, &action, &giving_up) {
+        drop(tx);
+        if json_output {
+            return Err(TapectlError::with_json(
+                serde_json::json!({
+                    "barcode": barcode, "status": status,
+                    "consent": "refused", "reason": e.to_string(),
+                }),
+                e,
+            ));
+        }
+        return Err(e);
+    }
     let volume_ids: Vec<i64> = mounted_volumes.iter().map(|(v, _)| *v).collect();
     record_cartridge_erased(&tx, id, barcode, &status, &volume_ids, "available", None)?;
     tx.commit()?;
@@ -2800,6 +2929,7 @@ fn no_tape_copy_refusal(
     snapshot_id: i64,
     version: i64,
     status: &str,
+    released_copies: bool,
 ) -> Result<String> {
     let staging_held = || -> Result<bool> {
         let statuses: Vec<String> = conn
@@ -2824,6 +2954,24 @@ fn no_tape_copy_refusal(
         "created" => (
             format!("v{version} was snapshotted and never staged"),
             format!("`tapectl stage create {unit_name}`, then {write}"),
+        ),
+        // ADR-0012 item 315: the copies on tape are all of versions the
+        // operator gave up. A released newest version is a dead row that
+        // `snapshot create` does not reuse (it mints a fresh version even
+        // when the content matches), so the write starts there.
+        other if released_copies => (
+            format!(
+                "its only copies on tape are of versions given up (reclaimable or purged), \
+                 which count for no floor (its newest version, v{version}, is {other})"
+            ),
+            if matches!(other, "reclaimable" | "purged") {
+                format!(
+                    "`tapectl snapshot create {unit_name}`, then `tapectl stage create \
+                     {unit_name}`, then {write}"
+                )
+            } else {
+                restage
+            },
         ),
         other => (
             format!(
@@ -3000,33 +3148,37 @@ pub fn unit_mark_tape_only(
              stage create {unit_name} && tapectl volume write <LABEL>`."
         )));
     };
-    // A copy anywhere, of any version (the ruling's "zero copies on any
-    // tape"): `policy::coverage`'s count over every version of the unit,
-    // which counts only volumes that are a copy (sealed, not retired,
-    // erased or quarantined). Whether the NEWEST version is on tape is a
-    // Tier-2 fact below (#606 R-1), as a dirty source is: an older version
-    // on tape is degraded coverage of what is on disk, not none.
-    let copies_anywhere: i64 = conn.query_row(
-        &format!(
-            "SELECT {}",
-            crate::policy::coverage::copy_count_expr(&crate::policy::coverage::CoverageQuery {
-                scope: crate::policy::coverage::CoverageScope::Unit {
-                    id_expr: "?1",
-                    current_only: false,
-                },
-                exclude_volume: None,
-            })
-        ),
-        params![unit.id],
-        |row| row.get(0),
-    )?;
-    if copies_anywhere == 0 {
+    // A copy of any version STILL IN SERVICE (the ruling's "zero copies on
+    // any tape", ADR-0012 item 310 as item 315 amends it): a volume that is
+    // a copy (sealed, not retired, erased or quarantined) holding a version
+    // that is not `reclaimable` or `purged` -- a released version's copies
+    // count for no floor. Whether the NEWEST version is on tape is a Tier-2
+    // fact below (#606 R-1), as a dirty source is: an older version on tape
+    // is degraded coverage of what is on disk, not none.
+    if !crate::policy::coverage::has_a_copy_of_a_version_in_service(conn, unit.id)? {
+        // Only to say it truly: are the copies on tape all of versions given
+        // up? The count over every version, released ones included.
+        let copies_of_any_version: i64 = conn.query_row(
+            &format!(
+                "SELECT {}",
+                crate::policy::coverage::copy_count_expr(&crate::policy::coverage::CoverageQuery {
+                    scope: crate::policy::coverage::CoverageScope::Unit {
+                        id_expr: "?1",
+                        current_only: false,
+                    },
+                    exclude_volume: None,
+                })
+            ),
+            params![unit.id],
+            |row| row.get(0),
+        )?;
         return Err(TapectlError::Other(no_tape_copy_refusal(
             conn,
             unit_name,
             newest_id,
             newest_version,
             &newest_status,
+            copies_of_any_version > 0,
         )?));
     }
 
@@ -3564,7 +3716,15 @@ pub fn snapshot_delete(
     let unit = queries::get_unit_by_name(conn, unit_name)?
         .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
 
-    let (snap_id, status): (i64, String) = conn
+    // A-5 (#613), a sibling of #540: what the delete checks (no write on
+    // tape, no session holding the staged slices, `--force` for staged
+    // data) and the paths it collects are read INSIDE the immediate
+    // transaction that deletes, so a write cannot reach the tape, or be
+    // planned, between the checks and the cascade. A refusal drops the
+    // transaction, which rolls back nothing written.
+    let tx = crate::db::busy::immediate_tx(conn)?;
+
+    let (snap_id, status): (i64, String) = tx
         .query_row(
             "SELECT id, status FROM snapshots WHERE unit_id = ?1 AND version = ?2",
             params![unit.id, version],
@@ -3576,18 +3736,18 @@ pub fn snapshot_delete(
 
     // Check if snapshot has been written to tape: a completed write, or a
     // range of one (#478), whose slices are on its tape as surely.
-    if let Some(refusal) = snapshot_on_tape_refusal(conn, snap_id, version)? {
+    if let Some(refusal) = snapshot_on_tape_refusal(&tx, snap_id, version)? {
         return Err(TapectlError::Other(refusal));
     }
     // Issue #540: a write session that holds the staged slices, running now
     // or one that can be taken up again, before the cascade and whatever
     // `--force` says.
-    if let Some(refusal) = snapshot_write_hold_refusal(conn, snap_id, unit_name, version)? {
+    if let Some(refusal) = snapshot_write_hold_refusal(&tx, snap_id, unit_name, version)? {
         return Err(TapectlError::Other(refusal));
     }
 
     // Check if staged (allow with --force)
-    let staged_count: i64 = conn.query_row(
+    let staged_count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM stage_sets WHERE snapshot_id = ?1 AND status = 'staged'",
         params![snap_id],
         |row| row.get(0),
@@ -3604,10 +3764,10 @@ pub fn snapshot_delete(
     // `stage_slices`. So dropping these rows without first recording the
     // paths orphans those files permanently — no cleanup path can ever see
     // them again. Reachable today via `--force` (the only way to delete a
-    // snapshot that still has `staged` sets). Collected before the
+    // snapshot that still has `staged` sets). Collected inside the
     // transaction; unlinked after it commits, for the reason below.
     let staging_paths: Vec<String> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT sl.staging_path
              FROM stage_slices sl
              JOIN stage_sets ss ON ss.id = sl.stage_set_id
@@ -3620,11 +3780,11 @@ pub fn snapshot_delete(
     // `writes.session_dir` (migration 006) is the only handle a restarted
     // process has on a resumable write session's staging directory. Same
     // reasoning as `staging_paths` above (issue #176, mirrors #55):
-    // collected before the transaction, removed after commit, and only for
+    // collected inside the transaction, removed after commit, and only for
     // a directory no OTHER writes row still references — a multi-unit
     // `collection run` session shares one `session_dir` across snapshots.
     let session_dirs: Vec<String> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT DISTINCT session_dir FROM writes
              WHERE snapshot_id = ?1 AND session_dir IS NOT NULL",
         )?;
@@ -3652,7 +3812,7 @@ pub fn snapshot_delete(
     // such row's `write_position_id` and `stage_slice_id` come from the
     // same `write_positions` row. `verification_sessions` is evidence about
     // the *volume*, not this snapshot, and is never touched.
-    let tx = conn.unchecked_transaction()?;
+    before_the_commit();
     tx.execute(
         "DELETE FROM verification_results WHERE stage_slice_id IN
          (SELECT sl.id FROM stage_slices sl
@@ -7226,6 +7386,18 @@ mod tests {
             with_other_copy: bool,
         ) -> (Connection, i64) {
             let conn = crate::db::open_memory().unwrap();
+            let vol_id = seed_volume_with_one_unit(&conn, label, with_other_copy);
+            (conn, vol_id)
+        }
+
+        /// [`setup_volume_with_one_unit`]'s rows, seeded into `conn` (A-2,
+        /// #613: the floor's race tests need a catalog on a file, which a
+        /// second connection can open). Returns the retiring volume's id.
+        pub(super) fn seed_volume_with_one_unit(
+            conn: &Connection,
+            label: &str,
+            with_other_copy: bool,
+        ) -> i64 {
             conn.execute(
                 "INSERT INTO tenants (name, is_operator, status) VALUES ('t', 0, 'active')",
                 [],
@@ -7287,7 +7459,7 @@ mod tests {
                 .unwrap();
             }
 
-            (conn, vol_id)
+            vol_id
         }
 
         fn volume_status(conn: &Connection, vol_id: i64) -> String {
@@ -8709,6 +8881,105 @@ mod tests {
             }
         }
 
+        /// ADR-0012 item 315 (DP-1, #613): Tier 3 holds whenever no version
+        /// STILL IN SERVICE has a copy on a tape that counts. A unit whose
+        /// only tape copies are of a released version (`reclaimable` or
+        /// `purged`) is refused at Tier 3, `--force` included, as every other
+        /// floor treats a released version as given up. On the unfixed code
+        /// it passed Tier 3 and `--force` marked it tape-only.
+        #[test]
+        fn mark_tape_only_with_copies_only_of_a_released_version_is_tier3() {
+            for released in ["reclaimable", "purged"] {
+                let name = format!("mto-{released}");
+                let (conn, unit_id) = setup_unit_with_two_volumes(&name, "sealed");
+                conn.execute(
+                    "UPDATE snapshots SET status = ?1 WHERE unit_id = ?2",
+                    params![released, unit_id],
+                )
+                .unwrap();
+                let config = config_isolating_copy_count();
+                for force in [false, true] {
+                    let msg = unit_mark_tape_only(&conn, &config, &name, force, false)
+                        .expect_err("a released version's copies are not a copy for Tier 3")
+                        .to_string();
+                    assert!(
+                        msg.contains("has no copy on any tape")
+                            && msg.contains("versions given up (reclaimable or purged)")
+                            && msg.contains(&format!("v1, is {released}"))
+                            && msg.contains("tapectl snapshot create")
+                            && msg.contains("cannot be overridden"),
+                        "{released}, force {force}: {msg}"
+                    );
+                    let status: String = conn
+                        .query_row("SELECT status FROM units WHERE id = ?1", [unit_id], |r| {
+                            r.get(0)
+                        })
+                        .unwrap();
+                    assert_eq!(status, "active", "{released}, force {force}");
+                }
+            }
+        }
+
+        /// The control for item 315: a released v1 on tape beside an
+        /// in-service v2 with a copy passes Tier 3 (and, both copies being
+        /// v2's, the copy count too).
+        #[test]
+        fn mark_tape_only_with_an_in_service_copy_beside_a_released_one_passes_tier3() {
+            let name = "mto-released-and-current";
+            let (conn, unit_id) = setup_unit_with_two_volumes(name, "sealed");
+            conn.execute(
+                "UPDATE snapshots SET status = 'reclaimable' WHERE unit_id = ?1",
+                [unit_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+                 VALUES (?1, 2, 'full', 'current', '/src')",
+                [unit_id],
+            )
+            .unwrap();
+            let v2 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO stage_sets (snapshot_id, status, slice_size)
+                 VALUES (?1, 'staged', 524288)",
+                [v2],
+            )
+            .unwrap();
+            let set2 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 SELECT ?1, ?2, id, 'completed' FROM volumes",
+                params![set2, v2],
+            )
+            .unwrap();
+            unit_mark_tape_only(&conn, &config_isolating_copy_count(), name, false, false)
+                .expect("v2 is in service with two copies");
+        }
+
+        /// Item 315 must not refuse MORE than item 310 on a sound catalog:
+        /// two current versions, v1 with copies and v2 with none, is Tier 2
+        /// (v2's fact, which `--force` answers), never Tier 3. A MIN over
+        /// the current versions (`CoverageQuery::current_unit`) would read 0
+        /// here and refuse.
+        #[test]
+        fn mark_tape_only_with_one_current_version_on_tape_is_not_tier3() {
+            let name = "mto-v2-unwritten";
+            let (conn, unit_id) = setup_unit_with_two_volumes(name, "sealed");
+            conn.execute(
+                "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+                 VALUES (?1, 2, 'full', 'current', '/src')",
+                [unit_id],
+            )
+            .unwrap();
+            let config = config_isolating_copy_count();
+            let msg = unit_mark_tape_only(&conn, &config, name, false, false)
+                .expect_err("v2 has no copy: a Tier-2 fact")
+                .to_string();
+            assert!(!msg.contains("has no copy on any tape"), "{msg}");
+            unit_mark_tape_only(&conn, &config, name, true, false)
+                .expect("--force answers Tier 2: v1 is in service and on tape");
+        }
+
         /// tenant + unit + TWO snapshots: v1 ('current', the one to be
         /// marked reclaimable -- a newer version never demotes its
         /// predecessor, issue #362) and v2 ('current', the superseding
@@ -9292,6 +9563,251 @@ mod tests {
     /// binding, no volume knew which cartridge it was on, so only
     /// `compact-finish` ever wrote `pending_erase`. `volume retire` is named
     /// as a writer of it in the lifecycle diagram and finally is one.
+    /// A-2 with LC-1 (#613; ADR-0012 item 323): the retire family's
+    /// last-copy floor is read again inside the transaction that commits the
+    /// change. Each test answers the prompt (`--yes`), then, between the
+    /// prompt and the commit, another connection on the same catalog file
+    /// retires the unit's other copy with an ordinary `volume retire` (which
+    /// passes its own floor, since this command's volume still counts). The
+    /// command must then refuse and change nothing.
+    mod floor_read_again {
+        use super::*;
+
+        /// A catalog on a file: `L6-A` (sealed) and `OTHER-VOL` (sealed)
+        /// each hold `unitA` v1's only stage set; `L6-A` is mounted on
+        /// cartridge `BC-RET` (`in_use`). Returns (conn, db file, L6-A's id,
+        /// OTHER-VOL's id, the cartridge's id, the TempDir guard).
+        fn world() -> (
+            Connection,
+            std::path::PathBuf,
+            i64,
+            i64,
+            i64,
+            tempfile::TempDir,
+        ) {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let db_file = tmp.path().join("tapectl.db");
+            let conn = crate::db::open(&db_file).unwrap();
+            let a = super::volume_retire_consent::seed_volume_with_one_unit(&conn, "L6-A", true);
+            conn.execute(
+                "UPDATE volumes SET status = 'sealed' WHERE id = ?1",
+                params![a],
+            )
+            .unwrap();
+            let other: i64 = conn
+                .query_row(
+                    "SELECT id FROM volumes WHERE label = 'OTHER-VOL'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status)
+                 VALUES ('BC-RET', 'LTO-6', 2500000000000, 'in_use')",
+                [],
+            )
+            .unwrap();
+            let cart = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO cartridge_volumes (cartridge_id, volume_id) VALUES (?1, ?2)",
+                params![cart, a],
+            )
+            .unwrap();
+            (conn, db_file, a, other, cart, tmp)
+        }
+
+        /// Between the prompt and the commit: `volume retire OTHER-VOL --yes`
+        /// on a second connection, as another terminal would run it.
+        fn retire_the_other_copy_before_the_commit(db_file: &Path) {
+            let db_file = db_file.to_path_buf();
+            BEFORE_THE_COMMIT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let other = crate::db::open(&db_file).unwrap();
+                    volume_retire(&other, &Config::default(), "OTHER-VOL", true, false, false)
+                        .expect("the other retirement passes its own floor: L6-A still counts");
+                }));
+            });
+        }
+
+        fn status_of(conn: &Connection, table: &str, id: i64) -> String {
+            conn.query_row(
+                &format!("SELECT status FROM {table} WHERE id = ?1"),
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        }
+
+        fn events_on(conn: &Connection, entity_type: &str, id: i64) -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE entity_type = ?1 AND entity_id = ?2",
+                params![entity_type, id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        }
+
+        /// What the in-transaction refusal must say: that the catalog changed
+        /// since the prompt, that a copy counted then and not now, that
+        /// nothing was changed, and the floor's own reading (with its
+        /// remedies).
+        fn assert_says_what_changed(msg: &str) {
+            assert!(
+                msg.contains("since the question was answered")
+                    && msg.contains("no longer counts")
+                    && msg.contains("Nothing was changed")
+                    && msg.contains("LAST eligible copy"),
+                "{msg}"
+            );
+        }
+
+        #[test]
+        fn volume_retire_refuses_when_the_other_copy_went_before_the_commit() {
+            let (conn, db_file, a, other, cart, _tmp) = world();
+            retire_the_other_copy_before_the_commit(&db_file);
+            let run = volume_retire(&conn, &Config::default(), "L6-A", true, false, false);
+            BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+            let msg = run
+                .expect_err("both last copies retired: the floor must be read again")
+                .to_string();
+            assert_says_what_changed(&msg);
+            assert_eq!(
+                status_of(&conn, "volumes", other),
+                "retired",
+                "the race ran"
+            );
+            assert_eq!(status_of(&conn, "volumes", a), "sealed");
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+            assert_eq!(events_on(&conn, "volume", a), 0, "no audit row either");
+            assert_eq!(events_on(&conn, "cartridge", cart), 0);
+        }
+
+        #[test]
+        fn cartridge_retire_refuses_when_the_other_copy_went_before_the_commit() {
+            let (conn, db_file, a, other, cart, _tmp) = world();
+            retire_the_other_copy_before_the_commit(&db_file);
+            let run = cartridge_retire(
+                &conn,
+                &Config::default(),
+                "BC-RET",
+                Some("worn"),
+                false,
+                true,
+                false,
+                false,
+            );
+            BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+            let msg = run
+                .expect_err("both last copies retired: the floor must be read again")
+                .to_string();
+            assert_says_what_changed(&msg);
+            assert_eq!(
+                status_of(&conn, "volumes", other),
+                "retired",
+                "the race ran"
+            );
+            assert_eq!(status_of(&conn, "volumes", a), "sealed");
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+            let notes: Option<String> = conn
+                .query_row("SELECT notes FROM cartridges WHERE id = ?1", [cart], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(notes, None, "the reason is not appended either");
+            assert_eq!(events_on(&conn, "volume", a), 0);
+            assert_eq!(events_on(&conn, "cartridge", cart), 0);
+        }
+
+        #[test]
+        fn cartridge_mark_erased_refuses_when_the_other_copy_went_before_the_commit() {
+            let (conn, db_file, a, other, cart, _tmp) = world();
+            retire_the_other_copy_before_the_commit(&db_file);
+            // `--force`: the cartridge is `in_use`, so the Tier-2 prompt is
+            // asked and answered.
+            let run = cartridge_mark_erased(&conn, "BC-RET", true, false, false, false);
+            BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+            let msg = run
+                .expect_err("both last copies gone: the floor must be read again")
+                .to_string();
+            assert_says_what_changed(&msg);
+            assert_eq!(
+                status_of(&conn, "volumes", other),
+                "retired",
+                "the race ran"
+            );
+            assert_eq!(status_of(&conn, "volumes", a), "sealed");
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+            let open: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM cartridge_volumes
+                     WHERE cartridge_id = ?1 AND unmounted_at IS NULL",
+                    [cart],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(open, 1, "the mount stays open");
+            assert_eq!(events_on(&conn, "volume", a), 0);
+            assert_eq!(events_on(&conn, "cartridge", cart), 0);
+        }
+
+        #[test]
+        fn compact_finish_refuses_when_the_other_copy_went_before_the_commit() {
+            let (conn, db_file, a, other, cart, _tmp) = world();
+            retire_the_other_copy_before_the_commit(&db_file);
+            let run = crate::volume::write::compact_finish(&conn, &Config::default(), "L6-A", true);
+            BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+            let msg = run
+                .expect_err("both last copies retired: the floor must be read again")
+                .to_string();
+            assert_says_what_changed(&msg);
+            assert_eq!(
+                status_of(&conn, "volumes", other),
+                "retired",
+                "the race ran"
+            );
+            assert_eq!(status_of(&conn, "volumes", a), "sealed");
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+            assert_eq!(events_on(&conn, "volume", a), 0);
+        }
+
+        /// The control: with nothing changed between the prompt and the
+        /// commit, each command commits exactly as before.
+        #[test]
+        fn with_no_change_before_the_commit_each_command_commits_as_before() {
+            let (conn, _db, a, other, cart, _tmp) = world();
+            volume_retire(&conn, &Config::default(), "L6-A", true, false, false).unwrap();
+            assert_eq!(status_of(&conn, "volumes", a), "retired");
+            assert_eq!(status_of(&conn, "volumes", other), "sealed");
+            assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
+            assert_eq!(events_on(&conn, "volume", a), 1);
+
+            let (conn, _db, a, _, cart, _tmp) = world();
+            cartridge_retire(
+                &conn,
+                &Config::default(),
+                "BC-RET",
+                None,
+                false,
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(status_of(&conn, "volumes", a), "retired");
+            assert_eq!(status_of(&conn, "cartridges", cart), "retired_permanent");
+
+            let (conn, _db, a, _, cart, _tmp) = world();
+            cartridge_mark_erased(&conn, "BC-RET", true, false, false, false).unwrap();
+            assert_eq!(status_of(&conn, "volumes", a), "erased");
+            assert_eq!(status_of(&conn, "cartridges", cart), "available");
+
+            let (conn, _db, a, _, cart, _tmp) = world();
+            crate::volume::write::compact_finish(&conn, &Config::default(), "L6-A", true).unwrap();
+            assert_eq!(status_of(&conn, "volumes", a), "retired");
+            assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
+        }
+    }
+
     mod volume_retire_frees_its_cartridge {
         use super::*;
 
@@ -11398,6 +11914,59 @@ mod tests {
                 f.display()
             );
         }
+    }
+
+    /// A-5 (#613), a sibling of #540: a write that reaches the tape between
+    /// what `snapshot delete` checked (no write on tape, no session holding
+    /// the slices) and its delete never has its snapshot deleted under it:
+    /// either the write waits for the delete, or the delete sees the write
+    /// and refuses. On the parent the checks ran outside the delete's
+    /// transaction, and the cascade deleted a snapshot with a completed
+    /// write, the write's own row with it.
+    #[test]
+    fn a_write_completed_in_the_delete_window_never_loses_its_snapshot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_file = tmp.path().join("tapectl.db");
+        let conn = crate::db::open(&db_file).unwrap();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
+            [],
+        )
+        .unwrap();
+        let tid = conn.last_insert_rowid();
+        let (snap_id, _files) = add_unit_snapshot(&conn, tid, "unit1", tmp.path());
+        let volume_id = insert_volume(&conn, "VOL-SEALS");
+
+        let other = Connection::open(&db_file).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let landed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = landed.clone();
+        BEFORE_THE_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // Busy is the write waiting for the delete: that is fine.
+                let wrote = other.execute(
+                    "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                     SELECT id, snapshot_id, ?2, 'completed' FROM stage_sets
+                      WHERE snapshot_id = ?1",
+                    params![snap_id, volume_id],
+                );
+                seen.set(matches!(wrote, Ok(1)));
+            }));
+        });
+        let run = snapshot_delete(&conn, "unit1", 1, true, false);
+        BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+
+        let snapshot_there: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM snapshots WHERE id = ?1)",
+                params![snap_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !landed.get() || (snapshot_there && run.is_err()),
+            "a completed write landed on v1 and the delete took it (delete: {run:?})"
+        );
     }
 
     /// #478: a `range` write holds a run of the version's slices on its

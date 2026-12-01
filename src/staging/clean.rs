@@ -836,32 +836,40 @@ pub(crate) fn release_covered_slices(
     floor: i64,
 ) -> Result<CleanReport> {
     let mut report = CleanReport::default();
-    let candidate: bool = conn.query_row(
-        &format!(
-            "SELECT EXISTS (SELECT 1 FROM stage_sets
-                             WHERE id = ?1 AND status = 'staged' AND {})",
-            slice_release_candidate_predicate_sql("?1")
-        ),
-        params![stage_set_id],
-        |row| row.get(0),
-    )?;
-    if !candidate {
-        return Ok(report);
-    }
-    if drop_held(conn, vec![(stage_set_id, ())], &mut report)?.is_empty() {
-        return Ok(report);
-    }
-
     let floor = floor.max(1);
     // Filled by the transaction below, afresh on each attempt.
     let mut released: Vec<(i64, Option<String>)> = Vec::new();
     let mut short: Vec<i64> = Vec::new();
     let mut cleaned = false;
+    let mut held = CleanReport::default();
+    // A-5 (#613), the per-slice sibling of #540: whether the set is a
+    // candidate, and `drop_held`'s two facts, are decided INSIDE the
+    // immediate transaction that releases, as `clean_staging` decides them.
+    // Chosen before it, a write planned onto the set in between had its
+    // covered slices released under it. A retry on a busy catalog chooses
+    // again.
     crate::db::busy::retry(
         crate::db::busy::BusyPolicy::DEFAULT,
         "the staging release",
         || {
             let tx = crate::db::busy::immediate_tx(conn)?;
+            released = Vec::new();
+            short = Vec::new();
+            cleaned = false;
+            held = CleanReport::default();
+            let candidate: bool = tx.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM stage_sets
+                                     WHERE id = ?1 AND status = 'staged' AND {})",
+                    slice_release_candidate_predicate_sql("?1")
+                ),
+                params![stage_set_id],
+                |row| row.get(0),
+            )?;
+            if !candidate || drop_held(&tx, vec![(stage_set_id, ())], &mut held)?.is_empty() {
+                return Ok(());
+            }
+            in_the_window();
             let already = released_slice_ids(&tx, stage_set_id)?;
             let all = crate::policy::coverage::slice_copies(&tx, stage_set_id)?;
             let any_slice = !all.is_empty();
@@ -922,6 +930,8 @@ pub(crate) fn release_covered_slices(
             Ok(())
         },
     )?;
+    report.held_by_live_session = held.held_by_live_session;
+    report.held_by_pending_rewrite = held.held_by_pending_rewrite;
 
     if !released.is_empty() {
         report.slices_released.push((
@@ -1803,6 +1813,63 @@ mod tests {
             );
             drop(held);
         }
+    }
+
+    /// A-5 (#613), the per-slice sibling of #540: a write planned by
+    /// another process between the choice `release_covered_slices` makes
+    /// (the set is a candidate, nothing holds it) and its release never has
+    /// its slices released under it. On the parent the choice was made
+    /// outside the release's transaction, and the covered slice was
+    /// released with the plan on the set.
+    #[test]
+    fn a_write_planned_in_the_per_slice_release_window_never_loses_its_slices() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_file = tmp.path().join("tapectl.db");
+        let conn = db::open(&db_file).unwrap();
+        let (set, path, dir) = seed_stage_set_rows(&conn, "staged");
+        seed_range_on(&conn, set, "V-T1", 1..=1);
+
+        let other = Connection::open(&db_file).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        IN_THE_WINDOW.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let planned = (|| -> rusqlite::Result<()> {
+                    let tx = other.unchecked_transaction()?;
+                    tx.execute(
+                        "INSERT INTO volumes (label, backend_type, backend_name,
+                                              capacity_bytes, status)
+                         VALUES ('V-NEXT', 'lto', 'lto0', 2500000000000, 'initialized')",
+                        [],
+                    )?;
+                    let volume_id = tx.last_insert_rowid();
+                    tx.execute(
+                        "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                         SELECT id, snapshot_id, ?2, 'planned' FROM stage_sets WHERE id = ?1",
+                        params![set, volume_id],
+                    )?;
+                    tx.commit()
+                })();
+                // Busy is the plan waiting for the release: that is fine.
+                let _ = planned;
+            }));
+        });
+        let run = release_covered_slices(&conn, &config_for(dir.path()), set, 1);
+        IN_THE_WINDOW.with(|hook| hook.borrow_mut().take());
+        let report = run.unwrap();
+
+        let planned: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM writes WHERE stage_set_id = ?1 AND status = 'planned'",
+                params![set],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            planned == 0 || (report.slices_released.is_empty() && path.exists()),
+            "a write was planned on set {set} and the release took its slice ({report:?}, \
+             slice there: {})",
+            path.exists()
+        );
     }
 
     /// A `'failed'` stage_set with NO `stage_slices` rows (a crash before
