@@ -545,21 +545,63 @@ pub fn live_volume_sessions(conn: &Connection) -> Vec<i64> {
 /// way to put a pid to "held"; it is best-effort and says so by returning
 /// nothing: `/proc/locks` unreadable, the file gone, the holder in a PID
 /// namespace this one cannot name (the kernel shows pid 0 then).
+///
+/// Every caller asks just after finding the lock held, so a read that finds
+/// no holder is read again, up to [`PROC_LOCKS_READS`] reads in all (#610
+/// P-9). `/proc/locks` is not one snapshot: the kernel hands it out about a
+/// page per `read`, and each `read` starts again at the next line's place
+/// (its count from the top) in the list. A lock released between two reads,
+/// on a line before that place, moves every later line up by one, and the
+/// line at the seam is skipped, ours included. The file is read into one
+/// large buffer so a `read` takes a whole page (fewer seams than std's small
+/// first reads). Measured on vm-desk1, 3,000 lookups of one held flock
+/// beside 320 churned ones, twice: `fs::read_to_string` missed the holder
+/// 177 and 526 times, one large-buffer read 11 and 24, these reads none.
 pub fn lock_holder_pids(lockfile: &Path) -> Vec<u32> {
     use std::os::unix::fs::MetadataExt;
     let Ok(meta) = fs::metadata(lockfile) else {
         return Vec::new();
     };
-    let Ok(text) = fs::read_to_string("/proc/locks") else {
-        return Vec::new();
-    };
     let dev = meta.dev();
-    parse_proc_locks(
-        &text,
-        nix::sys::stat::major(dev),
-        nix::sys::stat::minor(dev),
-        meta.ino(),
-    )
+    let (major, minor) = (nix::sys::stat::major(dev), nix::sys::stat::minor(dev));
+    first_holders(PROC_LOCKS_READS, read_proc_locks, |text| {
+        parse_proc_locks(text, major, minor, meta.ino())
+    })
+}
+
+/// How many times [`lock_holder_pids`] reads `/proc/locks` before it says
+/// the kernel names no holder: a bound, so an unheld lock costs a few reads
+/// of a small file, never a wait.
+const PROC_LOCKS_READS: usize = 4;
+
+/// `/proc/locks` whole, into a buffer large enough that each `read` takes
+/// what the kernel offers (about a page); `None` when it cannot be read.
+fn read_proc_locks() -> Option<String> {
+    use std::io::Read;
+    let mut text = String::with_capacity(64 * 1024);
+    File::open("/proc/locks")
+        .and_then(|mut f| f.read_to_string(&mut text))
+        .ok()?;
+    Some(text)
+}
+
+/// The holders `parse` finds in the first of up to `reads` reads that names
+/// any; none when every read names none or a read fails.
+fn first_holders(
+    reads: usize,
+    mut read: impl FnMut() -> Option<String>,
+    parse: impl Fn(&str) -> Vec<u32>,
+) -> Vec<u32> {
+    for _ in 0..reads {
+        let Some(text) = read() else {
+            return Vec::new();
+        };
+        let pids = parse(&text);
+        if !pids.is_empty() {
+            return pids;
+        }
+    }
+    Vec::new()
 }
 
 /// The pids of the `flock` holders of file `ino` on device `major:minor` in
@@ -701,6 +743,49 @@ mod tests {
         assert_eq!(parse_proc_locks(text, 0xfd, 0x10, 2883616), vec![1662]);
         assert!(parse_proc_locks(text, 0xfd, 0x10, 99).is_empty());
         assert!(parse_proc_locks("", 0xfd, 0x10, 2883617).is_empty());
+    }
+
+    /// #610 P-9: a read of `/proc/locks` that skipped the holder's line (a
+    /// lock released before it between two of the kernel's pages) is read
+    /// again; the reads are bounded, and a read that fails ends them.
+    #[test]
+    fn a_read_that_misses_the_holder_is_read_again_within_a_bound() {
+        let holder = "1: FLOCK  ADVISORY  WRITE 1661 fd:10:2883617 0 EOF\n";
+        let parse = |t: &str| parse_proc_locks(t, 0xfd, 0x10, 2883617);
+        let mut texts = vec!["", "", holder].into_iter();
+        let mut reads = 0;
+        let found = first_holders(
+            PROC_LOCKS_READS,
+            || {
+                reads += 1;
+                texts.next().map(str::to_string)
+            },
+            parse,
+        );
+        assert_eq!((found, reads), (vec![1661], 3));
+
+        let mut reads = 0;
+        let found = first_holders(
+            PROC_LOCKS_READS,
+            || {
+                reads += 1;
+                Some(String::new())
+            },
+            parse,
+        );
+        assert!(found.is_empty());
+        assert_eq!(reads, PROC_LOCKS_READS, "bounded, never a wait");
+
+        let mut reads = 0;
+        let found = first_holders(
+            PROC_LOCKS_READS,
+            || {
+                reads += 1;
+                None
+            },
+            parse,
+        );
+        assert_eq!((found.len(), reads), (0, 1), "an unreadable file is not retried");
     }
 
     /// The real `/proc/locks`, against a lock this very process holds: its
