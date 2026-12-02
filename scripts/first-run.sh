@@ -1307,7 +1307,10 @@ note "Yours now: print $KIT_OUT/COVER.txt, put the new catalog.db.age, RESTORE.s
 # ---------------------------------------------------------------- upgrade 11
 uhdr 11 "A catalog backup made by $NEW_VER"
 uskip || {
-if [ -n "$HOME_DIR" ]; then
+# TAPECTL_UPGRADE_BACKUP_UNIT_FOR_HOME=1 is a test seam, as TAPECTL_INSTALL_BIN is:
+# the upgrade harness puts a stand-in tapectl-backup.service in /run that backs
+# up its throwaway home, and sets it so this step's report is proven (#604).
+if [ -n "$HOME_DIR" ] && [ "${TAPECTL_UPGRADE_BACKUP_UNIT_FOR_HOME:-}" != 1 ]; then
   note "--home $HOME_DIR is not the host's installed home: no backup unit is started for it"
 elif ! command -v systemctl >/dev/null 2>&1 || ! systemctl cat tapectl-backup.service >/dev/null 2>&1; then
   note "tapectl-backup.service is not installed on this host (step 14 installs it): no copy taken"

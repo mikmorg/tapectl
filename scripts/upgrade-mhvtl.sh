@@ -23,6 +23,14 @@
 #          a throwaway home, with its binary "installed" at $RUN/install/tapectl
 #          (the TAPECTL_INSTALL_BIN seam). The old binary then writes one sealed
 #          volume, UPG-1, on cartridge P, which binds P's chip serial.
+#   A      step 2 and its records (#543 criteria 1 and 2, #604), each run in a
+#          state directory of its own: --upgrade --to 2 backs up with the OLD
+#          binary; run again it reuses that backup and states its age; past
+#          TAPECTL_UPGRADE_BACKUP_MAX_AGE it takes a new one (and a value that is
+#          not a number is refused); step 4 refuses with no kept binary, and steps
+#          4 and 5 refuse with no recorded backup (step 5 with the new binary
+#          installed by hand, the catalog left unmigrated). Its backups are then
+#          removed and the old binary is installed again.
 #   U1     the candidate's first-run.sh --upgrade, --barcode <P's serial>: steps
 #          1-8 run (the catalog backed up with the OLD binary and checked, the old
 #          binary kept, the new one installed, the migrations, step 14's plan, the
@@ -32,6 +40,12 @@
 #          upgrade resumes (steps 2-4 checked as done, not redone), rehearses on T
 #          (the timer seen stopped during it and active after), regenerates the
 #          Heir Kit and checks its copy of tapectl against the installed one.
+#   S      step 11 (#543 criterion 4, #604) through first-run.sh's seam
+#          TAPECTL_UPGRADE_BACKUP_UNIT_FOR_HOME=1, against a stand-in
+#          tapectl-backup.service in /run: the candidate's wrapper backing up this
+#          run's home (step 11 names the copy), a service that exits 75 (it says
+#          no copy was written), and one that ends 0 and writes nothing (it says
+#          none appeared).
 #   U3     --upgrade --from 12 with leftovers planted in a stand-in HOME, the work
 #          directory, the previous backup directory and the install directory:
 #          each is listed and still there (--auto never removes), what the step
@@ -48,8 +62,10 @@
 # real run is the release after 2.0.0.
 #
 # Not covered, on purpose: tidy's removal (it needs a typed word, never given
-# under --auto), step 11's start of a real tapectl-backup.service, and a real
-# release build (the build rule: debug only). With no migration between the two
+# under --auto), the host's real tapectl-backup.service (phase S starts a
+# stand-in), a rollback that puts the previous release's wrappers back (#543 3b:
+# under --home step 14 only plans, so neither release's wrappers are installed
+# here), and a real release build (the build rule: debug only). With no migration between the two
 # versions the schema check proves N -> N, and the run says so.
 #
 # It never takes /tmp/tapectl-tape.lock itself (step 12's lifecycle suite takes
@@ -249,14 +265,14 @@ sudo chown "$SVC_USER" "$RUN/old-backups" "$RUN/backups" && sudo chmod 0700 "$RU
 # calendar that never comes. Removed on exit, whatever the result.
 standin_remove() {
     sudo systemctl stop tapectl-drive-poll.timer tapectl-drive-poll.service >/dev/null 2>&1
-    for u in tapectl-drive-poll.timer tapectl-drive-poll.service; do
+    for u in tapectl-drive-poll.timer tapectl-drive-poll.service tapectl-backup.service; do
         if sudo grep -qF "$STANDIN_MARK" "/run/systemd/system/$u" 2>/dev/null; then sudo rm -f "/run/systemd/system/$u"; fi
     done
     sudo systemctl daemon-reload
 }
 trap standin_remove EXIT
 standin_remove
-for u in tapectl-drive-poll.timer tapectl-drive-poll.service; do
+for u in tapectl-drive-poll.timer tapectl-drive-poll.service tapectl-backup.service; do
     [ ! -e "/run/systemd/system/$u" ] || die "/run/systemd/system/$u exists and is not this script's stand-in"
 done
 sudo tee /run/systemd/system/tapectl-drive-poll.service >/dev/null <<EOF
@@ -388,6 +404,100 @@ step_p_serial() {
 check production_cartridge_known step_p_serial
 must production_cartridge_known
 S_BEFORE="$(db_version "$DB" | cut -d' ' -f1)"
+BACKUP="$RUN/backups/tapectl-pre-$NEW_VER.db"
+KEPT="$RUN/install/tapectl-$PREV_VER"
+
+# ---------- phase A: step 2's backup and its age, steps 4 and 5 without their records ----------
+# #543 criteria 1 and 2 as behaviour (#604). Each run here keeps its records in a
+# state directory of its own, so U1 starts as if none of this had run; the
+# backups it takes are removed at its end, and the old binary is installed again.
+echo "upgrade: phase A — step 2's backup age, steps 4 and 5 without steps 2 and 3; output $RUN/A*.out"
+A_STATE="$RUN/state-a"; B_STATE="$RUN/state-b"
+a_state() { sed -n "s/^$2=//p" "$1/tapectl/upgrade-$NEW_VER" 2>/dev/null | tail -n 1; }
+still_prev() { [ "$("$TAPECTL_INSTALL_BIN" --version)" = "$PREV_LINE" ] || { echo "the installed binary is not $FROM_TAG: $("$TAPECTL_INSTALL_BIN" --version)"; return 1; }; }
+step_a_backup_taken() {
+    XDG_STATE_HOME="$A_STATE" upgrade --to 2 </dev/null >"$RUN/A1.out" 2>&1 || { tail -30 "$RUN/A1.out"; return 1; }
+    has "$RUN/A1.out" "backed up with $PREV_VER: $BACKUP" || return 1
+    [ "$(a_state "$A_STATE" backup)" = "$BACKUP" ] || { echo "state-a records backup '$(a_state "$A_STATE" backup)'"; return 1; }
+    still_prev
+}
+check a_step_2_backs_up_with_the_old_binary step_a_backup_taken
+must a_step_2_backs_up_with_the_old_binary
+step_a_backup_reused() {
+    XDG_STATE_HOME="$A_STATE" upgrade --to 2 </dev/null >"$RUN/A2.out" 2>&1 || { tail -30 "$RUN/A2.out"; return 1; }
+    has "$RUN/A2.out" "resuming the upgrade from $PREV_VER to $NEW_VER" \
+        && has "$RUN/A2.out" "taken already: $BACKUP (0 h " && has "$RUN/A2.out" " min old, schema $S_BEFORE, integrity ok)" || return 1
+    hasnt "$RUN/A2.out" "is not reused" || return 1
+    [ "$(a_state "$A_STATE" backup)" = "$BACKUP" ] || { echo "the recorded backup moved to '$(a_state "$A_STATE" backup)'"; return 1; }
+}
+check a_backup_reused_states_its_age step_a_backup_reused
+step_a_backup_too_old() {
+    local nb
+    sleep 2
+    XDG_STATE_HOME="$A_STATE" TAPECTL_UPGRADE_BACKUP_MAX_AGE=1 upgrade --to 2 </dev/null >"$RUN/A3.out" 2>&1 || { tail -30 "$RUN/A3.out"; return 1; }
+    has "$RUN/A3.out" "the backup $BACKUP is 0 h 0 min old and $PREV_VER is still installed" \
+        && has "$RUN/A3.out" "it is not reused, a new one is taken" \
+        && has "$RUN/A3.out" "tapectl-pre-$NEW_VER.db is there already" || return 1
+    nb="$(a_state "$A_STATE" backup)"
+    case "$nb" in "$RUN/backups/tapectl-pre-$NEW_VER-"*Z.db) ;; *) echo "the new backup recorded is '$nb'"; return 1 ;; esac
+    has "$RUN/A3.out" "backed up with $PREV_VER: $nb" || return 1
+    [ "$(db_version "$nb")" = "$S_BEFORE True" ] || { echo "$nb reads '$(db_version "$nb")'"; return 1; }
+    still_prev
+}
+check a_backup_past_max_age_is_taken_again step_a_backup_too_old
+step_a_max_age_not_a_number() {
+    local rc
+    XDG_STATE_HOME="$A_STATE" TAPECTL_UPGRADE_BACKUP_MAX_AGE=soon upgrade --to 2 </dev/null >"$RUN/A4.out" 2>&1; rc=$?
+    [ "$rc" -eq 1 ] || { echo "exit $rc, not 1"; tail -20 "$RUN/A4.out"; return 1; }
+    has "$RUN/A4.out" "TAPECTL_UPGRADE_BACKUP_MAX_AGE must be a number of seconds, got 'soon'"
+}
+check a_max_age_not_a_number_refused step_a_max_age_not_a_number
+# Step 4 with step 2's backup recorded and no kept binary (step 3 never ran).
+step_a_step_4_no_kept() {
+    local rc
+    XDG_STATE_HOME="$A_STATE" upgrade --from 4 --to 4 </dev/null >"$RUN/A5.out" 2>&1; rc=$?
+    [ "$rc" -eq 1 ] || { echo "exit $rc, not 1"; tail -20 "$RUN/A5.out"; return 1; }
+    has "$RUN/A5.out" "no kept copy of $PREV_VER at $KEPT (step 3)" || return 1
+    [ ! -e "$KEPT" ] || { echo "$KEPT exists"; return 1; }
+    still_prev
+}
+check a_step_4_refuses_without_step_3 step_a_step_4_no_kept
+# A state that records the upgrade's start and nothing else: what --from 4 or
+# --from 5 meets when steps 2 and 3 were skipped.
+mkdir -p "$B_STATE/tapectl" && printf 'old=%s\n' "$PREV_VER" >"$B_STATE/tapectl/upgrade-$NEW_VER"
+step_a_step_4_no_backup() {
+    local rc
+    XDG_STATE_HOME="$B_STATE" upgrade --from 4 --to 4 </dev/null >"$RUN/A6.out" 2>&1; rc=$?
+    [ "$rc" -eq 1 ] || { echo "exit $rc, not 1"; tail -20 "$RUN/A6.out"; return 1; }
+    has "$RUN/A6.out" "records no backup from step 2" || return 1
+    still_prev
+}
+check a_step_4_refuses_without_step_2 step_a_step_4_no_backup
+# Step 5 with the new binary installed by hand and no record of steps 2 and 3:
+# step 1 never opens the catalog, and step 5 refuses before its first open, so
+# the catalog stays at the old schema. The old binary goes back whatever happens.
+step_a_step_5_no_backup() {
+    local rc ok=0
+    install -m 0755 "$RUN/builds/cand/tapectl" "$TAPECTL_INSTALL_BIN" || return 1
+    XDG_STATE_HOME="$B_STATE" upgrade --from 5 --to 5 </dev/null >"$RUN/A7.out" 2>&1; rc=$?
+    if [ "$rc" -ne 1 ]; then echo "exit $rc, not 1"; tail -20 "$RUN/A7.out"
+    elif has "$RUN/A7.out" "records no backup from step 2"; then ok=1; fi
+    install -m 0755 "$RUN/builds/prev/tapectl" "$TAPECTL_INSTALL_BIN" || { echo "cannot put $FROM_TAG back"; return 1; }
+    hasnt "$RUN/A7.out" "the catalog's schema:" || ok=0
+    [ "$(db_version "$DB")" = "$S_BEFORE True" ] || { echo "the catalog reads '$(db_version "$DB")', not schema $S_BEFORE"; ok=0; }
+    [ "$ok" = 1 ] && still_prev
+}
+check a_step_5_refuses_without_step_2 step_a_step_5_no_backup
+must a_step_5_refuses_without_step_2
+# U1 takes its own step-2 backup at tapectl-pre-$NEW_VER.db: clear what phase A took.
+step_a_clear() {
+    sudo -u "$SVC_USER" -H find "$RUN/backups" -maxdepth 1 -type f -name "tapectl-pre-$NEW_VER*" -delete || return 1
+    [ -z "$(sudo -u "$SVC_USER" -H find "$RUN/backups" -mindepth 1 -print -quit)" ] \
+        || { echo "$RUN/backups is not empty: $(sudo -u "$SVC_USER" -H ls -A "$RUN/backups")"; return 1; }
+    still_prev
+}
+check a_cleared_for_u1 step_a_clear
+must a_cleared_for_u1
 
 # ---------- phase U1: --upgrade, refused at the rehearsal ----------
 echo "upgrade: phase U1 — --upgrade --barcode $P_SERIAL (the production cartridge); output $RUN/U1.out"
@@ -401,8 +511,6 @@ step_u1() {
 check u1_rehearsal_refuses_the_production_cartridge step_u1
 must u1_rehearsal_refuses_the_production_cartridge
 U_STATE="$RUN/state/tapectl/upgrade-$NEW_VER"
-BACKUP="$RUN/backups/tapectl-pre-$NEW_VER.db"
-KEPT="$RUN/install/tapectl-$PREV_VER"
 step_u1_backup() {
     sudo -u "$SVC_USER" -H test -s "$BACKUP" || { echo "no backup at $BACKUP"; return 1; }
     [ "$(db_version "$BACKUP")" = "$S_BEFORE True" ] || { echo "the backup reads '$(db_version "$BACKUP")', not schema $S_BEFORE intact"; return 1; }
@@ -507,6 +615,64 @@ step_u2_kit() {
         && has "$RUN/U2.out" "no backup unit is started"
 }
 check u2_kit_regenerated_with_the_new_binary step_u2_kit
+
+# ---------- phase S: step 11 says what the backup service did ----------
+# #543 criterion 4 as behaviour (#604). U2 proved that a --home run starts no
+# backup unit; here TAPECTL_UPGRADE_BACKUP_UNIT_FOR_HOME=1 (first-run.sh's seam)
+# lets step 11 start a stand-in tapectl-backup.service in /run three ways: the
+# candidate's own wrapper backing up this run's home, a service that exits 75
+# (the wrapper's "catalog busy"), and one that ends 0 and writes nothing.
+echo "upgrade: phase S — step 11 against three stand-in backup units; output $RUN/S*.out"
+SVC_HOME="$(getent passwd "$SVC_USER" | cut -d: -f6)"
+standin_backup() { # standin_backup <ExecStart line>
+    sudo tee /run/systemd/system/tapectl-backup.service >/dev/null <<EOF
+$STANDIN_MARK
+[Unit]
+Description=upgrade-mhvtl.sh stand-in for the catalog backup unit
+[Service]
+Type=oneshot
+User=$SVC_USER
+Environment=HOME=$SVC_HOME
+Environment=TAPECTL_HOME=$RUN/home
+Environment=TAPECTL_BIN=$TAPECTL_INSTALL_BIN
+Environment=TAPECTL_BACKUP_DIR=$RUN/backups
+ExecStart=$1
+SuccessExitStatus=75
+EOF
+    sudo systemctl daemon-reload
+}
+step11() { TAPECTL_UPGRADE_BACKUP_UNIT_FOR_HOME=1 upgrade --from 11 --to 11 </dev/null >"$1" 2>&1 || { tail -30 "$1"; return 1; }; }
+new_copies() { sudo -u "$SVC_USER" -H find "$RUN/backups" -maxdepth 1 -type f -name 'tapectl-2*.db' | sort; }
+step_s_copy() {
+    local before copy
+    before="$(new_copies)"
+    standin_backup "/bin/bash $CAND/contrib/systemd/tapectl-scheduled-backup.sh" || return 1
+    step11 "$RUN/S1.out" || return 1
+    copy="$(comm -13 <(printf '%s\n' "$before") <(new_copies) | tail -n 1)"
+    [ -n "$copy" ] || { echo "no new tapectl-*.db in $RUN/backups"; journalctl -u tapectl-backup.service -n 20 --no-pager; return 1; }
+    has "$RUN/S1.out" "tapectl-backup.service wrote a copy: $copy" || return 1
+    [ "$(db_version "$copy")" = "$MIG_TOP True" ] || { echo "$copy reads '$(db_version "$copy")'"; return 1; }
+    sudo -u "$SVC_USER" -H rm -f "$copy"
+}
+check s_step_11_names_the_copy_written step_s_copy
+step_s_busy() {
+    local before
+    before="$(new_copies)"
+    standin_backup "/bin/sh -c 'exit 75'" || return 1
+    step11 "$RUN/S2.out" || return 1
+    has "$RUN/S2.out" "tapectl-backup.service exited 75 (catalog busy" && has "$RUN/S2.out" "wrote NO copy" || return 1
+    hasnt "$RUN/S2.out" "wrote a copy:" || return 1
+    [ "$(new_copies)" = "$before" ] || { echo "a copy appeared"; return 1; }
+}
+check s_step_11_says_exit_75_wrote_nothing step_s_busy
+step_s_nothing() {
+    standin_backup /bin/true || return 1
+    step11 "$RUN/S3.out" || return 1
+    has "$RUN/S3.out" "tapectl-backup.service started and no new tapectl-*.db appeared in $RUN/backups (service exit status 0)" || return 1
+    hasnt "$RUN/S3.out" "wrote a copy:"
+}
+check s_step_11_says_no_copy_appeared step_s_nothing
+sudo rm -f /run/systemd/system/tapectl-backup.service && sudo systemctl daemon-reload
 
 # ---------- phase U3: the tidy, and the rollback ----------
 FAKEHOME="$RUN/fakehome"
