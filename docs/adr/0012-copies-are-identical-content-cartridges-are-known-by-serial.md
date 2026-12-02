@@ -4512,3 +4512,34 @@ CTO wrote: "Merge and tag".
      which reports `tapectl 2.1.0 (v2.1.0, 2026-12-01)`. Item 324's hold ends: the production
      run (Stage 7 steps 2 to 4, `docs/handoff.md`) is done with `v2.1.0`. Item 243's on-tape
      authorization stays open until the drill passes (item 268).
+
+## Amendment, 2026-12-02: the work after 2.1.0
+
+With `v2.1.0` tagged and the production run the operator's, the CTO started the coordinator's
+queue again (`/autopilot`, no further words). Item 319 orders the work after the tag: 2.0.1
+(delivered in 2.1.0, #613 closed), then R3, then R4.
+
+329. **R3 starts, with two proof items beside it.** The coordinator's reading, for the CTO to
+     overrule:
+     - **R3** (the review's §8): the retire family, `unit mark-tape-only`, `snapshot delete`
+       and `db import` move into one library module with one shape (read the facts, decide
+       the tier, apply in one transaction whose change restates the facts it relied on). It
+       is built on an integration branch, `r3`, cut from `master` at `v2.1.0`, so `master`
+       stays the base a fix found by the drill (#548) is built on. Its merge is the CTO's,
+       as #615's was.
+     - **R3 changes behaviour in no commit that moves code.** Each command's refusals, tier,
+       prompt facts, audit rows and `--json` are pinned by test on `master` before it moves.
+       Where the new shape would refuse a case the command allows today, or change an
+       operator's text, an exit code, a `--json` key or a spelling, that change is a commit
+       of its own and is asked of the CTO before it lands. No byte on tape moves.
+     - **The moves are serial**, one command family at a time: every command R3 names is in
+       `src/cli/operations.rs`, so no two workers can hold them at once.
+     - **#604** (`scripts/upgrade-mhvtl.sh`'s legs for #543: the rollback across a wrapper
+       change, and criteria 1, 2 and 4 as behaviour) is owed since 2.0.1's chain and is
+       built first, on `master`, as `scripts/` work proven by the whole chain. `v2.0.0` and
+       `v2.1.0` differ in no wrapper's spelling, so the rollback leg makes the change in its
+       candidate clone.
+     - **#616** (the review's proof lows P-2 to P-8, which 2.1.0 did not triage) rides
+       beside R3 where its files are disjoint from the move in progress.
+     - **R4**, the gathering records, comes after R3, as item 319 orders.
+     - **vm-desk1's heavy work waits on the broker** while the operator's home2 run is live.

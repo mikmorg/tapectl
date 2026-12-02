@@ -19,6 +19,16 @@ the normative design set named in the Policy block below.
 
 ## Policy (edit this block as reality changes — nowhere else)
 
+- **QUEUE STATE 2026-12-02 — v2.1.0 IS TAGGED (6f0a9851, ADR-0012 item 328); #613 is closed
+  (every box delivered by PR #615). READ THIS ENTRY FIRST; the entries below are history.** The
+  production run (Stage 7 steps 2-4, the drill #548) is the operator's with `v2.1.0`; while it
+  runs, vm-desk1's heavy work waits on the broker. The queue, by item 319 and item 329:
+  **#604 first** (`scripts/upgrade-mhvtl.sh` legs, on `master`, proven by the whole chain);
+  then **R3** on the integration branch `r3` (cut at `v2.1.0`; serial moves, every one in
+  `src/cli/operations.rs`; pin each command's refusals, tier, prompt facts, audit rows and
+  `--json` on master before moving it; a behaviour change is its own commit and goes to the
+  CTO; grep `scripts/` for every string touched; the merge is the CTO's); **#616** (proof lows)
+  rides beside where file-disjoint; then **R4**. The feature freeze of item 319 holds.
 - **QUEUE STATE 2026-11-30 — v2.0.0 IS TAGGED (07b0b240, ADR-0012 item 322); 2.0.1 IS BEING
   BUILT (item 323, #613). READ THIS ENTRY FIRST; the entries below are history.** The feature
   freeze of item 319 holds. 2.0.1 is built on the integration branch `r201`, in waves of at
