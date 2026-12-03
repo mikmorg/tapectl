@@ -42,7 +42,8 @@
 #          Heir Kit and checks its copy of tapectl against the installed one.
 #   S      step 11 (#543 criterion 4, #604) through first-run.sh's seam
 #          TAPECTL_UPGRADE_BACKUP_UNIT_FOR_HOME=1, against a stand-in
-#          tapectl-backup.service in /run: the candidate's wrapper backing up this
+#          tapectl-backup.service in /run, beside a timer that never fires (as an
+#          install has; it keeps the unit's exit status loaded): the candidate's wrapper backing up this
 #          run's home (step 11 names the copy), a service that exits 75 (it says
 #          no copy was written), and one that ends 0 and writes nothing (it says
 #          none appeared).
@@ -153,7 +154,7 @@ done
 id "$SVC_USER" >/dev/null 2>&1 || die "no '$SVC_USER' service user — run scripts/first-run.sh --from 5 --to 5 once, or create it"
 sudo -n true 2>/dev/null || die "sudo needs a password here; the upgrade's installs and the catalog reads need non-interactive sudo"
 [ -z "$(git -C "$REPO" status --porcelain)" ] || die "$REPO has uncommitted changes: the candidate is HEAD as committed (the clone takes HEAD), so commit first"
-for u in tapectl-drive-poll.timer tapectl-drive-poll.service tapectl-backup.service; do
+for u in tapectl-drive-poll.timer tapectl-drive-poll.service tapectl-backup.timer tapectl-backup.service; do
     [ ! -e "/etc/systemd/system/$u" ] || die "/etc/systemd/system/$u exists: this host has a tapectl install, and the stand-in timer would shadow it"
 done
 ( flock -n 9 || exit 1 ) 9>/tmp/tapectl-tape.lock || die "another process holds /tmp/tapectl-tape.lock — a gate, a rehearsal or a fill is using a drive; wait for it"
@@ -264,15 +265,15 @@ sudo chown "$SVC_USER" "$RUN/old-backups" "$RUN/backups" && sudo chmod 0700 "$RU
 # The stand-in poll timer: transient (/run), a service that does nothing, a
 # calendar that never comes. Removed on exit, whatever the result.
 standin_remove() {
-    sudo systemctl stop tapectl-drive-poll.timer tapectl-drive-poll.service >/dev/null 2>&1
-    for u in tapectl-drive-poll.timer tapectl-drive-poll.service tapectl-backup.service; do
+    sudo systemctl stop tapectl-drive-poll.timer tapectl-drive-poll.service tapectl-backup.timer >/dev/null 2>&1
+    for u in tapectl-drive-poll.timer tapectl-drive-poll.service tapectl-backup.timer tapectl-backup.service; do
         if sudo grep -qF "$STANDIN_MARK" "/run/systemd/system/$u" 2>/dev/null; then sudo rm -f "/run/systemd/system/$u"; fi
     done
     sudo systemctl daemon-reload
 }
 trap standin_remove EXIT
 standin_remove
-for u in tapectl-drive-poll.timer tapectl-drive-poll.service tapectl-backup.service; do
+for u in tapectl-drive-poll.timer tapectl-drive-poll.service tapectl-backup.timer tapectl-backup.service; do
     [ ! -e "/run/systemd/system/$u" ] || die "/run/systemd/system/$u exists and is not this script's stand-in"
 done
 sudo tee /run/systemd/system/tapectl-drive-poll.service >/dev/null <<EOF
@@ -639,7 +640,18 @@ Environment=TAPECTL_BACKUP_DIR=$RUN/backups
 ExecStart=$1
 SuccessExitStatus=75
 EOF
-    sudo systemctl daemon-reload
+    # The timer an install puts beside the unit. It never fires; it is here
+    # because it keeps the finished service loaded: systemd unloads an inactive
+    # unit nothing references, and its ExecMainStatus (75, which step 11 reads)
+    # goes with it (measured on systemd 259, 2026-12-03).
+    sudo tee /run/systemd/system/tapectl-backup.timer >/dev/null <<EOF
+$STANDIN_MARK
+[Unit]
+Description=upgrade-mhvtl.sh stand-in for the catalog backup timer
+[Timer]
+OnCalendar=2099-01-01 00:00:00
+EOF
+    sudo systemctl daemon-reload && sudo systemctl start tapectl-backup.timer
 }
 step11() { TAPECTL_UPGRADE_BACKUP_UNIT_FOR_HOME=1 upgrade --from 11 --to 11 </dev/null >"$1" 2>&1 || { tail -30 "$1"; return 1; }; }
 new_copies() { sudo -u "$SVC_USER" -H find "$RUN/backups" -maxdepth 1 -type f -name 'tapectl-2*.db' | sort; }
@@ -672,7 +684,8 @@ step_s_nothing() {
     hasnt "$RUN/S3.out" "wrote a copy:"
 }
 check s_step_11_says_no_copy_appeared step_s_nothing
-sudo rm -f /run/systemd/system/tapectl-backup.service && sudo systemctl daemon-reload
+sudo systemctl stop tapectl-backup.timer
+sudo rm -f /run/systemd/system/tapectl-backup.service /run/systemd/system/tapectl-backup.timer && sudo systemctl daemon-reload
 
 # ---------- phase U3: the tidy, and the rollback ----------
 FAKEHOME="$RUN/fakehome"
