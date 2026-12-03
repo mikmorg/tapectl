@@ -4561,3 +4561,29 @@ The coordinator asked three things (AskUserQuestion). The CTO chose each as list
        the HP LTO-6 (`scsi-HUJ808A5L4`) is attached to vm-desk1 as `/dev/nst0`. The CTO said
        it is not in use and #604's chain may run on the mhvtl drives ("Not in use: go
        ahead"). Nothing of the coordinator's opens it.
+
+## Amendment, 2026-12-03 (later): R3's two changes of behaviour
+
+The coordinator's survey for R3 (#618) found two races of A-2's class outside what item 323
+closed, each reasoned and not reproduced. The CTO chose as recommended.
+
+331. **R3 carries two changes of behaviour, each in a commit of its own on `r3`.**
+     - **`unit mark-tape-only` reads its Tier 3 again at the commit** ("Read Tier 3 again"):
+       inside an IMMEDIATE transaction, the fact that a copy of a version in service exists is
+       read again, and the command refuses with the retire family's wording (item 323), exit 2,
+       if it no longer holds. Its Tier-2 facts stay read once, as item 323 left the retire
+       family's.
+     - **Every R3 write restates the status it read** ("Restate every write"): the retires,
+       the unretires, `cartridge mark-erased` and `record_cartridge_erased`, compaction's
+       finish, `mark-tape-only`, `snapshot mark-reclaimable` and `snapshot purge` write
+       `… WHERE id = ? AND status = <the status read>`, and refuse when no row changed: the row
+       changed since the question was answered, nothing was changed, exit 2.
+     - The coordinator's reading, for the CTO to overrule: `cartridge erase`'s record step,
+       which follows a physical erase that cannot be undone, restates too, and a mismatch
+       there is a warning that the catalog was not updated (as a failed record is today),
+       never a reversal of the erase.
+     - **Corrections to item 329's reading (facts):** not every R3 command is in
+       `src/cli/operations.rs` (compaction's finish is in `src/volume/write.rs`, the rewrite's
+       retirement in `src/volume/rewrite.rs`, the erase's record step in `src/volume/erase.rs`),
+       and `volume::*` calls up into `cli::operations` for the shared helpers; moving those
+       helpers down is R3's first step.
