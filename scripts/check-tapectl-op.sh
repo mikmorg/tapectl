@@ -92,7 +92,7 @@ printf 'nice=%s io=%s uid=%s gid=%s groups=%s home=%s user=%s logname=%s thome=%
   "${TAPECTL_HOME-unset}" "$a"
 EOF
 chmod 0755 "$WORK/probe"
-sudo -u "$SVC_USER" -H test -x "$WORK/probe" || die "$SVC_USER cannot execute $WORK/probe (is TMPDIR traversable?)"
+sudo -u "$SVC_USER" -H /bin/bash -c 'test -x "$1"' _ "$WORK/probe" || die "$SVC_USER cannot execute $WORK/probe (is TMPDIR traversable?)"
 
 render() { # render DIR [installer args...]
   local d="$1"; shift

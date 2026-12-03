@@ -194,7 +194,7 @@ BUILT="${CARGO_TARGET_DIR:-$REPO/target}/debug/tapectl"
 [ -x "$BUILT" ] || die "built binary not found at $BUILT"
 install -m 0755 "$BUILT" "$RUN/bin/tapectl" || die "cannot copy the binary"
 TAPECTL="$RUN/bin/tapectl"
-sudo -u "$SVC_USER" -H test -x "$TAPECTL" || die "$SVC_USER cannot execute $TAPECTL (an ancestor of $RUN is not traversable?)"
+sudo -u "$SVC_USER" -H /bin/bash -c 'test -x "$1"' _ "$TAPECTL" || die "$SVC_USER cannot execute $TAPECTL (an ancestor of $RUN is not traversable?)"
 
 OPS_GROUP=fr414-ops
 PROFILE="$RUN/profile"

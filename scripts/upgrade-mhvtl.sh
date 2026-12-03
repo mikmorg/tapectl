@@ -251,7 +251,7 @@ export TAPECTL_HOME_POINTER="$RUN/home-pointer"
 export TAPECTL_INSTALL_BIN="$RUN/install/tapectl"
 export TAPECTL_UNIT_DIR="$RUN/units"
 install -m 0755 "$RUN/builds/prev/tapectl" "$TAPECTL_INSTALL_BIN" || die "cannot install the previous binary"
-sudo -u "$SVC_USER" -H test -x "$TAPECTL_INSTALL_BIN" || die "$SVC_USER cannot execute $TAPECTL_INSTALL_BIN (an ancestor of $RUN is not traversable?)"
+sudo -u "$SVC_USER" -H /bin/bash -c 'test -x "$1"' _ "$TAPECTL_INSTALL_BIN" || die "$SVC_USER cannot execute $TAPECTL_INSTALL_BIN (an ancestor of $RUN is not traversable?)"
 # The backup unit an earlier install left: it backed up to old-backups, so the
 # preflight records that directory and step 12 offers what is left in it.
 mkdir -p "$RUN/old-backups" "$RUN/backups"
@@ -513,7 +513,7 @@ check u1_rehearsal_refuses_the_production_cartridge step_u1
 must u1_rehearsal_refuses_the_production_cartridge
 U_STATE="$RUN/state/tapectl/upgrade-$NEW_VER"
 step_u1_backup() {
-    sudo -u "$SVC_USER" -H test -s "$BACKUP" || { echo "no backup at $BACKUP"; return 1; }
+    sudo -u "$SVC_USER" -H /bin/bash -c 'test -s "$1"' _ "$BACKUP" || { echo "no backup at $BACKUP"; return 1; }
     [ "$(db_version "$BACKUP")" = "$S_BEFORE True" ] || { echo "the backup reads '$(db_version "$BACKUP")', not schema $S_BEFORE intact"; return 1; }
     grep -qx "backup=$BACKUP" "$U_STATE" || { echo "$U_STATE records no backup=$BACKUP"; return 1; }
     # Taken by the OLD binary: first-run.sh's `tc` runs the installed one, and its

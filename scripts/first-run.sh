@@ -413,6 +413,12 @@ OP_CMD="${SUDO_PREFIX}tapectl"
 # tapectl-owned state (the 0700 home, the 0600 config) goes through it; the
 # rest of the script stays you, with sudo for root work.
 as_svc()   { if [ "$SVC_MODE" = 1 ]; then sudo -u "$SVC_USER" -H "$@"; else "$@"; fi; }
+# svc_test ARGS: `test ARGS` as the user tapectl runs as, answered by bash's
+# builtin, which asks the kernel. Never `as_svc test`: through sudo that runs
+# /usr/bin/test, and on Ubuntu 26.04 that is uutils, whose -r, -w and -x ignore
+# supplementary groups and ACLs (#617), so the tape group's drive and an ACL's
+# grant would both read as refused.
+svc_test() { if [ "$SVC_MODE" = 1 ]; then sudo -u "$SVC_USER" -H /bin/bash -c 'test "$@"' svc_test "$@"; else test "$@"; fi; }
 svc_home() { if [ "$SVC_MODE" = 1 ]; then { getent passwd "$SVC_USER" 2>/dev/null || true; } | cut -d: -f6; else printf '%s' "$HOME"; fi; }
 svc_in_group() { id -nG "$1" 2>/dev/null | tr ' ' '\n' | grep -x "$2" >/dev/null; }
 compute_home() { local h; h="$(svc_home)"; EFFECTIVE_HOME="${HOME_DIR:-${TAPECTL_HOME_DIR:-${h:-/var/lib/$SVC_USER}/.tapectl}}"; }
@@ -714,7 +720,7 @@ kit_prepare() {
   # traverse (your home is 0750): give every ancestor traverse-only (x), the
   # same shape grant_read uses, then hand the dir itself over for the write.
   local p; p="$(dirname "$1")"
-  while [ "$p" != / ] && [ -n "$p" ]; do as_svc test -x "$p" || sudo setfacl -m "u:$SVC_USER:x" "$p" || return 1; p="$(dirname "$p")"; done
+  while [ "$p" != / ] && [ -n "$p" ]; do svc_test -x "$p" || sudo setfacl -m "u:$SVC_USER:x" "$p" || return 1; p="$(dirname "$p")"; done
   sudo chown -R "$SVC_USER" "$1"
 }
 kit_finish()  { [ "$SVC_MODE" = 1 ] && sudo chown -R "$USER" "$1"; return 0; }
@@ -725,7 +731,7 @@ kit_finish()  { [ "$SVC_MODE" = 1 ] && sudo chown -R "$USER" "$1"; return 0; }
 # PATH is ever passed on or logged; tapectl reads the secret itself.
 adopt_key_for() {
   ADOPT_FILE="$ADOPT_KEYS_FROM/$1.key"
-  if ! as_svc test -r "$ADOPT_FILE"; then
+  if ! svc_test -r "$ADOPT_FILE"; then
     if [ -e "$ADOPT_FILE" ] || sudo -n test -e "$ADOPT_FILE" 2>/dev/null; then
       die "$( [ "$SVC_MODE" = 1 ] && echo "$SVC_USER" || echo "$USER" ) cannot read $ADOPT_FILE — hand the directory over first: sudo chown -R $( [ "$SVC_MODE" = 1 ] && echo "$SVC_USER" || echo "$USER" ) $ADOPT_KEYS_FROM && sudo chmod 0700 $ADOPT_KEYS_FROM && sudo chmod 0600 $ADOPT_KEYS_FROM/*.key (its parent directories must let that user through)"
     fi
@@ -736,17 +742,17 @@ adopt_key_for() {
 # .tapectl-unit.toml dotfile) by the service user, via ACLs; ancestors get x.
 grant_read() {
   [ "$SVC_MODE" = 1 ] || return 0
-  if as_svc test -r "$1" && as_svc test -w "$1" && as_svc test -x "$1"; then ok "$SVC_USER can already read $1"; return 0; fi
+  if svc_test -r "$1" && svc_test -w "$1" && svc_test -x "$1"; then ok "$SVC_USER can already read $1"; return 0; fi
   explain <<EOF
 $SVC_USER cannot read $1 yet. snapshot and stage read every file in the tree, and unit init writes .tapectl-unit.toml into its top directory. The grant is a POSIX ACL — read+traverse on the tree, a default so files created later inherit it, write on the top directory only, and traverse-only (x) on each ancestor so the path can be reached — leaving the owner and mode of every file exactly as they are.
 EOF
   confirm "Grant $SVC_USER read access to $1 (setfacl)?" || return 1
   local p; p="$(dirname "$1")"
-  while [ "$p" != / ] && [ -n "$p" ]; do as_svc test -x "$p" || run sudo setfacl -m "u:$SVC_USER:x" "$p" || return 1; p="$(dirname "$p")"; done
+  while [ "$p" != / ] && [ -n "$p" ]; do svc_test -x "$p" || run sudo setfacl -m "u:$SVC_USER:x" "$p" || return 1; p="$(dirname "$p")"; done
   run sudo setfacl -R -m "u:$SVC_USER:rX" "$1" || { note "setfacl failed — a filesystem without ACL support? (mount option acl; ZFS: acltype=posixacl). Fall back to group ownership."; return 1; }
   run sudo setfacl -R -d -m "u:$SVC_USER:rX" "$1" || return 1
   run sudo setfacl -m "u:$SVC_USER:rwX" "$1" || return 1
-  as_svc test -r "$1" && as_svc test -w "$1" && as_svc test -x "$1"
+  svc_test -r "$1" && svc_test -w "$1" && svc_test -x "$1"
 }
 # grant_collection ROOT DEPTH: grant_read's shape for a folder-per-unit root —
 # read on the whole tree (and by default on what is added later), traverse on
@@ -761,11 +767,11 @@ $SVC_USER needs read on $root (every file is snapshotted and staged) and write o
 EOF
   confirm "Grant $SVC_USER read on $root and write on its unit folders (setfacl)?" || return 1
   p="$(dirname "$root")"
-  while [ "$p" != / ] && [ -n "$p" ]; do as_svc test -x "$p" || run sudo setfacl -m "u:$SVC_USER:x" "$p" || return 1; p="$(dirname "$p")"; done
+  while [ "$p" != / ] && [ -n "$p" ]; do svc_test -x "$p" || run sudo setfacl -m "u:$SVC_USER:x" "$p" || return 1; p="$(dirname "$p")"; done
   run sudo setfacl -R -m "u:$SVC_USER:rX" "$root" || { note "setfacl failed — a filesystem without ACL support?"; return 1; }
   run sudo setfacl -R -d -m "u:$SVC_USER:rX" "$root" || return 1
   run sudo find "$root" -mindepth "$depth" -maxdepth "$depth" -type d -exec setfacl -m "u:$SVC_USER:rwX" {} + || return 1
-  as_svc test -r "$root" && as_svc test -x "$root"
+  svc_test -r "$root" && svc_test -x "$root"
 }
 # svc_name: the account tapectl runs as (the service user; you, with --no-service-user).
 svc_name() { if [ "$SVC_MODE" = 1 ]; then printf '%s' "$SVC_USER"; else printf '%s' "$USER"; fi; }
@@ -784,8 +790,8 @@ svc_reach() {
   for c in ${chain[@]+"${chain[@]}"}; do
     # Every directory above c has let the account through, so a c it cannot
     # see is one that does not exist.
-    as_svc test -e "$c" || { printf 'missing %s' "$c"; return 0; }
-    [ "$c" = "$1" ] || as_svc test -x "$c" || { printf 'untraversable %s' "$c"; return 0; }
+    svc_test -e "$c" || { printf 'missing %s' "$c"; return 0; }
+    [ "$c" = "$1" ] || svc_test -x "$c" || { printf 'untraversable %s' "$c"; return 0; }
   done
   return 0
 }
@@ -837,8 +843,8 @@ staging_ready() {
     missing\ *)
       die "the staging directory $dir does not exist for $who after creating it (${reach#missing } is missing)" ;;
   esac
-  as_svc test -d "$dir" || die "the staging directory $dir is not a directory"
-  if ! { as_svc test -w "$dir" && as_svc test -x "$dir"; }; then
+  svc_test -d "$dir" || die "the staging directory $dir is not a directory"
+  if ! { svc_test -w "$dir" && svc_test -x "$dir"; }; then
     die "$who cannot write the staging directory $dir ($(stat -c '%A %U:%G' "$dir" 2>/dev/null || echo 'mode unreadable')); every directory above it lets $who through. Grant $who write on it, then re-run with --from 7:  sudo setfacl -m u:$who:rwx $dir"
   fi
 }
@@ -968,7 +974,7 @@ if [ -n "$PROFILE" ]; then printf 'profile: %s\n' "$PROFILE"; elif [ "$PROFILE_G
 printf 'work dir: %s   tar: %s\n' "$WORK_DIR" "$TAR"
 printf 'service user: %s\n' "$( [ "$SVC_MODE" = 1 ] && echo "$SVC_USER (every tapectl command runs as it)" || echo "none — running as $USER" )"
 if [ "$SVC_MODE" = 0 ] || id "$SVC_USER" >/dev/null 2>&1; then
-  if [ -z "$HOME_DIR" ] && as_svc test -e "$EFFECTIVE_HOME/tapectl.db" 2>/dev/null && [ "$FROM" -le 7 ]; then
+  if [ -z "$HOME_DIR" ] && svc_test -e "$EFFECTIVE_HOME/tapectl.db" 2>/dev/null && [ "$FROM" -le 7 ]; then
     note "$EFFECTIVE_HOME is already initialised. This script will detect that in step 7 and not re-init."
   fi
 fi
@@ -1028,7 +1034,7 @@ need_rollback() {
   local _b _kv
   _b="$(ustate backup)"
   [ -n "$_b" ] || die "$U_STATE records no backup from step 2: this step replaces the binary or migrates the catalog, and a rollback would have nothing to import. Run --upgrade from step 2 (a plain --upgrade resumes there)"
-  as_svc test -r "$_b" || die "the backup $_b that $U_STATE records is not readable: run --upgrade from step 2"
+  svc_test -r "$_b" || die "the backup $_b that $U_STATE records is not readable: run --upgrade from step 2"
   [ -e "$KEEP" ] || die "no kept copy of $OLD_VER at $KEEP (step 3): a rollback would have no binary. Run --upgrade from step 3"
   _kv="$("$KEEP" --version 2>/dev/null | awk '{ print $2; exit }')"
   [ "$_kv" = "$OLD_VER" ] || die "$KEEP is tapectl ${_kv:-<unreadable>}, not $OLD_VER: stop and look"
@@ -1117,7 +1123,7 @@ fi
 # step 4 replaces it, then the new.
 TAPECTL="$INSTALL_BIN"
 CATALOG="$EFFECTIVE_HOME/tapectl.db"
-as_svc test -r "$CATALOG" || die "there is no catalog at $CATALOG for $U_RUN_USER to read: is this the host's home (--home, --user)?"
+svc_test -r "$CATALOG" || die "there is no catalog at $CATALOG for $U_RUN_USER to read: is this the host's home (--home, --user)?"
 # The backup goes where the daily backup does (#502: never the default unasked).
 U_BDIR="${BACKUP_DIR:-$UNIT_BDIR}"
 [ -n "$U_BDIR" ] || die "no backup directory: neither --backup-dir nor the profile names one, and no installed tapectl-backup.service does ($UNIT_FILE). Pass --backup-dir DIR, the second disk the daily backup uses (docs/install.md §7)"
@@ -1158,9 +1164,9 @@ if [ -n "$U_BACKUP" ]; then
   [ "$U_BACKUP_AGE" -le "$U_BACKUP_MAX_AGE" ] || note "a rollback to it loses whatever the catalog recorded in those $U_BACKUP_AGE_TEXT"
 else
   [ "$INST_VER" = "$OLD_VER" ] || die "the installed tapectl is $INST_VER, and $U_STATE records no backup taken with $OLD_VER: the catalog may have moved on already. Do not go on without a backup: stop and look"
-  { as_svc test -d "$U_BDIR" && as_svc test -w "$U_BDIR"; } || die "$U_RUN_USER cannot write $U_BDIR, the backup directory"
+  { svc_test -d "$U_BDIR" && svc_test -w "$U_BDIR"; } || die "$U_RUN_USER cannot write $U_BDIR, the backup directory"
   U_BACKUP="$U_BDIR/tapectl-pre-$NEW_VER.db"
-  if as_svc test -e "$U_BACKUP"; then
+  if svc_test -e "$U_BACKUP"; then
     U_BACKUP="$U_BDIR/tapectl-pre-$NEW_VER-$(date -u +%Y%m%dT%H%M%SZ).db"
     note "tapectl-pre-$NEW_VER.db is there already; this backup goes to $U_BACKUP"
   fi
@@ -1412,7 +1418,7 @@ _t=()
 for _d in "$(ustate unit_backup_dir)" "$BACKUP_DIR_DEFAULT"; do
   [ -n "$_d" ] || continue
   [ "$(realpath -m "$_d")" != "$(realpath -m "$U_BDIR")" ] || continue
-  as_svc test -d "$_d" 2>/dev/null || continue
+  svc_test -d "$_d" 2>/dev/null || continue
   while IFS= read -r _p; do
     [ -n "$_p" ] || continue
     tidy_kept "$_p" || _t+=("$_p")
@@ -1584,7 +1590,7 @@ fi
 SVC_HOME="$(svc_home)"; [ -n "$SVC_HOME" ] || die "no home directory for $SVC_USER"
 [ -d "$SVC_HOME" ] || { run sudo mkdir -p "$SVC_HOME"; run sudo chown "$SVC_USER" "$SVC_HOME"; }
 as_svc id >/dev/null || die "sudo -u $SVC_USER failed — sudo is required for the service-user mode"
-as_svc test -x "$TAPECTL" || die "$TAPECTL is not executable by $SVC_USER — install it system-wide (step 3 → /usr/local/bin) or pass --tapectl"
+svc_test -x "$TAPECTL" || die "$TAPECTL is not executable by $SVC_USER — install it system-wide (step 3 → /usr/local/bin) or pass --tapectl"
 _hd="${HOME_DIR:-$TAPECTL_HOME_DIR}"
 if [ -n "$_hd" ]; then run sudo mkdir -p "$_hd"; run sudo chown "$SVC_USER" "$_hd"; fi
 unset _hd
@@ -1644,8 +1650,8 @@ if [ "$SVC_MODE" = 1 ]; then
       confirm "sudo usermod -aG $g $SVC_USER ?" && run sudo usermod -aG "$g" "$SVC_USER"
     fi
   done
-  as_svc test -r "$NST" && as_svc test -w "$NST" || die "$SVC_USER cannot open $NST ($(stat -c '%A %U:%G' "$NST")) — fix the group and re-run with --from 6"
-  as_svc test -r "$SG" && as_svc test -w "$SG" || note "$SVC_USER cannot open $SG ($(stat -c '%A %U:%G' "$SG")) — health pages and MAM reads will fail until it can"
+  svc_test -r "$NST" && svc_test -w "$NST" || die "$SVC_USER cannot open $NST ($(stat -c '%A %U:%G' "$NST")) — fix the group and re-run with --from 6"
+  svc_test -r "$SG" && svc_test -w "$SG" || note "$SVC_USER cannot open $SG ($(stat -c '%A %U:%G' "$SG")) — health pages and MAM reads will fail until it can"
 fi
 run as_svc mt -f "$DEVICE" status || note "mt status failed — is a cartridge loaded, and is the device readable?"
 ok "drive: $DEVICE ($NST), sg: $SG$( [ "$SVC_MODE" = 1 ] && echo " — openable by $SVC_USER" )"
@@ -1654,7 +1660,7 @@ ok "drive: $DEVICE ($NST), sg: $SG$( [ "$SVC_MODE" = 1 ] && echo " — openable 
 # ================================================================ step 7
 hdr 7 "Initialise the tapectl home"
 skip_if || {
-if as_svc test -e "$EFFECTIVE_HOME/tapectl.db"; then
+if svc_test -e "$EFFECTIVE_HOME/tapectl.db"; then
   ok "$EFFECTIVE_HOME is already initialised — not re-running init"
   [ -n "$ADOPT_KEYS_FROM" ] && note "the operator's keys are left as they are (ADOPT_KEYS_FROM applies to a fresh init only)"
   # An initialised home can still carry a config this version refuses to
@@ -1766,7 +1772,7 @@ SD_DEF="$SD"
 # A profile's staging directory is the default even when the config's current
 # one works: the profile is the decision about this host.
 [ -n "$STAGING_DIR" ] && [ "$SD" != "$STAGING_DIR" ] && SD_DEF="$STAGING_DIR" && note "profile staging directory: $STAGING_DIR (config has '${SD:-<unset>}')"
-if [ -z "$SD" ] || ! as_svc test -d "$SD" || ! as_svc test -w "$SD"; then
+if [ -z "$SD" ] || ! svc_test -d "$SD" || ! svc_test -w "$SD"; then
   note "staging.directory is '${SD:-<unset>}' — $(staging_why "$SD")"
   # The home is usually on the root filesystem (small on this VM: / is
   # 22 GB); a big writable filesystem is the right default when one exists.
@@ -2130,7 +2136,7 @@ while [ "$ADD_MORE" = 1 ]; do
   if [ "$NT" != 0 ] && ! confirm "Add a tenant?"; then break; fi
   ask TENANT "tenant name (letters, digits, dot, underscore, dash)" "${TENANT:-alice}"
   ask TDESC "description" "$TENANT's data"
-  if [ -n "$ADOPT_KEYS_FROM" ] && as_svc test -r "$ADOPT_KEYS_FROM/$TENANT.key"; then
+  if [ -n "$ADOPT_KEYS_FROM" ] && svc_test -r "$ADOPT_KEYS_FROM/$TENANT.key"; then
     run tc tenant add "$TENANT" -d "$TDESC" --adopt-key "$ADOPT_KEYS_FROM/$TENANT.key" || note "(already exists, or the key was refused — read above)"
   else
     [ -n "$ADOPT_KEYS_FROM" ] && note "no $ADOPT_KEYS_FROM/$TENANT.key — minting new keys for $TENANT"
