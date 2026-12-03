@@ -4543,3 +4543,21 @@ queue again (`/autopilot`, no further words). Item 319 orders the work after the
        beside R3 where its files are disjoint from the move in progress.
      - **R4**, the gathering records, comes after R3, as item 319 orders.
      - **vm-desk1's heavy work waits on the broker** while the operator's home2 run is live.
+
+## Amendment, 2026-12-03: #604's last criterion, and R3's reading
+
+The coordinator asked three things (AskUserQuestion). The CTO chose each as listed.
+
+330. **#543 3b is recorded uncovered** ("Record uncovered"). A rollback that puts the previous
+     release's wrappers back cannot be shown under the upgrade harness's throwaway `--home`,
+     where step 14 only plans, and `v2.1.0`'s installer has no seam to install wrappers
+     anywhere but `/usr/local`. Step 13's printed instruction (run the old checkout's step 14)
+     stays held by text pins. #604 closes when its phases A (criteria 1 and 2) and S
+     (criterion 4) are green and landed.
+     - **Item 329's reading of R3 stands** ("Stands"): an integration branch `r3` cut at
+       `v2.1.0`, serial moves, each command's behaviour pinned before it moves, a behaviour
+       change asked of the CTO in a commit of its own, the merge the CTO's.
+     - **The real drive on vm-desk1.** Since the 2026-12-02 reboot (Ubuntu 26.04, kernel 7.0)
+       the HP LTO-6 (`scsi-HUJ808A5L4`) is attached to vm-desk1 as `/dev/nst0`. The CTO said
+       it is not in use and #604's chain may run on the mhvtl drives ("Not in use: go
+       ahead"). Nothing of the coordinator's opens it.
