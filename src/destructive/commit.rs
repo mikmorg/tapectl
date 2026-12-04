@@ -74,17 +74,27 @@ pub(crate) fn refuse_if_the_floor_moved(
     for (vol_id, label) in volumes {
         let impacts = retire_impacts(tx, *vol_id)?;
         if let Err(floor) = refuse_last_eligible_copy(tx, act, label, &impacts) {
-            return Err(TapectlError::Other(format!(
-                "cannot {act}: the catalog changed since the question was answered. A copy \
-                 that counted then no longer counts (another command retired, erased or \
-                 quarantined it in the meantime), and the last-copy floor, read again just \
-                 before the change was written, now refuses. Nothing was changed.\n\
-                 \n\
-                 What the floor says now:\n\
-                 \n\
-                 {floor}"
-            )));
+            return Err(the_floor_moved(act, &floor));
         }
     }
     Ok(())
+}
+
+/// The words of a Tier-3 floor that passed before the prompt and refuses
+/// when it is read again inside the transaction that commits the change
+/// (ADR-0012 item 323): what changed since the prompt, that nothing was
+/// changed, then the floor's own reading, `floor`, with its remedies. The
+/// retire family's ([`refuse_if_the_floor_moved`]) and `unit
+/// mark-tape-only`'s (item 331), one text.
+pub(crate) fn the_floor_moved(act: &str, floor: &dyn std::fmt::Display) -> TapectlError {
+    TapectlError::Other(format!(
+        "cannot {act}: the catalog changed since the question was answered. A copy \
+         that counted then no longer counts (another command retired, erased or \
+         quarantined it in the meantime), and the last-copy floor, read again just \
+         before the change was written, now refuses. Nothing was changed.\n\
+         \n\
+         What the floor says now:\n\
+         \n\
+         {floor}"
+    ))
 }

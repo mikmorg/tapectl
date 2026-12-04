@@ -1580,7 +1580,23 @@ pub fn unit_mark_tape_only(
         )?;
     }
 
-    crate::destructive::unit::apply_mark_tape_only(conn, &change)?;
+    // ADR-0012 item 331: Tier 3 read again inside the IMMEDIATE transaction
+    // that commits (`destructive::unit::apply_mark_tape_only`). Under
+    // `--json` its refusal carries the shape the cartridge commands' refusal
+    // at the commit carries, with the unit in the cartridge's place: the
+    // unit, its status as read before the prompt, the consent and the reason.
+    if let Commit::FloorMoved(e) = crate::destructive::unit::apply_mark_tape_only(conn, &change)? {
+        if json_output {
+            return Err(TapectlError::with_json(
+                serde_json::json!({
+                    "unit": unit_name, "status": change.status(),
+                    "consent": "refused", "reason": e.to_string(),
+                }),
+                e,
+            ));
+        }
+        return Err(e);
+    }
 
     if json_output {
         let evidence_json: Vec<serde_json::Value> = evidence.iter().map(evidence_json).collect();
@@ -8024,6 +8040,184 @@ mod tests {
             crate::volume::write::compact_finish(&conn, &Config::default(), "L6-A", true).unwrap();
             assert_eq!(status_of(&conn, "volumes", a), "retired");
             assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
+        }
+    }
+
+    /// ADR-0012 item 331, "Read Tier 3 again": `unit mark-tape-only` reads
+    /// its Tier 3 (a copy of a version in service on some tape) again inside
+    /// the IMMEDIATE transaction that commits, as the retire family reads its
+    /// floor (item 323). Between the prompt and the commit, another
+    /// connection on the catalog file quarantines the volume the unit's copy
+    /// is on, as a verify that found the medium bad would.
+    mod mark_tape_only_tier3_read_again {
+        use super::*;
+
+        /// Between the prompt and the commit: the volume `label` quarantined
+        /// on a second connection.
+        fn quarantine_before_the_commit(db_file: &Path, label: &'static str) {
+            let db_file = db_file.to_path_buf();
+            BEFORE_THE_COMMIT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let other = crate::db::open(&db_file).unwrap();
+                    let changed = other
+                        .execute(
+                            "UPDATE volumes SET observed_condition = 'quarantined'
+                             WHERE label = ?1",
+                            params![label],
+                        )
+                        .unwrap();
+                    assert_eq!(changed, 1, "the race ran");
+                }));
+            });
+        }
+
+        fn condition_of(conn: &Connection, label: &str) -> String {
+            conn.query_row(
+                "SELECT observed_condition FROM volumes WHERE label = ?1",
+                params![label],
+                |r| r.get(0),
+            )
+            .unwrap()
+        }
+
+        fn events(conn: &Connection) -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        /// What the refusal at the commit says: the retire family's words
+        /// (item 323), then Tier 3's own refusal as it reads now.
+        fn assert_says_what_changed(msg: &str, unit: &str) {
+            assert!(
+                msg.starts_with(&format!(
+                    "cannot mark unit \"{unit}\" tape-only: the catalog changed since the \
+                     question was answered."
+                )) && msg.contains("no longer counts")
+                    && msg.contains("Nothing was changed")
+                    && msg.contains("What the floor says now")
+                    && msg.contains("has no copy on any tape")
+                    && msg.contains("ADR-0008 Tier 3"),
+                "{msg}"
+            );
+        }
+
+        #[test]
+        fn refused_when_the_last_copy_is_quarantined_before_the_commit_force_or_not() {
+            for force in [false, true] {
+                let h = written_unit("mto-331");
+                let config = config_one_copy_meets(&h);
+                let events_before = events(&h.conn);
+                quarantine_before_the_commit(&h.paths.db_file, "MTO-0001");
+                let run = unit_mark_tape_only(&h.conn, &config, "mto-331", force, false);
+                BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+                let err = run.expect_err("no copy in service at the commit: Tier 3 refuses");
+                assert_says_what_changed(&err.to_string(), "mto-331");
+                assert_eq!(
+                    condition_of(&h.conn, "MTO-0001"),
+                    "quarantined",
+                    "the race ran"
+                );
+                assert_eq!(
+                    status_of_unit(&h.conn, "mto-331"),
+                    "active",
+                    "force={force}"
+                );
+                assert_eq!(events(&h.conn), events_before, "no audit row either");
+
+                let (code, _, _) = super::as_main_reports_it(
+                    &["tapectl", "--json", "unit", "mark-tape-only", "mto-331"],
+                    err,
+                );
+                assert_eq!(code, crate::error::EXIT_ERROR);
+                assert_eq!(code, 2);
+            }
+        }
+
+        /// Under `--json` the refusal at the commit carries `{unit, status,
+        /// consent, reason}`, the cartridge commands' shape with the unit in
+        /// the cartridge's place, `status` the unit's as read before the
+        /// prompt, and `main` exits 2 with it.
+        #[test]
+        fn the_refusal_at_the_commit_under_json_is_pinned() {
+            let h = written_unit("mto-331j");
+            let config = config_one_copy_meets(&h);
+            let events_before = events(&h.conn);
+            quarantine_before_the_commit(&h.paths.db_file, "MTO-0001");
+            let run = unit_mark_tape_only(&h.conn, &config, "mto-331j", true, true);
+            BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+            let err = run.expect_err("no copy in service at the commit: Tier 3 refuses");
+            let reason = err.to_string();
+            assert_says_what_changed(&reason, "mto-331j");
+
+            let (code, payload, document) = super::as_main_reports_it(
+                &[
+                    "tapectl",
+                    "--json",
+                    "unit",
+                    "mark-tape-only",
+                    "mto-331j",
+                    "--force",
+                ],
+                err,
+            );
+            assert_eq!(code, crate::error::EXIT_ERROR);
+            assert_eq!(code, 2);
+            let payload = payload.expect("the refusal carries a JSON payload");
+            assert_eq!(
+                super::json_keys(&payload),
+                ["consent", "reason", "status", "unit"]
+            );
+            assert_eq!(payload["unit"], "mto-331j");
+            assert_eq!(payload["status"], "active");
+            assert_eq!(payload["consent"], "refused");
+            assert_eq!(payload["reason"], reason.as_str());
+            assert_eq!(
+                super::json_keys(&document),
+                ["consent", "error", "exit_code", "reason", "status", "unit"]
+            );
+            assert_eq!(document["exit_code"], 2);
+
+            assert_eq!(status_of_unit(&h.conn, "mto-331j"), "active");
+            assert_eq!(events(&h.conn), events_before);
+        }
+
+        /// The control: a change before the commit that leaves Tier 3
+        /// holding (one of two copies quarantined) does not refuse, and the
+        /// unit is marked as before.
+        #[test]
+        fn a_change_that_leaves_a_copy_in_service_commits_as_before() {
+            use crate::volume::restore::fixture::{Home, Item, TENANT};
+            let mut h = Home::new("64K", None, 2);
+            h.unit(
+                TENANT,
+                "mto-331c",
+                &[Item::file("f.txt", b"hello".to_vec())],
+            );
+            h.stage("mto-331c");
+            h.volume("MTO-0001");
+            h.write("MTO-0001");
+            h.volume("MTO-0002");
+            h.write("MTO-0002");
+            let config = config_one_copy_meets(&h);
+            for force in [false, true] {
+                quarantine_before_the_commit(&h.paths.db_file, "MTO-0001");
+                let run = unit_mark_tape_only(&h.conn, &config, "mto-331c", force, false);
+                BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+                run.expect("MTO-0002's copy is still in service at the commit");
+                assert_eq!(
+                    condition_of(&h.conn, "MTO-0001"),
+                    "quarantined",
+                    "the race ran"
+                );
+                assert_eq!(status_of_unit(&h.conn, "mto-331c"), "tape_only");
+                // Back for the next round.
+                h.conn
+                    .execute_batch(
+                        "UPDATE volumes SET observed_condition = 'ok';
+                         UPDATE units SET status = 'active' WHERE name = 'mto-331c';",
+                    )
+                    .unwrap();
+            }
         }
     }
 

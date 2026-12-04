@@ -4,10 +4,13 @@
 //! with its audit row. The CLI (`cli::operations`) builds the Tier-2 facts
 //! from the plan, asks, and keeps the prints and the `--json`.
 //!
-//! As before the move: no lock, a DEFERRED transaction, and the Tier-3
-//! check read before the prompt only.
+//! No lock. The Tier-3 check is read before the prompt and again inside
+//! the IMMEDIATE transaction that commits (ADR-0012 item 331, "Read Tier 3
+//! again"); the Tier-2 facts are read once, before the prompt.
 
 use rusqlite::{params, Connection};
+
+use super::commit::{before_the_commit, the_floor_moved, Commit};
 
 use crate::config::Config;
 use crate::db::models::Unit;
@@ -147,6 +150,65 @@ fn no_tape_copy_refusal(
     ))
 }
 
+/// `unit mark-tape-only`'s Tier 3 (ADR-0008), its refusals the `Err`: a
+/// unit never archived (no snapshot), and a unit with no copy of a version
+/// in service on any tape ([`no_tape_copy_refusal`]). Returns the newest
+/// version, `(snapshot id, version, status)`. Read by the plan, before the
+/// prompt, and read again by the apply inside the transaction that commits
+/// the change (ADR-0012 item 331), so a copy given up while the prompt
+/// waited is not marked over.
+fn refuse_no_tape_copy(
+    conn: &Connection,
+    unit: &Unit,
+    unit_name: &str,
+) -> Result<(i64, i64, String)> {
+    let Some((newest_id, newest_version, newest_status)) =
+        crate::unit::content_match::latest_snapshot(conn, unit.id)?
+    else {
+        return Err(TapectlError::Other(format!(
+            "unit \"{unit_name}\" has never been archived: no snapshot exists, so no tape \
+             holds it. Marking it tape-only would greenlight deleting the only copy of its \
+             data, and this cannot be overridden (ADR-0008 Tier 3): not by --force, not by \
+             --yes. Write it to tape first: `tapectl snapshot create {unit_name} && tapectl \
+             stage create {unit_name} && tapectl volume write <LABEL>`."
+        )));
+    };
+    // A copy of any version STILL IN SERVICE (the ruling's "zero copies on
+    // any tape", ADR-0012 item 310 as item 315 amends it): a volume that is
+    // a copy (sealed, not retired, erased or quarantined) holding a version
+    // that is not `reclaimable` or `purged` -- a released version's copies
+    // count for no floor. Whether the NEWEST version is on tape is a Tier-2
+    // fact below (#606 R-1), as a dirty source is: an older version on tape
+    // is degraded coverage of what is on disk, not none.
+    if !crate::policy::coverage::has_a_copy_of_a_version_in_service(conn, unit.id)? {
+        // Only to say it truly: are the copies on tape all of versions given
+        // up? The count over every version, released ones included.
+        let copies_of_any_version: i64 = conn.query_row(
+            &format!(
+                "SELECT {}",
+                crate::policy::coverage::copy_count_expr(&crate::policy::coverage::CoverageQuery {
+                    scope: crate::policy::coverage::CoverageScope::Unit {
+                        id_expr: "?1",
+                        current_only: false,
+                    },
+                    exclude_volume: None,
+                })
+            ),
+            params![unit.id],
+            |row| row.get(0),
+        )?;
+        return Err(TapectlError::Other(no_tape_copy_refusal(
+            conn,
+            unit_name,
+            newest_id,
+            newest_version,
+            &newest_status,
+            copies_of_any_version > 0,
+        )?));
+    }
+    Ok((newest_id, newest_version, newest_status))
+}
+
 /// `unit mark-tape-only`'s facts ([`plan_mark_tape_only`]), each as the
 /// command read it, for the CLI to build its Tier-2 facts and its report
 /// from, and the change [`apply_mark_tape_only`] commits.
@@ -173,6 +235,18 @@ pub(crate) struct MarkTapeOnly {
 pub(crate) struct TapeOnly {
     unit: Unit,
     unit_name: String,
+}
+
+impl TapeOnly {
+    /// The unit's status as the plan read it, before the change.
+    pub(crate) fn status(&self) -> &str {
+        &self.unit.status
+    }
+
+    /// What the consent and a refusal at the commit call the act.
+    pub(crate) fn action(&self) -> String {
+        format!("mark unit \"{}\" tape-only", self.unit_name)
+    }
 }
 
 /// Read `unit mark-tape-only`'s facts, in the order the command always
@@ -297,50 +371,7 @@ pub(crate) fn plan_mark_tape_only(
     // unmounted filesystem), so reading `PendingReason::New` off it skipped
     // this refusal for exactly the unit that would then read as tape-only
     // with no tape copy once the disk came back.
-    let Some((newest_id, newest_version, newest_status)) =
-        crate::unit::content_match::latest_snapshot(conn, unit.id)?
-    else {
-        return Err(TapectlError::Other(format!(
-            "unit \"{unit_name}\" has never been archived: no snapshot exists, so no tape \
-             holds it. Marking it tape-only would greenlight deleting the only copy of its \
-             data, and this cannot be overridden (ADR-0008 Tier 3): not by --force, not by \
-             --yes. Write it to tape first: `tapectl snapshot create {unit_name} && tapectl \
-             stage create {unit_name} && tapectl volume write <LABEL>`."
-        )));
-    };
-    // A copy of any version STILL IN SERVICE (the ruling's "zero copies on
-    // any tape", ADR-0012 item 310 as item 315 amends it): a volume that is
-    // a copy (sealed, not retired, erased or quarantined) holding a version
-    // that is not `reclaimable` or `purged` -- a released version's copies
-    // count for no floor. Whether the NEWEST version is on tape is a Tier-2
-    // fact below (#606 R-1), as a dirty source is: an older version on tape
-    // is degraded coverage of what is on disk, not none.
-    if !crate::policy::coverage::has_a_copy_of_a_version_in_service(conn, unit.id)? {
-        // Only to say it truly: are the copies on tape all of versions given
-        // up? The count over every version, released ones included.
-        let copies_of_any_version: i64 = conn.query_row(
-            &format!(
-                "SELECT {}",
-                crate::policy::coverage::copy_count_expr(&crate::policy::coverage::CoverageQuery {
-                    scope: crate::policy::coverage::CoverageScope::Unit {
-                        id_expr: "?1",
-                        current_only: false,
-                    },
-                    exclude_volume: None,
-                })
-            ),
-            params![unit.id],
-            |row| row.get(0),
-        )?;
-        return Err(TapectlError::Other(no_tape_copy_refusal(
-            conn,
-            unit_name,
-            newest_id,
-            newest_version,
-            &newest_status,
-            copies_of_any_version > 0,
-        )?));
-    }
+    let (newest_id, newest_version, newest_status) = refuse_no_tape_copy(conn, &unit, unit_name)?;
 
     // Reuses `fingerprint::classify` — the same scan backing `unit info
     // --dirty` and `report dirty` — so these can never disagree about
@@ -402,14 +433,29 @@ pub(crate) fn plan_mark_tape_only(
     })
 }
 
-/// Commit `unit mark-tape-only`: the status and its audit row.
-pub(crate) fn apply_mark_tape_only(conn: &Connection, change: &TapeOnly) -> Result<()> {
+/// Commit `unit mark-tape-only`: Tier 3 read again inside the IMMEDIATE
+/// transaction ([`refuse_no_tape_copy`], ADR-0012 item 331), then the
+/// status and its audit row.
+pub(crate) fn apply_mark_tape_only(conn: &Connection, change: &TapeOnly) -> Result<Commit<()>> {
     let (unit, unit_name) = (&change.unit, change.unit_name.as_str());
     // The status and its audit row are one transaction (#606 R-6), as the
     // other state changes in this file are: an event that cannot be written
     // (a busy database, which invites a retry) leaves the status as it was,
     // never `tape_only` with no row saying from what.
-    let tx = conn.unchecked_transaction()?;
+    //
+    // Item 331: IMMEDIATE, and Tier 3 read again inside it before anything
+    // is written, as the retire family reads its floor (item 323): the
+    // prompt can wait while another command retires, erases or quarantines
+    // the unit's last copy on tape. Its Tier-2 facts stay read once.
+    before_the_commit();
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    if let Err(floor) = refuse_no_tape_copy(&tx, unit, unit_name) {
+        drop(tx);
+        return Ok(Commit::FloorMoved(the_floor_moved(
+            &change.action(),
+            &floor,
+        )));
+    }
     tx.execute(
         "UPDATE units SET status = 'tape_only' WHERE id = ?1",
         params![unit.id],
@@ -426,5 +472,5 @@ pub(crate) fn apply_mark_tape_only(conn: &Connection, change: &TapeOnly) -> Resu
         Some(unit.tenant_id),
     )?;
     tx.commit()?;
-    Ok(())
+    Ok(Commit::Done(()))
 }
