@@ -60,97 +60,6 @@ fn tapectl_test_db(path: &std::path::Path) -> Connection {
     tapectl::db::open(path).unwrap()
 }
 
-// ── Tenant Tests ──
-
-#[test]
-fn test_tenant_crud() {
-    let (_tmp, conn, _home) = setup();
-
-    // Insert
-    conn.execute(
-        "INSERT INTO tenants (name, description, is_operator, status) VALUES ('alice', 'Test', 0, 'active')",
-        [],
-    ).unwrap();
-    let id: i64 = conn.last_insert_rowid();
-    assert!(id > 0);
-
-    // Read
-    let name: String = conn
-        .query_row("SELECT name FROM tenants WHERE id = ?1", [id], |r| r.get(0))
-        .unwrap();
-    assert_eq!(name, "alice");
-
-    // List
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM tenants WHERE status = 'active'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 1);
-
-    // Delete (soft)
-    conn.execute("UPDATE tenants SET status = 'deleted' WHERE id = ?1", [id])
-        .unwrap();
-    let status: String = conn
-        .query_row("SELECT status FROM tenants WHERE id = ?1", [id], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(status, "deleted");
-}
-
-// ── Unit Tests ──
-
-#[test]
-fn test_unit_crud() {
-    let (_tmp, conn, _home) = setup();
-
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
-        [],
-    )
-    .unwrap();
-    let tenant_id = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('test-uuid', 'tv/show/s01', ?1, 'mtime_size', 1, 'active')",
-        [tenant_id],
-    )
-    .unwrap();
-    let unit_id = conn.last_insert_rowid();
-
-    let name: String = conn
-        .query_row("SELECT name FROM units WHERE id = ?1", [unit_id], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(name, "tv/show/s01");
-
-    // Tags
-    conn.execute("INSERT OR IGNORE INTO tags (name) VALUES ('drama')", [])
-        .unwrap();
-    let tag_id: i64 = conn
-        .query_row("SELECT id FROM tags WHERE name = 'drama'", [], |r| r.get(0))
-        .unwrap();
-    conn.execute(
-        "INSERT INTO unit_tags (unit_id, tag_id) VALUES (?1, ?2)",
-        [unit_id, tag_id],
-    )
-    .unwrap();
-
-    let tag_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM unit_tags WHERE unit_id = ?1",
-            [unit_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(tag_count, 1);
-}
-
 // ── Snapshot Tests ──
 
 #[test]
@@ -198,45 +107,6 @@ fn test_snapshot_lifecycle() {
             .unwrap();
         assert_eq!(&actual, status);
     }
-}
-
-// ── Archive Set Tests ──
-
-#[test]
-fn test_archive_set_crud() {
-    let (_tmp, conn, _home) = setup();
-
-    conn.execute(
-        "INSERT INTO archive_sets (name, min_copies, required_locations, encrypt, checksum_mode)
-         VALUES ('critical', 3, '[\"home\",\"offsite\"]', 1, 'sha256')",
-        [],
-    )
-    .unwrap();
-    let as_id = conn.last_insert_rowid();
-
-    let min_copies: i64 = conn
-        .query_row(
-            "SELECT min_copies FROM archive_sets WHERE id = ?1",
-            [as_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(min_copies, 3);
-
-    // Edit
-    conn.execute(
-        "UPDATE archive_sets SET min_copies = 5 WHERE id = ?1",
-        [as_id],
-    )
-    .unwrap();
-    let updated: i64 = conn
-        .query_row(
-            "SELECT min_copies FROM archive_sets WHERE id = ?1",
-            [as_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(updated, 5);
 }
 
 // ── Volume & Write Tests ──
@@ -323,106 +193,12 @@ fn test_volume_write_positions() {
     assert_eq!(copy_count, 1);
 }
 
-// ── Location & Movement Tests ──
-
-#[test]
-fn test_location_and_volume_movement() {
-    let (_tmp, conn, _home) = setup();
-
-    conn.execute(
-        "INSERT INTO locations (name, description) VALUES ('home', 'Home rack')",
-        [],
-    )
-    .unwrap();
-    let loc1 = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO locations (name, description) VALUES ('offsite', 'Parents house')",
-        [],
-    )
-    .unwrap();
-    let loc2 = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status, location_id)
-         VALUES ('L6-0001', 'lto', 'primary', 'LTO-6', 2500000000000, 'active', ?1)",
-        [loc1],
-    )
-    .unwrap();
-    let vol_id = conn.last_insert_rowid();
-
-    // Move
-    conn.execute(
-        "INSERT INTO volume_movements (volume_id, from_location, to_location) VALUES (?1, ?2, ?3)",
-        rusqlite::params![vol_id, loc1, loc2],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE volumes SET location_id = ?1 WHERE id = ?2",
-        rusqlite::params![loc2, vol_id],
-    )
-    .unwrap();
-
-    let new_loc: i64 = conn
-        .query_row(
-            "SELECT location_id FROM volumes WHERE id = ?1",
-            [vol_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(new_loc, loc2);
-}
-
 // ── Cartridge Tests ──
-
-#[test]
-fn test_cartridge_lifecycle() {
-    let (_tmp, conn, _home) = setup();
-
-    conn.execute(
-        "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status)
-         VALUES ('L6-0001', 'LTO-6', 2500000000000, 'available')",
-        [],
-    )
-    .unwrap();
-    let cart_id = conn.last_insert_rowid();
-
-    // Use it
-    conn.execute(
-        "UPDATE cartridges SET status = 'in_use' WHERE id = ?1",
-        [cart_id],
-    )
-    .unwrap();
-
-    // Mark for erase
-    conn.execute(
-        "UPDATE cartridges SET status = 'pending_erase' WHERE id = ?1",
-        [cart_id],
-    )
-    .unwrap();
-
-    // Erase and mark available
-    conn.execute(
-        "UPDATE cartridges SET status = 'available' WHERE id = ?1",
-        [cart_id],
-    )
-    .unwrap();
-
-    let status: String = conn
-        .query_row(
-            "SELECT status FROM cartridges WHERE id = ?1",
-            [cart_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(status, "available");
-}
 
 /// Issue #167, ADR-0012 Tier 1: `cartridge edit --generation` is the only
 /// repair for a registered cartridge's generation, applied at every status.
-/// Driven through `tapectl::cli::cartridge::run` (not raw SQL, unlike
-/// `test_cartridge_lifecycle` above) because the acceptance criterion names
-/// the COMMAND, not the schema.
+/// Driven through `tapectl::cli::cartridge::run` (not raw SQL) because the
+/// acceptance criterion names the COMMAND, not the schema.
 #[test]
 fn test_cartridge_edit_generation_round_trip() {
     use tapectl::cli::cartridge::CartridgeCommands;
@@ -608,130 +384,29 @@ fn test_cartridge_edit_serial_round_trip() {
     );
 }
 
-// ── Event Audit Trail Tests ──
+// ── Schema rules ──
+//
+// The `schema_*` tests drive no command: each pins one rule of the baseline
+// schema (`src/db/migrations/001_baseline.sql`) that no other test pins, on
+// the catalog `db::open` makes. Each refusal is matched by the constraint's
+// own message, and each has a positive control (the same insert, with a
+// valid value or referent, goes in), so an insert that failed for another
+// reason (a NOT NULL column left out) cannot pass for the rule (#616 P-3).
 
-#[test]
-fn test_event_logging() {
-    let (_tmp, conn, _home) = setup();
-
-    conn.execute(
-        "INSERT INTO events (entity_type, entity_id, entity_label, action)
-         VALUES ('unit', 1, 'test-unit', 'created')",
-        [],
-    )
-    .unwrap();
-
-    conn.execute(
-        "INSERT INTO events (entity_type, entity_id, entity_label, action, field, old_value, new_value)
-         VALUES ('unit', 1, 'test-unit', 'renamed', 'name', 'old-name', 'new-name')",
-        [],
-    )
-    .unwrap();
-
-    let event_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM events WHERE entity_type = 'unit'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(event_count, 2);
+/// Assert `result` is SQLite's refusal by the constraint `kind` names
+/// (`FOREIGN KEY`, `UNIQUE`, `CHECK`), and that `detail` is in its text.
+fn assert_refused_by(result: rusqlite::Result<usize>, kind: &str, detail: &str) {
+    let msg = result
+        .expect_err("the constraint must refuse this insert")
+        .to_string();
+    assert!(
+        msg.contains(&format!("{kind} constraint failed")) && msg.contains(detail),
+        "expected a {kind} constraint naming {detail:?}, got: {msg}"
+    );
 }
 
-// ── Compaction Candidate Query Test ──
-
 #[test]
-fn test_compaction_candidate_query() {
-    let (_tmp, conn, _home) = setup();
-
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
-        [],
-    )
-    .unwrap();
-    let tid = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('u1', 'unit1', ?1, 'mtime_size', 1, 'active')",
-        [tid],
-    )
-    .unwrap();
-    let uid = conn.last_insert_rowid();
-
-    // Create a current snapshot and a reclaimable one
-    conn.execute(
-        "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
-         VALUES (?1, 1, 'full', 'reclaimable', '/tmp')",
-        [uid],
-    )
-    .unwrap();
-    let snap1 = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
-         VALUES (?1, 2, 'full', 'current', '/tmp')",
-        [uid],
-    )
-    .unwrap();
-
-    conn.execute(
-        "INSERT INTO stage_sets (snapshot_id, status, slice_size) VALUES (?1, 'staged', 104857600)",
-        [snap1],
-    )
-    .unwrap();
-    let ss1 = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes, encrypted_bytes, sha256_plain, sha256_encrypted)
-         VALUES (?1, 1, 1000, 1100, 'abc', 'def')",
-        [ss1],
-    ).unwrap();
-
-    conn.execute(
-        "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, bytes_written, status)
-         VALUES ('L6-0001', 'lto', 'primary', 'LTO-6', 2500000000000, 10000, 'active')",
-        [],
-    )
-    .unwrap();
-    let vol_id = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
-         VALUES (?1, ?2, ?3, 'completed')",
-        rusqlite::params![ss1, snap1, vol_id],
-    )
-    .unwrap();
-
-    // Compaction candidate query (from design)
-    let candidates: Vec<(String, f64)> = {
-        let mut stmt = conn.prepare(
-            "SELECT v.label,
-                    CAST(SUM(CASE WHEN s.status NOT IN ('reclaimable','purged') THEN ss.encrypted_bytes ELSE 0 END) AS REAL) / v.bytes_written as utilization
-             FROM volumes v
-             JOIN writes w ON w.volume_id = v.id AND w.status = 'completed'
-             JOIN stage_sets sts ON sts.id = w.stage_set_id
-             JOIN snapshots s ON s.id = sts.snapshot_id
-             JOIN stage_slices ss ON ss.stage_set_id = sts.id
-             WHERE v.status = 'active'
-             GROUP BY v.id
-             HAVING utilization < 0.50",
-        ).unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .unwrap()
-    };
-
-    // The reclaimable snapshot means 0 live bytes → utilization = 0.0 < 0.50
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].0, "L6-0001");
-}
-
-// ── Schema Integrity Tests ──
-
-#[test]
-fn test_schema_has_all_tables() {
+fn schema_has_every_table_and_not_the_ones_027_dropped() {
     let (_tmp, conn, _home) = setup();
 
     let expected_tables = vec![
@@ -787,117 +462,60 @@ fn test_schema_has_all_tables() {
     }
 }
 
+/// `db::open` turns foreign keys on: a unit naming no tenant is refused.
 #[test]
-fn test_foreign_keys_enforced() {
+fn schema_foreign_keys_are_enforced_on_units_tenant_id() {
     let (_tmp, conn, _home) = setup();
 
-    // Trying to insert a unit with nonexistent tenant_id should fail
-    let result = conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('bad-uuid', 'bad-unit', 99999, 'mtime_size', 1, 'active')",
-        [],
+    assert_refused_by(
+        conn.execute(
+            "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
+             VALUES ('bad-uuid', 'bad-unit', 99999, 'mtime_size', 1, 'active')",
+            [],
+        ),
+        "FOREIGN KEY",
+        "",
     );
-    assert!(result.is_err(), "foreign key constraint should have failed");
-}
 
-#[test]
-fn test_unique_constraints() {
-    let (_tmp, conn, _home) = setup();
-
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('alice', 0, 'active')",
-        [],
-    )
-    .unwrap();
-
-    // Duplicate name should fail
-    let result = conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('alice', 0, 'active')",
-        [],
-    );
-    assert!(result.is_err(), "unique constraint should have failed");
-}
-
-// ── FTS5 Search Tests ──
-
-#[test]
-fn test_fts5_search() {
-    let (_tmp, conn, _home) = setup();
-
+    // Positive control: the same row, naming a tenant that exists.
     conn.execute(
         "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
         [],
     )
     .unwrap();
-    let tid = conn.last_insert_rowid();
-
     conn.execute(
         "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('u1', 'movies', ?1, 'mtime_size', 1, 'active')",
-        [tid],
+         VALUES ('bad-uuid', 'bad-unit', ?1, 'mtime_size', 1, 'active')",
+        [conn.last_insert_rowid()],
     )
     .unwrap();
-    let uid = conn.last_insert_rowid();
+}
+
+#[test]
+fn schema_tenant_name_is_unique() {
+    let (_tmp, conn, _home) = setup();
 
     conn.execute(
-        "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
-         VALUES (?1, 1, 'full', 'current', '/tmp')",
-        [uid],
+        "INSERT INTO tenants (name, is_operator, status) VALUES ('alice', 0, 'active')",
+        [],
     )
     .unwrap();
-    let snap_id = conn.last_insert_rowid();
 
-    // Insert files — the `paths` triggers should populate FTS
-    tapectl::db::files::fixture::insert(
-        &conn,
-        snap_id,
-        "season1/episode01.mkv",
-        5000000000,
-        "regular",
-        None,
-    );
-    tapectl::db::files::fixture::insert(
-        &conn,
-        snap_id,
-        "season1/episode02.mkv",
-        4500000000,
-        "regular",
-        None,
-    );
-    tapectl::db::files::fixture::insert(
-        &conn,
-        snap_id,
-        "extras/behind_scenes.mp4",
-        1000000000,
-        "regular",
-        None,
-    );
-
-    // FTS5 indexes the full path as a token — search for the whole path segment
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM paths_fts WHERE paths_fts MATCH '\"season1/episode01.mkv\"'",
+    assert_refused_by(
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('alice', 0, 'active')",
             [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 1);
+        ),
+        "UNIQUE",
+        "tenants.name",
+    );
 
-    // Total files indexed
-    let total: i64 = conn
-        .query_row("SELECT COUNT(*) FROM paths_fts", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(total, 3);
-
-    // Prefix search on path segments
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM paths_fts WHERE paths_fts MATCH 'season1*'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(count >= 2);
+    // Positive control: another name goes in.
+    conn.execute(
+        "INSERT INTO tenants (name, is_operator, status) VALUES ('bob', 0, 'active')",
+        [],
+    )
+    .unwrap();
 }
 
 // ── Encryption Key Tests ──
@@ -1192,143 +810,6 @@ fn second_escrow_registration_refuses() {
     );
 }
 
-// ── Policy Resolution Tests ──
-
-#[test]
-fn test_archive_set_policy_inheritance() {
-    let (_tmp, conn, _home) = setup();
-
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
-        [],
-    )
-    .unwrap();
-    let tid = conn.last_insert_rowid();
-
-    // Create archive set
-    conn.execute(
-        "INSERT INTO archive_sets (name, min_copies, required_locations, checksum_mode)
-         VALUES ('critical', 3, '[\"home\",\"offsite\"]', 'sha256')",
-        [],
-    )
-    .unwrap();
-    let as_id = conn.last_insert_rowid();
-
-    // Create unit referencing archive set
-    conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, archive_set_id, checksum_mode, encrypt, status)
-         VALUES ('u1', 'important-data', ?1, ?2, 'mtime_size', 1, 'active')",
-        rusqlite::params![tid, as_id],
-    )
-    .unwrap();
-
-    // Verify unit's archive_set_id is set
-    let unit_as: Option<i64> = conn
-        .query_row(
-            "SELECT archive_set_id FROM units WHERE name = 'important-data'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(unit_as, Some(as_id));
-
-    // Verify archive set values
-    let min_copies: i64 = conn
-        .query_row(
-            "SELECT min_copies FROM archive_sets WHERE id = ?1",
-            [as_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(min_copies, 3);
-}
-
-// ── Verification Session Tests ──
-
-#[test]
-fn test_verification_session_tracking() {
-    let (_tmp, conn, _home) = setup();
-
-    conn.execute(
-        "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
-         VALUES ('L6-0001', 'lto', 'primary', 'LTO-6', 2500000000000, 'active')",
-        [],
-    )
-    .unwrap();
-    let vol_id = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO verification_sessions (volume_id, verify_type, outcome, slices_checked, slices_passed, slices_failed)
-         VALUES (?1, 'full', 'passed', 10, 10, 0)",
-        [vol_id],
-    )
-    .unwrap();
-    let vs_id = conn.last_insert_rowid();
-
-    let outcome: String = conn
-        .query_row(
-            "SELECT outcome FROM verification_sessions WHERE id = ?1",
-            [vs_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(outcome, "passed");
-}
-
-// ── Multi-Tenant Isolation Test ──
-
-#[test]
-fn test_multi_tenant_isolation() {
-    let (_tmp, conn, _home) = setup();
-
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('alice', 0, 'active')",
-        [],
-    )
-    .unwrap();
-    let alice_id = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('bob', 0, 'active')",
-        [],
-    )
-    .unwrap();
-    let bob_id = conn.last_insert_rowid();
-
-    // Each tenant has their own units
-    conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('a1', 'alice-data', ?1, 'mtime_size', 1, 'active')",
-        [alice_id],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('b1', 'bob-data', ?1, 'mtime_size', 1, 'active')",
-        [bob_id],
-    )
-    .unwrap();
-
-    // Alice can only see her units
-    let alice_units: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM units WHERE tenant_id = ?1",
-            [alice_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(alice_units, 1);
-
-    let bob_units: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM units WHERE tenant_id = ?1",
-            [bob_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(bob_units, 1);
-}
-
 // ── Tenant Reassignment Test ──
 
 #[test]
@@ -1390,39 +871,6 @@ fn test_tenant_reassignment() {
     assert_eq!(bob_count, 2);
 }
 
-// ── Snapshot Mark-Reclaimable Preconditions Test ──
-
-#[test]
-fn test_snapshot_status_check_constraints() {
-    let (_tmp, conn, _home) = setup();
-
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
-        [],
-    )
-    .unwrap();
-    let tid = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('u1', 'test', ?1, 'mtime_size', 1, 'active')",
-        [tid],
-    )
-    .unwrap();
-    let uid = conn.last_insert_rowid();
-
-    // Invalid status should fail
-    let result = conn.execute(
-        "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
-         VALUES (?1, 1, 'full', 'invalid_status', '/tmp')",
-        [uid],
-    );
-    assert!(
-        result.is_err(),
-        "CHECK constraint should reject invalid status"
-    );
-}
-
 // ── Import Volume Test ──
 
 #[test]
@@ -1452,12 +900,10 @@ fn test_import_volume() {
     assert_eq!(notes, Some("Pre-existing tape".into()));
 }
 
-// ── Config Parsing Test ──
-
-// ── Failure Mode Tests ──
+// ── Schema rules, continued ──
 
 #[test]
-fn test_duplicate_volume_label_rejected() {
+fn schema_volume_label_is_unique() {
     let (_tmp, conn, _home) = setup();
 
     conn.execute(
@@ -1467,20 +913,27 @@ fn test_duplicate_volume_label_rejected() {
     )
     .unwrap();
 
-    let result = conn.execute(
+    assert_refused_by(
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status)
+             VALUES ('TAPE001', 'lto', 'lto6', 2500000000000, 'initialized')",
+            [],
+        ),
+        "UNIQUE",
+        "volumes.label",
+    );
+
+    // Positive control: another label goes in.
+    conn.execute(
         "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status)
-         VALUES ('TAPE001', 'lto', 'lto6', 2500000000000, 'initialized')",
+         VALUES ('TAPE002', 'lto', 'lto6', 2500000000000, 'initialized')",
         [],
-    );
-    let err = result.expect_err("duplicate volume label must be rejected by UNIQUE constraint");
-    assert!(
-        err.to_string().contains("UNIQUE"),
-        "rejected by the label's UNIQUE constraint, not some other one: {err}"
-    );
+    )
+    .unwrap();
 }
 
 #[test]
-fn test_duplicate_cartridge_barcode_rejected() {
+fn schema_cartridge_barcode_is_unique() {
     let (_tmp, conn, _home) = setup();
 
     conn.execute(
@@ -1490,60 +943,105 @@ fn test_duplicate_cartridge_barcode_rejected() {
     )
     .unwrap();
 
-    let result = conn.execute(
+    assert_refused_by(
+        conn.execute(
+            "INSERT INTO cartridges (barcode, media_type, nominal_capacity)
+             VALUES ('BC0001', 'LTO-6', 2500000000000)",
+            [],
+        ),
+        "UNIQUE",
+        "cartridges.barcode",
+    );
+
+    // Positive control: another barcode goes in.
+    conn.execute(
         "INSERT INTO cartridges (barcode, media_type, nominal_capacity)
-         VALUES ('BC0001', 'LTO-6', 2500000000000)",
+         VALUES ('BC0002', 'LTO-6', 2500000000000)",
         [],
-    );
-    assert!(
-        result.is_err(),
-        "duplicate cartridge barcode must be rejected"
-    );
+    )
+    .unwrap();
 }
 
+/// The cartridge status CHECK. (The snapshot, volume and unit status CHECKs
+/// are pinned by `*_statuses_equal_the_live_check` in `src/cli/`; no such
+/// pin reads the cartridge one.)
 #[test]
-fn test_invalid_volume_status_rejected() {
+fn schema_cartridge_status_is_checked() {
     let (_tmp, conn, _home) = setup();
 
-    let result = conn.execute(
-        "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status)
-         VALUES ('BAD1', 'lto', 'lto6', 2500000000000, 'bogus_status')",
-        [],
+    assert_refused_by(
+        conn.execute(
+            "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status)
+             VALUES ('BC0002', 'LTO-6', 2500000000000, 'not_a_status')",
+            [],
+        ),
+        "CHECK",
+        "",
     );
-    assert!(
-        result.is_err(),
-        "CHECK constraint must reject invalid volume status"
-    );
+
+    // Positive control: every status the schema names goes in.
+    for (i, status) in ["available", "in_use", "pending_erase", "retired_permanent"]
+        .iter()
+        .enumerate()
+    {
+        conn.execute(
+            "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status)
+             VALUES (?1, 'LTO-6', 2500000000000, ?2)",
+            rusqlite::params![format!("OK{i}"), status],
+        )
+        .unwrap_or_else(|e| panic!("status {status:?} must be accepted: {e}"));
+    }
 }
 
-#[test]
-fn test_invalid_cartridge_status_rejected() {
-    let (_tmp, conn, _home) = setup();
-
-    let result = conn.execute(
-        "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status)
-         VALUES ('BC0002', 'LTO-6', 2500000000000, 'not_a_status')",
+/// A tenant, a unit and a version 1 snapshot of it, by hand, for the schema
+/// tests below that need a real referent. Returns the snapshot's id.
+fn seed_snapshot(conn: &Connection) -> i64 {
+    conn.execute(
+        "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
         [],
-    );
-    assert!(
-        result.is_err(),
-        "CHECK constraint must reject invalid cartridge status"
-    );
+    )
+    .unwrap();
+    let tid = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
+         VALUES ('u1', 'u', ?1, 'mtime_size', 1, 'active')",
+        [tid],
+    )
+    .unwrap();
+    let uid = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+         VALUES (?1, 1, 'full', 'current', '/tmp')",
+        [uid],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
 }
 
+/// `stage_sets.snapshot_id` is a foreign key. The refused row carries every
+/// NOT NULL column (`slice_size` included), so the refusal is the key's.
 #[test]
-fn test_stage_set_requires_existing_snapshot() {
+fn schema_stage_set_snapshot_id_is_a_foreign_key() {
     let (_tmp, conn, _home) = setup();
 
-    // Reference a snapshot that doesn't exist
-    let result = conn.execute(
-        "INSERT INTO stage_sets (snapshot_id, status) VALUES (99999, 'staging')",
-        [],
+    assert_refused_by(
+        conn.execute(
+            "INSERT INTO stage_sets (snapshot_id, status, slice_size)
+             VALUES (99999, 'staging', 104857600)",
+            [],
+        ),
+        "FOREIGN KEY",
+        "",
     );
-    assert!(
-        result.is_err(),
-        "foreign key to snapshots must reject missing snapshot_id"
-    );
+
+    // Positive control: the same row, naming a snapshot that exists.
+    let snap = seed_snapshot(&conn);
+    conn.execute(
+        "INSERT INTO stage_sets (snapshot_id, status, slice_size)
+         VALUES (?1, 'staging', 104857600)",
+        [snap],
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1640,69 +1138,75 @@ fn test_nonexistent_lookups_return_none() {
     assert!(volume.is_none());
 }
 
+/// `writes.volume_id` and `writes.stage_set_id` are each a foreign key. Each
+/// refused row carries every NOT NULL column (`snapshot_id` included) and
+/// leaves only one referent missing, so each refusal is that key's.
 #[test]
-fn test_write_requires_existing_volume_and_stage_set() {
+fn schema_write_volume_id_and_stage_set_id_are_foreign_keys() {
     let (_tmp, conn, _home) = setup();
 
-    // writes FK to volumes and stage_sets
-    let result = conn.execute(
-        "INSERT INTO writes (volume_id, stage_set_id, status) VALUES (99999, 99999, 'planned')",
+    let snap = seed_snapshot(&conn);
+    conn.execute(
+        "INSERT INTO stage_sets (snapshot_id, status, slice_size) VALUES (?1, 'staged', 104857600)",
+        [snap],
+    )
+    .unwrap();
+    let ss = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status)
+         VALUES ('TAPE001', 'lto', 'lto6', 2500000000000, 'active')",
         [],
-    );
-    assert!(
-        result.is_err(),
-        "writes must not allow orphan volume_id/stage_set_id"
-    );
+    )
+    .unwrap();
+    let vol = conn.last_insert_rowid();
+
+    let insert = |volume_id: i64, stage_set_id: i64| {
+        conn.execute(
+            "INSERT INTO writes (volume_id, stage_set_id, snapshot_id, status)
+             VALUES (?1, ?2, ?3, 'planned')",
+            rusqlite::params![volume_id, stage_set_id, snap],
+        )
+    };
+    assert_refused_by(insert(99999, ss), "FOREIGN KEY", "");
+    assert_refused_by(insert(vol, 99999), "FOREIGN KEY", "");
+
+    // Positive control: both referents exist.
+    insert(vol, ss).unwrap();
 }
 
 #[test]
-fn test_duplicate_slice_number_within_stage_set_rejected() {
+fn schema_slice_number_is_unique_within_its_stage_set() {
     let (_tmp, conn, _home) = setup();
 
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
-        [],
-    )
-    .unwrap();
-    let tid = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('u1', 'u', ?1, 'mtime_size', 1, 'active')",
-        [tid],
-    )
-    .unwrap();
-    let uid = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
-         VALUES (?1, 1, 'full', 'current', '/tmp')",
-        [uid],
-    )
-    .unwrap();
-    let sid = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO stage_sets (snapshot_id, status, slice_size) VALUES (?1, 'staged', 104857600)",
-        [sid],
-    )
-    .unwrap();
-    let ss_id = conn.last_insert_rowid();
+    let snap = seed_snapshot(&conn);
+    let stage_set = || -> i64 {
+        conn.execute(
+            "INSERT INTO stage_sets (snapshot_id, status, slice_size) VALUES (?1, 'staged', 104857600)",
+            [snap],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let (ss, other_ss) = (stage_set(), stage_set());
+    let slice = |stage_set_id: i64, number: i64| {
+        conn.execute(
+            "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes, encrypted_bytes, sha256_plain, sha256_encrypted)
+             VALUES (?1, ?2, 100, 100, 'a', 'b')",
+            rusqlite::params![stage_set_id, number],
+        )
+    };
 
-    conn.execute(
-        "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes, encrypted_bytes, sha256_plain, sha256_encrypted)
-         VALUES (?1, 0, 100, 100, 'a', 'b')",
-        [ss_id],
-    )
-    .unwrap();
+    slice(ss, 0).unwrap();
+    assert_refused_by(
+        slice(ss, 0),
+        "UNIQUE",
+        "stage_slices.stage_set_id, stage_slices.slice_number",
+    );
 
-    // Second slice with the same slice_number must fail — UNIQUE(stage_set_id, slice_number)
-    let result = conn.execute(
-        "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes, encrypted_bytes, sha256_plain, sha256_encrypted)
-         VALUES (?1, 0, 100, 100, 'c', 'd')",
-        [ss_id],
-    );
-    assert!(
-        result.is_err(),
-        "duplicate (stage_set_id, slice_number) must be rejected"
-    );
+    // Positive controls: the next number in the same set, and the same
+    // number in another set.
+    slice(ss, 1).unwrap();
+    slice(other_ss, 0).unwrap();
 }
 
 // ── Audit Trail Tests (Phase 4) ──
