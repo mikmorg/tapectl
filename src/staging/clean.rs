@@ -1760,8 +1760,11 @@ mod tests {
             other.busy_timeout(std::time::Duration::ZERO).unwrap();
             let held = std::rc::Rc::new(std::cell::RefCell::new(None));
             let keep = held.clone();
+            let ran = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let ran_in_hook = ran.clone();
             IN_THE_WINDOW.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
+                    ran_in_hook.set(ran_in_hook.get() + 1);
                     let planned = (|| -> rusqlite::Result<()> {
                         let tx = other.unchecked_transaction()?;
                         tx.execute(
@@ -1790,6 +1793,13 @@ mod tests {
             let run = clean_staging(&conn, &config_for(dir.path()), force, CleanScope::Whole);
             IN_THE_WINDOW.with(|hook| hook.borrow_mut().take());
             run.unwrap();
+            // Positive control: the assertion below is a negative one, and
+            // is worth nothing when the window hook never ran.
+            assert_eq!(
+                ran.get(),
+                1,
+                "force={force}: the window hook must run exactly once, or the test proves nothing"
+            );
 
             let planned: i64 = conn
                 .query_row(
@@ -1831,8 +1841,11 @@ mod tests {
 
         let other = Connection::open(&db_file).unwrap();
         other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let ran = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let ran_in_hook = ran.clone();
         IN_THE_WINDOW.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
+                ran_in_hook.set(ran_in_hook.get() + 1);
                 let planned = (|| -> rusqlite::Result<()> {
                     let tx = other.unchecked_transaction()?;
                     tx.execute(
@@ -1856,6 +1869,13 @@ mod tests {
         let run = release_covered_slices(&conn, &config_for(dir.path()), set, 1);
         IN_THE_WINDOW.with(|hook| hook.borrow_mut().take());
         let report = run.unwrap();
+        // Positive control: the assertion below is a negative one, and is
+        // worth nothing when the window hook never ran.
+        assert_eq!(
+            ran.get(),
+            1,
+            "the window hook must run exactly once, or the test proves nothing"
+        );
 
         let planned: i64 = conn
             .query_row(

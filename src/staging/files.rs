@@ -609,7 +609,38 @@ mod tests {
         // The slices come from the cutter's sink (`staging::archive`), which
         // creates nothing itself either.
         let archive = include_str!("archive.rs");
-        let archive = archive.split("#[cfg(test)]").next().unwrap();
+        // archive.rs has an inline `#[cfg(test)]` statement (the bound hook's
+        // `let`) well before its test-only modules: the split is at the first
+        // module, or the scan stops short of the production code after it.
+        let archive = archive
+            .split("#[cfg(test)]\npub(crate) mod ")
+            .next()
+            .unwrap();
+        assert!(
+            archive.lines().count() > 400 && archive.contains(".create_slice("),
+            "positive control: the scan covers archive.rs's production code past its \
+             inline cfg(test) item ({} lines)",
+            archive.lines().count()
+        );
+        let early = include_str!("archive.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            early.lines().count() < archive.lines().count(),
+            "positive control: the old split, at the first #[cfg(test)], was the short one"
+        );
+        // And the split's own control: a creation placed after the inline
+        // item and before the test-only modules is inside what is scanned.
+        let planted =
+            "a\n#[cfg(test)]\nlet x = 1;\nfs::write(p, b)\n#[cfg(test)]\npub(crate) mod hook {}\n";
+        let scanned = planted
+            .split("#[cfg(test)]\npub(crate) mod ")
+            .next()
+            .unwrap();
+        assert!(CREATES.iter().any(|c| scanned.contains(c)), "{scanned}");
+        let missed = planted.split("#[cfg(test)]").next().unwrap();
+        assert!(!CREATES.iter().any(|c| missed.contains(c)), "{missed}");
         for call in CREATES {
             assert!(
                 !archive.contains(call),
