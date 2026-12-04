@@ -460,9 +460,13 @@ impl Route {
     }
 }
 
-/// How many slices may be finished and not yet recorded before the reader
-/// waits for the oldest (#601): each is a file being synced.
-const MAX_UNRECORDED: usize = 4;
+/// How many slices may be in flight at once (#601): begun and not yet
+/// recorded, whether still being encrypted, being written and synced, or
+/// synced and waiting their turn. Each holds its file's writer thread and
+/// that writer's hash, so this bounds a stage's threads whatever its slice
+/// size (`staging::jobs::MEMORY_PER_JOB` counts them); before the reader
+/// begins another slice it waits for the oldest to be recorded.
+pub(crate) const SLICES_IN_FLIGHT: u64 = 8;
 
 /// The cutter's slices, as staged files: the reader's side (#601). Each
 /// slice's bytes go to [`Encrypting`] in blocks of `files::BLOCK_BYTES`,
@@ -539,15 +543,43 @@ impl<'a> StagedSlices<'a> {
         }
     }
 
-    /// Record the oldest finished slices whose files are synced, and wait
-    /// for the oldest when too many are waiting.
+    /// Record the oldest finished slices whose files are synced.
     fn record_ready(&mut self) -> Result<()> {
         while let Some(front) = self.unrecorded.front() {
-            if !front.sealing.is_ready() && self.unrecorded.len() <= MAX_UNRECORDED {
+            if !front.sealing.is_ready() {
                 break;
             }
             let done = self.unrecorded.pop_front().expect("a front");
             self.record(done)?;
+        }
+        Ok(())
+    }
+
+    /// Before slice `n` begins: while [`SLICES_IN_FLIGHT`] slices are begun
+    /// and not recorded, wait for the oldest and record it.
+    fn room_for(&mut self, n: u64) -> Result<()> {
+        while n - 1 - self.totals.slices >= SLICES_IN_FLIGHT {
+            if let Some(done) = self.unrecorded.pop_front() {
+                self.record(done)?;
+                continue;
+            }
+            // The oldest is still being encrypted.
+            match &mut self.route {
+                Route::Thread { rx, .. } => match rx.recv() {
+                    Ok(FromSlice::Done(done)) => self.unrecorded.push_back(done),
+                    Ok(FromSlice::Failed(e)) => return Err(e),
+                    Err(_) => return Err(stopped(rx, &mut self.unrecorded)),
+                },
+                // Inline, each slice is finished as it ends.
+                Route::Inline(_) => {
+                    return Err(TapectlError::Other(format!(
+                        "unit \"{}\": slice {} was begun with slice {} unfinished",
+                        self.unit,
+                        n,
+                        self.totals.slices + 1
+                    )))
+                }
+            }
         }
         Ok(())
     }
@@ -663,6 +695,7 @@ fn stopped(rx: &mpsc::Receiver<FromSlice>, into: &mut VecDeque<Done>) -> Tapectl
 
 impl Slices for StagedSlices<'_> {
     fn begin(&mut self, n: u64, continues: bool) -> Result<()> {
+        self.room_for(n)?;
         (self.on_slice)(n);
         self.send(ToSlice::Begin { n, continues })
     }
