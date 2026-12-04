@@ -5,8 +5,10 @@
 //! the `--json`; `cli::snapshot`'s dry run asks the same refusals
 //! ([`snapshot_on_tape_refusal`], [`snapshot_write_hold_refusal`]).
 //!
-//! And `snapshot purge` (R3 step 3) in the same shape: [`plan_purge`]
-//! reads and refuses, [`apply_purge`] commits, as before the move.
+//! And `snapshot purge` and `snapshot mark-reclaimable` (R3 step 3) in the
+//! same shape: [`plan_purge`] and [`plan_mark_reclaimable`] read and
+//! refuse, [`apply_purge`] and [`apply_mark_reclaimable`] commit, as before
+//! the move; `mark-reclaimable`'s consent stays with the CLI.
 
 use rusqlite::{params, Connection, Transaction};
 
@@ -478,6 +480,89 @@ pub(crate) fn apply_purge(conn: &Connection, purge: &SnapshotPurge) -> Result<()
         "status",
         Some("reclaimable"),
         "purged",
+        Some(tenant_id),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// `snapshot mark-reclaimable`'s facts ([`plan_mark_reclaimable`]): the
+/// snapshot, its status, and what `policy::reclaimable::assess` reads of
+/// its preconditions, which the CLI puts to the operator.
+pub(crate) struct MarkReclaimable {
+    unit_name: String,
+    version: i64,
+    tenant_id: i64,
+    snap_id: i64,
+    /// The snapshot's status before the change.
+    pub(crate) status: String,
+    /// Whether every precondition passes, and the fact when one fails.
+    pub(crate) verdict: crate::policy::reclaimable::ReclaimVerdict,
+}
+
+/// Read `snapshot mark-reclaimable`'s facts. Writes nothing; a snapshot
+/// already `reclaimable` is refused, the refusal the `Err`.
+pub(crate) fn plan_mark_reclaimable(
+    conn: &Connection,
+    config: &crate::config::Config,
+    unit_name: &str,
+    version: i64,
+) -> Result<MarkReclaimable> {
+    let unit = queries::get_unit_by_name(conn, unit_name)?
+        .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
+
+    let (snap_id, status): (i64, String) = conn
+        .query_row(
+            "SELECT id, status FROM snapshots WHERE unit_id = ?1 AND version = ?2",
+            params![unit.id, version],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| {
+            TapectlError::Other(format!("snapshot v{version} not found for \"{unit_name}\""))
+        })?;
+
+    if status == "reclaimable" {
+        return Err(TapectlError::Other(format!(
+            "snapshot v{version} is already reclaimable"
+        )));
+    }
+
+    let verdict = crate::policy::reclaimable::assess(conn, config, &unit, version)?;
+    Ok(MarkReclaimable {
+        unit_name: unit_name.to_string(),
+        version,
+        tenant_id: unit.tenant_id,
+        snap_id,
+        status,
+        verdict,
+    })
+}
+
+/// Commit `snapshot mark-reclaimable`: the status and its audit row in one
+/// transaction.
+pub(crate) fn apply_mark_reclaimable(conn: &Connection, reclaim: &MarkReclaimable) -> Result<()> {
+    let (unit_name, version, tenant_id, snap_id, status) = (
+        reclaim.unit_name.as_str(),
+        reclaim.version,
+        reclaim.tenant_id,
+        reclaim.snap_id,
+        &reclaim.status,
+    );
+    // A-4 (#613): the change and its audit row in one transaction.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE snapshots SET status = 'reclaimable' WHERE id = ?1",
+        params![snap_id],
+    )?;
+    events::log_field_change(
+        &tx,
+        "snapshot",
+        snap_id,
+        &format!("{unit_name}/v{version}"),
+        "mark_reclaimable",
+        "status",
+        Some(status),
+        "reclaimable",
         Some(tenant_id),
     )?;
     tx.commit()?;

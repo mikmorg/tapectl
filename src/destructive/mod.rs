@@ -12,8 +12,8 @@
 //! that reads the facts, takes the locks and decides the tier, writing
 //! nothing, and an `apply` that commits; the CLI keeps every print, the
 //! `--json` and the prompt: [`volume`] (`volume retire`, `volume
-//! unretire`), [`snapshot`] (`snapshot delete`, `snapshot purge`),
-//! [`compact`] (`volume
+//! unretire`), [`snapshot`] (`snapshot delete`, `snapshot purge`,
+//! `snapshot mark-reclaimable`), [`compact`] (`volume
 //! compact-finish`) and [`cartridge`] (`cartridge retire`, `cartridge
 //! mark-erased`, `cartridge unretire`).
 

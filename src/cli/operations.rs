@@ -2181,24 +2181,9 @@ pub fn snapshot_mark_reclaimable(
     assume_yes: bool,
     json_output: bool,
 ) -> Result<()> {
-    let unit = queries::get_unit_by_name(conn, unit_name)?
-        .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
-
-    let (snap_id, status): (i64, String) = conn
-        .query_row(
-            "SELECT id, status FROM snapshots WHERE unit_id = ?1 AND version = ?2",
-            params![unit.id, version],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|_| {
-            TapectlError::Other(format!("snapshot v{version} not found for \"{unit_name}\""))
-        })?;
-
-    if status == "reclaimable" {
-        return Err(TapectlError::Other(format!(
-            "snapshot v{version} is already reclaimable"
-        )));
-    }
+    let reclaim =
+        crate::destructive::snapshot::plan_mark_reclaimable(conn, config, unit_name, version)?;
+    let status = &reclaim.status;
 
     // Issue #90: the preconditions live in `policy::reclaimable::assess`,
     // not here, so that `report reclaimable` measures releasability with
@@ -2223,7 +2208,7 @@ pub fn snapshot_mark_reclaimable(
         reason,
         superseding_version,
         ..
-    } = crate::policy::reclaimable::assess(conn, config, &unit, version)?
+    } = &reclaim.verdict
     {
         match superseding_version {
             None if !force => {
@@ -2237,7 +2222,7 @@ pub fn snapshot_mark_reclaimable(
             Some(_) => crate::cli::consent::confirm(
                 &format!("mark snapshot \"{unit_name}\" v{version} reclaimable"),
                 &[
-                    reason,
+                    reason.clone(),
                     "(`--force` or `--yes` confirms this in advance)".to_string(),
                 ],
                 force || assume_yes,
@@ -2245,24 +2230,7 @@ pub fn snapshot_mark_reclaimable(
         }
     }
 
-    // A-4 (#613): the change and its audit row in one transaction.
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE snapshots SET status = 'reclaimable' WHERE id = ?1",
-        params![snap_id],
-    )?;
-    events::log_field_change(
-        &tx,
-        "snapshot",
-        snap_id,
-        &format!("{unit_name}/v{version}"),
-        "mark_reclaimable",
-        "status",
-        Some(&status),
-        "reclaimable",
-        Some(unit.tenant_id),
-    )?;
-    tx.commit()?;
+    crate::destructive::snapshot::apply_mark_reclaimable(conn, &reclaim)?;
 
     if json_output {
         crate::render::print_json(
