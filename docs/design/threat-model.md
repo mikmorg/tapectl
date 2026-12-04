@@ -143,24 +143,25 @@ dar's `fadvise` and touches no device.
 
 **SCSI generic (`/dev/sgN`) is used to ask the drive and the cartridge
 questions**, through three sg3-utils tools, **and to set one mode page**, through
-two more (1.7.2, #388; ADR-0012 item 163), **and to ask the drive's position**,
-through one pinned raw command (1.8.0; ADR-0012 item 185), and no others:
+two more (1.7.2, #388; ADR-0012 item 163), **and to ask the drive's position and
+its log pages**, through two pinned raw commands (1.8.0, ADR-0012 item 185; #619,
+item 332), and no others:
 
 | Tool | SCSI command | Used for |
 |---|---|---|
 | `sg_inq` | INQUIRY (standard, and the unit-serial VPD page 0x80) | the drive's identity (`tape::drive_identity`), and the identity header of a health record (`tape::log_pages::inquiry_header`) |
-| `sg_logs` | LOG SENSE | the drive's health and error-counter pages (`tape::log_pages`, `tape::health`) — never `--reset`/`--select`, which would issue LOG SELECT and clear counters |
+| `sg_logs` | none: `--in=FILE --raw --pdt=1`, the offline decode of a page already read, with no device (since #619; it read the pages before) | decoding the health and error-counter pages (`tape::log_pages`, `tape::health`) |
 | `sg_read_attr` | READ ATTRIBUTE | the cartridge's MAM: medium serial, density, load count (`tape::mam`) |
 | `sg_modes` | MODE SENSE of the Control Data Protection page (0Ah/F0h), current values | reading the Logical Block Protection page (`tape::lbp`) |
 | `sg_wr_mode` | MODE SENSE, then MODE SELECT, of page 0Ah/F0h only, no block descriptor, PS clear, never `--save` | arming and clearing Logical Block Protection (`tape::lbp`) |
-| `sg_raw` | READ POSITION (34h), short form (service action 00h) only: `sg_raw -b -r 20 -t 300 <sg> 34 00 00 00 00 00 00 00 00 00`, never `-R` and never another CDB | where the drive stands after it refused a block with LBP armed (item 174's retry; `tape::lbp::read_position_argv`), on the armed page's own sg node |
+| `sg_raw` | READ POSITION (34h), short form (service action 00h): `sg_raw -b -r 20 -t 300 <sg> 34 00 00 00 00 00 00 00 00 00`; and LOG SENSE (4Dh) of one page, cumulative values: `sg_raw -b -r 65532 -t 60 <sg> 4d 00 <40h\|page> 00 00 00 00 ff fc 00` (item 332), never LOG SELECT (4Ch), which would clear counters. Never `-R` and never another CDB | where the drive stands after it refused a block with LBP armed (item 174's retry; `tape::lbp::read_position_argv`), on the armed page's own sg node; the drive's health and error-counter pages, read once per contact (`tape::log_pages::SgLogs::read_argv`; sg3-utils 1.48's `sg_logs --raw` no longer writes the page the drive returned, #619) |
 
-None of the six moves the medium, so the st driver's position cannot drift
+None of them moves the medium, so the st driver's position cannot drift
 underneath them. The three asking tools and READ POSITION change no state at all; `sg_wr_mode`
 changes exactly one thing, the Control Data Protection page, and never saves
 it, so a power cycle always clears it. tapectl never sends a WRITE ATTRIBUTE,
-a MODE SELECT of any page but 0Ah/F0h, a LOAD/UNLOAD, or any raw CDB over SG
-but that one READ POSITION, and never runs `mt` itself (the operator's tool;
+a MODE SELECT of any page but 0Ah/F0h, a LOAD/UNLOAD, a LOG SELECT, or any raw
+CDB over SG but that READ POSITION and LOG SENSE, and never runs `mt` itself (the operator's tool;
 `first-run.sh` and the lifecycle suite use it, the binary does not).
 
 READ POSITION is sent raw because st cannot ask it on the production drive.
@@ -182,10 +183,10 @@ tapectl handed to `key escrow-kit --static-binary`, ADR-0012 item 234; and, from
 listed files written to a pipe, `--version`, and the floor probe's one-file archive in a
 scratch directory, with standard input null and no device; and `tar --version` and
 `age --version` over `drill record` (#548, D18), whose first lines the drill's row keeps,
-with standard input null and no device) — and the exact `sg_logs` argument list, the
-two page argument lists and the READ POSITION argument list: a new SG tool, a new program, a
-counter-resetting flag on `sg_logs`, a saving or other-page flag on the page
-tools, or any other CDB or flag on `sg_raw` fails it.
+with standard input null and no device) — and the exact LOG SENSE argument list, the
+`sg_logs` decode's, the two page argument lists and the READ POSITION argument list: a new
+SG tool, a new program, a LOG SELECT, a saving or other-page flag on the page tools, or any
+other CDB or flag on `sg_raw` fails it.
 
 **The page's life (item 164).** `TapeDevice::open`/`open_read` arm the page
 right after st's exclusive open succeeds — so another process can never be

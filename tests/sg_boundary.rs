@@ -1,8 +1,9 @@
 //! Issue #394: the st / SG boundary (`docs/design/threat-model.md` §2).
 //!
 //! The st driver does every data transfer and every movement of the medium;
-//! SCSI generic is used to ASK — INQUIRY (`sg_inq`), LOG SENSE (`sg_logs`)
-//! and READ ATTRIBUTE (`sg_read_attr`) — and, since #388 (ADR-0012 item
+//! SCSI generic is used to ASK — INQUIRY (`sg_inq`), LOG SENSE (`sg_raw`
+//! since #619, ADR-0012 item 332; `sg_logs` before, and still the offline
+//! decoder) and READ ATTRIBUTE (`sg_read_attr`) — and, since #388 (ADR-0012 item
 //! 163), to set exactly one page: the Control Data Protection page (0Ah/F0h)
 //! that arms Logical Block Protection, read with `sg_modes` (MODE SENSE) and
 //! written with `sg_wr_mode` (MODE SENSE, then MODE SELECT), never saved;
@@ -11,9 +12,9 @@
 //! `MTIOCPOS` sends a form the HP LTO-6 refuses. No SG command moves the
 //! medium, so the st driver's own position accounting can never drift under a
 //! command it did not see. This pins the set of sg3-utils tools the binary's
-//! source names, the absence of the `sg_logs` flags that turn a LOG SENSE into
-//! a LOG SELECT (which clears the drive's counters), the page argv, the one
-//! READ POSITION argv, and that the binary never runs `mt`.
+//! source names, the LOG SENSE argv (a CDB that could be a LOG SELECT, which
+//! clears the drive's counters, fails it), the page argv, the READ POSITION
+//! argv, and that the binary never runs `mt`.
 //!
 //! A source scan, deliberately: the tools are spawned from half a dozen
 //! modules and several only on real hardware, so no ungated run reaches them
@@ -27,13 +28,15 @@ use std::path::{Path, PathBuf};
 /// Data Protection page only (`lbp_page_argv_is_pinned_and_never_saves`).
 const ALLOWED: &[(&str, &str)] = &[
     ("sg_inq", "INQUIRY"),
+    // The offline decode only (`--in=FILE`, no device) since #619.
     ("sg_logs", "LOG SENSE"),
     ("sg_read_attr", "READ ATTRIBUTE"),
     ("sg_modes", "MODE SENSE"),
     ("sg_wr_mode", "MODE SELECT"),
-    // ADR-0012 item 185: READ POSITION's short form and no other CDB
-    // (`read_position_argv_is_pinned_to_one_command`).
-    ("sg_raw", "READ POSITION"),
+    // ADR-0012 item 185: READ POSITION's short form
+    // (`read_position_argv_is_pinned_to_one_command`); item 332: LOG SENSE
+    // (`log_sense_argv_is_pinned_and_only_ever_reads`). No other CDB.
+    ("sg_raw", "READ POSITION, LOG SENSE"),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -125,23 +128,41 @@ fn only_the_asking_tools_and_the_page_tools_are_named() {
 }
 
 #[test]
-fn sg_logs_only_ever_reads() {
-    // LOG SELECT (`sg_logs --reset`/`-R`, `--select`/`-S`, a `--pcb` with
-    // them) clears the drive's counters: the health history `report health`
-    // is built from. The argv every page read uses, exactly — a flag added
-    // to it fails here, including a harmless one, which is the point: the
-    // boundary is reviewed, not assumed.
+fn log_sense_argv_is_pinned_and_only_ever_reads() {
+    // ADR-0012 item 332 (#619): a page is read with one raw LOG SENSE (4Dh),
+    // the CDB `sg_logs` itself sent. LOG SELECT (4Ch) clears the drive's
+    // counters, the health history `report health` is built from; `sg_raw`
+    // can send anything, so the boundary is this argv. Every page's argv,
+    // exactly — a flag or CDB byte added fails here, including a harmless
+    // one, which is the point: the boundary is reviewed, not assumed.
     use tapectl::tape::log_pages::SgLogs;
     assert_eq!(
         SgLogs::read_argv("/dev/sg9", 0x2e),
         [
-            "sg_logs",
-            "--page=0x2e",
-            "--maxlen=65532",
-            "--raw",
-            "/dev/sg9"
+            "sg_raw", "-b", "-r", "65532", "-t", "60", "/dev/sg9", "4d", "00", "6e", "00", "00",
+            "00", "00", "ff", "fc", "00"
         ]
     );
+    for page in 0u8..=0x3f {
+        let argv = SgLogs::read_argv("/dev/sg9", page);
+        assert_eq!(argv[7], "4d", "LOG SENSE, never LOG SELECT: {argv:?}");
+        assert_eq!(argv[8], "00", "PPC and SP clear (SP would save): {argv:?}");
+        assert_eq!(argv[9], format!("{:02x}", 0x40 | page), "{argv:?}");
+        for word in &argv {
+            for banned in [
+                "-s",
+                "--send",
+                "-i",
+                "--infile",
+                "-c",
+                "--cmdfile",
+                "-R",
+                "--readonly",
+            ] {
+                assert_ne!(word, banned, "{argv:?}");
+            }
+        }
+    }
     // The offline decode reads the page's bytes from a file (a temporary one in
     // production) and touches no device.
     assert_eq!(
@@ -279,7 +300,7 @@ const SPAWNS: &[(&str, &str)] = &[
     ("src/host_check.rs", "\"systemctl\""), // whether contending units are active
     ("src/tape/drive_identity.rs", "\"sg_inq\""), // INQUIRY: the drive's identity
     ("src/tape/log_pages.rs", "\"sg_inq\""), // INQUIRY: a health record's header
-    ("src/tape/log_pages.rs", "LOG_TOOL"), // `sg_logs -V`
+    ("src/tape/log_pages.rs", "READ_TOOL"), // `sg_raw -V /dev/null`: its version, nothing sent
     ("src/tape/log_pages.rs", "&argv[0]"), // SgLogs::read_argv / decode_argv, pinned above
     ("src/tape/mam.rs", "MAM_TOOL"), // sg_read_attr: READ ATTRIBUTE
     // sg_modes / sg_wr_mode: the Control Data Protection page (#388, ADR-0012

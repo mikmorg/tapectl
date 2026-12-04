@@ -6,11 +6,11 @@
 //! 0x2E) and never asked page 0x00 what the drive supports. This module
 //! replaces that read with ONE sweep per contact:
 //!
-//! 1. read page 0x00 once, `sg_logs --maxlen=65532 --raw` — ONE LOG SENSE
-//!    ([`READ_MAXLEN`], issue #328), the response bytes exactly;
+//! 1. read page 0x00 once: ONE LOG SENSE sent by `sg_raw` ([`READ_TOOL`],
+//!    [`READ_MAXLEN`], issues #328 and #619), the response bytes exactly;
 //! 2. derive the page list from those bytes (4-byte header, then one page
 //!    code per byte — [`parse_supported_pages`]);
-//! 3. read every listed page once, `--raw` again;
+//! 3. read every listed page once, the same way;
 //! 4. decode each page OFFLINE from its stored bytes (`sg_logs --in=FILE --raw
 //!    --pdt=1`: no device, no second LOG SENSE). `--pdt=1` (sequential
 //!    access) is required, or sg_logs guesses a disk and decodes 0x17 as
@@ -30,6 +30,22 @@
 //! once), and every consumer reads the [`Sweep`] or the journal, never the
 //! drive. The process-spawning is behind [`LogSource`] so tests drive the
 //! sweep with the recorded fixtures and COUNT reads per page.
+//!
+//! # Why `sg_raw` reads and `sg_logs` decodes (#619)
+//!
+//! Until #619 the read was `sg_logs --page=0xNN --maxlen=65532 --raw`, whose
+//! stdout was the response under sg3-utils 1.46 (sg_logs 1.81). sg3-utils
+//! 1.48 (Ubuntu 26.04) broke that: its `--raw` drops the 4-byte page header
+//! on every page but 0x00, and on some pages (0x02, 0x03, 0x10, 0x32 on
+//! mhvtl) all but the first parameter, while the drive's response is whole
+//! (`sg_logs -vv` and `-HHH` show it). `sg_raw` sends the CDB it is given and
+//! writes the data-in buffer as it arrived, under 1.46 and 1.48 alike
+//! (measured on mhvtl TD6 and TD8, ADR-0012 item 332). The CDB is the one
+//! `sg_logs` itself sends, so the drive sees the same command as before.
+//! The offline decode stays `sg_logs --in=FILE`, which 1.48 still does whole.
+//! Independently of the tool, [`capture_from_output`] refuses a response
+//! whose own page code is not the page asked for: 1.48's page 0x10 came back
+//! as 20 bytes that read as a complete page 0x00 and were filed as 0x10.
 //!
 //! # When page 0x00 cannot be read
 //!
@@ -69,31 +85,35 @@ use crate::db::busy::{self, BusyPolicy};
 use crate::error::Result;
 use crate::tape::health::HealthCounters;
 
-/// The tool every log-page read and decode spawns.
+/// The tool every log-page decode spawns (`sg_logs --in=FILE`, no device).
 pub const LOG_TOOL: &str = "sg_logs";
 
-/// The LOG SENSE allocation length every page read pins, so ONE `sg_logs`
-/// invocation is ONE LOG SENSE command at the device (issue #328).
+/// The tool every log-page read spawns: one LOG SENSE, its data-in written
+/// to stdout as it arrived (#619; see the module doc).
+pub const READ_TOOL: &str = "sg_raw";
+
+/// The LOG SENSE allocation length every page read asks for, in the CDB and
+/// as `sg_raw`'s `--request`.
 ///
-/// Without `--maxlen`, sg_logs 1.81 (`man sg_logs`, `-m, --maxlen=LEN`)
-/// "first fetches the 4 byte response then does a second access with the
-/// length indicated" — two commands per page. For a read-to-clear TapeAlert
-/// page (0x2E) the header-only first fetch could clear the flags before the
-/// second fetch, the one whose bytes reach stdout, was sent. ADR-0013's
-/// once-per-contact rule is about commands at the drive, not processes, so
-/// the read must be a single fetch.
+/// One `sg_raw` invocation is the one command it is given, so a read is ONE
+/// LOG SENSE at the device (issue #328). That matters for the read-to-clear
+/// TapeAlert page (0x2E): ADR-0013's once-per-contact rule is about commands
+/// at the drive, not processes. (`sg_logs` without `--maxlen` sent a 4-byte
+/// probe first, a second command at that page; #328 pinned `--maxlen`, and
+/// `sg_raw` has no probe at all.)
 ///
-/// 65532 (0xfffc) is sg_logs's own `MX_ALLOC_LEN`: exactly what its second
-/// fetch asked for when no `--maxlen` was given, so the single fetch
-/// requests no less than the old two-fetch read did and stdout keeps the
-/// same shape (`page length + 4` bytes). It is even and a multiple of four
-/// (sg_logs itself rounds odd lengths up because "some HBAs don't like odd
-/// transfer lengths"), and inside both option spellings' bounds (`--maxlen`
-/// accepts 2..=65535, the old-style `-m` 0..=0xfffc). A page longer than
+/// 65532 (0xfffc) is sg_logs's own `MX_ALLOC_LEN`, the length its single
+/// fetch asked for since #328, so the drive sees the same CDB as before
+/// #619. It is even and a multiple of four (sg_logs rounds odd lengths up
+/// because "some HBAs don't like odd transfer lengths"). A page longer than
 /// this is possible in principle — a LOG SENSE page length is 16 bits — and
-/// sg_logs then truncates its output and still exits 0, which
-/// [`capture_from_output`] catches from the page header.
+/// the response is then cut at the allocation length with a good status,
+/// which [`capture_from_output`] catches from the page header.
 pub const READ_MAXLEN: u16 = 0xfffc;
+
+/// LOG SENSE's page-control field: 01b, cumulative values, the default
+/// `sg_logs` sent (`--control=1`).
+const PC_CUMULATIVE: u8 = 0x40;
 
 /// LOG SENSE page 0x00: the drive's list of supported pages.
 pub const SUPPORTED_PAGES: u8 = 0x00;
@@ -119,7 +139,7 @@ pub trait LogSource {
     fn tool_version(&mut self) -> Option<String>;
 }
 
-/// The real source: `sg_logs` on one sg node.
+/// The real source: `sg_raw` reads and `sg_logs` decodes, on one sg node.
 pub struct SgLogs {
     device_sg: String,
 }
@@ -131,19 +151,44 @@ impl SgLogs {
         }
     }
 
-    /// The argv of one raw page read: a single LOG SENSE ([`READ_MAXLEN`]).
-    /// The fixtures under `tests/fixtures/sg_logs/` were captured before
-    /// issue #328 with this argv minus `--maxlen` (two LOG SENSE per page);
-    /// sg_logs writes `page length + 4` bytes to stdout either way, so their
-    /// bytes are the shape this argv produces.
+    /// The argv of one raw page read: a single LOG SENSE ([`READ_MAXLEN`]),
+    /// its CDB spelled out — operation 0x4D, PC 01b with the page code,
+    /// subpage 0, the allocation length big-endian — and the data-in written
+    /// to stdout as it arrived (`-b`; sg_raw's status lines go to stderr).
+    /// `-t 60` keeps the 60-second timeout `sg_logs` used (sg_raw's own
+    /// default is 20). Short options, as item 185's READ POSITION argv.
+    ///
+    /// The fixtures under `tests/fixtures/sg_logs/` were captured with
+    /// `sg_logs --raw` under sg3-utils 1.46, whose stdout was the response;
+    /// `sg_raw` writes the same bytes (#619).
     pub fn read_argv(device_sg: &str, page: u8) -> Vec<String> {
-        vec![
-            LOG_TOOL.to_string(),
-            format!("--page=0x{page:02x}"),
-            format!("--maxlen={READ_MAXLEN}"),
-            "--raw".to_string(),
+        let [len_hi, len_lo] = READ_MAXLEN.to_be_bytes();
+        let mut argv = vec![
+            READ_TOOL.to_string(),
+            "-b".to_string(),
+            "-r".to_string(),
+            READ_MAXLEN.to_string(),
+            "-t".to_string(),
+            "60".to_string(),
             device_sg.to_string(),
-        ]
+        ];
+        argv.extend(
+            [
+                0x4d,
+                0x00,
+                PC_CUMULATIVE | (page & 0x3f),
+                0,
+                0,
+                0,
+                0,
+                len_hi,
+                len_lo,
+                0,
+            ]
+            .iter()
+            .map(|b: &u8| format!("{b:02x}")),
+        );
+        argv
     }
 
     /// The argv of one offline decode: the page's bytes in the file `input`,
@@ -169,7 +214,7 @@ impl LogSource for SgLogs {
     fn read_page(&mut self, page: u8) -> (Vec<String>, std::io::Result<Output>) {
         let argv = Self::read_argv(&self.device_sg, page);
         let output = crate::progress::waited(
-            || format!("sg_logs page 0x{page:02x} on {}", self.device_sg),
+            || format!("{READ_TOOL} log page 0x{page:02x} on {}", self.device_sg),
             || Command::new(&argv[0]).args(&argv[1..]).output(),
         );
         (argv, output)
@@ -180,7 +225,7 @@ impl LogSource for SgLogs {
     }
 
     fn tool_version(&mut self) -> Option<String> {
-        tool_version()
+        read_tool_version()
     }
 }
 
@@ -210,23 +255,37 @@ pub fn decode_offline(raw: &[u8]) -> std::result::Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// `sg_logs -V`, run at most ONCE per process and cached — the same shape
+/// The journal's `tool_version`: the version of the tool in its argv,
+/// [`READ_TOOL`], run at most ONCE per process and cached — the same shape
 /// as `tape::mam`'s `sg_read_attr -V`. A failure is `None`, never an error.
-fn tool_version() -> Option<String> {
+///
+/// `/dev/null` stands in for a device: sg3-utils 1.46's `sg_raw -V` says
+/// "No device specified" with none, and prints its version (then exits,
+/// sending nothing) with one; 1.48's prints it either way.
+fn read_tool_version() -> Option<String> {
     static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     VERSION
         .get_or_init(|| {
-            let out = Command::new(LOG_TOOL).arg("-V").output().ok()?;
-            // sg3-utils prints the version on stderr; accept either stream.
-            let text = if out.stdout.is_empty() {
-                out.stderr
-            } else {
-                out.stdout
-            };
-            let text = String::from_utf8_lossy(&text).trim().to_string();
-            (!text.is_empty()).then_some(text)
+            let out = Command::new(READ_TOOL)
+                .args(["-V", "/dev/null"])
+                .output()
+                .ok()?;
+            first_line_of_either(out)
         })
         .clone()
+}
+
+/// A version answer's first line, from whichever stream carried it
+/// (sg3-utils tools print on stderr, some on stdout).
+fn first_line_of_either(out: Output) -> Option<String> {
+    let text = if out.stdout.is_empty() {
+        out.stderr
+    } else {
+        out.stdout
+    };
+    let text = String::from_utf8_lossy(&text);
+    let line = text.lines().next().unwrap_or("").trim().to_string();
+    (!line.is_empty()).then_some(line)
 }
 
 /// The current UTC time in `datetime('now')`'s spelling.
@@ -286,29 +345,44 @@ pub fn capture_from_output(
         decoded: None,
     };
     match output {
-        Err(e) => capture.error = Some(format!("{LOG_TOOL} spawn failed: {e}")),
+        Err(e) => capture.error = Some(format!("{READ_TOOL} spawn failed: {e}")),
         Ok(out) => {
             let short = truncated_page(&out.stdout);
+            let named = response_page_code(&out.stdout);
             capture.raw = Some(out.stdout);
             if out.status.success() {
-                // sg_logs truncates a page longer than `--maxlen` and still
-                // exits 0 (its "Only fetched" note goes to stderr). The page
-                // header says how long the page is, so check it: a partial
-                // page is not a reading. The bytes are kept; `ok = 0` keeps
+                // A page longer than the allocation length arrives cut, with
+                // a good status. The page header says how long the page is,
+                // so check it: a partial page is not a reading. Nor is a
+                // response that names another page, or none (#619: sg3-utils
+                // 1.48's `sg_logs --raw` wrote page 0x10 as 20 bytes that read
+                // as a whole page 0x00). The bytes are kept; `ok = 0` keeps
                 // them out of the decode and the health counters.
                 if let Some((declared, received)) = short {
                     capture.error = Some(format!(
-                        "{LOG_TOOL} page 0x{page_code:02x} truncated: the page header declares \
-                         {declared} bytes, {received} received (--maxlen={READ_MAXLEN})"
+                        "{READ_TOOL} page 0x{page_code:02x} truncated: the page header declares \
+                         {declared} bytes, {received} received (allocation length {READ_MAXLEN})"
                     ));
+                } else if named != Some(page_code) {
+                    capture.error = Some(match named {
+                        Some(other) => format!(
+                            "{READ_TOOL} page 0x{page_code:02x}: the response names page \
+                             0x{other:02x}, not the page asked for"
+                        ),
+                        None => format!(
+                            "{READ_TOOL} page 0x{page_code:02x}: the response is {} bytes, \
+                             shorter than a page header",
+                            capture.raw.as_ref().map_or(0, Vec::len)
+                        ),
+                    });
                 }
             } else {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 capture.error = Some(if stderr.trim().is_empty() {
-                    format!("{LOG_TOOL} page 0x{page_code:02x} exit {}", out.status)
+                    format!("{READ_TOOL} page 0x{page_code:02x} exit {}", out.status)
                 } else {
                     format!(
-                        "{LOG_TOOL} page 0x{page_code:02x} exit {}: {}",
+                        "{READ_TOOL} page 0x{page_code:02x} exit {}: {}",
                         out.status,
                         stderr.trim()
                     )
@@ -328,6 +402,12 @@ pub fn truncated_page(raw: &[u8]) -> Option<(usize, usize)> {
     }
     let declared = u16::from_be_bytes([raw[2], raw[3]]) as usize + 4;
     (declared > raw.len()).then_some((declared, raw.len()))
+}
+
+/// The page code a response names in its header (byte 0's low six bits),
+/// or `None` for fewer than 4 bytes, which are no page.
+pub fn response_page_code(raw: &[u8]) -> Option<u8> {
+    (raw.len() >= 4).then(|| raw[0] & 0x3f)
 }
 
 // ── Page 0x00 ────────────────────────────────────────────────────────────
@@ -1509,13 +1589,22 @@ pub(crate) mod tests {
     }
 
     /// Bytes that are not a page list count as no list: the same fallback.
+    /// Two bytes name no page at all, so since #619 (ADR-0012 item 332) the
+    /// read is not a reading either; its bytes are kept.
     #[test]
     fn an_unparseable_page_00_falls_back_too() {
         let mut src = FixtureSource::default();
         src.bytes.insert(0x00, vec![0x00, 0x00]);
         let s = sweep(&mut src);
         assert_eq!(src.order, vec![0x00, 0x02, 0x03, 0x2e]);
-        assert!(s.page(0x00).unwrap().ok(), "the read itself succeeded");
+        let p0 = s.page(0x00).unwrap();
+        assert!(!p0.ok(), "two bytes are no page");
+        assert_eq!(p0.raw.as_deref(), Some(&[0x00, 0x00][..]), "kept");
+        assert!(p0
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("shorter than a page header"));
         assert_eq!(s.listed, None);
     }
 
@@ -2188,7 +2277,8 @@ pub(crate) mod tests {
             assert_eq!(
                 row.9,
                 format!(
-                    r#"["sg_logs","--page=0x{page:02x}","--maxlen=65532","--raw","/dev/sg-fixture"]"#
+                    r#"["sg_raw","-b","-r","65532","-t","60","/dev/sg-fixture","4d","00","{:02x}","00","00","00","00","ff","fc","00"]"#,
+                    0x40 | page
                 )
             );
             assert_eq!(row.10.as_deref(), Some("Version string: 1.81 20200110"));
@@ -2296,6 +2386,68 @@ pub(crate) mod tests {
 
         // Fewer than 4 bytes carry no length: not called truncated here.
         assert_eq!(truncated_page(&[0x2e, 0]), None);
+    }
+
+    /// #619: sg3-utils 1.48's `sg_logs --raw` wrote page 0x10 (404 bytes at
+    /// the drive) as its first parameter alone, 20 bytes that read as a whole
+    /// page 0x00 of length 16 — consistent with themselves, so the
+    /// truncation check passed and they were filed as 0x10. A response that
+    /// names another page, or is too short to name one, is kept but not ok.
+    /// Positive control: the page's real first 20 bytes, header included,
+    /// are refused only as truncated, and a whole page is ok.
+    #[test]
+    fn a_response_naming_another_page_is_kept_but_not_ok() {
+        use std::os::unix::process::ExitStatusExt;
+        let run = |page: u8, stdout: Vec<u8>| {
+            capture_from_output(
+                page,
+                "/dev/sg0",
+                "t".into(),
+                SgLogs::read_argv("/dev/sg0", page),
+                None,
+                Ok(Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout,
+                    stderr: Vec::new(),
+                }),
+            )
+        };
+        // What 1.48 wrote for page 0x10 on mhvtl: parameter 0x0001, length
+        // 16, sixteen zero bytes; no page header.
+        let mut headerless = vec![0x00, 0x01, 0x00, 0x10];
+        headerless.extend([0u8; 16]);
+        assert_eq!(truncated_page(&headerless), None, "it agrees with itself");
+        assert_eq!(response_page_code(&headerless), Some(0x00));
+        let c = run(0x10, headerless.clone());
+        assert!(!c.ok());
+        assert_eq!(
+            c.raw.as_deref(),
+            Some(&headerless[..]),
+            "the bytes are kept"
+        );
+        let err = c.error.unwrap();
+        assert!(
+            err.contains("names page 0x00, not the page asked for"),
+            "{err}"
+        );
+
+        // Too short to name a page.
+        let c = run(0x10, vec![0x10, 0x00]);
+        assert!(!c.ok());
+        assert!(c.error.unwrap().contains("shorter than a page header"));
+
+        // Positive controls: the page with its header, whole, is ok; the
+        // same page code with its header but cut short is refused as cut.
+        let mut whole = vec![0x10, 0x00, 0x00, 0x14];
+        whole.extend(&headerless);
+        let c = run(0x10, whole.clone());
+        assert!(c.ok(), "a whole page 0x10 is a reading: {:?}", c.error);
+        let c = run(0x10, whole[..12].to_vec());
+        assert!(c.error.unwrap().contains("truncated"));
+        // The SPF bit (0x40) and DS bit (0x80) are not the page code.
+        let mut flagged = whole.clone();
+        flagged[0] |= 0x80;
+        assert!(run(0x10, flagged).ok(), "DS set is still page 0x10");
     }
 
     /// Every recorded fixture page is complete by its own header — the
@@ -2684,20 +2836,21 @@ pub(crate) mod tests {
 
     #[test]
     fn argv_shapes_are_the_fixture_capture_commands() {
-        // `--maxlen` makes one invocation ONE LOG SENSE (issue #328): without
-        // it sg_logs sends a 4-byte probe first, a second command at a page
-        // that may clear when read. The fixtures were captured without it;
-        // the stdout shape is the same (see `read_argv`).
+        // One sg_raw invocation is ONE LOG SENSE (issue #328), the CDB
+        // sg_logs itself sent (`sg_logs -vv`: `log sense cdb: [4d 00 6e 00 00
+        // 00 00 ff fc 00]` for 0x2E), its data-in written as it arrived
+        // (#619). The fixtures' bytes are that response (see `read_argv`).
         assert_eq!(
             SgLogs::read_argv("/dev/sg1", 0x2e),
             vec![
-                "sg_logs",
-                "--page=0x2e",
-                "--maxlen=65532",
-                "--raw",
-                "/dev/sg1"
+                "sg_raw", "-b", "-r", "65532", "-t", "60", "/dev/sg1", "4d", "00", "6e", "00",
+                "00", "00", "00", "ff", "fc", "00"
             ]
         );
+        // Page 0x00 and the page code's top two bits: PC is 01b, never the
+        // page's own bits.
+        assert_eq!(SgLogs::read_argv("/dev/sg1", 0x00)[9], "40");
+        assert_eq!(SgLogs::read_argv("/dev/sg1", 0x37)[9], "77");
         assert_eq!(READ_MAXLEN, 0xfffc, "sg_logs's own MX_ALLOC_LEN");
         assert_eq!(
             SgLogs::decode_argv("/tmp/page.bin"),
@@ -2724,7 +2877,7 @@ pub(crate) mod tests {
             eprintln!("SKIP: {LOG_TOOL} not on PATH; the offline decode was not exercised");
             return;
         }
-        let exact = tool_version().is_some_and(|v| v.contains(FIXTURE_DECODER));
+        let exact = decoder_version().is_some_and(|v| v.contains(FIXTURE_DECODER));
         let mut n = 0;
         for (page, bytes, text) in fixture_pages() {
             let decoded =
@@ -2749,10 +2902,27 @@ pub(crate) mod tests {
             eprintln!(
                 "NOTE: {LOG_TOOL} {:?} is not the fixtures' decoder ({FIXTURE_DECODER}); \
                  compared what every version shares",
-                tool_version()
+                decoder_version()
             );
         }
         assert_eq!(n, LISTED.len(), "positive control: every page was decoded");
+    }
+
+    /// `sg_logs -V`, the decoder's version (the journal keeps the reader's).
+    fn decoder_version() -> Option<String> {
+        static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        VERSION
+            .get_or_init(|| {
+                let out = Command::new(LOG_TOOL).arg("-V").output().ok()?;
+                let text = if out.stdout.is_empty() {
+                    out.stderr
+                } else {
+                    out.stdout
+                };
+                let text = String::from_utf8_lossy(&text).trim().to_string();
+                (!text.is_empty()).then_some(text)
+            })
+            .clone()
     }
 
     /// The sg_logs the fixtures' `page_0xNN.decoded.txt` were made with
