@@ -684,6 +684,13 @@ fn a(conn: &Connection) {
     conn.query_row(r#"SELECT label FROM volumes AS x WHERE x.status <> ?1"#, [], f);
     let sql = format!("SELECT 1 FROM volumes v WHERE {alias}.status = 'sealed'");
     conn.execute("UPDATE volumes SET status = 'retired' WHERE id = ?1 AND status = 'sealed'", []);
+    conn.query_row("SELECT 1 FROM volumes v WHERE v.sealed_at IS NULL AND v.status IS NOT NULL", [], f);
+    conn.query_row("SELECT 1 FROM volumes WHERE status IS NULL", [], f);
+    conn.query_row("SELECT 1 FROM volumes v WHERE v.status != 'erased' OR v.status == 'active'", [], f);
+    let s = format!("SELECT 1 FROM volumes v WHERE v.status = {wanted}");
+    tx.execute(&format!("UPDATE {table} SET status = ?1 WHERE id = ?2 AND status = ?3"), p);
+    let from = "SELECT COUNT(*) FROM volumes";
+    let sql = format!("{from} WHERE status = 'sealed'");
 }
 #[cfg(test)]
 fn inline_test_helper(conn: &Connection) {
@@ -712,10 +719,21 @@ fn after_the_test_module(conn: &Connection) {
             "9: {alias}.status = 'sealed'",
             // The SET is a write; the WHERE is a guard, matched.
             "10: status = 'sealed'",
+            "11: v.status IS NOT NULL",
+            "12: status IS NULL",
+            "13: v.status != 'erased'",
+            "13: v.status == 'active'",
+            // A placeholder operand.
+            "14: v.status = {wanted}",
+            // A placeholder table (`restate_status`'s shape): the SET is a
+            // write, the WHERE's bare column is matched.
+            "15: status = ?3",
+            // A literal naming no table reads the one just before it.
+            "17: status = 'sealed'",
             // An inline #[cfg(test)] fn stays scanned.
-            "14: status = 'initialized'",
+            "21: status = 'initialized'",
             // Production after a test module is scanned; the module is not.
-            "21: v.status = 'active'",
+            "28: v.status = 'active'",
         ],
     );
 
