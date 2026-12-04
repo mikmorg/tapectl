@@ -823,10 +823,10 @@ mod parallel_tests {
     use sha2::Digest;
     use tempfile::TempDir;
 
-    use super::super::files::faults::{self, Faults};
+    use super::super::files::faults::{self, Faults, Hold};
     use super::super::tests::{restage, setup_unit_with_excludes};
     use super::super::*;
-    use super::{bound_hook, row_hook};
+    use super::{bound_hook, row_hook, SLICES_IN_FLIGHT};
     use crate::idmap::IdRow;
     use crate::volume::filetable::Row;
 
@@ -1182,10 +1182,11 @@ mod parallel_tests {
     }
 
     /// Slices that finish out of order are recorded in order, each after
-    /// its sync (#409). The first slice's sync is held back, so later ones
-    /// finish first; the log of syncs, kept on the files' writer threads,
-    /// reaches this thread (the hook carried, its positive control); the
-    /// bytes are the serial staging's still.
+    /// its sync (#409). The first slice's sync is held until the second's
+    /// is done, so the second finishes first, by a handshake and not a
+    /// sleep; the log of syncs, kept on the files' writer threads, reaches
+    /// this thread (the hook carried, its positive control); the bytes are
+    /// the serial staging's still.
     #[test]
     fn slices_finished_out_of_order_are_recorded_in_order() {
         use super::super::durability::{self, Event};
@@ -1203,12 +1204,19 @@ mod parallel_tests {
 
         let _ = durability::take();
         let _ = durability::take_synced_on();
+        let seals = std::sync::Arc::default();
         faults::set(Faults {
-            delay_seal_at: Some((1, Duration::from_millis(1500))),
+            hold_seal: Some(Hold {
+                held: 1,
+                until: 2,
+                limit: Duration::from_secs(120),
+            }),
+            seals: std::sync::Arc::clone(&seals),
             ..Faults::default()
         });
         let id = stage_again(&conn, &paths, &config, snap, false);
         faults::set(Faults::default());
+        assert!(!seals.0.lock().unwrap().timed_out, "slice 2 synced first");
         let log = durability::take();
         let synced_on = durability::take_synced_on();
 
@@ -1247,6 +1255,50 @@ mod parallel_tests {
             );
         }
         assert_eq!(serial, capture(&conn, &paths, id));
+    }
+
+    /// A stage holding slice 1's seal until slice `until` has synced, at
+    /// 64 KiB slices: whether the hold gave up waiting.
+    fn held_until(until: u64, limit: Duration) -> bool {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.defaults.slice_size = S.to_string();
+        tree(&src);
+        fs::write(src.join("y-big.bin"), mixed_bytes(1 << 20, 12)).unwrap();
+        let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+        let seals = std::sync::Arc::default();
+        faults::set(Faults {
+            hold_seal: Some(Hold {
+                held: 1,
+                until,
+                limit,
+            }),
+            seals: std::sync::Arc::clone(&seals),
+            ..Faults::default()
+        });
+        let id = stage_again(&conn, &paths, &config, snap, false);
+        faults::set(Faults::default());
+        assert!(slice_paths(&conn, id).len() as u64 > SLICES_IN_FLIGHT + 1);
+        let timed_out = seals.0.lock().unwrap().timed_out;
+        timed_out
+    }
+
+    /// At most [`SLICES_IN_FLIGHT`] slices are begun and not recorded,
+    /// whatever the slice size: with slice 1 unrecorded, slices 2 to 8 are
+    /// begun and synced (so slice 1's hold, waiting for slice 8, is let
+    /// go), and slice 9 is not begun at all (so a hold waiting for it gives
+    /// up). The bound is the stage's threads' (`staging::jobs`).
+    #[test]
+    fn no_more_than_eight_slices_are_in_flight() {
+        assert_eq!(SLICES_IN_FLIGHT, 8);
+        assert!(
+            !held_until(SLICES_IN_FLIGHT, Duration::from_secs(120)),
+            "slices 2 to 8 begin while slice 1 is unrecorded"
+        );
+        assert!(
+            held_until(SLICES_IN_FLIGHT + 1, Duration::from_secs(3)),
+            "slice 9 waits for slice 1"
+        );
     }
 
     /// The serial seam's own control: serially, every sync runs on the

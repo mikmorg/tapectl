@@ -358,12 +358,10 @@ fn write_slice_file(
         }
     }
     #[cfg(test)]
-    if let Some((at, wait)) = faults::delay_seal_at() {
-        if at == n {
-            std::thread::sleep(wait);
-        }
-    }
+    faults::hold_seal(n);
     make_durable(&file, &path).map_err(FileStop::Sync)?;
+    #[cfg(test)]
+    faults::synced(n);
     Ok(Sealed {
         file,
         len,
@@ -893,17 +891,34 @@ pub(crate) fn injected_panic(n: u64) {
 #[cfg(test)]
 pub(crate) mod faults {
     use std::cell::RefCell;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
     #[derive(Debug, Default, Clone)]
     pub(crate) struct Faults {
         /// The slice whose file's first write fails, as a full disk does.
         pub(crate) fail_write_at: Option<u64>,
-        /// The slice whose sync waits this long first.
-        pub(crate) delay_seal_at: Option<(u64, Duration)>,
+        /// A held seal: slice `held`'s writer, before it syncs, waits for
+        /// slice `until`'s writer to have synced, or for `limit` at most.
+        pub(crate) hold_seal: Option<Hold>,
         /// The slice whose encryption panics as it begins.
         pub(crate) panic_at: Option<u64>,
+        /// The slices synced on writer threads, and whether a held seal
+        /// gave up waiting: shared with the test that set them.
+        pub(crate) seals: Arc<(Mutex<Seals>, Condvar)>,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Hold {
+        pub(crate) held: u64,
+        pub(crate) until: u64,
+        pub(crate) limit: Duration,
+    }
+
+    #[derive(Debug, Default)]
+    pub(crate) struct Seals {
+        pub(crate) synced: Vec<u64>,
+        pub(crate) timed_out: bool,
     }
 
     thread_local! {
@@ -923,8 +938,32 @@ pub(crate) mod faults {
         get().fail_write_at
     }
 
-    pub(crate) fn delay_seal_at() -> Option<(u64, Duration)> {
-        get().delay_seal_at
+    /// On slice `n`'s writer, before its sync: wait as [`Faults::hold_seal`]
+    /// says.
+    pub(crate) fn hold_seal(n: u64) {
+        let f = get();
+        let Some(hold) = f.hold_seal.filter(|h| h.held == n) else {
+            return;
+        };
+        let (seals, cv) = &*f.seals;
+        let deadline = Instant::now() + hold.limit;
+        let mut s = seals.lock().unwrap();
+        while !s.synced.contains(&hold.until) {
+            let now = Instant::now();
+            if now >= deadline {
+                s.timed_out = true;
+                return;
+            }
+            s = cv.wait_timeout(s, deadline - now).unwrap().0;
+        }
+    }
+
+    /// On slice `n`'s writer, once it has synced.
+    pub(crate) fn synced(n: u64) {
+        let f = get();
+        let (seals, cv) = &*f.seals;
+        seals.lock().unwrap().synced.push(n);
+        cv.notify_all();
     }
 
     pub(crate) fn panic_at() -> Option<u64> {
