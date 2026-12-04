@@ -653,7 +653,7 @@ fn describe_slices(runs: &[(i64, i64)]) -> String {
 
 /// One unit with a completed write on a volume this rebuild displaced, and
 /// how many ADR-0004-eligible copies it still has ELSEWHERE — the count
-/// `cli::operations::retire_impacts` derives, taken BEFORE the displaced
+/// `destructive::retire_impacts` derives, taken BEFORE the displaced
 /// volume flipped to `erased`. `other_copies == 0` means this displacement
 /// took the unit to zero.
 #[derive(Debug, Clone)]

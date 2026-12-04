@@ -378,13 +378,13 @@ pub fn holds_bytes_to_verify(volume_alias: &str) -> String {
 /// set the early warning ended inside: its written slices are on this tape,
 /// and for some of them this may be the only tape. Item 121 puts it here so
 /// the retire floor sees it, and `volume rewrite`'s consent with it, since
-/// that reads [`versions_at_stake`] through `cli::operations::retire_impacts`.
+/// that reads [`versions_at_stake`] through `destructive::retire_impacts`.
 /// What a range is a copy OF is item 127's per-slice count, not this
 /// predicate's question.
 ///
 /// One `pub fn`, not a hand-copy at each call site, for the reason
 /// [`status_in`] itself exists: [`versions_at_stake`] (the gate) and
-/// `cli::operations::retire_impacts` (its own display) must never drift on
+/// `destructive::retire_impacts` (its own display) must never drift on
 /// what "physically on tape" means — issue #276's own requirement is that
 /// the display is never narrower than the gate.
 pub fn write_reaches_tape(write_alias: &str) -> String {
@@ -401,7 +401,7 @@ pub fn write_reaches_tape(write_alias: &str) -> String {
 /// header: `coverage.rs` is the declared sole owner of every
 /// `volumes.status` predicate (issue #96).
 ///
-/// Purely a MESSAGING helper — `cli::operations::refuse_last_eligible_copy`
+/// Purely a MESSAGING helper — `destructive::refuse_last_eligible_copy`
 /// uses it to decide whether to name `tapectl volume resume <label>` as the
 /// cheapest first act in its refusal text. It answers a narrower question
 /// than [`holds_sealed_bytes`] (which also excludes

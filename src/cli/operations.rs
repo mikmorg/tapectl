@@ -1582,7 +1582,7 @@ fn print_mark_erased_impact(
 /// an operator consenting to "the bytes are gone" could not read which
 /// tapes that was about. [`mark_erased_consent_facts`] fixes that, split
 /// out so the exact wording is assertable without stdout capture (the
-/// `retire_refusal_json` pattern above).
+/// `destructive::retire_refusal_json` pattern).
 pub fn cartridge_mark_erased(
     conn: &Connection,
     barcode: &str,
@@ -10922,8 +10922,8 @@ mod tests {
         /// NAME the volume(s) about to be recorded erased, not just the
         /// cartridge's own status. Tests the exact function the gate
         /// calls, so production and test share one code path -- no stdout
-        /// capture needed to prove the wording (the `retire_refusal_json`
-        /// pattern above).
+        /// capture needed to prove the wording (the
+        /// `destructive::retire_refusal_json` pattern).
         #[test]
         fn mark_erased_consent_facts_name_each_volume_by_label() {
             let facts = mark_erased_consent_facts(

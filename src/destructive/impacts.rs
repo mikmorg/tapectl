@@ -117,6 +117,28 @@ pub(crate) fn retire_impacts(conn: &Connection, vol_id: i64) -> Result<Vec<Retir
     Ok(impacts)
 }
 
+/// Whether `unit`'s version `version` still has a stage set with live
+/// slices — i.e. its ciphertext is still sitting in staging.
+///
+/// Routed through [`crate::staging::stage_set_has_live_slices`] rather than
+/// inlining the status list, so this and `stage create`'s own refusal
+/// (`cli::stage.rs`) cannot drift apart; five inlined status lists is how
+/// issue #96 happened.
+fn version_has_live_stage_set(conn: &Connection, unit: &str, version: i64) -> Result<bool> {
+    let statuses: Vec<String> = conn
+        .prepare(
+            "SELECT ss.status FROM stage_sets ss
+             JOIN snapshots s ON s.id = ss.snapshot_id
+             JOIN units u ON u.id = s.unit_id
+             WHERE u.name = ?1 AND s.version = ?2",
+        )?
+        .query_map(params![unit, version], |row| row.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(statuses
+        .iter()
+        .any(|st| crate::staging::stage_set_has_live_slices(st)))
+}
+
 /// **ADR-0008 Tier 3, the retire family's absolute floor.** Refuse when
 /// retiring `volume_label` would take any live version to zero copies
 /// (ADR-0012, issue #147).
@@ -151,28 +173,6 @@ pub(crate) fn retire_impacts(conn: &Connection, vol_id: i64) -> Result<Vec<Retir
 /// `impacts` carries no `at_stake` rows at all for a quarantined,
 /// unsealed or already-retired volume, nor for one holding only released
 /// versions.
-/// Whether `unit`'s version `version` still has a stage set with live
-/// slices — i.e. its ciphertext is still sitting in staging.
-///
-/// Routed through [`crate::staging::stage_set_has_live_slices`] rather than
-/// inlining the status list, so this and `stage create`'s own refusal
-/// (`cli::stage.rs`) cannot drift apart; five inlined status lists is how
-/// issue #96 happened.
-fn version_has_live_stage_set(conn: &Connection, unit: &str, version: i64) -> Result<bool> {
-    let statuses: Vec<String> = conn
-        .prepare(
-            "SELECT ss.status FROM stage_sets ss
-             JOIN snapshots s ON s.id = ss.snapshot_id
-             JOIN units u ON u.id = s.unit_id
-             WHERE u.name = ?1 AND s.version = ?2",
-        )?
-        .query_map(params![unit, version], |row| row.get(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(statuses
-        .iter()
-        .any(|st| crate::staging::stage_set_has_live_slices(st)))
-}
-
 pub(crate) fn refuse_last_eligible_copy(
     conn: &Connection,
     act: &str,
