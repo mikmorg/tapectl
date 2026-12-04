@@ -349,6 +349,10 @@ pub(crate) struct Done {
 pub(crate) enum FromSlice {
     Done(Done),
     Failed(TapectlError),
+    /// It panicked: the panic's own payload, for the reader to resume, so
+    /// the stage panics with what the encryption said and not with the
+    /// scope's generic message.
+    Panicked(Box<dyn std::any::Any + Send>),
 }
 
 /// A staging's slices, encrypted: each slice's cut packed when the staging
@@ -440,19 +444,26 @@ impl Route {
             .spawn_scoped(scope, move || {
                 hooks.install();
                 let _session = session.enter();
-                for msg in from_reader {
-                    match e.handle(msg) {
-                        Ok(None) => {}
-                        Ok(Some(done)) => {
-                            if to_reader.send(FromSlice::Done(done)).is_err() {
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    for msg in from_reader {
+                        match e.handle(msg) {
+                            Ok(None) => {}
+                            Ok(Some(done)) => {
+                                if to_reader.send(FromSlice::Done(done)).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = to_reader.send(FromSlice::Failed(err));
                                 return;
                             }
                         }
-                        Err(err) => {
-                            let _ = to_reader.send(FromSlice::Failed(err));
-                            return;
-                        }
                     }
+                }));
+                if let Err(payload) = ran {
+                    // The open slice's file goes with `e`, as this thread
+                    // ends; the reader resumes the panic.
+                    let _ = to_reader.send(FromSlice::Panicked(payload));
                 }
             })
             .map_err(TapectlError::Io)?;
@@ -568,6 +579,7 @@ impl<'a> StagedSlices<'a> {
                 Route::Thread { rx, .. } => match rx.recv() {
                     Ok(FromSlice::Done(done)) => self.unrecorded.push_back(done),
                     Ok(FromSlice::Failed(e)) => return Err(e),
+                    Ok(FromSlice::Panicked(p)) => std::panic::resume_unwind(p),
                     Err(_) => return Err(stopped(rx, &mut self.unrecorded)),
                 },
                 // Inline, each slice is finished as it ends.
@@ -594,6 +606,7 @@ impl<'a> StagedSlices<'a> {
                 match msg {
                     FromSlice::Done(done) => self.unrecorded.push_back(done),
                     FromSlice::Failed(e) => return Err(e),
+                    FromSlice::Panicked(p) => std::panic::resume_unwind(p),
                 }
             }
         }
@@ -675,6 +688,7 @@ fn take_finished(rx: &mpsc::Receiver<FromSlice>, into: &mut VecDeque<Done>) -> R
         match rx.try_recv() {
             Ok(FromSlice::Done(done)) => into.push_back(done),
             Ok(FromSlice::Failed(e)) => return Err(e),
+            Ok(FromSlice::Panicked(p)) => std::panic::resume_unwind(p),
             Err(_) => return Ok(()),
         }
     }
@@ -686,6 +700,7 @@ fn stopped(rx: &mpsc::Receiver<FromSlice>, into: &mut VecDeque<Done>) -> Tapectl
         match msg {
             FromSlice::Done(done) => into.push_back(done),
             FromSlice::Failed(e) => return e,
+            FromSlice::Panicked(p) => std::panic::resume_unwind(p),
         }
     }
     TapectlError::Other(
@@ -1354,7 +1369,13 @@ mod parallel_tests {
         let (error, panicked) = match outcome {
             Ok(Ok(id)) => (format!("staged as set {id}"), false),
             Ok(Err(e)) => (e.to_string(), false),
-            Err(_) => (String::new(), true),
+            Err(p) => (
+                p.downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default(),
+                true,
+            ),
         };
         let (id, status): (i64, String) = conn
             .query_row(
@@ -1485,7 +1506,8 @@ mod parallel_tests {
     }
 
     /// A panic as slice 3 begins: the stage panics, serially and on
-    /// threads, and returns; no `.age` is left without its row.
+    /// threads, with the panic's own message (not the thread scope's), and
+    /// returns; no `.age` is left without its row.
     #[test]
     fn a_panic_at_slice_three_panics_the_stage_and_returns() {
         fn panic_at_three(_: &Path) {
@@ -1497,6 +1519,7 @@ mod parallel_tests {
         let (serial, parallel) = failing_stages("none", panic_at_three);
         for f in [&serial, &parallel] {
             assert!(f.panicked, "{f:?}");
+            assert_eq!(f.error, "injected panic as slice 3 begins", "{f:?}");
             assert!(f.unrecorded.is_empty(), "{f:?}");
         }
         // Serially slices 1 and 2 were recorded before slice 3 began; on
