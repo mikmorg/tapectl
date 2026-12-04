@@ -28,6 +28,13 @@
 //! none. The link's row is kind `h` with its target's size and sha256
 //! (§1.6); a later name of a symbolic link is an `l` row (item 299). To find them without holding a row for every file, the reader
 //! remembers only the files the list marks [`Listed::linked`].
+//!
+//! The member hash (#601): the reader hashes each file's data as it passes,
+//! unless the sink hashes it ([`Sink::hash_later`], a staging's hasher on a
+//! thread of its own). Then the file's row, and a hard link's to it, is
+//! given with no sha256, and [`fill_hashes`] fills them in once the sink's
+//! hasher has reported every digest, in member order. Nothing the reader
+//! checks or refuses depends on a member's hash.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -254,6 +261,66 @@ pub trait Sink {
     /// the last member's row and before the tail's bytes, and only when
     /// every check has passed.
     fn tail(&mut self, start: u64, len: u64) -> crate::error::Result<()>;
+
+    /// The file whose header has just passed holds `len` bytes of data from
+    /// stream offset `start` (`len` may be 0), given before any of them:
+    /// whether the sink hashes them itself (#601). When it does, the file's
+    /// row, and a later hard link's to it, carries no sha256, and the sink
+    /// fills them in with [`fill_hashes`] from its digests, one per call, in
+    /// order. By default the reader hashes the data as it passes.
+    fn hash_later(&mut self, start: u64, len: u64) -> crate::error::Result<bool> {
+        let _ = (start, len);
+        Ok(false)
+    }
+}
+
+/// The rows of a stream whose files' data the sink hashed
+/// ([`Sink::hash_later`]): each file row with no sha256 takes the next of
+/// `digests`, in member order, and each hard link's row with none takes its
+/// target's. Every digest is used, and every such row filled, or it says
+/// what did not agree.
+pub fn fill_hashes(rows: &mut [Row], digests: Vec<[u8; 32]>) -> Result<(), String> {
+    let targets: HashSet<String> = rows
+        .iter()
+        .filter(|r| r.kind == Kind::HardLink && r.sha256.is_none())
+        .filter_map(|r| r.link.clone())
+        .collect();
+    let given = digests.len();
+    let mut digests = digests.into_iter();
+    let mut known: HashMap<String, [u8; 32]> = HashMap::new();
+    let mut taken = 0usize;
+    for row in rows.iter_mut() {
+        match row.kind {
+            Kind::File if row.sha256.is_none() => {
+                let Some(d) = digests.next() else {
+                    return Err(format!(
+                        "{given} digests for more files than that: none left for {:?}",
+                        row.path
+                    ));
+                };
+                taken += 1;
+                row.sha256 = Some(d);
+                if targets.contains(&row.path) {
+                    known.insert(row.path.clone(), d);
+                }
+            }
+            Kind::HardLink if row.sha256.is_none() => {
+                let target = row.link.as_deref().unwrap_or_default();
+                let Some(d) = known.get(target) else {
+                    return Err(format!(
+                        "the hard link {:?}'s target {target:?} has no digest before it",
+                        row.path
+                    ));
+                };
+                row.sha256 = Some(*d);
+            }
+            _ => {}
+        }
+    }
+    if digests.next().is_some() {
+        return Err(format!("{given} digests for {taken} files"));
+    }
+    Ok(())
 }
 
 /// What a stream that passed every check was.
@@ -321,8 +388,9 @@ struct Reader<R, I, L> {
     rules: Rules,
     /// Taken when the stream ends.
     ids: Option<idmap::Collector<L>>,
-    /// The files marked `linked`: their size and sha256.
-    linked: HashMap<String, (u64, [u8; 32])>,
+    /// The files marked `linked`: their size and sha256 (none when the
+    /// sink hashes the data, [`Sink::hash_later`]).
+    linked: HashMap<String, (u64, Option<[u8; 32]>)>,
     /// The symbolic links marked `linked` (item 299): a later name of one is
     /// a hard-link member that the list holds as `l`.
     linked_symlinks: HashSet<String>,
@@ -817,7 +885,7 @@ where
         }
 
         // A hard link's target.
-        let mut target: Option<(String, u64, [u8; 32])> = None;
+        let mut target: Option<(String, u64, Option<[u8; 32]>)> = None;
         if kind == Kind::HardLink {
             let link = ext
                 .linkpath
@@ -910,7 +978,13 @@ where
         let len = self.held.len() as u64 + padded(data_len);
         let slice = sink.member(start, len).map_err(StreamError::Sink)?;
         sink.bytes(&self.held).map_err(StreamError::Sink)?;
-        let sha = self.data(data_len, path.clone(), sink)?;
+        // The data begins where the headers end: hashed here, or by the
+        // sink (#601).
+        let later = kind == Kind::File
+            && sink
+                .hash_later(self.offset, data_len)
+                .map_err(StreamError::Sink)?;
+        let sha = self.data(data_len, path.clone(), !later, sink)?;
         let end = self.offset;
         debug_assert_eq!(end, start + len);
 
@@ -925,7 +999,7 @@ where
                     start,
                     end,
                     size,
-                    sha256: Some(sha),
+                    sha256: sha,
                     path: listed.path,
                     link: None,
                 }
@@ -949,7 +1023,7 @@ where
                     start,
                     end,
                     size,
-                    sha256: Some(sha),
+                    sha256: sha,
                     path: listed.path,
                     link: Some(link),
                 }
@@ -975,14 +1049,15 @@ where
     }
 
     /// Pass a member's data (`size` bytes, then its padding) to the sink,
-    /// hashing the data.
+    /// hashing the data when `hash` (not when the sink hashes it).
     fn data<S: Sink + ?Sized>(
         &mut self,
         size: u64,
         path: Option<String>,
+        hash: bool,
         sink: &mut S,
-    ) -> Result<[u8; 32], StreamError> {
-        let mut hasher = Sha256::new();
+    ) -> Result<Option<[u8; 32]>, StreamError> {
+        let mut hasher = hash.then(Sha256::new);
         let mut left = padded(size);
         let mut data_left = size;
         while left > 0 {
@@ -1002,14 +1077,16 @@ where
             }
             let n = (buf.len() as u64).min(left) as usize;
             let d = (n as u64).min(data_left) as usize;
-            hasher.update(&buf[..d]);
+            if let Some(h) = hasher.as_mut() {
+                h.update(&buf[..d]);
+            }
             sink.bytes(&buf[..n]).map_err(StreamError::Sink)?;
             self.input.consume(n);
             self.offset += n as u64;
             left -= n as u64;
             data_left -= d as u64;
         }
-        Ok(hasher.finalize().into())
+        Ok(hasher.map(|h| h.finalize().into()))
     }
 
     /// The first zero block has been read at `start`: read the second, then
@@ -1493,6 +1570,94 @@ mod tests {
 
     fn strs(v: &[String]) -> Vec<&str> {
         v.iter().map(String::as_str).collect()
+    }
+
+    /// A [`Record`] that hashes the files' data itself (#601): it keeps the
+    /// ranges the reader asks it to hash.
+    #[derive(Default)]
+    struct Later {
+        rec: Record,
+        ranges: Vec<(u64, u64)>,
+    }
+
+    impl Sink for Later {
+        fn member(&mut self, start: u64, len: u64) -> crate::error::Result<u64> {
+            self.rec.member(start, len)
+        }
+        fn bytes(&mut self, bytes: &[u8]) -> crate::error::Result<()> {
+            self.rec.bytes(bytes)
+        }
+        fn row(&mut self, row: Row) -> crate::error::Result<()> {
+            Sink::row(&mut self.rec, row)
+        }
+        fn tail(&mut self, start: u64, len: u64) -> crate::error::Result<()> {
+            self.rec.tail(start, len)
+        }
+        fn hash_later(&mut self, start: u64, len: u64) -> crate::error::Result<bool> {
+            // Asked before any of the data's bytes.
+            assert_eq!(start, self.rec.bytes.len() as u64);
+            self.ranges.push((start, len));
+            Ok(true)
+        }
+    }
+
+    /// The member hash taken late (#601): a sink that hashes the data gets
+    /// every byte and every row as the reader's own hash gives them, less
+    /// the files' and hard links' sha256, one range per file asked before
+    /// its bytes; filled with its digests (here hashed apart from the
+    /// reader, from the ranges of the stream), the rows are the inline
+    /// read's, the hard link's taking its target's, the symbolic link's
+    /// second name and the empty file included.
+    #[test]
+    fn a_sink_that_hashes_the_data_gets_the_inline_rows_once_filled() {
+        let (t, mut names) = every_kind();
+        std::fs::write(t.root.join("z-empty"), b"").unwrap();
+        names.push("z-empty".into());
+        let names = strs(&names);
+        let stream = tar_stream(&t, &names, true, true);
+        let (fin, inline) = read_with(&stream, list_of(&t, &names), true).unwrap();
+        let mut later = Later::default();
+        let fin_later = read(
+            stream.as_slice(),
+            list_of(&t, &names),
+            Rules { acls: true },
+            idmap::Collector::with_lookup(no_names),
+            &mut later,
+        )
+        .unwrap();
+        assert_eq!(fin_later, fin);
+        assert_shape(&stream, &fin_later, &later.rec);
+        let mut rows: Vec<Row> = later.rec.rows().into_iter().cloned().collect();
+        assert!(
+            rows.iter()
+                .filter(|r| matches!(r.kind, Kind::File | Kind::HardLink))
+                .all(|r| r.sha256.is_none()),
+            "given late, no file's or hard link's row has its hash"
+        );
+        let files = rows.iter().filter(|r| r.kind == Kind::File).count();
+        assert_eq!(later.ranges.len(), files);
+        assert!(
+            later.ranges.iter().any(|(_, len)| *len == 0),
+            "the empty file"
+        );
+        let digests: Vec<[u8; 32]> = later
+            .ranges
+            .iter()
+            .map(|(s, l)| sha2::Sha256::digest(&stream[*s as usize..(*s + *l) as usize]).into())
+            .collect();
+        // A digest short, or one over, is refused.
+        let mut short = rows.clone();
+        assert!(fill_hashes(&mut short, digests[..files - 1].to_vec()).is_err());
+        let mut over = rows.clone();
+        let mut more = digests.clone();
+        more.push([0; 32]);
+        assert!(fill_hashes(&mut over, more).is_err());
+        fill_hashes(&mut rows, digests).unwrap();
+        let want: Vec<Row> = inline.rows().into_iter().cloned().collect();
+        assert_eq!(rows, want);
+        let b = rows.iter().find(|r| r.path == "d/b").unwrap();
+        assert_eq!(b.kind, Kind::HardLink);
+        assert_eq!(b.sha256, Some(sha256sum(&t.root.join("a"))));
     }
 
     /// Every kind, through the real writer: the stream's shape, the rows'
