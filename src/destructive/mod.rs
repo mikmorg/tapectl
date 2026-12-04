@@ -10,6 +10,7 @@
 
 mod cartridge;
 mod commit;
+pub(crate) mod compact;
 mod impacts;
 mod json;
 pub(crate) mod snapshot;

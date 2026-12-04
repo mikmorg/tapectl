@@ -9196,85 +9196,33 @@ pub fn compact_finish(
     label: &str,
     assume_yes: bool,
 ) -> Result<Vec<CompactFinishReport>> {
-    let (vol_id, status): (i64, String) = conn
-        .query_row(
-            "SELECT id, status FROM volumes WHERE label = ?1",
-            params![label],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
-
-    // Issue #461: as `volume retire` — a live session on the source volume
-    // refuses this retirement, without waiting and before anything is
-    // checked or asked. Held to the end, through the consent prompt.
-    let _volume_lock = crate::staging::lock::acquire_volume_to_change(
-        conn,
-        vol_id,
-        label,
-        &format!("retire volume \"{label}\" (compact-finish)"),
-    )?;
-
-    // Guard: every live slice the volume holds, a range's included, is held
-    // by another eligible volume (T5.3; ADR-0012 item 288 over item 133).
-    // `sole_slices` is the one reading of that, shared with `volume rewrite`:
-    // a `completed` write or a `range` elsewhere counts, a volume that is
-    // retired, erased or quarantined does not.
-    let sole = coverage::sole_slices(conn, vol_id)?;
-    let mut unprotected: Vec<(String, i64)> = Vec::new();
-    for s in &sole {
-        let number: i64 = conn.query_row(
-            "SELECT slice_number FROM stage_slices WHERE id = ?1",
-            params![s.stage_slice_id],
-            |r| r.get(0),
-        )?;
-        unprotected.push((s.unit_name.clone(), number));
-    }
-
-    if !unprotected.is_empty() {
-        let examples: Vec<String> = unprotected
-            .iter()
-            .take(5)
-            .map(|(name, num)| format!("{name} slice {num}"))
-            .collect();
-        return Err(TapectlError::Other(format!(
-            "cannot retire \"{label}\": {} live slice(s) have no copy on another volume ({})",
-            unprotected.len(),
-            examples.join(", "),
-        )));
-    }
-
-    // The population whose coverage this retirement consumes (ADR-0004,
-    // issue #99), through `retire_impacts` — the ONE derivation `volume
-    // retire`, `unit mark-tape-only` and ADR-0010's binding already share.
-    // This used to be a near-copy of that query, missing only
-    // `other_copies`; two coverage queries that can disagree is how this
-    // codebase has been bitten before, so the copy is gone rather than
-    // extended.
-    let impacts = crate::destructive::retire_impacts(conn, vol_id)?;
-    let action = format!("retire volume \"{label}\" (compact-finish)");
+    // The volume, its lock, gate 1 (the slices held elsewhere) and the
+    // impact analysis (`destructive::compact::plan_finish`).
+    let finish = crate::destructive::compact::plan_finish(conn, label)?;
 
     // ADR-0008 TIER 3, gate 2 (ADR-0012, issue #147). Still before any
     // consent, and still with no `force` in scope to defeat it -- including
     // through the `compact` wrapper, which calls this as its step 3 with
     // `*force || yes` and must not be able to buy past the floor with it.
-    crate::destructive::refuse_last_eligible_copy(conn, &action, label, &impacts)?;
+    finish.refuse_tier_three(conn)?;
 
     // ADR-0008 TIER 2 (issue #147).
-    let below_policy = crate::destructive::below_policy_facts(conn, config, &impacts)?;
+    let tier = finish.tier(conn, config)?;
 
-    let report: Vec<CompactFinishReport> = impacts
-        .into_iter()
+    let report: Vec<CompactFinishReport> = finish
+        .impacts
+        .iter()
         .map(|impact| CompactFinishReport {
-            unit_name: impact.unit_name,
-            unit_status: impact.unit_status,
+            unit_name: impact.unit_name.clone(),
+            unit_status: impact.unit_status.clone(),
             other_copies: impact.other_copies,
-            evidence: impact.evidence,
+            evidence: impact.evidence.clone(),
         })
         .collect();
 
     let at_risk: Vec<&CompactFinishReport> =
         report.iter().filter(|u| u.other_copies == 0).collect();
-    if !at_risk.is_empty() || !below_policy.is_empty() {
+    if let crate::destructive::Tier::Two { below_policy } = tier {
         let mut facts: Vec<String> = at_risk
             .iter()
             .map(|u| {
@@ -9297,55 +9245,12 @@ pub fn compact_finish(
                 }
             }
         }
-        crate::cli::consent::confirm(&action, &facts, assume_yes)?;
+        crate::cli::consent::confirm(&finish.action, &facts, assume_yes)?;
     }
 
-    // Retire volume + update cartridge atomically.
-    //
-    // A-2 (#613; ADR-0012 item 323): IMMEDIATE, and both guards above read
-    // again inside it before anything is written -- the slices held
-    // elsewhere, then the floor -- since the prompt can wait while another
-    // command gives up the copy they counted.
-    crate::destructive::before_the_commit();
-    let tx = crate::db::busy::immediate_tx(conn)?;
-    let sole_now = coverage::sole_slices(&tx, vol_id)?;
-    if !sole_now.is_empty() {
-        return Err(TapectlError::Other(format!(
-            "cannot {action}: the catalog changed since the question was answered. A copy \
-             that counted then no longer counts (another command retired, erased or \
-             quarantined it in the meantime): {} live slice(s) on \"{label}\" have no copy on \
-             another volume now. Nothing was changed.",
-            sole_now.len()
-        )));
-    }
-    crate::destructive::refuse_if_the_floor_moved(&tx, &action, &[(vol_id, label)])?;
-    tx.execute(
-        "UPDATE volumes SET status = 'retired' WHERE id = ?1",
-        params![vol_id],
-    )?;
-
-    // Free the cartridge through the ONE guarded writer (ADR-0011). This was
-    // a second, bare UPDATE that fired on any status: it would walk a
-    // `retired_permanent` cartridge -- a medium the operator has declared
-    // unfit and which `cartridge retire` gated behind a Tier-2 consent
-    // prompt -- back to `pending_erase`, silently and without an event, and
-    // `cartridge mark-erased` would then accept it. The shared helper keeps
-    // the `in_use` precondition, the other-live-volume check and the audit
-    // trail identical on both paths.
-    crate::destructive::free_cartridge_if_last_live(&tx, vol_id)?;
-
-    events::log_field_change(
-        &tx,
-        "volume",
-        vol_id,
-        label,
-        "compact_finish",
-        "status",
-        Some(&status),
-        "retired",
-        None,
-    )?;
-    tx.commit()?;
+    // Retire volume + update cartridge atomically, both guards read again
+    // inside the transaction (`destructive::compact::apply_finish`).
+    crate::destructive::compact::apply_finish(conn, &finish)?;
 
     info!(label = label, "compact-finish: volume retired");
     Ok(report)
