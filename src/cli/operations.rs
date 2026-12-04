@@ -8,11 +8,10 @@ use crate::config::{Config, TapectlPaths};
 use crate::db::{events, queries};
 use crate::destructive::cartridge::CartridgeRetirePlan;
 #[cfg(test)]
-use crate::destructive::{below_policy_facts, BEFORE_THE_COMMIT};
+use crate::destructive::{below_policy_facts, refuse_last_eligible_copy, BEFORE_THE_COMMIT};
 use crate::destructive::{
-    before_the_commit, evidence_json, record_cartridge_erased, refuse_if_the_floor_moved,
-    refuse_last_eligible_copy, retire_impacts, retire_impacts_json, retire_refusal_json, Commit,
-    RetireImpact, Tier,
+    evidence_json, retire_impacts, retire_impacts_json, retire_refusal_json, Commit, RetireImpact,
+    Tier,
 };
 use crate::error::{Result, TapectlError};
 
@@ -1185,92 +1184,9 @@ pub fn cartridge_mark_erased(
     dry_run: bool,
     json_output: bool,
 ) -> Result<()> {
-    let (id, status): (i64, String) = conn
-        .query_row(
-            "SELECT id, status FROM cartridges WHERE barcode = ?1",
-            params![barcode],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
-
-    // ADR-0011 (corrected 2026-09-14): `cartridge unretire` REPLACED
-    // mark-erased as the way back from `retired_permanent` -- the
-    // lifecycle diagram draws no edge from that state through this
-    // command. This is a fact about the medium, not a risk to accept, so
-    // -- structurally like `binding::refuse_retired` on the write path --
-    // it takes no `force`/`--yes` parameter at all and is checked before
-    // the consent branch below (issue #207).
-    if status == "retired_permanent" {
-        return Err(TapectlError::Other(format!(
-            "cartridge \"{barcode}\" is retired_permanent and cannot be marked erased: \
-             that would also return it to available, and no amount of consent makes a \
-             medium declared permanently unfit fit again (ADR-0011) -- there is no \
-             --force/--yes for this. If the cartridge is in fact usable, say so with \
-             `tapectl cartridge unretire {barcode}`, \
-             which is the way back."
-        )));
-    }
-
-    // Currently-mounted volume(s), if any -- these physically lose their
-    // data the instant the cartridge is erased, so they move to
-    // 'erased' regardless of which path (pending_erase, or an override)
-    // got us here.
-    let mut stmt = conn.prepare(
-        "SELECT v.id, v.label FROM cartridge_volumes cv
-         JOIN volumes v ON v.id = cv.volume_id
-         WHERE cv.cartridge_id = ?1 AND cv.unmounted_at IS NULL",
-    )?;
-    let mounted_volumes: Vec<(i64, String)> = stmt
-        .query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let volume_labels: Vec<String> = mounted_volumes.iter().map(|(_, l)| l.clone()).collect();
-
-    // Issue #461: as `cartridge retire` — the volumes this records erased are
-    // guarded against a live session, which would seal one of them after.
-    let _volume_locks = if dry_run {
-        Vec::new()
-    } else {
-        mounted_volumes
-            .iter()
-            .map(|(vol_id, vol_label)| {
-                crate::staging::lock::acquire_volume_to_change(
-                    conn,
-                    *vol_id,
-                    vol_label,
-                    &format!("mark cartridge \"{barcode}\" erased"),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-
-    // ADR-0008 Tier-3 impact analysis (issue #289), computed unconditionally
-    // and BEFORE the dry-run return -- same shape `cartridge_retire` builds.
-    // Kept per-VOLUME (`per_volume`) because the floor's recovery commands
-    // name a volume (`volume read-slices --from <LABEL>`), and separately
-    // MERGED by unit (`merged`, worst reading kept) for display and `--json`,
-    // exactly as `cartridge_retire` does.
-    let mut per_volume: Vec<(String, Vec<RetireImpact>)> = Vec::new();
-    let mut merged: Vec<RetireImpact> = Vec::new();
-    for (vol_id, vol_label) in &mounted_volumes {
-        let impacts = retire_impacts(conn, *vol_id)?;
-        per_volume.push((vol_label.clone(), impacts.clone()));
-        for impact in impacts {
-            match merged.iter_mut().find(|m| m.unit_name == impact.unit_name) {
-                Some(existing) if impact.other_copies < existing.other_copies => {
-                    *existing = impact;
-                }
-                Some(_) => {}
-                None => merged.push(impact),
-            }
-        }
-    }
-    merged.sort_by(|a, b| a.unit_name.cmp(&b.unit_name));
-
-    let at_risk: Vec<String> = merged
-        .iter()
-        .filter(|impact| impact.other_copies == 0)
-        .map(|impact| impact.unit_name.clone())
-        .collect();
+    let erase = crate::destructive::cartridge::plan_mark_erased(conn, barcode, dry_run)?;
+    let (status, volume_labels) = (&erase.status, &erase.volume_labels);
+    let (merged, at_risk) = (&erase.merged, &erase.at_risk);
 
     if dry_run {
         if json_output {
@@ -1278,23 +1194,23 @@ pub fn cartridge_mark_erased(
                 "barcode": barcode,
                 "status": status,
                 "volumes_to_erase": volume_labels,
-                "affected_units": retire_impacts_json(&merged),
+                "affected_units": retire_impacts_json(merged),
                 "at_risk_units": at_risk,
             });
             obj["dry_run"] = serde_json::json!(true);
             crate::render::print_json(&obj);
         } else {
             println!("would mark cartridge \"{barcode}\" erased (currently: {status})");
-            for label in &volume_labels {
+            for label in volume_labels {
                 println!("  would move volume \"{label}\" to \"erased\"");
             }
-            print_mark_erased_impact(barcode, &status, &volume_labels, &merged, &at_risk);
+            print_mark_erased_impact(barcode, status, volume_labels, merged, at_risk);
             println!("DRY RUN — no changes made.");
         }
         return Ok(());
     }
 
-    let action = format!("mark cartridge \"{barcode}\" erased");
+    let action = &erase.action;
 
     // ADR-0008 TIER 3, the absolute floor (ADR-0012, issue #147; a FOURTH
     // caller found later, issue #289 -- #147's own sweep named only `volume
@@ -1314,37 +1230,35 @@ pub fn cartridge_mark_erased(
     // volume is still `sealed` (never went through `volume retire`) and
     // `mark-erased` is asked to erase it directly, `--force`/`--yes` and
     // all.
-    for (vol_label, impacts) in &per_volume {
-        if let Err(e) = refuse_last_eligible_copy(conn, &action, vol_label, impacts) {
-            let reason = e.to_string();
-            if json_output {
-                return Err(TapectlError::with_json(
-                    serde_json::json!({
-                        "barcode": barcode,
-                        "status": status,
-                        "affected_units": retire_impacts_json(&merged),
-                        "at_risk_units": at_risk,
-                        "consent": "refused",
-                        "reason": reason,
-                    }),
-                    e,
-                ));
-            } else {
-                // Impact analysis only; `main` prints the floor's own text
-                // once, on stderr. See `cartridge_retire`.
-                print_mark_erased_impact(barcode, &status, &volume_labels, &merged, &at_risk);
-            }
-            return Err(e);
+    if let Err(e) = erase.refuse_tier_three(conn) {
+        let reason = e.to_string();
+        if json_output {
+            return Err(TapectlError::with_json(
+                serde_json::json!({
+                    "barcode": barcode,
+                    "status": status,
+                    "affected_units": retire_impacts_json(merged),
+                    "at_risk_units": at_risk,
+                    "consent": "refused",
+                    "reason": reason,
+                }),
+                e,
+            ));
+        } else {
+            // Impact analysis only; `main` prints the floor's own text
+            // once, on stderr. See `cartridge_retire`.
+            print_mark_erased_impact(barcode, status, volume_labels, merged, at_risk);
         }
+        return Err(e);
     }
 
     // ADR-0008 Tier 2: the normal path (cartridge already pending_erase)
     // needs no consent at all -- it's the expected end of the retire ->
     // erase -> mark-erased lifecycle. Any OTHER status is a
     // precondition violation and needs an explicit override.
-    if status != "pending_erase" {
-        let facts = mark_erased_consent_facts(barcode, &status, &volume_labels);
-        if let Err(e) = crate::cli::consent::confirm(&action, &facts, force || assume_yes) {
+    if let Tier::Two { .. } = erase.tier() {
+        let facts = mark_erased_consent_facts(barcode, status, volume_labels);
+        if let Err(e) = crate::cli::consent::confirm(action, &facts, force || assume_yes) {
             let reason = e.to_string();
             if json_output {
                 return Err(TapectlError::with_json(
@@ -1360,17 +1274,9 @@ pub fn cartridge_mark_erased(
     }
 
     // A-2 (#613): the floor read again, per volume, inside the IMMEDIATE
-    // transaction that records the erase, as `volume_retire` does. Here and
-    // not in `record_cartridge_erased`, which `cartridge erase` and `volume
-    // rewrite` share and which writes only.
-    before_the_commit();
-    let tx = crate::db::busy::immediate_tx(conn)?;
-    let giving_up: Vec<(i64, &str)> = mounted_volumes
-        .iter()
-        .map(|(vol_id, label)| (*vol_id, label.as_str()))
-        .collect();
-    if let Err(e) = refuse_if_the_floor_moved(&tx, &action, &giving_up) {
-        drop(tx);
+    // transaction that records the erase, as `volume_retire` does
+    // (`destructive::cartridge::apply_mark_erased`).
+    if let Commit::FloorMoved(e) = crate::destructive::cartridge::apply_mark_erased(conn, &erase)? {
         if json_output {
             return Err(TapectlError::with_json(
                 serde_json::json!({
@@ -1382,9 +1288,6 @@ pub fn cartridge_mark_erased(
         }
         return Err(e);
     }
-    let volume_ids: Vec<i64> = mounted_volumes.iter().map(|(v, _)| *v).collect();
-    record_cartridge_erased(&tx, id, barcode, &status, &volume_ids, "available", None)?;
-    tx.commit()?;
 
     if json_output {
         crate::render::print_json(&serde_json::json!({
@@ -1392,7 +1295,7 @@ pub fn cartridge_mark_erased(
         }));
     } else {
         println!("cartridge \"{barcode}\" marked as erased (available for reuse)");
-        for label in &volume_labels {
+        for label in volume_labels {
             println!("  volume \"{label}\" marked erased");
         }
     }

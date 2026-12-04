@@ -1,9 +1,9 @@
 //! The cartridge's half of giving a volume up: freed when its last live
 //! volume is retired, and recorded erased when its bytes are gone. And the
-//! cartridge commands of the retire family (R3, #618): `cartridge retire`,
-//! as a `plan` that reads the facts and writes nothing and an `apply` that
-//! commits them; the CLI (`cli::operations`) keeps every print, the
-//! `--json` and the prompt.
+//! cartridge commands of the retire family (R3, #618): `cartridge retire`
+//! and `cartridge mark-erased`, each as a `plan` that reads the facts and
+//! writes nothing and an `apply` that commits them; the CLI
+//! (`cli::operations`) keeps every print, the `--json` and the prompt.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -420,3 +420,190 @@ pub(crate) fn apply_retire(
     Ok(Commit::Done(()))
 }
 
+/// `cartridge mark-erased`'s facts: the cartridge, the volumes mounted on
+/// it and their locks (none on a dry run), and the impact analysis, per
+/// volume for the floor and merged by unit for the display and the
+/// `--json`.
+pub(crate) struct MarkErased {
+    id: i64,
+    barcode: String,
+    /// The cartridge's status before the erase is recorded.
+    pub(crate) status: String,
+    /// `(id, label)` of each volume mounted on it.
+    mounted_volumes: Vec<(i64, String)>,
+    pub(crate) volume_labels: Vec<String>,
+    /// One impact per unit across every volume, the worst reading kept.
+    pub(crate) merged: Vec<RetireImpact>,
+    per_volume: Vec<(String, Vec<RetireImpact>)>,
+    /// The units the merged impact analysis reads as left with no copy.
+    pub(crate) at_risk: Vec<String>,
+    /// What the floor and the prompt call the act.
+    pub(crate) action: String,
+    /// Held to the end of the command, through its prints.
+    _volume_locks: Vec<VolumeLock>,
+}
+
+/// Read `cartridge mark-erased`'s facts. Writes nothing. A
+/// `retired_permanent` cartridge is refused here, before anything else is
+/// read: the refusal is the `Err`.
+pub(crate) fn plan_mark_erased(
+    conn: &Connection,
+    barcode: &str,
+    dry_run: bool,
+) -> Result<MarkErased> {
+    let (id, status): (i64, String) = conn
+        .query_row(
+            "SELECT id, status FROM cartridges WHERE barcode = ?1",
+            params![barcode],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+
+    // ADR-0011 (corrected 2026-09-14): `cartridge unretire` REPLACED
+    // mark-erased as the way back from `retired_permanent` -- the
+    // lifecycle diagram draws no edge from that state through this
+    // command. This is a fact about the medium, not a risk to accept, so
+    // -- structurally like `binding::refuse_retired` on the write path --
+    // it takes no `force`/`--yes` parameter at all and is checked before
+    // the consent branch below (issue #207).
+    if status == "retired_permanent" {
+        return Err(TapectlError::Other(format!(
+            "cartridge \"{barcode}\" is retired_permanent and cannot be marked erased: \
+             that would also return it to available, and no amount of consent makes a \
+             medium declared permanently unfit fit again (ADR-0011) -- there is no \
+             --force/--yes for this. If the cartridge is in fact usable, say so with \
+             `tapectl cartridge unretire {barcode}`, \
+             which is the way back."
+        )));
+    }
+
+    // Currently-mounted volume(s), if any -- these physically lose their
+    // data the instant the cartridge is erased, so they move to
+    // 'erased' regardless of which path (pending_erase, or an override)
+    // got us here.
+    let mut stmt = conn.prepare(
+        "SELECT v.id, v.label FROM cartridge_volumes cv
+         JOIN volumes v ON v.id = cv.volume_id
+         WHERE cv.cartridge_id = ?1 AND cv.unmounted_at IS NULL",
+    )?;
+    let mounted_volumes: Vec<(i64, String)> = stmt
+        .query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let volume_labels: Vec<String> = mounted_volumes.iter().map(|(_, l)| l.clone()).collect();
+
+    // Issue #461: as `cartridge retire` — the volumes this records erased are
+    // guarded against a live session, which would seal one of them after.
+    let _volume_locks = if dry_run {
+        Vec::new()
+    } else {
+        mounted_volumes
+            .iter()
+            .map(|(vol_id, vol_label)| {
+                crate::staging::lock::acquire_volume_to_change(
+                    conn,
+                    *vol_id,
+                    vol_label,
+                    &format!("mark cartridge \"{barcode}\" erased"),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    // ADR-0008 Tier-3 impact analysis (issue #289), computed unconditionally
+    // and BEFORE the dry-run return -- same shape `cartridge_retire` builds.
+    // Kept per-VOLUME (`per_volume`) because the floor's recovery commands
+    // name a volume (`volume read-slices --from <LABEL>`), and separately
+    // MERGED by unit (`merged`, worst reading kept) for display and `--json`,
+    // exactly as `cartridge_retire` does.
+    let mut per_volume: Vec<(String, Vec<RetireImpact>)> = Vec::new();
+    let mut merged: Vec<RetireImpact> = Vec::new();
+    for (vol_id, vol_label) in &mounted_volumes {
+        let impacts = retire_impacts(conn, *vol_id)?;
+        per_volume.push((vol_label.clone(), impacts.clone()));
+        for impact in impacts {
+            match merged.iter_mut().find(|m| m.unit_name == impact.unit_name) {
+                Some(existing) if impact.other_copies < existing.other_copies => {
+                    *existing = impact;
+                }
+                Some(_) => {}
+                None => merged.push(impact),
+            }
+        }
+    }
+    merged.sort_by(|a, b| a.unit_name.cmp(&b.unit_name));
+
+    let at_risk: Vec<String> = merged
+        .iter()
+        .filter(|impact| impact.other_copies == 0)
+        .map(|impact| impact.unit_name.clone())
+        .collect();
+
+    Ok(MarkErased {
+        id,
+        barcode: barcode.to_string(),
+        status,
+        mounted_volumes,
+        volume_labels,
+        merged,
+        per_volume,
+        at_risk,
+        action: format!("mark cartridge \"{barcode}\" erased"),
+        _volume_locks,
+    })
+}
+
+impl MarkErased {
+    /// ADR-0008 Tier 3, the absolute floor ([`refuse_last_eligible_copy`]),
+    /// per mounted volume, on every path: the first refusal is the `Err`.
+    /// It takes no `force`.
+    pub(crate) fn refuse_tier_three(&self, conn: &Connection) -> Result<()> {
+        for (vol_label, impacts) in &self.per_volume {
+            refuse_last_eligible_copy(conn, &self.action, vol_label, impacts)?;
+        }
+        Ok(())
+    }
+
+    /// ADR-0008 Tier 2 for a cartridge that is not `pending_erase` (the
+    /// lifecycle's checkpoint skipped); none for one that is, the expected
+    /// end of retire -> erase -> mark-erased.
+    pub(crate) fn tier(&self) -> Tier {
+        if self.status != "pending_erase" {
+            Tier::Two {
+                below_policy: Vec::new(),
+            }
+        } else {
+            Tier::One
+        }
+    }
+}
+
+/// Commit `cartridge mark-erased`: the floor read again, per volume, inside
+/// the IMMEDIATE transaction ([`refuse_if_the_floor_moved`]), then the
+/// erase recorded ([`record_cartridge_erased`]).
+pub(crate) fn apply_mark_erased(conn: &Connection, erase: &MarkErased) -> Result<Commit<()>> {
+    let (id, barcode, status, mounted_volumes, action) = (
+        erase.id,
+        erase.barcode.as_str(),
+        &erase.status,
+        &erase.mounted_volumes,
+        &erase.action,
+    );
+    // A-2 (#613): the floor read again, per volume, inside the IMMEDIATE
+    // transaction that records the erase, as `volume retire` does. Here and
+    // not in `record_cartridge_erased`, which `cartridge erase` and `volume
+    // rewrite` share and which writes only.
+    before_the_commit();
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    let giving_up: Vec<(i64, &str)> = mounted_volumes
+        .iter()
+        .map(|(vol_id, label)| (*vol_id, label.as_str()))
+        .collect();
+    if let Err(e) = refuse_if_the_floor_moved(&tx, action, &giving_up) {
+        drop(tx);
+        return Ok(Commit::FloorMoved(e));
+    }
+    let volume_ids: Vec<i64> = mounted_volumes.iter().map(|(v, _)| *v).collect();
+    record_cartridge_erased(&tx, id, barcode, status, &volume_ids, "available", None)?;
+    tx.commit()?;
+    Ok(Commit::Done(()))
+}

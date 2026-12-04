@@ -6,7 +6,15 @@
 //!
 //! Moved down from `cli::operations` unchanged, so the library
 //! (`volume::{write, rewrite, binding, erase}`) no longer calls up into the
-//! CLI for them. The commands themselves follow, one family at a time.
+//! CLI for them.
+//!
+//! The commands follow, one family at a time (R3 step 2), each as a `plan`
+//! that reads the facts, takes the locks and decides the tier, writing
+//! nothing, and an `apply` that commits; the CLI keeps every print, the
+//! `--json` and the prompt: [`volume`] (`volume retire`, `volume
+//! unretire`), [`snapshot`] (`snapshot delete`), [`compact`] (`volume
+//! compact-finish`) and [`cartridge`] (`cartridge retire`, `cartridge
+//! mark-erased`).
 
 pub(crate) mod cartridge;
 mod commit;
@@ -19,8 +27,8 @@ pub(crate) mod volume;
 pub(crate) use cartridge::{free_cartridge_if_last_live, record_cartridge_erased};
 #[cfg(test)]
 pub(crate) use commit::BEFORE_THE_COMMIT;
-pub(crate) use commit::{before_the_commit, refuse_if_the_floor_moved, Commit, Tier};
-pub(crate) use impacts::{
-    below_policy_facts, refuse_last_eligible_copy, retire_impacts, RetireImpact,
-};
+pub(crate) use commit::{before_the_commit, Commit, Tier};
+#[cfg(test)]
+pub(crate) use impacts::refuse_last_eligible_copy;
+pub(crate) use impacts::{below_policy_facts, retire_impacts, RetireImpact};
 pub(crate) use json::{evidence_json, retire_impacts_json, retire_refusal_json};
