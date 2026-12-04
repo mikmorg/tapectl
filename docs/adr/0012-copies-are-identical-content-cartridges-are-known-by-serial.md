@@ -4634,3 +4634,43 @@ offered.
        R6 follows R3 (its sites are R3's files); #616 is triaged first and its fixes are
        placed by file. One whole chain on the frozen candidate (R5), then the tag, then home2.
      - The heir path, the drill (#548) and the CTO's merge of `r3` are unchanged.
+
+## Amendment, 2026-12-04 (evening): four questions the 2.1.1 work raised
+
+R6 (the coverage scan), the #601 measurement and ADR-0019's gathering each raised a question.
+The CTO chose as recommended on three of them and against the recommendation on the fourth (#601's
+second step).
+
+334. **The kit keeps its quarantined tapes, `cartridge retire` always asks, and #601's second
+     step is in 2.1.1.**
+     - **The Heir Kit lists a quarantined sealed volume** ("Keep listing it"). Its sheet's
+       count, its media generations and "WHERE THE TAPES ARE" keep a sealed volume whatever its
+       observed condition. The heir has no catalog, and a quarantined tape may still read in
+       part (item 80). `policy::coverage::kit_sealed_volume` holds this, and
+       `the_escrow_kit_counts_a_quarantined_sealed_volume` pins it. `audit`'s kit check counts
+       copies with `eligible`; the two answer different questions and stay different.
+     - **`cartridge retire` asks for consent every time** ("Code: always ask"). This amends
+       ADR-0011's sentence "When nothing loses coverage there is nothing to consent to and it
+       asks for nothing": the command is Tier 2 whether or not a unit loses coverage. Nothing
+       in the code changes.
+     - **#601's second step is built in 2.1.1** ("In 2.1.1"). Staging measured 47 to 55 MiB/s
+       on master and 104 to 106 MiB/s with #601's pipeline (`perf_large_single_file`, 2 GiB,
+       release, vm-desk1, the same CPU class as home2). The reading thread still hashes every
+       member; that hash moves to a thread of its own, aiming at the tape's 153 MiB/s. The
+       byte rule of item 333 holds for it, and the checks, their texts and their order do not
+       change.
+     - **Landing** ("Let me fast-forward"): the coordinator fast-forwards `master` to a branch
+       once its pull request's CI is green, as before; the CTO adds the permission for it.
+     - **Corrections to readings (facts, from ADR-0019's gathering):**
+       - `db import` is not in `src/destructive/`, though item 329 named it among R3's moves.
+         It replaces the catalog file with SQLite's backup and a rename, with no rows and no
+         transaction, so the plan → apply shape does not fit it (#618).
+       - Item 326's reading of `volume rewrite` said that when the floor refuses at the commit,
+         "the new copy stays written". In the code, that re-read comes before the erase and
+         before any new copy is written. The refusal puts staging back and abandons the
+         rewrite, so no new copy exists (`src/volume/rewrite.rs`).
+       - ADR-0011 gives the edge `pending_erase` → `in_use` to `volume init` alone.
+         `volume unretire` writes it too (item 327's reading), and this amends ADR-0011's
+         lifecycle to say so.
+       - The last-copy floor's refusal told the operator that an unreadable block quarantines.
+         The 2026-09-17 correction (#239) says it does not, and the text is corrected on `r3`.
