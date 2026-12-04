@@ -1337,6 +1337,10 @@ mod parallel_tests {
             &mut sink,
         )
         .unwrap();
+        // The stream joined from the staging's cuts holds tar's members as
+        // the reader saw them on tar's own pipe, upstream of #601's blocks:
+        // each member's row (its hash among the rest) is the file table's.
+        assert_eq!(sink.rows, staged.files, "the joined cuts are tar's stream");
         let (made, mem) = sink.cutter.finish().unwrap();
         assert_eq!(made as usize, staged.slices.len());
         assert_eq!(mem.slices.len(), staged.slices.len());
@@ -1468,6 +1472,41 @@ mod parallel_tests {
             caught.is_err(),
             "another frame of the same cut is told apart"
         );
+    }
+
+    /// The oracle's tie to tar's own stream: uncompressed, a byte of the
+    /// 7 MiB member flipped in the middle of its largest slice, that cut's
+    /// hash made to agree, is told apart by the member's row alone.
+    #[test]
+    fn the_oracle_tells_a_member_byte_apart_from_tars_stream() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.defaults.slice_size = BIG.to_string();
+        big_tree(&src);
+        let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+        let staged = capture(
+            &conn,
+            &paths,
+            stage_again(&conn, &paths, &config, snap, false),
+        );
+        oracle_agrees(&conn, &config, snap, &src, &staged);
+        let mut bent = staged.clone();
+        let big = (0..bent.slices.len())
+            .max_by_key(|i| bent.slices[*i].payload.len())
+            .unwrap();
+        let slice = &mut bent.slices[big];
+        assert!(slice.payload.len() > 2 << 20, "a slice of the 7 MiB member");
+        let middle = slice.payload.len() / 2;
+        slice.payload[middle] ^= 1;
+        slice.sha_plain = sha_hex(&slice.payload);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            oracle_agrees(&conn, &config, snap, &src, &bent)
+        }));
+        let said = caught
+            .err()
+            .and_then(|p| p.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(said.contains("the joined cuts are tar's stream"), "{said}");
     }
 
     /// A unit of one slice: the root, one small file and the tail.
