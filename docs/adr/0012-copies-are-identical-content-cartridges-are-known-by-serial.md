@@ -4587,3 +4587,23 @@ closed, each reasoned and not reproduced. The CTO chose as recommended.
        retirement in `src/volume/rewrite.rs`, the erase's record step in `src/volume/erase.rs`),
        and `volume::*` calls up into `cli::operations` for the shared helpers; moving those
        helpers down is R3's first step.
+
+## Amendment, 2026-12-04: Ubuntu 26.04's sg_logs, and p604 lands on a red gate
+
+The first chain on vm-desk1 since its Ubuntu 26.04 upgrade
+(`docs/runs/2026-12-04-p604-chain-c4ac68b9.md`) found the gate red on six health legs. The
+cause is sg3-utils 1.48's `sg_logs --raw`, which no longer writes the page the drive returned
+(#619). The CTO chose as recommended.
+
+332. **Log pages are read with `sg_raw`, and p604 lands on this run.**
+     - **The read** ("Read with sg_raw"): each page is one `sg_raw` LOG SENSE, the CDB
+       `sg_logs` itself sends (`4d 00 <0x40|page> 00 00 00 00 ff fc 00`). That returns the
+       drive's bytes under sg3-utils 1.46 and 1.48 alike. `sg_logs` keeps the offline decode
+       (`--in=FILE`), which 1.48 still does whole. The argv each journal row keeps changes
+       with it.
+     - **Independent of the tool:** a response whose own page code is not the page asked for
+       is not a reading. It is kept as raw bytes with an error, like a truncated page.
+     - It cannot be proven on home2's HP from vm-desk1; the next real-drive contact proves it.
+     - **p604 lands** ("Land now"): its own legs are all green and it touches nothing on the
+       log-page path. The six red legs are recorded as #619's. #619 comes ahead of R3 (#618),
+       because the gate stays red on vm-desk1 for every landing until it is fixed.
