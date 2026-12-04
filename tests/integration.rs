@@ -60,137 +60,290 @@ fn tapectl_test_db(path: &std::path::Path) -> Connection {
     tapectl::db::open(path).unwrap()
 }
 
-// ── Snapshot Tests ──
+// ── One unit through the real pipeline, onto a MemStore ──
 
-#[test]
-fn test_snapshot_lifecycle() {
-    let (_tmp, conn, _home) = setup();
+const MEM_DEVICE: &str = "/nonexistent/tapectl-integration-nst";
+const MEM_BLOCK: usize = 4096;
 
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
-        [],
+/// A home with one unit, `photos` of tenant `alice`, snapshotted and staged
+/// by the real `snapshot create` and `stage create` (GNU tar, the cut, age)
+/// across several 64 KiB slices. [`StagedHome::write`] then runs the real
+/// `cartridge register`, `volume init` and `volume write` onto a MemStore,
+/// through the seams `tests/restore_memory.rs` uses.
+struct StagedHome {
+    conn: Connection,
+    paths: tapectl::config::TapectlPaths,
+    config: tapectl::config::Config,
+    unit_id: i64,
+    stage_set_id: i64,
+    _tmp: TempDir,
+}
+
+/// Incompressible bytes, so the unit spans more than one slice.
+fn noise(len: usize, seed: u32) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(2_654_435_761) ^ 0x9E37_79B9;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 11) as u8
+        })
+        .collect()
+}
+
+fn staged_home() -> StagedHome {
+    use tapectl::config::{Config, LtoBackendConfig, TapectlPaths};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = TapectlPaths::new(tmp.path().join("home"));
+    paths.ensure_dirs().unwrap();
+    let conn = tapectl::db::open(&paths.db_file).unwrap();
+    let staging = tmp.path().join("staging");
+    let src = tmp.path().join("photos");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("big.bin"), noise(150_000, 7)).unwrap();
+    std::fs::write(src.join("small.txt"), noise(3_000, 8)).unwrap();
+
+    let mut config = Config::default();
+    config.staging.directory = staging.to_string_lossy().into_owned();
+    config.defaults.slice_size = "64K".to_string();
+    config.defaults.min_copies = 1;
+    config.backends.lto.push(LtoBackendConfig {
+        name: "lto6mem".into(),
+        device_tape: MEM_DEVICE.into(),
+        device_sg: "/nonexistent/tapectl-integration-sg".into(),
+        generation: "LTO-6".into(),
+        capacity_override: None,
+        fill_ceiling: tapectl::config::DEFAULT_FILL_CEILING,
+        enospc_buffer: "0".into(),
+        post_warning_bytes: Some("256M".into()),
+    });
+    tapectl::tenant::add_tenant(&conn, &paths, "op", None, true).unwrap();
+    tapectl::tenant::add_tenant(&conn, &paths, "alice", None, false).unwrap();
+    tapectl::cli::key::create_escrow_recipient(&conn, &paths, None).unwrap();
+    let unit_id = tapectl::unit::init_unit_with_config(
+        &conn,
+        &config,
+        src.to_str().unwrap(),
+        "alice",
+        Some("photos"),
+        &[],
+        None,
     )
     .unwrap();
-    let tid = conn.last_insert_rowid();
 
-    conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('u1', 'test-unit', ?1, 'mtime_size', 1, 'active')",
-        [tid],
-    )
-    .unwrap();
-    let uid = conn.last_insert_rowid();
-
-    // Create snapshot
-    conn.execute(
-        "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path, total_size, file_count)
-         VALUES (?1, 1, 'full', 'created', '/tmp/test', 1000, 10)",
-        [uid],
-    )
-    .unwrap();
-    let snap_id = conn.last_insert_rowid();
-
-    // Lifecycle: created -> staged -> current -> reclaimable -> purged ('superseded' never had
-    // a writer and left the schema in migration 026, issue #362)
-    for status in &["staged", "current", "reclaimable", "purged"] {
-        conn.execute(
-            "UPDATE snapshots SET status = ?1 WHERE id = ?2",
-            rusqlite::params![status, snap_id],
-        )
-        .unwrap();
-        let actual: String = conn
-            .query_row(
-                "SELECT status FROM snapshots WHERE id = ?1",
-                [snap_id],
-                |r| r.get(0),
-            )
+    let snapshot = tapectl::staging::snapshot_create(&conn, "photos", &config).unwrap();
+    let home = StagedHome {
+        conn,
+        paths,
+        config,
+        unit_id,
+        stage_set_id: 0,
+        _tmp: tmp,
+    };
+    assert_eq!(home.snapshot_status(1), "created", "snapshot create");
+    let stage_set_id =
+        tapectl::staging::stage_create(&home.conn, &home.paths, &home.config, snapshot, true)
             .unwrap();
-        assert_eq!(&actual, status);
+    assert_eq!(home.snapshot_status(1), "staged", "stage create");
+    StagedHome {
+        stage_set_id,
+        ..home
     }
 }
 
-// ── Volume & Write Tests ──
+impl StagedHome {
+    fn snapshot_status(&self, version: i64) -> String {
+        self.conn
+            .query_row(
+                "SELECT status FROM snapshots WHERE unit_id = ?1 AND version = ?2",
+                rusqlite::params![self.unit_id, version],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
 
-#[test]
-fn test_volume_write_positions() {
-    let (_tmp, conn, _home) = setup();
+    /// `cartridge register MEM001-STK`, `volume init MEM001` and `volume
+    /// write MEM001`, onto a fresh MemStore.
+    fn write(&self) -> tapectl::store::MemStore {
+        use tapectl::cli::cartridge::CartridgeCommands;
+        use tapectl::volume::write::{
+            volume_init_over_store_for_tests, volume_write_over_store_for_tests,
+        };
 
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
-        [],
-    )
-    .unwrap();
-    let tid = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('u1', 'unit1', ?1, 'mtime_size', 1, 'active')",
-        [tid],
-    )
-    .unwrap();
-    let uid = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
-         VALUES (?1, 1, 'full', 'current', '/tmp')",
-        [uid],
-    )
-    .unwrap();
-    let snap_id = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO stage_sets (snapshot_id, status, slice_size) VALUES (?1, 'staged', 104857600)",
-        [snap_id],
-    )
-    .unwrap();
-    let ss_id = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes, encrypted_bytes, sha256_plain, sha256_encrypted)
-         VALUES (?1, 1, 1000, 1100, 'abc123', 'def456')",
-        [ss_id],
-    ).unwrap();
-    let slice_id = conn.last_insert_rowid();
-
-    // Volume
-    conn.execute(
-        "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
-         VALUES ('L6-0001', 'lto', 'primary', 'LTO-6', 2500000000000, 'active')",
-        [],
-    )
-    .unwrap();
-    let vol_id = conn.last_insert_rowid();
-
-    // Write
-    conn.execute(
-        "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
-         VALUES (?1, ?2, ?3, 'completed')",
-        rusqlite::params![ss_id, snap_id, vol_id],
-    )
-    .unwrap();
-    let write_id = conn.last_insert_rowid();
-
-    // Write position
-    conn.execute(
-        "INSERT INTO write_positions (write_id, stage_slice_id, position, status, sha256_on_volume)
-         VALUES (?1, ?2, '4', 'written', 'def456')",
-        rusqlite::params![write_id, slice_id],
-    )
-    .unwrap();
-
-    // Query: find copies of unit
-    let copy_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(DISTINCT w.volume_id)
-             FROM writes w
-             JOIN stage_sets ss ON ss.id = w.stage_set_id
-             JOIN snapshots s ON s.id = ss.snapshot_id
-             WHERE s.unit_id = ?1 AND s.status = 'current' AND w.status = 'completed'",
-            [uid],
-            |r| r.get(0),
+        tapectl::cli::cartridge::run(
+            &self.conn,
+            &self.config,
+            &CartridgeCommands::Register {
+                barcode: "MEM001-STK".into(),
+                generation: "LTO-6".into(),
+                capacity: None,
+                serial: None,
+                notes: None,
+            },
+            false,
+            true,
+            false,
         )
         .unwrap();
-    assert_eq!(copy_count, 1);
+        let mut tape = tapectl::store::MemStore::new(MEM_BLOCK);
+        volume_init_over_store_for_tests(
+            &self.conn,
+            &self.config,
+            "MEM001",
+            MEM_DEVICE,
+            MEM_BLOCK,
+            Some("MEM001-STK"),
+            &mut tape,
+        )
+        .unwrap();
+        volume_write_over_store_for_tests(
+            &self.conn,
+            &self.paths,
+            &self.config,
+            "MEM001",
+            MEM_DEVICE,
+            MEM_BLOCK,
+            &mut tape,
+        )
+        .unwrap();
+        tape
+    }
+}
+
+/// A version's lifecycle through the commands that move it: `snapshot
+/// create` makes it `created`, `stage create` `staged`, `volume write`
+/// `current`, `snapshot mark-reclaimable --force` `reclaimable`, and
+/// `snapshot purge` `purged`, dropping its file list. Each refusal on the
+/// way (purging a version not reclaimable; marking the only current version
+/// reclaimable without `--force`) is checked to leave the status as it was.
+#[test]
+fn test_snapshot_lifecycle() {
+    use tapectl::cli::operations::{snapshot_mark_reclaimable, snapshot_purge};
+
+    let home = staged_home(); // asserts `created`, then `staged`
+    let conn = &home.conn;
+
+    let refused = snapshot_purge(conn, "photos", 1, false).unwrap_err();
+    assert!(
+        refused.to_string().contains("must be \"reclaimable\""),
+        "{refused}"
+    );
+    assert_eq!(home.snapshot_status(1), "staged");
+
+    home.write();
+    assert_eq!(home.snapshot_status(1), "current", "volume write");
+
+    // The unit's only current version: not without --force (nor --yes).
+    let refused =
+        snapshot_mark_reclaimable(conn, &home.config, "photos", 1, false, true, false).unwrap_err();
+    assert!(refused.to_string().contains("--force"), "{refused}");
+    assert_eq!(home.snapshot_status(1), "current");
+
+    snapshot_mark_reclaimable(conn, &home.config, "photos", 1, true, false, false).unwrap();
+    assert_eq!(home.snapshot_status(1), "reclaimable", "mark-reclaimable");
+
+    let files = || -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM file_versions fv JOIN snapshots s ON s.id = fv.snapshot_id
+             WHERE s.unit_id = ?1",
+            [home.unit_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(files() > 0, "positive control: the version has a file list");
+    snapshot_purge(conn, "photos", 1, false).unwrap();
+    assert_eq!(home.snapshot_status(1), "purged", "purge");
+    assert_eq!(files(), 0, "purge drops the version's file list");
+}
+
+/// `volume write` records one `write_positions` row per staged slice, each
+/// `written`, at its own position, carrying the slice's ciphertext sha256 as
+/// read back from the volume; and the write makes the volume a copy of the
+/// unit's version, as `policy::coverage` counts one.
+#[test]
+fn test_volume_write_positions() {
+    let home = staged_home();
+    let conn = &home.conn;
+
+    let slices: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT id, sha256_encrypted FROM stage_slices WHERE stage_set_id = ?1
+              ORDER BY slice_number",
+        )
+        .unwrap()
+        .query_map([home.stage_set_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        slices.len() > 1,
+        "the fixture spans several slices: {slices:?}"
+    );
+    assert_eq!(
+        tapectl::policy::coverage::in_service_copy_of_version(conn, home.unit_id, 1).unwrap(),
+        None,
+        "no copy before the write"
+    );
+
+    home.write();
+
+    let (write_id, status): (i64, String) = conn
+        .query_row(
+            "SELECT w.id, w.status FROM writes w JOIN volumes v ON v.id = w.volume_id
+             WHERE v.label = 'MEM001' AND w.stage_set_id = ?1",
+            [home.stage_set_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "completed");
+
+    let positions: Vec<(i64, String, String, Option<String>)> = conn
+        .prepare(
+            "SELECT wp.stage_slice_id, wp.position, wp.status, wp.sha256_on_volume
+               FROM write_positions wp JOIN stage_slices ss ON ss.id = wp.stage_slice_id
+              WHERE wp.write_id = ?1 ORDER BY ss.slice_number",
+        )
+        .unwrap()
+        .query_map([write_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        positions.len(),
+        slices.len(),
+        "one position per staged slice: {positions:?}"
+    );
+    for ((slice_id, sha), (wp_slice, _, wp_status, wp_sha)) in slices.iter().zip(&positions) {
+        assert_eq!(wp_slice, slice_id);
+        assert_eq!(wp_status, "written");
+        assert_eq!(
+            wp_sha.as_deref(),
+            Some(sha.as_str()),
+            "the ciphertext on the volume is the staged slice's"
+        );
+    }
+    let mut distinct: Vec<&String> = positions.iter().map(|p| &p.1).collect();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(
+        distinct.len(),
+        positions.len(),
+        "each slice at its own position: {positions:?}"
+    );
+
+    assert_eq!(
+        tapectl::policy::coverage::in_service_copy_of_version(conn, home.unit_id, 1)
+            .unwrap()
+            .as_deref(),
+        Some("MEM001"),
+        "the write is a copy of the version"
+    );
 }
 
 // ── Cartridge Tests ──
