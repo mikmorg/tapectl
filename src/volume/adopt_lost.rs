@@ -123,13 +123,15 @@ pub enum LostAdoption {
 /// so neither is adopted here.
 pub fn is_lost_write(conn: &Connection, volume_id: i64) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT v.status = 'initialized' AND v.sealed_at IS NULL
-                AND v.observed_condition = 'ok'
-                AND EXISTS(SELECT 1 FROM writes WHERE volume_id = v.id)
-                AND NOT EXISTS(SELECT 1 FROM writes
-                               WHERE volume_id = v.id
-                                 AND status NOT IN ('completed', 'range'))
-         FROM volumes v WHERE v.id = ?1",
+        &format!(
+            "SELECT {}
+                    AND EXISTS(SELECT 1 FROM writes WHERE volume_id = v.id)
+                    AND NOT EXISTS(SELECT 1 FROM writes
+                                   WHERE volume_id = v.id
+                                     AND status NOT IN ('completed', 'range'))
+             FROM volumes v WHERE v.id = ?1",
+            crate::policy::coverage::initialized_never_sealed("v")
+        ),
         params![volume_id],
         |r| r.get(0),
     )?)
