@@ -909,6 +909,14 @@ pub(crate) mod faults {
         pub(crate) panic_at: Option<u64>,
         /// The slice whose file's sync fails, as an io error does.
         pub(crate) fail_sync_at: Option<u64>,
+        /// The member hasher panics as the `n`th file's range is asked.
+        pub(crate) hash_panic_at: Option<u64>,
+        /// The member hasher waits, as the `held`th file's range is asked,
+        /// for slice `until` to sync, or `limit` at most.
+        pub(crate) hash_hold: Option<Hold>,
+        /// One bit of the `n`th file's digest flipped (0-based): the parity
+        /// tests' positive control.
+        pub(crate) bend_digest: Option<usize>,
         /// The slices synced on writer threads, and whether a held seal
         /// gave up waiting: shared with the test that set them.
         pub(crate) seals: Arc<(Mutex<Seals>, Condvar)>,
@@ -974,6 +982,35 @@ pub(crate) mod faults {
             ));
         }
         Ok(())
+    }
+
+    /// On the member hasher, as the `n`th file's range is asked.
+    pub(crate) fn member_hash(n: u64) {
+        let f = get();
+        if f.hash_panic_at == Some(n) {
+            panic!("injected panic as the member hasher takes file {n}");
+        }
+        let Some(hold) = f.hash_hold.filter(|h| h.held == n) else {
+            return;
+        };
+        let (seals, cv) = &*f.seals;
+        let deadline = Instant::now() + hold.limit;
+        let mut s = seals.lock().unwrap();
+        while !s.synced.contains(&hold.until) {
+            let now = Instant::now();
+            if now >= deadline {
+                s.timed_out = true;
+                return;
+            }
+            s = cv.wait_timeout(s, deadline - now).unwrap().0;
+        }
+    }
+
+    /// On the member hasher, its digests made.
+    pub(crate) fn bend_digests(digests: &mut [[u8; 32]]) {
+        if let Some(d) = get().bend_digest.and_then(|n| digests.get_mut(n)) {
+            d[0] ^= 1;
+        }
     }
 
     /// On slice `n`'s writer, once it has synced.

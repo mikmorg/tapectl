@@ -1069,6 +1069,12 @@ fn stage_create_inner(
         } else {
             archive::Route::inline(encrypting)
         };
+        // #601: each file's sha256 on a thread of its own too.
+        let hashing = if slices_on_threads() {
+            Some(archive::MemberHashing::spawn(scope)?)
+        } else {
+            None
+        };
         let mut slices = archive::StagedSlices::new(
             conn,
             stage_set_id,
@@ -1078,9 +1084,13 @@ fn stage_create_inner(
             &on_slice,
             route,
         );
+        if let Some(hashing) = &hashing {
+            slices.feed_hasher(hashing.sender());
+        }
         let mut sink = archive::StageSink {
             cutter: cut::Cutter::new(slice_size, &mut slices)?,
             rows: Vec::new(),
+            hashing,
         };
         let read = crate::tar::read_stream(
             run.take_stdout(),
@@ -1126,7 +1136,11 @@ fn stage_create_inner(
             }
         };
         let finish = run.finish()?;
-        let archive::StageSink { cutter, rows } = sink;
+        let archive::StageSink {
+            cutter,
+            mut rows,
+            hashing,
+        } = sink;
         if !finish.is_clean() {
             if let Some(earlier) = slices.earlier_failure() {
                 tar_report::record(
@@ -1168,7 +1182,19 @@ fn stage_create_inner(
             Ok((made, _)) => made,
             Err(e) => return Err(failed(slices.earlier_failure().unwrap_or(e))),
         };
-        let totals = slices.finish().map_err(failed)?;
+        let totals = slices.finish().map_err(&failed)?;
+        // Every block is with the member hasher and the slices' feed is
+        // gone: its digests, in member order, fill the rows.
+        if let Some(hashing) = hashing {
+            let digests = hashing.digests();
+            crate::tar::stream::fill_hashes(&mut rows, digests).map_err(|e| {
+                failed(TapectlError::Other(format!(
+                    "unit \"{}\": the files' hashes do not agree with the stream ({e}); \
+                     nothing was staged",
+                    unit.name
+                )))
+            })?;
+        }
         tar_report::record(
             conn,
             stage_set_id,

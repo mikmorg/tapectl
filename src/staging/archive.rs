@@ -471,6 +471,145 @@ impl Route {
     }
 }
 
+/// What the member hasher is sent (#601), in the stream's order: a file's
+/// data range, asked before any of its bytes, and the stream's blocks, the
+/// very blocks the encryption is given.
+pub(crate) enum ToHash {
+    /// A file's data: the stream's bytes `[start, start + len)`.
+    Range { start: u64, len: u64 },
+    /// The stream's bytes from `start`.
+    Block { start: u64, block: Shared },
+}
+
+/// What the member hasher made of the files' data: a digest each, in
+/// member order; or its panic.
+type HashEnd = std::result::Result<Vec<[u8; 32]>, Box<dyn std::any::Any + Send>>;
+
+/// The member hasher (#601): each file's sha256 on a thread of its own, so
+/// the reader keeps the parse, the checks, the cut, the rows and the id map
+/// and hashes nothing. The reader's sink asks for each file's data range
+/// ([`Sink::hash_later`]); the slices send it each block they send the
+/// encryption (no copy); the digests come back once the stream is staged,
+/// in member order, for `tar::stream::fill_hashes`.
+pub(crate) struct MemberHashing<'scope> {
+    tx: Option<mpsc::Sender<ToHash>>,
+    handle: Option<std::thread::ScopedJoinHandle<'scope, HashEnd>>,
+}
+
+impl<'scope> MemberHashing<'scope> {
+    pub(crate) fn spawn(scope: &'scope std::thread::Scope<'scope, '_>) -> Result<Self> {
+        let (tx, rx) = mpsc::channel::<ToHash>();
+        let hooks = super::Carried::capture();
+        let session = crate::progress::handle();
+        let handle = std::thread::Builder::new()
+            .name("tapectl-member-hash".into())
+            .spawn_scoped(scope, move || {
+                hooks.install();
+                let _session = session.enter();
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hash_members(rx)))
+            })
+            .map_err(TapectlError::Io)?;
+        Ok(MemberHashing {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    /// Where the slices send their blocks.
+    pub(crate) fn sender(&self) -> mpsc::Sender<ToHash> {
+        self.tx.clone().expect("held until the digests are taken")
+    }
+
+    /// Ask for a file's data range: false when the hasher has stopped.
+    fn ask(&self, start: u64, len: u64) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(ToHash::Range { start, len }).is_ok())
+    }
+
+    /// The digests, in member order, once every other sender (the slices')
+    /// is gone; the hasher's panic resumed here, with its own payload.
+    pub(crate) fn digests(mut self) -> Vec<[u8; 32]> {
+        drop(self.tx.take());
+        let joined = self.handle.take().expect("joined once").join();
+        match joined {
+            Ok(Ok(digests)) => digests,
+            Ok(Err(payload)) | Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+}
+
+/// The member hasher's loop: each block hashed into the ranges it covers,
+/// in order, and dropped (its budget's credit with it) before the next.
+/// A range asked after its bytes passed, or a block out of the stream's
+/// order, is a fault of the reader's, never a wrong digest: it panics.
+fn hash_members(rx: mpsc::Receiver<ToHash>) -> Vec<[u8; 32]> {
+    use sha2::Digest;
+
+    let mut digests: Vec<[u8; 32]> = Vec::new();
+    // Ranges asked and not yet whole: `[start, end)`.
+    let mut ranges: VecDeque<(u64, u64)> = VecDeque::new();
+    let mut hasher: Option<crate::pass_count::Sha256> = None;
+    // The stream offset the blocks have reached.
+    let mut reached = 0u64;
+    #[cfg(test)]
+    let mut asked = 0u64;
+    for msg in rx {
+        match msg {
+            ToHash::Range { start, len } => {
+                assert!(
+                    start >= reached,
+                    "a file's data range at {start} was asked after the blocks reached {reached}"
+                );
+                #[cfg(test)]
+                {
+                    asked += 1;
+                    super::files::faults::member_hash(asked);
+                }
+                ranges.push_back((start, start + len));
+            }
+            ToHash::Block { start, block } => {
+                assert_eq!(
+                    start, reached,
+                    "the blocks reach the hasher in stream order"
+                );
+                let end = start + block.bytes.len() as u64;
+                while let Some(&(from, to)) = ranges.front() {
+                    // A range past this block, or an empty one at its end
+                    // that a later block's start will reach.
+                    if from > end || (from == end && to > from) {
+                        break;
+                    }
+                    let (a, b) = (from.max(start), to.min(end));
+                    if b > a {
+                        hasher
+                            .get_or_insert_with(crate::pass_count::Sha256::new)
+                            .update(&block.bytes[(a - start) as usize..(b - start) as usize]);
+                    }
+                    if to > end {
+                        break;
+                    }
+                    let digest = hasher.take().unwrap_or_default().finalize().into();
+                    digests.push(digest);
+                    ranges.pop_front();
+                }
+                reached = end;
+            }
+        }
+    }
+    // Empty files after the last block's end.
+    while let Some(&(from, to)) = ranges.front() {
+        if from != to {
+            break;
+        }
+        digests.push(crate::pass_count::Sha256::new().finalize().into());
+        ranges.pop_front();
+    }
+    #[cfg(test)]
+    super::files::faults::bend_digests(&mut digests);
+    digests
+}
+
 /// How many slices may be in flight at once (#601): begun and not yet
 /// recorded, whether still being encrypted, being written and synced, or
 /// synced and waiting their turn. Each holds its file's writer thread and
@@ -499,6 +638,13 @@ pub(crate) struct StagedSlices<'a> {
     ended: u64,
     /// Whether this staging has returned its error: the one that stands.
     spent: bool,
+    /// The member hasher's feed, when the files are hashed on a thread of
+    /// their own ([`MemberHashing`]): each block the encryption is sent.
+    hash_tx: Option<mpsc::Sender<ToHash>>,
+    /// The stream offset of the next byte written, and of the gathered
+    /// block's first.
+    pos: u64,
+    block_start: u64,
     pub(crate) totals: Totals,
 }
 
@@ -549,8 +695,16 @@ impl<'a> StagedSlices<'a> {
             unrecorded: VecDeque::new(),
             ended: 0,
             spent: false,
+            hash_tx: None,
+            pos: 0,
+            block_start: 0,
             totals: Totals::default(),
         }
+    }
+
+    /// Send the member hasher every block the encryption is sent.
+    pub(crate) fn feed_hasher(&mut self, tx: mpsc::Sender<ToHash>) {
+        self.hash_tx = Some(tx);
     }
 
     /// Hand `msg` to the encryption, and record what has finished.
@@ -599,10 +753,25 @@ impl<'a> StagedSlices<'a> {
         }
     }
 
-    /// Send the gathered block on.
+    /// Send the gathered block on: to the encryption, and the same block
+    /// to the member hasher.
     fn send_block(&mut self) -> Result<()> {
         match self.block.take() {
-            Some(block) if !block.bytes.is_empty() => self.send(ToSlice::Bytes(Arc::new(block))),
+            Some(block) if !block.bytes.is_empty() => {
+                let block = Arc::new(block);
+                if let Some(tx) = &self.hash_tx {
+                    let sent = tx.send(ToHash::Block {
+                        start: self.block_start,
+                        block: Arc::clone(&block),
+                    });
+                    if sent.is_err() {
+                        // The hasher stopped: the reader's next file
+                        // finds out why (`StageSink::hash_later`).
+                        self.hash_tx = None;
+                    }
+                }
+                self.send(ToSlice::Bytes(block))
+            }
             _ => Ok(()),
         }
     }
@@ -825,11 +994,13 @@ impl Slices for StagedSlices<'_> {
         while !bytes.is_empty() {
             if self.block.is_none() {
                 self.block = Some(Block::new(Some(&self.budget)));
+                self.block_start = self.pos;
             }
             let block = self.block.as_mut().expect("made above");
             let take = block.room().min(bytes.len());
             block.bytes.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
+            self.pos += take as u64;
             if block.room() == 0 {
                 let sent = self.send_block();
                 self.spend(sent)?;
@@ -863,13 +1034,30 @@ impl Slices for &mut StagedSlices<'_> {
     }
 }
 
-/// The stream reader's sink: the cutter, the rows, and progress.
-pub(crate) struct StageSink<S> {
+/// The stream reader's sink: the cutter, the rows, progress, and the
+/// member hasher when the files are hashed on a thread of their own.
+pub(crate) struct StageSink<'h, S> {
     pub(crate) cutter: Cutter<S>,
     pub(crate) rows: Vec<Row>,
+    pub(crate) hashing: Option<MemberHashing<'h>>,
 }
 
-impl<S: Slices> Sink for StageSink<S> {
+impl<S: Slices> Sink for StageSink<'_, S> {
+    fn hash_later(&mut self, start: u64, len: u64) -> Result<bool> {
+        let Some(hashing) = &self.hashing else {
+            return Ok(false);
+        };
+        if hashing.ask(start, len) {
+            return Ok(true);
+        }
+        // The hasher stopped: its panic is the stage's, here.
+        let hashing = self.hashing.take().expect("held above");
+        let _ = hashing.digests();
+        Err(TapectlError::Other(
+            "the thread hashing the files stopped without saying why; nothing was staged".into(),
+        ))
+    }
+
     fn member(&mut self, start: u64, len: u64) -> Result<u64> {
         self.cutter.member(start, len)
     }
@@ -1323,9 +1511,12 @@ mod parallel_tests {
             .collect();
         assert_eq!(stream.len() as i64, staged.stream_bytes);
         let scan = super::scan(conn, snap, src, "unit1").unwrap();
+        // The reader's own hash: the file table's, made by the member
+        // hasher, is held to it below.
         let mut sink = StageSink {
             cutter: Cutter::new(BIG as u64, Mem::default()).unwrap(),
             rows: Vec::new(),
+            hashing: None,
         };
         crate::tar::read_stream(
             stream.as_slice(),

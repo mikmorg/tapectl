@@ -46,10 +46,10 @@ pub const MAX_JOBS: usize = 16;
 /// ciphertext between the encryption and the slice files' writers, the hash
 /// queues' blocks among them), with room to spare: 192 MiB in all. Each
 /// stage also keeps about four cores busy (the reader, the encryption, the
-/// two hashes) where it kept about two before #601, and holds at most 20
-/// threads, whatever the slice size: the reader, tar's standard-error
-/// reader (`tar::drain`), the encryption and the open slice's plaintext
-/// hash, and for each of the at most `staging::archive::SLICES_IN_FLIGHT`
+/// two hashes, the files' hash) where it kept about two before #601, and
+/// holds at most 21 threads, whatever the slice size: the reader, tar's
+/// standard-error reader (`tar::drain`), the member hasher, the encryption
+/// and the open slice's plaintext hash, and for each of the at most `staging::archive::SLICES_IN_FLIGHT`
 /// (8) slices begun and not yet recorded, its file's writer and that
 /// writer's hash; beside them, tar itself, and the session's one progress
 /// ticker that every stage shares. Packing holds no slice whole
