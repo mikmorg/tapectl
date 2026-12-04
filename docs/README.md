@@ -29,7 +29,7 @@ the repository, grouped by what you are trying to do.
 | [Implementation plan for 2.0.0](design/v3-implementation-plan.md) | The staged build of Layout 3, its decisions D1 to D22 and the task behind each change. |
 | [On-tape format v2](design/volume-format-v2.md), [v2 open questions](design/v2-open-questions.md), [v2 implementation plan](design/v2-implementation-plan.md) | Layout 2, which tapectl 1.x wrote: history, kept to read a tape of that layout (with tapectl 1.9.2 or its own `RESTORE.sh`). |
 | [Threat model and boundaries](design/threat-model.md) | Who the adversary is and is not; integrity versus authenticity (the seal is not a signature); the st/SG boundary and the synchronous seal filemark; the power baseline; how the format grows; one cartridge, one recovery unit. |
-| [Architecture decisions](adr/) | ADR-0001 … ADR-0018: the rules and why (escrow, consent tiers, cartridge identity, generations, …). ADR-0014 to ADR-0018 gather ADR-0012's numbered items by subject (Layout 3; copies and coverage; cartridges and contacts; the Heir Kit and escrow; the host and releases). |
+| [Architecture decisions](adr/) | ADR-0001 … ADR-0019: the rules and why (escrow, consent tiers, cartridge identity, generations, …). ADR-0014 to ADR-0019 gather ADR-0012's numbered items by subject (Layout 3; copies and coverage; cartridges and contacts; the Heir Kit and escrow; the host and releases; the retire family and its floors). |
 | [Vocabulary](../CONTEXT.md) | The project's defined terms. |
 | [Original design document](../tapectl-design-v4_0.md) | Design v4.0 — still the reference for whatever the documents above do not cover; read it with the errata. |
 | [Design errata](design-errata.md) | Where the original design document is superseded. |
