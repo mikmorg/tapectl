@@ -234,7 +234,8 @@ said `ok`, and a gate run turns an on-media skip into a failure (#471).
 ## External Dependencies
 
 - GNU `tar` ≥ 1.35 built with ACL support on every host that writes (ADR-0012 item 274); `gzip`, `xz`, `zstd` for the heir and the tests (tapectl compresses in-process)
-- `sg3-utils` — drive health pages (`sg_logs`), the cartridge's MAM (`sg_read_attr`), drive identity (`sg_inq`), and since 1.7.2 the Control Data Protection mode page that arms and clears Logical Block Protection (`sg_modes` reads it, `sg_wr_mode` writes it; `src/tape/lbp.rs`, #388)
+- `sg3-utils` — drive health pages (read by `sg_raw` since #619, ADR-0012 item 332: sg3-utils
+  1.48's `sg_logs --raw` drops page bytes; `sg_logs` decodes them), the cartridge's MAM (`sg_read_attr`), drive identity (`sg_inq`), and since 1.7.2 the Control Data Protection mode page that arms and clears Logical Block Protection (`sg_modes` reads it, `sg_wr_mode` writes it; `src/tape/lbp.rs`, #388)
 - `mhvtl` — virtual tape library for development/testing
 - `lsscsi`, `mt-st` — the binary never calls them (device discovery and debugging), but
   `scripts/first-run.sh` step 2 requires both, along with `acl` (`setfacl`) and `python3`

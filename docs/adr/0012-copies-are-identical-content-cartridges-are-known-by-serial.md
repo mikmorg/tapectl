@@ -4604,6 +4604,9 @@ cause is sg3-utils 1.48's `sg_logs --raw`, which no longer writes the page the d
      - **Independent of the tool:** a response whose own page code is not the page asked for
        is not a reading. It is kept as raw bytes with an error, like a truncated page.
      - It cannot be proven on home2's HP from vm-desk1; the next real-drive contact proves it.
+     - **It amends item 185**, which called READ POSITION "the one raw command tapectl sends":
+       `sg_raw` now sends two CDBs, READ POSITION and LOG SENSE (4Dh, never LOG SELECT, 4Ch).
+       `docs/design/threat-model.md` §2 lists both, and `tests/sg_boundary.rs` pins both argvs.
      - **p604 lands** ("Land now"): its own legs are all green and it touches nothing on the
        log-page path. The six red legs are recorded as #619's. #619 comes ahead of R3 (#618),
        because the gate stays red on vm-desk1 for every landing until it is fixed.
