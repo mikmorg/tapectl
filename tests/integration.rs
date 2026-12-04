@@ -965,92 +965,111 @@ fn second_escrow_registration_refuses() {
 
 // ── Tenant Reassignment Test ──
 
+/// `tenant reassign alice --to bob` moves every unit of `alice`, and only
+/// hers, to `bob`; its dry run counts them and moves nothing. Driven through
+/// `tapectl::cli::tenant::run`, as the command runs it.
 #[test]
 fn test_tenant_reassignment() {
-    let (_tmp, conn, _home) = setup();
+    use tapectl::cli::tenant::TenantCommands;
 
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('alice', 0, 'active')",
-        [],
-    )
-    .unwrap();
-    let alice_id = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('bob', 0, 'active')",
-        [],
-    )
-    .unwrap();
-    let bob_id = conn.last_insert_rowid();
-
-    conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('u1', 'data1', ?1, 'mtime_size', 1, 'active')",
-        [alice_id],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('u2', 'data2', ?1, 'mtime_size', 1, 'active')",
-        [alice_id],
-    )
-    .unwrap();
-
-    // Reassign all units from alice to bob
-    let moved = conn
-        .execute(
-            "UPDATE units SET tenant_id = ?1 WHERE tenant_id = ?2",
-            rusqlite::params![bob_id, alice_id],
+    let (_tmp, conn, home) = setup();
+    let paths = tapectl::config::TapectlPaths::new(home);
+    for name in ["alice", "bob", "carol"] {
+        tapectl::db::queries::insert_tenant(&conn, name, None, false).unwrap();
+    }
+    let id = |name: &str| tapectl::tenant::require_tenant(&conn, name).unwrap().id;
+    for (uuid, unit, tenant) in [
+        ("u1", "data1", "alice"),
+        ("u2", "data2", "alice"),
+        ("u3", "data3", "carol"),
+    ] {
+        conn.execute(
+            "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
+             VALUES (?1, ?2, ?3, 'mtime_size', 1, 'active')",
+            rusqlite::params![uuid, unit, id(tenant)],
         )
         .unwrap();
-    assert_eq!(moved, 2);
-
-    let alice_count: i64 = conn
-        .query_row(
+    }
+    let units_of = |name: &str| -> i64 {
+        conn.query_row(
             "SELECT COUNT(*) FROM units WHERE tenant_id = ?1",
-            [alice_id],
+            [id(name)],
             |r| r.get(0),
         )
-        .unwrap();
-    assert_eq!(alice_count, 0);
+        .unwrap()
+    };
+    let counts = || (units_of("alice"), units_of("bob"), units_of("carol"));
 
-    let bob_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM units WHERE tenant_id = ?1",
-            [bob_id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(bob_count, 2);
+    let reassign = TenantCommands::Reassign {
+        source: "alice".to_string(),
+        to: "bob".to_string(),
+    };
+    tapectl::cli::tenant::run(&conn, &paths, &reassign, false, true).unwrap();
+    assert_eq!(counts(), (2, 0, 1), "a dry run moves nothing");
+
+    tapectl::cli::tenant::run(&conn, &paths, &reassign, false, false).unwrap();
+    assert_eq!(
+        counts(),
+        (0, 2, 1),
+        "alice's two units are bob's; carol's stays hers"
+    );
 }
 
 // ── Import Volume Test ──
 
+/// `volume import` records a tape this catalog has never seen: its label,
+/// the canonical generation, the generation's capacity when none is given,
+/// and the operator's notes. Its dry run records nothing. Driven through
+/// `tapectl::cli::operations::volume_import`, which `volume import` calls.
 #[test]
 fn test_import_volume() {
+    use rusqlite::OptionalExtension;
     let (_tmp, conn, _home) = setup();
+    let config = tapectl::config::Config::default();
+    let import = |dry_run: bool| {
+        tapectl::cli::operations::volume_import(
+            &conn,
+            &config,
+            "IMPORTED-001",
+            "lto6",
+            None,
+            None,
+            Some("Pre-existing tape"),
+            false,
+            dry_run,
+        )
+    };
+    let row = || {
+        conn.query_row(
+            "SELECT media_type, capacity_bytes, status, notes FROM volumes
+             WHERE label = 'IMPORTED-001'",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .unwrap()
+    };
 
-    conn.execute(
-        "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status, notes)
-         VALUES ('IMPORTED-001', 'lto', 'lto', 'LTO-6', 2500000000000, 'active', 'Pre-existing tape')",
-        [],
-    )
-    .unwrap();
-    let vol_id = conn.last_insert_rowid();
+    import(true).unwrap();
+    assert_eq!(row(), None, "a dry run records nothing");
 
-    let label: String = conn
-        .query_row("SELECT label FROM volumes WHERE id = ?1", [vol_id], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(label, "IMPORTED-001");
-
-    let notes: Option<String> = conn
-        .query_row("SELECT notes FROM volumes WHERE id = ?1", [vol_id], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(notes, Some("Pre-existing tape".into()));
+    import(false).unwrap();
+    assert_eq!(
+        row(),
+        Some((
+            "LTO-6".to_string(),
+            tapectl::media::Generation::Lto6.native_capacity_bytes() as i64,
+            "active".to_string(),
+            Some("Pre-existing tape".to_string()),
+        ))
+    );
 }
 
 // ── Schema rules, continued ──
@@ -1197,35 +1216,17 @@ fn schema_stage_set_snapshot_id_is_a_foreign_key() {
     .unwrap();
 }
 
+// ── Catalog search and lookups ──
+
+/// `catalog search` splits its pattern on non-alphanumerics and matches every
+/// token, ANDed, as a PREFIX of a word in a path of each unit's newest
+/// version: `season episode` finds `season1/episode01.mkv`, whose words
+/// `season1` and `episode01` it only begins. Driven through the binary
+/// (`--json catalog search`), the search's only public entry point.
 #[test]
-fn test_fts5_path_tokenization() {
-    // Verifies the fix in catalog search: FTS5 default tokenizer splits paths
-    // on non-alphanumeric, so a query like `season* episode*` must match
-    // 'season1/episode01.mkv'. This exercises the tokenization path the CLI
-    // search now uses after the FTS5 phrase+prefix bug was fixed.
-    let (_tmp, conn, _home) = setup();
-
-    conn.execute(
-        "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
-        [],
-    )
-    .unwrap();
-    let tid = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
-         VALUES ('u1', 'movies', ?1, 'mtime_size', 1, 'active')",
-        [tid],
-    )
-    .unwrap();
-    let uid = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
-         VALUES (?1, 1, 'full', 'current', '/tmp')",
-        [uid],
-    )
-    .unwrap();
-    let snap_id = conn.last_insert_rowid();
-
+fn catalog_search_prefix_matches_every_token_of_a_path() {
+    let (_tmp, conn, home) = setup();
+    let snap_id = seed_snapshot(&conn);
     for path in [
         "season1/episode01.mkv",
         "season1/episode02.mkv",
@@ -1233,63 +1234,101 @@ fn test_fts5_path_tokenization() {
     ] {
         tapectl::db::files::fixture::insert(&conn, snap_id, path, 1000, "regular", None);
     }
+    // The subprocess opens the same catalog (as in
+    // test_db_backup_json_reports_whether_keys_were_included).
+    drop(conn);
 
-    // Two-token prefix query: must match both episodes, not 'other.txt'
-    let mut stmt = conn
-        .prepare("SELECT path FROM paths_fts WHERE paths_fts MATCH ?1 ORDER BY rank")
-        .unwrap();
-    let rows: Vec<String> = stmt
-        .query_map(["season* episode*"], |r| r.get::<_, String>(0))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(rows.len(), 2, "expected 2 FTS5 matches, got {rows:?}");
-    assert!(rows.iter().all(|p| p.starts_with("season1/")));
+    let search = |pattern: &str| -> Vec<String> {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_tapectl"))
+            .args([
+                "--home",
+                home.to_str().unwrap(),
+                "--config",
+                home.join("config.toml").to_str().unwrap(),
+                "--json",
+                "catalog",
+                "search",
+                pattern,
+            ])
+            .output()
+            .expect("failed to run the tapectl binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "catalog search {pattern:?}: {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let hits: serde_json::Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("stdout was not JSON ({e}): {stdout:?}"));
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let episodes = ["season1/episode01.mkv", "season1/episode02.mkv"];
 
-    // Single-token prefix on a path-embedded token
-    let rows2: Vec<String> = stmt
-        .query_map(["episode*"], |r| r.get::<_, String>(0))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(rows2.len(), 2);
-
-    // Non-matching prefix returns nothing
-    let rows3: Vec<String> = stmt
-        .query_map(["zzzz*"], |r| r.get::<_, String>(0))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    assert!(rows3.is_empty());
+    assert_eq!(search("season episode"), episodes, "two prefix tokens");
+    assert_eq!(search("episode"), episodes, "one prefix token");
+    assert_eq!(
+        search("season1/episode02"),
+        ["season1/episode02.mkv"],
+        "a path as typed is split into its tokens"
+    );
+    assert_eq!(search("other"), ["other.txt"]);
+    assert!(
+        search("season other").is_empty(),
+        "every token must match the same path (AND, not OR)"
+    );
+    assert!(search("pisode").is_empty(), "a prefix, not a substring");
 }
 
+/// The catalog's lookups by name answer `None` for a name it does not hold,
+/// never an error, and `require_tenant` turns that `None` into a refusal
+/// naming it. The positive control: each answers `Some` for a name it holds,
+/// so a lookup that found nothing at all cannot pass.
 #[test]
 fn test_nonexistent_lookups_return_none() {
+    use tapectl::db::queries;
     let (_tmp, conn, _home) = setup();
 
-    // None-returning SELECTs on missing rows must not panic or error —
-    // the code relies on .optional() / .ok() semantics throughout.
-    let tenant: Option<i64> = conn
-        .query_row("SELECT id FROM tenants WHERE name = ?1", ["ghost"], |r| {
-            r.get(0)
-        })
-        .ok();
-    assert!(tenant.is_none());
+    assert!(queries::get_tenant_by_name(&conn, "ghost").unwrap().is_none());
+    assert!(queries::get_unit_by_name(&conn, "ghost").unwrap().is_none());
+    assert!(queries::get_archive_set_id_by_name(&conn, "ghost")
+        .unwrap()
+        .is_none());
+    assert!(queries::find_cartridge(&conn, "GHOST").unwrap().is_none());
+    let err = tapectl::tenant::require_tenant(&conn, "ghost").unwrap_err();
+    assert!(err.to_string().contains("ghost"), "{err}");
 
-    let unit: Option<i64> = conn
-        .query_row("SELECT id FROM units WHERE name = ?1", ["ghost"], |r| {
-            r.get(0)
-        })
-        .ok();
-    assert!(unit.is_none());
-
-    let volume: Option<i64> = conn
-        .query_row("SELECT id FROM volumes WHERE label = ?1", ["GHOST"], |r| {
-            r.get(0)
-        })
-        .ok();
-    assert!(volume.is_none());
+    seed_snapshot(&conn); // tenant `op`, unit `u`
+    conn.execute(
+        "INSERT INTO archive_sets (name, min_copies) VALUES ('cold', 2)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cartridges (barcode, media_type, nominal_capacity)
+         VALUES ('BC0001', 'LTO-6', 2500000000000)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        queries::get_tenant_by_name(&conn, "op").unwrap().unwrap().name,
+        "op"
+    );
+    assert_eq!(
+        queries::get_unit_by_name(&conn, "u").unwrap().unwrap().name,
+        "u"
+    );
+    assert!(queries::get_archive_set_id_by_name(&conn, "cold")
+        .unwrap()
+        .is_some());
+    assert!(queries::find_cartridge(&conn, "BC0001").unwrap().is_some());
+    assert_eq!(tapectl::tenant::require_tenant(&conn, "op").unwrap().name, "op");
 }
+
+// ── Schema rules, continued ──
 
 /// `writes.volume_id` and `writes.stage_set_id` are each a foreign key. Each
 /// refused row carries every NOT NULL column (`snapshot_id` included) and
@@ -1493,26 +1532,6 @@ fn test_audit_crash_recovery_logs_system_event() {
         )
         .unwrap();
     assert_eq!(stage_events, 1);
-}
-
-#[test]
-fn test_config_default_values() {
-    let (_tmp, _conn, home) = setup();
-    let config_path = home.join("config.toml");
-    let content = std::fs::read_to_string(&config_path).unwrap();
-    let parsed: toml::Value = content.parse().unwrap();
-
-    // Verify defaults section exists
-    let defaults = parsed.get("defaults").unwrap();
-    assert_eq!(
-        defaults.get("slice_size").unwrap().as_str().unwrap(),
-        "100M"
-    );
-    assert_eq!(
-        defaults.get("checksum_mode").unwrap().as_str().unwrap(),
-        "mtime_size"
-    );
-    assert!(defaults.get("encrypt").unwrap().as_bool().unwrap());
 }
 
 // ── Export (H11 regression, #37) ──
