@@ -144,12 +144,17 @@ impl RewriteSteps for MemSteps<'_> {
             |r| r.get(0),
         )?;
         let tx = c.unchecked_transaction()?;
+        let source = volume_id(c, &self.source);
+        let source_status: String = tx.query_row(
+            "SELECT status FROM volumes WHERE id = ?1",
+            params![source],
+            |r| r.get(0),
+        )?;
         crate::destructive::record_cartridge_erased(
             &tx,
-            cartridge,
-            &self.barcode(),
-            "pending_erase",
-            &[volume_id(c, &self.source)],
+            crate::destructive::ErasedBy::TheErase,
+            (cartridge, &self.barcode(), "pending_erase"),
+            &[(source, source_status.as_str())],
             "available",
             None,
         )?;

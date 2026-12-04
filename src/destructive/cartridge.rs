@@ -7,7 +7,10 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::commit::{before_the_commit, refuse_if_the_floor_moved, Commit, Tier};
+use super::commit::{
+    before_the_commit, refuse_if_the_floor_moved, restate_status, Commit, IfTheRowChanged,
+    StatusTable, Tier,
+};
 use super::impacts::{below_policy_facts, refuse_last_eligible_copy, retire_impacts, RetireImpact};
 use crate::config::Config;
 use crate::db::events;
@@ -98,37 +101,73 @@ pub(crate) fn free_cartridge_if_last_live(
     Ok(Some(barcode))
 }
 
+/// Who records an erase ([`record_cartridge_erased`]), and so what a row
+/// changed since it was read means there (ADR-0012 item 331).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ErasedBy<'a> {
+    /// `cartridge mark-erased`, the operator's statement: a row changed
+    /// since the question was answered refuses (exit 2), nothing written.
+    /// `act` is what the refusal calls the act.
+    TheOperator { act: &'a str },
+    /// `cartridge erase`'s record step, after the physical erase, which
+    /// cannot be undone: a row changed since it was read is an `Err` the
+    /// erase reports as a warning that the catalog was not updated
+    /// ([`IfTheRowChanged::WarnAfterTheErase`]), never a reversal of the
+    /// erase and never exit 2 for it.
+    TheErase,
+}
+
 /// The catalog half of "the bytes on this cartridge are gone", shared by
 /// `cartridge mark-erased` (the operator's statement) and `cartridge erase`
 /// (tapectl's own, after it erased the tape and read it back blank; ADR-0012
 /// 2026-10-12 item 51). The caller holds the transaction and has already
 /// passed every refusal; this only writes:
 ///
-/// - the cartridge to `new_status` — `available`, or, for `cartridge erase`
-///   on a `retired_permanent` cartridge (erased before it leaves the
-///   operator's hands), its own status unchanged: erasing a medium declared
-///   unfit does not make it fit (ADR-0011);
+/// - the cartridge, `(id, barcode, the status read)`, to `new_status` —
+///   `available`, or, for `cartridge erase` on a `retired_permanent`
+///   cartridge (erased before it leaves the operator's hands), its own
+///   status unchanged: erasing a medium declared unfit does not make it fit
+///   (ADR-0011);
 /// - every open mount on it closed;
-/// - each of `erased_volume_ids` to `erased`, with an `erased` event on the
-///   volume naming its label and the status it had (#606 R-2), as `cartridge
-///   retire` and `cartridge erase`'s unknown-cartridge branch record theirs;
-///   a volume already `erased` is not logged again;
+/// - each of `erased_volumes`, `(id, the status read)`, to `erased`, with
+///   an `erased` event on the volume naming its label and the status it had
+///   (#606 R-2), as `cartridge retire` and `cartridge erase`'s
+///   unknown-cartridge branch record theirs; a volume already `erased` is
+///   not logged again;
 /// - one `erased` event on the cartridge, `details` carrying what the
 ///   caller knows about the act (`cartridge erase`: the mode, the contact,
 ///   what File 0 said). Each volume's row carries the same `details`, or,
 ///   with none (`cartridge mark-erased`), a line naming the cartridge.
+///
+/// Each status is written only over the status the caller read
+/// ([`restate_status`], ADR-0012 item 331); a row changed since is the
+/// `Err`, worded for `by`, before the caller commits anything.
 pub(crate) fn record_cartridge_erased(
     tx: &Connection,
-    cartridge_id: i64,
-    barcode: &str,
-    prior_status: &str,
-    erased_volume_ids: &[i64],
+    by: ErasedBy<'_>,
+    (cartridge_id, barcode, prior_status): (i64, &str, &str),
+    erased_volumes: &[(i64, &str)],
     new_status: &str,
     details: Option<&str>,
 ) -> Result<()> {
-    tx.execute(
-        "UPDATE cartridges SET status = ?2 WHERE id = ?1",
-        params![cartridge_id, new_status],
+    let (act, if_changed) = match by {
+        ErasedBy::TheOperator { act } => (act.to_string(), IfTheRowChanged::Refuse),
+        ErasedBy::TheErase => (
+            format!("record cartridge \"{barcode}\" erased"),
+            IfTheRowChanged::WarnAfterTheErase,
+        ),
+    };
+    restate_status(
+        tx,
+        &act,
+        (
+            StatusTable::Cartridges,
+            cartridge_id,
+            &format!("cartridge \"{barcode}\""),
+        ),
+        prior_status,
+        new_status,
+        if_changed,
     )?;
     tx.execute(
         "UPDATE cartridge_volumes SET unmounted_at = datetime('now')
@@ -141,18 +180,25 @@ pub(crate) fn record_cartridge_erased(
              volume's bytes are no longer on it"
         )
     });
-    for vol_id in erased_volume_ids {
-        // Read BEFORE the change, so the row records the real transition.
-        let (label, prior): (String, String) = tx.query_row(
-            "SELECT label, status FROM volumes WHERE id = ?1",
+    for (vol_id, prior) in erased_volumes {
+        let label: String = tx.query_row(
+            "SELECT label FROM volumes WHERE id = ?1",
             params![vol_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )?;
-        tx.execute(
-            "UPDATE volumes SET status = 'erased' WHERE id = ?1",
-            params![vol_id],
+        restate_status(
+            tx,
+            &act,
+            (
+                StatusTable::Volumes,
+                *vol_id,
+                &format!("volume \"{label}\""),
+            ),
+            prior,
+            "erased",
+            if_changed,
         )?;
-        if prior != "erased" {
+        if *prior != "erased" {
             events::log_event(
                 tx,
                 "volume",
@@ -160,7 +206,7 @@ pub(crate) fn record_cartridge_erased(
                 Some(&label),
                 "erased",
                 Some("status"),
-                Some(&prior),
+                Some(prior),
                 Some("erased"),
                 Some(&volume_details),
                 None,
@@ -359,9 +405,18 @@ pub(crate) fn apply_retire(
         drop(tx);
         return Ok(Commit::FloorMoved(e));
     }
-    tx.execute(
-        "UPDATE cartridges SET status = 'retired_permanent' WHERE id = ?1",
-        params![id],
+    // Item 331: each status written only over the status the plan read.
+    restate_status(
+        &tx,
+        action,
+        (
+            StatusTable::Cartridges,
+            id,
+            &format!("cartridge \"{barcode}\""),
+        ),
+        status,
+        "retired_permanent",
+        IfTheRowChanged::Refuse,
     )?;
     if let Some(reason) = reason {
         // Append, never overwrite: the note is a maintenance log, and the
@@ -396,9 +451,17 @@ pub(crate) fn apply_retire(
         None,
     )?;
     for (vol_id, label, prior) in mounted {
-        tx.execute(
-            "UPDATE volumes SET status = 'retired' WHERE id = ?1",
-            params![vol_id],
+        restate_status(
+            &tx,
+            action,
+            (
+                StatusTable::Volumes,
+                *vol_id,
+                &format!("volume \"{label}\""),
+            ),
+            prior,
+            "retired",
+            IfTheRowChanged::Refuse,
         )?;
         events::log_event(
             &tx,
@@ -429,8 +492,8 @@ pub(crate) struct MarkErased {
     barcode: String,
     /// The cartridge's status before the erase is recorded.
     pub(crate) status: String,
-    /// `(id, label)` of each volume mounted on it.
-    mounted_volumes: Vec<(i64, String)>,
+    /// `(id, label, status)` of each volume mounted on it.
+    mounted_volumes: Vec<(i64, String, String)>,
     pub(crate) volume_labels: Vec<String>,
     /// One impact per unit across every volume, the worst reading kept.
     pub(crate) merged: Vec<RetireImpact>,
@@ -482,14 +545,16 @@ pub(crate) fn plan_mark_erased(
     // 'erased' regardless of which path (pending_erase, or an override)
     // got us here.
     let mut stmt = conn.prepare(
-        "SELECT v.id, v.label FROM cartridge_volumes cv
+        "SELECT v.id, v.label, v.status FROM cartridge_volumes cv
          JOIN volumes v ON v.id = cv.volume_id
          WHERE cv.cartridge_id = ?1 AND cv.unmounted_at IS NULL",
     )?;
-    let mounted_volumes: Vec<(i64, String)> = stmt
-        .query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?
+    let mounted_volumes: Vec<(i64, String, String)> = stmt
+        .query_map(params![id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let volume_labels: Vec<String> = mounted_volumes.iter().map(|(_, l)| l.clone()).collect();
+    let volume_labels: Vec<String> = mounted_volumes.iter().map(|(_, l, _)| l.clone()).collect();
 
     // Issue #461: as `cartridge retire` — the volumes this records erased are
     // guarded against a live session, which would seal one of them after.
@@ -498,7 +563,7 @@ pub(crate) fn plan_mark_erased(
     } else {
         mounted_volumes
             .iter()
-            .map(|(vol_id, vol_label)| {
+            .map(|(vol_id, vol_label, _)| {
                 crate::staging::lock::acquire_volume_to_change(
                     conn,
                     *vol_id,
@@ -517,7 +582,7 @@ pub(crate) fn plan_mark_erased(
     // exactly as `cartridge_retire` does.
     let mut per_volume: Vec<(String, Vec<RetireImpact>)> = Vec::new();
     let mut merged: Vec<RetireImpact> = Vec::new();
-    for (vol_id, vol_label) in &mounted_volumes {
+    for (vol_id, vol_label, _) in &mounted_volumes {
         let impacts = retire_impacts(conn, *vol_id)?;
         per_volume.push((vol_label.clone(), impacts.clone()));
         for impact in impacts {
@@ -596,14 +661,25 @@ pub(crate) fn apply_mark_erased(conn: &Connection, erase: &MarkErased) -> Result
     let tx = crate::db::busy::immediate_tx(conn)?;
     let giving_up: Vec<(i64, &str)> = mounted_volumes
         .iter()
-        .map(|(vol_id, label)| (*vol_id, label.as_str()))
+        .map(|(vol_id, label, _)| (*vol_id, label.as_str()))
         .collect();
     if let Err(e) = refuse_if_the_floor_moved(&tx, action, &giving_up) {
         drop(tx);
         return Ok(Commit::FloorMoved(e));
     }
-    let volume_ids: Vec<i64> = mounted_volumes.iter().map(|(v, _)| *v).collect();
-    record_cartridge_erased(&tx, id, barcode, status, &volume_ids, "available", None)?;
+    // Item 331: each status written only over the status the plan read.
+    let erased: Vec<(i64, &str)> = mounted_volumes
+        .iter()
+        .map(|(vol_id, _, status)| (*vol_id, status.as_str()))
+        .collect();
+    record_cartridge_erased(
+        &tx,
+        ErasedBy::TheOperator { act: action },
+        (id, barcode, status),
+        &erased,
+        "available",
+        None,
+    )?;
     tx.commit()?;
     Ok(Commit::Done(()))
 }
@@ -728,10 +804,21 @@ pub(crate) fn apply_unretire(conn: &Connection, unretire: &CartridgeUnretire) ->
         &unretire.restored_cartridge_status,
         &unretire.restorable,
     );
+    let act = format!("unretire cartridge \"{barcode}\"");
+    before_the_commit();
     let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE cartridges SET status = ?1 WHERE id = ?2",
-        params![restored_cartridge_status, id],
+    // Item 331: each status written only over the status the plan read.
+    restate_status(
+        &tx,
+        &act,
+        (
+            StatusTable::Cartridges,
+            id,
+            &format!("cartridge \"{barcode}\""),
+        ),
+        status,
+        restored_cartridge_status,
+        IfTheRowChanged::Refuse,
     )?;
     events::log_field_change(
         &tx,
@@ -746,9 +833,18 @@ pub(crate) fn apply_unretire(conn: &Connection, unretire: &CartridgeUnretire) ->
     )?;
     for (vol_id, label, plan) in restorable {
         if let Some(prior_status) = &plan.restore_status {
-            tx.execute(
-                "UPDATE volumes SET status = ?1 WHERE id = ?2",
-                params![prior_status, vol_id],
+            // The plan takes only volumes it read as `retired`.
+            restate_status(
+                &tx,
+                &act,
+                (
+                    StatusTable::Volumes,
+                    *vol_id,
+                    &format!("volume \"{label}\""),
+                ),
+                "retired",
+                prior_status,
+                IfTheRowChanged::Refuse,
             )?;
             events::log_field_change(
                 &tx,

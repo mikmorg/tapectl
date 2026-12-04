@@ -12,8 +12,8 @@
 
 use rusqlite::{params, Connection, Transaction};
 
+use super::commit::{before_the_commit, restate_status, IfTheRowChanged, StatusTable};
 use crate::db::{events, queries};
-use crate::destructive::before_the_commit;
 use crate::error::{Result, TapectlError};
 
 /// The volumes holding an `interrupted` write of `snap_id` (issue #176 step
@@ -464,11 +464,23 @@ pub(crate) fn apply_purge(conn: &Connection, purge: &SnapshotPurge) -> Result<()
         purge.snap_id,
     );
     // Delete the file list atomically — keep the snapshot row as 'purged'
+    before_the_commit();
     let tx = conn.unchecked_transaction()?;
     crate::db::files::delete_version(&tx, snap_id)?;
-    tx.execute(
-        "UPDATE snapshots SET status = 'purged' WHERE id = ?1",
-        params![snap_id],
+    // Item 331: the status written only over the status the plan read (it
+    // refused any other than `reclaimable`); a row changed since drops the
+    // transaction, the file list with it.
+    restate_status(
+        &tx,
+        &format!("purge snapshot {unit_name} v{version}"),
+        (
+            StatusTable::Snapshots,
+            snap_id,
+            &format!("snapshot {unit_name}/v{version}"),
+        ),
+        "reclaimable",
+        "purged",
+        IfTheRowChanged::Refuse,
     )?;
 
     events::log_field_change(
@@ -549,10 +561,20 @@ pub(crate) fn apply_mark_reclaimable(conn: &Connection, reclaim: &MarkReclaimabl
         &reclaim.status,
     );
     // A-4 (#613): the change and its audit row in one transaction.
+    before_the_commit();
     let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE snapshots SET status = 'reclaimable' WHERE id = ?1",
-        params![snap_id],
+    // Item 331: the status written only over the status the plan read.
+    restate_status(
+        &tx,
+        &format!("mark snapshot {unit_name} v{version} reclaimable"),
+        (
+            StatusTable::Snapshots,
+            snap_id,
+            &format!("snapshot {unit_name}/v{version}"),
+        ),
+        status,
+        "reclaimable",
+        IfTheRowChanged::Refuse,
     )?;
     events::log_field_change(
         &tx,

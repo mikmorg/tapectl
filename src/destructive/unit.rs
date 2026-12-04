@@ -10,7 +10,9 @@
 
 use rusqlite::{params, Connection};
 
-use super::commit::{before_the_commit, the_floor_moved, Commit};
+use super::commit::{
+    before_the_commit, restate_status, the_floor_moved, Commit, IfTheRowChanged, StatusTable,
+};
 
 use crate::config::Config;
 use crate::db::models::Unit;
@@ -456,9 +458,19 @@ pub(crate) fn apply_mark_tape_only(conn: &Connection, change: &TapeOnly) -> Resu
             &floor,
         )));
     }
-    tx.execute(
-        "UPDATE units SET status = 'tape_only' WHERE id = ?1",
-        params![unit.id],
+    // Item 331, "Restate every write": the status written only over the
+    // status the plan read.
+    restate_status(
+        &tx,
+        &change.action(),
+        (
+            StatusTable::Units,
+            unit.id,
+            &format!("unit \"{unit_name}\""),
+        ),
+        &unit.status,
+        "tape_only",
+        IfTheRowChanged::Refuse,
     )?;
     events::log_field_change(
         &tx,

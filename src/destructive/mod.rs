@@ -27,10 +27,12 @@ pub(crate) mod snapshot;
 pub(crate) mod unit;
 pub(crate) mod volume;
 
-pub(crate) use cartridge::{free_cartridge_if_last_live, record_cartridge_erased};
+pub(crate) use cartridge::{free_cartridge_if_last_live, record_cartridge_erased, ErasedBy};
 #[cfg(test)]
 pub(crate) use commit::BEFORE_THE_COMMIT;
-pub(crate) use commit::{before_the_commit, Commit, Tier};
+pub(crate) use commit::{
+    before_the_commit, restate_status, Commit, IfTheRowChanged, StatusTable, Tier,
+};
 #[cfg(test)]
 pub(crate) use impacts::refuse_last_eligible_copy;
 pub(crate) use impacts::{below_policy_facts, retire_impacts, RetireImpact};

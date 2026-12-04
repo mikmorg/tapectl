@@ -30932,9 +30932,10 @@ mod tests {
             let tx = conn.unchecked_transaction().unwrap();
             crate::destructive::record_cartridge_erased(
                 &tx,
-                cid,
-                "C1",
-                "pending_erase",
+                crate::destructive::ErasedBy::TheOperator {
+                    act: "mark cartridge \"C1\" erased",
+                },
+                (cid, "C1", "pending_erase"),
                 &[],
                 "available",
                 None,

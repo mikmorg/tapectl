@@ -2890,12 +2890,16 @@ mod tests {
                 ));
             }
             let tx = self.w.conn.unchecked_transaction().unwrap();
+            let source_status: String = tx.query_row(
+                "SELECT status FROM volumes WHERE id = ?1",
+                params![self.source_id],
+                |r| r.get(0),
+            )?;
             crate::destructive::record_cartridge_erased(
                 &tx,
-                self.cartridge_id,
-                "CART-1",
-                "pending_erase",
-                &[self.source_id],
+                crate::destructive::ErasedBy::TheErase,
+                (self.cartridge_id, "CART-1", "pending_erase"),
+                &[(self.source_id, source_status.as_str())],
                 "available",
                 None,
             )?;
@@ -3745,6 +3749,72 @@ mod tests {
         assert_eq!(
             outcome, "abandoned",
             "the record is closed: nothing to resume"
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &s.w.conn,
+                "SELECT COUNT(*) FROM events WHERE entity_type = 'volume'
+                  AND entity_label = 'SRC' AND action = 'retired'"
+            ),
+            0
+        );
+    }
+
+    /// ADR-0012 item 331: the rewrite's retirement writes the source's
+    /// status only over the status the preflight read (`sealed`, through
+    /// `coverage::eligible`). During the read another command takes the
+    /// source out of `sealed` (here back to `active`) without giving any
+    /// copy up, so the floor read again passes: the restated write matches
+    /// nothing and the rewrite refuses, exit 2, staging put back, the source
+    /// neither retired nor erased.
+    #[test]
+    fn a_source_whose_status_changed_during_the_read_is_not_retired() {
+        let s = scene(1);
+        copy_elsewhere(&s, &s.keepsake, &[1, 2], true, "OTHER-A");
+        copy_elsewhere(&s, &s.docs, &[3], true, "OTHER-B");
+        let set_before = set_status(&s.w.conn, s.keepsake.stage_set_id);
+        let fake = Fake::new(&s);
+        *fake.during_read.borrow_mut() = Some(Box::new(|c: &Connection| {
+            c.execute(
+                "UPDATE volumes SET status = 'active' WHERE label = 'SRC'",
+                [],
+            )
+            .unwrap();
+        }));
+        let mut o = opts("SRC", "NEW");
+        o.assume_yes = true;
+        let err = rewrite(&s.w.conn, &s.w.config, &fake, &o)
+            .expect_err("the source is no longer sealed: the retirement matches nothing");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("volume \"SRC\" is no longer sealed")
+                && msg.contains("Nothing destructive was done"),
+            "{msg}"
+        );
+        assert_eq!(
+            crate::error::ErrorContract::Ordinary.exit_code(&anyhow::Error::from(err)),
+            2
+        );
+        assert_eq!(volume_status(&s.w.conn, "SRC"), "active", "the race ran");
+        assert_eq!(fake.calls(), ["read"], "no erase, no init, no write");
+        let cartridge: String =
+            s.w.conn
+                .query_row(
+                    "SELECT status FROM cartridges WHERE id = ?1",
+                    params![s.cart],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert_eq!(cartridge, "in_use");
+        let outcome: String = scalar(&s.w.conn, "SELECT outcome FROM pending_rewrites");
+        assert_eq!(
+            outcome, "abandoned",
+            "the record is closed: nothing to resume"
+        );
+        assert_eq!(
+            set_status(&s.w.conn, s.keepsake.stage_set_id),
+            set_before,
+            "staging is put back as it was"
         );
         assert_eq!(
             scalar::<i64>(

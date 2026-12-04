@@ -1404,12 +1404,20 @@ fn record(
     details: &str,
     recorded: &mut Recorded,
 ) -> Result<Option<i64>> {
+    // ADR-0012 item 331: every status below is written only over the status
+    // the cross-check read before the erase (`crate::destructive::
+    // restate_status`). A row another command changed since is an `Err`
+    // that drops this transaction, nothing in it written, and the caller
+    // reports it as a warning that the catalog was not updated, as any
+    // record that did not finish: the erase stands
+    // (`ErasedBy::TheErase`, `IfTheRowChanged::WarnAfterTheErase`).
+    crate::destructive::before_the_commit();
     let tx = conn.unchecked_transaction()?;
-    let volume_ids: Vec<i64> = checked
+    let erased_volumes: Vec<(i64, &str)> = checked
         .volumes
         .iter()
         .filter(|v| v.status != "erased")
-        .map(|v| v.id)
+        .map(|v| (v.id, v.status.as_str()))
         .collect();
     recorded.volumes_erased = checked
         .volumes
@@ -1447,10 +1455,9 @@ fn record(
             };
             crate::destructive::record_cartridge_erased(
                 &tx,
-                id,
-                &barcode,
-                &prior,
-                &volume_ids,
+                crate::destructive::ErasedBy::TheErase,
+                (id, &barcode, &prior),
+                &erased_volumes,
                 &new_status,
                 Some(details),
             )?;
@@ -1459,15 +1466,23 @@ fn record(
             Some(id)
         }
         None => {
-            for (vid, label) in checked
+            for (vid, label, read) in checked
                 .volumes
                 .iter()
                 .filter(|v| v.status != "erased")
-                .map(|v| (v.id, v.label.as_str()))
+                .map(|v| (v.id, v.label.as_str(), v.status.as_str()))
             {
-                tx.execute(
-                    "UPDATE volumes SET status = 'erased' WHERE id = ?1",
-                    params![vid],
+                crate::destructive::restate_status(
+                    &tx,
+                    &format!("record volume \"{label}\" erased"),
+                    (
+                        crate::destructive::StatusTable::Volumes,
+                        vid,
+                        &format!("volume \"{label}\""),
+                    ),
+                    read,
+                    "erased",
+                    crate::destructive::IfTheRowChanged::WarnAfterTheErase,
                 )?;
                 crate::db::events::log_event(
                     &tx,
@@ -2010,6 +2025,86 @@ mod tests {
             0
         );
         assert_eq!(contact(&conn).2, Some(c));
+    }
+
+    /// ADR-0012 item 331: the record step writes each status only over the
+    /// status the cross-check read before the erase. A row another command
+    /// changed in the meantime is not a reversal of the erase, which cannot
+    /// be undone, and not exit 2: the erase stands, reported done, with a
+    /// warning that the catalog was not updated, and nothing of the record
+    /// is written. Here the cartridge was put back in use between the
+    /// identification and the record (as `volume unretire` does); the
+    /// volume's own row changed is the second case.
+    #[test]
+    fn a_row_changed_before_the_record_is_a_warning_and_the_erase_stands() {
+        for (race, cartridge_after, volume_after, row) in [
+            (
+                "UPDATE cartridges SET status = 'in_use' WHERE barcode = 'L6-0001'",
+                "in_use",
+                "retired",
+                "cartridge \"L6-0001\" (the cartridges row",
+            ),
+            (
+                "UPDATE volumes SET status = 'sealed' WHERE label = 'L6-0001'",
+                "pending_erase",
+                "sealed",
+                "volume \"L6-0001\" (the volumes row",
+            ),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let db_file = tmp.path().join("tapectl.db");
+            let conn = crate::db::open(&db_file).unwrap();
+            let c = add_cartridge(&conn, "L6-0001", SERIAL, "pending_erase");
+            let v = add_volume(&conn, "L6-0001", UUID, "retired");
+            mount(&conn, c, v);
+            let events_before = count(&conn, "SELECT COUNT(*) FROM events");
+            crate::destructive::BEFORE_THE_COMMIT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let other = crate::db::open(&db_file).unwrap();
+                    assert_eq!(other.execute(race, []).unwrap(), 1, "the race ran");
+                }));
+            });
+            let fake = sealed_tape("L6-0001");
+            let run = run(
+                &conn,
+                &fake,
+                opts(EraseMode::Short, Some("L6-0001"), false),
+                &[Some(SERIAL)],
+            );
+            crate::destructive::BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+            let report = run.expect("the erase stands: exit 0, never 2");
+            assert_eq!(report.outcome, EraseOutcome::Erased);
+            assert_eq!(writes(&fake), vec![Op::Write(0)], "the tape was erased");
+            assert_eq!(report.medium_after, Some(MediumKind::Empty));
+            assert!(report.recorded.is_none(), "nothing recorded");
+            assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+            let warning = &report.warnings[0];
+            assert!(
+                warning.starts_with(
+                    "warning: the tape is erased and verified, but recording it in the catalog \
+                     did not finish: cannot record cartridge \"L6-0001\" erased: the row \
+                     changed since the question was answered."
+                ) && warning.contains(row)
+                    && warning.contains("Nothing was changed in the catalog.")
+                    && warning.contains("tapectl cartridge erase --device"),
+                "{warning}"
+            );
+            assert_eq!(status_of(&conn, "cartridges", c), cartridge_after);
+            assert_eq!(status_of(&conn, "volumes", v), volume_after);
+            assert_eq!(
+                count(
+                    &conn,
+                    "SELECT COUNT(*) FROM cartridge_volumes WHERE unmounted_at IS NULL"
+                ),
+                1,
+                "the mount stays open"
+            );
+            assert_eq!(
+                count(&conn, "SELECT COUNT(*) FROM events"),
+                events_before,
+                "no erased event"
+            );
+        }
     }
 
     /// #606 R-2: erasing a KNOWN cartridge records, for each volume it held,

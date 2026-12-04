@@ -6,7 +6,10 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::cartridge::free_cartridge_if_last_live;
-use super::commit::{before_the_commit, refuse_if_the_floor_moved, Commit, Tier};
+use super::commit::{
+    before_the_commit, refuse_if_the_floor_moved, restate_status, Commit, IfTheRowChanged,
+    StatusTable, Tier,
+};
 use super::impacts::{below_policy_facts, refuse_last_eligible_copy, retire_impacts, RetireImpact};
 use crate::config::Config;
 use crate::db::events;
@@ -126,9 +129,14 @@ pub(crate) fn apply_retire(conn: &Connection, retire: &Retire) -> Result<Commit<
         drop(tx);
         return Ok(Commit::FloorMoved(e));
     }
-    tx.execute(
-        "UPDATE volumes SET status = 'retired' WHERE id = ?1",
-        params![vol_id],
+    // Item 331: the status written only over the status the plan read.
+    restate_status(
+        &tx,
+        action,
+        (StatusTable::Volumes, vol_id, &format!("volume \"{label}\"")),
+        status,
+        "retired",
+        IfTheRowChanged::Refuse,
     )?;
     events::log_field_change(
         &tx,
@@ -193,22 +201,25 @@ pub(crate) fn plan_unretire(conn: &Connection, label: &str, dry_run: bool) -> Re
 
 /// Commit `volume unretire`: one IMMEDIATE transaction that reads the plan
 /// again inside it ([`plan_volume_return`]) and whose UPDATEs restate the
-/// statuses they change from, each with its own audit row. Returns the plan
+/// statuses they change from ([`restate_status`], ADR-0012 item 331), each
+/// with its own audit row. Returns the plan
 /// read inside the transaction, which is what the CLI reports.
 pub(crate) fn apply_unretire(conn: &Connection, unretire: &Unretire) -> Result<VolumeReturn> {
     let (vol_id, label) = (unretire.vol_id, unretire.label.as_str());
+    let act = format!("unretire volume \"{label}\"");
+    before_the_commit();
     let tx = crate::db::busy::immediate_tx(conn)?;
     let plan = plan_volume_return(&tx, vol_id, label)?;
-    let changed = tx.execute(
-        "UPDATE volumes SET status = ?2 WHERE id = ?1 AND status = 'retired'",
-        params![vol_id, plan.status_before],
+    // Item 331: each status written only over the status read, the shared
+    // refusal when it matches nothing.
+    restate_status(
+        &tx,
+        &act,
+        (StatusTable::Volumes, vol_id, &format!("volume \"{label}\"")),
+        "retired",
+        &plan.status_before,
+        IfTheRowChanged::Refuse,
     )?;
-    if changed != 1 {
-        return Err(TapectlError::Other(format!(
-            "volume \"{label}\" changed while it was being returned to service. Nothing was \
-             changed."
-        )));
-    }
     events::log_field_change(
         &tx,
         "volume",
@@ -221,16 +232,18 @@ pub(crate) fn apply_unretire(conn: &Connection, unretire: &Unretire) -> Result<V
         None,
     )?;
     if let Some((cartridge_id, barcode)) = &plan.cartridge_back {
-        let changed = tx.execute(
-            "UPDATE cartridges SET status = 'in_use' WHERE id = ?1 AND status = 'pending_erase'",
-            params![cartridge_id],
+        restate_status(
+            &tx,
+            &act,
+            (
+                StatusTable::Cartridges,
+                *cartridge_id,
+                &format!("cartridge \"{barcode}\""),
+            ),
+            "pending_erase",
+            "in_use",
+            IfTheRowChanged::Refuse,
         )?;
-        if changed != 1 {
-            return Err(TapectlError::Other(format!(
-                "cartridge {barcode} changed while volume \"{label}\" was being returned to \
-                 service. Nothing was changed."
-            )));
-        }
         events::log_field_change(
             &tx,
             "cartridge",

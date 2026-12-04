@@ -1,6 +1,7 @@
 //! The floor read again at the commit (A-2 with LC-1, #613; ADR-0012 item
-//! 323), and the test hook between a destructive command's prompt and the
-//! transaction that commits it.
+//! 323), every write restating the status it read (item 331,
+//! [`restate_status`]), and the test hook between a destructive command's
+//! prompt and the transaction that commits it.
 
 use rusqlite::Connection;
 
@@ -97,4 +98,86 @@ pub(crate) fn the_floor_moved(act: &str, floor: &dyn std::fmt::Display) -> Tapec
          \n\
          {floor}"
     ))
+}
+
+/// A table whose `status` column an R3 command writes ([`restate_status`]).
+#[derive(Clone, Copy)]
+pub(crate) enum StatusTable {
+    Volumes,
+    Cartridges,
+    Units,
+    Snapshots,
+}
+
+impl StatusTable {
+    fn name(self) -> &'static str {
+        match self {
+            StatusTable::Volumes => "volumes",
+            StatusTable::Cartridges => "cartridges",
+            StatusTable::Units => "units",
+            StatusTable::Snapshots => "snapshots",
+        }
+    }
+}
+
+/// What a write that restates the status it read ([`restate_status`]) says
+/// when the row changed (ADR-0012 item 331).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum IfTheRowChanged {
+    /// The command refuses: the error is its own (exit 2), ending "Nothing
+    /// was changed.", and the caller's transaction is dropped with nothing
+    /// in it written.
+    Refuse,
+    /// `cartridge erase`'s record step, after a physical erase that cannot
+    /// be undone: the transaction is dropped as for
+    /// [`IfTheRowChanged::Refuse`], and the caller reports the error as a
+    /// warning that the catalog was not updated, the erase standing
+    /// (`volume::erase`, ADR-0012 2026-10-07 item 33): never a reversal of
+    /// the erase, never exit 2. The words stop at what changed; the
+    /// warning says the rest.
+    WarnAfterTheErase,
+}
+
+/// **Every R3 write restates the status it read** (ADR-0012 item 331,
+/// "Restate every write"): `UPDATE <table> SET status = <to> WHERE id =
+/// <id> AND status = <read>`, `read` being the status the command's
+/// question was answered on. When no row changed, another command changed
+/// the row since: the `Err` names the row (`named`, its table and id), the
+/// status read and the status found, inside the caller's transaction,
+/// which `?` drops, so nothing else in it commits.
+pub(crate) fn restate_status(
+    tx: &Connection,
+    act: &str,
+    (table, id, named): (StatusTable, i64, &str),
+    read: &str,
+    to: &str,
+    if_changed: IfTheRowChanged,
+) -> Result<()> {
+    let table = table.name();
+    let changed = tx.execute(
+        &format!("UPDATE {table} SET status = ?1 WHERE id = ?2 AND status = ?3"),
+        rusqlite::params![to, id, read],
+    )?;
+    if changed == 1 {
+        return Ok(());
+    }
+    let found: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
+        &format!("SELECT status FROM {table} WHERE id = ?1"),
+        rusqlite::params![id],
+        |r| r.get(0),
+    ))?;
+    let now = match found {
+        Some(found) => format!("is {found} now"),
+        None => "is no longer in the catalog".to_string(),
+    };
+    let tail = match if_changed {
+        IfTheRowChanged::Refuse => " Nothing was changed.",
+        IfTheRowChanged::WarnAfterTheErase => "",
+    };
+    Err(TapectlError::Other(format!(
+        "cannot {act}: the row changed since the question was answered. {named} (the \
+         {table} row, id {id}) was read as {read} and {now}: another command changed it in \
+         the meantime, and this change, written only over the status that was read, \
+         matched nothing.{tail}"
+    )))
 }

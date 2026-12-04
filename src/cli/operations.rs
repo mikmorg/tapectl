@@ -7680,7 +7680,7 @@ mod tests {
         /// each hold `unitA` v1's only stage set; `L6-A` is mounted on
         /// cartridge `BC-RET` (`in_use`). Returns (conn, db file, L6-A's id,
         /// OTHER-VOL's id, the cartridge's id, the TempDir guard).
-        fn world() -> (
+        pub(super) fn world() -> (
             Connection,
             std::path::PathBuf,
             i64,
@@ -7732,7 +7732,7 @@ mod tests {
             });
         }
 
-        fn status_of(conn: &Connection, table: &str, id: i64) -> String {
+        pub(super) fn status_of(conn: &Connection, table: &str, id: i64) -> String {
             conn.query_row(
                 &format!("SELECT status FROM {table} WHERE id = ?1"),
                 params![id],
@@ -7741,7 +7741,7 @@ mod tests {
             .unwrap()
         }
 
-        fn events_on(conn: &Connection, entity_type: &str, id: i64) -> i64 {
+        pub(super) fn events_on(conn: &Connection, entity_type: &str, id: i64) -> i64 {
             conn.query_row(
                 "SELECT COUNT(*) FROM events WHERE entity_type = ?1 AND entity_id = ?2",
                 params![entity_type, id],
@@ -8218,6 +8218,640 @@ mod tests {
                     )
                     .unwrap();
             }
+        }
+    }
+
+    /// ADR-0012 item 331, "Restate every write": each R3 write is `… WHERE
+    /// id = ? AND status = <the status read>`, and refuses, exit 2, when no
+    /// row changed, nothing written. Each race changes, on a second
+    /// connection between the question and the commit, the status of a row
+    /// the command writes, in a way the floor read again at the commit (item
+    /// 323) does not catch: the refusal is the row's, not the floor's.
+    mod every_write_restates_the_status_it_read {
+        use super::floor_read_again::{events_on, status_of, world};
+        use super::*;
+
+        /// Between the question and the commit: `sql` on a second
+        /// connection to the catalog file, which must change a row.
+        fn before_the_commit_run(db_file: &Path, sql: &'static str) {
+            let db_file = db_file.to_path_buf();
+            BEFORE_THE_COMMIT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let other = crate::db::open(&db_file).unwrap();
+                    let changed = other.execute(sql, []).unwrap();
+                    assert!(changed >= 1, "the race ran: {sql}");
+                }));
+            });
+        }
+
+        /// Between the question and the commit: `step` with a second
+        /// connection to the catalog file, as another terminal would run a
+        /// command.
+        fn before_the_commit_on_another_connection(
+            db_file: &Path,
+            step: impl FnOnce(&Connection) + 'static,
+        ) {
+            let db_file = db_file.to_path_buf();
+            BEFORE_THE_COMMIT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let other = crate::db::open(&db_file).unwrap();
+                    step(&other);
+                }));
+            });
+        }
+
+        fn take_the_hook() {
+            BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+        }
+
+        fn events(conn: &Connection) -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        fn events_by_action(conn: &Connection, action: &str) -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE action = ?1",
+                params![action],
+                |r| r.get(0),
+            )
+            .unwrap()
+        }
+
+        fn snapshot_status(conn: &Connection) -> String {
+            conn.query_row("SELECT status FROM snapshots", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        /// The refusal: the act, that the row changed since the question was
+        /// answered, the row and the two statuses, and that nothing was
+        /// changed; never the floor's words.
+        fn assert_the_row_changed(msg: &str, act: &str, row: &str, read: &str, found: &str) {
+            assert!(
+                msg.starts_with(&format!(
+                    "cannot {act}: the row changed since the question was answered. {row} (the "
+                )),
+                "{msg}"
+            );
+            assert!(
+                msg.contains(&format!("was read as {read} and is {found} now")),
+                "{msg}"
+            );
+            assert!(msg.ends_with("Nothing was changed."), "{msg}");
+            assert!(!msg.contains("LAST eligible copy"), "not the floor: {msg}");
+        }
+
+        /// The exit code `main` gives the refusal, under `--json` (its
+        /// document pinned where a test asks for it).
+        fn exit_code_of(argv: &[&str], err: TapectlError) -> i32 {
+            super::as_main_reports_it(argv, err).0
+        }
+
+        #[test]
+        fn volume_retire_refuses_when_its_volume_changed_before_the_commit() {
+            let (conn, db_file, a, other, cart, _tmp) = world();
+            before_the_commit_run(
+                &db_file,
+                "UPDATE volumes SET status = 'active' WHERE label = 'L6-A'",
+            );
+            let run = volume_retire(&conn, &Config::default(), "L6-A", true, false, false);
+            take_the_hook();
+            let err = run.expect_err("L6-A changed: the write matches nothing");
+            assert_the_row_changed(
+                &err.to_string(),
+                "retire volume \"L6-A\"",
+                "volume \"L6-A\"",
+                "sealed",
+                "active",
+            );
+            assert_eq!(status_of(&conn, "volumes", a), "active", "the race ran");
+            assert_eq!(status_of(&conn, "volumes", other), "sealed");
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+            assert_eq!(events_on(&conn, "volume", a), 0, "no audit row");
+            assert_eq!(events_on(&conn, "cartridge", cart), 0);
+            assert_eq!(
+                exit_code_of(&["tapectl", "--json", "volume", "retire", "L6-A"], err),
+                2
+            );
+        }
+
+        /// The new refusal's `--json` document: no payload of its own, so
+        /// `main`'s `{error, exit_code}`, the refusal its `error`, exit 2.
+        #[test]
+        fn volume_retire_refusal_under_json_is_pinned() {
+            let (conn, db_file, a, _, _, _tmp) = world();
+            before_the_commit_run(
+                &db_file,
+                "UPDATE volumes SET status = 'active' WHERE label = 'L6-A'",
+            );
+            let run = volume_retire(&conn, &Config::default(), "L6-A", true, false, true);
+            take_the_hook();
+            let err = run.expect_err("L6-A changed: the write matches nothing");
+            let reason = err.to_string();
+            let (code, payload, document) = super::as_main_reports_it(
+                &["tapectl", "--json", "--yes", "volume", "retire", "L6-A"],
+                err,
+            );
+            assert_eq!(code, crate::error::EXIT_ERROR);
+            assert_eq!(code, 2);
+            assert!(payload.is_none(), "{payload:?}");
+            assert_eq!(super::json_keys(&document), ["error", "exit_code"]);
+            assert_eq!(document["exit_code"], 2);
+            let said = document["error"].as_str().expect("the error is text");
+            assert!(said.contains(&reason), "{said}");
+            assert_eq!(status_of(&conn, "volumes", a), "active");
+            assert_eq!(events_on(&conn, "volume", a), 0);
+        }
+
+        #[test]
+        fn cartridge_retire_refuses_when_its_cartridge_or_a_volume_changed() {
+            // The cartridge's own row.
+            let (conn, db_file, a, _, cart, _tmp) = world();
+            before_the_commit_run(
+                &db_file,
+                "UPDATE cartridges SET status = 'pending_erase' WHERE barcode = 'BC-RET'",
+            );
+            let run = cartridge_retire(
+                &conn,
+                &Config::default(),
+                "BC-RET",
+                Some("worn"),
+                false,
+                true,
+                false,
+                false,
+            );
+            take_the_hook();
+            let err = run.expect_err("BC-RET changed: the write matches nothing");
+            assert_the_row_changed(
+                &err.to_string(),
+                "retire cartridge \"BC-RET\" permanently",
+                "cartridge \"BC-RET\"",
+                "in_use",
+                "pending_erase",
+            );
+            assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
+            assert_eq!(status_of(&conn, "volumes", a), "sealed");
+            assert_eq!(events(&conn), 0);
+            assert_eq!(
+                exit_code_of(&["tapectl", "--json", "cartridge", "retire", "BC-RET"], err),
+                2
+            );
+
+            // A volume's, written after the cartridge, its note and its
+            // event: all three rolled back with it.
+            let (conn, db_file, a, _, cart, _tmp) = world();
+            before_the_commit_run(
+                &db_file,
+                "UPDATE volumes SET status = 'active' WHERE label = 'L6-A'",
+            );
+            let run = cartridge_retire(
+                &conn,
+                &Config::default(),
+                "BC-RET",
+                Some("worn"),
+                false,
+                true,
+                false,
+                false,
+            );
+            take_the_hook();
+            let msg = run.expect_err("L6-A changed").to_string();
+            assert_the_row_changed(
+                &msg,
+                "retire cartridge \"BC-RET\" permanently",
+                "volume \"L6-A\"",
+                "sealed",
+                "active",
+            );
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+            assert_eq!(status_of(&conn, "volumes", a), "active", "the race ran");
+            let notes: Option<String> = conn
+                .query_row("SELECT notes FROM cartridges WHERE id = ?1", [cart], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(notes, None, "the note is rolled back");
+            assert_eq!(events(&conn), 0, "the cartridge's event is rolled back");
+        }
+
+        #[test]
+        fn cartridge_mark_erased_refuses_when_its_cartridge_or_a_volume_changed() {
+            let open_mounts = |conn: &Connection, cart: i64| -> i64 {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM cartridge_volumes
+                     WHERE cartridge_id = ?1 AND unmounted_at IS NULL",
+                    [cart],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            // The cartridge's own row.
+            let (conn, db_file, a, _, cart, _tmp) = world();
+            before_the_commit_run(
+                &db_file,
+                "UPDATE cartridges SET status = 'pending_erase' WHERE barcode = 'BC-RET'",
+            );
+            let run = cartridge_mark_erased(&conn, "BC-RET", true, false, false, false);
+            take_the_hook();
+            let err = run.expect_err("BC-RET changed: the write matches nothing");
+            assert_the_row_changed(
+                &err.to_string(),
+                "mark cartridge \"BC-RET\" erased",
+                "cartridge \"BC-RET\"",
+                "in_use",
+                "pending_erase",
+            );
+            assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
+            assert_eq!(status_of(&conn, "volumes", a), "sealed");
+            assert_eq!(open_mounts(&conn, cart), 1);
+            assert_eq!(events(&conn), 0);
+            assert_eq!(
+                exit_code_of(
+                    &[
+                        "tapectl",
+                        "--json",
+                        "cartridge",
+                        "mark-erased",
+                        "BC-RET",
+                        "--force"
+                    ],
+                    err
+                ),
+                2
+            );
+
+            // A volume's, written after the cartridge and the mount.
+            let (conn, db_file, a, _, cart, _tmp) = world();
+            before_the_commit_run(
+                &db_file,
+                "UPDATE volumes SET status = 'active' WHERE label = 'L6-A'",
+            );
+            let run = cartridge_mark_erased(&conn, "BC-RET", true, false, false, false);
+            take_the_hook();
+            let msg = run.expect_err("L6-A changed").to_string();
+            assert_the_row_changed(
+                &msg,
+                "mark cartridge \"BC-RET\" erased",
+                "volume \"L6-A\"",
+                "sealed",
+                "active",
+            );
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+            assert_eq!(status_of(&conn, "volumes", a), "active", "the race ran");
+            assert_eq!(open_mounts(&conn, cart), 1, "the mount stays open");
+            assert_eq!(events(&conn), 0);
+        }
+
+        #[test]
+        fn compact_finish_refuses_when_its_volume_changed_before_the_commit() {
+            let (conn, db_file, a, _, cart, _tmp) = world();
+            before_the_commit_run(
+                &db_file,
+                "UPDATE volumes SET status = 'active' WHERE label = 'L6-A'",
+            );
+            let run = crate::volume::write::compact_finish(&conn, &Config::default(), "L6-A", true);
+            take_the_hook();
+            let err = run.expect_err("L6-A changed: the write matches nothing");
+            assert_the_row_changed(
+                &err.to_string(),
+                "retire volume \"L6-A\" (compact-finish)",
+                "volume \"L6-A\"",
+                "sealed",
+                "active",
+            );
+            assert_eq!(status_of(&conn, "volumes", a), "active", "the race ran");
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+            assert_eq!(events(&conn), 0);
+            assert_eq!(
+                exit_code_of(
+                    &["tapectl", "--json", "volume", "compact-finish", "L6-A"],
+                    err
+                ),
+                2
+            );
+        }
+
+        /// `volume unretire` reads its plan again inside the IMMEDIATE
+        /// transaction before its restated writes, so a race before the
+        /// commit is refused by that reading ("is not retired"), nothing
+        /// written; the restated writes behind it are the second guard.
+        #[test]
+        fn volume_unretire_refuses_when_its_volume_changed_before_the_commit() {
+            let (conn, db_file, a, _, cart, _tmp) = world();
+            volume_retire(&conn, &Config::default(), "L6-A", true, false, false).unwrap();
+            assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
+            let events_before = events(&conn);
+            before_the_commit_run(
+                &db_file,
+                "UPDATE volumes SET status = 'sealed' WHERE label = 'L6-A'",
+            );
+            let run = volume_unretire(&conn, "L6-A", false, false);
+            take_the_hook();
+            let err = run.expect_err("L6-A is no longer retired");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("is not retired (status: sealed)") && msg.contains("Nothing was"),
+                "{msg}"
+            );
+            assert_eq!(status_of(&conn, "volumes", a), "sealed", "the race ran");
+            assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
+            assert_eq!(events(&conn), events_before, "no audit row");
+            assert_eq!(
+                exit_code_of(&["tapectl", "--json", "volume", "unretire", "L6-A"], err),
+                2
+            );
+        }
+
+        #[test]
+        fn cartridge_unretire_refuses_when_its_cartridge_or_a_volume_changed() {
+            let retired = || {
+                let (conn, db_file, a, _, cart, tmp) = world();
+                cartridge_retire(
+                    &conn,
+                    &Config::default(),
+                    "BC-RET",
+                    None,
+                    false,
+                    true,
+                    false,
+                    false,
+                )
+                .unwrap();
+                (conn, db_file, a, cart, tmp)
+            };
+            // The cartridge's own row: another `cartridge unretire` ran.
+            let (conn, db_file, a, cart, _tmp) = retired();
+            let events_before = events(&conn);
+            before_the_commit_on_another_connection(&db_file, |other| {
+                cartridge_unretire(other, "BC-RET", false, false).expect("the other unretire");
+            });
+            let run = cartridge_unretire(&conn, "BC-RET", false, false);
+            take_the_hook();
+            let err = run.expect_err("BC-RET changed: the write matches nothing");
+            assert_the_row_changed(
+                &err.to_string(),
+                "unretire cartridge \"BC-RET\"",
+                "cartridge \"BC-RET\"",
+                "retired_permanent",
+                "in_use",
+            );
+            assert_eq!(
+                status_of(&conn, "cartridges", cart),
+                "in_use",
+                "the other's"
+            );
+            assert_eq!(status_of(&conn, "volumes", a), "sealed", "the other's");
+            assert_eq!(
+                events_by_action(&conn, "unretired"),
+                2,
+                "the other's two rows (cartridge, volume) only"
+            );
+            assert_eq!(events(&conn), events_before + 2);
+            assert_eq!(
+                exit_code_of(
+                    &["tapectl", "--json", "cartridge", "unretire", "BC-RET"],
+                    err
+                ),
+                2
+            );
+
+            // A volume's, written after the cartridge's.
+            let (conn, db_file, a, cart, _tmp) = retired();
+            let events_before = events(&conn);
+            before_the_commit_run(
+                &db_file,
+                "UPDATE volumes SET status = 'erased' WHERE label = 'L6-A'",
+            );
+            let run = cartridge_unretire(&conn, "BC-RET", false, false);
+            take_the_hook();
+            let msg = run.expect_err("L6-A changed").to_string();
+            assert_the_row_changed(
+                &msg,
+                "unretire cartridge \"BC-RET\"",
+                "volume \"L6-A\"",
+                "retired",
+                "erased",
+            );
+            assert_eq!(status_of(&conn, "cartridges", cart), "retired_permanent");
+            assert_eq!(status_of(&conn, "volumes", a), "erased", "the race ran");
+            assert_eq!(events(&conn), events_before);
+        }
+
+        /// Another `unit mark-tape-only` of the same unit, between this
+        /// one's prompt and its commit (the command takes no lock): Tier 3
+        /// still holds, and the restated write refuses.
+        #[test]
+        fn unit_mark_tape_only_refuses_when_the_unit_changed_before_the_commit() {
+            let (conn, db_file, _, _, _, _tmp) = world();
+            before_the_commit_on_another_connection(&db_file, |other| {
+                unit_mark_tape_only(other, &Config::default(), "unitA", true, false)
+                    .expect("the other marking");
+            });
+            let run = unit_mark_tape_only(&conn, &Config::default(), "unitA", true, false);
+            take_the_hook();
+            let err = run.expect_err("unitA changed: the write matches nothing");
+            assert_the_row_changed(
+                &err.to_string(),
+                "mark unit \"unitA\" tape-only",
+                "unit \"unitA\"",
+                "active",
+                "tape_only",
+            );
+            assert_eq!(
+                events_by_action(&conn, "mark_tape_only"),
+                1,
+                "the other's row only"
+            );
+            assert_eq!(
+                exit_code_of(
+                    &[
+                        "tapectl",
+                        "--json",
+                        "unit",
+                        "mark-tape-only",
+                        "unitA",
+                        "--force"
+                    ],
+                    err
+                ),
+                2
+            );
+        }
+
+        /// Another `snapshot mark-reclaimable` of the same version, between
+        /// this one's consent and its commit.
+        #[test]
+        fn snapshot_mark_reclaimable_refuses_when_the_snapshot_changed() {
+            let (conn, db_file, _, _, _, _tmp) = world();
+            before_the_commit_on_another_connection(&db_file, |other| {
+                snapshot_mark_reclaimable(
+                    other,
+                    &Config::default(),
+                    "unitA",
+                    1,
+                    true,
+                    false,
+                    false,
+                )
+                .expect("the other marking");
+            });
+            let run = snapshot_mark_reclaimable(
+                &conn,
+                &Config::default(),
+                "unitA",
+                1,
+                true,
+                false,
+                false,
+            );
+            take_the_hook();
+            let err = run.expect_err("v1 changed: the write matches nothing");
+            assert_the_row_changed(
+                &err.to_string(),
+                "mark snapshot unitA v1 reclaimable",
+                "snapshot unitA/v1",
+                "current",
+                "reclaimable",
+            );
+            assert_eq!(
+                events_by_action(&conn, "mark_reclaimable"),
+                1,
+                "the other's row only"
+            );
+            assert_eq!(
+                exit_code_of(
+                    &[
+                        "tapectl",
+                        "--json",
+                        "snapshot",
+                        "mark-reclaimable",
+                        "unitA",
+                        "--version",
+                        "1",
+                        "--force"
+                    ],
+                    err
+                ),
+                2
+            );
+        }
+
+        /// `snapshot purge` deletes the version's file list before it writes
+        /// the status: a row changed since the question rolls that back too.
+        #[test]
+        fn snapshot_purge_refuses_when_the_snapshot_changed_and_keeps_its_files() {
+            let (conn, db_file, _, _, _, _tmp) = world();
+            let snap: i64 = conn
+                .query_row("SELECT id FROM snapshots", [], |r| r.get(0))
+                .unwrap();
+            crate::db::files::fixture::insert(&conn, snap, "a.txt", 5, "regular", None);
+            snapshot_mark_reclaimable(&conn, &Config::default(), "unitA", 1, true, false, false)
+                .unwrap();
+            let events_before = events(&conn);
+            before_the_commit_run(&db_file, "UPDATE snapshots SET status = 'current'");
+            let run = snapshot_purge(&conn, "unitA", 1, false);
+            take_the_hook();
+            let err = run.expect_err("v1 changed: the write matches nothing");
+            assert_the_row_changed(
+                &err.to_string(),
+                "purge snapshot unitA v1",
+                "snapshot unitA/v1",
+                "reclaimable",
+                "current",
+            );
+            assert_eq!(snapshot_status(&conn), "current", "the race ran");
+            assert_eq!(
+                crate::db::files::fixture::count(&conn, snap, None),
+                1,
+                "the file list is rolled back with it"
+            );
+            assert_eq!(events(&conn), events_before);
+            assert_eq!(
+                exit_code_of(
+                    &[
+                        "tapectl",
+                        "--json",
+                        "snapshot",
+                        "purge",
+                        "unitA",
+                        "--version",
+                        "1"
+                    ],
+                    err
+                ),
+                2
+            );
+        }
+
+        /// The control: with a change before the commit that leaves every
+        /// status the commands read as it was (another table's row, on
+        /// another connection), each command commits as before.
+        #[test]
+        fn with_the_statuses_unchanged_at_the_commit_each_command_commits() {
+            let unrelated = "UPDATE tenants SET status = 'active'";
+
+            let (conn, db_file, a, _, cart, _tmp) = world();
+            before_the_commit_run(&db_file, unrelated);
+            volume_retire(&conn, &Config::default(), "L6-A", true, false, false).unwrap();
+            take_the_hook();
+            assert_eq!(status_of(&conn, "volumes", a), "retired");
+            assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
+            before_the_commit_run(&db_file, unrelated);
+            volume_unretire(&conn, "L6-A", false, false).unwrap();
+            take_the_hook();
+            assert_eq!(status_of(&conn, "volumes", a), "sealed");
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+
+            let (conn, db_file, a, _, cart, _tmp) = world();
+            before_the_commit_run(&db_file, unrelated);
+            cartridge_retire(
+                &conn,
+                &Config::default(),
+                "BC-RET",
+                None,
+                false,
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+            take_the_hook();
+            assert_eq!(status_of(&conn, "cartridges", cart), "retired_permanent");
+            assert_eq!(status_of(&conn, "volumes", a), "retired");
+            before_the_commit_run(&db_file, unrelated);
+            cartridge_unretire(&conn, "BC-RET", false, false).unwrap();
+            take_the_hook();
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+            assert_eq!(status_of(&conn, "volumes", a), "sealed");
+
+            let (conn, db_file, a, _, cart, _tmp) = world();
+            before_the_commit_run(&db_file, unrelated);
+            cartridge_mark_erased(&conn, "BC-RET", true, false, false, false).unwrap();
+            take_the_hook();
+            assert_eq!(status_of(&conn, "cartridges", cart), "available");
+            assert_eq!(status_of(&conn, "volumes", a), "erased");
+
+            let (conn, db_file, a, _, _, _tmp) = world();
+            before_the_commit_run(&db_file, unrelated);
+            crate::volume::write::compact_finish(&conn, &Config::default(), "L6-A", true).unwrap();
+            take_the_hook();
+            assert_eq!(status_of(&conn, "volumes", a), "retired");
+
+            let (conn, db_file, _, _, _, _tmp) = world();
+            before_the_commit_run(&db_file, unrelated);
+            unit_mark_tape_only(&conn, &Config::default(), "unitA", true, false).unwrap();
+            take_the_hook();
+            assert_eq!(status_of_unit(&conn, "unitA"), "tape_only");
+            before_the_commit_run(&db_file, unrelated);
+            snapshot_mark_reclaimable(&conn, &Config::default(), "unitA", 1, true, false, false)
+                .unwrap();
+            take_the_hook();
+            assert_eq!(snapshot_status(&conn), "reclaimable");
+            before_the_commit_run(&db_file, unrelated);
+            snapshot_purge(&conn, "unitA", 1, false).unwrap();
+            take_the_hook();
+            assert_eq!(snapshot_status(&conn), "purged");
         }
     }
 

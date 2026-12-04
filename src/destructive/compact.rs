@@ -5,7 +5,10 @@
 use rusqlite::{params, Connection};
 
 use super::cartridge::free_cartridge_if_last_live;
-use super::commit::{before_the_commit, refuse_if_the_floor_moved, Tier};
+use super::commit::{
+    before_the_commit, refuse_if_the_floor_moved, restate_status, IfTheRowChanged, StatusTable,
+    Tier,
+};
 use super::impacts::{below_policy_facts, refuse_last_eligible_copy, retire_impacts, RetireImpact};
 use crate::config::Config;
 use crate::db::events;
@@ -150,9 +153,14 @@ pub(crate) fn apply_finish(conn: &Connection, finish: &CompactFinish) -> Result<
         )));
     }
     refuse_if_the_floor_moved(&tx, action, &[(vol_id, label)])?;
-    tx.execute(
-        "UPDATE volumes SET status = 'retired' WHERE id = ?1",
-        params![vol_id],
+    // Item 331: the status written only over the status the plan read.
+    restate_status(
+        &tx,
+        action,
+        (StatusTable::Volumes, vol_id, &format!("volume \"{label}\"")),
+        status,
+        "retired",
+        IfTheRowChanged::Refuse,
     )?;
 
     // Free the cartridge through the ONE guarded writer (ADR-0011). This was
