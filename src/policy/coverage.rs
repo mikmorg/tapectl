@@ -2803,6 +2803,63 @@ pub fn index_holder(volume_alias: &str) -> String {
     status_in(volume_alias, &["sealed"])
 }
 
+/// The volume a `range` row (`writes.status = 'range'`, #478) is asked on
+/// when the question is "is a span in progress here, and where does it
+/// stand?" (ADR-0012 items 86, 122 and 288): sealed, **whatever its observed
+/// condition**. The `range` half stays at the call site; this is the volume
+/// half.
+///
+/// Its callers are the planner's mirrors of one rule:
+/// `volume::write::sealed_ranges_adjoining` (which ranges a run joins),
+/// `volume::write::plan_span_set` (whether a set is a span in progress),
+/// `for_location`'s `staged_set_plan`, `continued_range_locations` and
+/// `span_in_progress`, and `audit`'s `owed_by_copy_count`. A quarantined
+/// sealed tape's range still marks where its span stands; which of its
+/// slices are owed is [`slice_copies`]'s count against the floor, and that
+/// count asks [`eligible`], so a quarantined tape's slices are owed again.
+///
+/// "Sealed" is the status alone, as [`every_slice_on_sealed_volume_sql`]
+/// reads it (coordinator fork X33): a verify's quarantine does not undo a
+/// seal. The same rows as [`index_holder`] (`audit`'s
+/// `span_in_progress_findings` asks that one for the same span question),
+/// spelled `= 'sealed'` as the call sites wrote it. **Never a copy count.**
+pub fn sealed_range_holder(volume_alias: &str) -> String {
+    format!("{volume_alias}.status = 'sealed'")
+}
+
+/// The volumes the escrow kit's cover sheet speaks of
+/// (`crypto::escrow_kit`): its count of sealed volumes, the media generations
+/// it names the drives for, and the places it lists the tapes at. Sealed,
+/// **a quarantined one included** (`observed_condition` is not consulted).
+///
+/// Why the kit might want that: the sheet is for the heir, who has no
+/// catalog. A quarantined tape is one a verify proved bad, and it may still
+/// read in part (ADR-0012 item 80, the reason the cross-volume index keeps
+/// it, marked); the sheet that lists the tapes and the drives that read them
+/// is where the heir learns such a tape exists at all. Against it: the count
+/// is read as "the tapes that hold your data", and a quarantined tape is not
+/// a copy ([`eligible`]). Which one the kit means is the CTO's question
+/// (R6, 2026-12-04); this helper keeps what the kit has always done.
+///
+/// **Never a copy count.**
+pub fn kit_sealed_volume(volume_alias: &str) -> String {
+    format!("{volume_alias}.status = 'sealed'")
+}
+
+/// The volume half of `volume adopt-lost`'s #360 test
+/// (`volume::adopt_lost::is_lost_write`): `initialized`, its seal never
+/// recorded (`sealed_at IS NULL`: a recorded seal is #280's, an
+/// interrupted or aborted session of this catalog's own), and its medium
+/// trusted ([`condition_ok`]). The writes half (rows all `completed` or
+/// `range`) stays at the call site.
+pub fn initialized_never_sealed(volume_alias: &str) -> String {
+    format!(
+        "({alias}.status = 'initialized' AND {alias}.sealed_at IS NULL AND {cond})",
+        alias = volume_alias,
+        cond = condition_ok(volume_alias)
+    )
+}
+
 /// What an index row says of the volume it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexHolderState {
@@ -7545,5 +7602,139 @@ pub(crate) mod tests {
             NextCopy::Covered
         );
         assert_eq!(next_copy(&conn, &config, &[]).unwrap(), NextCopy::Covered);
+    }
+
+    // ── R6: the helpers that took the last inlined volumes.status predicates ──
+
+    /// Each helper renders exactly the fragment its call sites wrote before
+    /// R6 (`initialized_never_sealed` adds only the parentheses around an
+    /// AND chain that sits inside another AND chain).
+    #[test]
+    fn r6_helpers_render_the_fragments_their_sites_wrote() {
+        assert_eq!(sealed_range_holder("v"), "v.status = 'sealed'");
+        assert_eq!(kit_sealed_volume("v"), "v.status = 'sealed'");
+        assert_eq!(kit_sealed_volume("volumes"), "volumes.status = 'sealed'");
+        assert_eq!(
+            initialized_never_sealed("v"),
+            "(v.status = 'initialized' AND v.sealed_at IS NULL AND v.observed_condition = 'ok')"
+        );
+    }
+
+    /// Which (status, condition, seal) rows each R6 helper selects, over every
+    /// status migration 032 leaves and both conditions: the range holder and
+    /// the kit's volume are sealed whatever the condition (the index's rows,
+    /// [`index_holder`]); `initialized_never_sealed` is one row.
+    #[test]
+    fn r6_helpers_select_the_rows_they_name() {
+        let conn = crate::db::open_memory().unwrap();
+        let mut n = 0;
+        for status in ["initialized", "active", "sealed", "retired", "erased"] {
+            for condition in ["ok", "quarantined"] {
+                for sealed_at in [None, Some("2026-12-04 00:00:00")] {
+                    n += 1;
+                    conn.execute(
+                        "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                              capacity_bytes, status, observed_condition,
+                                              sealed_at)
+                         VALUES (?1, 'lto', 'lto0', 'LTO-6', 2500000000000, ?2, ?3, ?4)",
+                        params![
+                            format!("V{n:02}-{status}-{condition}"),
+                            status,
+                            condition,
+                            sealed_at
+                        ],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let rows = |pred: String| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT v.status || '/' || v.observed_condition || '/' ||
+                            (v.sealed_at IS NOT NULL)
+                     FROM volumes v WHERE {pred} ORDER BY v.id"
+                ))
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let sealed_any = [
+            "sealed/ok/0",
+            "sealed/ok/1",
+            "sealed/quarantined/0",
+            "sealed/quarantined/1",
+        ];
+        assert_eq!(rows(sealed_range_holder("v")), sealed_any);
+        assert_eq!(rows(kit_sealed_volume("v")), sealed_any);
+        assert_eq!(rows(index_holder("v")), sealed_any);
+        assert_eq!(rows(initialized_never_sealed("v")), ["initialized/ok/0"]);
+    }
+
+    /// The escrow kit counts a QUARANTINED sealed volume (R6; the question is
+    /// the CTO's, see [`kit_sealed_volume`]): in its count of sealed volumes,
+    /// in the generations it names drives for, and in the places it lists.
+    /// Pinned through the kit itself, so a change of the helper or of the
+    /// kit's queries shows here.
+    #[test]
+    fn the_escrow_kit_counts_a_quarantined_sealed_volume() {
+        use crate::db::queries;
+        const ESCROW: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+        let conn = crate::db::open_memory().unwrap();
+        let op_id = queries::insert_tenant(&conn, "op", None, true).unwrap();
+        queries::insert_escrow_key(&conn, op_id, "op-escrow", ESCROW, ESCROW, None).unwrap();
+        conn.execute(
+            "INSERT INTO locations (name, kind) VALUES ('home', 'shelf'), ('vault', 'shelf')",
+            [],
+        )
+        .unwrap();
+        // One trusted sealed LTO-6 at home, one quarantined sealed LTO-8 in
+        // the vault, and one retired volume the kit leaves out.
+        conn.execute_batch(
+            "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes,
+                                  status, observed_condition, location_id)
+             VALUES ('OK-0001', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed', 'ok',
+                     (SELECT id FROM locations WHERE name = 'home')),
+                    ('QUAR-0001', 'lto', 'lto0', 'LTO-8', 12000000000000, 'sealed',
+                     'quarantined', (SELECT id FROM locations WHERE name = 'vault')),
+                    ('GONE-0001', 'lto', 'lto0', 'LTO-7', 6000000000000, 'retired', 'ok',
+                     (SELECT id FROM locations WHERE name = 'vault'));",
+        )
+        .unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let program = tmp.path().join("tapectl-stand-in");
+        std::fs::write(&program, b"#!/bin/sh\necho a stand-in for tapectl\n").unwrap();
+        let paths = crate::config::TapectlPaths::new(tmp.path().join("home"));
+        let report = crate::crypto::escrow_kit::generate_with_program(
+            &conn,
+            &paths,
+            &tmp.path().join("kit"),
+            &program,
+        )
+        .unwrap();
+        assert_eq!(
+            report.sealed_volumes, 2,
+            "the quarantined volume is counted"
+        );
+        let cover = std::fs::read_to_string(&report.cover_txt).unwrap();
+        assert!(cover.contains("LTO-8 (1 volume(s))"), "{cover}");
+        assert!(cover.contains("LTO-6 (1 volume(s))"), "{cover}");
+        assert!(!cover.contains("LTO-7 ("), "{cover}");
+        assert!(
+            cover.contains("vault:") && cover.contains("QUAR-0001"),
+            "{cover}"
+        );
+        assert!(!cover.contains("GONE-0001"), "{cover}");
+        // The contrast: as a copy, the quarantined volume does not count.
+        let copies: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM volumes WHERE {}", eligible("volumes")),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(copies, 1);
     }
 }
