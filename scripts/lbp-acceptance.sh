@@ -474,7 +474,10 @@ fail() {
 # One LOG SENSE per page (#328); never 0x2E (read-to-clear TapeAlert: only tapectl's sweep
 # reads it).
 logpage() { # <dir> <tag> <page>
-    sg_logs --page="$3" --maxlen=65532 --raw "$DRIVE_SG" > "$1/$2.page_$3.bin" 2>"$1/$2.page_$3.err" \
+    # sg_raw, as tapectl reads (#619): sg3-utils 1.48's `sg_logs --raw` drops the page header
+    # and most of some pages. The CDB is the one sg_logs sends; sg_logs still decodes.
+    sg_raw -b -r 65532 -t 60 "$DRIVE_SG" 4d 00 "$(printf '%02x' $((0x40 | $3)))" 00 00 00 00 ff fc 00 \
+        > "$1/$2.page_$3.bin" 2>"$1/$2.page_$3.err" \
         && sg_logs --in="$1/$2.page_$3.bin" --raw --pdt=1 > "$1/$2.page_$3.txt" 2>&1
 }
 snapshot_drive() { # <dir> <tag>

@@ -2312,15 +2312,22 @@ assert not dups, (
     "a log page was read more than once inside one contact (read-to-clear hazard, "
     "ADR-0013) -- (contact_id, trigger, page, subpage, reads):\n  "
     + "\n  ".join(map(str, dups)))
-# One ROW is one sg_logs process; it is one LOG SENSE only if the argv pins
-# the allocation length. Without --maxlen, sg_logs sends a 4-byte probe first
-# (`man sg_logs`), a second command at a page that may clear when read (#328).
+# One ROW is one process, and it must be ONE LOG SENSE (#328): sg_logs
+# without --maxlen sent a 4-byte probe first, a second command at a page that
+# may clear when read. Since #619 (ADR-0012 item 332) the read is sg_raw,
+# which sends exactly the CDB it is given: so each row's argv must be sg_raw
+# with one LOG SENSE CDB (4d) and the allocation length 65532 both in the CDB
+# and as -r.
 import json
+def one_log_sense(argv):
+    a = json.loads(argv)
+    return (len(a) == 17 and a[0] == "sg_raw" and a[1:6] == ["-b", "-r", "65532", "-t", "60"]
+            and a[7] == "4d" and a[14:17] == ["ff", "fc", "00"])
 multi = [(rid, cid, argv) for rid, cid, argv in c.execute(
     "SELECT id, contact_id, tool_argv FROM log_page_journal ORDER BY id")
-    if not any(a.startswith("--maxlen=") for a in json.loads(argv))]
+    if not one_log_sense(argv)]
 assert not multi, (
-    "log page reads without --maxlen are two LOG SENSE commands each (#328) -- (row, contact, argv):\n  "
+    "log page reads that are not one sg_raw LOG SENSE each (#328, #619) -- (row, contact, argv):\n  "
     + "\n  ".join(map(str, multi[:10])))
 print(f"{n} log_page_journal rows, no (contact, page, subpage) read twice, every read one LOG SENSE")
 PYLP_ONCE
