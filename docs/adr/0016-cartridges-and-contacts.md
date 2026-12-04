@@ -33,9 +33,10 @@ consulted (2026-09-16 amendment; `src/volume/binding.rs:217-260`). A chip serial
 contradicts a named row is refused, naming both values (2026-09-16 amendment). Every
 `<CARTRIDGE>` argument takes a barcode or the chip serial (item 208). A cartridge's first
 barcode is its first volume's label, at `volume init` and `write --init` and at `catalog
-rebuild` alike; `--barcode` names another (items 219, 226). `cartridge relabel` changes it.
-File 0 records `cartridge_serial` and `cartridge_identity_source`, `mam` or `operator`; with no
-readable serial at init the operator must name the cartridge (ADR-0012 body).
+rebuild` alike; `--barcode` names another (items 219, 226). `cartridge relabel` changes it
+(ADR-0012 body). File 0 records `cartridge_serial` and `cartridge_identity_source`, `mam` or
+`operator`; with no readable serial at init the operator must name the cartridge (ADR-0012
+body).
 
 **A cartridge holds volumes; `volume init` binds it** (ADR-0010; ADR-0012 body). The binding
 is a `cartridge_volumes` row (`src/db/migrations/001_baseline.sql:414-423`). Binding comes
@@ -85,8 +86,9 @@ to 97% of the volume's capacity (item 16 of 2026-10-06; item 3 of 2026-10-07;
 retiring the last live volume on it, or compaction's finish, takes it to `pending_erase`;
 `cartridge mark-erased` returns it to `available` and marks its volumes `erased`; `cartridge
 retire` takes it to `retired_permanent` and retires its volumes in the same transaction, and
-`cartridge unretire` reverses that (ADR-0011; ADR-0012 body). A retired cartridge is never bound
-by `volume init` (ADR-0011). `offsite` is not a status: `cartridge move` and `volume move` set
+`cartridge unretire` reverses that (ADR-0011; ADR-0012 body; `src/cli/operations.rs:2069-2129`,
+`:2580`, `:2615-2647`). A retired cartridge is never bound by `volume init` (ADR-0011;
+`src/volume/binding.rs:952`). `offsite` is not a status: `cartridge move` and `volume move` set
 the cartridge's location and its volumes' together, and a bound volume takes its cartridge's
 location (ADR-0011). The floors these commands meet, and `volume unretire`, are the retire
 family's (items 310, 316, 326, 331), gathered after R3 (item 319).
@@ -115,7 +117,8 @@ it (ADR-0013 §5, §7). The operation vocabulary is free text, pinned by a test 
 page is read at most once per contact, its raw bytes are journalled, and every consumer reads
 the journal, so a page that clears when read is never lost (ADR-0013, "Two hazards"). Every
 contact takes one post-command sweep, `volume init` and `drive eject` included (ADR-0013
-amendments of 2026-09-23 and 2026-10-15). A figure read from MAM is stored as the raw integer
+amendments of 2026-09-23 and 2026-10-15; the reading kinds are pinned at
+`src/tape/health.rs:1310`). A figure read from MAM is stored as the raw integer
 with its unit (ADR-0013). Each page is one `sg_raw` LOG SENSE, and a response for another page
 is not a reading (item 332, amending item 185; `src/tape/log_pages.rs:93`). Journals, logs and
 stage reports are never pruned (items 13 and 28 of 2026-10-07). The chip's and the drive's wear
@@ -124,8 +127,8 @@ figures stay in the journal and are not copied into `cartridges` (item 35 of 202
 **Drive health is read on a schedule, and wear is warned of, not scored** (item 29 of
 2026-10-07; item 11 of 2026-10-06). `drive poll` reads the health pages, and the chip when a
 cartridge is loaded, through the SCSI generic node only, never moving tape; it takes the drive
-lock without waiting and exits 75 when a command holds the drive; a daily timer runs it with
-access to `/dev/sg*` alone (item 29 of 2026-10-07;
+lock without waiting and exits 75 when a command holds the drive (`src/cli/drive.rs:115-117`);
+a daily timer runs it with access to `/dev/sg*` alone (item 29 of 2026-10-07;
 `contrib/systemd/tapectl-drive-poll.service:51`, `tapectl-drive-poll.timer`). `volume write`'s
 pre-flight and `cartridge info` warn of a worn cartridge, with no health-score formula (item 11
 of 2026-10-06; `src/volume/write.rs:1595`; `src/cli/cartridge.rs:788`). There is no `scrub`:
@@ -165,7 +168,8 @@ item 332). ADR-0013 §6's migration numbers are history: the tables are in the o
 
 ## Where the code and the rulings differ (for the coordinator)
 
-None found. Each rule above that the code holds was checked at the line cited.
+None found. The rules above that cite a line of code were checked at that line; the rules
+that cite only a ruling were not each checked against the code.
 
 Superseded texts: none; ADR-0012 items 11 and 12 of 2026-10-06, 3, 5 to 7, 13, 25, 26, 28, 29
 and 35 of 2026-10-07, and 51, 52, 57, 60, 61, 97, 98, 120, 185, 208, 212, 214, 219, 226,
