@@ -431,7 +431,8 @@ pub(crate) fn refuse_last_eligible_copy(
          If you are discarding this tape BECAUSE it no longer reads, say that with the drive \
          rather than with the catalog: `tapectl volume verify {volume_label}` quarantines \
          the volume when the failure PROVES the medium is bad — a checksum mismatch, or a \
-         block it cannot read where the layout says data lives. A quarantined volume counts \
+         front index that disagrees with the seal, with itself or with where the data lies. \
+         A quarantined volume counts \
          for nothing, and discarding it is then Tier 2 at most. If it instead reports a read \
          or transport failure the volume is left untouched on purpose (ADR-0012): that is \
          the drive talking, not the tape, so clean it, check the block size and the cabling, \
