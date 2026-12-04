@@ -89,20 +89,22 @@ when a volume was sealed after the last kit; it is advisory, exit 1 (ADR-0009, A
 `src/cli/audit.rs:1813-1870`, `:2015-2020`). It also warns once when the copies on tape were
 encrypted to an escrow key that is not the registered one, naming that key
 (`src/cli/audit.rs:1720-1760`). The kit is refreshed after each production write session, as
-the offsite copy of the catalog (item 5 of 2026-09-24; ADR-0005). It is regenerated when an
-installed release writes tapes that an older kit's tapectl cannot read (item 111), and after a
-rename touches a command its sheet names (item 203).
+the offsite copy of the catalog (item 5 of 2026-09-24; ADR-0005), and after a rename touches a
+command its sheet names (item 203). Item 111 ruled one regeneration of its own, at the 1.6.0
+install, because the kit's tapectl had to read the tapes 1.6.0 fenced from older readers.
 
-**RESTORE.sh lives on every tape and in the kit** (item 15 of 2026-10-06; item 317). Each tape
-carries, as File 2, the RESTORE.sh of the tapectl that wrote it (item 15 of 2026-10-06). The
-kit carries the current one, and since item 317 every RESTORE.sh must read every older Layout 3
-tape, which `tests/recorded_tape.rs` holds by running the tree's script on the recorded tape
-(item 317; `tests/recorded_tape.rs:668-677`). When a tape's own File 2 does not read, the heir
+**RESTORE.sh lives on every tape and in the kit** (item 317; `volume-format-v3.md` §7.4). Each
+tape carries, as File 2, the RESTORE.sh of the build that wrote it, byte for byte from
+`src/volume/heir/RESTORE.sh` (`docs/design/volume-format-v3.md:1414-1419`; item 15 of
+2026-10-06). The kit carries the current one, and since item 317 every RESTORE.sh must read
+every older Layout 3 tape, which `tests/recorded_tape.rs` holds by running the tree's script on
+the recorded tape (item 317; `tests/recorded_tape.rs:668-677`). When a tape's own File 2 does not read, the heir
 runs the kit's in its place with the same options (ADR-0009 amendment of 2026-12-01). File 2
 gains no new mode; a new capability for the heir goes into File 1's text, the envelope or the
 kit's tapectl (item 318). The three commands File 1 prints keep working for good: `init
 --operator … --escrow-public-key …`, `catalog rebuild --from-volume --device … --key …` and
-`restore unit --unit … --device … --to … --key …` (item 203).
+`restore unit --unit … --device … --to … --key …` (item 203;
+`src/volume/layout.rs:1958-1960`).
 
 **The heir's path is proven by the gate and by a drill** (items 70, 247, 262, 268). The heir
 path's only test with the real `age`, `mt` and `dd` is the mhvtl gate, and each run record
@@ -131,8 +133,9 @@ silence on `setup` (by item 320).
 
 ## Where the code and the rulings differ (for the coordinator)
 
-None found. The kit's three counts of sealed volumes test `volumes.status` outside
-`policy::coverage` (`src/crypto/escrow_kit.rs:410`, `:744`, `:785`); ADR-0015 lists them.
+None of this record's own. The kit's three counts of sealed volumes test `volumes.status`
+outside `policy::coverage` (`src/crypto/escrow_kit.rs:410`, `:744`, `:785`); that entry is
+ADR-0015's.
 
 Superseded texts: none; ADR-0012 items 5 and 9 of 2026-09-24, 5 of 2026-09-29, 8 and 15 of
 2026-10-06, and 39, 41, 42, 50, 70, 107, 109, 111, 188, 194, 203, 230, 234, 244, 247, 262, 265,
