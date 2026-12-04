@@ -13653,15 +13653,67 @@ mod tests {
             // Issue #339: init's own kind, under its own command.
             ("health::Reading::Init,", "Operation::VolumeInit,"),
         ] {
-            let at = prod
-                .find(reading)
+            let sites = health_sites_missing_trigger(prod, reading, trigger)
                 .unwrap_or_else(|| panic!("positive control: a call site passes {reading}"));
-            let next = prod[at + reading.len()..].trim_start();
             assert!(
-                next.starts_with(trigger),
-                "the {reading} call site must pass {trigger} next"
+                sites.is_empty(),
+                "every {reading} call site must pass {trigger} next; these do not: {sites:?}"
             );
         }
+        // Resume has two sites; each is held, not the first alone.
+        assert_eq!(
+            prod.matches("health::Reading::Resume,").count(),
+            2,
+            "volume resume and the adoption of a lost write each sweep"
+        );
+
+        // Positive control for the check itself: a second site that names
+        // the wrong command, behind a first that is right, is found.
+        let two = "collect(health::Reading::Resume,\n    Operation::VolumeResume,\n);\n\
+                   collect(health::Reading::Resume,\n    Operation::VolumeWrite,\n);\n";
+        assert_eq!(
+            health_sites_missing_trigger(two, "health::Reading::Resume,", "Operation::VolumeResume,")
+                .unwrap()
+                .len(),
+            1,
+            "the second of two sites is judged too"
+        );
+        assert_eq!(
+            health_sites_missing_trigger("nothing", "health::Reading::Resume,", "x"),
+            None,
+            "no site at all is not a pass"
+        );
+        // A diagnostic that only names the reading is not a call site.
+        let named = "note_unattributed(health::Reading::Verify, &e);\n\
+                     collect(health::Reading::Verify,\n    Operation::VolumeVerify,\n);\n";
+        assert_eq!(
+            health_sites_missing_trigger(named, "health::Reading::Verify,", "Operation::VolumeVerify,")
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// The byte offsets of every `reading` in `prod` that does not have
+    /// `trigger` next (a `note_unattributed(` argument is a name, not a call
+    /// site). `None` when there is no call site at all.
+    fn health_sites_missing_trigger(
+        prod: &str,
+        reading: &str,
+        trigger: &str,
+    ) -> Option<Vec<usize>> {
+        let mut sites = 0;
+        let mut missing = Vec::new();
+        for (at, _) in prod.match_indices(reading) {
+            if prod[..at].trim_end().ends_with("note_unattributed(") {
+                continue;
+            }
+            sites += 1;
+            if !prod[at + reading.len()..].trim_start().starts_with(trigger) {
+                missing.push(at);
+            }
+        }
+        (sites > 0).then_some(missing)
     }
 
     /// Every production path that writes a health row must hand it a
@@ -13940,11 +13992,52 @@ mod tests {
                     || body.contains("collect_and_record_health("),
                 "positive control: {f} must still collect health"
             );
-            assert!(
-                body.contains(needle),
-                "{f} must pass its contact ({needle}) to the health collection"
-            );
+            let calls = health_collection_calls(body);
+            assert!(!calls.is_empty(), "positive control: {f} has a collection call");
+            for call in &calls {
+                assert!(
+                    call.contains(needle),
+                    "{f} must pass its contact ({needle}) to the health collection: {call}"
+                );
+            }
         }
+
+        // Positive control for the check itself: the needle elsewhere in a
+        // long body, outside the collection call, is not passing it.
+        let elsewhere = "let id = contact.id(),;\nfoo();\ncollect_health_best_effort(\n    conn,\n    None,\n);\n";
+        let calls = health_collection_calls(elsewhere);
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].contains("contact.id(),"), "{}", calls[0]);
+        let inside = "collect_health_best_effort(\n    conn,\n    contact.id(),\n);\n";
+        assert!(health_collection_calls(inside)[0].contains("contact.id(),"));
+    }
+
+    /// The argument text of every call to the health collection in `body`
+    /// (from its name to the parenthesis that closes it).
+    fn health_collection_calls(body: &str) -> Vec<&str> {
+        let mut calls = Vec::new();
+        for name in ["collect_health_best_effort(", "collect_and_record_health("] {
+            for (at, _) in body.match_indices(name) {
+                let open = at + name.len() - 1;
+                let mut depth = 0usize;
+                let mut end = None;
+                for (i, c) in body[open..].char_indices() {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = Some(open + i);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                calls.push(&body[at..end.expect("a call closes")]);
+            }
+        }
+        calls
     }
 
     /// Issue #338: the feed-ratio assessment runs AFTER `volume write`'s
