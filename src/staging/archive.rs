@@ -497,7 +497,32 @@ pub(crate) struct StagedSlices<'a> {
     unrecorded: VecDeque<Done>,
     /// Slices ended (sent to the encryption) and recorded.
     ended: u64,
+    /// Whether this staging has returned its error: the one that stands.
+    spent: bool,
     pub(crate) totals: Totals,
+}
+
+/// Why the encryption stopped short.
+enum Stop {
+    Failed(TapectlError),
+    Panicked(Box<dyn std::any::Any + Send>),
+}
+
+impl Stop {
+    /// The stage's error; a panic resumed here, with its own payload.
+    fn into_error(self) -> TapectlError {
+        match self {
+            Stop::Failed(e) => e,
+            Stop::Panicked(p) => std::panic::resume_unwind(p),
+        }
+    }
+}
+
+/// The encryption's thread is gone and said nothing.
+fn went_quiet() -> TapectlError {
+    TapectlError::Other(
+        "the thread encrypting the slices stopped without saying why; nothing was staged".into(),
+    )
 }
 
 impl<'a> StagedSlices<'a> {
@@ -523,6 +548,7 @@ impl<'a> StagedSlices<'a> {
             block: None,
             unrecorded: VecDeque::new(),
             ended: 0,
+            spent: false,
             totals: Totals::default(),
         }
     }
@@ -535,15 +561,42 @@ impl<'a> StagedSlices<'a> {
                     self.unrecorded.push_back(done);
                 }
             }
-            Route::Thread { tx, rx } => {
+            Route::Thread { tx, .. } => {
                 let sent = tx.as_ref().map(|tx| tx.send(msg).is_ok());
                 if sent != Some(true) {
-                    return Err(stopped(rx, &mut self.unrecorded));
+                    return Err(self.fail(Stop::Failed(went_quiet())));
                 }
-                take_finished(rx, &mut self.unrecorded)?;
+                self.hear(false)?;
             }
         }
         self.record_ready()
+    }
+
+    /// Take what the encryption has sent: every message waiting and, when
+    /// `wait`, at least one. A failure or panic it reports ends the stage
+    /// ([`StagedSlices::fail`]).
+    fn hear(&mut self, mut wait: bool) -> Result<()> {
+        loop {
+            let Route::Thread { rx, .. } = &self.route else {
+                return Ok(());
+            };
+            let msg = if wait {
+                rx.recv().ok()
+            } else {
+                rx.try_recv().ok()
+            };
+            let msg = match msg {
+                Some(msg) => msg,
+                None if wait => return Err(self.fail(Stop::Failed(went_quiet()))),
+                None => return Ok(()),
+            };
+            wait = false;
+            match msg {
+                FromSlice::Done(done) => self.unrecorded.push_back(done),
+                FromSlice::Failed(e) => return Err(self.fail(Stop::Failed(e))),
+                FromSlice::Panicked(p) => return Err(self.fail(Stop::Panicked(p))),
+            }
+        }
     }
 
     /// Send the gathered block on.
@@ -570,20 +623,12 @@ impl<'a> StagedSlices<'a> {
     /// and not recorded, wait for the oldest and record it.
     fn room_for(&mut self, n: u64) -> Result<()> {
         while n - 1 - self.totals.slices >= SLICES_IN_FLIGHT {
-            if let Some(done) = self.unrecorded.pop_front() {
-                self.record(done)?;
-                continue;
-            }
-            // The oldest is still being encrypted.
-            match &mut self.route {
-                Route::Thread { rx, .. } => match rx.recv() {
-                    Ok(FromSlice::Done(done)) => self.unrecorded.push_back(done),
-                    Ok(FromSlice::Failed(e)) => return Err(e),
-                    Ok(FromSlice::Panicked(p)) => std::panic::resume_unwind(p),
-                    Err(_) => return Err(stopped(rx, &mut self.unrecorded)),
-                },
+            match self.unrecorded.pop_front() {
+                Some(done) => self.record(done)?,
+                // The oldest is still being encrypted.
+                None if matches!(self.route, Route::Thread { .. }) => self.hear(true)?,
                 // Inline, each slice is finished as it ends.
-                Route::Inline(_) => {
+                None => {
                     return Err(TapectlError::Other(format!(
                         "unit \"{}\": slice {} was begun with slice {} unfinished",
                         self.unit,
@@ -599,15 +644,17 @@ impl<'a> StagedSlices<'a> {
     /// The stream has ended and the cutter closed its last slice: wait for
     /// every slice and record it. What the staging's slices came to.
     pub(crate) fn finish(mut self) -> Result<Totals> {
-        self.send_block()?;
-        if let Route::Thread { tx, rx } = &mut self.route {
+        let sent = self.send_block();
+        self.spend(sent)?;
+        if let Route::Thread { tx, .. } = &mut self.route {
             drop(tx.take());
-            for msg in rx.iter() {
-                match msg {
-                    FromSlice::Done(done) => self.unrecorded.push_back(done),
-                    FromSlice::Failed(e) => return Err(e),
-                    FromSlice::Panicked(p) => std::panic::resume_unwind(p),
-                }
+        }
+        while let Route::Thread { rx, .. } = &self.route {
+            let Ok(msg) = rx.recv() else { break };
+            match msg {
+                FromSlice::Done(done) => self.unrecorded.push_back(done),
+                FromSlice::Failed(e) => return Err(self.fail(Stop::Failed(e))),
+                FromSlice::Panicked(p) => return Err(self.fail(Stop::Panicked(p))),
             }
         }
         while let Some(done) = self.unrecorded.pop_front() {
@@ -624,9 +671,85 @@ impl<'a> StagedSlices<'a> {
         Ok(self.totals)
     }
 
+    /// The stage fails with `why`, unless an earlier slice failed first
+    /// (#601): whichever failure the stage meets first in slice order is
+    /// its error, as serially, where each slice is finished before the
+    /// reader reads past it — not whichever thread noticed first. So the
+    /// finished slices are settled in order first ([`Self::settle_all`]),
+    /// then the encryption's own failure is preferred to the reader's.
+    fn fail(&mut self, why: Stop) -> TapectlError {
+        self.spent = true;
+        match self.settle_all() {
+            Some(earlier) => earlier.into_error(),
+            None => why.into_error(),
+        }
+    }
+
+    /// The reader is about to refuse the stream (or tar's exit, or the
+    /// cutter's end): the failure of a slice before that point, which the
+    /// stage met first, when there was one. `None` once this staging has
+    /// already returned its own error: that one stands.
+    pub(crate) fn earlier_failure(&mut self) -> Option<TapectlError> {
+        if self.spent {
+            return None;
+        }
+        self.spent = true;
+        self.settle_all().map(Stop::into_error)
+    }
+
+    /// The stage is failing: stop the encryption, gather what it finished,
+    /// and settle each finished slice in slice order without recording it
+    /// (its file removed either way). The first slice's failure, else the
+    /// encryption's own; `None` when nothing failed.
+    fn settle_all(&mut self) -> Option<Stop> {
+        let mut stop = None;
+        if let Route::Thread { tx, rx } = &mut self.route {
+            drop(tx.take());
+            for msg in rx.iter() {
+                let said = match msg {
+                    FromSlice::Done(done) => {
+                        self.unrecorded.push_back(done);
+                        continue;
+                    }
+                    FromSlice::Failed(e) => Stop::Failed(e),
+                    FromSlice::Panicked(p) => Stop::Panicked(p),
+                };
+                if stop.is_none() {
+                    stop = Some(said);
+                }
+            }
+        }
+        while let Some(done) = self.unrecorded.pop_front() {
+            match self.settle(done) {
+                Ok((_, _, path, _)) => {
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(e) => {
+                    // The rest are dropped: each waits for its writer and
+                    // removes its file.
+                    self.unrecorded.clear();
+                    return Some(Stop::Failed(e));
+                }
+            }
+        }
+        stop
+    }
+
+    /// `r`, marking this staging as having returned its error.
+    fn spend<T>(&mut self, r: Result<T>) -> Result<T> {
+        if r.is_err() {
+            self.spent = true;
+        }
+        r
+    }
+
     /// A finished slice, once its file is synced: dropped from the page
-    /// cache, held to the packed bound, and recorded.
-    fn record(&mut self, done: Done) -> Result<()> {
+    /// cache and held to the packed bound. Its number, `continues`, path
+    /// and sizes.
+    fn settle(
+        &mut self,
+        done: Done,
+    ) -> Result<(u64, bool, std::path::PathBuf, super::EncryptedSliceInfo)> {
         let Done {
             n,
             continues,
@@ -658,7 +781,14 @@ impl<'a> StagedSlices<'a> {
                 )));
             }
         }
-        super::record_encrypted_slice(
+        Ok((n, continues, path, info))
+    }
+
+    /// A finished slice, settled ([`Self::settle`]) and recorded.
+    fn record(&mut self, done: Done) -> Result<()> {
+        let settled = self.settle(done);
+        let (n, continues, path, info) = self.spend(settled)?;
+        let recorded = super::record_encrypted_slice(
             self.conn,
             BusyPolicy::DEFAULT,
             self.stage_set_id,
@@ -666,7 +796,8 @@ impl<'a> StagedSlices<'a> {
             continues,
             &path,
             &info,
-        )?;
+        );
+        self.spend(recorded)?;
         self.totals.slices = n;
         self.totals.plain += info.plain_size;
         self.totals.encrypted += info.encrypted_size;
@@ -681,38 +812,13 @@ impl<'a> StagedSlices<'a> {
     }
 }
 
-/// Take what the encryption has finished, without waiting; its failure, if
-/// it failed.
-fn take_finished(rx: &mpsc::Receiver<FromSlice>, into: &mut VecDeque<Done>) -> Result<()> {
-    loop {
-        match rx.try_recv() {
-            Ok(FromSlice::Done(done)) => into.push_back(done),
-            Ok(FromSlice::Failed(e)) => return Err(e),
-            Ok(FromSlice::Panicked(p)) => std::panic::resume_unwind(p),
-            Err(_) => return Ok(()),
-        }
-    }
-}
-
-/// The encryption stopped taking the stream: why, as it said.
-fn stopped(rx: &mpsc::Receiver<FromSlice>, into: &mut VecDeque<Done>) -> TapectlError {
-    for msg in rx.iter() {
-        match msg {
-            FromSlice::Done(done) => into.push_back(done),
-            FromSlice::Failed(e) => return e,
-            FromSlice::Panicked(p) => std::panic::resume_unwind(p),
-        }
-    }
-    TapectlError::Other(
-        "the thread encrypting the slices stopped without saying why; nothing was staged".into(),
-    )
-}
-
 impl Slices for StagedSlices<'_> {
     fn begin(&mut self, n: u64, continues: bool) -> Result<()> {
-        self.room_for(n)?;
+        let room = self.room_for(n);
+        self.spend(room)?;
         (self.on_slice)(n);
-        self.send(ToSlice::Begin { n, continues })
+        let sent = self.send(ToSlice::Begin { n, continues });
+        self.spend(sent)
     }
 
     fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
@@ -725,16 +831,35 @@ impl Slices for StagedSlices<'_> {
             block.bytes.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
             if block.room() == 0 {
-                self.send_block()?;
+                let sent = self.send_block();
+                self.spend(sent)?;
             }
         }
         Ok(())
     }
 
     fn end(&mut self, n: u64) -> Result<()> {
-        self.send_block()?;
+        let sent = self.send_block();
+        self.spend(sent)?;
         self.ended = n;
-        self.send(ToSlice::End { n })
+        let sent = self.send(ToSlice::End { n });
+        self.spend(sent)
+    }
+}
+
+/// The cutter holds the staging's slices by reference, so the reader keeps
+/// them when the stream is refused ([`StagedSlices::earlier_failure`]).
+impl Slices for &mut StagedSlices<'_> {
+    fn begin(&mut self, n: u64, continues: bool) -> Result<()> {
+        <StagedSlices as Slices>::begin(self, n, continues)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        <StagedSlices as Slices>::write(self, bytes)
+    }
+
+    fn end(&mut self, n: u64) -> Result<()> {
+        <StagedSlices as Slices>::end(self, n)
     }
 }
 
@@ -1479,19 +1604,23 @@ mod parallel_tests {
         assert!(f.error.contains("past the bound"), "{f:?}");
     }
 
+    /// The late file, whole again, and set to shrink under tar once
+    /// `c-run.bin` has passed: the stream is refused after slices were
+    /// staged.
+    fn shrink_late(src: &Path) {
+        let late = src.join("z-late.bin");
+        fs::write(&late, mixed_bytes(50_000, 11)).unwrap();
+        row_hook::on("c-run.bin", move || {
+            fs::write(&late, b"shorter now").unwrap();
+        });
+    }
+
     /// The stream refused after slices were staged: a late file shrunk
     /// under tar. What tar says of it depends on how far tar had read the
     /// file when it shrank, a race of tar's own, so the two runs' errors are
     /// held to naming the file and refusing; the rest as every failure.
     #[test]
     fn a_stream_refused_after_slices_fails_the_stage_the_same_on_threads() {
-        fn shrink_late(src: &Path) {
-            let late = src.join("z-late.bin");
-            fs::write(&late, mixed_bytes(50_000, 11)).unwrap();
-            row_hook::on("c-run.bin", move || {
-                fs::write(&late, b"shorter now").unwrap();
-            });
-        }
         let (serial, parallel) = failing_stages("none", shrink_late);
         for f in [&serial, &parallel] {
             assert!(
@@ -1503,6 +1632,49 @@ mod parallel_tests {
             assert!(f.unrecorded.is_empty(), "{f:?}");
             assert_eq!(f.recorded_rows, 0, "{f:?}");
         }
+    }
+
+    /// Slice 3's writer holds its sync for five seconds, while the reader
+    /// reads on to the late file and refuses the stream.
+    fn hold_three(fail_sync_at: Option<u64>) {
+        faults::set(Faults {
+            hold_seal: Some(Hold {
+                held: 3,
+                until: u64::MAX,
+                limit: Duration::from_secs(5),
+            }),
+            fail_sync_at,
+            ..Faults::default()
+        });
+    }
+
+    /// The stage's error is the first failure in slice order (#601), as
+    /// serially, not whichever thread noticed first: slice 3's sync fails
+    /// once it has been held past the reader's refusal of the stream, and
+    /// the stage fails with slice 3's error on threads as it does serially
+    /// (where slice 3 is synced before the reader reads on).
+    #[test]
+    fn a_slice_failed_before_the_streams_refusal_is_the_stages_error() {
+        let f = fails_the_same("none", |src| {
+            shrink_late(src);
+            hold_three(Some(3));
+        });
+        assert!(
+            f.error.contains("cannot sync") && f.error.contains(".3.tar.age"),
+            "{f:?}"
+        );
+        assert!(!f.error.contains("z-late.bin"), "{f:?}");
+        // Positive control: held and not failed, slice 3 is no failure, and
+        // the stage on threads fails with the refusal the reader met while
+        // slice 3 was held.
+        let (_, parallel) = failing_stages("none", |src| {
+            shrink_late(src);
+            hold_three(None);
+        });
+        assert!(
+            parallel.error.contains("z-late.bin") && !parallel.error.contains("cannot sync"),
+            "{parallel:?}"
+        );
     }
 
     /// A panic as slice 3 begins: the stage panics, serially and on

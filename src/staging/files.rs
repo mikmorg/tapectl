@@ -359,6 +359,8 @@ fn write_slice_file(
     }
     #[cfg(test)]
     faults::hold_seal(n);
+    #[cfg(test)]
+    faults::fail_sync(n, &path).map_err(FileStop::Sync)?;
     make_durable(&file, &path).map_err(FileStop::Sync)?;
     #[cfg(test)]
     faults::synced(n);
@@ -450,6 +452,8 @@ impl CipherSink {
         );
         match out {
             CipherOut::Inline { file, hasher, len } => {
+                #[cfg(test)]
+                faults::fail_sync(self.n, path)?;
                 make_durable(&file, path)?;
                 Ok(SealEnd::Ready(Ok(Sealed {
                     file,
@@ -903,6 +907,8 @@ pub(crate) mod faults {
         pub(crate) hold_seal: Option<Hold>,
         /// The slice whose encryption panics as it begins.
         pub(crate) panic_at: Option<u64>,
+        /// The slice whose file's sync fails, as an io error does.
+        pub(crate) fail_sync_at: Option<u64>,
         /// The slices synced on writer threads, and whether a held seal
         /// gave up waiting: shared with the test that set them.
         pub(crate) seals: Arc<(Mutex<Seals>, Condvar)>,
@@ -956,6 +962,18 @@ pub(crate) mod faults {
             }
             s = cv.wait_timeout(s, deadline - now).unwrap().0;
         }
+    }
+
+    /// Slice `n`'s sync, failed when [`Faults::fail_sync_at`] names it.
+    pub(crate) fn fail_sync(n: u64, path: &std::path::Path) -> crate::error::Result<()> {
+        if get().fail_sync_at == Some(n) {
+            return Err(super::super::staging_io_error(
+                "cannot sync",
+                path,
+                std::io::Error::from_raw_os_error(5),
+            ));
+        }
+        Ok(())
     }
 
     /// On slice `n`'s writer, once it has synced.

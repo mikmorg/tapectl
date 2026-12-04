@@ -1069,7 +1069,7 @@ fn stage_create_inner(
         } else {
             archive::Route::inline(encrypting)
         };
-        let slices = archive::StagedSlices::new(
+        let mut slices = archive::StagedSlices::new(
             conn,
             stage_set_id,
             packing,
@@ -1079,7 +1079,7 @@ fn stage_create_inner(
             route,
         );
         let mut sink = archive::StageSink {
-            cutter: cut::Cutter::new(slice_size, slices)?,
+            cutter: cut::Cutter::new(slice_size, &mut slices)?,
             rows: Vec::new(),
         };
         let read = crate::tar::read_stream(
@@ -1115,11 +1115,29 @@ fn stage_create_inner(
                         &snapshot.source_path,
                     )));
                 }
+                // #601: a slice that failed before the reader refused is
+                // the stage's error, as serially, whichever thread noticed
+                // first.
+                drop(sink);
+                if let Some(earlier) = slices.earlier_failure() {
+                    return Err(earlier);
+                }
                 return Err(stream_refused(&unit.name, e, finish.as_ref()));
             }
         };
         let finish = run.finish()?;
+        let archive::StageSink { cutter, rows } = sink;
         if !finish.is_clean() {
+            if let Some(earlier) = slices.earlier_failure() {
+                tar_report::record(
+                    conn,
+                    stage_set_id,
+                    &unit.name,
+                    snapshot.version,
+                    &report(tar_report::OUTCOME_FAILED, Some(&finish)),
+                );
+                return Err(earlier);
+            }
             let outcome = match finish {
                 crate::tar::TarFinish::FilesChanged { .. } => tar_report::OUTCOME_FILES_CHANGED,
                 _ => tar_report::OUTCOME_FAILED,
@@ -1140,8 +1158,10 @@ fn stage_create_inner(
             snapshot.version,
             &report(tar_report::OUTCOME_COMPLETE, Some(&finish)),
         );
-        let archive::StageSink { cutter, rows } = sink;
-        let (made, slices) = cutter.finish()?;
+        let made = match cutter.finish() {
+            Ok((made, _)) => made,
+            Err(e) => return Err(slices.earlier_failure().unwrap_or(e)),
+        };
         let totals = slices.finish()?;
         debug_assert_eq!(made, totals.slices);
         Ok((finished, rows, totals))
