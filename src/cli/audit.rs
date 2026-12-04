@@ -2713,7 +2713,7 @@ fn owed_by_copy_count(
     named: &std::collections::BTreeSet<i64>,
 ) -> Result<Vec<((String, i64), AuditFinding)>> {
     let sets: Vec<(i64, String, i64, i64)> = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT DISTINCT ss.id, u.name, s.version,
                     (SELECT COUNT(*) FROM stage_slices al WHERE al.stage_set_id = ss.id)
                FROM writes w
@@ -2721,10 +2721,11 @@ fn owed_by_copy_count(
                CROSS JOIN stage_sets ss ON ss.id = w.stage_set_id
                CROSS JOIN snapshots s ON s.id = ss.snapshot_id
                CROSS JOIN units u ON u.id = s.unit_id
-              WHERE w.status = 'range' AND v.status = 'sealed'
+              WHERE w.status = 'range' AND {}
                 AND s.status NOT IN ('reclaimable', 'purged')
               ORDER BY ss.id",
-        )?
+            policy::coverage::sealed_range_holder("v")
+        ))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut out = Vec::new();
