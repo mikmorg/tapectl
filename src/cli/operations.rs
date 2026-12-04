@@ -28,45 +28,8 @@ pub fn snapshot_purge(
     version: i64,
     json_output: bool,
 ) -> Result<()> {
-    let unit = queries::get_unit_by_name(conn, unit_name)?
-        .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
-
-    let (snap_id, status): (i64, String) = conn
-        .query_row(
-            "SELECT id, status FROM snapshots WHERE unit_id = ?1 AND version = ?2",
-            params![unit.id, version],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|_| {
-            TapectlError::Other(format!("snapshot v{version} not found for \"{unit_name}\""))
-        })?;
-
-    if status != "reclaimable" {
-        return Err(TapectlError::Other(format!(
-            "snapshot v{version} status is \"{status}\", must be \"reclaimable\" to purge"
-        )));
-    }
-
-    // Delete the file list atomically — keep the snapshot row as 'purged'
-    let tx = conn.unchecked_transaction()?;
-    crate::db::files::delete_version(&tx, snap_id)?;
-    tx.execute(
-        "UPDATE snapshots SET status = 'purged' WHERE id = ?1",
-        params![snap_id],
-    )?;
-
-    events::log_field_change(
-        &tx,
-        "snapshot",
-        snap_id,
-        &format!("{unit_name}/v{version}"),
-        "purged",
-        "status",
-        Some("reclaimable"),
-        "purged",
-        Some(unit.tenant_id),
-    )?;
-    tx.commit()?;
+    let purge = crate::destructive::snapshot::plan_purge(conn, unit_name, version)?;
+    crate::destructive::snapshot::apply_purge(conn, &purge)?;
 
     if json_output {
         crate::render::print_json(

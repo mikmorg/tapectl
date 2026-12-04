@@ -4,6 +4,9 @@
 //! commits and unlinks. The CLI (`cli::operations`) keeps the prints and
 //! the `--json`; `cli::snapshot`'s dry run asks the same refusals
 //! ([`snapshot_on_tape_refusal`], [`snapshot_write_hold_refusal`]).
+//!
+//! And `snapshot purge` (R3 step 3) in the same shape: [`plan_purge`]
+//! reads and refuses, [`apply_purge`] commits, as before the move.
 
 use rusqlite::{params, Connection, Transaction};
 
@@ -269,7 +272,7 @@ pub(crate) fn apply_delete(conn: &Connection, delete: SnapshotDelete<'_>) -> Res
     // One transaction, including the event (issue #55): as bare
     // `conn.execute` calls, a failure partway left a half-deleted snapshot —
     // e.g. `stage_slices` gone but `stage_sets` still present, referencing
-    // slices that no longer exist. Mirrors `cli::operations::snapshot_purge`, which
+    // slices that no longer exist. Mirrors `apply_purge` (`snapshot purge`), which
     // already had this treatment.
     //
     // The new head (issue #176): a snapshot's `writes` row can sit at any
@@ -404,4 +407,79 @@ pub(crate) fn apply_delete(conn: &Connection, delete: SnapshotDelete<'_>) -> Res
         );
     }
     Ok(status)
+}
+
+/// `snapshot purge`'s facts ([`plan_purge`]): a `reclaimable` snapshot and
+/// its unit's tenant.
+pub(crate) struct SnapshotPurge {
+    unit_name: String,
+    version: i64,
+    tenant_id: i64,
+    snap_id: i64,
+}
+
+/// Read `snapshot purge`'s facts. Writes nothing; a snapshot that is not
+/// `reclaimable` is refused, the refusal the `Err`.
+pub(crate) fn plan_purge(
+    conn: &Connection,
+    unit_name: &str,
+    version: i64,
+) -> Result<SnapshotPurge> {
+    let unit = queries::get_unit_by_name(conn, unit_name)?
+        .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
+
+    let (snap_id, status): (i64, String) = conn
+        .query_row(
+            "SELECT id, status FROM snapshots WHERE unit_id = ?1 AND version = ?2",
+            params![unit.id, version],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| {
+            TapectlError::Other(format!("snapshot v{version} not found for \"{unit_name}\""))
+        })?;
+
+    if status != "reclaimable" {
+        return Err(TapectlError::Other(format!(
+            "snapshot v{version} status is \"{status}\", must be \"reclaimable\" to purge"
+        )));
+    }
+
+    Ok(SnapshotPurge {
+        unit_name: unit_name.to_string(),
+        version,
+        tenant_id: unit.tenant_id,
+        snap_id,
+    })
+}
+
+/// Commit `snapshot purge`: the version's `files` rows removed and the
+/// snapshot kept as `purged`, with its audit row, in one transaction.
+pub(crate) fn apply_purge(conn: &Connection, purge: &SnapshotPurge) -> Result<()> {
+    let (unit_name, version, tenant_id, snap_id) = (
+        purge.unit_name.as_str(),
+        purge.version,
+        purge.tenant_id,
+        purge.snap_id,
+    );
+    // Delete the file list atomically — keep the snapshot row as 'purged'
+    let tx = conn.unchecked_transaction()?;
+    crate::db::files::delete_version(&tx, snap_id)?;
+    tx.execute(
+        "UPDATE snapshots SET status = 'purged' WHERE id = ?1",
+        params![snap_id],
+    )?;
+
+    events::log_field_change(
+        &tx,
+        "snapshot",
+        snap_id,
+        &format!("{unit_name}/v{version}"),
+        "purged",
+        "status",
+        Some("reclaimable"),
+        "purged",
+        Some(tenant_id),
+    )?;
+    tx.commit()?;
+    Ok(())
 }
