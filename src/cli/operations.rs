@@ -9,9 +9,9 @@ use crate::db::{events, queries};
 #[cfg(test)]
 use crate::destructive::BEFORE_THE_COMMIT;
 use crate::destructive::{
-    before_the_commit, below_policy_facts, evidence_json, free_cartridge_if_last_live,
-    record_cartridge_erased, refuse_if_the_floor_moved, refuse_last_eligible_copy, retire_impacts,
-    retire_impacts_json, retire_refusal_json, RetireImpact,
+    before_the_commit, below_policy_facts, evidence_json, record_cartridge_erased,
+    refuse_if_the_floor_moved, refuse_last_eligible_copy, retire_impacts, retire_impacts_json,
+    retire_refusal_json, Commit, RetireImpact, Tier,
 };
 use crate::error::{Result, TapectlError};
 
@@ -454,9 +454,10 @@ pub fn unit_check_integrity(conn: &Connection, unit_name: &str, json_output: boo
 ///    past it, and it runs first so no prompt can arrive before it.
 /// 2. **Tier 2, overridable.** If the retirement leaves a live version
 ///    below its RESOLVED policy but above zero
-///    ([`below_policy_facts`]), the facts are displayed and consent is
-///    required; `--yes` overrides, and a non-interactive session with no
-///    `--yes` refuses rather than assuming consent (see `cli::consent`).
+///    ([`crate::destructive::below_policy_facts`]), the facts are displayed
+///    and consent is required; `--yes` overrides, and a non-interactive
+///    session with no `--yes` refuses rather than assuming consent (see
+///    `cli::consent`).
 ///
 /// Tier 1 (ADR-0004) is unchanged and never gates: evidence age is
 /// displayed for every impacted unit that retains coverage, both in the
@@ -475,38 +476,10 @@ pub fn volume_retire(
     dry_run: bool,
     json_output: bool,
 ) -> Result<()> {
-    let (vol_id, status, condition): (i64, String, String) = conn
-        .query_row(
-            "SELECT id, status, observed_condition FROM volumes WHERE label = ?1",
-            params![label],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
-
-    // Issue #461: a live session on this volume (a write, a resume, a
-    // verify, a re-confirm) records the volume's status when it finishes, so
-    // retiring it underneath is refused, without waiting, before anything is
-    // read, asked or changed — a fact, ahead of consent. Held through the
-    // impact analysis, the floor, the prompt and the write, so they all see
-    // one volume. A dry run changes nothing and takes no lock.
-    let _volume_lock = if dry_run {
-        None
-    } else {
-        Some(crate::staging::lock::acquire_volume_to_change(
-            conn,
-            vol_id,
-            label,
-            &format!("retire volume \"{label}\""),
-        )?)
-    };
-
-    let impacts = retire_impacts(conn, vol_id)?;
-
-    let at_risk: Vec<String> = impacts
-        .iter()
-        .filter(|impact| impact.other_copies == 0)
-        .map(|impact| impact.unit_name.clone())
-        .collect();
+    // The volume, its lock (none on a dry run), the impact analysis.
+    let retire = crate::destructive::volume::plan_retire(conn, label, dry_run)?;
+    let (vol_id, status, condition) = (retire.vol_id, &retire.status, &retire.condition);
+    let (impacts, at_risk) = (&retire.impacts, &retire.at_risk);
 
     // --dry-run: report the impact analysis and stop, before any consent
     // prompt and before any mutation.
@@ -514,27 +487,27 @@ pub fn volume_retire(
         if json_output {
             let mut obj = serde_json::json!({
                 "volume": label,
-                "affected_units": retire_impacts_json(&impacts),
+                "affected_units": retire_impacts_json(impacts),
                 "at_risk_units": at_risk,
             });
             obj["dry_run"] = serde_json::json!(true);
             crate::render::print_json(&obj);
         } else {
-            print_retire_impact(label, &status, &condition, &impacts, &at_risk);
+            print_retire_impact(label, status, condition, impacts, at_risk);
             println!("\n  DRY RUN — no changes made.");
         }
         return Ok(());
     }
 
-    let action = format!("retire volume \"{label}\"");
+    let action = &retire.action;
 
     // ADR-0008 TIER 3, the absolute floor (ADR-0012, issue #147). First,
     // and structurally undefeatable -- `refuse_last_eligible_copy` takes no
     // `force`, so `assume_yes` is not even in scope for this decision.
-    if let Err(e) = refuse_last_eligible_copy(conn, &action, label, &impacts) {
+    if let Err(e) = retire.refuse_tier_three(conn) {
         if json_output {
             return Err(TapectlError::with_json(
-                retire_refusal_json(label, &impacts, &at_risk, &e.to_string()),
+                retire_refusal_json(label, impacts, at_risk, &e.to_string()),
                 e,
             ));
         } else {
@@ -543,7 +516,7 @@ pub fn volume_retire(
             // error handler prints it to stderr on the way out; echoing it
             // here too would give the operator the same three paragraphs
             // twice at the one moment they most need to read them once.
-            print_retire_impact(label, &status, &condition, &impacts, &at_risk);
+            print_retire_impact(label, status, condition, impacts, at_risk);
         }
         return Err(e);
     }
@@ -556,8 +529,7 @@ pub fn volume_retire(
     // unit whose only claim is on this very volume while it sits
     // quarantined, or on a version already released, was at zero before
     // this command ran and stays there. Worth showing; not worth refusing.
-    let below_policy = below_policy_facts(conn, config, &impacts)?;
-    if !at_risk.is_empty() || !below_policy.is_empty() {
+    if let Tier::Two { below_policy } = retire.tier(conn, config)? {
         let mut facts: Vec<String> = at_risk
             .iter()
             .map(|name| {
@@ -570,7 +542,7 @@ pub fn volume_retire(
         // picture, not just the zero-copy units (issue #91). Tier 1 is
         // display-only here too -- these units never gate the prompt.
         let now = chrono::Utc::now().naive_utc();
-        for impact in &impacts {
+        for impact in impacts {
             if impact.other_copies != 0 {
                 if let Some(line) =
                     crate::policy::evidence::describe(&impact.unit_name, &impact.evidence, now)
@@ -580,77 +552,53 @@ pub fn volume_retire(
             }
         }
 
-        if let Err(e) = crate::cli::consent::confirm(&action, &facts, assume_yes) {
+        if let Err(e) = crate::cli::consent::confirm(action, &facts, assume_yes) {
             let reason = e.to_string();
             if json_output {
                 return Err(TapectlError::with_json(
-                    retire_refusal_json(label, &impacts, &at_risk, &reason),
+                    retire_refusal_json(label, impacts, at_risk, &reason),
                     e,
                 ));
             } else {
                 // Impact analysis only, same as the Tier-3 path above: the
                 // refusal now carries its facts (`cli::consent`), and
                 // `main` prints it to stderr on the way out. One copy.
-                print_retire_impact(label, &status, &condition, &impacts, &at_risk);
+                print_retire_impact(label, status, condition, impacts, at_risk);
             }
             return Err(e);
         }
     }
 
     if !json_output {
-        print_retire_impact(label, &status, &condition, &impacts, &at_risk);
+        print_retire_impact(label, status, condition, impacts, at_risk);
     }
 
-    // Actually retire. ONE transaction: the volume's status and the
-    // cartridge's are the two halves of the same fact (ADR-0011, "Retiring a
-    // volume frees its cartridge"), and a crash between them would leave a
-    // cartridge marked in_use with nothing live on it — a tape the operator
-    // is told not to reuse and has no reason not to.
-    //
-    // A-2 (#613): IMMEDIATE, and the floor read again inside it before
-    // anything is written, since the prompt above can wait while another
-    // command gives up the unit's other copy.
-    before_the_commit();
-    let tx = crate::db::busy::immediate_tx(conn)?;
-    if let Err(e) = refuse_if_the_floor_moved(&tx, &action, &[(vol_id, label)]) {
-        drop(tx);
-        if json_output {
-            let now = retire_impacts(conn, vol_id)?;
-            let at_risk_now: Vec<String> = now
-                .iter()
-                .filter(|impact| impact.other_copies == 0)
-                .map(|impact| impact.unit_name.clone())
-                .collect();
-            return Err(TapectlError::with_json(
-                retire_refusal_json(label, &now, &at_risk_now, &e.to_string()),
-                e,
-            ));
+    // Actually retire: one IMMEDIATE transaction, the floor read again
+    // inside it (`destructive::volume::apply_retire`).
+    let freed = match crate::destructive::volume::apply_retire(conn, &retire)? {
+        Commit::Done(freed) => freed,
+        Commit::FloorMoved(e) => {
+            if json_output {
+                let now = retire_impacts(conn, vol_id)?;
+                let at_risk_now: Vec<String> = now
+                    .iter()
+                    .filter(|impact| impact.other_copies == 0)
+                    .map(|impact| impact.unit_name.clone())
+                    .collect();
+                return Err(TapectlError::with_json(
+                    retire_refusal_json(label, &now, &at_risk_now, &e.to_string()),
+                    e,
+                ));
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
-    tx.execute(
-        "UPDATE volumes SET status = 'retired' WHERE id = ?1",
-        params![vol_id],
-    )?;
-    events::log_field_change(
-        &tx,
-        "volume",
-        vol_id,
-        label,
-        "retired",
-        "status",
-        Some(&status),
-        "retired",
-        None,
-    )?;
-    let freed = free_cartridge_if_last_live(&tx, vol_id)?;
-    tx.commit()?;
+    };
 
     // `--json` speaks once the change is written: a refusal above is its
     // own JSON object, never a second one after this.
     if json_output {
         crate::render::print_json(
-            &serde_json::json!({"volume": label, "affected_units": retire_impacts_json(&impacts)}),
+            &serde_json::json!({"volume": label, "affected_units": retire_impacts_json(impacts)}),
         );
     } else {
         println!("  Volume \"{label}\" retired.");

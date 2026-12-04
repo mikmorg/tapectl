@@ -1,13 +1,151 @@
 //! The volume commands of the retire family (R3, #618; ADR-0012 items 329
-//! and 331): `volume unretire`, each as a `plan` that reads the facts and
-//! writes nothing, and an `apply` that commits them. The CLI
-//! (`cli::operations`) keeps every print, the `--json` and the prompt.
+//! and 331): `volume retire` and `volume unretire`, each as a `plan` that
+//! reads the facts and writes nothing, and an `apply` that commits them. The
+//! CLI (`cli::operations`) keeps every print, the `--json` and the prompt.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::cartridge::free_cartridge_if_last_live;
+use super::commit::{before_the_commit, refuse_if_the_floor_moved, Commit, Tier};
+use super::impacts::{below_policy_facts, refuse_last_eligible_copy, retire_impacts, RetireImpact};
+use crate::config::Config;
 use crate::db::events;
 use crate::error::{Result, TapectlError};
 use crate::staging::lock::VolumeLock;
+
+/// `volume retire`'s plan: the volume, its lock (none on a dry run), and the
+/// impact analysis the dry run, the floor, the prompt and the commit all
+/// read.
+pub(crate) struct Retire {
+    pub(crate) vol_id: i64,
+    label: String,
+    /// The volume's status before the retirement, and its condition.
+    pub(crate) status: String,
+    pub(crate) condition: String,
+    /// [`retire_impacts`] of the volume.
+    pub(crate) impacts: Vec<RetireImpact>,
+    /// The units the impact analysis reads as left with no copy.
+    pub(crate) at_risk: Vec<String>,
+    /// What the floor and the prompt call the act.
+    pub(crate) action: String,
+    /// Held to the end of the command, through its prints.
+    _volume_lock: Option<VolumeLock>,
+}
+
+/// Read `volume retire`'s facts: the volume by label, its lock, and the
+/// impact analysis. Writes nothing.
+pub(crate) fn plan_retire(conn: &Connection, label: &str, dry_run: bool) -> Result<Retire> {
+    let (vol_id, status, condition): (i64, String, String) = conn
+        .query_row(
+            "SELECT id, status, observed_condition FROM volumes WHERE label = ?1",
+            params![label],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+
+    // Issue #461: a live session on this volume (a write, a resume, a
+    // verify, a re-confirm) records the volume's status when it finishes, so
+    // retiring it underneath is refused, without waiting, before anything is
+    // read, asked or changed — a fact, ahead of consent. Held through the
+    // impact analysis, the floor, the prompt and the write, so they all see
+    // one volume. A dry run changes nothing and takes no lock.
+    let _volume_lock = if dry_run {
+        None
+    } else {
+        Some(crate::staging::lock::acquire_volume_to_change(
+            conn,
+            vol_id,
+            label,
+            &format!("retire volume \"{label}\""),
+        )?)
+    };
+
+    let impacts = retire_impacts(conn, vol_id)?;
+
+    let at_risk: Vec<String> = impacts
+        .iter()
+        .filter(|impact| impact.other_copies == 0)
+        .map(|impact| impact.unit_name.clone())
+        .collect();
+
+    Ok(Retire {
+        vol_id,
+        label: label.to_string(),
+        status,
+        condition,
+        impacts,
+        at_risk,
+        action: format!("retire volume \"{label}\""),
+        _volume_lock,
+    })
+}
+
+impl Retire {
+    /// ADR-0008 Tier 3, the absolute floor ([`refuse_last_eligible_copy`]):
+    /// its refusal is the `Err`. It takes no `force`.
+    pub(crate) fn refuse_tier_three(&self, conn: &Connection) -> Result<()> {
+        refuse_last_eligible_copy(conn, &self.action, &self.label, &self.impacts)
+    }
+
+    /// ADR-0008 Tier 2 or Tier 1, once the floor has passed: consent is
+    /// asked when a unit is read as left with no copy, or a live version is
+    /// left below its resolved policy ([`below_policy_facts`]).
+    pub(crate) fn tier(&self, conn: &Connection, config: &Config) -> Result<Tier> {
+        let below_policy = below_policy_facts(conn, config, &self.impacts)?;
+        Ok(if !self.at_risk.is_empty() || !below_policy.is_empty() {
+            Tier::Two { below_policy }
+        } else {
+            Tier::One
+        })
+    }
+}
+
+/// Commit `volume retire`: the floor read again inside the IMMEDIATE
+/// transaction ([`refuse_if_the_floor_moved`]), then the volume's status,
+/// its audit row and its cartridge ([`free_cartridge_if_last_live`]).
+/// Returns the barcode of a cartridge it freed.
+pub(crate) fn apply_retire(conn: &Connection, retire: &Retire) -> Result<Commit<Option<String>>> {
+    let (vol_id, label, status, action) = (
+        retire.vol_id,
+        retire.label.as_str(),
+        &retire.status,
+        &retire.action,
+    );
+    // Actually retire. ONE transaction: the volume's status and the
+    // cartridge's are the two halves of the same fact (ADR-0011, "Retiring a
+    // volume frees its cartridge"), and a crash between them would leave a
+    // cartridge marked in_use with nothing live on it — a tape the operator
+    // is told not to reuse and has no reason not to.
+    //
+    // A-2 (#613): IMMEDIATE, and the floor read again inside it before
+    // anything is written, since the prompt above can wait while another
+    // command gives up the unit's other copy.
+    before_the_commit();
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    if let Err(e) = refuse_if_the_floor_moved(&tx, action, &[(vol_id, label)]) {
+        drop(tx);
+        return Ok(Commit::FloorMoved(e));
+    }
+    tx.execute(
+        "UPDATE volumes SET status = 'retired' WHERE id = ?1",
+        params![vol_id],
+    )?;
+    events::log_field_change(
+        &tx,
+        "volume",
+        vol_id,
+        label,
+        "retired",
+        "status",
+        Some(status),
+        "retired",
+        None,
+    )?;
+    let freed = free_cartridge_if_last_live(&tx, vol_id)?;
+    tx.commit()?;
+
+    Ok(Commit::Done(freed))
+}
 
 /// `volume unretire`'s plan: the volume, its lock (none on a dry run), and
 /// what [`plan_volume_return`] read of its retirement before the

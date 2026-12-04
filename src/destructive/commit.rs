@@ -7,6 +7,26 @@ use rusqlite::Connection;
 use super::impacts::{refuse_last_eligible_copy, retire_impacts};
 use crate::error::{Result, TapectlError};
 
+/// The consent a destructive command asks once its Tier-3 floor has passed
+/// (ADR-0008). The floor's refusal is an `Err` of its own, before this.
+pub(crate) enum Tier {
+    /// No prompt.
+    One,
+    /// Consent is asked; the facts include these, each a line of
+    /// `below_policy_facts` (a version left below its resolved policy).
+    Two { below_policy: Vec<String> },
+}
+
+/// What an `apply` that reads the floor again at the commit came to.
+pub(crate) enum Commit<T> {
+    /// Written and committed.
+    Done(T),
+    /// The floor, read again inside the transaction
+    /// ([`refuse_if_the_floor_moved`]), refused: the transaction was dropped
+    /// and nothing was written. The refusal is the command's error.
+    FloorMoved(TapectlError),
+}
+
 // A test's step between a destructive command's prompt and the transaction
 // that commits it (A-2 with LC-1, #613; ADR-0012 item 323): another command,
 // on another connection, changing what the prompt was answered on. One-shot:

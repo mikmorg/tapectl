@@ -18,7 +18,7 @@ pub(crate) mod volume;
 pub(crate) use cartridge::{free_cartridge_if_last_live, record_cartridge_erased};
 #[cfg(test)]
 pub(crate) use commit::BEFORE_THE_COMMIT;
-pub(crate) use commit::{before_the_commit, refuse_if_the_floor_moved};
+pub(crate) use commit::{before_the_commit, refuse_if_the_floor_moved, Commit, Tier};
 pub(crate) use impacts::{
     below_policy_facts, refuse_last_eligible_copy, retire_impacts, RetireImpact,
 };
