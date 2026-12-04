@@ -606,18 +606,56 @@ derive_nodes() {
   return 0
 }
 # tape_lock: the one-tape-user rule every harness honours (the gate, the
-# lifecycle suite, lto6-measure, lto6-fill). Step 13 takes it for its writes;
-# step 12 must NOT (the suite takes it itself, and a parent holding it would
-# deadlock the child -- flock is per open file description).
-# TAPECTL_TAPE_LOCK is a test seam, as TAPECTL_INSTALL_BIN is: the ungated
-# step-13 tests (tests/first_run_volume_state.rs) point it at a file of their
-# own, so they never hold the lock a gate on the same host needs.
-TAPE_LOCK="${TAPECTL_TAPE_LOCK:-/tmp/tapectl-tape.lock}"
-# A symlink at the fixed name would send `exec 9>` to its target, truncating it as
-# the invoker (#543): a link is refused, never followed. (A directory only the
-# operator and the service user can write would close the name altogether, but
-# every harness takes this path: moving it is one change in all of them.)
-tape_lock() { [ ! -L "$TAPE_LOCK" ] || die "$TAPE_LOCK is a symbolic link: it is not followed. Look at who made it, remove it, and run again"; exec 9>"$TAPE_LOCK"; flock -n 9 || die "another process holds the tape lock ($TAPE_LOCK) — a gate, a rehearsal or a fill is using the drive; wait for it"; }
+# lifecycle suite, the acceptance scripts, the profiler). Step 13 takes it for
+# its writes; step 12 must NOT (the suite takes it itself, and a parent holding
+# it would deadlock the child -- flock is per open file description).
+# The lock is /run/tapectl/tape.lock, in the operator's own 0700 directory
+# (#603): lib/tape-lock.sh (sourced below) sets TAPE_LOCK and refuses a
+# directory that is missing, a link, not the operator's or writable by others,
+# and a lock that is a link (#543). TAPECTL_TAPE_LOCK is its test seam, as
+# TAPECTL_INSTALL_BIN is: the ungated step-13 tests
+# (tests/first_run_volume_state.rs) point it at a file of their own, so they
+# never hold the lock a gate on the same host needs. install_tape_lock_dir
+# (step 6, and --upgrade's step 6) installs the tmpfiles.d file that makes the
+# directory at every boot.
+tape_lock() { tape_lock_take 9 "$TAPE_LOCK" "a gate, a rehearsal or a fill is using the drive; wait for it"; }
+# install_tape_lock_dir: contrib/tmpfiles.d/tapectl.conf, rendered for the
+# operator (you: the account running this and its primary group), into /etc/tmpfiles.d, then
+# systemd-tmpfiles --create makes /run/tapectl now; /run is emptied at every
+# boot and the file makes it again. TAPECTL_TMPFILES_DIR is a test seam, as
+# install-systemd.sh's TAPECTL_UNIT_DIR is: the mhvtl harnesses point it into
+# their workspace. Under --home without it, /etc is the host's and a throwaway
+# home installs nothing there (as the home pointer, #543): the mhvtl harnesses
+# make /run/tapectl themselves.
+TMPFILES_DIR="${TAPECTL_TMPFILES_DIR:-/etc/tmpfiles.d}"
+install_tape_lock_dir() {
+  local conf="$TMPFILES_DIR/tapectl.conf" me grp want tmp
+  if [ -n "$HOME_DIR" ] && [ -z "${TAPECTL_TMPFILES_DIR:-}" ]; then
+    note "the tape lock's directory: nothing installed for --home $HOME_DIR ($conf is the host's, not a throwaway home's; TAPECTL_TMPFILES_DIR names one of its own)"
+    return 0
+  fi
+  # The account running this (its effective uid, the one tape_lock_check
+  # holds the directory to), never $USER, which the environment can say otherwise.
+  me="$(id -un)"; grp="$(id -gn)"
+  want="$(sed -e "s|@OPERATOR@|$me|" -e "s|@OPERATOR_GROUP@|$grp|" "$REPO/contrib/tmpfiles.d/tapectl.conf")"
+  if [ -f "$conf" ] && [ "$(cat "$conf")" = "$want" ]; then
+    ok "$conf is installed already ($TAPE_LOCK_DIR_DEFAULT: $me's, mode 0700)"
+  else
+    if [ -e "$conf" ]; then
+      note "$conf is there and differs from the one this run would install:"
+      diff <(cat "$conf") <(printf '%s\n' "$want") | sed 's/^/     /' || true
+    fi
+    confirm "Install $conf (sudo): $TAPE_LOCK_DIR_DEFAULT, the tape lock's directory, $me's at mode 0700, made at every boot?" \
+      || die "the tape scripts (step 12's rehearsal, step 13) refuse without $TAPE_LOCK_DIR_DEFAULT; re-run this step when it may be installed"
+    tmp="$(mktemp)"
+    printf '%s\n' "$want" > "$tmp"
+    run sudo install -D -m 0644 "$tmp" "$conf" || { rm -f "$tmp"; die "could not install $conf"; }
+    rm -f "$tmp"
+  fi
+  run sudo systemd-tmpfiles --create "$conf" || die "systemd-tmpfiles --create $conf failed (above)"
+  tape_lock_check "$TAPE_LOCK_DIR_DEFAULT/tape.lock"
+  ok "the tape lock: $TAPE_LOCK_DIR_DEFAULT/tape.lock ($TAPE_LOCK_DIR_DEFAULT is $me's, mode 0700)"
+}
 # Item 190: step 12 and the drive poll. A poll during the rehearsal records the
 # test cartridge in the PRODUCTION catalog: the rehearsal's homes are throwaway
 # ones, so the production drive lock never sees it. drive_poll_pause refuses
@@ -711,6 +749,9 @@ mam_preview() {
 . "$(dirname "${BASH_SOURCE[0]}")/lib/drive-generation.sh"
 # shellcheck source=lib/volume-state.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib/volume-state.sh"
+# The tape lock and its directory (#603): TAPE_LOCK, tape_lock_take, tape_lock_check.
+# shellcheck source=lib/tape-lock.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/tape-lock.sh"
 # The heir kit is YOUR artifact to print, but escrow-kit chmods its out dir 0700
 # as whoever runs it. Hand the dir to the service user for the write, take it back after.
 kit_prepare() {
@@ -1237,7 +1278,17 @@ ok "the catalog's schema: $_before → $_after"
 
 # ---------------------------------------------------------------- upgrade 6
 uhdr 6 "Step 14 again: the units, the wrapper and the timers"
-uskip || { need_new; upgrade_child 14; }
+uskip || {
+need_new
+# #603: the tape lock left /tmp before step 9's rehearsal takes it. The same
+# file step 6 of a first install puts in place.
+explain <<'EOF'
+The tape lock moved: every tape script now takes /run/tapectl/tape.lock, in a directory that is yours alone (mode 0700), where the old /tmp/tapectl-tape.lock was a name any account could take first. /etc/tmpfiles.d/tapectl.conf makes the directory at every boot; it is installed here, before step 9's rehearsal takes the lock.
+EOF
+install_tape_lock_dir
+note "/tmp/tapectl-tape.lock is no longer used: no tape script takes it now. A copy of it left in /tmp is harmless, and can be removed"
+upgrade_child 14
+}
 
 # ---------------------------------------------------------------- upgrade 7
 uhdr 7 "The release's own steps"
@@ -1605,6 +1656,8 @@ hdr 6 "Find the tape drive — by serial, never by number"
 skip_if || {
 explain <<'EOF'
 /dev/nstN numbers move across reboots on any host with more than one SCSI device. The stable name is the serial under /dev/tape/by-id/. tapectl's config stores that path. The drive's second node, /dev/sgN, is where health pages and the cartridge chip (MAM) are read; it moves too, so it is taken from the kernel's own binding of the tape node (sysfs), and tapectl re-checks that pairing every time it resolves the drive — `config check` warns and `volume write` refuses if the two nodes ever name different drives. Nothing in this step touches the tape.
+
+The tape lock: every tapectl tape script (step 12's rehearsal, step 13, the acceptance scripts, the profiler) takes /run/tapectl/tape.lock before it touches the drive, so only one runs at a time. /run/tapectl is yours alone (mode 0700), so no other account can take the lock first and hold the scripts out. /run is emptied at every boot: this step installs /etc/tmpfiles.d/tapectl.conf, which makes the directory again at boot.
 EOF
 run ls -l /dev/tape/by-id/ || note "(no /dev/tape/by-id — is a drive attached?)"
 command -v lsscsi >/dev/null 2>&1 && run lsscsi -g || true
@@ -1655,6 +1708,7 @@ if [ "$SVC_MODE" = 1 ]; then
 fi
 run as_svc mt -f "$DEVICE" status || note "mt status failed — is a cartridge loaded, and is the device readable?"
 ok "drive: $DEVICE ($NST), sg: $SG$( [ "$SVC_MODE" = 1 ] && echo " — openable by $SVC_USER" )"
+install_tape_lock_dir
 }
 
 # ================================================================ step 7
@@ -2286,7 +2340,7 @@ except Exception: pass' 2>/dev/null || true)"
   fi
   tape_lock
   explain <<'EOF'
-A QUIET HOST WHILE THE TAPE RUNS. The drive streams at up to 160 MB/s and stops and restarts (wasting tape and time) whenever the host feeds it slower than about 54 MB/s. The write below, and its readback of every file, each move every byte through this machine, for as long as the data takes. Before you confirm: stop or pause anything on this host that competes for CPU, memory or the staging disk — CI runners and their timers, container builds, other backups. The host's known contenders are the units listed below (CONTENDER_UNITS in its profile); on the dev VM they were the homorg runner's timers, and the end-of-tape fill on 2026-09-24 only ran clean because they were paused. Nothing else should touch the drive: every tapectl harness takes /tmp/tapectl-tape.lock, and so does this step. To help, this step raises its own CPU and I/O priority once (sudo renice and ionice: one password prompt; TAPE_NICE and TAPE_IONICE in the profile; ADR-0012 2026-10-15 item 58), so the tape commands it starts run at that priority; that outranks other work on the host, it does not replace the quiet.
+A QUIET HOST WHILE THE TAPE RUNS. The drive streams at up to 160 MB/s and stops and restarts (wasting tape and time) whenever the host feeds it slower than about 54 MB/s. The write below, and its readback of every file, each move every byte through this machine, for as long as the data takes. Before you confirm: stop or pause anything on this host that competes for CPU, memory or the staging disk — CI runners and their timers, container builds, other backups. The host's known contenders are the units listed below (CONTENDER_UNITS in its profile); on the dev VM they were the homorg runner's timers, and the end-of-tape fill on 2026-09-24 only ran clean because they were paused. Nothing else should touch the drive: every tapectl harness takes the tape lock (/run/tapectl/tape.lock), and so does this step. To help, this step raises its own CPU and I/O priority once (sudo renice and ionice: one password prompt; TAPE_NICE and TAPE_IONICE in the profile; ADR-0012 2026-10-15 item 58), so the tape commands it starts run at that priority; that outranks other work on the host, it does not replace the quiet.
 
 `tapectl host check` measures this (load, free memory, memory and I/O pressure, contender processes and units) and runs just before the WRITE confirmation below; you can run it yourself any time.
 EOF

@@ -1,12 +1,11 @@
 //! #543's low findings in `scripts/first-run.sh` and `docs/install.md`.
 //!
 //! The upgrade needs a release tag, an installed binary and a catalog, so most
-//! of these read the script's text, as `first_run_refusal_phrases.rs` does; the
-//! tape lock's one line is run for real. The rest is the coordinator's run of
+//! of these read the script's text, as `first_run_refusal_phrases.rs` does (the
+//! tape lock is run for real in `script_tape_lock.rs`). The rest is the coordinator's run of
 //! `scripts/upgrade-mhvtl.sh` (the report of T5.5 names it).
 
 use std::path::Path;
-use std::process::Command;
 
 fn read(rel: &str) -> String {
     std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel))
@@ -153,31 +152,5 @@ fn install_md_agrees_with_tapectl_op_on_volume_init() {
     );
 }
 
-/// The lock's fixed name in /tmp is not followed when it is a symbolic link.
-#[test]
-fn the_tape_lock_does_not_follow_a_symlink() {
-    let s = read("scripts/first-run.sh");
-    let line = s
-        .lines()
-        .find(|l| l.starts_with("tape_lock() {"))
-        .expect("tape_lock");
-    let dir = tempfile::tempdir().unwrap();
-    let victim = dir.path().join("victim");
-    std::fs::write(&victim, "precious").unwrap();
-    let lock = dir.path().join("lock");
-    std::os::unix::fs::symlink(&victim, &lock).unwrap();
-    let prog = format!(
-        "die() {{ echo \"$*\" >&2; exit 7; }}\nTAPE_LOCK={}\n{line}\ntape_lock\necho locked\n",
-        lock.display()
-    );
-    let o = Command::new("bash").arg("-c").arg(&prog).output().unwrap();
-    assert_eq!(o.status.code(), Some(7), "{o:?}");
-    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
-    // Positive control: a plain file is taken.
-    std::fs::remove_file(&lock).unwrap();
-    let o = Command::new("bash").arg("-c").arg(&prog).output().unwrap();
-    assert!(
-        String::from_utf8_lossy(&o.stdout).contains("locked"),
-        "{o:?}"
-    );
-}
+// The tape lock's own rules (#543's symlink, #603's directory) are run for real
+// in tests/script_tape_lock.rs, against scripts/lib/tape-lock.sh.

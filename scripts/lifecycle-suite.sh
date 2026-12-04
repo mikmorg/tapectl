@@ -169,6 +169,9 @@ case "$ERASE_MODE" in long|short) ;; *)
 esac
 
 die() { echo "LIFECYCLE PRECONDITION FAILED: $*" >&2; exit 2; }
+# The tape lock and its directory (#603): TAPE_LOCK, tape_lock_mkdir, tape_lock_take.
+# shellcheck source=lib/tape-lock.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/tape-lock.sh"
 
 # ---------- mode setup: dry-run gets placeholders, real gets the real thing ----------
 # Both branches leave behind the SAME variable set (RUN, HOME_DIR, CFG, SRC,
@@ -201,9 +204,10 @@ else
 
     # Single-drive rule (#9): one tape user at a time, across processes —
     # shared with the gate and lto6-measure.sh so nothing ever contends for
-    # the drive.
-    exec 9>/tmp/tapectl-tape.lock
-    flock -n 9 || die "another process holds the tape lock (/tmp/tapectl-tape.lock)"
+    # the drive. /run/tapectl/tape.lock, in the operator's own 0700 directory
+    # (#603), made here when it is missing; never in --dry-run.
+    tape_lock_mkdir "$TAPE_LOCK"
+    tape_lock_take 9 "$TAPE_LOCK"
 
     # ---------- device discovery, with a real-drive fallback (issue #67 idiom) ----------
     # mhvtl-device.sh dies (exit 2) at "no device.conf Drive matches" before

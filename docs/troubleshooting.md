@@ -751,12 +751,18 @@ that the [daily drive poll](operator-guide.md#the-daily-drive-poll) skips
 (exit 75) instead of reading the drive's log pages under a running command. A
 command that finds it held waits up to a minute (a poll takes seconds), then
 warns `another process has held this drive's lock` and carries on, so a second
-command still meets the kernel's "busy". The file `/tmp/tapectl-tape.lock`
+command still meets the kernel's "busy". The file `/run/tapectl/tape.lock`
 belongs to the test harnesses (`scripts/mhvtl-verify-gate.sh`,
-`scripts/lifecycle-suite.sh`, `scripts/lto6-measure.sh`,
-`scripts/lto6-fill.sh`, `scripts/lto-profile.sh`) and to `first-run.sh` step 13 (the step-12 rehearsal
+`scripts/lifecycle-suite.sh`, `scripts/lto-profile.sh` and the wrappers
+`scripts/lto6-measure.sh` and `scripts/lto6-fill.sh`, and the acceptance
+scripts) and to `first-run.sh` step 13 (the step-12 rehearsal
 takes it through `lifecycle-suite.sh`); a plain `tapectl` command neither
-takes nor checks it. The
+takes nor checks it. Its directory, `/run/tapectl`, is the operator's alone
+(mode 0700), so no other account can take the lock first; `first-run.sh` step 6
+installs `/etc/tmpfiles.d/tapectl.conf`, which makes it at every boot. A script
+refuses, naming the remedy, when the directory is missing, a symbolic link, not
+the operator's, or writable by group or others. Before 2.1.1 the lock was
+`/tmp/tapectl-tape.lock`; nothing takes that file now. The
 [operator guide](operator-guide.md#a-quiet-host-while-the-tape-runs) asks you
 to keep everything else off the drive while a tape runs.
 
