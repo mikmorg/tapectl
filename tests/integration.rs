@@ -1292,7 +1292,9 @@ fn test_nonexistent_lookups_return_none() {
     use tapectl::db::queries;
     let (_tmp, conn, _home) = setup();
 
-    assert!(queries::get_tenant_by_name(&conn, "ghost").unwrap().is_none());
+    assert!(queries::get_tenant_by_name(&conn, "ghost")
+        .unwrap()
+        .is_none());
     assert!(queries::get_unit_by_name(&conn, "ghost").unwrap().is_none());
     assert!(queries::get_archive_set_id_by_name(&conn, "ghost")
         .unwrap()
@@ -1314,7 +1316,10 @@ fn test_nonexistent_lookups_return_none() {
     )
     .unwrap();
     assert_eq!(
-        queries::get_tenant_by_name(&conn, "op").unwrap().unwrap().name,
+        queries::get_tenant_by_name(&conn, "op")
+            .unwrap()
+            .unwrap()
+            .name,
         "op"
     );
     assert_eq!(
@@ -1325,7 +1330,10 @@ fn test_nonexistent_lookups_return_none() {
         .unwrap()
         .is_some());
     assert!(queries::find_cartridge(&conn, "BC0001").unwrap().is_some());
-    assert_eq!(tapectl::tenant::require_tenant(&conn, "op").unwrap().name, "op");
+    assert_eq!(
+        tapectl::tenant::require_tenant(&conn, "op").unwrap().name,
+        "op"
+    );
 }
 
 // ── Schema rules, continued ──
