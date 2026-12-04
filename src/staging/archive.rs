@@ -773,3 +773,650 @@ pub(crate) mod row_hook {
         }
     }
 }
+
+/// #601: a stage's slices encrypted and written on threads of their own
+/// hold every byte ADR-0012 item 333 names to what the serial staging
+/// writes, end to end through `stage_create`; a failure at any slice ends
+/// the stage as it did, and leaves nothing behind.
+#[cfg(test)]
+mod parallel_tests {
+    use std::fs;
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use rusqlite::{params, Connection};
+    use sha2::Digest;
+    use tempfile::TempDir;
+
+    use super::super::files::faults::{self, Faults};
+    use super::super::tests::{restage, setup_unit_with_excludes};
+    use super::super::*;
+    use super::{bound_hook, row_hook};
+    use crate::idmap::IdRow;
+    use crate::volume::filetable::Row;
+
+    /// The slice size of these tests: 64 KiB.
+    const S: usize = 64 * 1024;
+
+    fn sha_hex(b: &[u8]) -> String {
+        format!("{:x}", sha2::Sha256::digest(b))
+    }
+
+    fn mixed_bytes(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        let mut v = Vec::with_capacity(n);
+        while v.len() < n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if x.is_multiple_of(4) {
+                v.extend_from_slice(b"some words that repeat, ");
+            } else {
+                v.push(x as u8);
+            }
+        }
+        v.truncate(n);
+        v
+    }
+
+    /// A whole-second mtime: GNU tar writes no extended header for a short
+    /// name, so a file of `S - 512` bytes is a member of exactly `S`.
+    fn whole_second_mtime(p: &Path) {
+        let f = fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+    }
+
+    /// The matrix's tree: small members across several slices, a member of
+    /// exactly `slice_size`, a member larger than it (a run of three slices,
+    /// the last partial), a hard-link pair, an empty file, a folder, and a
+    /// late file after them all.
+    fn tree(src: &Path) {
+        for (i, len) in [3000usize, 7000, 20_000, 40_000, 9000].iter().enumerate() {
+            fs::write(
+                src.join(format!("a{i}.txt")),
+                mixed_bytes(*len, i as u64 + 1),
+            )
+            .unwrap();
+        }
+        let exact = src.join("b-exact.bin");
+        fs::write(&exact, mixed_bytes(S - 512, 7)).unwrap();
+        whole_second_mtime(&exact);
+        fs::write(src.join("c-run.bin"), mixed_bytes(2 * S + S / 2, 8)).unwrap();
+        fs::write(src.join("d-linked.bin"), mixed_bytes(30_000, 9)).unwrap();
+        fs::hard_link(src.join("d-linked.bin"), src.join("e-link.bin")).unwrap();
+        fs::write(src.join("f-empty"), b"").unwrap();
+        fs::create_dir_all(src.join("g")).unwrap();
+        fs::write(src.join("g/inner.txt"), mixed_bytes(12_000, 10)).unwrap();
+        fs::write(src.join("z-late.bin"), mixed_bytes(50_000, 11)).unwrap();
+    }
+
+    /// One slice, as item 333 holds it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Slice {
+        number: i64,
+        continues: bool,
+        size: i64,
+        sha_plain: String,
+        /// The age payload: the cut, or the packed frame.
+        payload: Vec<u8>,
+        /// `encrypted_bytes` less the age header: a function of the payload.
+        payload_len: i64,
+    }
+
+    /// A staging, as item 333 holds it. The ciphertext's size and hash are
+    /// not in it: age draws a fresh key, nonce and grease stanza for every
+    /// file (#489), so they differ between two serial stagings; each is
+    /// checked against its own file instead.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Staging {
+        stream_bytes: i64,
+        num_slices: i64,
+        compression: String,
+        level: Option<i64>,
+        slices: Vec<Slice>,
+        files: Vec<Row>,
+        ids: Vec<IdRow>,
+    }
+
+    fn identities(conn: &Connection, paths: &TapectlPaths) -> Vec<age::x25519::Identity> {
+        let ids =
+            crate::crypto::keys::load_tenant_identities(conn, &paths.keys_dir, "alice").unwrap();
+        assert!(!ids.is_empty(), "alice has keys");
+        ids
+    }
+
+    fn decrypt(ids: &[age::x25519::Identity], bytes: &[u8]) -> Vec<u8> {
+        let d = age::Decryptor::new(bytes).unwrap();
+        let mut r = d
+            .decrypt(ids.iter().map(|i| i as &dyn age::Identity))
+            .unwrap();
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    /// The length of an age file's header: through the `---` MAC line.
+    fn age_header_len(bytes: &[u8]) -> usize {
+        let at = bytes
+            .windows(5)
+            .position(|w| w == b"\n--- ")
+            .expect("an age header ends with its MAC line");
+        at + 1 + bytes[at + 1..].iter().position(|b| *b == b'\n').unwrap() + 1
+    }
+
+    /// The cut a payload decodes to under `compression`.
+    fn cut_of(compression: &str, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        match compression {
+            "none" => out.extend_from_slice(payload),
+            "gzip" => {
+                flate2::read::GzDecoder::new(payload)
+                    .read_to_end(&mut out)
+                    .unwrap();
+            }
+            "xz" => {
+                liblzma::read::XzDecoder::new(payload)
+                    .read_to_end(&mut out)
+                    .unwrap();
+            }
+            "zstd" => out = zstd::decode_all(payload).unwrap(),
+            other => panic!("{other}"),
+        }
+        out
+    }
+
+    /// Stage set `id` as item 333 holds it, after checking what is not
+    /// held across stagings against its own files: each slice file's length
+    /// and sha256 are its row's, its payload length is the age framing of
+    /// its payload, and its cut is its row's size and sha256.
+    fn capture(conn: &Connection, paths: &TapectlPaths, id: i64) -> Staging {
+        let ids = identities(conn, paths);
+        let (stream_bytes, num_slices, compression, level, total_encrypted): (
+            i64,
+            i64,
+            String,
+            Option<i64>,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT stream_bytes, num_slices, compression, compression_level,
+                        total_encrypted_size
+                 FROM stage_sets WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        let rows: Vec<(i64, bool, i64, String, i64, String, String)> = conn
+            .prepare(
+                "SELECT slice_number, continues, size_bytes, sha256_plain, encrypted_bytes,
+                        sha256_encrypted, staging_path
+                 FROM stage_slices WHERE stage_set_id = ?1 ORDER BY slice_number",
+            )
+            .unwrap()
+            .query_map(params![id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let mut slices = Vec::new();
+        let mut encrypted_sum = 0;
+        let mut joined = 0usize;
+        for (number, continues, size, sha_plain, encrypted, sha_encrypted, path) in rows {
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(
+                bytes.len() as i64,
+                encrypted,
+                "slice {number}'s file length"
+            );
+            assert_eq!(sha_hex(&bytes), sha_encrypted, "slice {number}'s file hash");
+            encrypted_sum += encrypted;
+            let payload = decrypt(&ids, &bytes);
+            let payload_len = encrypted - age_header_len(&bytes) as i64;
+            let l = payload.len() as u64;
+            assert_eq!(
+                payload_len as u64,
+                16 + l + 16 * l.div_ceil(65_536).max(1),
+                "slice {number}: the payload is age's framing of its {l} bytes"
+            );
+            let cut = cut_of(&compression, &payload);
+            assert_eq!(cut.len() as i64, size, "slice {number}'s cut length");
+            assert_eq!(sha_hex(&cut), sha_plain, "slice {number}'s cut hash");
+            joined += cut.len();
+            slices.push(Slice {
+                number,
+                continues,
+                size,
+                sha_plain,
+                payload,
+                payload_len,
+            });
+        }
+        assert_eq!(encrypted_sum, total_encrypted, "the set's encrypted total");
+        assert_eq!(
+            joined as i64, stream_bytes,
+            "the cuts joined are the stream"
+        );
+        Staging {
+            stream_bytes,
+            num_slices,
+            compression,
+            level,
+            slices,
+            files: crate::db::stage_files::load(conn, id).unwrap(),
+            ids: crate::db::stage_ids::load(conn, id).unwrap(),
+        }
+    }
+
+    /// Stage `snap` again, serially or on the staging's threads.
+    fn stage_again(
+        conn: &Connection,
+        paths: &TapectlPaths,
+        config: &Config,
+        snap: i64,
+        serial: bool,
+    ) -> i64 {
+        serial_hook::set(serial);
+        let id = restage(conn, paths, config, snap);
+        serial_hook::set(false);
+        id.unwrap()
+    }
+
+    /// The matrix's case: the tree at 64 KiB slices, compressed with
+    /// `compression`, staged serially twice and on threads once.
+    fn serial_equals_parallel(compression: &str, level: Option<i64>) {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.defaults.slice_size = S.to_string();
+        config.defaults.compression = compression.to_string();
+        config.defaults.compression_level = level;
+        tree(&src);
+        let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+
+        let serial = stage_again(&conn, &paths, &config, snap, true);
+        let serial_again = stage_again(&conn, &paths, &config, snap, true);
+        let parallel = stage_again(&conn, &paths, &config, snap, false);
+        let serial = capture(&conn, &paths, serial);
+        let serial_again = capture(&conn, &paths, serial_again);
+        let parallel = capture(&conn, &paths, parallel);
+
+        // The case is what it says.
+        assert!(serial.slices.len() >= 6, "{} slices", serial.slices.len());
+        assert!(
+            serial.slices.iter().filter(|s| s.continues).count() >= 2,
+            "a member larger than slice_size is a run of three slices"
+        );
+        assert!(
+            serial.files.iter().any(|r| r.link.is_some()),
+            "the hard link is a link member"
+        );
+        assert!(
+            serial
+                .files
+                .iter()
+                .any(|r| r.path == "b-exact.bin" && r.len() == S as u64),
+            "a member of exactly slice_size"
+        );
+        // Positive control: two serial stagings of one snapshot agree, so
+        // the comparison below is of the threads and nothing else.
+        assert_eq!(serial, serial_again, "{compression}: serial against serial");
+        assert_eq!(serial, parallel, "{compression}: serial against parallel");
+    }
+
+    #[test]
+    fn parallel_staging_is_byte_for_byte_the_serial_one_uncompressed() {
+        serial_equals_parallel("none", None);
+    }
+
+    #[test]
+    fn parallel_staging_is_byte_for_byte_the_serial_one_gzip() {
+        serial_equals_parallel("gzip", Some(1));
+    }
+
+    #[test]
+    fn parallel_staging_is_byte_for_byte_the_serial_one_xz() {
+        serial_equals_parallel("xz", Some(0));
+    }
+
+    #[test]
+    fn parallel_staging_is_byte_for_byte_the_serial_one_zstd() {
+        serial_equals_parallel("zstd", None);
+    }
+
+    /// A unit of one slice: the root, one small file and the tail.
+    #[test]
+    fn a_unit_of_one_slice_stages_the_same_on_threads() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::write(src.join("only.txt"), b"one small file").unwrap();
+        let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+        let serial = stage_again(&conn, &paths, &config, snap, true);
+        let parallel = stage_again(&conn, &paths, &config, snap, false);
+        let serial = capture(&conn, &paths, serial);
+        assert_eq!(serial.num_slices, 1);
+        assert_eq!(serial, capture(&conn, &paths, parallel));
+    }
+
+    /// The comparison's negative control: it tells a different staging
+    /// apart, by its cut and by one byte of one payload.
+    #[test]
+    fn the_comparison_tells_a_different_staging_apart() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.defaults.slice_size = S.to_string();
+        tree(&src);
+        let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+        let a = capture(
+            &conn,
+            &paths,
+            stage_again(&conn, &paths, &config, snap, false),
+        );
+        let mut wider = config.clone();
+        wider.defaults.slice_size = (2 * S).to_string();
+        let b = capture(
+            &conn,
+            &paths,
+            stage_again(&conn, &paths, &wider, snap, false),
+        );
+        assert_ne!(a, b, "another slice size is another staging");
+        let mut c = a.clone();
+        c.slices[1].payload[100] ^= 1;
+        assert_ne!(a, c, "one payload byte apart");
+    }
+
+    /// The staging's paths in a stage's outcome, as `ORDER BY slice_number`.
+    fn slice_paths(conn: &Connection, id: i64) -> Vec<PathBuf> {
+        conn.prepare(
+            "SELECT staging_path FROM stage_slices WHERE stage_set_id = ?1
+             ORDER BY slice_number",
+        )
+        .unwrap()
+        .query_map(params![id], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|p| PathBuf::from(p.unwrap()))
+        .collect()
+    }
+
+    /// Slices that finish out of order are recorded in order, each after
+    /// its sync (#409). The first slice's sync is held back, so later ones
+    /// finish first; the log of syncs, kept on the files' writer threads,
+    /// reaches this thread (the hook carried, its positive control); the
+    /// bytes are the serial staging's still.
+    #[test]
+    fn slices_finished_out_of_order_are_recorded_in_order() {
+        use super::super::durability::{self, Event};
+
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.defaults.slice_size = S.to_string();
+        tree(&src);
+        let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+        let serial = capture(
+            &conn,
+            &paths,
+            stage_again(&conn, &paths, &config, snap, true),
+        );
+
+        let _ = durability::take();
+        let _ = durability::take_synced_on();
+        faults::set(Faults {
+            delay_seal_at: Some((1, Duration::from_millis(1500))),
+            ..Faults::default()
+        });
+        let id = stage_again(&conn, &paths, &config, snap, false);
+        faults::set(Faults::default());
+        let log = durability::take();
+        let synced_on = durability::take_synced_on();
+
+        let ages = slice_paths(&conn, id);
+        assert!(ages.len() >= 3, "{} slices", ages.len());
+        let at = |e: &Event| {
+            log.iter()
+                .position(|x| x == e)
+                .unwrap_or_else(|| panic!("{e:?} is not in the durability log: {log:?}"))
+        };
+        assert!(
+            at(&Event::Synced(ages[1].clone())) < at(&Event::Synced(ages[0].clone())),
+            "positive control: slice 2 was synced before slice 1: {log:?}"
+        );
+        let recorded: Vec<usize> = ages
+            .iter()
+            .map(|p| at(&Event::Recorded(p.clone())))
+            .collect();
+        assert!(
+            recorded.windows(2).all(|w| w[0] < w[1]),
+            "recorded in slice order: {log:?}"
+        );
+        for age in &ages {
+            assert!(at(&Event::Synced(age.clone())) < at(&Event::Recorded(age.clone())));
+        }
+        for age in &ages {
+            let (_, name) = synced_on
+                .iter()
+                .find(|(p, _)| p == age)
+                .unwrap_or_else(|| panic!("{} was synced: {synced_on:?}", age.display()));
+            assert!(
+                name.as_deref()
+                    .is_some_and(|n| n.starts_with("tapectl-slice-file-")),
+                "{} was synced on its file's writer thread, not {name:?}",
+                age.display()
+            );
+        }
+        assert_eq!(serial, capture(&conn, &paths, id));
+    }
+
+    /// The serial seam's own control: serially, every sync runs on the
+    /// calling thread.
+    #[test]
+    fn a_serial_stage_syncs_on_the_calling_thread() {
+        use super::super::durability;
+
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.defaults.slice_size = S.to_string();
+        tree(&src);
+        let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+        let _ = durability::take_synced_on();
+        stage_again(&conn, &paths, &config, snap, true);
+        let me = std::thread::current().name().map(str::to_string);
+        let synced_on = durability::take_synced_on();
+        assert!(synced_on.len() >= 6, "{synced_on:?}");
+        assert!(synced_on.iter().all(|(_, n)| *n == me), "{synced_on:?}");
+    }
+
+    /// How a stage that failed ended: its error (the stage set's name made
+    /// generic), whether it panicked, its set's status, the `.age` files
+    /// left in staging with no row, and the set's rows.
+    #[derive(Debug)]
+    struct Failed {
+        error: String,
+        panicked: bool,
+        status: Option<String>,
+        unrecorded: Vec<String>,
+        recorded_rows: i64,
+    }
+
+    /// Stage `snap` once more with `arm` run first, serially or on threads,
+    /// and say how it ended.
+    fn fail_once(
+        conn: &Connection,
+        paths: &TapectlPaths,
+        config: &Config,
+        snap: i64,
+        src: &Path,
+        serial: bool,
+        arm: fn(&Path),
+    ) -> Failed {
+        arm(src);
+        serial_hook::set(serial);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            restage(conn, paths, config, snap)
+        }));
+        serial_hook::set(false);
+        faults::set(Faults::default());
+        bound_hook::set(None);
+        let (error, panicked) = match outcome {
+            Ok(Ok(id)) => (format!("staged as set {id}"), false),
+            Ok(Err(e)) => (e.to_string(), false),
+            Err(_) => (String::new(), true),
+        };
+        let (id, status): (i64, String) = conn
+            .query_row(
+                "SELECT id, status FROM stage_sets ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let recorded: Vec<String> = conn
+            .prepare("SELECT staging_path FROM stage_slices WHERE stage_set_id = ?1")
+            .unwrap()
+            .query_map(params![id], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|p| p.unwrap())
+            .collect();
+        let all: Vec<String> = conn
+            .prepare("SELECT staging_path FROM stage_slices")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|p| p.unwrap())
+            .collect();
+        let mut unrecorded = Vec::new();
+        for entry in fs::read_dir(&config.staging.directory).unwrap() {
+            let path = entry.unwrap().path().to_string_lossy().into_owned();
+            if !all.contains(&path) {
+                unrecorded.push(path);
+            }
+        }
+        Failed {
+            // The set's own name, made generic: `{uuid}_v1_s{id}`.
+            error: error.replace(&format!("_s{id}."), "_s#."),
+            panicked,
+            status: Some(status),
+            unrecorded,
+            recorded_rows: recorded.len() as i64,
+        }
+    }
+
+    /// The tree staged with `compression`, then failed with `arm` serially
+    /// and on threads in turn, in one home — within two minutes, or the
+    /// test fails (a pipeline that does not stop hangs here).
+    fn failing_stages(compression: &'static str, arm: fn(&Path)) -> (Failed, Failed) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let tmp = TempDir::new().unwrap();
+            let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+            config.defaults.slice_size = S.to_string();
+            config.defaults.compression = compression.to_string();
+            tree(&src);
+            let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+            let serial = fail_once(&conn, &paths, &config, snap, &src, true, arm);
+            let parallel = fail_once(&conn, &paths, &config, snap, &src, false, arm);
+            let _ = tx.send((serial, parallel));
+        });
+        rx.recv_timeout(Duration::from_secs(180))
+            .expect("the failed stages returned within three minutes")
+    }
+
+    /// A failure at a slice of about ten, serially and on threads: the same
+    /// error, the set not staged, no `.age` and no row left.
+    fn fails_the_same(compression: &'static str, arm: fn(&Path)) -> Failed {
+        let (serial, parallel) = failing_stages(compression, arm);
+        assert!(!serial.error.is_empty(), "{serial:?}");
+        assert!(!serial.error.starts_with("staged as set"), "{serial:?}");
+        assert_eq!(serial.error, parallel.error);
+        for f in [&serial, &parallel] {
+            assert!(!f.panicked, "{f:?}");
+            assert_ne!(f.status.as_deref(), Some("staged"), "{f:?}");
+            assert!(f.unrecorded.is_empty(), "{f:?}");
+            assert_eq!(f.recorded_rows, 0, "{f:?}");
+        }
+        parallel
+    }
+
+    #[test]
+    fn a_full_disk_at_slice_three_fails_the_stage_the_same_on_threads() {
+        let f = fails_the_same("none", |_| {
+            faults::set(Faults {
+                fail_write_at: Some(3),
+                ..Faults::default()
+            })
+        });
+        assert!(
+            f.error.contains("cannot write staged slice")
+                && f.error.contains(".3.tar.age")
+                && f.error.matches("No space left on device").count() == 1,
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn a_frame_that_does_not_decode_fails_the_stage_the_same_on_threads() {
+        let f = fails_the_same("zstd", |_| files::pack_hook::arm());
+        assert!(f.error.contains("decodes to"), "{f:?}");
+    }
+
+    #[test]
+    fn a_packed_slice_past_the_bound_fails_the_stage_the_same_on_threads() {
+        let f = fails_the_same("zstd", |_| bound_hook::set(Some(100)));
+        assert!(f.error.contains("past the bound"), "{f:?}");
+    }
+
+    /// The stream refused after slices were staged: a late file shrunk
+    /// under tar. What tar says of it depends on how far tar had read the
+    /// file when it shrank, a race of tar's own, so the two runs' errors are
+    /// held to naming the file and refusing; the rest as every failure.
+    #[test]
+    fn a_stream_refused_after_slices_fails_the_stage_the_same_on_threads() {
+        fn shrink_late(src: &Path) {
+            let late = src.join("z-late.bin");
+            fs::write(&late, mixed_bytes(50_000, 11)).unwrap();
+            row_hook::on("c-run.bin", move || {
+                fs::write(&late, b"shorter now").unwrap();
+            });
+        }
+        let (serial, parallel) = failing_stages("none", shrink_late);
+        for f in [&serial, &parallel] {
+            assert!(
+                f.error.contains("z-late.bin") && f.error.contains("Nothing was staged"),
+                "{f:?}"
+            );
+            assert!(!f.panicked, "{f:?}");
+            assert_ne!(f.status.as_deref(), Some("staged"), "{f:?}");
+            assert!(f.unrecorded.is_empty(), "{f:?}");
+            assert_eq!(f.recorded_rows, 0, "{f:?}");
+        }
+    }
+
+    /// A panic as slice 3 begins: the stage panics, serially and on
+    /// threads, and returns; no `.age` is left without its row.
+    #[test]
+    fn a_panic_at_slice_three_panics_the_stage_and_returns() {
+        fn panic_at_three(_: &Path) {
+            faults::set(Faults {
+                panic_at: Some(3),
+                ..Faults::default()
+            })
+        }
+        let (serial, parallel) = failing_stages("none", panic_at_three);
+        for f in [&serial, &parallel] {
+            assert!(f.panicked, "{f:?}");
+            assert!(f.unrecorded.is_empty(), "{f:?}");
+        }
+        // Serially slices 1 and 2 were recorded before slice 3 began; on
+        // threads, those whose files were synced by then.
+        assert_eq!(serial.recorded_rows, 2, "{serial:?}");
+        assert!(parallel.recorded_rows <= 2, "{parallel:?}");
+    }
+}

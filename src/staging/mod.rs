@@ -2472,6 +2472,11 @@ pub(crate) mod durability {
         LOG.with(|l| std::mem::take(&mut l.borrow().lock().unwrap().events))
     }
 
+    /// Each sync so far and the thread it ran on, clearing them.
+    pub(crate) fn take_synced_on() -> Vec<(PathBuf, Option<String>)> {
+        LOG.with(|l| std::mem::take(&mut l.borrow().lock().unwrap().synced_on))
+    }
+
     pub(crate) fn share() -> Arc<Mutex<Log>> {
         LOG.with(|l| l.borrow().clone())
     }
@@ -2540,6 +2545,10 @@ pub(crate) mod serial_hook {
 
     thread_local! {
         static SERIAL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn set(serial: bool) {
+        SERIAL.with(|s| s.set(serial));
     }
 
     pub(super) fn get() -> bool {

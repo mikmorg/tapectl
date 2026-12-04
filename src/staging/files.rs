@@ -910,6 +910,11 @@ pub(crate) mod faults {
         static FAULTS: RefCell<Arc<Mutex<Faults>>> = RefCell::new(Arc::default());
     }
 
+    /// Set this thread's faults (and its staging threads').
+    pub(crate) fn set(faults: Faults) {
+        FAULTS.with(|f| *f.borrow().lock().unwrap() = faults);
+    }
+
     fn get() -> Faults {
         FAULTS.with(|f| f.borrow().lock().unwrap().clone())
     }
