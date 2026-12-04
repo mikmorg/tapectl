@@ -603,9 +603,12 @@ fn staged_set_plan(
     stage_set_id: i64,
 ) -> Result<(PlanClass, Option<OwedRun>, u64)> {
     let sealed_range: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM writes w JOIN volumes v ON v.id = w.volume_id
-                        WHERE w.stage_set_id = ?1 AND w.status = 'range'
-                          AND v.status = 'sealed')",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM writes w JOIN volumes v ON v.id = w.volume_id
+                            WHERE w.stage_set_id = ?1 AND w.status = 'range'
+                              AND {})",
+            coverage::sealed_range_holder("v")
+        ),
         params![stage_set_id],
         |r| r.get(0),
     )?;
@@ -643,16 +646,17 @@ fn continued_range_locations(
     first: i64,
 ) -> Result<Vec<Option<String>>> {
     let rows = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT DISTINCT l.name FROM writes w
                JOIN volumes v ON v.id = w.volume_id
                LEFT JOIN locations l ON l.id = v.location_id
-              WHERE w.stage_set_id = ?1 AND w.status = 'range' AND v.status = 'sealed'
+              WHERE w.stage_set_id = ?1 AND w.status = 'range' AND {}
                 AND (SELECT MAX(sl.slice_number) FROM write_positions wp
                        JOIN stage_slices sl ON sl.id = wp.stage_slice_id
                       WHERE wp.write_id = w.id AND wp.status = 'written') = ?2
               ORDER BY l.name",
-        )?
+            coverage::sealed_range_holder("v")
+        ))?
         .query_map(params![stage_set_id, first - 1], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(rows)
@@ -716,13 +720,14 @@ fn span_in_progress(
     snapshot_id: i64,
 ) -> Result<Option<(i64, (i64, i64))>> {
     let sets: Vec<i64> = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT DISTINCT w.stage_set_id FROM writes w
                JOIN volumes v ON v.id = w.volume_id
                JOIN stage_sets ss ON ss.id = w.stage_set_id
-              WHERE ss.snapshot_id = ?1 AND w.status = 'range' AND v.status = 'sealed'
+              WHERE ss.snapshot_id = ?1 AND w.status = 'range' AND {}
               ORDER BY w.stage_set_id",
-        )?
+            coverage::sealed_range_holder("v")
+        ))?
         .query_map(params![snapshot_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let floor = coverage::copy_floor(config, resolved.copy_floor_base(), &unit.status);
