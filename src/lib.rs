@@ -30,6 +30,7 @@ pub mod config;
 pub mod config_edit;
 pub mod crypto;
 pub mod db;
+pub mod destructive;
 pub mod error;
 pub mod host_check;
 pub mod idmap;

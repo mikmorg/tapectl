@@ -5184,7 +5184,7 @@ fn describe_medium_evidence(proof: &[&crate::store::Mismatch]) -> String {
 /// verify PROVED unreadable — and only then.**
 ///
 /// The ADR names a failed verify twice as the escape from its own Tier-3
-/// refusal (`cli::operations::refuse_last_eligible_copy`, which takes no
+/// refusal (`destructive::refuse_last_eligible_copy`, which takes no
 /// flag by construction), and from the rule that an operator's `status` is
 /// never overwritten by anything tapectl merely observes. No verify path
 /// wrote a status at all before issue #234, so the escape did not exist: an
@@ -9140,7 +9140,7 @@ pub fn compact_write(
 /// ADR-0004-eligible copy count with the source volume excluded, and the
 /// evidence behind it (issue #99).
 ///
-/// It is `cli::operations::RetireImpact` in a public wrapper, because
+/// It is `destructive::RetireImpact` in a public wrapper, because
 /// `compact_finish` retires a volume exactly like `volume_retire` does and
 /// therefore consumes coverage the same way. `RetireImpact` itself is
 /// `pub(crate)`, so this type carries the fields across rather than
@@ -9167,7 +9167,7 @@ pub struct CompactFinishReport {
 ///    this volume with no copy on another volume refuses outright. No flag
 ///    defeats it, and it runs first so that `--yes` can never reach it.
 /// 2. **Tier 3, absolute — the last eligible COPY of a live version**
-///    (`cli::operations::refuse_last_eligible_copy`, which takes no
+///    (`destructive::refuse_last_eligible_copy`, which takes no
 ///    `force` parameter at all). A different fact from gate 1 and neither
 ///    subsumes the other: gate 1 asks whether these BYTES exist on another
 ///    cartridge, gate 2 asks whether the CATALOG will still credit a copy
@@ -9177,7 +9177,7 @@ pub struct CompactFinishReport {
 ///    nothing of a unit whose stage set has no position rows at all.
 /// 3. **Tier 2, overridable.** If the retirement leaves a live version
 ///    below its RESOLVED policy but above zero
-///    (`cli::operations::below_policy_facts`), or leaves a unit the impact
+///    (`destructive::below_policy_facts`), or leaves a unit the impact
 ///    analysis reads as zero-copy without gate 2 having fired, the
 ///    coverage facts are displayed and consent is required;
 ///    `--force`/`--yes` overrides, and a non-interactive session with
@@ -9250,17 +9250,17 @@ pub fn compact_finish(
     // `other_copies`; two coverage queries that can disagree is how this
     // codebase has been bitten before, so the copy is gone rather than
     // extended.
-    let impacts = crate::cli::operations::retire_impacts(conn, vol_id)?;
+    let impacts = crate::destructive::retire_impacts(conn, vol_id)?;
     let action = format!("retire volume \"{label}\" (compact-finish)");
 
     // ADR-0008 TIER 3, gate 2 (ADR-0012, issue #147). Still before any
     // consent, and still with no `force` in scope to defeat it -- including
     // through the `compact` wrapper, which calls this as its step 3 with
     // `*force || yes` and must not be able to buy past the floor with it.
-    crate::cli::operations::refuse_last_eligible_copy(conn, &action, label, &impacts)?;
+    crate::destructive::refuse_last_eligible_copy(conn, &action, label, &impacts)?;
 
     // ADR-0008 TIER 2 (issue #147).
-    let below_policy = crate::cli::operations::below_policy_facts(conn, config, &impacts)?;
+    let below_policy = crate::destructive::below_policy_facts(conn, config, &impacts)?;
 
     let report: Vec<CompactFinishReport> = impacts
         .into_iter()
@@ -9306,7 +9306,7 @@ pub fn compact_finish(
     // again inside it before anything is written -- the slices held
     // elsewhere, then the floor -- since the prompt can wait while another
     // command gives up the copy they counted.
-    crate::cli::operations::before_the_commit();
+    crate::destructive::before_the_commit();
     let tx = crate::db::busy::immediate_tx(conn)?;
     let sole_now = coverage::sole_slices(&tx, vol_id)?;
     if !sole_now.is_empty() {
@@ -9318,7 +9318,7 @@ pub fn compact_finish(
             sole_now.len()
         )));
     }
-    crate::cli::operations::refuse_if_the_floor_moved(&tx, &action, &[(vol_id, label)])?;
+    crate::destructive::refuse_if_the_floor_moved(&tx, &action, &[(vol_id, label)])?;
     tx.execute(
         "UPDATE volumes SET status = 'retired' WHERE id = ?1",
         params![vol_id],
@@ -9332,7 +9332,7 @@ pub fn compact_finish(
     // `cartridge mark-erased` would then accept it. The shared helper keeps
     // the `in_use` precondition, the other-live-volume check and the audit
     // trail identical on both paths.
-    crate::cli::operations::free_cartridge_if_last_live(&tx, vol_id)?;
+    crate::destructive::free_cartridge_if_last_live(&tx, vol_id)?;
 
     events::log_field_change(
         &tx,
@@ -14224,9 +14224,9 @@ mod tests {
 
         // BEFORE: the floor refuses — otherwise the "after" assertion below
         // would be green for the wrong reason.
-        let impacts = crate::cli::operations::retire_impacts(&conn, volume_id).unwrap();
+        let impacts = crate::destructive::retire_impacts(&conn, volume_id).unwrap();
         assert!(
-            crate::cli::operations::refuse_last_eligible_copy(
+            crate::destructive::refuse_last_eligible_copy(
                 &conn,
                 "retire volume \"Q-LAST\"",
                 "Q-LAST",
@@ -14256,8 +14256,8 @@ mod tests {
         assert_eq!(volume_condition(&conn, "Q-LAST"), "quarantined");
 
         // AFTER: the same floor, on the same volume, no longer refuses.
-        let impacts = crate::cli::operations::retire_impacts(&conn, volume_id).unwrap();
-        crate::cli::operations::refuse_last_eligible_copy(
+        let impacts = crate::destructive::retire_impacts(&conn, volume_id).unwrap();
+        crate::destructive::refuse_last_eligible_copy(
             &conn,
             "retire volume \"Q-LAST\"",
             "Q-LAST",
@@ -31025,7 +31025,7 @@ mod tests {
             .unwrap();
             let cid = conn.last_insert_rowid();
             let tx = conn.unchecked_transaction().unwrap();
-            crate::cli::operations::record_cartridge_erased(
+            crate::destructive::record_cartridge_erased(
                 &tx,
                 cid,
                 "C1",

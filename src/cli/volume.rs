@@ -4396,7 +4396,7 @@ fn print_compact_finish_evidence(report: &[write::CompactFinishReport]) {
 }
 
 /// JSON shape for `compact_finish`'s per-unit evidence, mirroring
-/// `cli::operations::retire_impacts_json`'s `evidence`/`evidence_summary`
+/// `destructive::retire_impacts_json`'s `evidence`/`evidence_summary`
 /// fields.
 fn compact_finish_evidence_json(report: &[write::CompactFinishReport]) -> Vec<serde_json::Value> {
     let now = chrono::Utc::now().naive_utc();
@@ -4406,12 +4406,12 @@ fn compact_finish_evidence_json(report: &[write::CompactFinishReport]) -> Vec<se
             let evidence: Vec<serde_json::Value> = unit
                 .evidence
                 .iter()
-                .map(crate::cli::operations::evidence_json)
+                .map(crate::destructive::evidence_json)
                 .collect();
             let evidence_summary =
                 crate::policy::evidence::describe(&unit.unit_name, &unit.evidence, now);
             // `status`/`remaining_copies` are ADDITIVE (issue #147), and
-            // named exactly as `operations::retire_impacts_json` names the
+            // named exactly as `destructive::retire_impacts_json` names the
             // same two facts — the shapes come from one derivation now, so
             // they should read alike.
             serde_json::json!({

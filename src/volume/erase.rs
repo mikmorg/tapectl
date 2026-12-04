@@ -1445,7 +1445,7 @@ fn record(
             } else {
                 "available".to_string()
             };
-            crate::cli::operations::record_cartridge_erased(
+            crate::destructive::record_cartridge_erased(
                 &tx,
                 id,
                 &barcode,

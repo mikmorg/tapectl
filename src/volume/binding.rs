@@ -78,8 +78,8 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::cli::operations::{retire_impacts, RetireImpact};
 use crate::db::events;
+use crate::destructive::{retire_impacts, RetireImpact};
 use crate::error::{Result, TapectlError};
 use crate::media::Generation;
 use crate::tape::contact::Operation;
@@ -119,7 +119,7 @@ pub(crate) struct Displaced {
     pub label: String,
     /// Units with a completed write on the displaced volume, and how many
     /// ADR-0004-eligible copies each still has ELSEWHERE. Computed with
-    /// `cli::operations::retire_impacts` — the one coverage derivation
+    /// `destructive::retire_impacts` — the one coverage derivation
     /// `volume retire`, `unit mark-tape-only` and `compact-finish` already
     /// share, never re-derived here.
     pub impacts: Vec<RetireImpact>,
@@ -421,7 +421,7 @@ pub(crate) fn require_named_cartridge(
 /// is to be reused, the operator says the bytes are gone, in the vocabulary
 /// that already exists for exactly that statement: `volume retire` or
 /// `cartridge mark-erased`. Both of those stop at the absolute zero floor
-/// ([`crate::cli::operations::refuse_last_eligible_copy`]), so the message
+/// ([`crate::destructive::refuse_last_eligible_copy`]), so the message
 /// names the units a live volume holds the last copy of, and the copy that
 /// has to be made first. Where the serial DOES match, ADR-0010's original
 /// reasoning still governs and the displacement is recorded, not relitigated.
@@ -3401,7 +3401,8 @@ mod tests {
     /// exist before the two commands run.
     #[test]
     fn the_unwitnessed_displacement_remedy_names_both_halves_and_the_zero_floor() {
-        use crate::cli::operations::{refuse_last_eligible_copy, remedy_commands};
+        use crate::cli::operations::remedy_commands;
+        use crate::destructive::refuse_last_eligible_copy;
         let conn = db::open_memory().unwrap();
         register(&conn, "BC002", "LTO-6", None, "available");
         let sealed = bind_then_set_status(&conn, "BC002", None, "L6-SEALED", "sealed");

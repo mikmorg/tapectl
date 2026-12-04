@@ -144,7 +144,7 @@ impl RewriteSteps for MemSteps<'_> {
             |r| r.get(0),
         )?;
         let tx = c.unchecked_transaction()?;
-        crate::cli::operations::record_cartridge_erased(
+        crate::destructive::record_cartridge_erased(
             &tx,
             cartridge,
             &self.barcode(),

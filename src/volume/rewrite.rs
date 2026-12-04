@@ -812,7 +812,7 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
     } = held_only_by_source(conn, source_id)?;
     let mut tier2_facts = Vec::new();
     if sole.is_empty() && last_copy_versions.is_empty() {
-        tier2_facts = crate::cli::operations::below_policy_facts(conn, config, &impacts)?;
+        tier2_facts = crate::destructive::below_policy_facts(conn, config, &impacts)?;
         if !tier2_facts.is_empty() {
             // ADR-0004 Tier 1: evidence age for the units that keep
             // coverage, shown where consent is asked and never gating.
@@ -860,7 +860,7 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
 /// The impacts are returned for the Tier-2 facts.
 fn held_only_by_source(conn: &Connection, source_id: i64) -> Result<HeldOnlyBySource> {
     let sole = coverage::sole_slices(conn, source_id)?;
-    let impacts = crate::cli::operations::retire_impacts(conn, source_id)?;
+    let impacts = crate::destructive::retire_impacts(conn, source_id)?;
     let mut last_copy_versions: Vec<(String, i64)> = Vec::new();
     for impact in &impacts {
         for v in &impact.at_stake {
@@ -884,7 +884,7 @@ fn held_only_by_source(conn: &Connection, source_id: i64) -> Result<HeldOnlyBySo
 struct HeldOnlyBySource {
     sole: Vec<coverage::SoleSlice>,
     last_copy_versions: Vec<(String, i64)>,
-    impacts: Vec<crate::cli::operations::RetireImpact>,
+    impacts: Vec<crate::destructive::RetireImpact>,
 }
 
 /// For each version the source holds only some slices of (a range), the
@@ -1803,7 +1803,7 @@ pub fn rewrite(
             ),
             None,
         )?;
-        crate::cli::operations::free_cartridge_if_last_live(&tx, plan.source_id)?;
+        crate::destructive::free_cartridge_if_last_live(&tx, plan.source_id)?;
         tx.execute(
             "UPDATE pending_rewrites SET state = 'retired' WHERE id = ?1",
             params![pending_id],
@@ -2890,7 +2890,7 @@ mod tests {
                 ));
             }
             let tx = self.w.conn.unchecked_transaction().unwrap();
-            crate::cli::operations::record_cartridge_erased(
+            crate::destructive::record_cartridge_erased(
                 &tx,
                 self.cartridge_id,
                 "CART-1",
