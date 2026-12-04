@@ -1903,6 +1903,8 @@ mod parallel_tests {
         panicked: bool,
         status: Option<String>,
         tar_outcome: Option<String>,
+        /// Budgets made by the stage, and those still lending a credit.
+        budgets: (usize, usize),
         unrecorded: Vec<String>,
         recorded_rows: i64,
     }
@@ -1931,9 +1933,11 @@ mod parallel_tests {
     ) -> Failed {
         arm(src);
         serial_hook::set(serial);
+        let _ = super::super::files::budgets::take();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             restage(conn, paths, config, snap)
         }));
+        let budgets = super::super::files::budgets::take();
         serial_hook::set(false);
         faults::set(Faults::default());
         bound_hook::set(None);
@@ -1983,6 +1987,7 @@ mod parallel_tests {
             panicked,
             status: Some(status),
             tar_outcome,
+            budgets,
             unrecorded,
             recorded_rows: recorded.len() as i64,
         }
@@ -2018,6 +2023,10 @@ mod parallel_tests {
     }
 
     fn same_failure(serial: &Failed, parallel: &Failed) {
+        for f in [serial, parallel] {
+            assert!(f.budgets.0 >= 1, "the stage made its budgets: {f:?}");
+            assert_eq!(f.budgets.1, 0, "no credit outlived the stage: {f:?}");
+        }
         assert!(!serial.error.is_empty(), "{serial:?}");
         assert!(!serial.error.starts_with("staged as set"), "{serial:?}");
         assert_eq!(serial.error, parallel.error);
@@ -2131,7 +2140,8 @@ mod parallel_tests {
         let (serial, parallel) = failing_stages("none", shrink_late);
         for f in [&serial, &parallel] {
             assert!(
-                f.error.contains("z-late.bin") && f.error.contains("Nothing was staged"),
+                f.error.contains("z-late.bin")
+                    && f.error.to_lowercase().contains("nothing was staged"),
                 "{f:?}"
             );
             assert!(!f.panicked, "{f:?}");
@@ -2190,6 +2200,181 @@ mod parallel_tests {
         );
     }
 
+    /// The files' tree of tiny members (#601): thousands of files of 0 or
+    /// 1 byte, a hard-link pair, an empty file and a member run across
+    /// slices.
+    fn tiny_tree(src: &Path) {
+        fs::create_dir_all(src.join("t")).unwrap();
+        for i in 0..3000 {
+            let body: &[u8] = if i % 2 == 0 { b"" } else { b"x" };
+            fs::write(src.join(format!("t/f{i:05}")), body).unwrap();
+        }
+        fs::write(src.join("u-run.bin"), mixed_bytes(2 * S + 777, 31)).unwrap();
+        fs::write(src.join("v-linked.bin"), mixed_bytes(5000, 32)).unwrap();
+        fs::hard_link(src.join("v-linked.bin"), src.join("w-link.bin")).unwrap();
+        fs::write(src.join("x-empty"), b"").unwrap();
+    }
+
+    /// Thousands of tiny files, each its own range for the member hasher:
+    /// the file table (each member's sha256 among the rest), the id map,
+    /// the cut and the frames are the serial staging's, whose reader hashed
+    /// every file itself; and the hasher was asked for every file's range
+    /// on threads and for none serially (the seam's own control).
+    #[test]
+    fn thousands_of_tiny_files_stage_byte_for_byte() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let tmp = TempDir::new().unwrap();
+            let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+            config.defaults.slice_size = S.to_string();
+            tiny_tree(&src);
+            let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+            let mut runs = Vec::new();
+            for serial in [true, false] {
+                let seals = std::sync::Arc::default();
+                faults::set(Faults {
+                    seals: std::sync::Arc::clone(&seals),
+                    ..Faults::default()
+                });
+                let id = stage_again(&conn, &paths, &config, snap, serial);
+                faults::set(Faults::default());
+                let asked = seals.0.lock().unwrap().hashed_files;
+                runs.push((capture(&conn, &paths, id), asked));
+            }
+            let _ = tx.send(runs);
+        });
+        let runs = rx
+            .recv_timeout(Duration::from_secs(180))
+            .expect("the stagings returned within three minutes");
+        let (serial, asked_serially) = &runs[0];
+        let (parallel, asked) = &runs[1];
+        let files = serial
+            .files
+            .iter()
+            .filter(|r| r.kind == crate::volume::filetable::Kind::File)
+            .count();
+        assert!(files > 3000, "{files} files");
+        assert!(
+            serial.files.iter().any(|r| r.link.is_some()),
+            "the hard link"
+        );
+        assert!(
+            serial.slices.iter().any(|s| s.continues),
+            "a member run across slices"
+        );
+        assert!(serial
+            .files
+            .iter()
+            .all(|r| r.kind != crate::volume::filetable::Kind::File || r.sha256.is_some()));
+        assert_eq!(
+            *asked_serially, 0,
+            "serially the reader hashes every file itself"
+        );
+        assert_eq!(
+            *asked, files as u64,
+            "on threads the hasher takes every file"
+        );
+        assert_eq!(serial, parallel);
+    }
+
+    /// The parity tests' positive control: one bit of one file's digest
+    /// from the member hasher flipped, and the staging on threads is no
+    /// longer the serial one (its file table differs, or the recheck of a
+    /// file inside the racy window refuses it) — the comparison sees the
+    /// hasher's digests.
+    #[test]
+    fn a_digest_bent_by_the_member_hasher_is_told_apart() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.defaults.slice_size = S.to_string();
+        tree(&src);
+        let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+        let serial = capture(
+            &conn,
+            &paths,
+            stage_again(&conn, &paths, &config, snap, true),
+        );
+        faults::set(Faults {
+            bend_digest: Some(2),
+            ..Faults::default()
+        });
+        serial_hook::set(false);
+        let bent = restage(&conn, &paths, &config, snap);
+        faults::set(Faults::default());
+        match bent {
+            Ok(id) => assert_ne!(serial.files, capture(&conn, &paths, id).files),
+            Err(e) => assert!(
+                e.to_string()
+                    .contains("hashed differently on disk than in the stream")
+                    || e.to_string().contains("BITROT"),
+                "{e}"
+            ),
+        }
+    }
+
+    /// The stream refused while the member hasher still has files to hash:
+    /// it is held at the second file's range (3 s at most) while the reader
+    /// reads on to the late file shrunk under tar. The stage fails as the
+    /// serial one does, under the harness's timeout, with no credit lent
+    /// past it.
+    #[test]
+    fn a_stream_refused_with_files_still_to_hash_fails_the_same() {
+        let (serial, parallel) = failing_stages("none", |src| {
+            shrink_late(src);
+            faults::set(Faults {
+                hash_hold: Some(Hold {
+                    held: 2,
+                    until: u64::MAX,
+                    limit: Duration::from_secs(3),
+                }),
+                ..Faults::default()
+            });
+        });
+        for f in [&serial, &parallel] {
+            assert!(
+                f.error.contains("z-late.bin")
+                    && f.error.to_lowercase().contains("nothing was staged"),
+                "{f:?}"
+            );
+            assert!(!f.panicked, "{f:?}");
+            assert!(f.unrecorded.is_empty(), "{f:?}");
+            assert_eq!(f.recorded_rows, 0, "{f:?}");
+            assert_eq!(f.budgets.1, 0, "no credit outlived the stage: {f:?}");
+        }
+    }
+
+    /// The member hasher panicking (on threads only; serially there is
+    /// none): the stage panics with the hasher's own message, under the
+    /// harness's timeout, no `.age` left without its row, no credit lent.
+    #[test]
+    fn a_panic_in_the_member_hasher_panics_the_stage_and_returns() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let tmp = TempDir::new().unwrap();
+            let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+            config.defaults.slice_size = S.to_string();
+            tree(&src);
+            let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+            let f = fail_once(&conn, &paths, &config, snap, &src, false, |_| {
+                faults::set(Faults {
+                    hash_panic_at: Some(3),
+                    ..Faults::default()
+                })
+            });
+            let _ = tx.send(f);
+        });
+        let f = rx
+            .recv_timeout(Duration::from_secs(180))
+            .expect("the stage returned within three minutes");
+        assert!(f.panicked, "{f:?}");
+        assert_eq!(
+            f.error, "injected panic as the member hasher takes file 3",
+            "{f:?}"
+        );
+        assert!(f.unrecorded.is_empty(), "{f:?}");
+        assert_eq!(f.budgets.1, 0, "no credit outlived the stage: {f:?}");
+    }
+
     /// A panic as slice 3 begins: the stage panics, serially and on
     /// threads, with the panic's own message (not the thread scope's), and
     /// returns; no `.age` is left without its row.
@@ -2206,6 +2391,7 @@ mod parallel_tests {
             assert!(f.panicked, "{f:?}");
             assert_eq!(f.error, "injected panic as slice 3 begins", "{f:?}");
             assert!(f.unrecorded.is_empty(), "{f:?}");
+            assert_eq!(f.budgets.1, 0, "no credit outlived the stage: {f:?}");
         }
         // Serially slices 1 and 2 were recorded before slice 3 began; on
         // threads, those whose files were synced by then.

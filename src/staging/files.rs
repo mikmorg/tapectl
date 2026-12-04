@@ -177,6 +177,20 @@ impl Budget {
             bytes >= 2 * BLOCK_BYTES as u64,
             "a budget holds at least two blocks"
         );
+        let budget = Self::of(bytes);
+        #[cfg(test)]
+        budgets::note(&budget, bytes);
+        budget
+    }
+
+    /// Whether every credit taken from it has been given back, of the
+    /// `bytes` it began with.
+    #[cfg(test)]
+    pub(crate) fn is_whole(&self, bytes: u64) -> bool {
+        *self.0.free.lock().unwrap() == bytes
+    }
+
+    fn of(bytes: u64) -> Self {
         Budget(Arc::new(BudgetState {
             free: Mutex::new(bytes),
             freed: Condvar::new(),
@@ -879,6 +893,31 @@ pub(crate) mod pack_hook {
     }
 }
 
+/// Test-only: every budget made on this thread, and what it began with, so
+/// a test asserts no credit outlives a stage.
+#[cfg(test)]
+pub(crate) mod budgets {
+    use std::cell::RefCell;
+
+    use super::Budget;
+
+    thread_local! {
+        static MADE: RefCell<Vec<(Budget, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn note(budget: &Budget, bytes: u64) {
+        MADE.with(|m| m.borrow_mut().push((budget.clone(), bytes)));
+    }
+
+    /// The budgets made on this thread since the last call: how many, and
+    /// how many of them still lend a credit.
+    pub(crate) fn take() -> (usize, usize) {
+        let made = MADE.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        let lent = made.iter().filter(|(b, n)| !b.is_whole(*n)).count();
+        (made.len(), lent)
+    }
+}
+
 /// A test's injected panic as slice `n`'s encryption begins (#601's error
 /// matrix); nothing in any other build.
 pub(crate) fn injected_panic(n: u64) {
@@ -933,6 +972,8 @@ pub(crate) mod faults {
     pub(crate) struct Seals {
         pub(crate) synced: Vec<u64>,
         pub(crate) timed_out: bool,
+        /// The files' data ranges the member hasher was asked for.
+        pub(crate) hashed_files: u64,
     }
 
     thread_local! {
@@ -987,6 +1028,7 @@ pub(crate) mod faults {
     /// On the member hasher, as the `n`th file's range is asked.
     pub(crate) fn member_hash(n: u64) {
         let f = get();
+        f.seals.0.lock().unwrap().hashed_files += 1;
         if f.hash_panic_at == Some(n) {
             panic!("injected panic as the member hasher takes file {n}");
         }
