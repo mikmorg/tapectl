@@ -1267,6 +1267,74 @@ mod parallel_tests {
         serial_equals_parallel("zstd", None);
     }
 
+    /// The multi-block cases' slice size: 3 MiB, so a slice carries several
+    /// of the reader's 1 MiB blocks and a partial last one.
+    const BIG: usize = 3 << 20;
+
+    /// The multi-block tree: a small file, a member of 7 MiB (a run of three
+    /// slices, whose blocks cross the slices' ends), one of 2.5 MiB, and a
+    /// small file after them.
+    fn big_tree(src: &Path) {
+        fs::write(src.join("a-small.txt"), mixed_bytes(5000, 21)).unwrap();
+        fs::write(src.join("b-seven.bin"), mixed_bytes(7 << 20, 22)).unwrap();
+        fs::write(src.join("c-two-half.bin"), mixed_bytes(5 << 19, 23)).unwrap();
+        fs::write(src.join("d-small.txt"), mixed_bytes(9000, 24)).unwrap();
+    }
+
+    /// The multi-block case: the big tree at 3 MiB slices, compressed with
+    /// `compression`, staged serially and on threads; equal.
+    fn big_serial_equals_parallel(compression: &str, level: Option<i64>) {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.defaults.slice_size = BIG.to_string();
+        config.defaults.compression = compression.to_string();
+        config.defaults.compression_level = level;
+        big_tree(&src);
+        let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+        let serial = stage_again(&conn, &paths, &config, snap, true);
+        let parallel = stage_again(&conn, &paths, &config, snap, false);
+        let serial = capture(&conn, &paths, serial);
+        let parallel = capture(&conn, &paths, parallel);
+
+        // The case is what it says: slices of several blocks, a partial
+        // last block, and a member run across slices.
+        let block = 1i64 << 20;
+        assert!(serial.slices.len() >= 4, "{} slices", serial.slices.len());
+        assert!(
+            serial.slices.iter().filter(|s| s.size > 2 * block).count() >= 3,
+            "slices of several blocks"
+        );
+        assert!(
+            serial.slices.iter().any(|s| s.size % block != 0),
+            "a partial last block"
+        );
+        assert!(
+            serial.slices.iter().filter(|s| s.continues).count() >= 2,
+            "the 7 MiB member runs across three slices"
+        );
+        assert_eq!(serial, parallel, "{compression}: serial against parallel");
+    }
+
+    #[test]
+    fn several_blocks_a_slice_stage_byte_for_byte_uncompressed() {
+        big_serial_equals_parallel("none", None);
+    }
+
+    #[test]
+    fn several_blocks_a_slice_stage_byte_for_byte_gzip() {
+        big_serial_equals_parallel("gzip", Some(1));
+    }
+
+    #[test]
+    fn several_blocks_a_slice_stage_byte_for_byte_xz() {
+        big_serial_equals_parallel("xz", Some(0));
+    }
+
+    #[test]
+    fn several_blocks_a_slice_stage_byte_for_byte_zstd() {
+        big_serial_equals_parallel("zstd", None);
+    }
+
     /// A unit of one slice: the root, one small file and the tail.
     #[test]
     fn a_unit_of_one_slice_stages_the_same_on_threads() {
