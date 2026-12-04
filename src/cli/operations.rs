@@ -1302,220 +1302,6 @@ pub fn cartridge_mark_erased(
     Ok(())
 }
 
-/// `volumes.status` values the live CHECK admits -- migration 032's
-/// (`032_drop_volume_status_full.sql`, ADR-0012 amendment 2026-10-07 item
-/// 16), which dropped `'full'` after 026 had dropped `'blank'` and
-/// `'missing'` (issue #362) and 017 `'quarantined'`. A status recovered
-/// from `events.old_value` is checked against this SAME set before ever
-/// being written back to `status`, for the identical reason 017's own
-/// migrating subquery does (see its header): an unfiltered read of older
-/// history can legally carry a value the CHECK no longer admits, and
-/// writing that straight back trips it (issue #250).
-const LEGAL_VOLUME_STATUSES: [&str; 5] = ["initialized", "active", "retired", "erased", "sealed"];
-
-/// Issue #287: [`LEGAL_VOLUME_STATUSES`] hand-copies the set the `volumes`
-/// table's own CHECK constraint permits, and nothing pinned the two
-/// together. Migrations are forward-only and this archive is about to take
-/// production data, so the drift window is every future migration, forever.
-///
-/// **This is deliberately NOT routed through `policy::coverage`** — that
-/// module owns coverage PREDICATES ("does this count as a copy"), and this
-/// is a LEGALITY filter ("may this string be written to the column"). The
-/// third review's completeness critic made that call and it is preserved
-/// here rather than re-argued.
-///
-/// The test reads the live CHECK out of `sqlite_master` instead of
-/// restating the list, so it follows the schema rather than duplicating it
-/// a third time. Both drift directions fail:
-///   * a status the schema permits but the constant omits — which produces
-///     a WRONG REFUSAL, the direction an insert-probe test cannot catch;
-///   * a status in the constant the schema has dropped — accepted by the
-///     CLI, then rejected by SQLite as a raw constraint violation.
-#[cfg(test)]
-mod legal_volume_statuses_match_the_schema {
-    use super::LEGAL_VOLUME_STATUSES;
-    use std::collections::BTreeSet;
-
-    /// Pull `CHECK(status IN ('a','b',...))` out of a `CREATE TABLE`
-    /// statement and return the quoted values.
-    ///
-    /// Scans for the `status` column's own CHECK specifically: `volumes`
-    /// also carries one for `observed_condition` (migration 017), and a
-    /// looser search would happily compare against the wrong one and pass.
-    fn check_set(create_sql: &str) -> BTreeSet<String> {
-        let flat = create_sql.replace('\n', " ");
-        let needle = "CHECK(status IN (";
-        let start = flat
-            .find(needle)
-            .or_else(|| flat.find("CHECK (status IN ("))
-            .unwrap_or_else(|| {
-                panic!("no `CHECK(status IN (...))` found on volumes; schema was: {flat}")
-            });
-        let rest = &flat[start..];
-        let open = rest.find("IN (").expect("IN (") + 4;
-        let close = rest[open..].find(')').expect("closing paren") + open;
-        rest[open..close]
-            .split(',')
-            .map(|tok| tok.trim().trim_matches('\'').to_string())
-            .filter(|t| !t.is_empty())
-            .collect()
-    }
-
-    #[test]
-    fn the_constant_equals_the_volumes_status_check() {
-        let conn = crate::db::open_memory().unwrap();
-        let create_sql: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'volumes'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-
-        let schema: BTreeSet<String> = check_set(&create_sql);
-        let constant: BTreeSet<String> = LEGAL_VOLUME_STATUSES
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-
-        assert_eq!(
-            constant,
-            schema,
-            "\n`LEGAL_VOLUME_STATUSES` and the `volumes.status` CHECK have drifted.\n\
-             THE SCHEMA IS AUTHORITATIVE: a migration changed the CHECK and the constant \
-             was not updated (or vice versa).\n\
-             Only in the constant (the CLI would accept these, then SQLite would reject \
-             the write): {:?}\n\
-             Only in the schema (the CLI would refuse these though the database permits \
-             them): {:?}\n",
-            constant.difference(&schema).collect::<Vec<_>>(),
-            schema.difference(&constant).collect::<Vec<_>>()
-        );
-    }
-
-    /// The parser is the part of the test above that can silently stop
-    /// working — a CHECK it fails to locate, or one it locates loosely
-    /// enough to match `observed_condition`'s, would make the comparison
-    /// meaningless rather than red. Pin it against both shapes.
-    #[test]
-    fn the_check_parser_finds_the_status_clause_and_not_its_neighbour() {
-        let sql = "CREATE TABLE volumes (\n  status TEXT NOT NULL DEFAULT 'blank'\n    \
-                   CHECK(status IN ('blank','sealed')),\n  observed_condition TEXT \
-                   NOT NULL DEFAULT 'ok'\n    CHECK(observed_condition IN \
-                   ('ok','quarantined'))\n)";
-        let got = check_set(sql);
-        assert_eq!(
-            got,
-            ["blank", "sealed"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<BTreeSet<_>>(),
-            "must read the status CHECK, not observed_condition's"
-        );
-    }
-}
-
-/// What [`cartridge_unretire`] should do with one volume's pre-retirement
-/// status, recovered from the `events` audit trail (issue #250).
-struct VolumeUnretirePlan {
-    /// `Some(status)` when a legal status was recovered and should be
-    /// written back to `volumes.status`; `None` when nothing usable was
-    /// found and the volume is left exactly as it is (`'retired'`).
-    restore_status: Option<String>,
-    /// True when the most recent retirement event's `old_value` was itself
-    /// `'quarantined'`. Migration 017 only rewrote rows whose `status` WAS
-    /// `'quarantined'` at migration time; this volume's was already
-    /// `'retired'` by then, so 017 never touched it and the fact survives
-    /// only here. It must be recovered into `observed_condition` -- the
-    /// column that now owns it -- never dropped: `policy::coverage`'s
-    /// `eligible` predicate consults `observed_condition`, so silently
-    /// losing this would return a volume the operator once proved bad to
-    /// full service.
-    recovered_quarantine: bool,
-}
-
-/// Reads the most recent `action = 'retired', field = 'status'` event for
-/// `vol_id` and decides what [`cartridge_unretire`] should restore.
-///
-/// Three shapes, all reachable purely from history already on disk (no new
-/// column, no migration):
-///
-/// - The common case: `old_value` is already a legal status (including a
-///   `'retired' -> 'retired'` self-loop for a volume that was independently
-///   retired before its cartridge was) -- restore to it verbatim, same as
-///   before this fix.
-/// - `old_value` is specifically `'quarantined'` -- the legacy shape this
-///   issue exists for. The pre-quarantine status is a SEPARATE, earlier
-///   `events` row: the verify path (`quarantine_on_medium_evidence`,
-///   pre-017) always logged `field = 'status', new_value = 'quarantined'`
-///   when it fired, so walking back to that row (filtered to the same
-///   legal set, for the same reason 017 filters it -- a verify-while
-///   -already-quarantined self-loop can legally read `'quarantined' ->
-///   'quarantined'` too) recovers the true prior status whenever that
-///   event exists. When it does not, the quarantine can only have come
-///   from one of `session.rs`'s three write-path writers, which quarantine
-///   a session that never reached `seal` and (pre-017, like post-017) log
-///   no event at all -- migration 017's header gives exactly this shape
-///   its documented fallback, `'initialized'`, and the same reasoning
-///   applies here: `observed_condition`, not `status`, is what blocks the
-///   write path, so `'initialized'` does not silently become writable
-///   again. Both branches are therefore fully recoverable -- there is no
-///   "give up" case for a genuine `'quarantined'` old_value.
-/// - `old_value` is NULL (no event at all) or an unrecognized, hand-edited
-///   value that is neither a legal status nor `'quarantined'` -- honestly
-///   left alone (`restore_status: None`), exactly as a missing event
-///   always has been. A garbage value is not assumed to mean quarantine.
-fn plan_volume_unretire(conn: &Connection, vol_id: i64) -> Result<VolumeUnretirePlan> {
-    let raw_prior: Option<String> = conn
-        .query_row(
-            "SELECT old_value FROM events
-             WHERE entity_type = 'volume' AND entity_id = ?1
-               AND action = 'retired' AND field = 'status'
-             ORDER BY id DESC LIMIT 1",
-            params![vol_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-
-    match raw_prior.as_deref() {
-        Some(v) if LEGAL_VOLUME_STATUSES.contains(&v) => Ok(VolumeUnretirePlan {
-            restore_status: raw_prior,
-            recovered_quarantine: false,
-        }),
-        Some("quarantined") => {
-            // Built from `LEGAL_VOLUME_STATUSES` rather than a second
-            // hardcoded literal, so the two can never drift apart: every
-            // member is one of our own fixed lowercase-ASCII literals, not
-            // external input, so string-building the `IN (...)` list is
-            // safe.
-            let legal_list = LEGAL_VOLUME_STATUSES
-                .iter()
-                .map(|s| format!("'{s}'"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT old_value FROM events
-                 WHERE entity_type = 'volume' AND entity_id = ?1
-                   AND field = 'status' AND new_value = 'quarantined'
-                   AND old_value IN ({legal_list})
-                 ORDER BY id DESC LIMIT 1"
-            );
-            let pre_quarantine: Option<String> = conn
-                .query_row(&sql, params![vol_id], |row| row.get(0))
-                .optional()?;
-            let restore_status = Some(pre_quarantine.unwrap_or_else(|| "initialized".to_string()));
-            Ok(VolumeUnretirePlan {
-                restore_status,
-                recovered_quarantine: true,
-            })
-        }
-        _ => Ok(VolumeUnretirePlan {
-            restore_status: None,
-            recovered_quarantine: false,
-        }),
-    }
-}
-
 /// Reverse a `cartridge retire` (issue #163 / ADR-0012's consequences
 /// bullet).
 ///
@@ -1553,8 +1339,8 @@ fn plan_volume_unretire(conn: &Connection, vol_id: i64) -> Result<VolumeUnretire
 /// prior` for every mounted volume with no filter, and a quarantined volume
 /// on a cartridge being retired is a deliberately permitted path). Writing
 /// it straight back trips the new CHECK -- the identical defect 017's own
-/// header describes fixing in its migrating subquery. [`plan_volume_unretire`]
-/// checks the SAME legal set 017's CHECK enforces before ever writing to
+/// header describes fixing in its migrating subquery.
+/// `destructive::cartridge::plan_volume_unretire` checks the SAME legal set 017's CHECK enforces before ever writing to
 /// `status` -- in Rust rather than a SQL filter on the primary query, so a
 /// legacy `'quarantined'` value can be told apart from a missing event and
 /// from an unrecognized one, rather than all three collapsing into "no
@@ -1572,77 +1358,17 @@ pub fn cartridge_unretire(
     dry_run: bool,
     json_output: bool,
 ) -> Result<()> {
-    let (id, status): (i64, String) = conn
-        .query_row(
-            "SELECT id, status FROM cartridges WHERE barcode = ?1",
-            params![barcode],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
-
-    if status != "retired_permanent" {
-        return Err(TapectlError::Other(format!(
-            "cartridge \"{barcode}\" is not retired_permanent (status: \"{status}\"); \
-             nothing to unretire"
-        )));
-    }
-
-    let prior_cartridge_status: Option<String> = conn
-        .query_row(
-            "SELECT old_value FROM events
-             WHERE entity_type = 'cartridge' AND entity_id = ?1
-               AND action = 'retired' AND field = 'status'
-             ORDER BY id DESC LIMIT 1",
-            params![id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let cartridge_event_found = prior_cartridge_status.is_some();
-    let restored_cartridge_status =
-        prior_cartridge_status.unwrap_or_else(|| "available".to_string());
-
-    let mut stmt = conn.prepare(
-        "SELECT v.id, v.label, v.status FROM cartridge_volumes cv
-         JOIN volumes v ON v.id = cv.volume_id
-         WHERE cv.cartridge_id = ?1 AND cv.unmounted_at IS NULL
-         ORDER BY v.label",
-    )?;
-    let mounted: Vec<(i64, String, String)> = stmt
-        .query_map(params![id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    drop(stmt);
-
-    // Only volumes still `retired` are this command's business: anything
-    // else (already erased, or moved on some other route since) is not
-    // this retirement's doing to undo.
-    let mut restorable: Vec<(i64, String, VolumeUnretirePlan)> = Vec::new();
-    for (vol_id, label, vol_status) in &mounted {
-        if vol_status != "retired" {
-            continue;
-        }
-        let plan = plan_volume_unretire(conn, *vol_id)?;
-        restorable.push((*vol_id, label.clone(), plan));
-    }
-    let volumes_restored: Vec<(String, String)> = restorable
-        .iter()
-        .filter_map(|(_, label, plan)| {
-            plan.restore_status
-                .as_ref()
-                .map(|s| (label.clone(), s.clone()))
-        })
-        .collect();
-    let volumes_not_restored: Vec<String> = restorable
-        .iter()
-        .filter(|(_, _, plan)| plan.restore_status.is_none())
-        .map(|(_, label, _)| label.clone())
-        .collect();
-    let volumes_quarantine_recovered: Vec<String> = restorable
-        .iter()
-        .filter(|(_, _, plan)| plan.recovered_quarantine)
-        .map(|(_, label, _)| label.clone())
-        .collect();
+    let unretire = crate::destructive::cartridge::plan_unretire(conn, barcode)?;
+    let (status, restored_cartridge_status, cartridge_event_found) = (
+        &unretire.status,
+        &unretire.restored_cartridge_status,
+        unretire.cartridge_event_found,
+    );
+    let (volumes_restored, volumes_not_restored, volumes_quarantine_recovered) = (
+        &unretire.volumes_restored,
+        &unretire.volumes_not_restored,
+        &unretire.volumes_quarantine_recovered,
+    );
 
     if dry_run {
         if json_output {
@@ -1665,7 +1391,7 @@ pub fn cartridge_unretire(
                      than a guessed status)"
                 );
             }
-            for (label, prior) in &volumes_restored {
+            for (label, prior) in volumes_restored {
                 if volumes_quarantine_recovered.contains(label) {
                     println!(
                         "  volume \"{label}\" would be restored to \"{prior}\"; its \
@@ -1676,7 +1402,7 @@ pub fn cartridge_unretire(
                     println!("  volume \"{label}\" would be restored to \"{prior}\"");
                 }
             }
-            for label in &volumes_not_restored {
+            for label in volumes_not_restored {
                 println!(
                     "  volume \"{label}\" would be LEFT AS \"retired\" -- no retirement \
                      event found to recover its prior status"
@@ -1687,68 +1413,7 @@ pub fn cartridge_unretire(
         return Ok(());
     }
 
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE cartridges SET status = ?1 WHERE id = ?2",
-        params![restored_cartridge_status, id],
-    )?;
-    events::log_field_change(
-        &tx,
-        "cartridge",
-        id,
-        barcode,
-        "unretired",
-        "status",
-        Some(&status),
-        &restored_cartridge_status,
-        None,
-    )?;
-    for (vol_id, label, plan) in &restorable {
-        if let Some(prior_status) = &plan.restore_status {
-            tx.execute(
-                "UPDATE volumes SET status = ?1 WHERE id = ?2",
-                params![prior_status, vol_id],
-            )?;
-            events::log_field_change(
-                &tx,
-                "volume",
-                *vol_id,
-                label,
-                "unretired",
-                "status",
-                Some("retired"),
-                prior_status,
-                None,
-            )?;
-        }
-        if plan.recovered_quarantine {
-            // Read the CURRENT condition inside the transaction rather than
-            // assuming 'ok' -- issue #250's documented scenario always has
-            // it, but nothing enforces that, and the logged `old_value`
-            // must be the true one.
-            let previous_condition: String = tx.query_row(
-                "SELECT observed_condition FROM volumes WHERE id = ?1",
-                params![vol_id],
-                |r| r.get(0),
-            )?;
-            tx.execute(
-                "UPDATE volumes SET observed_condition = 'quarantined' WHERE id = ?1",
-                params![vol_id],
-            )?;
-            events::log_field_change(
-                &tx,
-                "volume",
-                *vol_id,
-                label,
-                "unretired",
-                "observed_condition",
-                Some(&previous_condition),
-                "quarantined",
-                None,
-            )?;
-        }
-    }
-    tx.commit()?;
+    crate::destructive::cartridge::apply_unretire(conn, &unretire)?;
 
     if json_output {
         crate::render::print_json(&serde_json::json!({
@@ -1770,7 +1435,7 @@ pub fn cartridge_unretire(
                  rather than a guessed status"
             );
         }
-        for (label, prior) in &volumes_restored {
+        for (label, prior) in volumes_restored {
             if volumes_quarantine_recovered.contains(label) {
                 println!(
                     "  volume \"{label}\" restored to \"{prior}\"; its quarantine survived \
@@ -1781,7 +1446,7 @@ pub fn cartridge_unretire(
                 println!("  volume \"{label}\" restored to \"{prior}\"");
             }
         }
-        for label in &volumes_not_restored {
+        for label in volumes_not_restored {
             println!(
                 "  volume \"{label}\" left as \"retired\" -- no retirement event found to \
                  recover its prior status"

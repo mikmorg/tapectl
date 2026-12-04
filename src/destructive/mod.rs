@@ -14,7 +14,7 @@
 //! `--json` and the prompt: [`volume`] (`volume retire`, `volume
 //! unretire`), [`snapshot`] (`snapshot delete`), [`compact`] (`volume
 //! compact-finish`) and [`cartridge`] (`cartridge retire`, `cartridge
-//! mark-erased`).
+//! mark-erased`, `cartridge unretire`).
 
 pub(crate) mod cartridge;
 mod commit;
