@@ -1,0 +1,798 @@
+//! `policy::coverage` owns every `volumes.status` predicate (ADR-0012's
+//! 2026-09-17 amendment, point 1, #96; the 2026-11-26 review's R6; ADR-0015's
+//! last section). CLAUDE.md says "never inline either again"; this test is
+//! what holds it.
+//!
+//! The scan reads every `src/**/*.rs` outside `src/policy/coverage.rs`, drops
+//! test code, and looks inside Rust string literals (the SQL) for a test of a
+//! volume's `status`: `<alias>.status` where the alias is bound to `volumes`
+//! in that file (`FROM`/`JOIN volumes <alias>`, or `volumes` itself), a
+//! format placeholder's `{alias}.status`, or a bare `status` whose nearest
+//! table is `volumes` (or a `{placeholder}` table). A test is the column
+//! followed by `=`, `==`, `<>` or `!=` and an operand (`'…'`, `?N`,
+//! `{…}`), by `IN (` or `NOT IN (`, or by `IS [NOT] NULL`. The `status` an
+//! `UPDATE … SET` writes is a write, not a predicate, and is not matched.
+//!
+//! Test code is dropped two ways: every `#[cfg(test)]` module with a body
+//! (`#[cfg(test)] [pub(..)] mod x { … }`, cut by brace matching, wherever it
+//! sits: `volume/write.rs` has production code after an early test module),
+//! and every file a `#[cfg(test)] mod x;` declares, with the files those
+//! declare in turn. An inline `#[cfg(test)]` on a function is NOT test code
+//! for this scan (its body stays scanned).
+//!
+//! Rust-side comparisons of a status string against a literal are not
+//! scanned: a source scan cannot tell which table a variable was read from.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// A `volumes.status` predicate found outside `policy::coverage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Hit {
+    file: String,
+    line: usize,
+    /// The predicate, rendered as `[qualifier.]status <op> <operand>`.
+    predicate: String,
+}
+
+/// The explicit exemptions: `(file, predicate, how many, why)`. Each must
+/// match exactly that many hits in that file, so a new predicate beside an
+/// exempted one still fails, and a stale exemption fails too.
+const EXEMPT: &[(&str, &str, usize, &str)] = &[
+    // `destructive::restate_status` (ADR-0012 item 331): `UPDATE {table} SET
+    // status = ?1 WHERE id = ?2 AND status = ?3`. A guard on a write, not a
+    // coverage predicate: it restates the status the caller READ, whatever
+    // that was, so the write lands only on the row the question was answered
+    // on. It answers no question of what a volume is.
+    (
+        "src/destructive/commit.rs",
+        "status = ?3",
+        1,
+        "restate_status's guard",
+    ),
+    // `SealedPending::confirm`'s sealing UPDATE: `UPDATE volumes SET status =
+    // 'sealed', … WHERE id = ?1 AND status = 'initialized'`. A guard on a
+    // write (the transition it makes), not a coverage predicate.
+    (
+        "src/volume/session.rs",
+        "status = 'initialized'",
+        1,
+        "confirm's sealing UPDATE guard",
+    ),
+    // `volume adopt-lost`'s sealing UPDATE: `UPDATE volumes SET status =
+    // 'sealed', … WHERE id = ?1 AND status = 'initialized' AND sealed_at IS
+    // NULL`. A guard on a write, as above.
+    (
+        "src/volume/adopt_lost.rs",
+        "status = 'initialized'",
+        1,
+        "adopt-lost's sealing UPDATE guard",
+    ),
+    // `volume list --status <S>`: the operator's own selector, bound as a
+    // parameter. It selects the rows whose status is the one the operator
+    // typed; it states no rule of what a volume is, so there is nothing for
+    // coverage to own.
+    (
+        "src/cli/volume.rs",
+        "v.status = ?1",
+        1,
+        "volume list's --status filter",
+    ),
+    // `report`'s `{unit_alias}.status IN (…)`: a UNIT's status, not a
+    // volume's. The placeholder spelling is matched whatever its name.
+    (
+        "src/cli/report.rs",
+        "{unit_alias}.status IN (",
+        1,
+        "a unit's status",
+    ),
+];
+
+// ── The Rust source walk: comments, literals, test modules ──
+
+/// The start of a raw string literal at `i` (`r"`, `r#"`, `br"`, …):
+/// the index after its opening quote, and its number of `#`.
+fn raw_string_start(s: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && (s[i - 1].is_ascii_alphanumeric() || s[i - 1] == b'_') {
+        return None;
+    }
+    let mut j = i;
+    if s.get(j) == Some(&b'b') {
+        j += 1;
+    }
+    if s.get(j) != Some(&b'r') {
+        return None;
+    }
+    j += 1;
+    let mut hashes = 0;
+    while s.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    (s.get(j) == Some(&b'"')).then_some((j + 1, hashes))
+}
+
+/// What starts at `i`, when it is not code: a comment, a string literal or
+/// a char literal. `Some((end, Some(content)))` for a string literal,
+/// `Some((end, None))` for a comment or char literal, `None` for code (a
+/// lifetime's quote included).
+fn non_code_at(s: &[u8], i: usize) -> Option<(usize, Option<(usize, usize)>)> {
+    let n = s.len();
+    if s[i..].starts_with(b"//") {
+        let end = s[i..].iter().position(|&b| b == b'\n').map_or(n, |p| i + p);
+        return Some((end, None));
+    }
+    if s[i..].starts_with(b"/*") {
+        let (mut j, mut depth) = (i + 2, 1);
+        while j < n && depth > 0 {
+            if s[j..].starts_with(b"/*") {
+                depth += 1;
+                j += 2;
+            } else if s[j..].starts_with(b"*/") {
+                depth -= 1;
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        return Some((j, None));
+    }
+    if let Some((start, hashes)) = raw_string_start(s, i) {
+        let mut j = start;
+        while j < n {
+            if s[j] == b'"' && s[j + 1..].iter().take_while(|&&b| b == b'#').count() >= hashes {
+                return Some((j + 1 + hashes, Some((start, j))));
+            }
+            j += 1;
+        }
+        return Some((n, Some((start, n))));
+    }
+    if s[i] == b'"' {
+        let mut j = i + 1;
+        while j < n && s[j] != b'"' {
+            j += if s[j] == b'\\' { 2 } else { 1 };
+        }
+        return Some(((j + 1).min(n), Some((i + 1, j.min(n)))));
+    }
+    if s[i] == b'\'' {
+        if s.get(i + 1) == Some(&b'\\') {
+            let mut j = i + 3;
+            while j < n && s[j] != b'\'' {
+                j += 1;
+            }
+            return Some(((j + 1).min(n), None));
+        }
+        let lead = *s.get(i + 1)?;
+        let len = match lead {
+            0x00..=0x7f => 1,
+            0xf0..=0xff => 4,
+            0xe0..=0xef => 3,
+            _ => 2,
+        };
+        if s.get(i + 1 + len) == Some(&b'\'') {
+            return Some((i + 2 + len, None));
+        }
+    }
+    None
+}
+
+fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_ws(s: &[u8], mut j: usize) -> usize {
+    while j < s.len() && s[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    j
+}
+
+fn ident_at(s: &[u8], j: usize) -> Option<(&str, usize)> {
+    let end = j + s[j..].iter().take_while(|&&b| is_ident(b)).count();
+    (end > j).then(|| (std::str::from_utf8(&s[j..end]).unwrap(), end))
+}
+
+/// A source file with its test code dropped.
+struct Production {
+    /// The text, test modules blanked to their newlines (line numbers hold).
+    text: String,
+    /// `mod x;` declarations: `(name, #[path], under #[cfg(test)])`.
+    mods: Vec<(String, Option<String>, bool)>,
+}
+
+/// After `#[cfg(test)]` (or at any `mod`): the attributes, visibility and
+/// `mod name` that follow, if they do. Returns the name, a `#[path]`, and
+/// the index of the `{` or `;` after the name.
+fn mod_decl_at(s: &[u8], mut j: usize) -> Option<(String, Option<String>, usize)> {
+    let mut path = None;
+    loop {
+        j = skip_ws(s, j);
+        if s[j..].starts_with(b"#[") {
+            let end = j + s[j..].iter().position(|&b| b == b']')?;
+            let attr = std::str::from_utf8(&s[j + 2..end]).ok()?;
+            if let Some(rest) = attr.trim().strip_prefix("path") {
+                let rest = rest.trim().strip_prefix('=')?.trim();
+                path = Some(rest.trim_matches('"').to_string());
+            }
+            j = end + 1;
+            continue;
+        }
+        break;
+    }
+    if s[j..].starts_with(b"pub") && !is_ident(*s.get(j + 3)?) {
+        j = skip_ws(s, j + 3);
+        if s[j] == b'(' {
+            j += s[j..].iter().position(|&b| b == b')')? + 1;
+        }
+        j = skip_ws(s, j);
+    }
+    if !(s[j..].starts_with(b"mod") && s.get(j + 3).is_some_and(|b| b.is_ascii_whitespace())) {
+        return None;
+    }
+    let (name, end) = ident_at(s, skip_ws(s, j + 3))?;
+    let k = skip_ws(s, end);
+    matches!(s.get(k), Some(b'{') | Some(b';')).then(|| (name.to_string(), path, k))
+}
+
+fn production(src: &str) -> Production {
+    let s = src.as_bytes();
+    let mut text = String::with_capacity(src.len());
+    let mut mods = Vec::new();
+    let (mut i, mut kept) = (0, 0);
+    while i < s.len() {
+        if let Some((end, _)) = non_code_at(s, i) {
+            i = end;
+            continue;
+        }
+        let at_word = i == 0 || !is_ident(s[i - 1]);
+        if s[i..].starts_with(b"#[cfg(test)]") {
+            if let Some((name, path, k)) = mod_decl_at(s, i + "#[cfg(test)]".len()) {
+                if s[k] == b';' {
+                    mods.push((name, path, true));
+                    i = k + 1;
+                    continue;
+                }
+                // A test module with a body: cut it out, braces matched.
+                let (mut j, mut depth) = (k + 1, 1);
+                while j < s.len() && depth > 0 {
+                    if let Some((end, _)) = non_code_at(s, j) {
+                        j = end;
+                        continue;
+                    }
+                    match s[j] {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                text.push_str(&src[kept..i]);
+                text.push_str(&"\n".repeat(src[i..j].matches('\n').count()));
+                kept = j;
+                i = j;
+                continue;
+            }
+        } else if at_word && (s[i..].starts_with(b"mod ") || s[i..].starts_with(b"#[path")) {
+            if let Some((name, path, k)) = mod_decl_at(s, i) {
+                if s[k] == b';' {
+                    mods.push((name, path, false));
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    text.push_str(&src[kept..]);
+    Production { text, mods }
+}
+
+/// The string literals of `src` (comments skipped): each one's starting
+/// line and its content, escapes left as written.
+fn literals(src: &str) -> Vec<(usize, &str)> {
+    let s = src.as_bytes();
+    let mut out = Vec::new();
+    let (mut i, mut line) = (0, 1);
+    while i < s.len() {
+        if let Some((end, lit)) = non_code_at(s, i) {
+            if let Some((a, b)) = lit {
+                out.push((line + src[i..a].matches('\n').count(), &src[a..b]));
+            }
+            line += src[i..end].matches('\n').count();
+            i = end;
+            continue;
+        }
+        if s[i] == b'\n' {
+            line += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+// ── The SQL inside a literal ──
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok<'a> {
+    Word(&'a str),
+    /// A format placeholder, `{name}` or `{}`.
+    Hole(&'a str),
+    /// A quoted SQL string, `'…'`.
+    Quoted(&'a str),
+    /// A bound parameter, `?` or `?N`.
+    Param(&'a str),
+    Punct(&'a str),
+}
+
+/// The SQL tokens of one literal, each with its byte offset. A literal's
+/// escapes (`\n`, `\"`, a line continuation) are whitespace here.
+fn tokens(lit: &str) -> Vec<(usize, Tok<'_>)> {
+    let s = lit.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let b = s[i];
+        if b.is_ascii_whitespace() || !b.is_ascii() {
+            i += 1;
+        } else if b == b'\\' {
+            // An escape and the character it escapes (`\n` is not `n…`).
+            i += 1 + lit[i + 1..].chars().next().map_or(0, char::len_utf8);
+        } else if is_ident(b) {
+            let end = i + s[i..].iter().take_while(|&&c| is_ident(c)).count();
+            out.push((i, Tok::Word(&lit[i..end])));
+            i = end;
+        } else if b == b'{' {
+            let end = s[i..]
+                .iter()
+                .position(|&c| c == b'}')
+                .map_or(s.len(), |p| i + p);
+            out.push((i, Tok::Hole(&lit[(i + 1).min(end)..end])));
+            i = (end + 1).min(s.len());
+        } else if b == b'\'' {
+            let end = s[i + 1..]
+                .iter()
+                .position(|&c| c == b'\'')
+                .map_or(s.len(), |p| i + 1 + p);
+            out.push((i, Tok::Quoted(&lit[i..(end + 1).min(s.len())])));
+            i = end + 1;
+        } else if b == b'?' {
+            let end = i + 1 + s[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            out.push((i, Tok::Param(&lit[i..end])));
+            i = end;
+        } else {
+            let two = lit.get(i..i + 2);
+            let len = match two {
+                Some("<>") | Some("!=") | Some("==") | Some("<=") | Some(">=") => 2,
+                _ => 1,
+            };
+            out.push((i, Tok::Punct(&lit[i..i + len])));
+            i += len;
+        }
+    }
+    out
+}
+
+fn word_is(t: Option<&(usize, Tok<'_>)>, w: &str) -> bool {
+    matches!(t, Some((_, Tok::Word(x))) if x.eq_ignore_ascii_case(w))
+}
+
+/// The test that follows a `status` column at token `k + 1`, if any.
+fn test_after(toks: &[(usize, Tok<'_>)], k: usize) -> Option<String> {
+    match toks.get(k + 1).map(|t| &t.1) {
+        Some(Tok::Punct(op)) if ["=", "==", "<>", "!="].contains(op) => {
+            match toks.get(k + 2).map(|t| &t.1) {
+                Some(Tok::Quoted(v)) | Some(Tok::Param(v)) => Some(format!("{op} {v}")),
+                Some(Tok::Hole(v)) => Some(format!("{op} {{{v}}}")),
+                _ => None,
+            }
+        }
+        Some(Tok::Word(w)) if w.eq_ignore_ascii_case("in") => {
+            matches!(toks.get(k + 2), Some((_, Tok::Punct("(")))).then(|| "IN (".to_string())
+        }
+        Some(Tok::Word(w)) if w.eq_ignore_ascii_case("not") => (word_is(toks.get(k + 2), "in")
+            && matches!(toks.get(k + 3), Some((_, Tok::Punct("(")))))
+        .then(|| "NOT IN (".to_string()),
+        Some(Tok::Word(w)) if w.eq_ignore_ascii_case("is") => {
+            if word_is(toks.get(k + 2), "null") {
+                Some("IS NULL".to_string())
+            } else if word_is(toks.get(k + 2), "not") && word_is(toks.get(k + 3), "null") {
+                Some("IS NOT NULL".to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+const NOT_AN_ALIAS: &[&str] = &[
+    "where",
+    "on",
+    "join",
+    "left",
+    "inner",
+    "cross",
+    "set",
+    "group",
+    "order",
+    "using",
+    "limit",
+    "natural",
+    "and",
+    "or",
+    "union",
+    "except",
+    "intersect",
+    "window",
+    "values",
+    "as",
+];
+
+/// The aliases bound to `volumes` anywhere in `lits` (and `volumes` itself).
+fn volume_aliases(lits: &[(usize, &str)]) -> BTreeSet<String> {
+    let mut out = BTreeSet::from(["volumes".to_string()]);
+    for (_, lit) in lits {
+        let toks = tokens(lit);
+        for k in 1..toks.len() {
+            if !(word_is(toks.get(k), "volumes")
+                && (word_is(toks.get(k - 1), "from") || word_is(toks.get(k - 1), "join")))
+            {
+                continue;
+            }
+            let mut a = k + 1;
+            if word_is(toks.get(a), "as") {
+                a += 1;
+            }
+            if let Some((_, Tok::Word(alias))) = toks.get(a) {
+                if !NOT_AN_ALIAS.iter().any(|w| alias.eq_ignore_ascii_case(w)) {
+                    out.insert(alias.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The table a bare column in `toks` before index `k` reads: the nearest
+/// `FROM`/`JOIN`/`UPDATE`/`INTO` before it, with whether a `WHERE` follows
+/// that keyword before `k` (an `UPDATE`'s `SET` column is a write).
+fn nearest_table<'a>(toks: &[(usize, Tok<'a>)], k: usize) -> Option<(Tok<'a>, bool, bool)> {
+    let at = (0..k).rev().find(|&j| {
+        ["from", "join", "update", "into"]
+            .iter()
+            .any(|w| word_is(toks.get(j), w))
+    })?;
+    let table = toks.get(at + 1)?.1.clone();
+    let update = word_is(toks.get(at), "update");
+    let where_after = (at..k).any(|j| word_is(toks.get(j), "where"));
+    Some((table, update, where_after))
+}
+
+/// Every `volumes.status` predicate in `src` (the whole file's text; test
+/// code is dropped here).
+fn scan_source(file: &str, src: &str) -> Vec<Hit> {
+    let prod = production(src);
+    let lits = literals(&prod.text);
+    let aliases = volume_aliases(&lits);
+    let mut hits = Vec::new();
+    for (n, (line, lit)) in lits.iter().enumerate() {
+        let toks = tokens(lit);
+        for k in 0..toks.len() {
+            if !word_is(toks.get(k), "status") {
+                continue;
+            }
+            let Some(test) = test_after(&toks, k) else {
+                continue;
+            };
+            let qualified = k >= 2 && matches!(toks[k - 1].1, Tok::Punct("."));
+            let qualifier = if qualified {
+                match &toks[k - 2].1 {
+                    Tok::Word(a) if aliases.contains(&a.to_ascii_lowercase()) => {
+                        Some(a.to_string())
+                    }
+                    Tok::Hole(h) => Some(format!("{{{h}}}")),
+                    _ => continue,
+                }
+            } else {
+                // A bare column: the table it reads, from this literal or,
+                // when this literal names none, the literals just before it
+                // (a query split across `format!` arguments).
+                let mut found = nearest_table(&toks, k);
+                if found.is_none() {
+                    for (l, prev) in lits[..n].iter().rev() {
+                        if line - l > 40 {
+                            break;
+                        }
+                        let pt = tokens(prev);
+                        if let Some((t, u, _)) = nearest_table(&pt, pt.len()) {
+                            found = Some((t, u, true));
+                            break;
+                        }
+                    }
+                }
+                match found {
+                    Some((Tok::Word(t), update, where_after))
+                        if t.eq_ignore_ascii_case("volumes") =>
+                    {
+                        if update && !where_after {
+                            continue;
+                        }
+                    }
+                    Some((Tok::Hole(_), update, where_after)) => {
+                        if update && !where_after {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
+                None
+            };
+            let offset = toks[k].0;
+            hits.push(Hit {
+                file: file.to_string(),
+                line: line + lit[..offset].matches('\n').count(),
+                predicate: match qualifier {
+                    Some(q) => format!("{q}.status {test}"),
+                    None => format!("status {test}"),
+                },
+            });
+        }
+    }
+    hits
+}
+
+// ── The tree ──
+
+fn crate_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn rel(p: &Path) -> String {
+    p.strip_prefix(crate_root())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The file a `mod name;` in `parent` loads.
+fn child_file(parent: &Path, name: &str, path: Option<&str>) -> PathBuf {
+    let dir = parent.parent().unwrap();
+    if let Some(path) = path {
+        return dir.join(path);
+    }
+    let stem = parent.file_stem().unwrap().to_str().unwrap();
+    let base = if ["mod", "lib", "main"].contains(&stem) {
+        dir.to_path_buf()
+    } else {
+        dir.join(stem)
+    };
+    let flat = base.join(format!("{name}.rs"));
+    if flat.exists() {
+        flat
+    } else {
+        base.join(name).join("mod.rs")
+    }
+}
+
+struct Tree {
+    /// Every `src/**/*.rs`, with its source.
+    files: BTreeMap<PathBuf, String>,
+    /// The files only `#[cfg(test)]` reaches.
+    test_only: BTreeSet<PathBuf>,
+}
+
+fn tree() -> Tree {
+    let mut files = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(crate_root().join("src")) {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|e| e == "rs") {
+            let src = std::fs::read_to_string(entry.path()).unwrap();
+            files.insert(entry.path().to_path_buf(), src);
+        }
+    }
+    let mut test_only = BTreeSet::new();
+    let mut work: Vec<PathBuf> = Vec::new();
+    for (path, src) in &files {
+        for (name, p, cfg_test) in production(src).mods {
+            if cfg_test {
+                work.push(child_file(path, &name, p.as_deref()));
+            }
+        }
+    }
+    while let Some(f) = work.pop() {
+        assert!(
+            files.contains_key(&f),
+            "a #[cfg(test)] module's file not found: {f:?}"
+        );
+        if !test_only.insert(f.clone()) {
+            continue;
+        }
+        // Everything a test-only file declares is test-only too.
+        for (name, p, _) in production(&files[&f]).mods {
+            work.push(child_file(&f, &name, p.as_deref()));
+        }
+    }
+    Tree { files, test_only }
+}
+
+const COVERAGE: &str = "src/policy/coverage.rs";
+
+/// Every hit outside coverage, with how many files and lines were scanned.
+fn scan_tree(tree: &Tree) -> (Vec<Hit>, usize, usize) {
+    let (mut hits, mut files, mut lines) = (Vec::new(), 0, 0);
+    for (path, src) in &tree.files {
+        if rel(path) == COVERAGE || tree.test_only.contains(path) {
+            continue;
+        }
+        files += 1;
+        lines += production(src)
+            .text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count();
+        hits.extend(scan_source(&rel(path), src));
+    }
+    (hits, files, lines)
+}
+
+#[test]
+fn no_volumes_status_predicate_outside_policy_coverage() {
+    let tree = tree();
+    let (hits, files, lines) = scan_tree(&tree);
+    // Positive control (b): the scan searched the tree, not nothing.
+    assert!(files > 150, "scanned only {files} files");
+    assert!(lines > 100_000, "scanned only {lines} non-blank lines");
+
+    let mut by_exemption: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut found = Vec::new();
+    for hit in &hits {
+        match EXEMPT
+            .iter()
+            .find(|(f, p, _, _)| *f == hit.file && *p == hit.predicate)
+        {
+            Some((f, p, _, _)) => *by_exemption.entry((f, p)).or_default() += 1,
+            None => found.push(format!("{}:{}: {}", hit.file, hit.line, hit.predicate)),
+        }
+    }
+    for (f, p, count, why) in EXEMPT {
+        let seen = by_exemption.get(&(*f, *p)).copied().unwrap_or(0);
+        assert_eq!(
+            seen, *count,
+            "exemption {f} `{p}` ({why}) expects {count} hit(s), the scan saw {seen}: \
+             a new predicate beside it, or a stale exemption"
+        );
+    }
+    assert!(
+        found.is_empty(),
+        "a volumes.status predicate outside policy::coverage (ADR-0012 2026-09-17 point 1, \
+         #96): ask a coverage helper, or add one there named for what it means.\n{}",
+        found.join("\n")
+    );
+}
+
+/// Positive control (a): a planted predicate is seen, in each spelling the
+/// scan matches; and what it must not match, it does not.
+#[test]
+fn the_scan_sees_a_planted_predicate_in_each_spelling() {
+    let planted = r##"
+fn a(conn: &Connection) {
+    conn.query_row("SELECT COUNT(*) FROM volumes v WHERE v.status = 'sealed'", [], f);
+    conn.query_row("SELECT 1 FROM writes w CROSS JOIN volumes vol ON vol.id = w.volume_id
+                    WHERE vol.status NOT IN ('retired', 'erased')", [], f);
+    conn.query_row("SELECT 1 FROM volumes WHERE volumes.status IN ('active')", [], f);
+    conn.query_row("SELECT COUNT(*) FROM volumes WHERE status = 'sealed'", [], f);
+    conn.query_row(r#"SELECT label FROM volumes AS x WHERE x.status <> ?1"#, [], f);
+    let sql = format!("SELECT 1 FROM volumes v WHERE {alias}.status = 'sealed'");
+    conn.execute("UPDATE volumes SET status = 'retired' WHERE id = ?1 AND status = 'sealed'", []);
+}
+#[cfg(test)]
+fn inline_test_helper(conn: &Connection) {
+    conn.query_row("SELECT 1 FROM volumes WHERE status = 'initialized'", [], f);
+}
+#[cfg(test)]
+mod tests {
+    fn t() { conn.query_row("SELECT 1 FROM volumes v WHERE v.status = 'erased'", [], f); }
+}
+fn after_the_test_module(conn: &Connection) {
+    let q = "SELECT 1 FROM volumes v WHERE v.status = 'active'";
+}
+"##;
+    let got: Vec<String> = scan_source("planted.rs", planted)
+        .into_iter()
+        .map(|h| format!("{}: {}", h.line, h.predicate))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "3: v.status = 'sealed'",
+            "5: vol.status NOT IN (",
+            "6: volumes.status IN (",
+            "7: status = 'sealed'",
+            "8: x.status <> ?1",
+            "9: {alias}.status = 'sealed'",
+            // The SET is a write; the WHERE is a guard, matched.
+            "10: status = 'sealed'",
+            // An inline #[cfg(test)] fn stays scanned.
+            "14: status = 'initialized'",
+            // Production after a test module is scanned; the module is not.
+            "21: v.status = 'active'",
+        ],
+    );
+
+    let not_predicates = r##"
+// FROM volumes v WHERE v.status = 'sealed'
+/* SELECT 1 FROM volumes WHERE status = 'sealed' */
+fn b(conn: &Connection) {
+    conn.execute("UPDATE volumes SET status = 'sealed' WHERE id = ?1", []);
+    let msg = "the volume's status is untouched (`volumes.status = \"retired\"`)";
+    conn.query_row("SELECT status FROM volumes WHERE id = ?1", [], f);
+    conn.query_row("SELECT 1 FROM writes w JOIN volumes v ON v.id = w.volume_id
+                    WHERE w.status = 'completed'", [], f);
+    conn.query_row("SELECT 1 FROM units u WHERE u.status = 'active'", [], f);
+    let c = '"'; let d = '{';
+}
+"##;
+    assert_eq!(scan_source("not.rs", not_predicates), Vec::<Hit>::new());
+}
+
+/// Positive control (c): pointed at `policy::coverage` itself, the scan sees
+/// the helpers' real predicates, so the matcher works on real code.
+#[test]
+fn the_scan_sees_the_helpers_in_policy_coverage() {
+    let src = std::fs::read_to_string(crate_root().join(COVERAGE)).unwrap();
+    let hits = scan_source(COVERAGE, &src);
+    let predicates: BTreeSet<&str> = hits.iter().map(|h| h.predicate.as_str()).collect();
+    for expected in [
+        // `eligible`
+        "{alias}.status = 'sealed'",
+        // `status_in` and `status_not_in`
+        "{volume_alias}.status IN (",
+        "{volume_alias}.status NOT IN (",
+        // `is_sealed_but_unconfirmed`, a bare column in a FROM volumes query
+        "status <> 'sealed'",
+    ] {
+        assert!(
+            predicates.contains(expected),
+            "coverage.rs: `{expected}` not seen; saw {predicates:?}"
+        );
+    }
+    // The scan stops at coverage.rs's own test module.
+    let prod = production(&src).text;
+    assert!(prod.contains("pub fn eligible("));
+    assert!(!prod.contains("fn setup_unit_with_deposit("));
+}
+
+/// The walk reaches production code past an early test module, and treats a
+/// test-only file's own `#[path]` modules as test-only.
+#[test]
+fn the_walk_keeps_production_after_a_test_module_and_drops_test_files() {
+    let tree = tree();
+    let write = &tree.files[&crate_root().join("src/volume/write.rs")];
+    let prod = production(write).text;
+    // `shared_place_log` is a #[cfg(test)] module at the middle of the file.
+    assert!(!prod.contains("pub(crate) mod shared_place_log"));
+    assert!(prod.contains("fn plan_span_set("));
+    assert!(prod.contains("fn find_staged_data("));
+    assert!(!prod.contains("fn find_staged_data_returns_units_in_name_order"));
+    assert_eq!(
+        prod.lines().count(),
+        write.lines().count(),
+        "line numbers hold"
+    );
+    for f in [
+        "src/volume/span_proofs.rs",
+        "src/volume/range_carry_proofs.rs",
+        "src/volume/compression_proofs.rs",
+        "src/volume/restore/fixture.rs",
+        "src/staging/tar_stage_tests.rs",
+    ] {
+        assert!(
+            tree.test_only.contains(&crate_root().join(f)),
+            "{f} should be test-only: {:?}",
+            tree.test_only
+        );
+    }
+    assert!(!tree
+        .test_only
+        .contains(&crate_root().join("src/volume/write.rs")));
+}
