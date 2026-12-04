@@ -129,8 +129,7 @@ fn opens(identities: &[age::x25519::Identity], path: &PathBuf) -> bool {
     let Ok(decryptor) = age::Decryptor::new(file) else {
         return false;
     };
-    let Ok(mut reader) =
-        decryptor.decrypt(identities.iter().map(|i| i as &dyn age::Identity))
+    let Ok(mut reader) = decryptor.decrypt(identities.iter().map(|i| i as &dyn age::Identity))
     else {
         return false;
     };

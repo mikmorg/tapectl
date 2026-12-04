@@ -13672,9 +13672,13 @@ mod tests {
         let two = "collect(health::Reading::Resume,\n    Operation::VolumeResume,\n);\n\
                    collect(health::Reading::Resume,\n    Operation::VolumeWrite,\n);\n";
         assert_eq!(
-            health_sites_missing_trigger(two, "health::Reading::Resume,", "Operation::VolumeResume,")
-                .unwrap()
-                .len(),
+            health_sites_missing_trigger(
+                two,
+                "health::Reading::Resume,",
+                "Operation::VolumeResume,"
+            )
+            .unwrap()
+            .len(),
             1,
             "the second of two sites is judged too"
         );
@@ -13687,9 +13691,13 @@ mod tests {
         let named = "note_unattributed(health::Reading::Verify, &e);\n\
                      collect(health::Reading::Verify,\n    Operation::VolumeVerify,\n);\n";
         assert_eq!(
-            health_sites_missing_trigger(named, "health::Reading::Verify,", "Operation::VolumeVerify,")
-                .unwrap()
-                .len(),
+            health_sites_missing_trigger(
+                named,
+                "health::Reading::Verify,",
+                "Operation::VolumeVerify,"
+            )
+            .unwrap()
+            .len(),
             0
         );
     }
@@ -13993,7 +14001,10 @@ mod tests {
                 "positive control: {f} must still collect health"
             );
             let calls = health_collection_calls(body);
-            assert!(!calls.is_empty(), "positive control: {f} has a collection call");
+            assert!(
+                !calls.is_empty(),
+                "positive control: {f} has a collection call"
+            );
             for call in &calls {
                 assert!(
                     call.contains(needle),

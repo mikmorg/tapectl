@@ -622,15 +622,22 @@ mod tests {
              inline cfg(test) item ({} lines)",
             archive.lines().count()
         );
-        let early = include_str!("archive.rs").split("#[cfg(test)]").next().unwrap();
+        let early = include_str!("archive.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
         assert!(
             early.lines().count() < archive.lines().count(),
             "positive control: the old split, at the first #[cfg(test)], was the short one"
         );
         // And the split's own control: a creation placed after the inline
         // item and before the test-only modules is inside what is scanned.
-        let planted = "a\n#[cfg(test)]\nlet x = 1;\nfs::write(p, b)\n#[cfg(test)]\npub(crate) mod hook {}\n";
-        let scanned = planted.split("#[cfg(test)]\npub(crate) mod ").next().unwrap();
+        let planted =
+            "a\n#[cfg(test)]\nlet x = 1;\nfs::write(p, b)\n#[cfg(test)]\npub(crate) mod hook {}\n";
+        let scanned = planted
+            .split("#[cfg(test)]\npub(crate) mod ")
+            .next()
+            .unwrap();
         assert!(CREATES.iter().any(|c| scanned.contains(c)), "{scanned}");
         let missed = planted.split("#[cfg(test)]").next().unwrap();
         assert!(!CREATES.iter().any(|c| missed.contains(c)), "{missed}");
