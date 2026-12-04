@@ -6988,6 +6988,52 @@ mod tests {
         );
     }
 
+    /// #618's pin, owed before R3 moves `unit mark-tape-only`: what its
+    /// Tier-3 refusals are under `--json` today. A plain error with no JSON
+    /// payload of its own, so the one document on stdout is `main`'s
+    /// `{error, exit_code}` and nothing else, and the exit is 2.
+    fn assert_mark_tape_only_tier3_under_json_is_plain(err: TapectlError, unit: &str, says: &str) {
+        let TapectlError::Other(text) = err else {
+            panic!("a plain error, not one with a JSON payload: {err:?}");
+        };
+        assert!(text.contains(says), "{text}");
+        assert!(text.contains("cannot be overridden"), "{text}");
+        for argv in [
+            &["tapectl", "--json", "unit", "mark-tape-only", unit][..],
+            &[
+                "tapectl",
+                "--json",
+                "unit",
+                "mark-tape-only",
+                unit,
+                "--force",
+            ][..],
+        ] {
+            let err = TapectlError::Other(text.clone());
+            let (code, payload, document) = as_main_reports_it(argv, err);
+            assert_eq!(code, crate::error::EXIT_ERROR, "{argv:?}");
+            assert_eq!(code, 2, "{argv:?}");
+            assert_eq!(payload, None, "no payload of its own: {argv:?}");
+            assert_eq!(json_keys(&document), ["error", "exit_code"], "{argv:?}");
+            assert_eq!(document["error"], text.as_str());
+            assert_eq!(document["exit_code"], 2);
+        }
+    }
+
+    #[test]
+    fn mark_tape_only_never_archived_refusal_under_json_is_pinned() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("f.txt"), b"never archived").unwrap();
+        let conn = setup_unit_for_tape_only(tmp.path().to_str().unwrap());
+        let config = config_with_zero_tape_only_thresholds();
+        for force in [false, true] {
+            let err = unit_mark_tape_only(&conn, &config, "unit1", force, true)
+                .expect_err("a never-archived unit is refused under --json too");
+            assert_mark_tape_only_tier3_under_json_is_plain(err, "unit1", "never been archived");
+        }
+        assert_eq!(unit_status(&conn), "active");
+    }
+
     /// Issue #462: the Tier-3 never-archived refusal is decided from the
     /// CATALOG (the unit has no snapshot at all), not from the source
     /// directory. `fingerprint::classify` returns `Ok(None)` for a unit whose
@@ -9315,6 +9361,38 @@ mod tests {
             }
         }
 
+        /// #618's pin: the no-copy-on-any-tape refusal under `--json` is the
+        /// never-archived one's shape, a plain error and exit 2
+        /// (`assert_mark_tape_only_tier3_under_json_is_plain`).
+        #[test]
+        fn mark_tape_only_no_tape_copy_refusal_under_json_is_pinned() {
+            let name = "mto-json-tier3";
+            let (conn, _unit_id) = setup_unit_with_two_volumes(name, "quarantined");
+            conn.execute(
+                &format!(
+                    "UPDATE volumes SET observed_condition = 'quarantined' WHERE label = '{name}-SEALED'"
+                ),
+                [],
+            )
+            .unwrap();
+            let config = config_isolating_copy_count();
+            for force in [false, true] {
+                let err = unit_mark_tape_only(&conn, &config, name, force, true)
+                    .expect_err("no copy on any tape is refused under --json too");
+                super::assert_mark_tape_only_tier3_under_json_is_plain(
+                    err,
+                    name,
+                    "has no copy on any tape",
+                );
+            }
+            let status: String = conn
+                .query_row("SELECT status FROM units WHERE name = ?1", [name], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(status, "active");
+        }
+
         /// ADR-0012 item 315 (DP-1, #613): Tier 3 holds whenever no version
         /// STILL IN SERVICE has a copy on a tape that counts. A unit whose
         /// only tape copies are of a released version (`reclaimable` or
@@ -9997,6 +10075,38 @@ mod tests {
         }
     }
 
+    /// What `main` makes of `err` for the command line `argv` (#618's pins,
+    /// owed before R3 moves the command): the exit code its error contract
+    /// gives, the JSON payload the error carries (`None` for a plain
+    /// error), and the one document `--json` prints on stdout (ADR-0012
+    /// item 212), built the way `main` builds it.
+    fn as_main_reports_it(
+        argv: &[&str],
+        err: TapectlError,
+    ) -> (i32, Option<serde_json::Value>, serde_json::Value) {
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from(argv).expect("the command line parses");
+        assert!(cli.json, "the pin is of the --json run: {argv:?}");
+        let err = anyhow::Error::from(err);
+        let code = crate::cli::error_contract(&cli.command).exit_code(&err);
+        let payload = crate::error::json_payload(&err).cloned();
+        let text = crate::error::render(&err, None);
+        let document = crate::error::json_error_document(&text, code, payload.as_ref());
+        (code, payload, document)
+    }
+
+    /// The keys of a JSON object, sorted.
+    fn json_keys(value: &serde_json::Value) -> Vec<String> {
+        let mut keys: Vec<String> = value
+            .as_object()
+            .unwrap_or_else(|| panic!("a JSON object: {value}"))
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
     /// ADR-0011 / issue #148: `cartridge retire` — the writer
     /// `retired_permanent` never had.
     ///
@@ -10194,6 +10304,138 @@ mod tests {
                 .unwrap();
             assert_eq!(open, 1, "the mount stays open");
             assert_eq!(events_on(&conn, "volume", a), 0);
+            assert_eq!(events_on(&conn, "cartridge", cart), 0);
+        }
+
+        /// #618's pin, owed before R3 moves `cartridge retire`: under
+        /// `--json`, the refusal from the floor read again at the commit
+        /// carries the payload `{barcode, status, consent, reason}` and no
+        /// more (no `affected_units` or `at_risk_units`, which the refusals
+        /// before the prompt carry), `status` being what was read before the
+        /// prompt, and `main` exits 2 with it.
+        #[test]
+        fn cartridge_retire_refusal_at_the_commit_under_json_is_pinned() {
+            let (conn, db_file, a, other, cart, _tmp) = world();
+            retire_the_other_copy_before_the_commit(&db_file);
+            let run = cartridge_retire(
+                &conn,
+                &Config::default(),
+                "BC-RET",
+                Some("worn"),
+                false,
+                true,
+                false,
+                true,
+            );
+            BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+            let err = run.expect_err("both last copies retired: the floor must be read again");
+            let reason = err.to_string();
+            assert_says_what_changed(&reason);
+
+            let (code, payload, document) = super::as_main_reports_it(
+                &[
+                    "tapectl",
+                    "--json",
+                    "--yes",
+                    "cartridge",
+                    "retire",
+                    "BC-RET",
+                    "--reason",
+                    "worn",
+                ],
+                err,
+            );
+            assert_eq!(code, crate::error::EXIT_ERROR);
+            assert_eq!(code, 2);
+            let payload = payload.expect("the refusal carries a JSON payload");
+            assert_eq!(
+                super::json_keys(&payload),
+                ["barcode", "consent", "reason", "status"]
+            );
+            assert_eq!(payload["barcode"], "BC-RET");
+            assert_eq!(payload["status"], "in_use");
+            assert_eq!(payload["consent"], "refused");
+            assert_eq!(payload["reason"], reason.as_str());
+            assert_eq!(
+                super::json_keys(&document),
+                [
+                    "barcode",
+                    "consent",
+                    "error",
+                    "exit_code",
+                    "reason",
+                    "status"
+                ]
+            );
+            assert_eq!(document["exit_code"], 2);
+
+            assert_eq!(
+                status_of(&conn, "volumes", other),
+                "retired",
+                "the race ran"
+            );
+            assert_eq!(status_of(&conn, "volumes", a), "sealed");
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+            assert_eq!(events_on(&conn, "cartridge", cart), 0);
+        }
+
+        /// #618's pin, owed before R3 moves `cartridge mark-erased`: the same
+        /// as `cartridge retire`'s above, `{barcode, status, consent,
+        /// reason}`, exit 2.
+        #[test]
+        fn cartridge_mark_erased_refusal_at_the_commit_under_json_is_pinned() {
+            let (conn, db_file, a, other, cart, _tmp) = world();
+            retire_the_other_copy_before_the_commit(&db_file);
+            // `--force`: the cartridge is `in_use`, so the Tier-2 prompt is
+            // asked and answered.
+            let run = cartridge_mark_erased(&conn, "BC-RET", true, false, false, true);
+            BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+            let err = run.expect_err("both last copies gone: the floor must be read again");
+            let reason = err.to_string();
+            assert_says_what_changed(&reason);
+
+            let (code, payload, document) = super::as_main_reports_it(
+                &[
+                    "tapectl",
+                    "--json",
+                    "cartridge",
+                    "mark-erased",
+                    "BC-RET",
+                    "--force",
+                ],
+                err,
+            );
+            assert_eq!(code, crate::error::EXIT_ERROR);
+            assert_eq!(code, 2);
+            let payload = payload.expect("the refusal carries a JSON payload");
+            assert_eq!(
+                super::json_keys(&payload),
+                ["barcode", "consent", "reason", "status"]
+            );
+            assert_eq!(payload["barcode"], "BC-RET");
+            assert_eq!(payload["status"], "in_use");
+            assert_eq!(payload["consent"], "refused");
+            assert_eq!(payload["reason"], reason.as_str());
+            assert_eq!(
+                super::json_keys(&document),
+                [
+                    "barcode",
+                    "consent",
+                    "error",
+                    "exit_code",
+                    "reason",
+                    "status"
+                ]
+            );
+            assert_eq!(document["exit_code"], 2);
+
+            assert_eq!(
+                status_of(&conn, "volumes", other),
+                "retired",
+                "the race ran"
+            );
+            assert_eq!(status_of(&conn, "volumes", a), "sealed");
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
             assert_eq!(events_on(&conn, "cartridge", cart), 0);
         }
 

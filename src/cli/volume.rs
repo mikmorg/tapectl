@@ -8246,6 +8246,45 @@ mod tests {
             }
         }
 
+        /// #618's pin: `compact_step3_outcome` tells a consent refusal by
+        /// two substrings of `cli::consent`'s own texts. The test above
+        /// writes those texts by hand, so it would go on passing if consent's
+        /// wording changed and the outcome stopped matching it. Here the
+        /// refusals are made by consent itself, for compaction's own action
+        /// (`compact_finish`'s), with and without facts: off a terminal with
+        /// no `--yes`, and a "no" at the prompt. Each must still be the
+        /// warning, and so exit 0.
+        #[test]
+        fn consents_own_refusals_are_still_a_warning() {
+            let action = "retire volume \"L6-SRC\" (compact-finish)";
+            let facts =
+                ["unit \"u\" v1 would be left with 1 copy, below its policy of 2".to_string()];
+            for facts in [&[][..], &facts[..]] {
+                let refusals = [
+                    crate::cli::consent::confirm_with(action, facts, false, false, || {
+                        panic!("off a terminal, consent never reads stdin")
+                    }),
+                    crate::cli::consent::confirm_with(action, facts, false, true, || {
+                        Ok("n\n".to_string())
+                    }),
+                ];
+                for refusal in refusals {
+                    let err = refusal.expect_err("no --yes and no \"y\": consent refuses");
+                    let text = err.to_string();
+                    let w = compact_step3_outcome("L6-SRC", "L6-DST", err).unwrap_or_else(|e| {
+                        panic!(
+                            "consent's refusal ({text}) is no longer matched by \
+                             compact_step3_outcome, which returned it as an error: {e}"
+                        )
+                    });
+                    assert!(
+                        w.ends_with("To finish it: tapectl volume compact-finish L6-SRC --force"),
+                        "{w}"
+                    );
+                }
+            }
+        }
+
         #[test]
         fn a_tier3_refusal_keeps_its_error_and_its_non_zero_exit() {
             let text = "refusing to retire \"L6-SRC\": it holds the last eligible copy";
