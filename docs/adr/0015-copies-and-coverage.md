@@ -139,23 +139,26 @@ is the retire family's record, written after R3 (item 319).
   copies of the new version until it is written.
 - A quarantined tape stops counting at once; a false quarantine is undone only by a passing
   full verify (2026-09-18 amendment).
-- Location policy is advisory: copies that share a place are named in a warning at plan time
-  and in `audit`, never refused (item 26 of 2026-10-07).
+- Copies that share a place are named in a warning at plan time and never refused there
+  (item 26 of 2026-10-07); `audit` reports a place short as a violation, which is advisory like
+  every verdict of the audit (ADR-0004).
 
 ## Items gathered
 
 ADR-0004; ADR-0006 as it bears on deposits; ADR-0011 as it bears on places. ADR-0012: the body
 (2026-09-14), the amendments of 2026-09-17 (#234, #242, #244), 2026-09-18 and 2026-09-21
-(#262); item 4 of 2026-09-29; items 1 and 24 of 2026-10-06; items 1, 2, 15, 19, 26, 30 and 34
-of 2026-10-07; items 43, 46, 47, 63, 66, 67, 75, 76, 127, 128, 129, 138, 148 to 158, 160,
-217, 257 and 261. Superseded within ADR-0012 and read only through later items: the
+(#262); item 4 of 2026-09-29; item 24 of 2026-10-06; items 1, 15, 19, 26, 30 and 34 of
+2026-10-07; items 43, 46, 63, 66, 67, 75, 76, 102, 127, 128, 129, 138, 148 to 152, 154 to 158,
+160, 217, 257 and 261. Superseded within ADR-0012 and read only through later items: the
 whole-command refusal of `staging clean` (by the 2026-09-21 amendment), the all-or-nothing
 release of item 63 (by item 217), and item 93's whole-tape copy layout (by items 288 and 289).
 
 ## Where the code and the rulings differ (for the coordinator)
 
 - The 2026-09-17 amendment (point 1, #96) makes `policy::coverage` the sole owner of every
-  `volumes.status` predicate. Nine production sites outside it test `volumes.status` directly:
+  `volumes.status` predicate. A search of `src/` for `v.status`, `volumes.status` and a bare
+  `status` against `volumes`, outside test modules, found these nine sites that test it
+  directly (the review's R6 counted eight; the two counts are not reconciled here):
   `src/for_location.rs:608`, `:650`, `:723`; `src/volume/adopt_lost.rs:126`;
   `src/cli/audit.rs:2724`; `src/crypto/escrow_kit.rs:410`, `:744`, `:785`; and
   `src/volume/write.rs:2135`. The three in `escrow_kit.rs` read `status = 'sealed'` without
@@ -163,6 +166,6 @@ release of item 63 (by item 217), and item 93's whole-tape copy layout (by items
   its generations and its places. The review's R6, in 2.1.1 by item 333, is the test that
   would hold the rule.
 
-Superseded texts: none; ADR-0012 items 4 of 2026-09-29, 1 and 24 of 2026-10-06, 1, 2, 15, 19,
-26, 30 and 34 of 2026-10-07, and 43 to 47, 63, 66, 67, 75, 76, 127 to 129, 138, 148 to 160,
-217, 257 and 261 remain the authority.
+Superseded texts: none; ADR-0012 items 4 of 2026-09-29, 24 of 2026-10-06, 1, 15, 19, 26, 30
+and 34 of 2026-10-07, and 43, 46, 63, 66, 67, 75, 76, 102, 127, 128, 129, 138, 148 to 152, 154
+to 158, 160, 217, 257 and 261 remain the authority.
