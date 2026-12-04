@@ -966,7 +966,7 @@ mod parallel_tests {
     use super::super::files::faults::{self, Faults, Hold};
     use super::super::tests::{restage, setup_unit_with_excludes};
     use super::super::*;
-    use super::{bound_hook, row_hook, SLICES_IN_FLIGHT};
+    use super::{bound_hook, row_hook, Cutter, Slices, StageSink, SLICES_IN_FLIGHT};
     use crate::idmap::IdRow;
     use crate::volume::filetable::Row;
 
@@ -1281,8 +1281,105 @@ mod parallel_tests {
         fs::write(src.join("d-small.txt"), mixed_bytes(9000, 24)).unwrap();
     }
 
+    /// What one slice of the tests' cutter holds: its number, `continues`
+    /// and its cut.
+    #[derive(Default)]
+    struct Mem {
+        slices: Vec<(u64, bool, Vec<u8>)>,
+    }
+
+    impl Slices for Mem {
+        fn begin(&mut self, n: u64, continues: bool) -> crate::error::Result<()> {
+            self.slices.push((n, continues, Vec::new()));
+            Ok(())
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> crate::error::Result<()> {
+            self.slices.last_mut().unwrap().2.extend_from_slice(bytes);
+            Ok(())
+        }
+
+        fn end(&mut self, _n: u64) -> crate::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The writes the oracle feeds a packer, in turn: none of them the
+    /// staging's 1 MiB block.
+    const IRREGULAR: [usize; 4] = [1, 7777, 64 * 1024, (1 << 20) + 3];
+
+    /// The oracle, independent of #601's code: `staged`'s stream (its cuts
+    /// joined, each held to its row's hash by `capture`) read again by the
+    /// stream reader and cut by the cutter into memory, each cut packed by a
+    /// fresh `pack::Packer` fed in [`IRREGULAR`] writes. Each slice's
+    /// `continues`, cut and frame must be what the staging wrote: the frames
+    /// do not depend on how their cut is blocked, so they are what the
+    /// serial staging before #601 wrote (677a9b10's packer is this one).
+    fn oracle_agrees(conn: &Connection, config: &Config, snap: i64, src: &Path, staged: &Staging) {
+        let stream: Vec<u8> = staged
+            .slices
+            .iter()
+            .flat_map(|s| cut_of(&staged.compression, &s.payload))
+            .collect();
+        assert_eq!(stream.len() as i64, staged.stream_bytes);
+        let scan = super::scan(conn, snap, src, "unit1").unwrap();
+        let mut sink = StageSink {
+            cutter: Cutter::new(BIG as u64, Mem::default()).unwrap(),
+            rows: Vec::new(),
+        };
+        crate::tar::read_stream(
+            stream.as_slice(),
+            scan.entries.iter().map(|e| e.listed.clone()),
+            crate::tar::Rules {
+                acls: config.defaults.preserve_acls,
+            },
+            crate::idmap::Collector::new(),
+            &mut sink,
+        )
+        .unwrap();
+        let (made, mem) = sink.cutter.finish().unwrap();
+        assert_eq!(made as usize, staged.slices.len());
+        assert_eq!(mem.slices.len(), staged.slices.len());
+        let packing = super::super::pack::packing(&staged.compression, staged.level).unwrap();
+        let mut fed_every_size = false;
+        for ((n, continues, cut), slice) in mem.slices.iter().zip(&staged.slices) {
+            assert_eq!(*n as i64, slice.number);
+            assert_eq!(*continues, slice.continues, "slice {n}'s continues");
+            assert_eq!(sha_hex(cut), slice.sha_plain, "slice {n}'s cut");
+            let Some(p) = packing else {
+                assert_eq!(*cut, slice.payload, "slice {n}: the payload is the cut");
+                continue;
+            };
+            let mut packer = super::super::pack::Packer::new(p, Vec::new()).unwrap();
+            let mut rest = cut.as_slice();
+            for size in IRREGULAR.iter().cycle() {
+                if rest.is_empty() {
+                    break;
+                }
+                let k = (*size).min(rest.len());
+                fed_every_size |= k == IRREGULAR[3];
+                std::io::Write::write_all(&mut packer, &rest[..k]).unwrap();
+                rest = &rest[k..];
+            }
+            let (frame, decoded) = packer.finish().unwrap();
+            assert_eq!(decoded.len, cut.len() as u64);
+            assert!(
+                frame == slice.payload,
+                "slice {n}: the staged frame ({} bytes) is not the packer's ({} bytes) fed \
+                 in irregular writes",
+                slice.payload.len(),
+                frame.len()
+            );
+        }
+        assert!(
+            packing.is_none() || fed_every_size,
+            "a write of 1 MiB + 3 was fed"
+        );
+    }
+
     /// The multi-block case: the big tree at 3 MiB slices, compressed with
-    /// `compression`, staged serially and on threads; equal.
+    /// `compression`, staged serially and on threads; equal, and both what
+    /// the oracle makes of the stream.
     fn big_serial_equals_parallel(compression: &str, level: Option<i64>) {
         let tmp = TempDir::new().unwrap();
         let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
@@ -1313,6 +1410,7 @@ mod parallel_tests {
             "the 7 MiB member runs across three slices"
         );
         assert_eq!(serial, parallel, "{compression}: serial against parallel");
+        oracle_agrees(&conn, &config, snap, &src, &parallel);
     }
 
     #[test]
@@ -1333,6 +1431,43 @@ mod parallel_tests {
     #[test]
     fn several_blocks_a_slice_stage_byte_for_byte_zstd() {
         big_serial_equals_parallel("zstd", None);
+    }
+
+    /// The oracle's own control: it tells a frame one byte apart, and a
+    /// `continues` flipped.
+    #[test]
+    fn the_oracle_tells_a_different_frame_apart() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.defaults.slice_size = BIG.to_string();
+        config.defaults.compression = "zstd".to_string();
+        big_tree(&src);
+        let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+        let staged = capture(
+            &conn,
+            &paths,
+            stage_again(&conn, &paths, &config, snap, false),
+        );
+        oracle_agrees(&conn, &config, snap, &src, &staged);
+        let mut flipped = staged.clone();
+        flipped.slices[1].continues ^= true;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            oracle_agrees(&conn, &config, snap, &src, &flipped)
+        }));
+        assert!(caught.is_err(), "a flipped continues is told apart");
+        // A frame of the same cut, packed at another level: it decodes the
+        // same and is another frame.
+        let mut other = staged.clone();
+        let cut = cut_of("zstd", &other.slices[0].payload);
+        other.slices[0].payload = zstd::encode_all(cut.as_slice(), 19).unwrap();
+        assert_ne!(other.slices[0].payload, staged.slices[0].payload);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            oracle_agrees(&conn, &config, snap, &src, &other)
+        }));
+        assert!(
+            caught.is_err(),
+            "another frame of the same cut is told apart"
+        );
     }
 
     /// A unit of one slice: the root, one small file and the tail.
