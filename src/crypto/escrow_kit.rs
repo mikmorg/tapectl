@@ -407,7 +407,10 @@ pub fn generate_with_programs(
     let static_url = (!program_is_static && static_copy.is_none()).then(static_asset_url);
 
     let sealed_volumes: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM volumes WHERE status = 'sealed'",
+        &format!(
+            "SELECT COUNT(*) FROM volumes WHERE {}",
+            crate::policy::coverage::kit_sealed_volume("volumes")
+        ),
         [],
         |r| r.get(0),
     )?;
@@ -739,11 +742,12 @@ fn release_order(g: Generation) -> usize {
 /// (anything [`Generation::parse`] does not know last, by stored text).
 /// `volumes.media_type` is the generation detected at `volume init` (ADR-0010).
 fn sealed_generations(conn: &Connection) -> Result<Vec<GenerationFact>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT media_type, COUNT(*) FROM volumes
-          WHERE status = 'sealed' AND media_type IS NOT NULL AND media_type != ''
+          WHERE {} AND media_type IS NOT NULL AND media_type != ''
           GROUP BY media_type",
-    )?;
+        crate::policy::coverage::kit_sealed_volume("volumes")
+    ))?;
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -776,15 +780,16 @@ fn sealed_generations(conn: &Connection) -> Result<Vec<GenerationFact>> {
 /// The sealed volumes by the place the catalog shelves them, named places
 /// alphabetically and the volumes with no recorded place last.
 fn sealed_places(conn: &Connection) -> Result<Vec<PlaceFact>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT l.name, v.label, c.barcode
            FROM volumes v
            LEFT JOIN locations l ON l.id = v.location_id
            LEFT JOIN cartridge_volumes cv ON cv.volume_id = v.id
            LEFT JOIN cartridges c ON c.id = cv.cartridge_id
-          WHERE v.status = 'sealed'
+          WHERE {}
           ORDER BY l.name IS NULL, l.name, v.label",
-    )?;
+        crate::policy::coverage::kit_sealed_volume("v")
+    ))?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
