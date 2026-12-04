@@ -77,6 +77,9 @@ SCRATCH="${TAPECTL_GATE_SCRATCH:-/scratch/tapectl-gate}"
 LABEL="MHVTLG"
 
 die() { echo "GATE PRECONDITION FAILED: $*" >&2; exit 2; }
+# The tape lock and its directory (#603): TAPE_LOCK, tape_lock_mkdir, tape_lock_take.
+# shellcheck source=lib/tape-lock.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/tape-lock.sh"
 
 # ---------- preconditions (loud — this gate must never rot quietly) ----------
 [ "${TAPECTL_MHVTL:-}" = "1" ] || die "TAPECTL_MHVTL=1 not set"
@@ -95,9 +98,11 @@ GATE_TAR="${TAPECTL_GATE_TAR:-$(command -v tar)}"
 [ -x "$GATE_TAR" ] || die "TAPECTL_GATE_TAR=$GATE_TAR is not an executable"
 GATE_REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
-# Single-drive rule (#9): one tape user at a time, across processes.
-exec 9>/tmp/tapectl-tape.lock
-flock -n 9 || die "another process holds the tape lock (/tmp/tapectl-tape.lock)"
+# Single-drive rule (#9): one tape user at a time, across processes. The lock is
+# /run/tapectl/tape.lock, in the operator's own 0700 directory (#603); made here
+# when it is missing.
+tape_lock_mkdir "$TAPE_LOCK"
+tape_lock_take 9 "$TAPE_LOCK"
 
 # ---------- device discovery + generation-matched media (#67, #111) ----------
 # Delegated to scripts/mhvtl-device.sh, which is now the ONE implementation of
@@ -131,10 +136,9 @@ if [ -z "${TAPECTL_GATE_SPAN_ONLY:-}" ]; then
         *TD6*) ;;
         *) die "TAPECTL_GATE_TAPE_TD6=$TAPE_TD6 is a ${TD6_MODEL:-drive of unknown model}, not a TD6 emulation: rust_lbp needs Reed-Solomon LBP" ;;
     esac
-    # The rehearsals take a drive's own lock (/tmp/tapectl-tape.lock.<node>), not the global one
+    # The rehearsals take a drive's own lock (/run/tapectl/tape.lock.<node>), not the global one
     # this gate holds: take the TD6 drive's too, so rust_lbp never meets a rehearsal on it.
-    exec 8>"/tmp/tapectl-tape.lock.$(basename "$(readlink -f "$TAPE_TD6")")"
-    flock -n 8 || die "another process holds $TAPE_TD6's tape lock (/tmp/tapectl-tape.lock.$(basename "$(readlink -f "$TAPE_TD6")"))"
+    tape_lock_take 8 "$TAPE_LOCK.$(basename "$(readlink -f "$TAPE_TD6")")" "a rehearsal is using $TAPE_TD6"
     export TAPECTL_GATE_TAPE_TD6="$TAPE_TD6"
     echo "gate: LBP drive=$TAPE_TD6 ($TD6_MODEL, sg=$TD6_SG)"
 fi

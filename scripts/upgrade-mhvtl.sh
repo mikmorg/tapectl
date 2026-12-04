@@ -69,8 +69,8 @@
 # here), and a real release build (the build rule: debug only). With no migration between the two
 # versions the schema check proves N -> N, and the run says so.
 #
-# It never takes /tmp/tapectl-tape.lock itself (step 12's lifecycle suite takes
-# it), only checks it is free before it starts.
+# It never takes the tape lock (/run/tapectl/tape.lock) itself (step 12's
+# lifecycle suite takes it), only checks it is free before it starts.
 #
 # Usage:
 #   TAPECTL_MHVTL=1 scripts/upgrade-mhvtl.sh --device /dev/tape/by-id/scsi-XYZZY_A1-nst
@@ -100,6 +100,9 @@ LABEL=UPG-1
 STANDIN_MARK="# upgrade-mhvtl.sh stand-in"
 
 die() { echo "UPGRADE PRECONDITION FAILED: $*" >&2; exit 2; }
+# The tape lock and its directory (#603): TAPE_LOCK, tape_lock_mkdir, tape_lock_take.
+# shellcheck source=lib/tape-lock.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/tape-lock.sh"
 while [ $# -gt 0 ]; do
     case "$1" in
         --device) DEVICE="${2:-}"; shift 2 ;;
@@ -157,7 +160,11 @@ sudo -n true 2>/dev/null || die "sudo needs a password here; the upgrade's insta
 for u in tapectl-drive-poll.timer tapectl-drive-poll.service tapectl-backup.timer tapectl-backup.service; do
     [ ! -e "/etc/systemd/system/$u" ] || die "/etc/systemd/system/$u exists: this host has a tapectl install, and the stand-in timer would shadow it"
 done
-( flock -n 9 || exit 1 ) 9>/tmp/tapectl-tape.lock || die "another process holds /tmp/tapectl-tape.lock — a gate, a rehearsal or a fill is using a drive; wait for it"
+# The lock's directory is the operator's own (/run/tapectl, mode 0700, #603), made
+# here when it is missing; the candidate's --upgrade step 6 installs its tmpfiles.d
+# file under TAPECTL_TMPFILES_DIR, below.
+tape_lock_mkdir "$TAPE_LOCK"
+tape_lock_free "$TAPE_LOCK" || die "another process holds $TAPE_LOCK — a gate, a rehearsal or a fill is using a drive; wait for it"
 
 CAND_SHA="$(git -C "$REPO" rev-parse HEAD)"
 PREV_VER="${FROM_TAG#v}"
@@ -250,6 +257,11 @@ export XDG_STATE_HOME="$RUN/state"
 export TAPECTL_HOME_POINTER="$RUN/home-pointer"
 export TAPECTL_INSTALL_BIN="$RUN/install/tapectl"
 export TAPECTL_UNIT_DIR="$RUN/units"
+# #603: the candidate's --upgrade step 6 installs the tape lock's tmpfiles.d file
+# here, never into this VM's /etc/tmpfiles.d.
+export TAPECTL_TMPFILES_DIR="$RUN/tmpfiles.d"
+# Made here, the operator's: `sudo install -D` would make it root's, debris in /scratch.
+mkdir -p "$TAPECTL_TMPFILES_DIR" || die "cannot make $TAPECTL_TMPFILES_DIR"
 install -m 0755 "$RUN/builds/prev/tapectl" "$TAPECTL_INSTALL_BIN" || die "cannot install the previous binary"
 sudo -u "$SVC_USER" -H /bin/bash -c 'test -x "$1"' _ "$TAPECTL_INSTALL_BIN" || die "$SVC_USER cannot execute $TAPECTL_INSTALL_BIN (an ancestor of $RUN is not traversable?)"
 # The backup unit an earlier install left: it backed up to old-backups, so the
@@ -548,6 +560,20 @@ step_u1_steps() {
         && has "$RUN/U1.out" '$ tc report failed-stages'
 }
 check u1_steps_6_to_8_ran step_u1_steps
+# #603: upgrade step 6 carries the host from /tmp/tapectl-tape.lock to the
+# operator's /run/tapectl, before step 9's rehearsal takes the lock.
+step_u1_tape_lock_dir() {
+    local conf="$TAPECTL_TMPFILES_DIR/tapectl.conf"
+    [ -f "$conf" ] || { echo "upgrade step 6 installed no $conf"; return 1; }
+    grep -qx "d /run/tapectl 0700 $(id -un) $(id -gn) -" "$conf" \
+        || { echo "$conf does not make /run/tapectl $(id -un)'s at 0700:"; cat "$conf"; return 1; }
+    has "$RUN/U1.out" "systemd-tmpfiles --create $conf" \
+        && has "$RUN/U1.out" "/tmp/tapectl-tape.lock is no longer used" || return 1
+    [ -d /run/tapectl ] && [ ! -L /run/tapectl ] && [ -O /run/tapectl ] \
+        && [ "$(stat -c %a /run/tapectl)" = 700 ] \
+        || { echo "/run/tapectl is not $(id -un)'s directory at 0700: $(stat -c '%A %U' /run/tapectl 2>&1)"; return 1; }
+}
+check u1_tape_lock_directory_installed step_u1_tape_lock_dir
 step_u1_tape_and_timer() {
     [ ! -d "$RUN/work/tapectl-lifecycle" ] || [ -z "$(ls -A "$RUN/work/tapectl-lifecycle")" ] \
         || { echo "a rehearsal ran: $(ls "$RUN/work/tapectl-lifecycle")"; return 1; }

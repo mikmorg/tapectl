@@ -637,10 +637,20 @@ fn a_failed_readback_sets_the_measured_walk_aside() {
 // The script and its wrappers.
 // ---------------------------------------------------------------------------
 
+/// The tape lock is the run's own file (`TAPECTL_TAPE_LOCK`, #603): the script
+/// takes it before it looks at the node, so a run here never holds the lock a
+/// gate on the same host needs, and never makes `/run/tapectl`.
 fn run_script(name: &str, args: &[&str]) -> Output {
+    let lock_dir = TempDir::new().unwrap();
+    // The lock's directory must be the caller's at 0700: a TempDir follows the umask.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(lock_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     Command::new("bash")
         .arg(repo().join("scripts").join(name))
         .args(args)
+        .env("TAPECTL_TAPE_LOCK", lock_dir.path().join("tape.lock"))
         .output()
         .unwrap()
 }

@@ -70,7 +70,7 @@ cartridge is FUJIFILM LTO-6, medium serial `EW7VWMVKF6`; it is never a productio
       wants the `/dev/nstN` spelling of an **LTO-8** emulated drive (`lsscsi` shows
       `ULT3580-TD8`; its LTO-8 backend refuses a TD6 drive's LTO-6 media), so read the
       number off `ls -l /dev/tape/by-id/` and `lsscsi` first; `nst3` is only an example.
-- [ ] Nothing else will touch the drive: every harness takes `/tmp/tapectl-tape.lock`.
+- [ ] Nothing else will touch the drive: every harness takes `/run/tapectl/tape.lock`.
 - [ ] **The host is quiet** for the duration: CI runners and their timers paused, no
       heavy builds on the staging disk (`docs/operator-guide.md`, "A quiet host while
       the tape runs").

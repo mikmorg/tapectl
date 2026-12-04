@@ -510,6 +510,17 @@ impl Step13 {
         for d in ["h", "state/tapectl", "work", "bin", "scen"] {
             std::fs::create_dir_all(tmp.path().join(d)).unwrap();
         }
+        // The tape lock's directory (#603): the caller's, at 0700 (a TempDir
+        // follows the umask, and lib/tape-lock.sh refuses a group-writable one).
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir(tmp.path().join("lock")).unwrap();
+            std::fs::set_permissions(
+                tmp.path().join("lock"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
         let rig = Step13 { tmp };
         rig.exe("bin/tapectl", STUB_TAPECTL);
         rig.exe(
@@ -575,7 +586,7 @@ impl Step13 {
             .env("USER", "fr-tester")
             .env("XDG_STATE_HOME", self.p("state"))
             .env("STUB_SCEN", self.p("scen"))
-            .env("TAPECTL_TAPE_LOCK", self.p("tape.lock"))
+            .env("TAPECTL_TAPE_LOCK", self.p("lock/tape.lock"))
             .env("TAPECTL_HOME_POINTER", self.p("home-pointer"))
             .env_remove("TAPECTL_HOME")
             .env_remove("TAPECTL_LOCAL_PROFILE")

@@ -143,6 +143,9 @@ USAGE
 }
 
 die() { echo "span-acceptance: REFUSED: $*" >&2; exit 2; }
+# The tape lock and its directory (#603): TAPE_LOCK, tape_lock_mkdir, tape_lock_take.
+# shellcheck source=lib/tape-lock.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/tape-lock.sh"
 
 TAPE_DEV=""; LOSE_SERIAL=""; OUT_DIR=""; MHVTL=0; HOOK_AT=""; FILLER_DIR=""; PRINT_PLAN=0
 SPAN_SOURCE=""; WORK=""; WARNING_AT=""
@@ -377,9 +380,11 @@ fi
 
 # Single-drive rule (#9). The real drive shares the harness lock with the gate, the suite and
 # the profile; an mhvtl drive takes its own, so a rehearsal never waits on the gate's other drives.
-if [ "$MHVTL" = 1 ]; then TAPE_LOCK="/tmp/tapectl-tape.lock.$ST_NODE"; else TAPE_LOCK="/tmp/tapectl-tape.lock"; fi
-exec 9>"$TAPE_LOCK"
-flock -n 9 || die "another process holds the tape lock ($TAPE_LOCK)"
+# The lock's directory is /run/tapectl, the operator's own (mode 0700, #603), made here when it is
+# missing.
+if [ "$MHVTL" = 1 ]; then DRIVE_LOCK="$TAPE_LOCK.$ST_NODE"; else DRIVE_LOCK="$TAPE_LOCK"; fi
+tape_lock_mkdir "$DRIVE_LOCK"
+tape_lock_take 9 "$DRIVE_LOCK"
 
 # ---------- consent: the cartridge is known by its chip serial, never its sticker ----------
 # The ANCHORED match on purpose (lto-profile.sh, lifecycle-suite.sh): a loose grep matches

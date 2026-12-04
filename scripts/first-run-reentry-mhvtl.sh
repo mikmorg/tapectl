@@ -84,7 +84,7 @@
 # raise and are not judged), and a dummy `tapectl` the harness starts at base
 # proves the sampler could see one.
 #
-# It never takes /tmp/tapectl-tape.lock itself: first-run.sh step 13 takes it
+# It never takes the tape lock (/run/tapectl/tape.lock) itself: first-run.sh step 13 takes it
 # with `flock -n` (and step 12's lifecycle suite takes it too), so a parent
 # holding it would make every child die. It only checks the lock is free
 # before it starts.
@@ -121,6 +121,9 @@ TAPE_IONICE_RUN="-c2 -n0"
 WANT_IO="best-effort: prio 0"
 
 die() { echo "FR414 PRECONDITION FAILED: $*" >&2; exit 2; }
+# The tape lock and its directory (#603): TAPE_LOCK, tape_lock_mkdir, tape_lock_take.
+# shellcheck source=lib/tape-lock.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/tape-lock.sh"
 while [ $# -gt 0 ]; do
     case "$1" in
         --device) DEVICE="${2:-}"; shift 2 ;;
@@ -171,7 +174,11 @@ BASE_NICE="$(nice)"; BASE_IO="$(ionice -p $$ | tr -d '\n')"
 { [ "$BASE_NICE" != "$TAPE_NICE_RUN" ] && [ "$BASE_IO" != "$WANT_IO" ]; } \
     || die "this shell already runs at nice $BASE_NICE / '$BASE_IO', the priority a tape command is raised to; run the scenario from a shell at normal priority"
 # Free now, and NOT held by us from here on (see the header).
-( flock -n 9 || exit 1 ) 9>/tmp/tapectl-tape.lock || die "another process holds /tmp/tapectl-tape.lock — a gate, a rehearsal or a fill is using a drive; wait for it"
+# The lock's directory is the operator's own (/run/tapectl, mode 0700, #603), made
+# here when it is missing; first-run.sh's step 6 installs its tmpfiles.d file under
+# TAPECTL_TMPFILES_DIR, below.
+tape_lock_mkdir "$TAPE_LOCK"
+tape_lock_free "$TAPE_LOCK" || die "another process holds $TAPE_LOCK — a gate, a rehearsal or a fill is using a drive; wait for it"
 
 DISCOVERY="$("$REPO/scripts/mhvtl-device.sh" --tape "$DEVICE" --ensure-media)" \
     || die "device discovery failed (above)"
@@ -392,6 +399,11 @@ export XDG_STATE_HOME="$RUN/state"
 # #437: step 7 writes the home pointer here, never to this VM's /etc/tapectl/home
 # (which would redirect every HOME-isolated test on the box to this run's home).
 export TAPECTL_HOME_POINTER="$RUN/home-pointer"
+# #603: first-run.sh's step 6 installs the tape lock's tmpfiles.d file here, never
+# into this VM's /etc/tmpfiles.d.
+export TAPECTL_TMPFILES_DIR="$RUN/tmpfiles.d"
+# Made here, the operator's: `sudo install -D` would make it root's, debris in /scratch.
+mkdir -p "$TAPECTL_TMPFILES_DIR" || die "cannot make $TAPECTL_TMPFILES_DIR"
 FR_LOG="$RUN/state/tapectl/first-run.log"
 first_run() { first_run_label "$LABEL" "$@"; }
 # first_run_label <label> [args...]: the same, for another volume (phase E's copy 2).
@@ -884,7 +896,7 @@ step_foreign_sealed_volume() {
             && ft unit init "$f/src/foreign-u1" --tenant fr414-foreign --name foreign-u1 \
             && ft snapshot create foreign-u1 && ft stage create foreign-u1 \
             && ft volume write "$LABEL2" --init --device "$DEVICE" --yes
-    ) 9>/tmp/tapectl-tape.lock >"$f/write.out" 2>&1 || { echo "the foreign home could not write $LABEL2:"; tail -30 "$f/write.out"; return 1; }
+    ) 9>"$TAPE_LOCK" >"$f/write.out" 2>&1 || { echo "the foreign home could not write $LABEL2:"; tail -30 "$f/write.out"; return 1; }
     [ "$("$TAPECTL" --home "$f/home" volume info "$LABEL2" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')" = sealed ] \
         || { echo "the foreign home's $LABEL2 is not sealed"; return 1; }
     [ "$(file0_label)" = "$LABEL2" ] || { echo "File 0 of $SECOND_TAG does not name $LABEL2"; return 1; }

@@ -55,7 +55,7 @@ Before you start, on a host that runs tapectl:
    (start it again afterwards). The script refuses while it is active, because the poll opens
    the drive's sg node and may read TapeAlert.
 2. Check that no tapectl command holds the drive: `tapectl-op drive status` names a holder.
-   The script also takes `/tmp/tapectl-tape.lock`, the lock the gate and the suites take.
+   The script also takes `/run/tapectl/tape.lock`, the lock the gate and the suites take.
 3. Keep the host quiet (`docs/operator-guide.md`, "A quiet host while the tape runs"): a
    steady feed is what a fill measures. The fill's feed is a 2 GiB keystream file read from the
    out directory (`--out`, default `/scratch/tapectl-lto6`, else `~/.cache/tapectl/lto6`; the
