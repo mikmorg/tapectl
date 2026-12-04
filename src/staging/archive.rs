@@ -9,21 +9,37 @@
 //! - [`StageSink`]: the stream reader's sink. Each member goes to the
 //!   cutter (`staging::cut`), which places it in a slice; each slice goes
 //!   through `files::SliceWriter` (packed alone when the staging is
-//!   compressed, then age-encrypted, both in memory) and is recorded as it
-//!   closes. Each checked member's row is kept for the file table.
+//!   compressed, then age-encrypted, both in memory) and is recorded once
+//!   its file is synced. Each checked member's row is kept for the file
+//!   table.
+//! - [`Encrypting`] and [`Route`] (#601): the slices' packing and encryption
+//!   on a thread of their own, each slice's file written and synced on
+//!   another, while the reader reads, checks and cuts the stream on the
+//!   calling thread and records the slices there, in slice order. The cut,
+//!   the rows and the id map never leave the reader, so they are what the
+//!   serial staging made by construction; the slices' bytes are the same
+//!   because each slice's cut reaches its packer and age stream whole and in
+//!   order, and neither depends on how its writes are blocked (#601's
+//!   design note). [`Route::inline`] is that serial staging, kept as the
+//!   baseline the tests hold the threads to.
 //! - [`recheck`]: after tar, each entry against what [`scan`] saw; a file
 //!   inside the racy window is hashed from disk and compared with the
 //!   stream's hash (step 5).
 
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
+use std::sync::{mpsc, Arc};
 
 use rusqlite::{params, Connection};
 
 use super::cut::{Cutter, Slices};
-use super::files::{packed_bound, SliceWriter, StagingDir};
+use super::files::{
+    packed_bound, Block, Budget, Sealing, Shared, SliceWriter, StagingDir, CIPHER_BUDGET,
+    PLAIN_BUDGET,
+};
 use super::pack::Packing;
 use super::validate::{changed_while_staging, hash_source_file, now_ns, Seen, RACY_WINDOW_NS};
 use crate::db::busy::BusyPolicy;
@@ -311,44 +327,273 @@ pub(crate) struct Totals {
     pub(crate) encrypted: i64,
 }
 
-/// The cutter's slices, as staged files: each one created through the
-/// staging directory, recorded in `stage_slices` as it closes.
+/// What the stream reader sends a staging's encryption (#601), in the
+/// stream's order.
+pub(crate) enum ToSlice {
+    /// Slice `n` begins; `continues` as the cutter says (D22).
+    Begin { n: u64, continues: bool },
+    /// The open slice's next bytes.
+    Bytes(Shared),
+    /// The open slice ends.
+    End { n: u64 },
+}
+
+/// A slice the encryption has finished: its file being synced.
+pub(crate) struct Done {
+    n: u64,
+    continues: bool,
+    sealing: Sealing,
+}
+
+/// What the encryption sends back.
+pub(crate) enum FromSlice {
+    Done(Done),
+    Failed(TapectlError),
+}
+
+/// A staging's slices, encrypted: each slice's cut packed when the staging
+/// is compressed and age-encrypted, as `files::SliceWriter` does, in the
+/// stream's order. On a thread of its own ([`Route::spawn`]), or on the
+/// reader's ([`Route::inline`], the serial baseline).
+pub(crate) struct Encrypting {
+    staging: StagingDir,
+    base: String,
+    recipients: Vec<String>,
+    packing: Option<Packing>,
+    open: Option<(u64, bool, SliceWriter)>,
+}
+
+impl Encrypting {
+    pub(crate) fn new(
+        staging: &StagingDir,
+        base: &str,
+        recipients: &[String],
+        packing: Option<Packing>,
+    ) -> Self {
+        Encrypting {
+            staging: staging.clone(),
+            base: base.to_string(),
+            recipients: recipients.to_vec(),
+            packing,
+            open: None,
+        }
+    }
+
+    fn handle(&mut self, msg: ToSlice) -> Result<Option<Done>> {
+        match msg {
+            ToSlice::Begin { n, continues } => {
+                super::files::injected_panic(n);
+                let w = self
+                    .staging
+                    .create_slice(&self.base, n, &self.recipients, self.packing)?;
+                self.open = Some((n, continues, w));
+                Ok(None)
+            }
+            ToSlice::Bytes(block) => {
+                let (_, _, w) = self.open.as_mut().expect("a slice is open");
+                w.write_block(block)?;
+                Ok(None)
+            }
+            ToSlice::End { n } => {
+                let (open_n, continues, w) = self.open.take().expect("a slice is open");
+                debug_assert_eq!(open_n, n);
+                let sealing = w.finish_encrypting()?;
+                Ok(Some(Done {
+                    n,
+                    continues,
+                    sealing,
+                }))
+            }
+        }
+    }
+}
+
+/// How the reader reaches the encryption.
+pub(crate) enum Route {
+    /// On the reader's own thread: the serial baseline.
+    Inline(Box<Encrypting>),
+    /// On a thread of its own, the reader's results coming back in order.
+    Thread {
+        tx: Option<mpsc::Sender<ToSlice>>,
+        rx: mpsc::Receiver<FromSlice>,
+    },
+}
+
+impl Route {
+    pub(crate) fn inline(e: Encrypting) -> Route {
+        Route::Inline(Box::new(e))
+    }
+
+    /// Start the encryption on a thread of its own in `scope`, each slice's
+    /// file written and synced on a thread of its own beside it (#601).
+    pub(crate) fn spawn<'scope>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        mut e: Encrypting,
+    ) -> Result<Route> {
+        e.staging = e.staging.threaded(Budget::new(CIPHER_BUDGET));
+        let (tx, from_reader) = mpsc::channel::<ToSlice>();
+        let (to_reader, rx) = mpsc::channel::<FromSlice>();
+        let hooks = super::Carried::capture();
+        let session = crate::progress::handle();
+        std::thread::Builder::new()
+            .name("tapectl-slice-enc".into())
+            .spawn_scoped(scope, move || {
+                hooks.install();
+                let _session = session.enter();
+                for msg in from_reader {
+                    match e.handle(msg) {
+                        Ok(None) => {}
+                        Ok(Some(done)) => {
+                            if to_reader.send(FromSlice::Done(done)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = to_reader.send(FromSlice::Failed(err));
+                            return;
+                        }
+                    }
+                }
+            })
+            .map_err(TapectlError::Io)?;
+        Ok(Route::Thread { tx: Some(tx), rx })
+    }
+}
+
+/// How many slices may be finished and not yet recorded before the reader
+/// waits for the oldest (#601): each is a file being synced.
+const MAX_UNRECORDED: usize = 4;
+
+/// The cutter's slices, as staged files: the reader's side (#601). Each
+/// slice's bytes go to [`Encrypting`] in blocks of `files::BLOCK_BYTES`,
+/// holding at most `files::PLAIN_BUDGET` in flight; each finished slice is
+/// recorded in `stage_slices`, in slice order, once its file is synced.
 pub(crate) struct StagedSlices<'a> {
-    pub(crate) conn: &'a Connection,
-    pub(crate) staging: &'a StagingDir,
-    pub(crate) stage_set_id: i64,
-    pub(crate) base: &'a str,
-    pub(crate) recipients: &'a [String],
-    pub(crate) packing: Option<Packing>,
-    pub(crate) slice_size: u64,
-    pub(crate) unit: &'a str,
-    pub(crate) on_slice: &'a dyn Fn(u64),
-    pub(crate) open: Option<(u64, bool, SliceWriter)>,
+    conn: &'a Connection,
+    stage_set_id: i64,
+    packing: Option<Packing>,
+    slice_size: u64,
+    unit: &'a str,
+    on_slice: &'a dyn Fn(u64),
+    route: Route,
+    budget: Budget,
+    block: Option<Block>,
+    /// Finished slices not yet recorded, oldest first.
+    unrecorded: VecDeque<Done>,
+    /// Slices ended (sent to the encryption) and recorded.
+    ended: u64,
     pub(crate) totals: Totals,
 }
 
-impl Slices for StagedSlices<'_> {
-    fn begin(&mut self, n: u64, continues: bool) -> Result<()> {
-        (self.on_slice)(n);
-        let w = self
-            .staging
-            .create_slice(self.base, n, self.recipients, self.packing)?;
-        self.open = Some((n, continues, w));
+impl<'a> StagedSlices<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        conn: &'a Connection,
+        stage_set_id: i64,
+        packing: Option<Packing>,
+        slice_size: u64,
+        unit: &'a str,
+        on_slice: &'a dyn Fn(u64),
+        route: Route,
+    ) -> Self {
+        StagedSlices {
+            conn,
+            stage_set_id,
+            packing,
+            slice_size,
+            unit,
+            on_slice,
+            route,
+            budget: Budget::new(PLAIN_BUDGET),
+            block: None,
+            unrecorded: VecDeque::new(),
+            ended: 0,
+            totals: Totals::default(),
+        }
+    }
+
+    /// Hand `msg` to the encryption, and record what has finished.
+    fn send(&mut self, msg: ToSlice) -> Result<()> {
+        match &mut self.route {
+            Route::Inline(e) => {
+                if let Some(done) = e.handle(msg)? {
+                    self.unrecorded.push_back(done);
+                }
+            }
+            Route::Thread { tx, rx } => {
+                let sent = tx.as_ref().map(|tx| tx.send(msg).is_ok());
+                if sent != Some(true) {
+                    return Err(stopped(rx, &mut self.unrecorded));
+                }
+                take_finished(rx, &mut self.unrecorded)?;
+            }
+        }
+        self.record_ready()
+    }
+
+    /// Send the gathered block on.
+    fn send_block(&mut self) -> Result<()> {
+        match self.block.take() {
+            Some(block) if !block.bytes.is_empty() => self.send(ToSlice::Bytes(Arc::new(block))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Record the oldest finished slices whose files are synced, and wait
+    /// for the oldest when too many are waiting.
+    fn record_ready(&mut self) -> Result<()> {
+        while let Some(front) = self.unrecorded.front() {
+            if !front.sealing.is_ready() && self.unrecorded.len() <= MAX_UNRECORDED {
+                break;
+            }
+            let done = self.unrecorded.pop_front().expect("a front");
+            self.record(done)?;
+        }
         Ok(())
     }
 
-    fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        use std::io::Write;
-        let (_, _, w) = self.open.as_mut().expect("a slice is open");
-        w.write_all(bytes)?;
-        Ok(())
+    /// The stream has ended and the cutter closed its last slice: wait for
+    /// every slice and record it. What the staging's slices came to.
+    pub(crate) fn finish(mut self) -> Result<Totals> {
+        self.send_block()?;
+        if let Route::Thread { tx, rx } = &mut self.route {
+            drop(tx.take());
+            for msg in rx.iter() {
+                match msg {
+                    FromSlice::Done(done) => self.unrecorded.push_back(done),
+                    FromSlice::Failed(e) => return Err(e),
+                }
+            }
+        }
+        while let Some(done) = self.unrecorded.pop_front() {
+            self.record(done)?;
+        }
+        if self.totals.slices != self.ended {
+            return Err(TapectlError::Other(format!(
+                "unit \"{}\": slice {} was never staged: the thread encrypting the slices \
+                 stopped. Nothing was staged.",
+                self.unit,
+                self.totals.slices + 1
+            )));
+        }
+        Ok(self.totals)
     }
 
-    fn end(&mut self, n: u64) -> Result<()> {
-        let (open_n, continues, w) = self.open.take().expect("a slice is open");
-        debug_assert_eq!(open_n, n);
-        let path = w.path().to_path_buf();
-        let info = w.finish()?;
+    /// A finished slice, once its file is synced: dropped from the page
+    /// cache, held to the packed bound, and recorded.
+    fn record(&mut self, done: Done) -> Result<()> {
+        let Done {
+            n,
+            continues,
+            sealing,
+        } = done;
+        let path = sealing.path().to_path_buf();
+        let (info, file) = sealing.wait()?;
+        // Issue #417: synced, so its pages are clean; the next read of
+        // this slice is a tape write, possibly hours away, and a stage
+        // writes a cartridge's worth of them through the page cache.
+        crate::util::drop_cached(&file, &path);
+        drop(file);
         if let (Some(p), Some(packed)) = (self.packing, info.packed_size) {
             let bound = packed_bound(self.slice_size);
             #[cfg(test)]
@@ -388,6 +633,60 @@ impl Slices for StagedSlices<'_> {
             "staged slice"
         );
         Ok(())
+    }
+}
+
+/// Take what the encryption has finished, without waiting; its failure, if
+/// it failed.
+fn take_finished(rx: &mpsc::Receiver<FromSlice>, into: &mut VecDeque<Done>) -> Result<()> {
+    loop {
+        match rx.try_recv() {
+            Ok(FromSlice::Done(done)) => into.push_back(done),
+            Ok(FromSlice::Failed(e)) => return Err(e),
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+/// The encryption stopped taking the stream: why, as it said.
+fn stopped(rx: &mpsc::Receiver<FromSlice>, into: &mut VecDeque<Done>) -> TapectlError {
+    for msg in rx.iter() {
+        match msg {
+            FromSlice::Done(done) => into.push_back(done),
+            FromSlice::Failed(e) => return e,
+        }
+    }
+    TapectlError::Other(
+        "the thread encrypting the slices stopped without saying why; nothing was staged".into(),
+    )
+}
+
+impl Slices for StagedSlices<'_> {
+    fn begin(&mut self, n: u64, continues: bool) -> Result<()> {
+        (self.on_slice)(n);
+        self.send(ToSlice::Begin { n, continues })
+    }
+
+    fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            if self.block.is_none() {
+                self.block = Some(Block::new(Some(&self.budget)));
+            }
+            let block = self.block.as_mut().expect("made above");
+            let take = block.room().min(bytes.len());
+            block.bytes.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if block.room() == 0 {
+                self.send_block()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, n: u64) -> Result<()> {
+        self.send_block()?;
+        self.ended = n;
+        self.send(ToSlice::End { n })
     }
 }
 
