@@ -14,8 +14,9 @@
 //! `--json` and the prompt: [`volume`] (`volume retire`, `volume
 //! unretire`), [`snapshot`] (`snapshot delete`, `snapshot purge`,
 //! `snapshot mark-reclaimable`), [`compact`] (`volume
-//! compact-finish`) and [`cartridge`] (`cartridge retire`, `cartridge
-//! mark-erased`, `cartridge unretire`).
+//! compact-finish`), [`cartridge`] (`cartridge retire`, `cartridge
+//! mark-erased`, `cartridge unretire`) and [`unit`] (`unit
+//! mark-tape-only`).
 
 pub(crate) mod cartridge;
 mod commit;
@@ -23,6 +24,7 @@ pub(crate) mod compact;
 mod impacts;
 mod json;
 pub(crate) mod snapshot;
+pub(crate) mod unit;
 pub(crate) mod volume;
 
 pub(crate) use cartridge::{free_cartridge_if_last_live, record_cartridge_erased};
