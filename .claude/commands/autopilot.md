@@ -792,7 +792,7 @@ the normative design set named in the Policy block below.
   1. **The harness's low-memory reaper kills the WRAPPER, not the work.** A backgrounded
      `--all` run was reported "killed" twice; the first was still alive, orphaned to init,
      and finished GREEN. Check `ps` and whether the log is still growing before believing a
-     run died, and never start a second — the tape lock (`/tmp/tapectl-tape.lock`) refuses
+     run died, and never start a second — the tape lock (`/run/tapectl/tape.lock` since #603) refuses
      it anyway, which is how I learned the first was still running.
   2. **`/scratch/tapectl-build.lock` only serializes tapectl's builds.** The `homorg`
      project builds into `/scratch/homorg-target` without taking it; 16 concurrent rustc on
@@ -1806,7 +1806,7 @@ the normative design set named in the Policy block below.
   on unexpected passes. **Note:** the e2e suite is expected RED between
   playbook T8 and T9 — that is the one sanctioned red window; land them
   consecutively and do not run the gate in between.
-- **Single-drive rule:** the gate takes `/tmp/tapectl-tape.lock` (flock);
+- **Single-drive rule:** the gate takes `/run/tapectl/tape.lock` (flock; #603);
   never run two tape-touching processes. Sub-agents never touch `/dev/nst*` —
   the coordinator runs the gate (see `worktree-agent.md`).
 - **Docs cite commands; commands drift.** Nothing gates a wrong flag in prose,
