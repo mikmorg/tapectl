@@ -2132,11 +2132,12 @@ pub(crate) fn sealed_ranges_adjoining(
         .prepare(&format!(
             "SELECT v.label, v.media_type FROM writes w
              JOIN volumes v ON v.id = w.volume_id
-             WHERE w.stage_set_id = ?1 AND w.status = 'range' AND v.status = 'sealed'
+             WHERE w.stage_set_id = ?1 AND w.status = 'range' AND {sealed}
                AND (SELECT {aggregate}(sl.slice_number) FROM write_positions wp
                       JOIN stage_slices sl ON sl.id = wp.stage_slice_id
                      WHERE wp.write_id = w.id AND wp.status = 'written') = ?2
-             ORDER BY w.id"
+             ORDER BY w.id",
+            sealed = coverage::sealed_range_holder("v"),
         ))?
         .query_map(params![set, edge], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -9850,10 +9851,13 @@ fn plan_span_set(
     // `compact-write` (source still sealed) therefore plan the same slices.
     let sources = carrying_sources(conn, &rows)?;
     let span_in_progress: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM writes w JOIN volumes v ON v.id = w.volume_id
-                        WHERE w.stage_set_id = ?1 AND w.status = 'range'
-                          AND (v.status = 'sealed'
-                               OR v.id IN (SELECT value FROM json_each(?2))))",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM writes w JOIN volumes v ON v.id = w.volume_id
+                            WHERE w.stage_set_id = ?1 AND w.status = 'range'
+                              AND ({}
+                                   OR v.id IN (SELECT value FROM json_each(?2))))",
+            coverage::sealed_range_holder("v")
+        ),
         params![
             stage_set_id,
             serde_json::to_string(&sources.iter().map(|(id, _)| id).collect::<Vec<_>>())
