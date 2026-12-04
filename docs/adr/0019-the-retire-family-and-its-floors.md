@@ -200,7 +200,9 @@ item 329's account of where the commands live (by 331).
   tells the operator that `volume verify` quarantines on "a checksum mismatch, or a block it
   cannot read where the layout says data lives". The 2026-09-17 correction (#239) removed that
   second clause: an unreadable block is `ContentUnreadable`, which quarantines nothing
-  (`src/store.rs:445`).
+  (`src/store.rs:445`). Corrected in `54d73d53`: the text now names what quarantines (a checksum
+  mismatch, or a front index that disagrees with the seal, with itself or with where the data
+  lies).
 - **`cartridge retire` always asks.** ADR-0011 says: "When nothing loses coverage there is
   nothing to consent to and it asks for nothing." The code makes it Tier 2 every time
   (`src/destructive/cartridge.rs:371-378`). No item found amends ADR-0011's sentence.
