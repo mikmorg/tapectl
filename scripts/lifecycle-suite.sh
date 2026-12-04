@@ -2376,7 +2376,7 @@ cp_compact_read_vole() {
     TCTL volume compact-read VOL-E --device "$TAPE_DEV"
 }
 
-# Read the refusal text from src/volume/write.rs's compact_finish: "cannot
+# Read the refusal text from src/destructive/compact.rs's plan_finish: "cannot
 # retire \"<label>\": <N> live slice(s) have no copy on another volume
 # (...)" — fires here because docs/big's only completed write is still
 # VOL-E itself; nothing has been written to VOL-G yet.
@@ -2449,7 +2449,7 @@ scenario_compaction() {
 # negative — a still-sealed VOL-A cartridge refuses `volume init` for a
 # DIFFERENT label both with and without --force.
 #
-# Decided from src/cli/operations.rs:540 (`cartridge mark-erased`'s
+# Decided from src/destructive/cartridge.rs's plan_mark_erased (`cartridge mark-erased`'s
 # precondition is the cartridge's DB status == 'pending_erase', which
 # `volume retire` sets — not whether the tape was physically erased, which
 # the DB cannot observe): mark-erased attempted BEFORE `volume retire` (the
