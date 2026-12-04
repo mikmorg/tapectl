@@ -12,6 +12,7 @@ mod cartridge;
 mod commit;
 mod impacts;
 mod json;
+pub(crate) mod volume;
 
 pub(crate) use cartridge::{free_cartridge_if_last_live, record_cartridge_erased};
 #[cfg(test)]
