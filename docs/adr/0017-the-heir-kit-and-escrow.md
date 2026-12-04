@@ -98,9 +98,9 @@ tape carries, as File 2, the RESTORE.sh of the build that wrote it, byte for byt
 `src/volume/heir/RESTORE.sh` (`docs/design/volume-format-v3.md:1414-1419`; item 15 of
 2026-10-06). The kit carries the current one, and since item 317 every RESTORE.sh must read
 every older Layout 3 tape, which `tests/recorded_tape.rs` holds by running the tree's script on
-the recorded tape (item 317; `tests/recorded_tape.rs:668-677`). When a tape's own File 2 does not read, the heir
-runs the kit's in its place with the same options (ADR-0009 amendment of 2026-12-01). File 2
-gains no new mode; a new capability for the heir goes into File 1's text, the envelope or the
+the recorded tape (item 317; `tests/recorded_tape.rs:668-677`). When a tape's own File 2 does
+not read, the heir runs the kit's in its place with the same options (ADR-0009 amendment of
+2026-12-01). File 2 gains no new mode; a new capability for the heir goes into File 1's text, the envelope or the
 kit's tapectl (item 318). The three commands File 1 prints keep working for good: `init
 --operator … --escrow-public-key …`, `catalog rebuild --from-volume --device … --key …` and
 `restore unit --unit … --device … --to … --key …` (item 203;
