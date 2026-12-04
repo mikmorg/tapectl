@@ -1,10 +1,18 @@
 //! The cartridge's half of giving a volume up: freed when its last live
-//! volume is retired, and recorded erased when its bytes are gone.
+//! volume is retired, and recorded erased when its bytes are gone. And the
+//! cartridge commands of the retire family (R3, #618): `cartridge retire`,
+//! as a `plan` that reads the facts and writes nothing and an `apply` that
+//! commits them; the CLI (`cli::operations`) keeps every print, the
+//! `--json` and the prompt.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::commit::{before_the_commit, refuse_if_the_floor_moved, Commit, Tier};
+use super::impacts::{below_policy_facts, refuse_last_eligible_copy, retire_impacts, RetireImpact};
+use crate::config::Config;
 use crate::db::events;
-use crate::error::Result;
+use crate::error::{Result, TapectlError};
+use crate::staging::lock::VolumeLock;
 
 /// Move the cartridge this volume was on to `pending_erase`, if this was the
 /// last live volume on it. Returns the barcode when the cartridge changed.
@@ -173,3 +181,242 @@ pub(crate) fn record_cartridge_erased(
     )?;
     Ok(())
 }
+
+/// `cartridge retire`'s plan ([`plan_retire`]).
+pub(crate) enum CartridgeRetirePlan {
+    /// The cartridge is already `retired_permanent`: nothing to do.
+    AlreadyRetired { status: String },
+    /// The cartridge and the volumes retired with it.
+    Retire(CartridgeRetire),
+}
+
+/// `cartridge retire`'s facts: the cartridge, the volumes mounted on it and
+/// their locks (none on a dry run), and the impact analysis, per volume for
+/// the floor and merged by unit for the display and the `--json`.
+pub(crate) struct CartridgeRetire {
+    id: i64,
+    barcode: String,
+    /// The cartridge's status before the retirement.
+    pub(crate) status: String,
+    /// `(id, label, status)` of each volume mounted on it.
+    mounted: Vec<(i64, String, String)>,
+    pub(crate) volume_labels: Vec<String>,
+    /// One impact per unit across every volume, the worst reading kept.
+    pub(crate) merged: Vec<RetireImpact>,
+    per_volume: Vec<(String, Vec<RetireImpact>)>,
+    /// The units the merged impact analysis reads as left with no copy.
+    pub(crate) at_risk: Vec<String>,
+    /// What the floor and the prompt call the act.
+    pub(crate) action: String,
+    /// Held to the end of the command, through its prints.
+    _volume_locks: Vec<VolumeLock>,
+}
+
+/// Read `cartridge retire`'s facts. Writes nothing.
+pub(crate) fn plan_retire(
+    conn: &Connection,
+    barcode: &str,
+    dry_run: bool,
+) -> Result<CartridgeRetirePlan> {
+    let (id, status): (i64, String) = conn
+        .query_row(
+            "SELECT id, status FROM cartridges WHERE barcode = ?1",
+            params![barcode],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+
+    if status == "retired_permanent" {
+        return Ok(CartridgeRetirePlan::AlreadyRetired { status });
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT v.id, v.label, v.status FROM cartridge_volumes cv
+         JOIN volumes v ON v.id = cv.volume_id
+         WHERE cv.cartridge_id = ?1 AND cv.unmounted_at IS NULL
+         ORDER BY v.label",
+    )?;
+    let mounted: Vec<(i64, String, String)> = stmt
+        .query_map(params![id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let volume_labels: Vec<String> = mounted.iter().map(|(_, l, _)| l.clone()).collect();
+
+    // Issue #461: the volumes this retires with the cartridge, as `volume
+    // retire` guards one. A live session on any of them refuses, before
+    // anything is read or asked, and nothing is changed. A dry run takes none.
+    let _volume_locks = if dry_run {
+        Vec::new()
+    } else {
+        mounted
+            .iter()
+            .map(|(vol_id, vol_label, _)| {
+                crate::staging::lock::acquire_volume_to_change(
+                    conn,
+                    *vol_id,
+                    vol_label,
+                    &format!("retire cartridge \"{barcode}\" permanently"),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    // One merged impact per unit across every volume on the cartridge.
+    //
+    // `bind_cartridge` closes every other open mount when it binds, so in
+    // practice a cartridge has AT MOST ONE open mount and this loop runs
+    // once. The merge is defensive, and it keeps the WORST reading of each
+    // unit (the lowest remaining copy count) so it can never under-report
+    // risk at the moment consent is asked.
+    let mut merged: Vec<RetireImpact> = Vec::new();
+    // Kept per-VOLUME as well as merged: the Tier-3 refusal's recovery
+    // commands name a volume (`volume read-slices --from <LABEL>`), so the
+    // merge — which deliberately keeps only the worst reading per unit —
+    // is the wrong shape to refuse from.
+    let mut per_volume: Vec<(String, Vec<RetireImpact>)> = Vec::new();
+    for (vol_id, vol_label, _) in &mounted {
+        let impacts = retire_impacts(conn, *vol_id)?;
+        per_volume.push((vol_label.clone(), impacts.clone()));
+        for impact in impacts {
+            match merged.iter_mut().find(|m| m.unit_name == impact.unit_name) {
+                Some(existing) if impact.other_copies < existing.other_copies => {
+                    *existing = impact;
+                }
+                Some(_) => {}
+                None => merged.push(impact),
+            }
+        }
+    }
+    merged.sort_by(|a, b| a.unit_name.cmp(&b.unit_name));
+
+    let at_risk: Vec<String> = merged
+        .iter()
+        .filter(|impact| impact.other_copies == 0)
+        .map(|impact| impact.unit_name.clone())
+        .collect();
+
+    Ok(CartridgeRetirePlan::Retire(CartridgeRetire {
+        id,
+        barcode: barcode.to_string(),
+        status,
+        mounted,
+        volume_labels,
+        merged,
+        per_volume,
+        at_risk,
+        action: format!("retire cartridge \"{barcode}\" permanently"),
+        _volume_locks,
+    }))
+}
+
+impl CartridgeRetire {
+    /// ADR-0008 Tier 3, the absolute floor ([`refuse_last_eligible_copy`]),
+    /// per volume, so the refusal names the one whose slices have to be
+    /// copied off: the first refusal is the `Err`. It takes no `force`.
+    pub(crate) fn refuse_tier_three(&self, conn: &Connection) -> Result<()> {
+        for (vol_label, impacts) in &self.per_volume {
+            refuse_last_eligible_copy(conn, &self.action, vol_label, impacts)?;
+        }
+        Ok(())
+    }
+
+    /// ADR-0008 Tier 2, every time: retiring a medium permanently is a
+    /// declaration worth confirming even when no unit loses coverage by it.
+    pub(crate) fn tier(&self, conn: &Connection, config: &Config) -> Result<Tier> {
+        Ok(Tier::Two {
+            below_policy: below_policy_facts(conn, config, &self.merged)?,
+        })
+    }
+}
+
+/// Commit `cartridge retire`: the floor read again, per volume, inside the
+/// IMMEDIATE transaction ([`refuse_if_the_floor_moved`]), then the
+/// cartridge's status, its note, and each mounted volume, each with its
+/// audit row.
+pub(crate) fn apply_retire(
+    conn: &Connection,
+    retire: &CartridgeRetire,
+    reason: Option<&str>,
+) -> Result<Commit<()>> {
+    let (id, barcode, status, mounted, action) = (
+        retire.id,
+        retire.barcode.as_str(),
+        &retire.status,
+        &retire.mounted,
+        &retire.action,
+    );
+    // A-2 (#613): the floor read again, per volume, inside the IMMEDIATE
+    // transaction that writes the change, as `volume retire` does.
+    before_the_commit();
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    let giving_up: Vec<(i64, &str)> = mounted
+        .iter()
+        .map(|(vol_id, label, _)| (*vol_id, label.as_str()))
+        .collect();
+    if let Err(e) = refuse_if_the_floor_moved(&tx, action, &giving_up) {
+        drop(tx);
+        return Ok(Commit::FloorMoved(e));
+    }
+    tx.execute(
+        "UPDATE cartridges SET status = 'retired_permanent' WHERE id = ?1",
+        params![id],
+    )?;
+    if let Some(reason) = reason {
+        // Append, never overwrite: the note is a maintenance log, and the
+        // reason a cartridge was retired is exactly the sort of thing that
+        // must not silently replace what someone wrote before it.
+        let line = format!(
+            "[{}] retired_permanent: {reason}",
+            chrono::Utc::now().format("%Y-%m-%d")
+        );
+        tx.execute(
+            "UPDATE cartridges
+             SET notes = CASE WHEN notes IS NULL OR notes = '' THEN ?1
+                              ELSE notes || char(10) || ?1 END
+             WHERE id = ?2",
+            params![line, id],
+        )?;
+    }
+    // `log_event` rather than `log_field_change`, for the `details` column:
+    // the reason a cartridge was declared unfit is the single most useful
+    // thing in its audit trail, and the field-change helper has no room for
+    // it (its last parameter is a tenant id).
+    events::log_event(
+        &tx,
+        "cartridge",
+        id,
+        Some(barcode),
+        "retired",
+        Some("status"),
+        Some(status),
+        Some("retired_permanent"),
+        reason,
+        None,
+    )?;
+    for (vol_id, label, prior) in mounted {
+        tx.execute(
+            "UPDATE volumes SET status = 'retired' WHERE id = ?1",
+            params![vol_id],
+        )?;
+        events::log_event(
+            &tx,
+            "volume",
+            *vol_id,
+            Some(label),
+            "retired",
+            Some("status"),
+            Some(prior),
+            Some("retired"),
+            Some(&format!(
+                "cartridge \"{barcode}\" was retired permanently (ADR-0011); \
+                 this volume's medium must never be written again"
+            )),
+            None,
+        )?;
+    }
+    tx.commit()?;
+    Ok(Commit::Done(()))
+}
+

@@ -8,7 +8,7 @@
 //! (`volume::{write, rewrite, binding, erase}`) no longer calls up into the
 //! CLI for them. The commands themselves follow, one family at a time.
 
-mod cartridge;
+pub(crate) mod cartridge;
 mod commit;
 pub(crate) mod compact;
 mod impacts;

@@ -6,12 +6,13 @@ use tracing::{info, warn};
 
 use crate::config::{Config, TapectlPaths};
 use crate::db::{events, queries};
+use crate::destructive::cartridge::CartridgeRetirePlan;
 #[cfg(test)]
-use crate::destructive::BEFORE_THE_COMMIT;
+use crate::destructive::{below_policy_facts, BEFORE_THE_COMMIT};
 use crate::destructive::{
-    before_the_commit, below_policy_facts, evidence_json, record_cartridge_erased,
-    refuse_if_the_floor_moved, refuse_last_eligible_copy, retire_impacts, retire_impacts_json,
-    retire_refusal_json, Commit, RetireImpact, Tier,
+    before_the_commit, evidence_json, record_cartridge_erased, refuse_if_the_floor_moved,
+    refuse_last_eligible_copy, retire_impacts, retire_impacts_json, retire_refusal_json, Commit,
+    RetireImpact, Tier,
 };
 use crate::error::{Result, TapectlError};
 
@@ -818,91 +819,21 @@ pub fn cartridge_retire(
     dry_run: bool,
     json_output: bool,
 ) -> Result<()> {
-    let (id, status): (i64, String) = conn
-        .query_row(
-            "SELECT id, status FROM cartridges WHERE barcode = ?1",
-            params![barcode],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
-
-    if status == "retired_permanent" {
-        if json_output {
-            crate::render::print_json(&serde_json::json!({
-                "barcode": barcode, "status": status, "changed": false,
-            }));
-        } else {
-            println!("cartridge \"{barcode}\" is already retired_permanent; nothing to do");
-        }
-        return Ok(());
-    }
-
-    let mut stmt = conn.prepare(
-        "SELECT v.id, v.label, v.status FROM cartridge_volumes cv
-         JOIN volumes v ON v.id = cv.volume_id
-         WHERE cv.cartridge_id = ?1 AND cv.unmounted_at IS NULL
-         ORDER BY v.label",
-    )?;
-    let mounted: Vec<(i64, String, String)> = stmt
-        .query_map(params![id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    drop(stmt);
-    let volume_labels: Vec<String> = mounted.iter().map(|(_, l, _)| l.clone()).collect();
-
-    // Issue #461: the volumes this retires with the cartridge, as `volume
-    // retire` guards one. A live session on any of them refuses, before
-    // anything is read or asked, and nothing is changed. A dry run takes none.
-    let _volume_locks = if dry_run {
-        Vec::new()
-    } else {
-        mounted
-            .iter()
-            .map(|(vol_id, vol_label, _)| {
-                crate::staging::lock::acquire_volume_to_change(
-                    conn,
-                    *vol_id,
-                    vol_label,
-                    &format!("retire cartridge \"{barcode}\" permanently"),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-
-    // One merged impact per unit across every volume on the cartridge.
-    //
-    // `bind_cartridge` closes every other open mount when it binds, so in
-    // practice a cartridge has AT MOST ONE open mount and this loop runs
-    // once. The merge is defensive, and it keeps the WORST reading of each
-    // unit (the lowest remaining copy count) so it can never under-report
-    // risk at the moment consent is asked.
-    let mut merged: Vec<RetireImpact> = Vec::new();
-    // Kept per-VOLUME as well as merged: the Tier-3 refusal's recovery
-    // commands name a volume (`volume read-slices --from <LABEL>`), so the
-    // merge — which deliberately keeps only the worst reading per unit —
-    // is the wrong shape to refuse from.
-    let mut per_volume: Vec<(String, Vec<RetireImpact>)> = Vec::new();
-    for (vol_id, vol_label, _) in &mounted {
-        let impacts = retire_impacts(conn, *vol_id)?;
-        per_volume.push((vol_label.clone(), impacts.clone()));
-        for impact in impacts {
-            match merged.iter_mut().find(|m| m.unit_name == impact.unit_name) {
-                Some(existing) if impact.other_copies < existing.other_copies => {
-                    *existing = impact;
-                }
-                Some(_) => {}
-                None => merged.push(impact),
+    let retire = match crate::destructive::cartridge::plan_retire(conn, barcode, dry_run)? {
+        CartridgeRetirePlan::AlreadyRetired { status } => {
+            if json_output {
+                crate::render::print_json(&serde_json::json!({
+                    "barcode": barcode, "status": status, "changed": false,
+                }));
+            } else {
+                println!("cartridge \"{barcode}\" is already retired_permanent; nothing to do");
             }
+            return Ok(());
         }
-    }
-    merged.sort_by(|a, b| a.unit_name.cmp(&b.unit_name));
-
-    let at_risk: Vec<String> = merged
-        .iter()
-        .filter(|impact| impact.other_copies == 0)
-        .map(|impact| impact.unit_name.clone())
-        .collect();
+        CartridgeRetirePlan::Retire(retire) => retire,
+    };
+    let (status, volume_labels) = (&retire.status, &retire.volume_labels);
+    let (merged, at_risk) = (&retire.merged, &retire.at_risk);
 
     if dry_run {
         if json_output {
@@ -910,44 +841,42 @@ pub fn cartridge_retire(
                 "barcode": barcode,
                 "status": status,
                 "volumes_to_retire": volume_labels,
-                "affected_units": retire_impacts_json(&merged),
+                "affected_units": retire_impacts_json(merged),
                 "at_risk_units": at_risk,
                 "dry_run": true,
             }));
         } else {
-            print_cartridge_retire_impact(barcode, &status, &volume_labels, &merged, &at_risk);
+            print_cartridge_retire_impact(barcode, status, volume_labels, merged, at_risk);
             println!("\n  DRY RUN — no changes made.");
         }
         return Ok(());
     }
 
-    let action = format!("retire cartridge \"{barcode}\" permanently");
+    let action = &retire.action;
 
     // ADR-0008 TIER 3, the absolute floor (ADR-0012, issue #147). Before
     // consent, and with no `force` in scope to defeat it. Per volume, so
     // the refusal can name the one whose slices have to be copied off.
-    for (vol_label, impacts) in &per_volume {
-        if let Err(e) = refuse_last_eligible_copy(conn, &action, vol_label, impacts) {
-            let reason_text = e.to_string();
-            if json_output {
-                return Err(TapectlError::with_json(
-                    serde_json::json!({
-                        "barcode": barcode,
-                        "status": status,
-                        "affected_units": retire_impacts_json(&merged),
-                        "at_risk_units": at_risk,
-                        "consent": "refused",
-                        "reason": reason_text,
-                    }),
-                    e,
-                ));
-            } else {
-                // Impact analysis only; `main` prints the floor's own text
-                // once, on stderr. See `volume_retire`.
-                print_cartridge_retire_impact(barcode, &status, &volume_labels, &merged, &at_risk);
-            }
-            return Err(e);
+    if let Err(e) = retire.refuse_tier_three(conn) {
+        let reason_text = e.to_string();
+        if json_output {
+            return Err(TapectlError::with_json(
+                serde_json::json!({
+                    "barcode": barcode,
+                    "status": status,
+                    "affected_units": retire_impacts_json(merged),
+                    "at_risk_units": at_risk,
+                    "consent": "refused",
+                    "reason": reason_text,
+                }),
+                e,
+            ));
+        } else {
+            // Impact analysis only; `main` prints the floor's own text
+            // once, on stderr. See `volume_retire`.
+            print_cartridge_retire_impact(barcode, status, volume_labels, merged, at_risk);
         }
+        return Err(e);
     }
 
     // ADR-0008 TIER 2: consent is asked EVERY time, because retiring a
@@ -959,9 +888,12 @@ pub fn cartridge_retire(
         .iter()
         .map(|name| format!("unit \"{name}\" would have ZERO copies remaining after this"))
         .collect();
-    facts.extend(below_policy_facts(conn, config, &merged)?);
+    match retire.tier(conn, config)? {
+        Tier::Two { below_policy } => facts.extend(below_policy),
+        Tier::One => {}
+    }
     let now = chrono::Utc::now().naive_utc();
-    for impact in &merged {
+    for impact in merged {
         if impact.other_copies != 0 {
             if let Some(line) =
                 crate::policy::evidence::describe(&impact.unit_name, &impact.evidence, now)
@@ -970,7 +902,7 @@ pub fn cartridge_retire(
             }
         }
     }
-    for label in &volume_labels {
+    for label in volume_labels {
         facts.push(format!(
             "volume \"{label}\" is on this cartridge and will be retired with it"
         ));
@@ -980,14 +912,14 @@ pub fn cartridge_retire(
          `tapectl cartridge unretire {barcode}` is the way back if this is a mistake"
     ));
 
-    if let Err(e) = crate::cli::consent::confirm(&action, &facts, force || assume_yes) {
+    if let Err(e) = crate::cli::consent::confirm(action, &facts, force || assume_yes) {
         let reason_text = e.to_string();
         if json_output {
             return Err(TapectlError::with_json(
                 serde_json::json!({
                     "barcode": barcode,
                     "status": status,
-                    "affected_units": retire_impacts_json(&merged),
+                    "affected_units": retire_impacts_json(merged),
                     "at_risk_units": at_risk,
                     "consent": "refused",
                     "reason": reason_text,
@@ -996,21 +928,17 @@ pub fn cartridge_retire(
             ));
         } else {
             // Impact analysis only; see `volume_retire`.
-            print_cartridge_retire_impact(barcode, &status, &volume_labels, &merged, &at_risk);
+            print_cartridge_retire_impact(barcode, status, volume_labels, merged, at_risk);
         }
         return Err(e);
     }
 
     // A-2 (#613): the floor read again, per volume, inside the IMMEDIATE
-    // transaction that writes the change, as `volume_retire` does.
-    before_the_commit();
-    let tx = crate::db::busy::immediate_tx(conn)?;
-    let giving_up: Vec<(i64, &str)> = mounted
-        .iter()
-        .map(|(vol_id, label, _)| (*vol_id, label.as_str()))
-        .collect();
-    if let Err(e) = refuse_if_the_floor_moved(&tx, &action, &giving_up) {
-        drop(tx);
+    // transaction that writes the change, as `volume_retire` does
+    // (`destructive::cartridge::apply_retire`).
+    if let Commit::FloorMoved(e) =
+        crate::destructive::cartridge::apply_retire(conn, &retire, reason)?
+    {
         if json_output {
             return Err(TapectlError::with_json(
                 serde_json::json!({
@@ -1024,78 +952,20 @@ pub fn cartridge_retire(
         }
         return Err(e);
     }
-    tx.execute(
-        "UPDATE cartridges SET status = 'retired_permanent' WHERE id = ?1",
-        params![id],
-    )?;
-    if let Some(reason) = reason {
-        // Append, never overwrite: the note is a maintenance log, and the
-        // reason a cartridge was retired is exactly the sort of thing that
-        // must not silently replace what someone wrote before it.
-        let line = format!(
-            "[{}] retired_permanent: {reason}",
-            chrono::Utc::now().format("%Y-%m-%d")
-        );
-        tx.execute(
-            "UPDATE cartridges
-             SET notes = CASE WHEN notes IS NULL OR notes = '' THEN ?1
-                              ELSE notes || char(10) || ?1 END
-             WHERE id = ?2",
-            params![line, id],
-        )?;
-    }
-    // `log_event` rather than `log_field_change`, for the `details` column:
-    // the reason a cartridge was declared unfit is the single most useful
-    // thing in its audit trail, and the field-change helper has no room for
-    // it (its last parameter is a tenant id).
-    events::log_event(
-        &tx,
-        "cartridge",
-        id,
-        Some(barcode),
-        "retired",
-        Some("status"),
-        Some(&status),
-        Some("retired_permanent"),
-        reason,
-        None,
-    )?;
-    for (vol_id, label, prior) in &mounted {
-        tx.execute(
-            "UPDATE volumes SET status = 'retired' WHERE id = ?1",
-            params![vol_id],
-        )?;
-        events::log_event(
-            &tx,
-            "volume",
-            *vol_id,
-            Some(label),
-            "retired",
-            Some("status"),
-            Some(prior),
-            Some("retired"),
-            Some(&format!(
-                "cartridge \"{barcode}\" was retired permanently (ADR-0011); \
-                 this volume's medium must never be written again"
-            )),
-            None,
-        )?;
-    }
-    tx.commit()?;
 
     if json_output {
         crate::render::print_json(&serde_json::json!({
             "barcode": barcode,
             "status": "retired_permanent",
             "volumes_retired": volume_labels,
-            "affected_units": retire_impacts_json(&merged),
+            "affected_units": retire_impacts_json(merged),
             "at_risk_units": at_risk,
             "changed": true,
         }));
     } else {
-        print_cartridge_retire_impact(barcode, &status, &volume_labels, &merged, &at_risk);
+        print_cartridge_retire_impact(barcode, status, volume_labels, merged, at_risk);
         println!("  Cartridge \"{barcode}\" retired permanently.");
-        for label in &volume_labels {
+        for label in volume_labels {
             println!("  Volume \"{label}\" retired with it.");
         }
         println!("  `tapectl cartridge unretire {barcode}` is the way back if this was a mistake.");
