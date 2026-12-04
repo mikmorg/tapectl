@@ -29,8 +29,9 @@ is on `/srv/acache/tapectl-staging`, an unencrypted RAID0, which holds no plaint
 catalog only, never keys (item 3 of 2026-09-28). L6-0001, L6-0002 and home2's catalog are test
 articles (item 237). The production run is a fresh start with new keys (item 244), its first
 run is the acceptance, and the drill decides whether its cartridges are production (items 263,
-268). It is done with `v2.1.0` (items 324, 328), and waits for 2.1.1, which carries the queue
-item 333 names (item 333). A second LTO drive does not gate it (item 251).
+268). It waits for 2.1.1, which carries the queue item 333 names (item 333, amending item 328's
+"done with `v2.1.0`", which had ended item 324's hold). A second LTO drive does not gate it
+(item 251).
 
 **The host's profile is `contrib/hosts/home2.profile`, and the host remembers it** (items 187,
 200). The profile names the drive by its by-id path, `POST_WARNING_BYTES=99008M`,
@@ -84,6 +85,7 @@ targets, `check-docs.py`, the mhvtl gate with every check, the rehearsal, the li
 the erase proof, the plaintext scan, the short-seal and span acceptances, `mhvtl_lbp` on a TD6
 drive, the heir suite in the `tapectl-u26` container as uid 1000, and the pull request's CI;
 the run record names the age and tar versions (`docs/design/v3-implementation-plan.md:2797-2805`).
+From 2.0.1 on, `scripts/upgrade-mhvtl.sh` from the previous tag is part of it (item 323, #604).
 The gate is judged by test name (item 136), and it is the heir path's only test with the real
 `age`, `mt` and `dd` (item 70). A change to RESTORE.sh is proven under Ubuntu 26.04's uutils as
 well (item 184) and by a failing test first, the container, the gate's heir legs, the pull
@@ -103,7 +105,9 @@ to stage with a tar below it, and checks the stream itself for a name or a lost 
 not do, the host is brought up to the design; the heir's readers stay as wide as they were
 (item 273 and its readings). Log pages are read with `sg_raw` (item 332). The host check warns
 of contenders, load and short memory, and asks; it never refuses (item 7 of 2026-09-24; item 7
-of 2026-09-28; item 55). No CPU is reserved for tape commands (item 173).
+of 2026-09-28; item 55). No CPU is reserved for tape commands (item 173). The broker notice
+before each copy asks for home2 quiet from `volume init` to the end of the full readback (item
+202).
 
 **Scheduled units and the operator wrapper** (item 6 of 2026-09-24; item 29 of 2026-10-07).
 The installer installs the audit timer, the catalog-backup timer and the drive-poll timer, and
@@ -136,7 +140,8 @@ ADR-0012: item 7 of 2026-09-23; items 1, 5, 6 and 7 of 2026-09-24; items 1, 3 an
 Superseded within ADR-0012 and read only through later items: item 7 of 2026-09-23 (by item 1
 of 2026-09-28); the 2026-09-28 home on `/srv/archive_meta` with a hidden `.tapectl` (by item
 197); the first version rule (by item 201); the reading under item 263 (by item 268); item
-243's end at the install (by item 268); item 323's 2.0.1 (by item 324).
+243's end at the install (by item 268); item 323's 2.0.1 (by item 324); item 328's production
+run with `v2.1.0` (by item 333).
 
 ## Where the code and the rulings differ (for the coordinator)
 
