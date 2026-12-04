@@ -1382,8 +1382,10 @@ So, before a write or a verify, make the host quiet:
   ("Device or resource busy"), and a command that finds the lock held waits a
   minute and then proceeds without it. The repository's scripts
   (`first-run.sh` step 13 and the test harnesses) also take
-  `/tmp/tapectl-tape.lock` and refuse a second user, but a command you type by
-  hand does not check that one.
+  `/run/tapectl/tape.lock` and refuse a second user, but a command you type by
+  hand does not check that one. `/run/tapectl` is the operator's own directory
+  (mode 0700), made at every boot by `/etc/tmpfiles.d/tapectl.conf`, which
+  `first-run.sh` step 6 installs.
 - Memory matters too: a process killed for memory pressure mid-write costs the
   cartridge its session (a clean abort to an unsealed tape, but the time is
   gone). Keep a few GB free. tapectl itself holds up to 256 MiB of tape blocks

@@ -96,6 +96,9 @@ USAGE
 }
 
 die() { echo "shaping-drive-phase: REFUSED: $*" >&2; exit 2; }
+# The tape lock and its directory (#603): TAPE_LOCK, tape_lock_mkdir, tape_lock_take.
+# shellcheck source=lib/tape-lock.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/tape-lock.sh"
 
 TAPE_DEV=""; LOSE_SERIAL=""; OUT_DIR=""; MHVTL=0; LOADS=1; LOADS_ASKED=0; STAGING_ROOT=""
 SIZE_ARG=""; RESTORE_ARG=""; LOAD_FILE=""; VM_HOST="vm-desk1"; ONLY=""; LSTAR_ARG=""; WINNER_ARG=""; CLEANUP=0
@@ -411,9 +414,11 @@ else
     [ -n "$LOSE_SERIAL" ] || die "--i-will-lose-the-cartridge $TEST_CARTRIDGE is required: every run overwrites the loaded cartridge"
     [ "$LOSE_SERIAL" = "$TEST_CARTRIDGE" ] || die "--i-will-lose-the-cartridge names '$LOSE_SERIAL': this phase is for the test cartridge $TEST_CARTRIDGE only"
 fi
-if [ "$MHVTL" = 1 ]; then TAPE_LOCK="/tmp/tapectl-tape.lock.$ST_NODE"; else TAPE_LOCK="/tmp/tapectl-tape.lock"; fi
-exec 9>"$TAPE_LOCK"
-flock -n 9 || die "another process holds the tape lock ($TAPE_LOCK)"
+# The lock's directory is /run/tapectl, the operator's own (mode 0700, #603), made here when it is
+# missing.
+if [ "$MHVTL" = 1 ]; then DRIVE_LOCK="$TAPE_LOCK.$ST_NODE"; else DRIVE_LOCK="$TAPE_LOCK"; fi
+tape_lock_mkdir "$DRIVE_LOCK"
+tape_lock_take 9 "$DRIVE_LOCK"
 read_serial() { # the ANCHORED match (lto-profile.sh): a loose grep finds "Density vendor/serial" first
     sg_read_attr "$DRIVE_SG" 2>/dev/null | grep -iE '^[[:space:]]*medium serial number[[:space:]]*:' \
         | sed -n 1p | sed 's/^[^:]*: *//' | tr -d ' \r'

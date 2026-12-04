@@ -169,6 +169,9 @@ case "$ERASE_MODE" in long|short) ;; *)
 esac
 
 die() { echo "LIFECYCLE PRECONDITION FAILED: $*" >&2; exit 2; }
+# The tape lock and its directory (#603): TAPE_LOCK, tape_lock_mkdir, tape_lock_take.
+# shellcheck source=lib/tape-lock.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/tape-lock.sh"
 
 # ---------- mode setup: dry-run gets placeholders, real gets the real thing ----------
 # Both branches leave behind the SAME variable set (RUN, HOME_DIR, CFG, SRC,
@@ -201,9 +204,10 @@ else
 
     # Single-drive rule (#9): one tape user at a time, across processes —
     # shared with the gate and lto6-measure.sh so nothing ever contends for
-    # the drive.
-    exec 9>/tmp/tapectl-tape.lock
-    flock -n 9 || die "another process holds the tape lock (/tmp/tapectl-tape.lock)"
+    # the drive. /run/tapectl/tape.lock, in the operator's own 0700 directory
+    # (#603), made here when it is missing; never in --dry-run.
+    tape_lock_mkdir "$TAPE_LOCK"
+    tape_lock_take 9 "$TAPE_LOCK"
 
     # ---------- device discovery, with a real-drive fallback (issue #67 idiom) ----------
     # mhvtl-device.sh dies (exit 2) at "no device.conf Drive matches" before
@@ -1389,6 +1393,83 @@ print($2)
 " "$1" 2>/dev/null
 }
 
+# ---------- what a refusal must leave as it was (#616 P-8) ----------
+# A refusal check that reads only the exit code and the words cannot tell
+# "refused, nothing changed" from "refused after it had changed something".
+# lc_refusal_state takes the catalog facts a refused command must not move,
+# through the binary's own --json reads (as rw_volume_status does): each
+# volume's status, each cartridge's status and bound volume, each unit's
+# status and copy count, and each tenant's keys. Nothing a refused tape
+# command may rightly record (a contact, a verification session, the
+# drive's counters, `loads`) is in it, so a diff is a change the refusal
+# made. Taken before the refused command and again after it, compared by
+# lc_state_unchanged; lc_state_names is the positive control (the read
+# before names the very thing the refusal is about, so an empty read can
+# never compare equal to an empty read and pass). Each capture reads into a
+# directory of its own (<outfile>.d.XXXXXX), so nothing of an earlier one is read.
+lc_refusal_state() { # lc_refusal_state <outfile>
+    local out="$1" d t
+    if [ "$DRY_RUN" = 1 ]; then
+        echo "PLAN: tapectl volume list, cartridge list, unit list, report copies, tenant list and key list --tenant T, each --json -> $out"
+        return 0
+    fi
+    d="$(mktemp -d "$out.d.XXXXXX")" || { echo "lc_refusal_state: cannot make a directory beside $out"; return 1; }
+    { TCTL volume list --json >"$d/volumes.json" \
+        && TCTL cartridge list --json >"$d/cartridges.json" \
+        && TCTL unit list --json >"$d/units.json" \
+        && TCTL report copies --json >"$d/copies.json" \
+        && TCTL tenant list --json >"$d/tenants.json"; } 2>"$d/err" \
+        || { echo "lc_refusal_state: a catalog read failed:"; cat "$d/err"; return 1; }
+    for t in $(json_field "$d/tenants.json" '" ".join(r["name"] for r in d)'); do
+        TCTL key list --tenant "$t" --json >"$d/keys-$t.json" 2>"$d/err" \
+            || { echo "lc_refusal_state: key list --tenant $t failed:"; cat "$d/err"; return 1; }
+    done
+    python3 - "$d" >"$out" <<'PY' || { echo "lc_refusal_state: could not read the --json output in $d"; return 1; }
+import glob, json, os, sys
+d = sys.argv[1]
+def load(name):
+    return json.load(open(os.path.join(d, name)))
+keys = []
+for f in sorted(glob.glob(os.path.join(d, "keys-*.json"))):
+    keys += [[k["tenant"], k["alias"], k["fingerprint"], k["is_active"]] for k in json.load(open(f))]
+state = {
+    "volumes": sorted([r["label"], r["status"]] for r in load("volumes.json")),
+    "cartridges": sorted([r["barcode"], r["status"], r["volume"]] for r in load("cartridges.json")),
+    "units": sorted([r["name"], r["status"]] for r in load("units.json")),
+    "copies": sorted([r["unit"], r["copies"], r["locations"]] for r in load("copies.json")),
+    "keys": sorted(keys),
+}
+print(json.dumps(state, indent=1, sort_keys=True))
+PY
+}
+
+lc_state_names() { # lc_state_names <state-file> <volumes|cartridges|units|copies|keys> <first field>
+    [ "$DRY_RUN" = 1 ] && return 0
+    python3 -c 'import json, sys
+s = json.load(open(sys.argv[1]))
+sys.exit(0 if any(r[0] == sys.argv[3] for r in s[sys.argv[2]]) else 1)' "$1" "$2" "$3" || {
+        echo "the catalog read before the refusal has no $2 row for \"$3\": it read nothing the refusal could have changed"; cat "$1"; return 1; }
+}
+
+lc_state_unchanged() { # lc_state_unchanged <before> <after>
+    [ "$DRY_RUN" = 1 ] && return 0
+    cmp -s "$1" "$2" && return 0
+    echo "the refusal changed the catalog (before: $1, after: $2):"
+    diff "$1" "$2"
+    return 1
+}
+
+# lc_file0_label — the label the loaded tape's File 0 carries, read with mt
+# and dd alone (ensure_heir_restore_sh's idiom; the upgrade and re-entry
+# harnesses read File 0 the same way). Empty when File 0 names none.
+lc_file0_label() {
+    [ "$DRY_RUN" = 1 ] && { echo "PLAN: mt rewind; setblk 524288; dd if=$TAPE_DEV bs=512k count=1 | label = \"...\"; mt rewind" >&2; return 0; }
+    devcmd mt -f "$TAPE_DEV" rewind >/dev/null 2>&1 || return 1
+    devcmd mt -f "$TAPE_DEV" setblk 524288 >/dev/null 2>&1 || return 1
+    dd if="$TAPE_DEV" bs=512k count=1 2>/dev/null | tr -d '\0' | sed -n 's/^label = "\(.*\)"$/\1/p' | head -1
+    devcmd mt -f "$TAPE_DEV" rewind >/dev/null 2>&1 || return 1
+}
+
 # bootstrap_archive_v1 [label=VOL-A] — the "after first-year" state several
 # scenarios need (evolving-source, key-rotation, tenant-reassign, tape-
 # only-and-reclaim, compaction, retire-and-reuse, db-loss): two tenants,
@@ -2033,11 +2114,14 @@ tor_mark_tape_only_photos_passes() {
 }
 
 tor_mark_tape_only_solo_refused() {
-    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl unit mark-tape-only solo (1 copy -> REFUSED, message names the shortfall)"; return 0; }
-    local out rc
+    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl unit mark-tape-only solo (1 copy -> REFUSED, message names the shortfall); the catalog read before and after (lc_refusal_state) is the same, solo still active"; return 0; }
+    local out rc b="$RUN/state-tor.solo.before.json" a="$RUN/state-tor.solo.after.json"
+    lc_refusal_state "$b" && lc_state_names "$b" units solo || return 1
     out="$(TCTL unit mark-tape-only solo 2>&1)"; rc=$?
     [ "$rc" -ne 0 ] || { echo "mark-tape-only solo unexpectedly succeeded with only 1 copy: $out"; return 1; }
     echo "$out" | grep -i "insufficient copies" >/dev/null || { echo "refusal did not name the shortfall ('insufficient copies'): $out"; return 1; }
+    # #616 P-8: refused means unmarked: solo is still active, and nothing else moved.
+    lc_refusal_state "$a" && lc_state_unchanged "$b" "$a"
 }
 
 tor_report_tape_only() { TCTL report tape-only; }
@@ -2297,11 +2381,14 @@ cp_compact_read_vole() {
 # (...)" — fires here because docs/big's only completed write is still
 # VOL-E itself; nothing has been written to VOL-G yet.
 cp_compact_finish_refused_first() {
-    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl volume compact-finish VOL-E (expect refusal: 'have no copy on another volume' — docs/big have no copy yet)"; return 0; }
-    local out rc
+    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl volume compact-finish VOL-E (expect refusal: 'have no copy on another volume' — docs/big have no copy yet); the catalog read before and after (lc_refusal_state) is the same, VOL-E not retired"; return 0; }
+    local out rc b="$RUN/state-cp.finish.before.json" a="$RUN/state-cp.finish.after.json"
+    lc_refusal_state "$b" && lc_state_names "$b" volumes VOL-E || return 1
     out="$(TCTL volume compact-finish VOL-E 2>&1)"; rc=$?
     [ "$rc" -ne 0 ] || { echo "compact-finish VOL-E unexpectedly succeeded before VOL-G existed: $out"; return 1; }
     echo "$out" | grep -i "have no copy on another volume" >/dev/null || { echo "unexpected refusal text: $out"; return 1; }
+    # #616 P-8: refused means VOL-E keeps its status and every unit its copies.
+    lc_refusal_state "$a" && lc_state_unchanged "$b" "$a"
 }
 
 # `vinit` is not optional here, and its absence was a third latent defect
@@ -2372,18 +2459,21 @@ scenario_compaction() {
 # refusal in that true position (before retire), not "before the physical
 # erase" as a separate gate — there isn't one.
 rr_mark_erased_before_retire_refused() {
-    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl cartridge mark-erased \$barcode (cartridge still 'active', not 'pending_erase' -> Tier-2 refusal without --yes)"; return 0; }
+    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl cartridge mark-erased \$barcode (cartridge still 'active', not 'pending_erase' -> Tier-2 refusal without --yes); the catalog read before and after (lc_refusal_state) is the same, the cartridge not erased"; return 0; }
     [ -n "${RR_VOLA_BARCODE:-}" ] || { echo "no barcode captured for VOL-A's cartridge"; return 1; }
     # The cartridge must exist, or "no such cartridge" would satisfy the
     # refusal below without reaching the rule under test (#471).
     TCTL cartridge info "$RR_VOLA_BARCODE" >/dev/null 2>&1 \
         || { echo "cartridge $RR_VOLA_BARCODE is not registered: the refusal would prove nothing"; return 1; }
-    local out rc
+    local out rc b="$RUN/state-rr.mark-erased.before.json" a="$RUN/state-rr.mark-erased.after.json"
+    lc_refusal_state "$b" && lc_state_names "$b" cartridges "$RR_VOLA_BARCODE" || return 1
     out="$(TCTL cartridge mark-erased "$RR_VOLA_BARCODE" 2>&1)"; rc=$?
     [ "$rc" -ne 0 ] || { echo "cartridge mark-erased unexpectedly succeeded before any retirement: $out"; return 1; }
     if grep -iE "no such cartridge|not found|unknown cartridge" <<<"$out" >/dev/null; then
         echo "refused for the wrong reason (the cartridge was not found): $out"; return 1
     fi
+    # #616 P-8: refused means the cartridge keeps its status and its VOL-A binding.
+    lc_refusal_state "$a" && lc_state_unchanged "$b" "$a"
 }
 
 # Two attempts, and the SECOND is the one that matters (issue #223).
@@ -2401,11 +2491,14 @@ rr_mark_erased_before_retire_refused() {
 # --yes, which must still be refused and must cite the floor's own language.
 # That is what makes the prose claim a measurement.
 rr_retire_refused_sole_copy() {
-    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl volume retire VOL-A (no --yes -> refused, impact names a ZERO-copy unit); then --yes (ADR-0008 Tier 3 -> STILL refused, names the LAST eligible copy and says no --force reaches it)"; return 0; }
-    local out rc
+    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl volume retire VOL-A (no --yes -> refused, impact names a ZERO-copy unit); then --yes (ADR-0008 Tier 3 -> STILL refused, names the LAST eligible copy and says no --force reaches it); after each, the catalog read (lc_refusal_state) is the one taken before: VOL-A not retired, every unit's copies as they were"; return 0; }
+    local out rc b="$RUN/state-rr.retire.before.json" a="$RUN/state-rr.retire.after.json" a2="$RUN/state-rr.retire-yes.after.json"
+    lc_refusal_state "$b" && lc_state_names "$b" volumes VOL-A || return 1
     out="$(TCTL volume retire VOL-A 2>&1)"; rc=$?
     [ "$rc" -ne 0 ] || { echo "volume retire VOL-A unexpectedly succeeded without consent while it is the sole copy: $out"; return 1; }
     echo "$out" | grep -i "ZERO copies remaining" >/dev/null || { echo "impact analysis did not name a zero-copy unit ('ZERO copies remaining'): $out"; return 1; }
+    # #616 P-8: each refusal leaves VOL-A and its units' copies as they were.
+    lc_refusal_state "$a" && lc_state_unchanged "$b" "$a" || return 1
 
     out="$(TCTL volume retire VOL-A --yes 2>&1)"; rc=$?
     [ "$rc" -ne 0 ] || {
@@ -2420,6 +2513,7 @@ rr_retire_refused_sole_copy() {
         echo "the Tier-3 refusal did not say that no flag reaches it, which is the property this check exists to pin: $out"
         return 1
     }
+    lc_refusal_state "$a2" && lc_state_unchanged "$b" "$a2"
 }
 
 # A second COPY of the same v1 content — not a new version, and not
@@ -2509,14 +2603,26 @@ rr_volinit_volx_refused_no_force() {
         return $?
     fi
     if [ "$DRY_RUN" = 1 ]; then
-        echo "PLAN: load_volume_tape VOL-A; tapectl volume init VOL-X --device \$TAPE_DEV (no --force; expect refused, message cites ADR-0003)"
+        echo "PLAN: load_volume_tape VOL-A; tapectl volume init VOL-X --device \$TAPE_DEV (no --force; expect refused, message cites ADR-0003); the catalog read before and after (lc_refusal_state) is the same (no VOL-X, VOL-A and its cartridge as they were), and the tape's File 0 still names VOL-A"
         return 0
     fi
     load_volume_tape VOL-A || return 1
-    local out rc
-    out="$(TCTL volume init VOL-X --device "$TAPE_DEV" 2>&1)"; rc=$?
-    [ "$rc" -ne 0 ] || { echo "volume init VOL-X unexpectedly succeeded on a cartridge still sealed as VOL-A: $out"; return 1; }
+    rr_volinit_volx_refused "" rr.volinit-no-force
+}
+
+# The two refused inits share one body: the refusal, then (#616 P-8) the
+# catalog as it was and the tape as `volume write` left it -- File 0 still
+# names VOL-A, read with mt and dd alone.
+rr_volinit_volx_refused() { # rr_volinit_volx_refused <"" | --force> <state-file stem>
+    local force="$1" b="$RUN/state-$2.before.json" a="$RUN/state-$2.after.json" out rc f0
+    lc_refusal_state "$b" && lc_state_names "$b" volumes VOL-A && lc_state_names "$b" cartridges "$RR_VOLA_BARCODE" || return 1
+    # shellcheck disable=SC2086  # $force is empty or one flag
+    out="$(TCTL volume init VOL-X --device "$TAPE_DEV" $force 2>&1)"; rc=$?
+    [ "$rc" -ne 0 ] || { echo "volume init VOL-X ${force:+$force }unexpectedly succeeded on a cartridge still sealed as VOL-A (violates ADR-0003): $out"; return 1; }
     echo "$out" | grep "ADR-0003" >/dev/null || { echo "refusal did not cite ADR-0003: $out"; return 1; }
+    lc_refusal_state "$a" && lc_state_unchanged "$b" "$a" || return 1
+    f0="$(lc_file0_label)" || { echo "could not read File 0 of the loaded tape after the refusal"; return 1; }
+    [ "$f0" = VOL-A ] || { echo "after the refused init ${force:+$force }the tape's File 0 names \"$f0\", not VOL-A: the tape was touched"; return 1; }
 }
 
 rr_volinit_volx_refused_with_force() {
@@ -2524,11 +2630,8 @@ rr_volinit_volx_refused_with_force() {
         skip "rr.volinit_volx_refused_with_force" "single-cartridge mode: VOL-A's cartridge was already reused by an earlier next_tape in this run"
         return $?
     fi
-    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl volume init VOL-X --device \$TAPE_DEV --force (ADR-0003: force never overrides a sealed tape; expect STILL refused, ADR-0003 cited)"; return 0; }
-    local out rc
-    out="$(TCTL volume init VOL-X --device "$TAPE_DEV" --force 2>&1)"; rc=$?
-    [ "$rc" -ne 0 ] || { echo "volume init VOL-X --force unexpectedly succeeded over a sealed cartridge (violates ADR-0003): $out"; return 1; }
-    echo "$out" | grep "ADR-0003" >/dev/null || { echo "refusal did not cite ADR-0003: $out"; return 1; }
+    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl volume init VOL-X --device \$TAPE_DEV --force (ADR-0003: force never overrides a sealed tape; expect STILL refused, ADR-0003 cited); the catalog read before and after (lc_refusal_state) is the same, and the tape's File 0 still names VOL-A"; return 0; }
+    rr_volinit_volx_refused --force rr.volinit-force
 }
 
 # Now the documented reuse procedure for real: physically erase, THEN
@@ -2926,11 +3029,14 @@ assert isinstance(d, list) and len(d) == 0, d
 # without an escrow recipient (src/cli/key.rs "key rotate refuses: no
 # escrow recipient is registered").
 eo_rotate_before_escrow_refused() {
-    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl key rotate --tenant alice (expect refusal: 'no escrow recipient is registered')"; return 0; }
-    local out rc
+    [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl key rotate --tenant alice (expect refusal: 'no escrow recipient is registered'); the catalog read before and after (lc_refusal_state) is the same, alice's keys as they were"; return 0; }
+    local out rc b="$RUN/state-eo.rotate.before.json" a="$RUN/state-eo.rotate.after.json"
+    lc_refusal_state "$b" && lc_state_names "$b" keys alice || return 1
     out="$(TCTL key rotate --tenant alice 2>&1)"; rc=$?
     [ "$rc" -ne 0 ] || { echo "key rotate unexpectedly succeeded with no escrow recipient: $out"; return 1; }
     echo "$out" | grep -i "no escrow recipient is registered" >/dev/null || { echo "unexpected refusal text: $out"; return 1; }
+    # #616 P-8: refused means not rotated: alice's keys are the ones she had.
+    lc_refusal_state "$a" && lc_state_unchanged "$b" "$a"
 }
 
 eo_escrow()       { TCTL key generate --escrow; }

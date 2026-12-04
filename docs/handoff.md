@@ -292,7 +292,7 @@ Send the coordinator the session's output (step 7's excepted) for the run record
   again before any production contact.
 - **The rehearsal and the writes run on the production host.** Run them only while no
   production tapectl process runs, and keep the rehearsal on EW7VWMVKF6. Nothing enforces
-  that: the scripts' tape lock (`/tmp/tapectl-tape.lock`) is taken by scripts only, and the
+  that: the scripts' tape lock (`/run/tapectl/tape.lock`) is taken by scripts only, and the
   binary's drive lock lives under each catalog's home. Check `tapectl-op drive status` (it
   names a holder's pid) and stop the drive-poll timer, which opens the sg node daily, for the
   duration. The audit and backup timers never open the drive.

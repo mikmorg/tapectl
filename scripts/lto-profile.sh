@@ -38,7 +38,7 @@
 # Devices are DISCOVERED, never hardcoded (issue #67): the drive is given by its
 # /dev/tape/by-id/...-nst name, its sg node comes from sysfs. Nothing else may touch
 # the drive: it refuses while tapectl-drive-poll.timer is active, takes the harness
-# tape lock (/tmp/tapectl-tape.lock, shared with the gate and the suite), and never
+# tape lock (/run/tapectl/tape.lock, shared with the gate and the suite), and never
 # reads TapeAlert page 0x2E (read-to-clear; only tapectl's own sweep reads it).
 # Every log page is read with --maxlen so each read is ONE LOG SENSE (#328).
 #
@@ -101,6 +101,9 @@ USAGE
 }
 
 die() { echo "lto-profile: $*" >&2; exit 2; }
+# The tape lock and its directory (#603): TAPE_LOCK, tape_lock_mkdir, tape_lock_take.
+# shellcheck source=lib/tape-lock.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/tape-lock.sh"
 
 if [ "${1:-}" = "--emit" ]; then
     shift
@@ -171,8 +174,9 @@ if command -v systemctl >/dev/null && systemctl is-active --quiet tapectl-drive-
 fi
 
 # Single-drive rule (#9): one tape user at a time, across processes (shared with the gate and the suite).
-exec 9>/tmp/tapectl-tape.lock
-flock -n 9 || die "another process holds the tape lock (/tmp/tapectl-tape.lock)"
+# /run/tapectl/tape.lock, in the operator's own 0700 directory (#603), made here when it is missing.
+tape_lock_mkdir "$TAPE_LOCK"
+tape_lock_take 9 "$TAPE_LOCK"
 
 # ---------- the drive, through the canonical node (issue #334 idiom) ----------
 TAPE_REAL="$(readlink -f "$TAPE_DEV")"; ST_NODE="$(basename "$TAPE_REAL")"
