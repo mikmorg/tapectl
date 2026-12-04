@@ -1461,15 +1461,28 @@ mod parallel_tests {
     }
 
     /// How a stage that failed ended: its error (the stage set's name made
-    /// generic), whether it panicked, its set's status, the `.age` files
-    /// left in staging with no row, and the set's rows.
+    /// generic), whether it panicked, its set's status and tar's report's
+    /// outcome, the `.age` files left in staging with no row, and the set's
+    /// rows.
     #[derive(Debug)]
     struct Failed {
         error: String,
         panicked: bool,
         status: Option<String>,
+        tar_outcome: Option<String>,
         unrecorded: Vec<String>,
         recorded_rows: i64,
+    }
+
+    /// The outcome tar's report records for stage set `id`.
+    fn tar_outcome(conn: &Connection, id: i64) -> Option<String> {
+        conn.query_row(
+            "SELECT outcome FROM tar_create_reports WHERE stage_set_id = ?1
+             ORDER BY id DESC LIMIT 1",
+            params![id],
+            |r| r.get(0),
+        )
+        .ok()
     }
 
     /// Stage `snap` once more with `arm` run first, serially or on threads,
@@ -1509,6 +1522,7 @@ mod parallel_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
+        let tar_outcome = tar_outcome(conn, id);
         let recorded: Vec<String> = conn
             .prepare("SELECT staging_path FROM stage_slices WHERE stage_set_id = ?1")
             .unwrap()
@@ -1535,6 +1549,7 @@ mod parallel_tests {
             error: error.replace(&format!("_s{id}."), "_s#."),
             panicked,
             status: Some(status),
+            tar_outcome,
             unrecorded,
             recorded_rows: recorded.len() as i64,
         }
@@ -1561,19 +1576,78 @@ mod parallel_tests {
     }
 
     /// A failure at a slice of about ten, serially and on threads: the same
-    /// error, the set not staged, no `.age` and no row left.
+    /// error, the set not staged, tar's report saying failed, no `.age` and
+    /// no row left.
     fn fails_the_same(compression: &'static str, arm: fn(&Path)) -> Failed {
         let (serial, parallel) = failing_stages(compression, arm);
+        same_failure(&serial, &parallel);
+        parallel
+    }
+
+    fn same_failure(serial: &Failed, parallel: &Failed) {
         assert!(!serial.error.is_empty(), "{serial:?}");
         assert!(!serial.error.starts_with("staged as set"), "{serial:?}");
         assert_eq!(serial.error, parallel.error);
-        for f in [&serial, &parallel] {
+        for f in [serial, parallel] {
             assert!(!f.panicked, "{f:?}");
             assert_ne!(f.status.as_deref(), Some("staged"), "{f:?}");
+            assert_eq!(f.tar_outcome.as_deref(), Some("failed"), "{f:?}");
             assert!(f.unrecorded.is_empty(), "{f:?}");
             assert_eq!(f.recorded_rows, 0, "{f:?}");
         }
-        parallel
+    }
+
+    /// A failure met only once tar's stream has ended: the last slice's
+    /// file cannot be written (the unit far under the plaintext budget, so
+    /// its last slice's bytes reach the encryption only as the cutter
+    /// closes it, after tar has exited). tar's report says failed, serially
+    /// and on threads, as for a failure met while the stream is read.
+    #[test]
+    fn a_failure_at_the_last_slice_is_failed_in_tars_report() {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let tmp = TempDir::new().unwrap();
+            let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+            config.defaults.slice_size = S.to_string();
+            tree(&src);
+            let snap = snapshot_create(&conn, "unit1", &config).unwrap();
+            let staged = stage_again(&conn, &paths, &config, snap, false);
+            let whole = (capture(&conn, &paths, staged), tar_outcome(&conn, staged));
+            let mut runs = Vec::new();
+            for serial in [true, false] {
+                faults::set(Faults {
+                    fail_write_at: Some(whole.0.num_slices as u64),
+                    ..Faults::default()
+                });
+                runs.push(fail_once(
+                    &conn,
+                    &paths,
+                    &config,
+                    snap,
+                    &src,
+                    serial,
+                    |_| {},
+                ));
+            }
+            let _ = tx.send((whole, runs));
+        });
+        let ((whole, outcome), runs) = rx
+            .recv_timeout(Duration::from_secs(180))
+            .expect("the failed stages returned within three minutes");
+        // Positive control: staged whole, the report says complete, and
+        // the unit is several slices under one block each.
+        assert_eq!(outcome.as_deref(), Some("complete"));
+        assert!(whole.num_slices >= 6, "{}", whole.num_slices);
+        assert!(whole.stream_bytes < (super::super::files::PLAIN_BUDGET as i64));
+        same_failure(&runs[0], &runs[1]);
+        let last = format!(".{}.tar.age", whole.num_slices);
+        assert!(
+            runs[1].error.contains("cannot write staged slice")
+                && runs[1].error.contains(&last)
+                && runs[1].error.contains("No space left on device"),
+            "{:?}",
+            runs[1]
+        );
     }
 
     #[test]
@@ -1629,6 +1703,12 @@ mod parallel_tests {
             );
             assert!(!f.panicked, "{f:?}");
             assert_ne!(f.status.as_deref(), Some("staged"), "{f:?}");
+            // The same race: tar refused the stream itself (exit 1), or
+            // the reader refused it first.
+            assert!(
+                matches!(f.tar_outcome.as_deref(), Some("failed" | "files_changed")),
+                "{f:?}"
+            );
             assert!(f.unrecorded.is_empty(), "{f:?}");
             assert_eq!(f.recorded_rows, 0, "{f:?}");
         }

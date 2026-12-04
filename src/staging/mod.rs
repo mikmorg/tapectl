@@ -1151,6 +1151,24 @@ fn stage_create_inner(
             );
             return Err(tar_failed(&unit.name, &finish));
         }
+        // #601: the last slices are finished after tar's stream has ended.
+        // tar's report says complete once every slice is staged, and failed
+        // when one failed, as when a slice fails while the stream is read.
+        let failed = |e: TapectlError| {
+            tar_report::record(
+                conn,
+                stage_set_id,
+                &unit.name,
+                snapshot.version,
+                &report(tar_report::OUTCOME_FAILED, Some(&finish)),
+            );
+            e
+        };
+        let made = match cutter.finish() {
+            Ok((made, _)) => made,
+            Err(e) => return Err(failed(slices.earlier_failure().unwrap_or(e))),
+        };
+        let totals = slices.finish().map_err(failed)?;
         tar_report::record(
             conn,
             stage_set_id,
@@ -1158,11 +1176,6 @@ fn stage_create_inner(
             snapshot.version,
             &report(tar_report::OUTCOME_COMPLETE, Some(&finish)),
         );
-        let made = match cutter.finish() {
-            Ok((made, _)) => made,
-            Err(e) => return Err(slices.earlier_failure().unwrap_or(e)),
-        };
-        let totals = slices.finish()?;
         debug_assert_eq!(made, totals.slices);
         Ok((finished, rows, totals))
     })?;
