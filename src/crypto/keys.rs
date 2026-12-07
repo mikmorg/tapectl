@@ -167,7 +167,7 @@ impl AdoptableIdentity {
 ///
 /// Refuses, naming the reason, anything but a single native post-quantum
 /// age identity (`AGE-SECRET-KEY-PQ-1…`): no identity, more than one, an
-/// X25519 identity (a key made before 2.2.0, ADR-0012 item 337), a malformed
+/// X25519 identity (ADR-0012 items 336 and 337), a malformed
 /// identity line, a plugin identity, a public key, an age-encrypted
 /// (passphrase protected) file, or any other non-comment line. Blank lines
 /// and `#` comments (what `age-keygen -o` writes around the key) are allowed
@@ -305,12 +305,11 @@ fn parse_adoptable_identity(bytes: Vec<u8>) -> std::result::Result<AdoptableIden
                 )
             }
             IdentityFault::Refused(n, kind) => format!(
-                "line {n} is an {kind} identity (AGE-SECRET-KEY-1…), a key made before 2.2.0: \
-                 tapectl 2.2.0 adopts only post-quantum (mlkem768x25519) identities, \
-                 AGE-SECRET-KEY-PQ-1…, since everything it writes is sealed to post-quantum \
-                 keys, and a home whose keys were made before 2.2.0 is read, never written \
-                 from. The remedy is a fresh start with a post-quantum key (`age-keygen -pq`, \
-                 age 1.3 or later) (ADR-0012 item 337)"
+                "line {n} is an {kind} identity (AGE-SECRET-KEY-1…): tapectl 2.2.0 adopts \
+                 only post-quantum (mlkem768x25519) identities, AGE-SECRET-KEY-PQ-1…, since \
+                 everything it writes is sealed to post-quantum keys; adopt a post-quantum \
+                 identity in its place (`age-keygen -pq`, age 1.3 or later, makes one) \
+                 (ADR-0012 items 336 and 337)"
             ),
             IdentityFault::Invalid(n, kind) => invalid_identity_line(n, kind),
         })?;
@@ -867,7 +866,7 @@ mod tests {
             ),
             (
                 format!("{x_secret}\n").into_bytes(),
-                "line 1 is an X25519 identity (AGE-SECRET-KEY-1…), a key made before 2.2.0",
+                "line 1 is an X25519 identity (AGE-SECRET-KEY-1…): tapectl 2.2.0 adopts only",
             ),
             (
                 format!("# ok\nhello\n{}\n", a.secret_key).into_bytes(),
@@ -924,8 +923,8 @@ mod tests {
         )
     }
 
-    /// Item 337: an X25519 identity is refused for adoption by name, with the
-    /// fresh start, alone or after a post-quantum line; the post-quantum
+    /// Item 337: an X25519 identity is refused for adoption by name, with a
+    /// post-quantum identity as the remedy, alone or after a post-quantum line; the post-quantum
     /// line alone is adopted (the control).
     #[test]
     fn adoption_refuses_an_x25519_identity_by_name_alone_or_after_a_post_quantum_one() {
@@ -945,8 +944,12 @@ mod tests {
                 "{msg}"
             );
             assert!(msg.contains(want), "want {want:?} in: {msg}");
-            for words in ["made before 2.2.0", "fresh start", "ADR-0012 item 337"] {
+            for words in ["age-keygen -pq", "ADR-0012 items 336 and 337"] {
                 assert!(msg.contains(words), "want {words:?} in: {msg}");
+            }
+            // Anyone can make an X25519 key today: not "made before 2.2.0".
+            for words in ["made before 2.2.0", "fresh start"] {
+                assert!(!msg.contains(words), "not {words:?} in: {msg}");
             }
             assert!(
                 !msg.contains(&secret) && !msg.contains(&pq_secret),

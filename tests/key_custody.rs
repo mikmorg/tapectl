@@ -225,8 +225,9 @@ fn import_refuses_a_key_that_is_not_an_age_recipient_by_name() {
         "nothing was stored: {json}"
     );
 
-    // Item 337: an X25519 public key is refused as one, by name, with the
-    // fresh start, and nothing is stored.
+    // Items 336 and 337: an X25519 public key is refused as one, by name,
+    // with a post-quantum key as the remedy (not the fresh start: anyone can
+    // make an X25519 key today), and nothing is stored.
     #[allow(deprecated)] // an X25519 key on purpose, to be refused
     let x25519 = age::x25519::Identity::generate().to_public().to_string();
     let path = h.join("x25519.pub");
@@ -244,7 +245,10 @@ fn import_refuses_a_key_that_is_not_an_age_recipient_by_name() {
         ],
     );
     assert!(
-        err.contains("is an X25519 recipient") && err.contains("ADR-0012 item 337"),
+        err.contains("is an X25519 recipient")
+            && err.contains("age-keygen -pq")
+            && err.contains("ADR-0012 items 336 and 337")
+            && !err.contains("made before 2.2.0"),
         "{err}"
     );
     let json: serde_json::Value = serde_json::from_str(&stdout(&ok(

@@ -419,17 +419,28 @@ pub enum TapectlError {
     Encryption(String),
 
     /// An X25519 recipient offered for a write (ADR-0012 items 336 and 337):
-    /// 2.2.0 writes only to post-quantum recipients, and a home whose keys
-    /// predate it is read, never written from. `shown` is the key shortened
-    /// (`crypto::recipient::shorten`), never whole.
+    /// 2.2.0 writes only to post-quantum recipients. `shown` is the key
+    /// shortened (`crypto::recipient::shorten`), never whole. `home`: the key
+    /// is one the home's own catalog holds, made before 2.2.0, and the remedy
+    /// is the fresh start; otherwise it was offered (`key import`, a value
+    /// given) and the remedy is a post-quantum key in its place.
+    #[error("{}", x25519_refusal(what, shown, *home))]
+    X25519Recipient {
+        what: String,
+        shown: String,
+        home: bool,
+    },
+
+    /// One file of a write would be sealed to more recipients than the
+    /// header ceiling holds (`crypto::recipient::MAX_RECIPIENTS`, item 336).
     #[error(
-        "{what} is an X25519 recipient ({shown}), a key made before 2.2.0: tapectl 2.2.0 \
-         writes only to post-quantum (mlkem768x25519) recipients, age1pq1…, and a home whose \
-         keys were made before 2.2.0 is read, never written from. The remedy is a fresh start: \
-         a new 2.2.0 home, whose tenant, operator and escrow keys are post-quantum \
-         (ADR-0012 item 337)"
+        "one file of this write would be sealed to {count} recipients, more than the {limit} \
+         whose age header fits in the {} bytes `catalog rebuild` reads to attest a slice \
+         (ADR-0012 item 336): deactivate the keys no longer needed (`tapectl key list` shows \
+         them; `tapectl key rotate` leaves a tenant one)",
+        crate::crypto::MAX_AGE_HEADER_BYTES
     )]
-    X25519Recipient { what: String, shown: String },
+    TooManyRecipients { count: usize, limit: usize },
 
     /// A text offered as a recipient that is not one tapectl writes to and
     /// not an X25519 key either. `shown` is shortened, never whole, and never
@@ -1229,6 +1240,28 @@ pub fn unfinished_after_seal(
         "warning: volume \"{volume}\" is sealed and confirmed and counts as a copy, but {step} \
          did not finish: {err}. The tape needs nothing. {finish}"
     )
+}
+
+/// [`TapectlError::X25519Recipient`]'s text: the fresh start for a key of the
+/// home (made before 2.2.0, item 337), a post-quantum key in its place for one
+/// offered (anyone can make an X25519 key today).
+fn x25519_refusal(what: &str, shown: &str, home: bool) -> String {
+    if home {
+        format!(
+            "{what} is an X25519 recipient ({shown}), a key made before 2.2.0: tapectl 2.2.0 \
+             writes only to post-quantum (mlkem768x25519) recipients, age1pq1…, and a home \
+             whose keys were made before 2.2.0 is read, never written from. The remedy is a \
+             fresh start: a new 2.2.0 home, whose tenant, operator and escrow keys are \
+             post-quantum (ADR-0012 item 337)"
+        )
+    } else {
+        format!(
+            "{what} is an X25519 recipient ({shown}): tapectl 2.2.0 writes only to \
+             post-quantum (mlkem768x25519) recipients, age1pq1…; give a post-quantum public \
+             key in its place (`age-keygen -pq`, age 1.3 or later, makes one) \
+             (ADR-0012 items 336 and 337)"
+        )
+    }
 }
 
 #[cfg(test)]

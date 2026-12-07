@@ -559,10 +559,17 @@ const TAPE_BLOCK_BYTES: u64 = 512 * 1024;
 /// age's STREAM format: 64 KiB of plaintext per chunk, plus a 16-byte tag.
 const AGE_CHUNK_BYTES: u64 = 64 * 1024;
 const AGE_TAG_BYTES: u64 = 16;
-/// The age header: a version line, one stanza per recipient (tenant keys,
-/// operator, escrow: about 200 bytes each) and the MAC, and the 16-byte
-/// payload nonce. 4 KiB is room for a score of recipients.
-const AGE_HEADER_ALLOWANCE_BYTES: u64 = 4096;
+/// The age header and its 16-byte payload nonce, at their largest
+/// (ADR-0012 item 336, step 2b): [`crate::crypto::MAX_AGE_HEADER_BYTES`],
+/// 64 KiB. A post-quantum header is the version line and the MAC line (70
+/// bytes), one 1,557-byte `mlkem768x25519` stanza per recipient (tenant
+/// keys, operator, escrow), and a grease stanza of up to 190 bytes, all
+/// measured or read from age-core in step 2b (`crypto::recipient`). Every
+/// write refuses more than `crypto::recipient::MAX_RECIPIENTS` (41)
+/// recipients, so no header and nonce exceed this, and the cap's judgment
+/// never underestimates a slice. (It was 4 KiB, room for two post-quantum
+/// recipients, which a home's usual five outgrew.)
+const AGE_HEADER_ALLOWANCE_BYTES: u64 = crate::crypto::MAX_AGE_HEADER_BYTES;
 
 /// What one slice of `slice_size` bytes takes on the tape once age has
 /// encrypted it and the writer has padded it to whole blocks.

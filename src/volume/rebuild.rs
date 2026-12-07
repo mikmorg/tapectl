@@ -1417,10 +1417,15 @@ fn span_to_do(
     }
 }
 
-/// How much of a slice to read for attestation. An age header is a few
-/// hundred bytes per recipient plus a MAC line; one tape block (512 KiB) is
-/// far more than enough, and `MemStore` pads to its block size anyway.
-const ATTEST_HEAD_BYTES: u64 = 64 * 1024;
+/// How much of a slice to read for attestation:
+/// [`crate::crypto::MAX_AGE_HEADER_BYTES`], 64 KiB, the most any header
+/// tapectl writes takes with its nonce (ADR-0012 item 336, step 2b). A
+/// post-quantum header is 70 bytes of version and MAC lines, 1,557 bytes per
+/// `mlkem768x25519` stanza and a grease stanza of up to 190; every write
+/// refuses more than `crypto::recipient::MAX_RECIPIENTS` (41) recipients,
+/// so `age::Decryptor::new` always finds the whole header in what is read.
+/// Less than one tape block (512 KiB); `MemStore` pads to its block anyway.
+const ATTEST_HEAD_BYTES: u64 = crate::crypto::MAX_AGE_HEADER_BYTES;
 
 /// Attest escrow coverage by demonstration (#137, CTO grilling Q2/Q10).
 ///

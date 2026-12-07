@@ -2342,7 +2342,7 @@ pub(crate) fn staging_free_bytes(dir: &Path) -> std::result::Result<u64, nix::Er
 /// once constructed, so returning it by value is safe.
 ///
 /// Post-quantum only (ADR-0012 items 336 and 337): each key is parsed by
-/// `crypto::recipient::parse_write_recipient`, which refuses an X25519
+/// `crypto::recipient::parse_home_recipient`, which refuses an X25519
 /// recipient by name (`TapectlError::X25519Recipient`) and anything else that
 /// is not an `age1pq1…` key (`TapectlError::NotARecipient`). A command runs the
 /// same parse earlier, over its whole recipient set, through
@@ -2350,8 +2350,15 @@ pub(crate) fn staging_free_bytes(dir: &Path) -> std::result::Result<u64, nix::Er
 pub(crate) fn build_encryptor(pubkey_strings: &[String]) -> Result<age::Encryptor> {
     let recipients: Vec<age::pq::Recipient> = pubkey_strings
         .iter()
-        .map(|k| crate::crypto::recipient::parse_write_recipient(k, "a key of this home"))
+        .map(|k| crate::crypto::recipient::parse_home_recipient(k, "a key of this home"))
         .collect::<Result<Vec<_>>>()?;
+    // The header ceiling, here too: the pre-flight's count, at the last door.
+    if recipients.len() > crate::crypto::recipient::MAX_RECIPIENTS {
+        return Err(TapectlError::TooManyRecipients {
+            count: recipients.len(),
+            limit: crate::crypto::recipient::MAX_RECIPIENTS,
+        });
+    }
 
     let recipient_refs: Vec<Box<dyn age::Recipient + Send>> = recipients
         .into_iter()
