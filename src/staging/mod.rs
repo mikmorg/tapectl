@@ -1234,14 +1234,13 @@ fn stage_create_inner(
     // every path but the unit's dotfile (#562; issue #32/H6's commitment
     // point): the size equals the snapshot's, so a difference is content
     // drift at a constant size — bitrot, not an edit. A hash not yet
-    // recorded is filled in.
+    // recorded is filled in at step 7, from the file table.
     let baselines = plan.baselines();
-    let mut checksums: Vec<(String, String)> = Vec::with_capacity(stream_sha.len());
     for row in &rows {
         let Some(sha) = row.sha256 else { continue };
-        let hex = crate::db::files::sha256_to_hex(&sha);
         if !crate::unit::dotfile::is_unit_dotfile(&row.path) {
             if let Some(baseline) = baselines.get(row.path.as_str()) {
+                let hex = crate::db::files::sha256_to_hex(&sha);
                 if *baseline != hex {
                     return Err(TapectlError::Other(format!(
                         "BITROT suspected: {} — sha256 differs at an unchanged size ({} \
@@ -1253,7 +1252,6 @@ fn stage_create_inner(
                 }
             }
         }
-        checksums.push((row.path.clone(), hex));
     }
     busy::retry(BusyPolicy::DEFAULT, "the source check", || {
         Ok(conn.execute(
@@ -1265,7 +1263,7 @@ fn stage_create_inner(
 
     // Step 7: one transaction at the end (issue #54), holding the stage set's
     // figures, the file table's rows and the id map's (ADR-0012 items 265,
-    // 272, 277).
+    // 272, 277), and the version's sha256 baselines set from that table.
     //
     // Deliberately NOT wrapping the whole of `stage_create`: a DEFERRED
     // transaction takes SQLite's single write lock at its first write and
@@ -1316,15 +1314,15 @@ fn stage_create_inner(
             )?;
         }
 
-        // Backfill sha256 into files — establishes the baseline ONLY where
-        // one doesn't already exist (issue #32/H6): `backfill_checksums`'s
-        // own `sha256 IS NULL` guard on its UPDATE.
-        if !checksums.is_empty() {
-            backfill_checksums(&tx, snapshot_id, &checksums)?;
-        }
-
         crate::db::stage_files::insert(&tx, stage_set_id, rows.iter().cloned().map(Ok))?;
         crate::db::stage_ids::insert(&tx, stage_set_id, &finished.ids)?;
+
+        // The version's sha256 baselines, from the file table just written
+        // — ONLY where one doesn't already exist (issue #32/H6):
+        // `backfill_checksums`' own `sha256 IS NULL` guard. The table holds
+        // exactly `rows`, so its hashed rows are the stream's hashes step 6
+        // checked, the unit dotfile's included.
+        backfill_checksums(&tx, stage_set_id)?;
 
         tx.commit()?;
         Ok(())
@@ -2727,31 +2725,28 @@ fn render_phase_timings(timings: &[progress::PhaseTiming]) -> String {
     out
 }
 
-/// Establish the sha256 baseline for every `(path, hash)` pair — but ONLY
-/// where `files` doesn't already have one (issue #32/H6).
+/// Establish the sha256 baseline of every file of `stage_set_id`'s version
+/// from its file table — but ONLY where the version doesn't already have
+/// one (issue #32/H6). The table must already be written.
 ///
 /// The `sha256 IS NULL` guard on the UPDATE is the actual enforcement:
 /// it makes this function safe to call on every `stage_create` (including
-/// a re-stage of an already-baselined snapshot) regardless of what
-/// `checksums` contains, rather than relying on the caller to have
-/// filtered it first. `validate_source` already refuses to stage (BITROT)
-/// before this point if a hash disagrees with an existing baseline, so in
-/// practice every row here either has no baseline yet (this call
-/// establishes it) or already matches (a no-op rewrite of the identical
-/// value) — but the guard holds even if that invariant is ever violated by
-/// a future caller.
+/// a re-stage of an already-baselined snapshot) regardless of what the
+/// stream hashed, rather than relying on the caller to have filtered it
+/// first. `stage_create` already refuses to stage (BITROT) before this
+/// point if a hash disagrees with an existing baseline, so in practice
+/// every row here either has no baseline yet (this call establishes it) or
+/// already matches (left as it is) — but the guard holds even if that
+/// invariant is ever violated by a future caller.
 ///
-/// Issue #372: each UPDATE is one lookup in `paths`' UNIQUE(unit_id, path)
-/// index and one in `file_versions`' primary key (`db::files::BACKFILL_SQL`,
-/// pinned by `backfill_checksums_searches_the_indexes`), so finalization is
-/// linear in the file count. A sha256 lives on the membership row, never on
-/// the path, so a backfill never touches the search index.
-fn backfill_checksums(
-    conn: &Connection,
-    snapshot_id: i64,
-    checksums: &[(String, String)],
-) -> Result<()> {
-    crate::db::files::backfill_sha256(conn, snapshot_id, checksums)
+/// One statement (`db::files::BACKFILL_FROM_FILE_TABLE_SQL`, 2.1.1), of
+/// index searches only (issue #372; pinned by
+/// `backfill_checksums_searches_the_indexes`), so finalization is linear in
+/// the file count and costs one statement, not one per file. A sha256 lives
+/// on the membership row, never on the path, so a backfill never touches
+/// the search index.
+fn backfill_checksums(conn: &Connection, stage_set_id: i64) -> Result<usize> {
+    crate::db::files::backfill_sha256_from_file_table(conn, stage_set_id)
 }
 
 fn generate_stage_report(
@@ -6620,119 +6615,187 @@ mod tests {
             .unwrap()
     }
 
-    /// The pin: each backfill UPDATE finds its row by the version's primary
-    /// key, after one lookup of the path in `paths`' UNIQUE(unit_id, path)
-    /// index. In 1.x a second UPDATE, into the per-version manifest, searched
-    /// by the version alone and scanned the whole manifest per file.
+    /// A stage set of `snapshot_id` whose file table is `members`, in stream
+    /// order, written by the production writer (`db::stage_files::insert`):
+    /// a path with its sha256 (hex) is a regular file, one with `None` a
+    /// directory. A path may appear twice. Returns the stage set's id.
+    pub(super) fn stage_set_with_file_table(
+        conn: &Connection,
+        snapshot_id: i64,
+        members: &[(&str, Option<&str>)],
+    ) -> i64 {
+        use crate::volume::filetable::{Kind, Row};
+        conn.execute(
+            "INSERT INTO stage_sets (snapshot_id, slice_size) VALUES (?1, 1)",
+            params![snapshot_id],
+        )
+        .unwrap();
+        let stage_set_id = conn.last_insert_rowid();
+        let rows = members.iter().enumerate().map(|(i, (path, hex))| {
+            let i = i as u64;
+            Ok(Row {
+                kind: if hex.is_some() {
+                    Kind::File
+                } else {
+                    Kind::Folder
+                },
+                slice: 1,
+                start: i * 1024,
+                end: (i + 1) * 1024,
+                size: 0,
+                sha256: hex.map(|h| crate::db::files::sha256_from_hex(h).unwrap()),
+                path: path.to_string(),
+                link: None,
+            })
+        });
+        crate::db::stage_files::insert(conn, stage_set_id, rows).unwrap();
+        stage_set_id
+    }
+
+    /// Two versions of one unit with `files` files each (no baseline yet)
+    /// and a staging of each whose file table hashes every file: stage set
+    /// 1 of snapshot 1, stage set 2 of snapshot 2.
+    fn two_stagings(files: i64) -> Connection {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO tenants (id, name, is_operator, status) VALUES (1, 't', 1, 'active');
+             INSERT INTO units (id, uuid, name, tenant_id) VALUES (1, 'u', 'u', 1);
+             INSERT INTO snapshots (id, unit_id, version, source_path) VALUES (1, 1, 1, '/s');
+             INSERT INTO snapshots (id, unit_id, version, source_path) VALUES (2, 1, 2, '/s');",
+        )
+        .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let paths: Vec<String> = (0..files).map(|f| format!("d{}/f{f:06}", f % 17)).collect();
+        let hashes: Vec<String> = (0..files).map(|f| format!("{f:064x}")).collect();
+        for sid in [1i64, 2] {
+            for path in &paths {
+                crate::db::files::fixture::insert(&tx, sid, path, 1, "regular", None);
+            }
+            let members: Vec<(&str, Option<&str>)> = paths
+                .iter()
+                .zip(&hashes)
+                .map(|(p, h)| (p.as_str(), Some(h.as_str())))
+                .collect();
+            assert_eq!(stage_set_with_file_table(&tx, sid, &members), sid);
+        }
+        tx.commit().unwrap();
+        conn
+    }
+
+    /// The pin: the backfill walks the staging's own rows by their primary
+    /// key, finds each path's first hashed row in `idx_stage_files_path`, and
+    /// its version row by `file_versions`' primary key; the version is read
+    /// once. Held with no planner statistics and with them (`ANALYZE`, as
+    /// `PRAGMA optimize` leaves a production catalog). In 1.x a second
+    /// UPDATE scanned the whole per-version manifest per file; unnamed, the
+    /// first-row search here walks the whole staging per row.
     #[test]
     fn backfill_checksums_searches_the_indexes() {
+        let expected = vec![
+            "SEARCH f USING PRIMARY KEY (stage_set_id=?)",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH g USING INDEX idx_stage_files_path (stage_set_id=? AND path_id=?)",
+            "SEARCH file_versions USING PRIMARY KEY (snapshot_id=? AND path_id=?)",
+            "SCALAR SUBQUERY 2",
+            "SEARCH stage_sets USING INTEGER PRIMARY KEY (rowid=?)",
+        ];
         let conn = crate::db::open_memory().unwrap();
-        let plan = query_plan(&conn, crate::db::files::BACKFILL_SQL);
-        assert_eq!(
-            plan,
-            vec![
-                "SEARCH file_versions USING PRIMARY KEY (snapshot_id=? AND path_id=?)",
-                "SCALAR SUBQUERY 1",
-                "SEARCH paths USING COVERING INDEX sqlite_autoindex_paths_1 (unit_id=? AND path=?)",
-            ],
-            "the backfill must be indexed lookups only"
-        );
+        let plan = query_plan(&conn, crate::db::files::BACKFILL_FROM_FILE_TABLE_SQL);
+        assert_eq!(plan, expected, "the backfill must be index searches only");
+
+        let conn = two_stagings(300);
+        conn.execute_batch("ANALYZE").unwrap();
+        let plan = query_plan(&conn, crate::db::files::BACKFILL_FROM_FILE_TABLE_SQL);
+        assert_eq!(plan, expected, "and so with the planner's statistics");
     }
 
     /// Timing-independent linearity: the backfill never takes a full-scan
     /// step, and the virtual-machine steps it spends per file do not grow
-    /// with the snapshot's size. A per-file scan (1.x's manifest shape) makes
-    /// the per-file cost proportional to the file count.
+    /// with the staging's size, beside a second version and staging of the
+    /// same size it must not touch.
     #[test]
     fn backfill_checksums_costs_the_same_per_file_at_any_snapshot_size() {
-        fn steps_per_file(files: i64) -> (f64, i32) {
-            let conn = crate::db::open_memory().unwrap();
-            conn.execute_batch(
-                "INSERT INTO tenants (id, name, is_operator, status) VALUES (1, 't', 1, 'active');
-                 INSERT INTO units (id, uuid, name, tenant_id) VALUES (1, 'u', 'u', 1);
-                 INSERT INTO snapshots (id, unit_id, version, source_path) VALUES (1, 1, 1, '/s');
-                 INSERT INTO snapshots (id, unit_id, version, source_path) VALUES (2, 1, 2, '/s');",
-            )
-            .unwrap();
-            let tx = conn.unchecked_transaction().unwrap();
-            let mut checksums = Vec::new();
-            for sid in [1i64, 2] {
-                for f in 0..files {
-                    let path = format!("d{}/f{f:06}", f % 17);
-                    crate::db::files::fixture::insert(&tx, sid, &path, 1, "regular", None);
-                    if sid == 2 {
-                        checksums.push((path, format!("{f:064x}")));
-                    }
-                }
-            }
-            tx.commit().unwrap();
-
-            let mut stmt = conn.prepare(crate::db::files::BACKFILL_SQL).unwrap();
-            for (path, hash) in &checksums {
-                let hash = crate::db::files::sha256_from_hex(hash).unwrap();
-                stmt.execute(params![hash.as_slice(), 2i64, 1i64, path])
-                    .unwrap();
-            }
+        fn steps_per_file(sql: &str, files: i64) -> (f64, i32) {
+            let conn = two_stagings(files);
+            let mut stmt = conn.prepare(sql).unwrap();
+            let set = stmt.execute(params![2i64]).unwrap();
             let vm = stmt.get_status(rusqlite::StatementStatus::VmStep);
             let fullscan = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
-            let done: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM file_versions WHERE snapshot_id = 2 AND sha256 IS NOT NULL",
-                    [],
+            let done = |sid: i64| -> i64 {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM file_versions WHERE snapshot_id = ?1 AND sha256 IS NOT NULL",
+                    params![sid],
                     |r| r.get(0),
                 )
-                .unwrap();
-            assert_eq!(done, files, "positive control: every file was baselined");
+                .unwrap()
+            };
+            assert_eq!(
+                (set as i64, done(2), done(1)),
+                (files, files, 0),
+                "positive control: every file of the staged version was baselined, and only those"
+            );
             (vm as f64 / files as f64, fullscan)
         }
 
-        let (small, small_scan) = steps_per_file(500);
-        let (large, large_scan) = steps_per_file(4_000);
+        let sql = crate::db::files::BACKFILL_FROM_FILE_TABLE_SQL;
+        let (small, small_scan) = steps_per_file(sql, 500);
+        let (large, large_scan) = steps_per_file(sql, 4_000);
         assert_eq!((small_scan, large_scan), (0, 0), "no full-scan step, ever");
         assert!(
             large <= small * 1.25,
-            "per-file cost grew with the snapshot: {small:.1} steps/file at 500 files, \
+            "per-file cost grew with the staging: {small:.1} steps/file at 500 files, \
              {large:.1} at 4000"
         );
 
-        // Positive control: the same measurement on an UPDATE that finds its
-        // row by the version alone and scans the version's files for the
-        // path (the shape of the per-version list this replaced, searched
-        // by its version only) sees the per-file cost grow with the list.
-        fn old_steps_per_file(files: i64) -> f64 {
-            let conn = crate::db::open_memory().unwrap();
-            conn.execute_batch(
-                "CREATE TABLE version_list (snapshot_id INTEGER NOT NULL, path TEXT NOT NULL,
-                                            sha256 TEXT);
-                 CREATE INDEX version_list_snapshot ON version_list(snapshot_id);",
-            )
-            .unwrap();
-            let tx = conn.unchecked_transaction().unwrap();
-            for f in 0..files {
-                tx.execute(
-                    "INSERT INTO version_list (snapshot_id, path) VALUES (1, ?1)",
-                    params![format!("f{f:06}")],
-                )
-                .unwrap();
-            }
-            tx.commit().unwrap();
-            let mut stmt = conn
-                .prepare(
-                    "UPDATE version_list SET sha256 = ?1
-                     WHERE snapshot_id = ?2 AND path = ?3 AND sha256 IS NULL",
-                )
-                .unwrap();
-            for f in 0..files {
-                stmt.execute(params!["h", 1i64, format!("f{f:06}")])
-                    .unwrap();
-            }
-            stmt.get_status(rusqlite::StatementStatus::VmStep) as f64 / files as f64
-        }
-        let (old_small, old_large) = (old_steps_per_file(500), old_steps_per_file(4_000));
+        // Positive control: the same measurement on the same statement with
+        // the first-row search left to the planner, which walks the whole
+        // staging by its primary key for every row, sees the per-file cost
+        // grow with the staging.
+        let unnamed = sql.replace(" INDEXED BY idx_stage_files_path", "");
+        assert_ne!(unnamed, sql, "fixture: the index is named in the statement");
+        let (old_small, _) = steps_per_file(&unnamed, 500);
+        let (old_large, _) = steps_per_file(&unnamed, 4_000);
         assert!(
             old_large > old_small * 4.0,
-            "the measurement must see a per-file scan: {old_small:.1} vs {old_large:.1}"
+            "the measurement must see a per-file walk: {old_small:.1} vs {old_large:.1}"
         );
+    }
+
+    /// `stage_files` holds no uniqueness on a path: a path the stream holds
+    /// twice takes the hash of its first HASHED row (the lowest `seq` with
+    /// a hash), as the per-row loop's `sha256 IS NULL` guard let the first
+    /// write win. The first hash is the larger, so neither MIN(sha256) nor
+    /// a last-write-wins update passes; a row with no hash before them
+    /// (the same path as a directory) does not hide it. A path with none
+    /// recorded gets none, and another version of the unit is not touched.
+    #[test]
+    fn backfill_checksums_takes_a_repeated_path_s_first_hash() {
+        let conn = two_stagings(0);
+        for sid in [1i64, 2] {
+            for path in ["dup.txt", "once.txt", "dir"] {
+                crate::db::files::fixture::insert(&conn, sid, path, 1, "regular", None);
+            }
+        }
+        let (first, second, once) = ("ff".repeat(32), "01".repeat(32), "0c".repeat(32));
+        let set = stage_set_with_file_table(
+            &conn,
+            2,
+            &[
+                ("dup.txt", None),
+                ("dup.txt", Some(&first)),
+                ("once.txt", Some(&once)),
+                ("dup.txt", Some(&second)),
+                ("dir", None),
+            ],
+        );
+        assert_eq!(backfill_checksums(&conn, set).unwrap(), 2);
+        let sha = |sid, path| crate::db::files::fixture::sha256(&conn, sid, path);
+        assert_eq!(sha(2, "dup.txt"), Some(first));
+        assert_eq!(sha(2, "once.txt"), Some(once));
+        assert_eq!(sha(2, "dir"), None);
+        for path in ["dup.txt", "once.txt", "dir"] {
+            assert_eq!(sha(1, path), None, "{path}: another version");
+        }
     }
 
     // --- 2.1.1 (the chain's P-7 leg): the baseline backfill, end to end ---

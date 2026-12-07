@@ -282,28 +282,43 @@ pub fn insert_version(
     Ok(written)
 }
 
-/// Record `hex` as `path`'s sha256 in `snapshot_id`, unless it already has
-/// one (the first staging establishes the baseline; issue #32/H6). Keyed by
-/// the path's id under the version's unit, so it is one lookup in `paths`'
-/// UNIQUE index and one in `file_versions`' primary key.
-pub const BACKFILL_SQL: &str = "UPDATE file_versions SET sha256 = ?1
-     WHERE snapshot_id = ?2
-       AND path_id = (SELECT id FROM paths WHERE unit_id = ?3 AND path = ?4)
-       AND sha256 IS NULL";
+/// Fill in the sha256 of every file of a staging's version that has none
+/// (the first staging establishes the baseline; issue #32/H6), from the
+/// staging's file table, in one statement (2.1.1: one UPDATE per hashed
+/// member had made `stage create` two statements per file, #416 item 11's
+/// budget is one).
+///
+/// - Only a `file_versions` row of the staging's own version
+///   (`stage_sets.snapshot_id`) whose `sha256 IS NULL` is set: a baseline
+///   already recorded is never overwritten, whatever the stream says.
+/// - The source is every `stage_files` row of the staging that carries a
+///   hash (`f` and `h`), matched by `path_id`: both tables intern their paths
+///   under the version's unit, so a path is the same id in each.
+/// - A path the stream holds twice takes the hash of its FIRST hashed row
+///   (the lowest `seq`), as the per-row loop did, whose `sha256 IS NULL`
+///   guard let the first write win.
+///
+/// Indexed throughout (pinned by `backfill_checksums_searches_the_indexes`):
+/// the staging's rows by their primary key, each one's first hashed row by
+/// `idx_stage_files_path` (named, so that no planner statistics turn the
+/// search into a walk of the whole staging per row), and its version row
+/// by `file_versions`' primary key.
+pub const BACKFILL_FROM_FILE_TABLE_SQL: &str = "UPDATE file_versions SET sha256 = f.sha256
+       FROM stage_files f
+      WHERE f.stage_set_id = ?1
+        AND f.sha256 IS NOT NULL
+        AND f.seq = (SELECT MIN(g.seq) FROM stage_files g INDEXED BY idx_stage_files_path
+                      WHERE g.stage_set_id = ?1 AND g.path_id = f.path_id
+                        AND g.sha256 IS NOT NULL)
+        AND file_versions.snapshot_id = (SELECT snapshot_id FROM stage_sets WHERE id = ?1)
+        AND file_versions.path_id = f.path_id
+        AND file_versions.sha256 IS NULL";
 
-/// [`BACKFILL_SQL`] for every `(path, hex)` of one version.
-pub fn backfill_sha256(
-    conn: &Connection,
-    snapshot_id: i64,
-    checksums: &[(String, String)],
-) -> Result<()> {
-    let unit_id = unit_of(conn, snapshot_id)?;
-    let mut update = conn.prepare(BACKFILL_SQL)?;
-    for (path, hex) in checksums {
-        let hash = sha256_from_hex(hex)?;
-        update.execute(params![hash.as_slice(), snapshot_id, unit_id, path])?;
-    }
-    Ok(())
+/// [`BACKFILL_FROM_FILE_TABLE_SQL`] for `stage_set_id`, whose file table
+/// must already be written (`db::stage_files::insert`). Returns the rows
+/// whose baseline it established.
+pub fn backfill_sha256_from_file_table(conn: &Connection, stage_set_id: i64) -> Result<usize> {
+    Ok(conn.execute(BACKFILL_FROM_FILE_TABLE_SQL, params![stage_set_id])?)
 }
 
 /// Remove `snapshot_id`'s file list. Its paths stay interned: a path row is

@@ -263,8 +263,7 @@ pub(crate) struct Hashed {
 }
 
 impl Hashed {
-    /// `(relative_path, sha256_hex)` for every hashed file, for
-    /// `staging::backfill_checksums`.
+    /// `(relative_path, sha256_hex)` for every hashed file.
     pub(crate) fn checksums(&self) -> Vec<(String, String)> {
         self.files
             .iter()
@@ -459,9 +458,10 @@ pub(crate) fn recheck(base: &Path, hashed: &Hashed) -> Result<()> {
 ///     scope, not bitrot — see `check_source_size`)
 ///   - a manifest file absent from disk -> MISSING
 ///
-/// Returns every regular file's `(relative_path, sha256_hex)`;
-/// `backfill_checksums`'s own `sha256 IS NULL` guard is what prevents
-/// overwriting an existing baseline.
+/// Returns every regular file's `(relative_path, sha256_hex)`. It records
+/// nothing: `stage_create` establishes a missing baseline from its file
+/// table (`staging::backfill_checksums`, whose own `sha256 IS NULL` guard is
+/// what prevents overwriting an existing baseline).
 pub fn validate_source(
     conn: &Connection,
     snapshot_id: i64,
@@ -763,9 +763,11 @@ mod tests {
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
 
-        // Simulate stage_create's backfill step and confirm it actually
-        // lands — there is nothing to protect yet, so this must write.
-        crate::staging::backfill_checksums(&conn, sid, &checksums).unwrap();
+        // stage_create's backfill step, over a file table of this hash:
+        // there is nothing to protect yet, so this must write.
+        let set =
+            crate::staging::tests::stage_set_with_file_table(&conn, sid, &[(path, Some(hex))]);
+        crate::staging::backfill_checksums(&conn, set).unwrap();
         let stored: Option<String> = crate::db::files::fixture::sha256(&conn, sid, "a.txt");
         assert_eq!(stored.as_deref(), Some(hex.as_str()));
     }
@@ -782,7 +784,10 @@ mod tests {
             .checksums;
         assert_eq!(checksums[0].1, baseline);
 
-        crate::staging::backfill_checksums(&conn, sid, &checksums).unwrap();
+        let (path, hex) = &checksums[0];
+        let set =
+            crate::staging::tests::stage_set_with_file_table(&conn, sid, &[(path, Some(hex))]);
+        crate::staging::backfill_checksums(&conn, set).unwrap();
         let stored: Option<String> = crate::db::files::fixture::sha256(&conn, sid, "a.txt");
         assert_eq!(stored.as_deref(), Some(baseline));
     }
@@ -902,8 +907,13 @@ mod tests {
         let original = "0a".repeat(32);
         let (conn, sid) = setup_conn_with_snapshot(&[("a.txt", 5, Some(original.as_str()))]);
 
-        crate::staging::backfill_checksums(&conn, sid, &[("a.txt".to_string(), "0b".repeat(32))])
-            .unwrap();
+        let other = "0b".repeat(32);
+        let set = crate::staging::tests::stage_set_with_file_table(
+            &conn,
+            sid,
+            &[("a.txt", Some(&other))],
+        );
+        crate::staging::backfill_checksums(&conn, set).unwrap();
 
         let stored: Option<String> = crate::db::files::fixture::sha256(&conn, sid, "a.txt");
         assert_eq!(
@@ -917,8 +927,12 @@ mod tests {
     fn backfill_checksums_establishes_a_baseline_when_absent() {
         let (conn, sid) = setup_conn_with_snapshot(&[("a.txt", 5, None)]);
         let fresh = "0c".repeat(32);
-        crate::staging::backfill_checksums(&conn, sid, &[("a.txt".to_string(), fresh.clone())])
-            .unwrap();
+        let set = crate::staging::tests::stage_set_with_file_table(
+            &conn,
+            sid,
+            &[("a.txt", Some(&fresh))],
+        );
+        crate::staging::backfill_checksums(&conn, set).unwrap();
 
         let stored: Option<String> = crate::db::files::fixture::sha256(&conn, sid, "a.txt");
         assert_eq!(stored, Some(fresh));
