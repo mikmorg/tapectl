@@ -363,6 +363,7 @@ mod tests {
             "the 41",
             "65536 bytes",
             "ADR-0012 item 336",
+            "key rotate --tenant NAME",
         ] {
             assert!(msg.contains(want), "want {want:?} in {msg}");
         }

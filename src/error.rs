@@ -436,8 +436,9 @@ pub enum TapectlError {
     #[error(
         "one file of this write would be sealed to {count} recipients, more than the {limit} \
          whose age header fits in the {} bytes `catalog rebuild` reads to attest a slice \
-         (ADR-0012 item 336): deactivate the keys no longer needed (`tapectl key list` shows \
-         them; `tapectl key rotate` leaves a tenant one)",
+         (ADR-0012 item 336): `tapectl key list` shows each tenant's active keys, and \
+         `tapectl key rotate --tenant NAME` deactivates a tenant's keys and leaves it a new \
+         primary and backup",
         crate::crypto::MAX_AGE_HEADER_BYTES
     )]
     TooManyRecipients { count: usize, limit: usize },
