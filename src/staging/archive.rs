@@ -1907,6 +1907,9 @@ mod parallel_tests {
         budgets: (usize, usize),
         unrecorded: Vec<String>,
         recorded_rows: i64,
+        /// [`faults::at_refusal`]: the member hasher's ranges taken, and
+        /// its hold ended, when the reader's refusal reached the stage.
+        at_refusal: Option<(u64, bool)>,
     }
 
     /// The outcome tar's report records for stage set `id`.
@@ -1939,6 +1942,7 @@ mod parallel_tests {
         }));
         let budgets = super::super::files::budgets::take();
         serial_hook::set(false);
+        let at_refusal = faults::at_refusal();
         faults::set(Faults::default());
         bound_hook::set(None);
         let (error, panicked) = match outcome {
@@ -1990,6 +1994,7 @@ mod parallel_tests {
             budgets,
             unrecorded,
             recorded_rows: recorded.len() as i64,
+            at_refusal,
         }
     }
 
@@ -2341,6 +2346,16 @@ mod parallel_tests {
             assert_eq!(f.recorded_rows, 0, "{f:?}");
             assert_eq!(f.budgets.1, 0, "no credit outlived the stage: {f:?}");
         }
+        // The refusal reached the stage while the hasher was still held at
+        // the second file: the reader had asked for every file before
+        // z-late.bin, so their ranges were still to hash. A hold that ran
+        // out first (the reader slowed to its end) would say so here.
+        assert_eq!(parallel.at_refusal, Some((2, false)), "{parallel:?}");
+        assert_eq!(
+            serial.at_refusal,
+            Some((0, false)),
+            "no hasher serially: {serial:?}"
+        );
     }
 
     /// The member hasher panicking (on threads only; serially there is

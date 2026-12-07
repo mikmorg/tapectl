@@ -974,6 +974,11 @@ pub(crate) mod faults {
         pub(crate) timed_out: bool,
         /// The files' data ranges the member hasher was asked for.
         pub(crate) hashed_files: u64,
+        /// The member hasher's hold ([`Faults::hash_hold`]) has ended.
+        pub(crate) hash_released: bool,
+        /// At the stream's refusal: the ranges the hasher had taken, and
+        /// whether its hold had ended ([`stream_refused`]).
+        pub(crate) at_refusal: Option<(u64, bool)>,
     }
 
     thread_local! {
@@ -1042,10 +1047,25 @@ pub(crate) mod faults {
             let now = Instant::now();
             if now >= deadline {
                 s.timed_out = true;
-                return;
+                break;
             }
             s = cv.wait_timeout(s, deadline - now).unwrap().0;
         }
+        s.hash_released = true;
+    }
+
+    /// On the stage's thread, as a refusal of the stream reaches it (the
+    /// reader's, or tar's own exit after the stream ended): what the
+    /// member hasher had taken by then, and whether it was still held.
+    pub(crate) fn stream_refused() {
+        let f = get();
+        let mut s = f.seals.0.lock().unwrap();
+        s.at_refusal = Some((s.hashed_files, s.hash_released));
+    }
+
+    /// This thread's [`Seals::at_refusal`].
+    pub(crate) fn at_refusal() -> Option<(u64, bool)> {
+        get().seals.0.lock().unwrap().at_refusal
     }
 
     /// On the member hasher, its digests made.

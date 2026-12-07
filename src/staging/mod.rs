@@ -1104,6 +1104,8 @@ fn stage_create_inner(
         let finished = match read {
             Ok(finished) => finished,
             Err(e) => {
+                #[cfg(test)]
+                files::faults::stream_refused();
                 // tar's own exit, once its stream is no longer read, and what it
                 // said: kept whichever way this ends (issue #343).
                 let finish = run.finish().ok();
@@ -1142,6 +1144,8 @@ fn stage_create_inner(
             hashing,
         } = sink;
         if !finish.is_clean() {
+            #[cfg(test)]
+            files::faults::stream_refused();
             if let Some(earlier) = slices.earlier_failure() {
                 tar_report::record(
                     conn,
