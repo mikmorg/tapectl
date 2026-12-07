@@ -174,6 +174,73 @@ pub fn check_write_recipients<S: AsRef<str>>(keys: &[S]) -> Result<()> {
     Ok(())
 }
 
+/// One age header found by [`scan_age_headers`]: where it starts and the tag
+/// of each of its stanzas, in order.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct ScannedHeader {
+    pub(crate) offset: usize,
+    pub(crate) tags: Vec<String>,
+}
+
+#[cfg(test)]
+impl ScannedHeader {
+    /// What everything tapectl writes must be (item 336, step 2b): one or
+    /// more `mlkem768x25519` stanzas and exactly one grease stanza, nothing
+    /// else.
+    pub(crate) fn is_post_quantum_only(&self) -> bool {
+        let pq = self.tags.iter().filter(|t| *t == "mlkem768x25519").count();
+        let grease = self.tags.iter().filter(|t| t.ends_with("-grease")).count();
+        pq >= 1 && grease == 1 && pq + grease == self.tags.len()
+    }
+
+    /// How many `mlkem768x25519` stanzas the header has.
+    pub(crate) fn recipients(&self) -> usize {
+        self.tags.iter().filter(|t| *t == "mlkem768x25519").count()
+    }
+}
+
+/// Every age header anywhere in `bytes`, by its version line
+/// (`age-encryption.org/v1`): a test's scanner over tape files, staging
+/// files and kit files, which finds headers wherever they are, at a file's
+/// start or inside a tar. A version line with no MAC line within
+/// [`crate::crypto::MAX_AGE_HEADER_BYTES`] fails the test.
+#[cfg(test)]
+pub(crate) fn scan_age_headers(bytes: &[u8]) -> Vec<ScannedHeader> {
+    const VERSION: &[u8] = b"age-encryption.org/v1\n";
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = bytes[from..]
+        .windows(VERSION.len())
+        .position(|w| w == VERSION)
+        .map(|p| from + p)
+    {
+        let limit = (at + crate::crypto::MAX_AGE_HEADER_BYTES as usize).min(bytes.len());
+        let mut tags = Vec::new();
+        let mut line_start = at + VERSION.len();
+        let mut closed = false;
+        while line_start < limit {
+            let Some(len) = bytes[line_start..limit].iter().position(|b| *b == b'\n') else {
+                break;
+            };
+            let line = &bytes[line_start..line_start + len];
+            if line.starts_with(b"--- ") {
+                closed = true;
+                break;
+            }
+            if let Some(rest) = line.strip_prefix(b"-> ") {
+                let tag = rest.split(|b| *b == b' ').next().unwrap_or_default();
+                tags.push(String::from_utf8_lossy(tag).into_owned());
+            }
+            line_start += len + 1;
+        }
+        assert!(closed, "an age header at {at} with no MAC line: {tags:?}");
+        found.push(ScannedHeader { offset: at, tags });
+        from = at + VERSION.len();
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

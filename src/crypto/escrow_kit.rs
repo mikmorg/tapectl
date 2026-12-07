@@ -1682,6 +1682,25 @@ mod tests {
         );
     }
 
+    /// Item 336, step 2b: the kit's `catalog.db.age` is sealed to the escrow
+    /// alone, post-quantum only: one header, at the file's start, of one
+    /// `mlkem768x25519` stanza and one grease stanza, nothing else (the
+    /// scanner's positive control is `volume::restore::header_scan_tests`).
+    #[test]
+    fn the_bundle_is_sealed_to_the_escrow_alone_post_quantum_only() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path()).unwrap();
+        let headers = crate::crypto::recipient::scan_age_headers(
+            &fs::read(out.join("catalog.db.age")).unwrap(),
+        );
+        assert_eq!(headers.len(), 1, "{headers:?}");
+        assert_eq!(headers[0].offset, 0, "{headers:?}");
+        assert!(headers[0].is_post_quantum_only(), "{headers:?}");
+        assert_eq!(headers[0].recipients(), 1, "{headers:?}");
+    }
+
     /// #485 (ADR-0012 item 109): the kit carries the program that made it, so
     /// the heir's one tool for reading around a damaged slice does not depend
     /// on a repository still existing. The copy is there, it runs (mode 0755),

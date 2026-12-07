@@ -5232,6 +5232,8 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod fixture;
 #[cfg(test)]
+mod header_scan_tests;
+#[cfg(test)]
 mod heir_tests;
 #[cfg(test)]
 mod reader_tests;
