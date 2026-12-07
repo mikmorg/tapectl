@@ -45,6 +45,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      - name: Production build compiles without age's legacy feature
+        # Item 336: the lib and bin alone (no --all-targets: dev-dependencies turn
+        # `legacy` on for tests), so no X25519 encryption can reach a production build.
+        run: cargo check --locked
+
       - name: Install the test tools
         # The ungated suite is NOT hermetic: staging runs the real GNU tar, and
         # `tests/cli_smoke.rs` spawns `stage create`, which does the same.
