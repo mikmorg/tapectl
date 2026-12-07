@@ -30,16 +30,20 @@ fn tapectl(home: &Path, args: &[&str]) -> Output {
 }
 
 /// Stderr with any line carrying a real secret key blanked, for failure
-/// messages. (A hint naming the `AGE-SECRET-KEY-1…` form is kept.)
+/// messages: post-quantum (`AGE-SECRET-KEY-PQ-1…`) or X25519
+/// (`AGE-SECRET-KEY-1…`). A hint naming either form is kept.
 fn redacted(bytes: &[u8]) -> String {
     let holds_secret = |l: &str| {
-        l.match_indices("AGE-SECRET-KEY-1").any(|(i, m)| {
-            l[i + m.len()..]
-                .chars()
-                .take(20)
-                .filter(char::is_ascii_alphanumeric)
-                .count()
-                == 20
+        l.match_indices("AGE-SECRET-KEY-").any(|(i, m)| {
+            let rest = &l[i + m.len()..];
+            let rest = rest.strip_prefix("PQ-").unwrap_or(rest);
+            rest.strip_prefix('1').is_some_and(|data| {
+                data.chars()
+                    .take(20)
+                    .filter(char::is_ascii_alphanumeric)
+                    .count()
+                    == 20
+            })
         })
     };
     String::from_utf8_lossy(bytes)
@@ -573,4 +577,34 @@ fn the_escrow_parser_refuses_what_setup_and_a_pub_file_would_hand_it() {
         // A file of a secret key is not a public key either.
         assert!(file.is_err(), "{what}: file form accepted");
     }
+}
+
+/// Item 336, step 2b: the redactor blanks a post-quantum secret as it blanks
+/// an X25519 one (positive controls: real secrets of both kinds, alone and
+/// inside a line), and keeps the hints that only name the forms.
+#[test]
+fn redacted_blanks_post_quantum_and_x25519_secrets_and_keeps_the_hints() {
+    let pq = age::pq::Identity::generate()
+        .to_string()
+        .expose_secret()
+        .to_string();
+    #[allow(deprecated)] // an X25519 secret on purpose, to be redacted
+    let x = age::x25519::Identity::generate()
+        .to_string()
+        .expose_secret()
+        .to_string();
+    assert!(pq.starts_with("AGE-SECRET-KEY-PQ-1") && x.starts_with("AGE-SECRET-KEY-1"));
+    for secret in [&pq, &x] {
+        let text = format!("before\n{secret}\nescrow secret: {secret} (keep it)\nafter");
+        let out = redacted(text.as_bytes());
+        assert_eq!(
+            out,
+            "before\n<secret redacted>\n<secret redacted>\nafter",
+            "{}",
+            &secret[..19]
+        );
+        assert!(!out.contains(&secret[19..]));
+    }
+    let hints = "adopts only AGE-SECRET-KEY-PQ-1… identities, not AGE-SECRET-KEY-1…";
+    assert_eq!(redacted(hints.as_bytes()), hints);
 }
