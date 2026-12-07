@@ -1,5 +1,11 @@
 # Handoff: tapectl 2.1.1 on home2, and what only you can do
 
+> **On hold: do not run these steps on home2.** On 2026-12-07 the CTO required everything
+> tapectl writes to be post-quantum (ADR-0012 items 336 and 337). That is 2.2.0, and home2's
+> first install is 2.2.0, a fresh start with a new post-quantum escrow paper. `v2.1.1` is
+> tagged as a tested release that no host installs. This file is rewritten for 2.2.0 when it
+> is ready; until then it describes 2.1.1 and is not to be followed.
+
 Rewritten for tapectl 2.0.0 (Layout Version 3), and brought to 2.1.1, the release the
 production run is done with (ADR-0012 items 324 and 333). The earlier versions, which carried the
 1.x installs and upgrades of home2 (the fresh start on 1.1.0, the in-place upgrades to 1.5.0
@@ -51,7 +57,7 @@ neither.
 
 | | Step | Who |
 |---|---|---|
-| 1 | Tag `v2.1.1`, once the pull request from `rel211` is merged (it carries R3, item 333); CI builds the static binary (the coordinator prepares it; the tag is the CTO's call). Its chain is `docs/runs/2026-12-07-2.1.1-chain-24270c99.md`. (`v2.1.0` was tagged on 2026-12-01, item 328, and `v2.0.0` on 2026-11-30, item 322; home2 installs neither) | the CTO |
+| 1 | Tag `v2.1.1`, once the pull request from `rel211` is merged (it carries R3, item 333); CI builds the static binary. The CTO ruled "land and tag, never install" (item 336), and the coordinator tags it. Its chain is `docs/runs/2026-12-07-2.1.1-chain-076f3549.md`. (`v2.1.0` was tagged on 2026-12-01, item 328, and `v2.0.0` on 2026-11-30, item 322; home2 installs neither) | the coordinator |
 | 2 | The fresh start on home2: the host's tar, the old state aside, `first-run.sh` | **you** (sudo, the escrow paper, the cartridges) |
 | 3 | Erase L6-0001 and L6-0002 with the typed label, and write both at real scale | **you** |
 | 4 | The drill: a whole-tape restore at real scale with the Heir Kit's keys, and File 1's steps on a real cartridge; record it | **you** |

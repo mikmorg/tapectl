@@ -22,28 +22,34 @@ This page is the entry. Everything it names holds the detail, and is not repeate
   - the real drive (`2026-11-24-2.0.0-real-drive.md`, and `2026-11-29-heir2-c2-load.md`);
   - the heir's script's speed (`2026-11-25-restore-sh-speed.md`, and
     `2026-11-29-split-check-home2.md` for its final check on home2).
-- **The design is ruled**: ADR-0012 items 235 to 335, gathered for the format in ADR-0014.
+- **The design is ruled**: ADR-0012 items 235 to 337, gathered for the format in ADR-0014.
 - **`v2.0.0` is tagged** on `07b0b240` (2026-11-30, ADR-0012 item 322). The production run
   waits for 2.1.0 (item 324), which carries RESTORE.sh's fixes and the review's (items 323 to
   327): **`v2.1.0` is tagged** on `6f0a9851` (2026-12-01, item 328), and each release carries
   its static binary.
-- **The production run waits for 2.1.1** (item 333), which carries the whole queue left after
-  2.1.0. It is **merged** on `master` `e0a55bc0` (item 335):
+- **2.1.1** carries the whole queue left after 2.1.0 (item 333). It is **merged** on `master`
+  `e0a55bc0` (item 335), with serde_json 1.0.157 after it:
   - R3, R4 and R6 (#618; ADR-0015 to ADR-0019);
   - parallel staging (#601, items 333 and 334);
   - the tape lock in `/run/tapectl` (#603);
   - `sg_raw` for the log pages (#619);
   - #616's proof lows, and the statement cost its perf leg found.
   
-  Its chain is `docs/runs/2026-12-07-2.1.1-chain-24270c99.md`. It writes the same bytes to
-  tape as 2.1.0. **The `v2.1.1` tag is the CTO's call.**
+  Its chain is `docs/runs/2026-12-07-2.1.1-chain-076f3549.md`. It writes the same bytes to
+  tape as 2.1.0. The CTO ruled "land and tag, never install" (item 336): the coordinator tags
+  `v2.1.1`, and no host installs it.
+- **The production run waits for 2.2.0** (items 336 and 337). The CTO required everything
+  tapectl writes to be post-quantum: age's `mlkem768x25519` recipient (`age` 0.13), every
+  key post-quantum, the escrow minted again, Layout 3 with a `requires` fence, and the Heir
+  Kit carrying a static age >= 1.3. 2.2.0 starts afresh: it reads an X25519 home and refuses
+  to write from it. The work is on branch `pq`, step by step.
 - **What is left of Stage 7** is the operator's and the CTO's: the fresh start on the
-  production host with `v2.1.1`, and the drill (#548, #554, #559).
+  production host with `v2.2.0`, and the drill (#548, #554, #559).
 - **A review of the candidate** is `docs/audits/2026-11-26-pragmatic-design-and-defect-review.md`.
   The CTO ruled its nine decisions on 2026-11-26 (items 313 to 321). Item 313, RESTORE.sh's
   fixes, landed on 2026-11-29. The rest went into 2.1.0 (#613, items 323 and 324), and the
-  feature freeze holds from the tag (item 319). #627 (low, a RESTORE.sh signal race) waits for
-  the CTO: its fix is a pin move (item 335).
+  feature freeze holds from the tag (item 319). #627 (low, a RESTORE.sh signal race) is fixed in
+  2.2.0, inside RESTORE.sh's pin move (item 336).
 - The production host still runs 1.9.2; its two cartridges and its catalog are test articles
   (items 235 to 238).
 
