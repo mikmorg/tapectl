@@ -4760,3 +4760,15 @@ second step).
          envelopes in the gate and in the Ubuntu 26.04 container.
        - **A new recorded tape,** written by 2.2.0 beside `recorded-2.0.0`, holds the
          post-quantum format for every later build.
+337. **2.2.0 starts afresh; it does not carry a 2.x home forward.** (2026-12-07.) A 2.0 or 2.1
+     home holds X25519 tenant, operator and escrow keys. `key rotate` replaces a tenant's,
+     but no command replaces the escrow (ADR-0005, #139), and age refuses to mix
+     post-quantum and X25519 recipients in one file. So such a home cannot write under
+     item 336 unless an escrow replacement is built. The CTO ruled "Fresh start only":
+     - 2.2.0 opens an X25519 home and reads it, and refuses every write by name, pointing
+       at the fresh start. `first-run.sh --upgrade` from a 2.0 or 2.1 home refuses the
+       same way, before it changes anything.
+     - No migration command is built: no production 2.x home exists. home2's first install
+       is 2.2.0, a fresh start with a post-quantum escrow (item 336).
+     - `scripts/upgrade-mhvtl.sh` is not part of 2.2.0's chain, as for 2.0.0 (item 244). It
+       returns from 2.2.1, upgrading from `v2.2.0`.
