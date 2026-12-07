@@ -4674,3 +4674,36 @@ second step).
          lifecycle to say so.
        - The last-copy floor's refusal told the operator that an unreadable block quarantines.
          The 2026-09-17 correction (#239) says it does not, and the text is corrected on `r3`.
+
+335. **2.1.1's statement cost is fixed in it, 2.1.1 is merged, and #627 waits.** (2026-12-07.)
+     - **Stage create's catalog statements are fixed in 2.1.1** ("Fix it in 2.1.1"). The
+       chain's perf leg on the first candidate, `4ecf2275` (#616 P-7), found that stage
+       create made two statements per file. That was 200,145 at 100,101 files, against
+       `perf_a_100k_file_unit_scales_linearly`'s N+50. Finalize recorded each file's sha256
+       baseline with one UPDATE per hashed member, beside the file table's own insert per
+       member. This has been so since 2026-11-18, so `v2.0.0` and `v2.1.0` carry it.
+       - **The fix** (`c32ac908`) is one set-based UPDATE from the file table, in the same
+         transaction, after the table is written.
+       - **What it keeps:**
+         - a baseline already recorded is never overwritten;
+         - a path the stream holds twice takes its first hashed row;
+         - its plan is pinned to index searches, with and without `ANALYZE`.
+       - **The proof of equivalence** (`48a4f181`) is a test committed first, against the
+         old loop. Every `file_versions.sha256` after a real staging comes out the same.
+       - **The pin did not move.** 2.1.1 makes 100,144 statements at 100,101 files.
+     - **The same leg's other failure was the test's own arithmetic.** It counted tar's disk
+       reads twice: `/proc/self/io` already includes reaped children. `d1937ed2` corrects it,
+       a test change only.
+     - **2.1.1 is merged** ("Merge"). The whole chain is GREEN on `24270c99`
+       (`docs/runs/2026-12-07-2.1.1-chain-24270c99.md`). PR #628 carries it, with
+       documentation after it, and its CI passed. The coordinator fast-forwarded `master` to
+       `e0a55bc0` (item 334's landing). This is the CTO's merge of R3 that item 333 asked
+       for.
+     - **Before the tag, the records are brought to 2.1.1.** The CTO accepted ("Yes") the
+       coordinator's list: this item, `docs/coordinator-handoff.md`'s "Where things stand",
+       and `docs/handoff.md` (already brought to 2.1.1 on `rel211`). The tag stays the
+       CTO's call (`docs/handoff.md` step 1).
+     - **#627 is not in 2.1.1.** With bash 5.3, a signal that lands between RESTORE.sh's
+       cartridge prompt and its `read` is taken only at the next input. It hung 13 of 3,000
+       runs of a minimal script. A fix changes RESTORE.sh's bytes: by item 201 that is a
+       minor version and a pin move, both the CTO's. It stays open, low.
