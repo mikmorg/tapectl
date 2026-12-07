@@ -806,6 +806,7 @@ fn a_key_that_is_not_a_recipient_opens_nothing_and_says_so() {
 
 fn tempfile_key() -> std::path::PathBuf {
     use age::secrecy::ExposeSecret;
+    #[allow(deprecated)] // X25519 until item 336's next step
     let id = age::x25519::Identity::generate();
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("other.key");

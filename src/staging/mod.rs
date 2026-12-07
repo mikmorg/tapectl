@@ -2341,6 +2341,7 @@ pub(crate) fn staging_free_bytes(dir: &Path) -> std::result::Result<u64, nix::Er
 /// reference into `pubkey_strings` or the intermediate boxed recipients
 /// once constructed, so returning it by value is safe.
 pub(crate) fn build_encryptor(pubkey_strings: &[String]) -> Result<age::Encryptor> {
+    #[allow(deprecated)] // X25519 until item 336's next step
     let recipients: Vec<age::x25519::Recipient> = pubkey_strings
         .iter()
         .map(|k| {
@@ -3234,6 +3235,34 @@ struct ManifestEntry {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// What tapectl encrypts carries, per recipient, exactly one `-> X25519`
+    /// stanza, and beside them one grease stanza and nothing else (item 336:
+    /// the age 0.13 move left the header as age 0.11 wrote it). Drawn many
+    /// times, as the grease is random.
+    #[test]
+    fn header_is_one_x25519_stanza_per_recipient_and_one_grease() {
+        let publics: Vec<String> = (0..3)
+            .map(|_| crate::crypto::keys::generate_keypair().public_key)
+            .collect();
+        for _ in 0..50 {
+            let ct = encrypt_data(b"x", &publics).unwrap();
+            let mac_at = ct.windows(5).position(|w| w == b"\n--- ").unwrap();
+            let header = std::str::from_utf8(&ct[..mac_at]).unwrap();
+            let mut lines = header.lines();
+            assert_eq!(lines.next(), Some("age-encryption.org/v1"));
+            let tags: Vec<Vec<&str>> = lines
+                .filter_map(|l| l.strip_prefix("-> "))
+                .map(|l| l.split(' ').collect())
+                .collect();
+            let x25519: Vec<&Vec<&str>> = tags.iter().filter(|t| t[0] == "X25519").collect();
+            assert_eq!(x25519.len(), publics.len(), "{header}");
+            assert!(x25519.iter().all(|t| t.len() == 2), "{header}");
+            let grease = tags.iter().filter(|t| t[0].ends_with("-grease")).count();
+            assert_eq!(grease, 1, "{header}");
+            assert_eq!(tags.len(), publics.len() + 1, "{header}");
+        }
+    }
 
     /// Register the permanent escrow recipient (ADR-0005) on a throwaway
     /// holder tenant. `stage_create` refuses without one (issue #115), so

@@ -35,6 +35,7 @@ fn tapectl(home: &Path, args: &[&str]) -> Output {
 
 /// An identity file as `age-keygen -o` writes one: (path, public, secret).
 fn identity_file(dir: &Path, name: &str) -> (PathBuf, String, String) {
+    #[allow(deprecated)] // X25519 until item 336's next step
     let id = age::x25519::Identity::generate();
     let public = id.to_public().to_string();
     let secret = id.to_string().expose_secret().to_string();

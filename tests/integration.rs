@@ -767,8 +767,10 @@ fn escrow_identity_can_decrypt_a_staging_ciphertext() {
         .unwrap();
 
     // Stand-in for a tenant's own recipient in a slice's base recipient list.
+    #[allow(deprecated)] // X25519 until item 336's next step
     let alice_pub = Identity::generate().to_public().to_string();
 
+    #[allow(deprecated)] // X25519 until item 336's next step
     let escrow_id = Identity::generate();
     let escrow_pub = escrow_id.to_public().to_string();
     queries::insert_escrow_key(&conn, op_id, "op-escrow", &escrow_pub, &escrow_pub, None).unwrap();
@@ -942,6 +944,7 @@ fn second_escrow_registration_refuses() {
 
     // `key import --escrow` must refuse under the same rule, even with a
     // syntactically valid, freshly-generated public key.
+    #[allow(deprecated)] // X25519 until item 336's next step
     let fresh_pub = age::x25519::Identity::generate().to_public().to_string();
     let import = KeyCommands::Import {
         tenant: None,

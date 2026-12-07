@@ -20,6 +20,7 @@ pub struct GeneratedKeypair {
 
 /// Generate an X25519 age keypair.
 pub fn generate_keypair() -> GeneratedKeypair {
+    #[allow(deprecated)] // X25519 until item 336's next step
     let secret = x25519::Identity::generate();
     let public = secret.to_public();
     let public_str = public.to_string();
@@ -83,6 +84,7 @@ pub fn read_or_parse_public_key(value: &str) -> Result<String> {
 
 /// Parse `key` as an age X25519 recipient (#533): the prefix alone accepts a
 /// mistyped key, which ADR-0005 then makes permanent as the escrow row.
+#[allow(deprecated)] // X25519 until item 336's next step
 fn parse_recipient(key: &str, what: &str) -> Result<String> {
     key.parse::<x25519::Recipient>().map_err(|e| {
         TapectlError::Encryption(format!(

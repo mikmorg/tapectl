@@ -52,7 +52,7 @@ use age::secrecy::zeroize::{Zeroize, Zeroizing};
 use age::secrecy::{ExposeSecret, SecretBox};
 use age::DecryptError;
 use age_core::format::{FileKey, Stanza};
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 
 use crate::error::{Result, TapectlError};
@@ -325,6 +325,7 @@ mod tests {
     use std::io::{Cursor, Seek, SeekFrom};
 
     fn keypair() -> (age::x25519::Identity, String) {
+        #[allow(deprecated)] // X25519 until item 336's next step
         let id = age::x25519::Identity::generate();
         let public = id.to_public().to_string();
         (id, public)

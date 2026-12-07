@@ -451,6 +451,7 @@ pub fn run(
                 // could use (the dry run and `--reactivate` refuse it too).
                 // The prefix alone stored a mistyped key that every later
                 // refusal named no key for.
+                #[allow(deprecated)] // X25519 until item 336's next step
                 if let Err(e) = pub_key.parse::<age::x25519::Recipient>() {
                     return Err(TapectlError::Encryption(format!(
                         "the key in {path} ({pub_key}) is not an age recipient ({e}): a public \

@@ -1108,6 +1108,7 @@ mod tests {
     use std::io::Read;
 
     fn recipient() -> (age::x25519::Identity, Vec<String>) {
+        #[allow(deprecated)] // X25519 until item 336's next step
         let id = age::x25519::Identity::generate();
         let pk = id.to_public().to_string();
         (id, vec![pk])

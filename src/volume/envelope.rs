@@ -672,6 +672,7 @@ mod tests {
         let mut map = Vec::new();
         crate::idmap::write(&mut map, &ids).unwrap();
 
+        #[allow(deprecated)] // X25519 until item 336's next step
         let key = age::x25519::Identity::generate();
         let recipient = key.to_public().to_string();
         let unit = gen_unit(42, true);

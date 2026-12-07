@@ -80,6 +80,7 @@ fn refused(home: &Path, args: &[&str]) -> String {
 
 /// An identity file as `age-keygen -o` writes one; returns (path, public).
 fn identity_file(dir: &Path, name: &str) -> (PathBuf, String, age::x25519::Identity) {
+    #[allow(deprecated)] // X25519 until item 336's next step
     let id = age::x25519::Identity::generate();
     let public = id.to_public().to_string();
     let path = dir.join(name);
@@ -152,6 +153,7 @@ fn an_adopted_tenant_decrypts_what_is_staged_after_adoption() {
 
     ok(&home, &["init", "--operator", "op", "--no-escrow"]);
     // A known escrow public key, so no secret is minted or printed.
+    #[allow(deprecated)] // X25519 until item 336's next step
     let escrow = age::x25519::Identity::generate().to_public().to_string();
     ok(&home, &["key", "import", "--escrow", &escrow]);
     let cfg = home.join("config.toml");
@@ -255,7 +257,9 @@ fn every_tenant_add_adopt_key_refusal_leaves_no_row_or_file() {
     let not_identity = tmp.path().join("not-identity.key");
     std::fs::write(&not_identity, format!("{escrow_pub}\n")).unwrap();
     let two = tmp.path().join("two.key");
+    #[allow(deprecated)] // X25519 until item 336's next step
     let a = age::x25519::Identity::generate();
+    #[allow(deprecated)] // X25519 until item 336's next step
     let b = age::x25519::Identity::generate();
     std::fs::write(
         &two,
@@ -349,6 +353,7 @@ fn every_tenant_add_adopt_key_refusal_leaves_no_row_or_file() {
 fn init_adopts_the_operator_key_and_a_refused_init_creates_no_home() {
     let tmp = TempDir::new().unwrap();
     let (key, public, _) = identity_file(tmp.path(), "op.key");
+    #[allow(deprecated)] // X25519 until item 336's next step
     let escrow = age::x25519::Identity::generate().to_public().to_string();
 
     // Dry run: names the key, creates nothing.
@@ -486,6 +491,7 @@ fn init_adopts_the_operator_key_and_a_refused_init_creates_no_home() {
 /// them by name and leave nothing behind. `setup` stores through the same
 /// `adopt_escrow_recipient` as `key import --escrow`.
 fn bad_escrow_values() -> Vec<(&'static str, String)> {
+    #[allow(deprecated)] // X25519 until item 336's next step
     let id = age::x25519::Identity::generate();
     let good = id.to_public().to_string();
     // One character in the middle changed: the bech32 checksum fails.
@@ -540,6 +546,7 @@ fn key_import_escrow_refuses_a_key_that_is_not_a_recipient_and_stores_nothing() 
         );
     }
     // The control: a real recipient still goes in.
+    #[allow(deprecated)] // X25519 until item 336's next step
     let good = age::x25519::Identity::generate().to_public().to_string();
     ok(&home, &["key", "import", "--escrow", &good]);
     assert_eq!(
