@@ -155,14 +155,14 @@ pub struct ChunkReader<R> {
     scratch: Vec<u8>,
 }
 
-/// Open the age file `src` (`encrypted_len` bytes in all, header included)
-/// with `identities`. The header's MAC and the recipient match are age's
-/// own; the errors are worded as `read_slice` has always worded them.
-pub fn open<R: Read>(
+/// Read the age header and the payload nonce off `src` and unwrap the file
+/// key with `identities` through [`KeyGrab`]: age's own parse, MAC check and
+/// stanza match. Returns the tap, which has recorded exactly the header and
+/// the nonce and stands at the first payload chunk, and the key.
+fn read_header<R: Read>(
     src: R,
     identities: &[AnyIdentity],
-    encrypted_len: u64,
-) -> Result<ChunkReader<R>> {
+) -> Result<(Tap<R>, SecretBox<[u8; 16]>)> {
     let mut tap = Tap {
         inner: src,
         seen: Vec::new(),
@@ -187,6 +187,27 @@ pub fn open<R: Read>(
         .key
         .into_inner()
         .ok_or_else(|| TapectlError::Encryption("decrypt: no file key was unwrapped".into()))?;
+    Ok((tap, file_key))
+}
+
+/// The file key [`open`] unwraps from `src`'s header, through the same
+/// [`read_header`]: for the C2SP vectors' test (`crypto::cctv_tests`),
+/// which hold the key each vector was sealed under.
+#[cfg(test)]
+pub(crate) fn unwrapped_file_key<R: Read>(src: R, identities: &[AnyIdentity]) -> Result<[u8; 16]> {
+    let (_, key) = read_header(src, identities)?;
+    Ok(*key.expose_secret())
+}
+
+/// Open the age file `src` (`encrypted_len` bytes in all, header included)
+/// with `identities`. The header's MAC and the recipient match are age's
+/// own; the errors are worded as `read_slice` has always worded them.
+pub fn open<R: Read>(
+    src: R,
+    identities: &[AnyIdentity],
+    encrypted_len: u64,
+) -> Result<ChunkReader<R>> {
+    let (tap, file_key) = read_header(src, identities)?;
     let nonce_at =
         tap.seen.len().checked_sub(PAYLOAD_NONCE).ok_or_else(|| {
             TapectlError::Encryption("decryptor: the age header is too short".into())

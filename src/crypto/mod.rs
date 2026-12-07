@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod cctv_tests;
 pub mod chunks;
 pub mod escrow_kit;
 pub mod identity;

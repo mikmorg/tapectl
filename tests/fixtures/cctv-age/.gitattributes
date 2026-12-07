@@ -1,0 +1,5 @@
+# The C2SP/CCTV age vectors are kept byte for byte: no end-of-line or text
+# conversion, no diff (they hold raw binary after their text header).
+* -text -diff
+README.md text diff
+.gitattributes text diff

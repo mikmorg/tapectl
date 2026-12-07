@@ -1563,7 +1563,7 @@ fn load_identities(
 /// The refusal a restore gives when no identity it holds opens a slice —
 /// the decrypt failure `chunks::open` reports for age's `NoMatchingKeys`,
 /// whose own wording is the needle so a change of it cannot desynchronise.
-fn is_no_matching_key(e: &TapectlError) -> bool {
+pub(crate) fn is_no_matching_key(e: &TapectlError) -> bool {
     e.to_string()
         .contains(&age::DecryptError::NoMatchingKeys.to_string())
 }

@@ -280,6 +280,28 @@ pub fn open_envelope(
     result
 }
 
+/// An envelope's age file `ct` opened with `identities`: age's header parse,
+/// MAC check and stanza match, then the plaintext as a stream. "Not a
+/// recipient" is [`OpenError::NoMatchingKey`]; every other refusal is
+/// [`OpenError::Failed`], worded with the envelope's `position`. The one
+/// age open every envelope read goes through (and the C2SP vectors' test,
+/// `crypto::cctv_tests`).
+pub(crate) fn decrypt_envelope<R: Read>(
+    ct: R,
+    identities: &[AnyIdentity],
+    position: i32,
+) -> std::result::Result<age::stream::StreamReader<R>, OpenError> {
+    let decryptor = age::Decryptor::new(ct)
+        .map_err(|e| TapectlError::Encryption(format!("envelope decryptor: {e}")))?;
+    match decryptor.decrypt(identities.iter().map(|id| id as &dyn age::Identity)) {
+        Ok(r) => Ok(r),
+        Err(age::DecryptError::NoMatchingKeys) => Err(OpenError::NoMatchingKey),
+        Err(e) => Err(OpenError::Failed(TapectlError::Encryption(format!(
+            "envelope at position {position}: decrypt failed: {e}"
+        )))),
+    }
+}
+
 fn unpack_envelope(
     ct_path: &Path,
     identities: &[AnyIdentity],
@@ -287,18 +309,7 @@ fn unpack_envelope(
     entry: &ParsedIndexEntry,
 ) -> std::result::Result<OpenedEnvelope, OpenError> {
     let ct = File::open(ct_path).map_err(TapectlError::from)?;
-    let decryptor = age::Decryptor::new(ct)
-        .map_err(|e| TapectlError::Encryption(format!("envelope decryptor: {e}")))?;
-    let reader = match decryptor.decrypt(identities.iter().map(|id| id as &dyn age::Identity)) {
-        Ok(r) => r,
-        Err(age::DecryptError::NoMatchingKeys) => return Err(OpenError::NoMatchingKey),
-        Err(e) => {
-            return Err(OpenError::Failed(TapectlError::Encryption(format!(
-                "envelope at position {}: decrypt failed: {e}",
-                entry.position
-            ))))
-        }
-    };
+    let reader = decrypt_envelope(ct, identities, entry.position)?;
 
     let mut manifest_text: Option<String> = None;
     let mut catalog_db: Option<PathBuf> = None;
