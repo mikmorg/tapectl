@@ -6735,6 +6735,92 @@ mod tests {
         );
     }
 
+    // --- 2.1.1 (the chain's P-7 leg): the baseline backfill, end to end ---
+
+    /// What a real staging leaves in every `file_versions.sha256` of its
+    /// version: a baseline already there is left as it was (a regular file's
+    /// that matches, and the unit dotfile's, which the BITROT check exempts
+    /// and so may differ), a missing one is filled with the stream's hash
+    /// (an ordinary file, one in a directory, an empty file, both names of a
+    /// hard link), a directory has none, and the unit root `.`, which the
+    /// file table interns, has no row to fill. Written against the per-row
+    /// loop (one UPDATE per hashed member) before it became one statement
+    /// over the file table, and held by both.
+    #[test]
+    fn stage_create_backfills_every_baseline_as_the_per_row_loop_did() {
+        use sha2::{Digest, Sha256};
+        fn hex(data: &[u8]) -> String {
+            crate::db::files::sha256_to_hex(&Sha256::digest(data))
+        }
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::write(src.join("kept.txt"), b"baselined before the staging").unwrap();
+        fs::write(src.join("fresh.txt"), b"no baseline yet").unwrap();
+        fs::create_dir(src.join("sub")).unwrap();
+        fs::write(src.join("sub/deep.txt"), b"one level down").unwrap();
+        fs::write(src.join("empty"), b"").unwrap();
+        fs::write(src.join("a.bin"), b"one inode, two names").unwrap();
+        fs::hard_link(src.join("a.bin"), src.join("b.bin")).unwrap();
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+
+        let dotfile = ".tapectl-unit.toml";
+        let dotfile_baseline = "ab".repeat(32);
+        assert_ne!(
+            dotfile_baseline,
+            hex(&fs::read(src.join(dotfile)).unwrap()),
+            "fixture: the dotfile's baseline is not its content's hash"
+        );
+        let kept = hex(b"baselined before the staging");
+        crate::db::files::fixture::set_sha256(&conn, snap_id, "kept.txt", Some(&kept));
+        crate::db::files::fixture::set_sha256(&conn, snap_id, dotfile, Some(&dotfile_baseline));
+
+        stage_create(&conn, &paths, &config, snap_id, false).unwrap();
+
+        let actual: std::collections::BTreeMap<String, Option<String>> = conn
+            .prepare(
+                "SELECT p.path, fv.sha256 FROM file_versions fv JOIN paths p ON p.id = fv.path_id
+                  WHERE fv.snapshot_id = ?1",
+            )
+            .unwrap()
+            .query_map(params![snap_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+            })
+            .unwrap()
+            .map(|r| {
+                let (path, sha) = r.unwrap();
+                (path, sha.map(|s| crate::db::files::sha256_to_hex(&s)))
+            })
+            .collect();
+        let linked = hex(b"one inode, two names");
+        let expected: std::collections::BTreeMap<String, Option<String>> = [
+            ("kept.txt", Some(kept)),
+            (dotfile, Some(dotfile_baseline)),
+            ("fresh.txt", Some(hex(b"no baseline yet"))),
+            ("sub", None),
+            ("sub/deep.txt", Some(hex(b"one level down"))),
+            ("empty", Some(hex(b""))),
+            ("a.bin", Some(linked.clone())),
+            ("b.bin", Some(linked)),
+        ]
+        .into_iter()
+        .map(|(p, h)| (p.to_string(), h))
+        .collect();
+        assert_eq!(actual, expected);
+
+        // The file table holds the unit root and a hard link member, so the
+        // fixture covers both: a path with no version row, and an `h` row.
+        let (root_rows, link_rows): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM stage_files f JOIN paths p ON p.id = f.path_id
+                          WHERE p.path = '.'),
+                        (SELECT COUNT(*) FROM stage_files WHERE kind = 'h')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((root_rows, link_rows), (1, 1));
+    }
+
     // --- issue #374: a snapshot is all of its rows or none ---
 
     /// A failure injected partway through the insert loop (a trigger that
