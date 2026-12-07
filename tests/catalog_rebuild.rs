@@ -1754,11 +1754,12 @@ fn a_damaged_tenant_envelope_is_read_from_its_backup() {
     }
 }
 
-/// Damage every `-> X25519` recipient stanza in tape file `pos`'s age
-/// header: the first base64 character of each stanza body (the wrapped file
-/// key) is swapped for another valid one. The header still parses, but no
-/// key unwraps — and age 0.11 reports a stanza that fails to unwrap exactly
-/// as it reports a stanza for someone else, `NoMatchingKeys`. So the only
+/// Damage every `-> mlkem768x25519` recipient stanza in tape file `pos`'s
+/// age header (item 336: everything is sealed to post-quantum recipients):
+/// the first base64 character of each stanza body (the wrapped file key) is
+/// swapped for another valid one. The header still parses, but no key
+/// unwraps — and age 0.13 reports a stanza whose wrapped key fails to open
+/// exactly as it reports a stanza for someone else, `NoMatchingKeys`. So the only
 /// thing that tells this damage from "not your envelope" is the front
 /// index's hash of the bytes.
 fn damage_stanzas(vol: &mut SealedVolume, pos: i32) {
@@ -1770,8 +1771,8 @@ fn damage_stanzas(vol: &mut SealedVolume, pos: i32) {
     let mut flipped = 0;
     let mut at = 0;
     while let Some(off) = file[at..header_end]
-        .windows(10)
-        .position(|w| w == b"-> X25519 ")
+        .windows(18)
+        .position(|w| w == b"-> mlkem768x25519 ")
     {
         let stanza = at + off;
         let body = stanza
@@ -1786,7 +1787,7 @@ fn damage_stanzas(vol: &mut SealedVolume, pos: i32) {
     }
     assert!(
         flipped > 0,
-        "tape file {pos} has no X25519 stanza to damage"
+        "tape file {pos} has no mlkem768x25519 stanza to damage"
     );
 }
 

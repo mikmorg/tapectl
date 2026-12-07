@@ -1324,8 +1324,10 @@ fn key_import_dry_run_inserts_nothing() {
     std::fs::write(
         &keyfile,
         // A real age recipient (S-4, #613: import parses the key, so the
-        // fixture must be one; the age specification's example key).
-        "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n",
+        // fixture must be one), and post-quantum: 2.2.0 refuses an X25519
+        // one by name (ADR-0012 item 337), as the age specification's
+        // example key this used to be.
+        format!("{}\n", tapectl::crypto::keys::generate_keypair().public_key),
     )
     .unwrap();
 
