@@ -10,10 +10,16 @@
 //! after the plaintext so far has been written, when a chunk of the payload
 //! does not authenticate. A test fixture: no production command carries it.
 //!
+//! It reads both kinds of native identity, as Go `age` 1.3 and later does:
+//! post-quantum (`AGE-SECRET-KEY-PQ-1…`, mlkem768x25519) and X25519
+//! (`AGE-SECRET-KEY-1…`), each line by its prefix (ADR-0012 item 336).
+//!
 //! `heir_age --version` prints a version line, as `age --version` does.
 
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
+
+use tapectl::crypto::identity::{AnyIdentity, PQ_IDENTITY_PREFIX};
 
 fn main() -> ExitCode {
     let mut identity_files: Vec<String> = Vec::new();
@@ -40,7 +46,7 @@ fn main() -> ExitCode {
     if !decrypt {
         return fail("only -d is built");
     }
-    let mut identities: Vec<age::x25519::Identity> = Vec::new();
+    let mut identities: Vec<AnyIdentity> = Vec::new();
     for file in &identity_files {
         let text = match std::fs::read_to_string(file) {
             Ok(t) => t,
@@ -51,7 +57,14 @@ fn main() -> ExitCode {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            match line.parse::<age::x25519::Identity>() {
+            // A post-quantum line by its prefix; every other line is parsed
+            // as X25519, as it always was, so its refusal keeps age's words.
+            let parsed: Result<AnyIdentity, &str> = if line.starts_with(PQ_IDENTITY_PREFIX) {
+                line.parse::<age::pq::Identity>().map(Into::into)
+            } else {
+                line.parse::<age::x25519::Identity>().map(Into::into)
+            };
+            match parsed {
                 Ok(i) => identities.push(i),
                 Err(e) => return fail(&format!("bad identity in {file}: {e}")),
             }
