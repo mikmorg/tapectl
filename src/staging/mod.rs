@@ -1046,32 +1046,10 @@ fn stage_create_inner(
     })?;
 
     let on_slice = |n: u64| phase.item(format!("{} slice {n}", unit.name));
-    let slices = archive::StagedSlices {
-        conn,
-        staging: &staging,
-        stage_set_id,
-        base: &archive_base,
-        recipients: &all_pubkeys,
-        packing,
-        slice_size,
-        unit: &unit.name,
-        on_slice: &on_slice,
-        open: None,
-        totals: archive::Totals::default(),
-    };
-    let mut sink = archive::StageSink {
-        cutter: cut::Cutter::new(slice_size, slices)?,
-        rows: Vec::new(),
-    };
-    let read = crate::tar::read_stream(
-        run.take_stdout(),
-        scan.entries.iter().map(|e| e.listed.clone()),
-        crate::tar::Rules {
-            acls: resolved.preserve_acls,
-        },
-        crate::idmap::Collector::new(),
-        &mut sink,
-    );
+    // #601: each slice's cut is packed and encrypted on a thread of its own,
+    // and its file written and synced on another, while this thread reads,
+    // checks and cuts the stream; the slices are recorded here, in order.
+    let encrypting = archive::Encrypting::new(&staging, &archive_base, &all_pubkeys, packing);
     // tar's own report keeps the folder it ran in beside its command (issue
     // #455: the one place the operator sees what tar read, a snapshot's copy
     // of the folder included); `stage_sets.tar_command` names no folder.
@@ -1085,59 +1063,152 @@ fn stage_create_inner(
             tar_version: tar_version.clone(),
         }
     };
-    let finished = match read {
-        Ok(finished) => finished,
-        Err(e) => {
-            // tar's own exit, once its stream is no longer read, and what it
-            // said: kept whichever way this ends (issue #343).
-            let finish = run.finish().ok();
-            let stopped = crate::signal::is_interrupted();
-            let outcome = if stopped {
-                tar_report::OUTCOME_STOPPED
-            } else {
-                tar_report::OUTCOME_FAILED
+    let (finished, rows, totals) = std::thread::scope(|scope| -> Result<_> {
+        let route = if slices_on_threads() {
+            archive::Route::spawn(scope, encrypting)?
+        } else {
+            archive::Route::inline(encrypting)
+        };
+        // #601: each file's sha256 on a thread of its own too.
+        let hashing = if slices_on_threads() {
+            Some(archive::MemberHashing::spawn(scope)?)
+        } else {
+            None
+        };
+        let mut slices = archive::StagedSlices::new(
+            conn,
+            stage_set_id,
+            packing,
+            slice_size,
+            &unit.name,
+            &on_slice,
+            route,
+        );
+        if let Some(hashing) = &hashing {
+            slices.feed_hasher(hashing.sender());
+        }
+        let mut sink = archive::StageSink {
+            cutter: cut::Cutter::new(slice_size, &mut slices)?,
+            rows: Vec::new(),
+            hashing,
+        };
+        let read = crate::tar::read_stream(
+            run.take_stdout(),
+            scan.entries.iter().map(|e| e.listed.clone()),
+            crate::tar::Rules {
+                acls: resolved.preserve_acls,
+            },
+            crate::idmap::Collector::new(),
+            &mut sink,
+        );
+        let finished = match read {
+            Ok(finished) => finished,
+            Err(e) => {
+                #[cfg(test)]
+                files::faults::stream_refused();
+                // tar's own exit, once its stream is no longer read, and what it
+                // said: kept whichever way this ends (issue #343).
+                let finish = run.finish().ok();
+                let stopped = crate::signal::is_interrupted();
+                let outcome = if stopped {
+                    tar_report::OUTCOME_STOPPED
+                } else {
+                    tar_report::OUTCOME_FAILED
+                };
+                tar_report::record(
+                    conn,
+                    stage_set_id,
+                    &unit.name,
+                    snapshot.version,
+                    &report(outcome, finish.as_ref()),
+                );
+                if stopped {
+                    return Err(TapectlError::Interrupted(stopped_archiving(
+                        &snapshot.source_path,
+                    )));
+                }
+                // #601: a slice that failed before the reader refused is
+                // the stage's error, as serially, whichever thread noticed
+                // first.
+                drop(sink);
+                if let Some(earlier) = slices.earlier_failure() {
+                    return Err(earlier);
+                }
+                return Err(stream_refused(&unit.name, e, finish.as_ref()));
+            }
+        };
+        let finish = run.finish()?;
+        let archive::StageSink {
+            cutter,
+            mut rows,
+            hashing,
+        } = sink;
+        if !finish.is_clean() {
+            #[cfg(test)]
+            files::faults::stream_refused();
+            if let Some(earlier) = slices.earlier_failure() {
+                tar_report::record(
+                    conn,
+                    stage_set_id,
+                    &unit.name,
+                    snapshot.version,
+                    &report(tar_report::OUTCOME_FAILED, Some(&finish)),
+                );
+                return Err(earlier);
+            }
+            let outcome = match finish {
+                crate::tar::TarFinish::FilesChanged { .. } => tar_report::OUTCOME_FILES_CHANGED,
+                _ => tar_report::OUTCOME_FAILED,
             };
             tar_report::record(
                 conn,
                 stage_set_id,
                 &unit.name,
                 snapshot.version,
-                &report(outcome, finish.as_ref()),
+                &report(outcome, Some(&finish)),
             );
-            if stopped {
-                return Err(TapectlError::Interrupted(stopped_archiving(
-                    &snapshot.source_path,
-                )));
-            }
-            return Err(stream_refused(&unit.name, e, finish.as_ref()));
+            return Err(tar_failed(&unit.name, &finish));
         }
-    };
-    let finish = run.finish()?;
-    if !finish.is_clean() {
-        let outcome = match finish {
-            crate::tar::TarFinish::FilesChanged { .. } => tar_report::OUTCOME_FILES_CHANGED,
-            _ => tar_report::OUTCOME_FAILED,
+        // #601: the last slices are finished after tar's stream has ended.
+        // tar's report says complete once every slice is staged, and failed
+        // when one failed, as when a slice fails while the stream is read.
+        let failed = |e: TapectlError| {
+            tar_report::record(
+                conn,
+                stage_set_id,
+                &unit.name,
+                snapshot.version,
+                &report(tar_report::OUTCOME_FAILED, Some(&finish)),
+            );
+            e
         };
+        let made = match cutter.finish() {
+            Ok((made, _)) => made,
+            Err(e) => return Err(failed(slices.earlier_failure().unwrap_or(e))),
+        };
+        let totals = slices.finish().map_err(&failed)?;
+        // Every block is with the member hasher and the slices' feed is
+        // gone: its digests, in member order, fill the rows.
+        if let Some(hashing) = hashing {
+            let digests = hashing.digests();
+            crate::tar::stream::fill_hashes(&mut rows, digests).map_err(|e| {
+                failed(TapectlError::Other(format!(
+                    "unit \"{}\": the files' hashes do not agree with the stream ({e}); \
+                     nothing was staged",
+                    unit.name
+                )))
+            })?;
+        }
         tar_report::record(
             conn,
             stage_set_id,
             &unit.name,
             snapshot.version,
-            &report(outcome, Some(&finish)),
+            &report(tar_report::OUTCOME_COMPLETE, Some(&finish)),
         );
-        return Err(tar_failed(&unit.name, &finish));
-    }
-    tar_report::record(
-        conn,
-        stage_set_id,
-        &unit.name,
-        snapshot.version,
-        &report(tar_report::OUTCOME_COMPLETE, Some(&finish)),
-    );
-    let archive::StageSink { cutter, rows } = sink;
-    let (made, slices) = cutter.finish()?;
-    let totals = slices.totals;
-    debug_assert_eq!(made, totals.slices);
+        debug_assert_eq!(made, totals.slices);
+        Ok((finished, rows, totals))
+    })?;
     phase.done();
     info!(
         slices = totals.slices,
@@ -2417,12 +2488,14 @@ pub(crate) fn make_durable(file: &fs::File, path: &Path) -> Result<()> {
 }
 
 /// Test-only: what the staging pipeline made durable and recorded, in
-/// order, on this thread (issue #409) — how a test asserts that every `.age`
-/// is synced before its row is written.
+/// order, on this thread and on the staging threads it starts
+/// ([`Carried`]; issue #409) — how a test asserts that every `.age` is
+/// synced before its row is written.
 #[cfg(test)]
 pub(crate) mod durability {
     use std::cell::RefCell;
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum Event {
@@ -2432,17 +2505,117 @@ pub(crate) mod durability {
         Recorded(PathBuf),
     }
 
+    /// The events, and the name of the thread each sync ran on.
+    #[derive(Debug, Default)]
+    pub(crate) struct Log {
+        events: Vec<Event>,
+        synced_on: Vec<(PathBuf, Option<String>)>,
+    }
+
     thread_local! {
-        static LOG: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+        static LOG: RefCell<Arc<Mutex<Log>>> = RefCell::new(Arc::default());
     }
 
     pub(crate) fn note(event: Event) {
-        LOG.with(|l| l.borrow_mut().push(event));
+        if let Event::Synced(path) = &event {
+            let name = std::thread::current().name().map(str::to_string);
+            LOG.with(|l| {
+                l.borrow()
+                    .lock()
+                    .unwrap()
+                    .synced_on
+                    .push((path.clone(), name))
+            });
+        }
+        LOG.with(|l| l.borrow().lock().unwrap().events.push(event));
     }
 
-    /// Everything recorded on this thread so far, clearing the log.
+    /// Everything recorded so far, clearing the log.
     pub(crate) fn take() -> Vec<Event> {
-        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+        LOG.with(|l| std::mem::take(&mut l.borrow().lock().unwrap().events))
+    }
+
+    /// Each sync so far and the thread it ran on, clearing them.
+    pub(crate) fn take_synced_on() -> Vec<(PathBuf, Option<String>)> {
+        LOG.with(|l| std::mem::take(&mut l.borrow().lock().unwrap().synced_on))
+    }
+
+    pub(crate) fn share() -> Arc<Mutex<Log>> {
+        LOG.with(|l| l.borrow().clone())
+    }
+
+    pub(crate) fn adopt(log: Arc<Mutex<Log>>) {
+        LOG.with(|l| *l.borrow_mut() = log);
+    }
+}
+
+/// What a staging thread carries of the thread that starts it (#601): in a
+/// test build, that thread's test hooks — the durability log, the packer's
+/// bend, the injected faults — so a hook armed on a test's thread still
+/// fires, and a log still fills, when the work it watches runs on another
+/// thread. Nothing in any other build.
+#[derive(Clone, Default)]
+pub(crate) struct Carried {
+    #[cfg(test)]
+    durability: std::sync::Arc<std::sync::Mutex<durability::Log>>,
+    #[cfg(test)]
+    pack: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    faults: std::sync::Arc<std::sync::Mutex<files::faults::Faults>>,
+}
+
+impl Carried {
+    /// The calling thread's hooks.
+    pub(crate) fn capture() -> Self {
+        Carried {
+            #[cfg(test)]
+            durability: durability::share(),
+            #[cfg(test)]
+            pack: files::pack_hook::share(),
+            #[cfg(test)]
+            faults: files::faults::share(),
+        }
+    }
+
+    /// Take them as the calling thread's own.
+    pub(crate) fn install(&self) {
+        #[cfg(test)]
+        {
+            durability::adopt(self.durability.clone());
+            files::pack_hook::adopt(self.pack.clone());
+            files::faults::adopt(self.faults.clone());
+        }
+    }
+}
+
+/// Whether a stage's slices are encrypted and written on threads of their
+/// own (#601). Always, unless a test asks this thread's stages for the
+/// serial baseline the parallel staging is held to ([`serial_hook`]).
+fn slices_on_threads() -> bool {
+    #[cfg(test)]
+    if serial_hook::get() {
+        return false;
+    }
+    true
+}
+
+/// Test-only: stage on this thread with every slice encrypted and written
+/// on the calling thread itself, as before #601 — the baseline the parallel
+/// staging's bytes are compared with.
+#[cfg(test)]
+pub(crate) mod serial_hook {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SERIAL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn set(serial: bool) {
+        SERIAL.with(|s| s.set(serial));
+    }
+
+    pub(super) fn get() -> bool {
+        SERIAL.with(|s| s.get())
     }
 }
 

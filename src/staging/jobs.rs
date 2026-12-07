@@ -40,10 +40,21 @@ pub const MAX_JOBS: usize = 16;
 
 /// What one stage in flight may hold of the host's memory apart from its
 /// compressor: the stream reader's (a member's extension headers, at most
-/// `tar::stream::MAX_EXTENDED` = 64 MiB, and a 64 KiB chunk), the slice
-/// file's 1 MiB buffer and the bounded hash queues, with room to spare:
-/// 192 MiB in all. Packing holds no slice whole (`staging::pack` writes each
-/// frame as the cut comes), but a compressed staging adds its encoder's and
+/// `tar::stream::MAX_EXTENDED` = 64 MiB, and a 64 KiB chunk), and the bytes
+/// in flight between its threads (#601: `staging::files`' two budgets, 16
+/// MiB of plaintext between the reader and the encryption and 16 MiB of
+/// ciphertext between the encryption and the slice files' writers, the hash
+/// queues' blocks among them), with room to spare: 192 MiB in all. Each
+/// stage also keeps about four cores busy (the reader, the encryption, the
+/// two hashes, the files' hash) where it kept about two before #601, and
+/// holds at most 21 threads, whatever the slice size: the reader, tar's
+/// standard-error reader (`tar::drain`), the member hasher, the encryption
+/// and the open slice's plaintext hash, and for each of the at most `staging::archive::SLICES_IN_FLIGHT`
+/// (8) slices begun and not yet recorded, its file's writer and that
+/// writer's hash; beside them, tar itself, and the session's one progress
+/// ticker that every stage shares. Packing holds no slice whole
+/// (`staging::pack` writes each frame as the cut comes), but a compressed
+/// staging adds its encoder's and
 /// decoder's memory, which its level decides (#570): [`job_memory`] adds
 /// `Packing::memory`, xz's own table giving 674 MiB (+65 MiB to decode) at
 /// level 9.
