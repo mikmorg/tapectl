@@ -4707,6 +4707,12 @@ second step).
        cartridge prompt and its `read` is taken only at the next input. It hung 13 of 3,000
        runs of a minimal script. A fix changes RESTORE.sh's bytes: by item 201 that is a
        minor version and a pin move, both the CTO's. It stays open, low.
+     - **serde_json is bumped into 2.1.1, and the chain runs again** ("Bump, re-run chain").
+       After the merge, master's CI failed its blocking dependency audit: RUSTSEC-2026-0649
+       and RUSTSEC-2026-0650 were published on 2026-12-06. `076f3549` moves serde_json from
+       1.0.149 to 1.0.157 (`Cargo.lock` only). The whole chain on it is GREEN
+       (`docs/runs/2026-12-07-2.1.1-chain-076f3549.md`), and that is the commit 2.1.1's notes
+       name. Item 336 then ruled that 2.1.1 is tagged and never installed.
 
 336. **Everything tapectl writes is post-quantum, in 2.2.0.** (2026-12-07.) The CTO: "I am
      now requiring post-quantum end to end. Resolve this." The CTO then ruled the four
@@ -4760,6 +4766,7 @@ second step).
          envelopes in the gate and in the Ubuntu 26.04 container.
        - **A new recorded tape,** written by 2.2.0 beside `recorded-2.0.0`, holds the
          post-quantum format for every later build.
+
 337. **2.2.0 starts afresh; it does not carry a 2.x home forward.** (2026-12-07.) A 2.0 or 2.1
      home holds X25519 tenant, operator and escrow keys. `key rotate` replaces a tenant's,
      but no command replaces the escrow (ADR-0005, #139), and age refuses to mix
