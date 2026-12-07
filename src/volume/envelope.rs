@@ -550,6 +550,13 @@ mod tests {
         members: &[(&str, Vec<u8>)],
         recipient: &str,
     ) -> ParsedIndexEntry {
+        let tar_bytes = envelope_tar(members);
+        let ct = crate::staging::encrypt_data(&tar_bytes, &[recipient.to_string()]).unwrap();
+        store_ciphertext(store, position, type_label, ct)
+    }
+
+    /// An envelope's plaintext: `members` as a tar.
+    fn envelope_tar(members: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         for (name, bytes) in members {
             let mut header = tar::Header::new_gnu();
@@ -558,8 +565,16 @@ mod tests {
             header.set_cksum();
             builder.append_data(&mut header, name, &bytes[..]).unwrap();
         }
-        let tar_bytes = builder.into_inner().unwrap();
-        let ct = crate::staging::encrypt_data(&tar_bytes, &[recipient.to_string()]).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    /// `ct` laid down at `position`, with the front index's entry for it.
+    fn store_ciphertext(
+        store: &mut crate::store::MemStore,
+        position: i32,
+        type_label: &str,
+        ct: Vec<u8>,
+    ) -> ParsedIndexEntry {
         if store.files.len() <= position as usize {
             store.files.resize(position as usize + 1, Vec::new());
         }
@@ -741,6 +756,47 @@ mod tests {
         .unwrap_or_else(|e| panic!("opens: {e:?}"));
         let missing = err(bare.file_table(42).err().expect("refused"));
         assert!(missing.contains("holds no member"), "{missing}");
+    }
+
+    /// Item 336 (step 2a): an envelope sealed to a post-quantum recipient
+    /// opens with that identity held after X25519 ones, which match nothing
+    /// and are passed over; without it the same X25519 identities are "not
+    /// a recipient", never a failure.
+    #[test]
+    fn a_post_quantum_envelope_opens_with_its_identity_among_x25519_ones() {
+        let pq = age::pq::Identity::generate();
+        let to = pq.to_public();
+        #[allow(deprecated)] // the X25519 keys a home holds today
+        let x25519: Vec<AnyIdentity> = (0..2)
+            .map(|_| age::x25519::Identity::generate().into())
+            .collect();
+        let unit = gen_unit(42, true);
+        let manifest_text =
+            layout::generate_manifest_toml("VOL001", "alpha", std::slice::from_ref(&unit));
+        let plain = envelope_tar(&[("MANIFEST.toml", manifest_text.into_bytes())]);
+        let mut ct = Vec::new();
+        let mut w = age::Encryptor::with_recipients(std::iter::once(&to as &dyn age::Recipient))
+            .unwrap()
+            .wrap_output(&mut ct)
+            .unwrap();
+        w.write_all(&plain).unwrap();
+        w.finish().unwrap();
+        assert!(ct.windows(18).any(|w| w == b"-> mlkem768x25519 "));
+        let mut store = crate::store::MemStore::new(512 * 1024);
+        let entry = store_ciphertext(&mut store, 4, "tenant_envelope", ct);
+        let scratch = tempfile::tempdir().unwrap();
+
+        let mut ids = x25519.clone();
+        ids.push(AnyIdentity::from(pq));
+        let env = open_envelope(&mut store, &entry, &ids, scratch.path())
+            .unwrap_or_else(|e| panic!("opens: {e:?}"));
+        assert_eq!(env.type_label, "tenant_envelope");
+        assert_eq!(env.manifest.units.len(), 1);
+
+        assert!(matches!(
+            open_envelope(&mut store, &entry, &x25519, scratch.path()),
+            Err(OpenError::NoMatchingKey)
+        ));
     }
 
     /// A manifest with no units is well-formed (an empty tenant envelope),

@@ -502,6 +502,99 @@ mod tests {
         assert!(err.to_string().contains("decrypt"), "{err}");
     }
 
+    // ── post-quantum files (ADR-0012 item 336, step 2a) ──────────────
+
+    /// A post-quantum (mlkem768x25519) identity and its recipient.
+    fn pq_keypair() -> (AnyIdentity, age::pq::Recipient) {
+        let id = age::pq::Identity::generate();
+        let to = id.to_public();
+        (AnyIdentity::from(id), to)
+    }
+
+    /// `plain` sealed to `to` by the `age` crate itself: tapectl writes
+    /// X25519 still, so a post-quantum file is made here.
+    fn enc_pq(plain: &[u8], to: &age::pq::Recipient) -> Vec<u8> {
+        use std::io::Write;
+        let mut out = Vec::new();
+        let mut w = age::Encryptor::with_recipients(std::iter::once(to as &dyn age::Recipient))
+            .unwrap()
+            .wrap_output(&mut out)
+            .unwrap();
+        w.write_all(plain).unwrap();
+        w.finish().unwrap();
+        out
+    }
+
+    /// A post-quantum file reads chunk by chunk as an X25519 one does, with
+    /// its identity alone or held after X25519 ones that match nothing, and
+    /// one flipped byte costs exactly its own chunk.
+    #[test]
+    fn a_post_quantum_file_reads_chunk_by_chunk_and_a_flipped_byte_costs_its_chunk() {
+        let (id, to) = pq_keypair();
+        let plain = pattern(3 * CHUNK + 1000);
+        let cipher = enc_pq(&plain, &to);
+        assert!(
+            cipher.windows(18).any(|w| w == b"-> mlkem768x25519 "),
+            "a post-quantum stanza"
+        );
+        let (got, damaged, chunks) = read_all(&cipher, &id);
+        assert_eq!(got, plain);
+        assert!(damaged.is_empty(), "{damaged:?}");
+        assert_eq!(chunks, 4);
+
+        let (x1, _) = keypair();
+        let (x2, _) = keypair();
+        let (v, got) = outcomes(&cipher, &[x1, x2, id.clone()], cipher.len() as u64);
+        assert!(
+            v.len() == 4 && v.iter().all(|n| *n == Next::Authentic),
+            "{v:?}"
+        );
+        assert_eq!(got, plain);
+
+        let header = cipher.len() - (3 * ENCRYPTED_CHUNK + 1000 + TAG);
+        let mut hurt = cipher.clone();
+        hurt[header + ENCRYPTED_CHUNK + 777] ^= 0x01;
+        let (got, damaged, _) = read_all(&hurt, &id);
+        assert_eq!(damaged, vec![(CHUNK as u64, CHUNK)]);
+        assert_eq!(&got[..CHUNK], &plain[..CHUNK], "the chunk before is whole");
+        assert!(
+            got[CHUNK..2 * CHUNK].iter().all(|&b| b == 0),
+            "the hole is zeros, never the unauthenticated plaintext"
+        );
+        assert_eq!(&got[2 * CHUNK..], &plain[2 * CHUNK..], "the chunks after");
+    }
+
+    /// The wrong post-quantum key, and an X25519 key, are refused before any
+    /// chunk in the very words the wrong X25519 key is, the words a restore
+    /// reads as "not a recipient" (`restore::is_no_matching_key`).
+    #[test]
+    fn the_wrong_post_quantum_key_is_refused_as_the_wrong_x25519_key_is() {
+        let refusal = |cipher: &[u8], ids: &[AnyIdentity]| {
+            open(Cursor::new(cipher.to_vec()), ids, cipher.len() as u64)
+                .err()
+                .expect("the wrong key opens nothing")
+                .to_string()
+        };
+        let (_, public) = keypair();
+        let (x_other, _) = keypair();
+        let x_cipher = enc(b"secret", std::slice::from_ref(&public));
+        let x_wrong = refusal(&x_cipher, std::slice::from_ref(&x_other));
+
+        let (_, to) = pq_keypair();
+        let (pq_other, _) = pq_keypair();
+        let pq_cipher = enc_pq(b"secret", &to);
+        assert_eq!(
+            refusal(&pq_cipher, std::slice::from_ref(&pq_other)),
+            x_wrong
+        );
+        assert_eq!(refusal(&pq_cipher, std::slice::from_ref(&x_other)), x_wrong);
+        assert_eq!(refusal(&x_cipher, std::slice::from_ref(&pq_other)), x_wrong);
+        assert!(
+            x_wrong.contains(&age::DecryptError::NoMatchingKeys.to_string()),
+            "{x_wrong}"
+        );
+    }
+
     /// The finding behind this module, pinned so a future `age` that fixes it
     /// is noticed: after a bad chunk `StreamReader` cannot be driven to the
     /// next one by `Seek`, because the failed chunk's state stays behind.

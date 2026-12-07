@@ -827,6 +827,41 @@ mod tests {
         }
     }
 
+    /// A post-quantum identity's (public, secret) text, as `age-keygen -pq`
+    /// writes them.
+    fn pq_keypair() -> (String, String) {
+        let id = age::pq::Identity::generate();
+        (
+            id.to_public().to_string(),
+            id.to_string().expose_secret().to_string(),
+        )
+    }
+
+    /// Adoption's policy is not changed by item 336's step 2a: a post-quantum
+    /// identity is refused as it always was, as a line that is not a valid
+    /// X25519 identity, alone or after an X25519 line.
+    #[test]
+    fn adoption_still_refuses_a_post_quantum_identity_as_not_x25519() {
+        let tmp = TempDir::new().unwrap();
+        let (_, secret) = pq_keypair();
+        let x = generate_keypair();
+        for (content, want) in [
+            (
+                format!("{secret}\n"),
+                "line 1 is not a valid age X25519 identity",
+            ),
+            (
+                format!("{}\n{secret}\n", x.secret_key),
+                "line 2 is not a valid age X25519 identity",
+            ),
+        ] {
+            let msg = refusal(tmp.path(), content.as_bytes());
+            assert!(msg.contains("is not a single age X25519 identity"), "{msg}");
+            assert!(msg.contains(want), "want {want:?} in: {msg}");
+            assert!(!msg.contains(&secret), "a refusal never echoes a secret");
+        }
+    }
+
     #[test]
     fn adoption_refuses_a_missing_file_a_directory_and_an_oversized_file() {
         let tmp = TempDir::new().unwrap();
@@ -925,6 +960,47 @@ mod tests {
             assert!(msg.contains(want), "want {want:?} in: {msg}");
             assert!(!msg.contains(&a.secret_key), "never echoes a secret: {msg}");
         }
+    }
+
+    /// Item 336 (step 2a): a key file holding a post-quantum identity loads,
+    /// alone or beside an X25519 one, through `--key` and through the home's
+    /// `keys/`.
+    #[test]
+    fn a_post_quantum_key_file_loads_through_key_and_through_the_homes_keys() {
+        let tmp = TempDir::new().unwrap();
+        let (public, secret) = pq_keypair();
+        assert!(secret.starts_with("AGE-SECRET-KEY-PQ-1"), "age's PQ form");
+        let path = tmp.path().join("pq.key");
+        fs::write(
+            &path,
+            format!("# created: 2026-12-07T00:00:00Z\n# public key: {public}\n{secret}\n"),
+        )
+        .unwrap();
+        let file = KeyFile::read(&path).unwrap();
+        assert_eq!(file.identities().len(), 1);
+        assert_eq!(file.identities()[0].kind(), IdentityKind::MlKem768X25519);
+        assert_eq!(file.identities()[0].to_public(), public);
+        assert!(!format!("{file:?}").contains("AGE-SECRET-KEY"));
+
+        let x = generate_keypair();
+        let both = tmp.path().join("both.key");
+        fs::write(&both, format!("{}\n{secret}\n", x.secret_key)).unwrap();
+        let kinds: Vec<IdentityKind> = KeyFile::read(&both)
+            .unwrap()
+            .identities()
+            .iter()
+            .map(|i| i.kind())
+            .collect();
+        assert_eq!(kinds, [IdentityKind::X25519, IdentityKind::MlKem768X25519]);
+
+        let keys_dir = tmp.path().join("keys");
+        let (pub_path, key_path) = key_paths(&keys_dir, "fam", "pq");
+        save_public_key(&pub_path, &public).unwrap();
+        save_secret_key(&key_path, &secret).unwrap();
+        let minted = generate_and_save(&keys_dir, "fam", "primary").unwrap();
+        let conn = catalog(&["fam"], &[]);
+        let loaded = load_tenant_identities(&conn, &keys_dir, "fam").unwrap();
+        assert_eq!(publics(&loaded), sorted(vec![public, minted.public_key]));
     }
 
     #[test]

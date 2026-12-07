@@ -815,6 +815,112 @@ fn tempfile_key() -> std::path::PathBuf {
     p
 }
 
+/// The `age` stand-in reads both kinds of identity by their prefix, as Go
+/// `age` 1.3 and later does (ADR-0012 item 336): an X25519 file and a
+/// post-quantum (mlkem768x25519) one each decrypt with their own key file,
+/// and a key for neither is age's "no identity matched", the words
+/// RESTORE.sh's `not_a_recipient` reads.
+#[test]
+fn the_age_stand_in_decrypts_x25519_and_post_quantum_files_alike() {
+    use age::secrecy::ExposeSecret;
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let seal = |recipient: &dyn age::Recipient, plain: &[u8], name: &str| {
+        let mut out = Vec::new();
+        let mut w = age::Encryptor::with_recipients(std::iter::once(recipient))
+            .unwrap()
+            .wrap_output(&mut out)
+            .unwrap();
+        w.write_all(plain).unwrap();
+        w.finish().unwrap();
+        let p = dir.path().join(name);
+        std::fs::write(&p, out).unwrap();
+        p
+    };
+    let key_file = |public: String, secret: String, name: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(
+            &p,
+            format!("# created: 2026-12-07T00:00:00Z\n# public key: {public}\n{secret}\n"),
+        )
+        .unwrap();
+        p.display().to_string()
+    };
+    #[allow(deprecated)] // a classic key, the X25519 case
+    let (x_file, x_key) = {
+        let x = age::x25519::Identity::generate();
+        (
+            seal(&x.to_public(), b"classic", "x.age"),
+            key_file(
+                x.to_public().to_string(),
+                x.to_string().expose_secret().to_string(),
+                "x.key",
+            ),
+        )
+    };
+    let pq = age::pq::Identity::generate();
+    let pq_file = seal(&pq.to_public(), b"post-quantum", "pq.age");
+    let pq_secret = pq.to_string().expose_secret().to_string();
+    assert!(
+        pq_secret.starts_with("AGE-SECRET-KEY-PQ-1"),
+        "age's PQ form"
+    );
+    let pq_key = key_file(pq.to_public().to_string(), pq_secret, "pq.key");
+    let other = age::pq::Identity::generate();
+    let other_key = key_file(
+        other.to_public().to_string(),
+        other.to_string().expose_secret().to_string(),
+        "other.key",
+    );
+    let age_bin = heir::heir_age_binary();
+    let run = |keys: &[&str], file: &Path| {
+        let mut c = std::process::Command::new(&age_bin);
+        c.arg("-d");
+        for k in keys {
+            c.args(["-i", k]);
+        }
+        c.arg(file).output().unwrap()
+    };
+    for (keys, file, plain) in [
+        (vec![x_key.as_str()], &x_file, &b"classic"[..]),
+        (vec![pq_key.as_str()], &pq_file, &b"post-quantum"[..]),
+        (
+            vec![x_key.as_str(), pq_key.as_str()],
+            &pq_file,
+            &b"post-quantum"[..],
+        ),
+        (
+            vec![pq_key.as_str(), x_key.as_str()],
+            &x_file,
+            &b"classic"[..],
+        ),
+    ] {
+        let o = run(&keys, file);
+        assert!(
+            o.status.success(),
+            "{keys:?} {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(o.stdout, plain);
+    }
+    for (keys, file) in [
+        (vec![other_key.as_str()], &pq_file),
+        (vec![x_key.as_str()], &pq_file),
+        (vec![pq_key.as_str()], &x_file),
+    ] {
+        let o = run(&keys, file);
+        assert!(!o.status.success());
+        assert!(o.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr),
+            "age: error: no identity matched any of the file's recipients\n",
+            "{keys:?} {}",
+            file.display()
+        );
+    }
+}
+
 // ---- --list ----
 
 #[test]
