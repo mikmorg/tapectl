@@ -1323,12 +1323,22 @@ fn evict_from_page_cache(dir: &Path) {
 }
 
 /// Bytes the kernel fetched from, and sent to, the block layer for this
-/// process (`/proc/self/io`: every thread of it) and, separately, for the
-/// children it has reaped (`RUSAGE_CHILDREN`'s `ru_inblock`/`ru_oublock`, in
-/// 512-byte blocks) — tar, here. Both are page-cache misses and writeback,
-/// not `read(2)` calls: a read the cache answers does not count. Read twice
-/// and subtract; the suite runs with `--test-threads=1`, so no other
-/// scenario's children are reaped in between.
+/// process (`/proc/self/io`: every thread of it) and for the children it has
+/// reaped (`RUSAGE_CHILDREN`'s `ru_inblock`/`ru_oublock`, in 512-byte blocks)
+/// — tar, here. Both are page-cache misses and writeback, not `read(2)`
+/// calls: a read the cache answers does not count. Read twice and subtract;
+/// the suite runs with `--test-threads=1`, so no other scenario's children
+/// are reaped in between.
+///
+/// `/proc/self/io` already INCLUDES the reaped children: when a parent reaps
+/// a child, Linux adds the child's I/O to the parent's whole-process figure
+/// (`wait_task_zombie`, kernel/exit.c). So the process's total is `own_*`
+/// alone, the children's share is `child_*`, and this process's own share
+/// is the difference. Until 2.1.1 [`IoBytes::read`] added the two and so
+/// counted tar twice: 2.00x where the disk read 1.00x (measured on vm-desk1,
+/// kernel 7.0: one 64 MiB `cat` child moved both figures by 64 MiB). It was
+/// hidden while dar read the source from the page cache tapectl's own hash
+/// had filled, and showed once tar became the only reader (2.0.0).
 #[derive(Clone, Copy)]
 struct IoBytes {
     own_read: u64,
@@ -1365,12 +1375,24 @@ impl IoBytes {
         }
     }
 
+    /// Everything this process and its reaped children read from disk.
     fn read(self) -> u64 {
-        self.own_read + self.child_read
+        self.own_read
     }
 
+    /// Everything this process and its reaped children wrote to disk.
     fn written(self) -> u64 {
-        self.own_written + self.child_written
+        self.own_written
+    }
+
+    /// This process's own share of [`IoBytes::read`], the children's taken out.
+    fn self_read(self) -> u64 {
+        self.own_read.saturating_sub(self.child_read)
+    }
+
+    /// This process's own share of [`IoBytes::written`].
+    fn self_written(self) -> u64 {
+        self.own_written.saturating_sub(self.child_written)
     }
 }
 
@@ -1401,7 +1423,7 @@ fn mib_per_s(bytes: u64, over: Duration) -> f64 {
 /// upper bound is the one-read-per-byte promise of #370 and #441 with room
 /// for what is not the source (this test binary's own page-ins, the catalog;
 /// before #441 the archiver's `fadvise` made the second read come off the disk: 1.96x
-/// on a 2 GiB fixture); the lower bound is the positive control for the
+/// on a 2 GiB fixture, measured by #441's bench driver, not by this test); the lower bound is the positive control for the
 /// eviction: under half means the source came from the cache, or the scratch
 /// is a filesystem that reads no blocks, and every figure here would measure
 /// the page cache. Never a timing.
@@ -1529,16 +1551,16 @@ fn perf_staging_throughput_per_pass() {
     let ratio = io.read() as f64 / source_bytes as f64;
     eprintln!(
         "[perf] stage_throughput read from disk {:.1} MiB = {ratio:.2}x the source \
-         (own {:.1} MiB, tar and other children {:.1} MiB)",
+         (tapectl itself {:.1} MiB, tar and other children {:.1} MiB)",
         mib(io.read()),
-        mib(io.own_read),
+        mib(io.self_read()),
         mib(io.child_read),
     );
     eprintln!(
-        "[perf] stage_throughput written {:.1} MiB (own {:.1}, children {:.1}); \
+        "[perf] stage_throughput written {:.1} MiB (tapectl itself {:.1}, children {:.1}); \
          staged slices {:.1} MiB from a {:.1} MiB tar stream",
         mib(io.written()),
-        mib(io.own_written),
+        mib(io.self_written()),
         mib(io.child_written),
         mib(slice_bytes as u64),
         mib(plain_bytes as u64),
