@@ -365,7 +365,9 @@ fn secret_of(h: &Home, tenant: &str) -> String {
         tapectl::crypto::identity::AnyIdentity::X25519(id) => {
             id.to_string().expose_secret().to_string()
         }
-        tapectl::crypto::identity::AnyIdentity::Pq(id) => id.to_string().expose_secret().to_string(),
+        tapectl::crypto::identity::AnyIdentity::Pq(id) => {
+            id.to_string().expose_secret().to_string()
+        }
     }
 }
 

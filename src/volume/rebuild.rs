@@ -1454,10 +1454,7 @@ fn attest_escrow(
     let Some(registered) = crate::db::queries::escrow_public_key(conn)? else {
         return Ok(());
     };
-    let Some(escrow_id) = identities
-        .iter()
-        .find(|id| id.to_public() == registered)
-    else {
+    let Some(escrow_id) = identities.iter().find(|id| id.to_public() == registered) else {
         return Ok(());
     };
     report.key_is_escrow = true;

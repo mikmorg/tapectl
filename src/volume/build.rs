@@ -2371,7 +2371,8 @@ mod tests {
             panic!("expected Materialized");
         };
         let ciphertext = std::fs::read(path).unwrap();
-        let identity: crate::crypto::identity::AnyIdentity = secret_key.parse().expect("valid age identity");
+        let identity: crate::crypto::identity::AnyIdentity =
+            secret_key.parse().expect("valid age identity");
         let decryptor = age::Decryptor::new(ciphertext.as_slice()).expect("valid age ciphertext");
         let mut reader = decryptor
             .decrypt(std::iter::once(&identity as &dyn age::Identity))

@@ -109,9 +109,9 @@ use sha2::Digest;
 use tracing::{info, warn};
 
 use super::{Detachable, WritePositionInfo};
-use crate::crypto::identity::AnyIdentity;
 use crate::config::{Config, LtoBackendConfig};
 use crate::crypto::chunks::{self, Next};
+use crate::crypto::identity::AnyIdentity;
 use crate::error::{Result, TapectlError};
 use crate::pass_count::Sha256;
 use crate::progress;

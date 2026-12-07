@@ -1242,7 +1242,10 @@ mod parallel_tests {
         ids: Vec<IdRow>,
     }
 
-    fn identities(conn: &Connection, paths: &TapectlPaths) -> Vec<crate::crypto::identity::AnyIdentity> {
+    fn identities(
+        conn: &Connection,
+        paths: &TapectlPaths,
+    ) -> Vec<crate::crypto::identity::AnyIdentity> {
         let ids =
             crate::crypto::keys::load_tenant_identities(conn, &paths.keys_dir, "alice").unwrap();
         assert!(!ids.is_empty(), "alice has keys");

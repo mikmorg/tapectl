@@ -988,10 +988,11 @@ fn a_rebuild_contact_takes_exactly_one_health_reading() {
     let secret = vol.operator_secret.clone();
     let key_dir = tempfile::tempdir().unwrap();
     let key = key_file(key_dir.path(), "k.age.key", &secret);
-    let identity: tapectl::crypto::identity::AnyIdentity = tapectl::crypto::keys::read_secret_key(&key)
-        .unwrap()
-        .parse()
-        .unwrap();
+    let identity: tapectl::crypto::identity::AnyIdentity =
+        tapectl::crypto::keys::read_secret_key(&key)
+            .unwrap()
+            .parse()
+            .unwrap();
 
     let mut config = tapectl::config::Config::default();
     let mut bk = backend().clone();
@@ -4115,10 +4116,11 @@ fn a_rebuild_reads_no_tape_while_it_holds_the_write_lock() {
 
     let key_dir = tempfile::tempdir().unwrap();
     let key = key_file(key_dir.path(), "k.age.key", &vol.escrow_secret);
-    let identity: tapectl::crypto::identity::AnyIdentity = tapectl::crypto::keys::read_secret_key(&key)
-        .unwrap()
-        .parse()
-        .unwrap();
+    let identity: tapectl::crypto::identity::AnyIdentity =
+        tapectl::crypto::keys::read_secret_key(&key)
+            .unwrap()
+            .parse()
+            .unwrap();
     let mut store = LockProbeStore {
         inner: vol.store,
         db: db_path,
@@ -7035,10 +7037,11 @@ fn rebuild_with_seal_read(
     let secret = vol.operator_secret.clone();
     let key_dir = tempfile::tempdir().unwrap();
     let key = key_file(key_dir.path(), "k.age.key", &secret);
-    let identity: tapectl::crypto::identity::AnyIdentity = tapectl::crypto::keys::read_secret_key(&key)
-        .unwrap()
-        .parse()
-        .unwrap();
+    let identity: tapectl::crypto::identity::AnyIdentity =
+        tapectl::crypto::keys::read_secret_key(&key)
+            .unwrap()
+            .parse()
+            .unwrap();
     let at = vol.store.files.len() as u32 - 1;
     let mut flaky = FlakyRead {
         inner: &mut vol.store,

@@ -198,7 +198,8 @@ mod tests {
     }
 
     fn decrypt(id: &AnyIdentity, cipher: &[u8]) -> std::result::Result<Vec<u8>, age::DecryptError> {
-        let mut r = age::Decryptor::new(cipher)?.decrypt(std::iter::once(id as &dyn age::Identity))?;
+        let mut r =
+            age::Decryptor::new(cipher)?.decrypt(std::iter::once(id as &dyn age::Identity))?;
         let mut out = Vec::new();
         r.read_to_end(&mut out).unwrap();
         Ok(out)
@@ -207,7 +208,10 @@ mod tests {
     #[test]
     fn both_kinds_parse_by_their_prefix_and_say_which_they_are() {
         let (p, p_secret) = pq();
-        assert!(p_secret.starts_with(PQ_IDENTITY_PREFIX), "age writes PQ upper case");
+        assert!(
+            p_secret.starts_with(PQ_IDENTITY_PREFIX),
+            "age writes PQ upper case"
+        );
         assert_eq!(p.kind(), IdentityKind::MlKem768X25519);
         assert_eq!(p.kind().as_str(), "mlkem768x25519");
         assert!(p.to_public().starts_with("age1pq1"), "{}", p.to_public());
@@ -272,7 +276,10 @@ mod tests {
             let msg = err.to_string();
             assert!(msg.contains(want), "want {want:?} in {msg:?}");
             for secret in [&p_secret, &x_secret, &lower_pq, &lower_x] {
-                assert!(!msg.contains(secret.as_str()), "the secret is echoed: {msg}");
+                assert!(
+                    !msg.contains(secret.as_str()),
+                    "the secret is echoed: {msg}"
+                );
             }
             assert!(!format!("{err:?}").contains("AGE-SECRET-KEY-"), "{err:?}");
         }

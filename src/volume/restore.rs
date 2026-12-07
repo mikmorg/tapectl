@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::{info, warn};
 
-use crate::crypto::identity::AnyIdentity;
 use crate::config::{Config, TapectlPaths};
+use crate::crypto::identity::AnyIdentity;
 use crate::crypto::keys;
 use crate::db::{queries, stage_files, stage_ids};
 use crate::error::{Result, TapectlError};

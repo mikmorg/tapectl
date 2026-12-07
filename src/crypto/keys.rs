@@ -269,22 +269,25 @@ fn scan_identity_lines(
 fn parse_adoptable_identity(bytes: Vec<u8>) -> std::result::Result<AdoptableIdentity, String> {
     const ENCRYPTED: &str = "it is an age-encrypted file (a passphrase-protected identity?) — \
                              decrypt it with `age -d` first and adopt the plain identity file";
-    let mut identities = scan_identity_lines(&bytes, Accept::X25519Only).map_err(|fault| match fault {
-        IdentityFault::Encrypted => ENCRYPTED.to_string(),
-        IdentityFault::NotText => "it is not a text file".to_string(),
-        IdentityFault::Plugin(n) => format!(
-            "line {n} is a plugin identity — tapectl adopts only native X25519 identities \
+    let mut identities =
+        scan_identity_lines(&bytes, Accept::X25519Only).map_err(|fault| match fault {
+            IdentityFault::Encrypted => ENCRYPTED.to_string(),
+            IdentityFault::NotText => "it is not a text file".to_string(),
+            IdentityFault::Plugin(n) => format!(
+                "line {n} is a plugin identity — tapectl adopts only native X25519 identities \
              (AGE-SECRET-KEY-1…)"
-        ),
-        IdentityFault::PublicKey(n) => format!(
-            "line {n} is a public key — adoption needs the SECRET identity file \
+            ),
+            IdentityFault::PublicKey(n) => format!(
+                "line {n} is a public key — adoption needs the SECRET identity file \
              (AGE-SECRET-KEY-1…); `tapectl key import` registers a public key"
-        ),
-        IdentityFault::NotAnIdentityLine(n) => {
-            format!("line {n} is neither a comment nor an age identity at the start of its line")
-        }
-        IdentityFault::Invalid(n) => format!("line {n} is not a valid age X25519 identity"),
-    })?;
+            ),
+            IdentityFault::NotAnIdentityLine(n) => {
+                format!(
+                    "line {n} is neither a comment nor an age identity at the start of its line"
+                )
+            }
+            IdentityFault::Invalid(n) => format!("line {n} is not a valid age X25519 identity"),
+        })?;
     let identity = match identities.len() {
         0 => return Err("it holds no age identity".into()),
         1 => identities.pop().expect("one"),
@@ -878,11 +881,7 @@ mod tests {
         )
         .unwrap();
         let file = KeyFile::read(&two).unwrap();
-        let publics: Vec<String> = file
-            .identities()
-            .iter()
-            .map(|i| i.to_public())
-            .collect();
+        let publics: Vec<String> = file.identities().iter().map(|i| i.to_public()).collect();
         assert_eq!(publics, [a.public_key.clone(), b.public_key.clone()]);
 
         let bare = tmp.path().join("bare.key");
