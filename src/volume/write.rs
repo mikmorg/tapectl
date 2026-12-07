@@ -16293,6 +16293,42 @@ mod tests {
             .expect("production assembly must always COMPUTE this field, never leave it None")
     }
 
+    /// ADR-0012 items 336 and 337: the write paths' key assembly (which
+    /// `volume write`, `volume resume`, `volume rewrite` and the catalog
+    /// pre-flight reach before the drive) refuses an X25519 key of the home
+    /// by name, whichever of the tenant's, the operator's or the escrow's it
+    /// is, and never prints it whole.
+    #[test]
+    fn session_key_assembly_refuses_an_x25519_key_of_the_home_by_name() {
+        for which in ["operator-key", "alpha-key", "test-escrow"] {
+            let (conn, tenant_id, stage_set_id) = escrow_check_fixture();
+            register_escrow(&conn);
+            assemble_session_keys(&conn, &[tenant_id], &[stage_set_id])
+                .unwrap_or_else(|e| panic!("the post-quantum home assembles: {e}"));
+            #[allow(deprecated)] // an X25519 key on purpose, as a 2.1 home holds
+            let x25519 = age::x25519::Identity::generate().to_public().to_string();
+            let changed = conn
+                .execute(
+                    "UPDATE encryption_keys SET public_key = ?1, fingerprint = ?1 WHERE alias = ?2",
+                    params![x25519, which],
+                )
+                .unwrap();
+            assert_eq!(changed, 1, "{which}: one key row");
+            let err = match assemble_session_keys(&conn, &[tenant_id], &[stage_set_id]) {
+                Ok(_) => panic!("{which}: an X25519 key must be refused"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, TapectlError::X25519Recipient { .. }),
+                "{which}: refused by name: {err:?}"
+            );
+            assert!(
+                !err.to_string().contains(&x25519),
+                "{which}: never the whole key"
+            );
+        }
+    }
+
     #[test]
     fn stage_set_staged_before_escrow_registration_is_named_by_the_assembly_path() {
         // The exact real-world ordering from the 2026-09-10 LTO-6 session:

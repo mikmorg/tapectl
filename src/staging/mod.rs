@@ -4450,6 +4450,51 @@ mod tests {
         );
     }
 
+    /// ADR-0012 items 336 and 337: a home holding an X25519 key is refused
+    /// by name (`TapectlError::X25519Recipient`), by the shared pre-flight,
+    /// before the unit's source is read: the source folder is gone here, so
+    /// any read of it (the dotfile's policy, the walk, tar) would have failed
+    /// first with another error. No `stage_sets` row is written and nothing
+    /// reaches staging.
+    #[test]
+    fn stage_create_refuses_an_x25519_key_before_it_reads_the_source() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        #[allow(deprecated)] // an X25519 key on purpose, as a 2.1 home holds
+        let x25519 = age::x25519::Identity::generate().to_public().to_string();
+        conn.execute(
+            "UPDATE encryption_keys SET public_key = ?1, fingerprint = ?1
+             WHERE alias = (SELECT k.alias FROM encryption_keys k JOIN tenants t
+                             ON t.id = k.tenant_id
+                            WHERE t.name = 'alice' AND k.is_active = 1 LIMIT 1)",
+            params![x25519],
+        )
+        .unwrap();
+        config.tar.binary = never_archiving_tar();
+        fs::write(src.join("f.txt"), b"content that must never be read").unwrap();
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        fs::remove_dir_all(&src).unwrap();
+        let before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stage_sets", [], |r| r.get(0))
+            .unwrap();
+
+        let err = stage_create(&conn, &paths, &config, snap_id, false).unwrap_err();
+        assert!(
+            matches!(err, TapectlError::X25519Recipient { .. }),
+            "the X25519 refusal, before any read of the source: {err:?}"
+        );
+        assert!(!err.to_string().contains(&x25519), "never the whole key");
+        let after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stage_sets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after, before, "no stage_sets row");
+        assert_eq!(
+            fs::read_dir(&config.staging.directory).unwrap().count(),
+            0,
+            "nothing reached staging"
+        );
+    }
+
     /// Issue #354 (c): a tenant with no active keys is refused BEFORE tar,
     /// the same way the escrow refusal above is. It used to be checked at
     /// the top of the encryption loop — after `tar` had archived the
