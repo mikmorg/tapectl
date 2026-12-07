@@ -2251,14 +2251,9 @@ mod parallel_tests {
             }
             let _ = tx.send(runs);
         });
-        // A hang guard, not a budget. Item 336 (step 2b): with post-quantum
-        // recipients the two stagings and their read-back (every slice
-        // decrypted, an ML-KEM decapsulation per identity tried per stanza)
-        // took 214 s alone in a debug build (measured), past the three
-        // minutes the X25519 run kept inside.
         let runs = rx
-            .recv_timeout(Duration::from_secs(600))
-            .expect("the stagings returned within ten minutes");
+            .recv_timeout(Duration::from_secs(180))
+            .expect("the stagings returned within three minutes");
         let (serial, asked_serially) = &runs[0];
         let (parallel, asked) = &runs[1];
         let files = serial

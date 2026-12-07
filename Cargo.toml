@@ -81,6 +81,40 @@ nix = { version = "0.29", features = ["inotify", "resource"] }
 # `cargo build`; `cargo check --locked` (lib and bin) proves production needs none of it.
 age = { version = "0.13", features = ["legacy"] }
 
+# Item 336 (step 2b): the post-quantum hot path optimised in debug builds too. Every
+# slice, envelope and kit is sealed to mlkem768x25519 recipients, and an unoptimised
+# ML-KEM encapsulation took about 16 ms; the larger part, measured with perf over the
+# tiny-files staging test, was age-core's header parser (nom) reading 1,557-byte
+# stanzas at opt-level 0. These packages only: tapectl itself stays at debug's
+# opt-level 0. No release byte changes ([profile.release] already optimises
+# everything) and no dependency is added.
+[profile.dev.package.age]
+opt-level = 3
+[profile.dev.package.age-core]
+opt-level = 3
+[profile.dev.package.nom]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.x-wing]
+opt-level = 3
+[profile.dev.package.hpke]
+opt-level = 3
+[profile.dev.package.kem]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.x25519-dalek]
+opt-level = 3
+
 [profile.release]
 lto = true
 strip = true
