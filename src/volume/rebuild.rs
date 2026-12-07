@@ -1423,7 +1423,9 @@ fn span_to_do(
 /// post-quantum header is 70 bytes of version and MAC lines, 1,557 bytes per
 /// `mlkem768x25519` stanza and a grease stanza of up to 190; every write
 /// refuses more than `crypto::recipient::MAX_RECIPIENTS` (41) recipients,
-/// so `age::Decryptor::new` always finds the whole header in what is read.
+/// so `age::Decryptor::new_buffered` always finds the whole header in what
+/// is read (buffered, step 4: age's plain `Decryptor::new` re-parses the
+/// header for every read, about 2 s an open at 41 recipients).
 /// Less than one tape block (512 KiB); `MemStore` pads to its block anyway.
 const ATTEST_HEAD_BYTES: u64 = crate::crypto::MAX_AGE_HEADER_BYTES;
 
@@ -1540,7 +1542,7 @@ fn attest_escrow(
             report.escrow_attest_unreadable += 1;
             continue;
         }
-        let opened = age::Decryptor::new(Cursor::new(head))
+        let opened = age::Decryptor::new_buffered(Cursor::new(head))
             .and_then(|d| d.decrypt(std::iter::once(escrow_id as &dyn age::Identity)));
         match opened {
             Ok(_) => {
@@ -4480,14 +4482,14 @@ mod tests {
         let right_id: AnyIdentity = right.secret_key.parse().unwrap();
         let wrong_id: AnyIdentity = wrong.secret_key.parse().unwrap();
 
-        let ok = age::Decryptor::new(Cursor::new(head.clone()))
+        let ok = age::Decryptor::new_buffered(Cursor::new(head.clone()))
             .and_then(|d| d.decrypt(std::iter::once(&right_id as &dyn age::Identity)));
         assert!(
             ok.is_ok(),
             "the right identity must unwrap from the header alone"
         );
 
-        let no = age::Decryptor::new(Cursor::new(head))
+        let no = age::Decryptor::new_buffered(Cursor::new(head))
             .and_then(|d| d.decrypt(std::iter::once(&wrong_id as &dyn age::Identity)));
         assert!(
             matches!(no, Err(age::DecryptError::NoMatchingKeys)),

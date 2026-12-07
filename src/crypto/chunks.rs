@@ -47,7 +47,7 @@
 //! other copy of it is made, and the buffer is wiped before each reuse.
 
 use std::cell::RefCell;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 
 use age::secrecy::zeroize::{Zeroize, Zeroizing};
 use age::secrecy::{ExposeSecret, SecretBox};
@@ -67,12 +67,25 @@ pub const ENCRYPTED_CHUNK: usize = CHUNK + TAG;
 /// The payload nonce that follows the header.
 const PAYLOAD_NONCE: usize = 16;
 
-/// Counts and records the bytes read through it while `recording`.
+/// Counts and records the bytes TAKEN through it while `recording`: read,
+/// or consumed as a [`BufRead`]. Its buffer reads ahead of what is taken,
+/// and keeps what it read ahead for the chunks: so the count and the record
+/// end exactly where age's header read stopped (step 4: age's buffered
+/// header read takes whole lines, and the nonce by `read_exact`).
 struct Tap<R> {
-    inner: R,
+    inner: BufReader<R>,
     seen: Vec<u8>,
     count: u64,
     recording: bool,
+}
+
+impl<R> Tap<R> {
+    fn took(&mut self, bytes: usize) {
+        self.count += bytes as u64;
+        if self.recording {
+            self.seen.extend_from_slice(&self.inner.buffer()[..bytes]);
+        }
+    }
 }
 
 impl<R: Read> Read for Tap<R> {
@@ -83,6 +96,17 @@ impl<R: Read> Read for Tap<R> {
             self.seen.extend_from_slice(&buf[..n]);
         }
         Ok(n)
+    }
+}
+
+impl<R: Read> BufRead for Tap<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.took(amt);
+        self.inner.consume(amt);
     }
 }
 
@@ -142,7 +166,8 @@ pub enum Next {
 /// An age file opened for chunk-by-chunk reading: positioned at the first
 /// payload chunk, knowing how many there are and how long the last is.
 pub struct ChunkReader<R> {
-    src: R,
+    /// The source, with what the header read buffered ahead of the chunks.
+    src: BufReader<R>,
     aead: ChaCha20Poly1305,
     /// The header and the payload nonce, as they lay in the file: what
     /// identifies this age file among all others.
@@ -164,7 +189,7 @@ fn read_header<R: Read>(
     identities: &[AnyIdentity],
 ) -> Result<(Tap<R>, SecretBox<[u8; 16]>)> {
     let mut tap = Tap {
-        inner: src,
+        inner: BufReader::new(src),
         seen: Vec::new(),
         count: 0,
         recording: true,
@@ -174,7 +199,10 @@ fn read_header<R: Read>(
         key: RefCell::new(None),
     };
     {
-        let decryptor = age::Decryptor::new(&mut tap)
+        // Buffered: age's unbuffered header read re-parses the header from
+        // its start for every read it asks for, a cost that grows with the
+        // square of the header (about 2.3 s at 41 recipients; 3 ms so).
+        let decryptor = age::Decryptor::new_buffered(&mut tap)
             .map_err(|e| TapectlError::Encryption(format!("decryptor: {e}")))?;
         // Nothing of the payload is read here: the reader age hands back is
         // dropped unread, and only its header work (the MAC, the key) is used.
@@ -418,6 +446,64 @@ mod tests {
             )
             .unwrap();
             assert_eq!(reader.plain_len(), len as u64, "plain_len of {len} bytes");
+        }
+    }
+
+    /// A source that gives at most 7 bytes a read, as a pipe may.
+    struct Trickle<R>(R);
+
+    impl<R: Read> Read for Trickle<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(7);
+            self.0.read(&mut buf[..n])
+        }
+    }
+
+    /// Step 4's buffered header read reads ahead of the header, so: the
+    /// header and nonce it records are exactly the file's first bytes up to
+    /// the first chunk, the chunk arithmetic is the file length's, and the
+    /// bytes it read ahead reach the chunks — at one recipient and at the
+    /// most a write allows, from a whole buffer and from a trickle.
+    #[test]
+    fn the_buffered_header_read_stops_exactly_at_the_first_chunk() {
+        let plain = pattern(2 * CHUNK + 333);
+        for n in [1, crate::crypto::recipient::MAX_RECIPIENTS] {
+            let ids: Vec<AnyIdentity> = (0..n)
+                .map(|_| AnyIdentity::from(age::pq::Identity::generate()))
+                .collect();
+            let keys: Vec<String> = ids.iter().map(AnyIdentity::to_public).collect();
+            let cipher = crate::staging::encrypt_data(&plain, &keys).unwrap();
+            let mac = cipher.windows(5).position(|w| w == b"\n--- ").unwrap() + 1;
+            let header_end = mac + cipher[mac..].iter().position(|&b| b == b'\n').unwrap() + 1;
+            let first_chunk = header_end + PAYLOAD_NONCE;
+            let last = std::slice::from_ref(ids.last().unwrap());
+            for trickle in [false, true] {
+                let src: Box<dyn Read> = if trickle {
+                    Box::new(Trickle(Cursor::new(cipher.clone())))
+                } else {
+                    Box::new(Cursor::new(cipher.clone()))
+                };
+                let mut reader = open(src, last, cipher.len() as u64).unwrap();
+                assert_eq!(
+                    reader.header(),
+                    &cipher[..first_chunk],
+                    "{n} recipients, trickle {trickle}: header and nonce"
+                );
+                assert_eq!(reader.chunks(), 3, "{n} recipients, trickle {trickle}");
+                assert_eq!(reader.plain_len(), plain.len() as u64);
+                let (mut got, mut buf) = (Vec::new(), Zeroizing::default());
+                loop {
+                    match reader.next(&mut buf).unwrap() {
+                        Next::Authentic => got.extend_from_slice(&buf),
+                        Next::End => break,
+                        Next::Damaged { .. } => panic!("{n} recipients: a chunk is damaged"),
+                    }
+                }
+                assert!(
+                    got == plain,
+                    "{n} recipients, trickle {trickle}: the plaintext"
+                );
+            }
         }
     }
 

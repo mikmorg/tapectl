@@ -385,7 +385,8 @@ mod tests {
     /// grease within [`AGE_GREASE_MAX_BYTES`]; and the first
     /// `MAX_AGE_HEADER_BYTES` of the file (what `catalog rebuild`'s attest
     /// reads) open with the last recipient's identity through
-    /// `age::Decryptor::new`, as the attest opens them (every tenth draw).
+    /// `age::Decryptor::new_buffered`, as the attest opens them, on every
+    /// draw (step 4: the unbuffered read took about 2 s an open here).
     #[test]
     fn a_header_to_the_most_recipients_fits_and_opens_within_what_the_attest_reads() {
         use std::io::{Read, Write};
@@ -439,22 +440,17 @@ mod tests {
             largest = largest.max(with_nonce);
 
             // As the attest does: the header parsed and unwrapped from the
-            // head alone (the payload's first chunk runs past it). On every
-            // tenth draw: age's unbuffered header read re-parses the header
-            // from its start for each read it asks for, about 2 s at this
-            // size even with age optimised (step 2b, measured with perf).
-            if draw % 10 != 0 {
-                continue;
-            }
+            // head alone (the payload's first chunk runs past it), by age's
+            // buffered header read (step 4).
             let head = &ct[..limit];
             let last = ids.last().unwrap();
-            age::Decryptor::new(std::io::Cursor::new(head))
+            age::Decryptor::new_buffered(std::io::Cursor::new(head))
                 .unwrap()
                 .decrypt(std::iter::once(last as &dyn age::Identity))
                 .unwrap_or_else(|e| panic!("draw {draw}: the attest's read opens: {e}"));
             if draw == 0 {
                 // And the whole file opens to the payload (control).
-                let mut r = age::Decryptor::new(std::io::Cursor::new(&ct))
+                let mut r = age::Decryptor::new_buffered(std::io::Cursor::new(&ct))
                     .unwrap()
                     .decrypt(std::iter::once(last as &dyn age::Identity))
                     .unwrap();

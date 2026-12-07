@@ -23,7 +23,7 @@
 //! simply fails to open it, and [`OpenError::NoMatchingKey`] says so.
 
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::crypto::identity::AnyIdentity;
@@ -286,12 +286,14 @@ pub fn open_envelope(
 /// [`OpenError::Failed`], worded with the envelope's `position`. The one
 /// age open every envelope read goes through (and the C2SP vectors' test,
 /// `crypto::cctv_tests`).
-pub(crate) fn decrypt_envelope<R: Read>(
+pub(crate) fn decrypt_envelope<R: BufRead>(
     ct: R,
     identities: &[AnyIdentity],
     position: i32,
 ) -> std::result::Result<age::stream::StreamReader<R>, OpenError> {
-    let decryptor = age::Decryptor::new(ct)
+    // Buffered: age's unbuffered header read is quadratic in the header's
+    // length (item 336, step 4).
+    let decryptor = age::Decryptor::new_buffered(ct)
         .map_err(|e| TapectlError::Encryption(format!("envelope decryptor: {e}")))?;
     match decryptor.decrypt(identities.iter().map(|id| id as &dyn age::Identity)) {
         Ok(r) => Ok(r),
@@ -309,7 +311,7 @@ fn unpack_envelope(
     entry: &ParsedIndexEntry,
 ) -> std::result::Result<OpenedEnvelope, OpenError> {
     let ct = File::open(ct_path).map_err(TapectlError::from)?;
-    let reader = decrypt_envelope(ct, identities, entry.position)?;
+    let reader = decrypt_envelope(BufReader::new(ct), identities, entry.position)?;
 
     let mut manifest_text: Option<String> = None;
     let mut catalog_db: Option<PathBuf> = None;
