@@ -26,6 +26,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::crypto::identity::AnyIdentity;
 use crate::error::{Result, TapectlError};
 use crate::store::Store;
 use crate::util::{HashingWriter, TruncatingWriter};
@@ -230,7 +231,7 @@ impl From<TapectlError> for OpenError {
 pub fn open_envelope(
     store: &mut dyn Store,
     entry: &ParsedIndexEntry,
-    identities: &[age::x25519::Identity],
+    identities: &[AnyIdentity],
     scratch: &Path,
 ) -> std::result::Result<OpenedEnvelope, OpenError> {
     let true_len = entry.size_bytes.ok_or_else(|| {
@@ -281,7 +282,7 @@ pub fn open_envelope(
 
 fn unpack_envelope(
     ct_path: &Path,
-    identities: &[age::x25519::Identity],
+    identities: &[AnyIdentity],
     scratch: &Path,
     entry: &ParsedIndexEntry,
 ) -> std::result::Result<OpenedEnvelope, OpenError> {
@@ -673,8 +674,8 @@ mod tests {
         crate::idmap::write(&mut map, &ids).unwrap();
 
         #[allow(deprecated)] // X25519 until item 336's next step
-        let key = age::x25519::Identity::generate();
-        let recipient = key.to_public().to_string();
+        let key = AnyIdentity::from(age::x25519::Identity::generate());
+        let recipient = key.to_public();
         let unit = gen_unit(42, true);
         let manifest_text =
             layout::generate_manifest_toml("VOL001", "alpha", std::slice::from_ref(&unit));

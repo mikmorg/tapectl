@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::{info, warn};
 
+use crate::crypto::identity::AnyIdentity;
 use crate::config::{Config, TapectlPaths};
 use crate::crypto::keys;
 use crate::db::{queries, stage_files, stage_ids};
@@ -1538,7 +1539,7 @@ fn load_identities(
     paths: &TapectlPaths,
     tenant: &crate::db::models::Tenant,
     given: &[keys::KeyFile],
-) -> Result<Vec<age::x25519::Identity>> {
+) -> Result<Vec<AnyIdentity>> {
     let mut identities = keys::load_tenant_identities(conn, &paths.keys_dir, &tenant.name)?;
     if !tenant.is_operator {
         if let Some(operator) = queries::get_operator_tenant(conn)? {
@@ -1849,7 +1850,7 @@ fn restore_planned(
     target: RestoreTarget<'_>,
     options: &RestoreOptions,
     scratch: &Path,
-    identities: &[age::x25519::Identity],
+    identities: &[AnyIdentity],
     supply: &mut Supply<'_, '_, '_>,
     trace: &mut RestoreTrace,
 ) -> Result<()> {
@@ -3375,7 +3376,7 @@ mod tests {
     fn read_slice(
         store: &mut dyn Store,
         wp: &WritePositionInfo,
-        identities: &[age::x25519::Identity],
+        identities: &[AnyIdentity],
     ) -> Result<Vec<u8>> {
         let conn = crate::db::open_memory().unwrap();
         let site = site(Operation::RestoreUnit);
@@ -3562,7 +3563,7 @@ mod tests {
     fn round_trip_reproduces_the_exact_original_plaintext() {
         let kp = crate::crypto::keys::generate_keypair();
         let pubkeys = vec![kp.public_key.clone()];
-        let identity: age::x25519::Identity = kp.secret_key.parse().unwrap();
+        let identity: AnyIdentity = kp.secret_key.parse().unwrap();
 
         let plaintext = b"restore round-trip content, repeated a bit. ".repeat(50);
         let (mut store, wp) = build_fixture(&plaintext, &pubkeys, 4096);
@@ -3577,7 +3578,7 @@ mod tests {
     fn corruption_is_detected_and_names_the_slice() {
         let kp = crate::crypto::keys::generate_keypair();
         let pubkeys = vec![kp.public_key.clone()];
-        let identity: age::x25519::Identity = kp.secret_key.parse().unwrap();
+        let identity: AnyIdentity = kp.secret_key.parse().unwrap();
 
         let plaintext = b"content that will be corrupted on tape".to_vec();
         let (mut store, wp) = build_fixture(&plaintext, &pubkeys, 4096);
@@ -3600,8 +3601,8 @@ mod tests {
     fn trial_decryption_succeeds_when_the_correct_identity_is_not_first() {
         let wrong_kp = crate::crypto::keys::generate_keypair();
         let right_kp = crate::crypto::keys::generate_keypair();
-        let wrong_identity: age::x25519::Identity = wrong_kp.secret_key.parse().unwrap();
-        let right_identity: age::x25519::Identity = right_kp.secret_key.parse().unwrap();
+        let wrong_identity: AnyIdentity = wrong_kp.secret_key.parse().unwrap();
+        let right_identity: AnyIdentity = right_kp.secret_key.parse().unwrap();
 
         // Encrypted only to the "right" key — "wrong" cannot decrypt it.
         let pubkeys = vec![right_kp.public_key.clone()];
@@ -3622,7 +3623,7 @@ mod tests {
     fn multi_chunk_slice_restores_correctly() {
         let kp = crate::crypto::keys::generate_keypair();
         let pubkeys = vec![kp.public_key.clone()];
-        let identity: age::x25519::Identity = kp.secret_key.parse().unwrap();
+        let identity: AnyIdentity = kp.secret_key.parse().unwrap();
 
         // Several times RESTORE_STREAM_BUFFER (128 KiB) and age's own 64 KiB
         // STREAM chunk, with a small block_size so the ciphertext also

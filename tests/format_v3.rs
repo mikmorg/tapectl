@@ -207,7 +207,7 @@ impl Home {
             .unwrap()
     }
 
-    fn identities(&self, tenant: &str) -> Vec<age::x25519::Identity> {
+    fn identities(&self, tenant: &str) -> Vec<tapectl::crypto::identity::AnyIdentity> {
         let ids =
             tapectl::crypto::keys::load_tenant_identities(&self.conn, &self.paths.keys_dir, tenant)
                 .unwrap();

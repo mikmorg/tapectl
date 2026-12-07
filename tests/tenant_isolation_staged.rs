@@ -113,7 +113,7 @@ impl Home {
         paths
     }
 
-    fn identities(&self, tenant: &str) -> Vec<age::x25519::Identity> {
+    fn identities(&self, tenant: &str) -> Vec<tapectl::crypto::identity::AnyIdentity> {
         let ids =
             tapectl::crypto::keys::load_tenant_identities(&self.conn, &self.paths.keys_dir, tenant)
                 .unwrap();
@@ -124,7 +124,7 @@ impl Home {
 
 /// Whether any of `identities` opens the age file at `path` and reads it to
 /// its end (the payload's tag is checked on the last chunk).
-fn opens(identities: &[age::x25519::Identity], path: &PathBuf) -> bool {
+fn opens(identities: &[tapectl::crypto::identity::AnyIdentity], path: &PathBuf) -> bool {
     let file = fs::File::open(path).unwrap();
     let Ok(decryptor) = age::Decryptor::new(file) else {
         return false;

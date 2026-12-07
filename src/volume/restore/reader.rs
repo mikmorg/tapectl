@@ -47,6 +47,7 @@ use tracing::{info, warn};
 
 use super::supply::Supply;
 use super::{decode, RestoreTrace, WritePositionInfo};
+use crate::crypto::identity::AnyIdentity;
 use crate::error::{Result, TapectlError};
 use crate::pass_count::Sha256;
 use crate::progress;
@@ -74,7 +75,7 @@ pub(super) struct Job<'a> {
     /// Each slice's offset in the stream: the sum of the `size_bytes` of the
     /// slices before it.
     pub offsets: &'a BTreeMap<i64, u64>,
-    pub identities: &'a [age::x25519::Identity],
+    pub identities: &'a [AnyIdentity],
     pub tar_binary: &'a str,
     /// Where tar extracts to.
     pub dest: &'a Path,

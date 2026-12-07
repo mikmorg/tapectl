@@ -25336,7 +25336,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("no {kind}"))
                     .clone()
             };
-            let op_id: age::x25519::Identity = op.secret_key.parse().unwrap();
+            let op_id: crate::crypto::identity::AnyIdentity = op.secret_key.parse().unwrap();
             let scratch = tempfile::TempDir::new().unwrap();
             let opened = envelope::open_envelope(
                 &mut store,
@@ -25365,7 +25365,7 @@ mod tests {
             let mut bytes = Vec::new();
             store.read_file(tenant.position as u32, &mut bytes).unwrap();
             bytes.truncate(tenant.size_bytes.unwrap() as usize);
-            let alpha_id: age::x25519::Identity = alpha.secret_key.parse().unwrap();
+            let alpha_id: crate::crypto::identity::AnyIdentity = alpha.secret_key.parse().unwrap();
             let reader = age::Decryptor::new(&bytes[..])
                 .unwrap()
                 .decrypt(std::iter::once(&alpha_id as &dyn age::Identity))
@@ -32264,7 +32264,7 @@ mod layout_3_tables_tests {
             slot.finish_result(r).map(|_| ())
         }
 
-        fn identities(&self, tenant: &str) -> Vec<age::x25519::Identity> {
+        fn identities(&self, tenant: &str) -> Vec<crate::crypto::identity::AnyIdentity> {
             crate::crypto::keys::load_tenant_identities(&self.conn, &self.paths.keys_dir, tenant)
                 .unwrap()
         }

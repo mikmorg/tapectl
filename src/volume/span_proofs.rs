@@ -351,7 +351,7 @@ impl Home {
     }
 
     /// The operator's identities, as `catalog rebuild --key` reads them.
-    fn operator_identities(&self) -> Vec<age::x25519::Identity> {
+    fn operator_identities(&self) -> Vec<crate::crypto::identity::AnyIdentity> {
         let ids =
             crate::crypto::keys::load_tenant_identities(&self.conn, &self.paths.keys_dir, OPERATOR)
                 .unwrap();

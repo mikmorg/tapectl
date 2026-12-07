@@ -391,7 +391,7 @@ fn restore_loads_only_the_keys_the_catalog_says_are_the_tenants() {
         load_identities(&h.conn, &h.paths, &tenant, &[])
             .unwrap()
             .iter()
-            .map(|i| i.to_public().to_string())
+            .map(|i| i.to_public())
             .collect()
     };
     let (own, operator, others) = (

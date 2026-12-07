@@ -703,7 +703,7 @@ fn perf_rebuild_from_a_tape_carrying_a_184k_file_version() {
 
     // The disaster: a fresh catalog, the operator key, and the tape.
     let dst = db::open(&root.path().join("rebuilt.db")).unwrap();
-    let identity: age::x25519::Identity = operator.secret_key.parse().unwrap();
+    let identity: tapectl::crypto::identity::AnyIdentity = operator.secret_key.parse().unwrap();
     let cfg = Config::default();
     let site = ContactSite::new(
         &cfg,

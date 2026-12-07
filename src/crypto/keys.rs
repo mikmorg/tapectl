@@ -8,6 +8,7 @@ use age::secrecy::ExposeSecret;
 use age::x25519;
 use rusqlite::Connection;
 
+use crate::crypto::identity::{AnyIdentity, IdentityKind};
 use crate::error::{Result, TapectlError};
 
 /// Generated keypair with public key, secret key string, and fingerprint.
@@ -208,18 +209,31 @@ enum IdentityFault {
     Invalid(usize),
 }
 
-/// Every native X25519 identity in `bytes`, in file order. Blank lines and
-/// `#` comments (what `age-keygen -o` writes around the key) are skipped;
-/// anything else that is not an identity is a fault. Holding no identity is
-/// not one: the caller decides what an empty file means.
-fn scan_identity_lines(bytes: &[u8]) -> std::result::Result<Vec<x25519::Identity>, IdentityFault> {
+/// Which kinds of identity a scan of an identity file accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Accept {
+    /// Post-quantum and X25519 alike: what every reader for decryption takes.
+    AnyKind,
+    /// X25519 alone: adoption's policy until item 336's next step decides it.
+    X25519Only,
+}
+
+/// Every native identity in `bytes` of a kind `accept` takes, in file order.
+/// Blank lines and `#` comments (what `age-keygen -o` writes around the key)
+/// are skipped; anything else that is not an identity, an identity of a kind
+/// `accept` refuses included, is a fault. Holding no identity is not one: the
+/// caller decides what an empty file means.
+fn scan_identity_lines(
+    bytes: &[u8],
+    accept: Accept,
+) -> std::result::Result<Vec<AnyIdentity>, IdentityFault> {
     if bytes.starts_with(b"age-encryption.org/") {
         return Err(IdentityFault::Encrypted);
     }
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Err(IdentityFault::NotText);
     };
-    let mut identities: Vec<x25519::Identity> = Vec::new();
+    let mut identities: Vec<AnyIdentity> = Vec::new();
     for (i, raw) in text.lines().enumerate() {
         let n = i + 1;
         let line = raw.trim_end();
@@ -239,9 +253,13 @@ fn scan_identity_lines(bytes: &[u8]) -> std::result::Result<Vec<x25519::Identity
         if !line.starts_with("AGE-SECRET-KEY-") {
             return Err(IdentityFault::NotAnIdentityLine(n));
         }
-        match line.parse::<x25519::Identity>() {
-            Ok(id) => identities.push(id),
-            Err(_) => return Err(IdentityFault::Invalid(n)),
+        match line.parse::<AnyIdentity>() {
+            Ok(id) if accept == Accept::AnyKind || id.kind() == IdentityKind::X25519 => {
+                identities.push(id)
+            }
+            // An identity of a kind refused is, to that reader, not a valid
+            // one: what an X25519-only parse of the line always said.
+            Ok(_) | Err(_) => return Err(IdentityFault::Invalid(n)),
         }
     }
     Ok(identities)
@@ -251,7 +269,7 @@ fn scan_identity_lines(bytes: &[u8]) -> std::result::Result<Vec<x25519::Identity
 fn parse_adoptable_identity(bytes: Vec<u8>) -> std::result::Result<AdoptableIdentity, String> {
     const ENCRYPTED: &str = "it is an age-encrypted file (a passphrase-protected identity?) — \
                              decrypt it with `age -d` first and adopt the plain identity file";
-    let mut identities = scan_identity_lines(&bytes).map_err(|fault| match fault {
+    let mut identities = scan_identity_lines(&bytes, Accept::X25519Only).map_err(|fault| match fault {
         IdentityFault::Encrypted => ENCRYPTED.to_string(),
         IdentityFault::NotText => "it is not a text file".to_string(),
         IdentityFault::Plugin(n) => format!(
@@ -280,9 +298,9 @@ fn parse_adoptable_identity(bytes: Vec<u8>) -> std::result::Result<AdoptableIden
     // this very identity, or the adopted file would load as something else.
     let text = std::str::from_utf8(&bytes).expect("the scan accepted it as text");
     let read_back = secret_key_line(text)
-        .and_then(|s| s.parse::<x25519::Identity>().ok())
-        .map(|id| id.to_public().to_string());
-    let public_key = identity.to_public().to_string();
+        .and_then(|s| s.parse::<AnyIdentity>().ok())
+        .map(|id| id.to_public());
+    let public_key = identity.to_public();
     if read_back.as_deref() != Some(public_key.as_str()) {
         return Err("its identity line would not be read back as written".into());
     }
@@ -301,7 +319,7 @@ fn parse_adoptable_identity(bytes: Vec<u8>) -> std::result::Result<AdoptableIden
 #[derive(Clone)]
 pub struct KeyFile {
     path: std::path::PathBuf,
-    identities: Vec<x25519::Identity>,
+    identities: Vec<AnyIdentity>,
 }
 
 impl std::fmt::Debug for KeyFile {
@@ -315,8 +333,9 @@ impl std::fmt::Debug for KeyFile {
 
 impl KeyFile {
     /// Read and parse the identity file at `path`: one or more native
-    /// X25519 identities (`AGE-SECRET-KEY-1…`), with blank lines and `#`
-    /// comments allowed, as `age-keygen -o` writes them.
+    /// identities, post-quantum (`AGE-SECRET-KEY-PQ-1…`) or X25519
+    /// (`AGE-SECRET-KEY-1…`), with blank lines and `#` comments allowed, as
+    /// `age-keygen -o` writes them.
     ///
     /// Refused, naming the file and why: one that cannot be read, is too
     /// large to be an identity file, is age-encrypted, holds a plugin
@@ -346,7 +365,7 @@ impl KeyFile {
                 "it is far more than an identity file holds".to_string(),
             ));
         }
-        let identities = scan_identity_lines(&bytes).map_err(|fault| {
+        let identities = scan_identity_lines(&bytes, Accept::AnyKind).map_err(|fault| {
             refuse(match fault {
                 IdentityFault::Encrypted => "it is an age-encrypted file (a passphrase-protected \
                      identity?) — decrypt it with `age -d` first and give the plain identity file"
@@ -390,12 +409,12 @@ impl KeyFile {
     }
 
     /// The identities in the file, in file order.
-    pub fn identities(&self) -> &[x25519::Identity] {
+    pub fn identities(&self) -> &[AnyIdentity] {
         &self.identities
     }
 
     /// Every identity of every file, for trial decryption.
-    pub fn all_identities(files: &[KeyFile]) -> Vec<x25519::Identity> {
+    pub fn all_identities(files: &[KeyFile]) -> Vec<AnyIdentity> {
         files
             .iter()
             .flat_map(|f| f.identities.iter().cloned())
@@ -525,7 +544,7 @@ impl KeyOwners {
 /// Load every secret key file under `keys_dir` that belongs to
 /// `tenant_name`, by [`KeyOwners`]' rules — exactly its own while the
 /// catalog has key rows, every file it might own when it has none — as age
-/// identities, for trial decryption. Deactivated keys are included (they
+/// identities of either kind, for trial decryption. Deactivated keys are included (they
 /// still open what was written before a rotation). Files are read from disk,
 /// never from the database: the catalog only says whose a file is.
 ///
@@ -535,7 +554,7 @@ pub fn load_tenant_identities(
     conn: &Connection,
     keys_dir: &Path,
     tenant_name: &str,
-) -> Result<Vec<age::x25519::Identity>> {
+) -> Result<Vec<AnyIdentity>> {
     let owners = KeyOwners::from_catalog(conn)?;
     load_identities_owned_by(keys_dir, tenant_name, &owners)
 }
@@ -546,7 +565,7 @@ fn load_identities_owned_by(
     keys_dir: &Path,
     tenant_name: &str,
     owners: &KeyOwners,
-) -> Result<Vec<age::x25519::Identity>> {
+) -> Result<Vec<AnyIdentity>> {
     let entries = match fs::read_dir(keys_dir) {
         Ok(e) => e,
         Err(_) => return Ok(Vec::new()),
@@ -566,7 +585,7 @@ fn load_identities_owned_by(
     let mut identities = Vec::with_capacity(paths.len());
     for path in paths {
         let secret_str = read_secret_key(&path)?;
-        let identity: age::x25519::Identity = secret_str.parse().map_err(|e| {
+        let identity: AnyIdentity = secret_str.parse().map_err(|e| {
             TapectlError::Encryption(format!("invalid key in {}: {e}", path.display()))
         })?;
         identities.push(identity);
@@ -839,7 +858,7 @@ mod tests {
         let file = KeyFile::read(&path).unwrap();
         assert_eq!(file.path(), path.as_path());
         assert_eq!(file.identities().len(), 1);
-        assert_eq!(file.identities()[0].to_public().to_string(), public);
+        assert_eq!(file.identities()[0].to_public(), public);
         let shown = format!("{file:?}");
         assert!(shown.contains("heir.key"), "{shown}");
         assert!(!shown.contains("AGE-SECRET-KEY"), "{shown}");
@@ -862,7 +881,7 @@ mod tests {
         let publics: Vec<String> = file
             .identities()
             .iter()
-            .map(|i| i.to_public().to_string())
+            .map(|i| i.to_public())
             .collect();
         assert_eq!(publics, [a.public_key.clone(), b.public_key.clone()]);
 
@@ -1032,8 +1051,8 @@ mod tests {
         conn
     }
 
-    fn publics(ids: &[age::x25519::Identity]) -> Vec<String> {
-        let mut v: Vec<String> = ids.iter().map(|i| i.to_public().to_string()).collect();
+    fn publics(ids: &[AnyIdentity]) -> Vec<String> {
+        let mut v: Vec<String> = ids.iter().map(|i| i.to_public()).collect();
         v.sort();
         v
     }

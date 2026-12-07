@@ -1242,14 +1242,14 @@ mod parallel_tests {
         ids: Vec<IdRow>,
     }
 
-    fn identities(conn: &Connection, paths: &TapectlPaths) -> Vec<age::x25519::Identity> {
+    fn identities(conn: &Connection, paths: &TapectlPaths) -> Vec<crate::crypto::identity::AnyIdentity> {
         let ids =
             crate::crypto::keys::load_tenant_identities(conn, &paths.keys_dir, "alice").unwrap();
         assert!(!ids.is_empty(), "alice has keys");
         ids
     }
 
-    fn decrypt(ids: &[age::x25519::Identity], bytes: &[u8]) -> Vec<u8> {
+    fn decrypt(ids: &[crate::crypto::identity::AnyIdentity], bytes: &[u8]) -> Vec<u8> {
         let d = age::Decryptor::new(bytes).unwrap();
         let mut r = d
             .decrypt(ids.iter().map(|i| i as &dyn age::Identity))

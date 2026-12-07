@@ -93,6 +93,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::crypto::identity::AnyIdentity;
 use crate::db::files as files_db;
 use crate::db::ontape_catalog;
 use crate::db::stage_files as stage_files_db;
@@ -820,7 +821,7 @@ fn name_keys_given(e: TapectlError, keys: &[crate::crypto::keys::KeyFile]) -> Ta
 pub fn rebuild_from_store(
     conn: &Connection,
     store: &mut dyn Store,
-    identities: &[age::x25519::Identity],
+    identities: &[AnyIdentity],
     expect_label: Option<&str>,
     fallback_tenant: &str,
     // The configured LTO backend's name; `None` falls back to the backend
@@ -871,7 +872,7 @@ pub fn rebuild_from_store(
 fn rebuild_contacted(
     conn: &Connection,
     store: &mut dyn Store,
-    identities: &[age::x25519::Identity],
+    identities: &[AnyIdentity],
     expect_label: Option<&str>,
     fallback_tenant: &str,
     backend_name: Option<&str>,
@@ -1446,7 +1447,7 @@ const ATTEST_HEAD_BYTES: u64 = 64 * 1024;
 fn attest_escrow(
     conn: &Connection,
     store: &mut dyn Store,
-    identities: &[age::x25519::Identity],
+    identities: &[AnyIdentity],
     manifest: &EnvelopeManifest,
     report: &mut RebuildReport,
 ) -> Result<()> {
@@ -1455,7 +1456,7 @@ fn attest_escrow(
     };
     let Some(escrow_id) = identities
         .iter()
-        .find(|id| id.to_public().to_string() == registered)
+        .find(|id| id.to_public() == registered)
     else {
         return Ok(());
     };
@@ -1736,7 +1737,7 @@ fn unreadable_envelopes(
 fn open_all_envelopes(
     store: &mut dyn Store,
     entries: &[format::ParsedIndexEntry],
-    identities: &[age::x25519::Identity],
+    identities: &[AnyIdentity],
     scratch: &Path,
 ) -> Result<EnvelopeWalk> {
     let mut out = Vec::new();
@@ -4474,8 +4475,8 @@ mod tests {
         assert!(ct.len() > 4096);
         let head = ct[..4096].to_vec();
 
-        let right_id: age::x25519::Identity = right.secret_key.parse().unwrap();
-        let wrong_id: age::x25519::Identity = wrong.secret_key.parse().unwrap();
+        let right_id: AnyIdentity = right.secret_key.parse().unwrap();
+        let wrong_id: AnyIdentity = wrong.secret_key.parse().unwrap();
 
         let ok = age::Decryptor::new(Cursor::new(head.clone()))
             .and_then(|d| d.decrypt(std::iter::once(&right_id as &dyn age::Identity)));
@@ -4630,7 +4631,7 @@ mod tests {
             .unwrap();
         // Position 99 is never written -- `read_file_head` errors outright.
 
-        let escrow_id: age::x25519::Identity = escrow.secret_key.parse().unwrap();
+        let escrow_id: AnyIdentity = escrow.secret_key.parse().unwrap();
         attest_escrow(&tx, &mut store, &[escrow_id], &manifest, &mut report).unwrap();
 
         assert_eq!(report.attested, 1, "the escrow-recipient slice must attest");
@@ -5108,7 +5109,7 @@ mod tests {
                     [],
                 )
                 .unwrap();
-            let public = t.operator.to_public().to_string();
+            let public = t.operator.to_public();
             fresh
                 .execute(
                     "INSERT INTO encryption_keys (tenant_id, alias, fingerprint, public_key,

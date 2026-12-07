@@ -4664,7 +4664,7 @@ verify any entry by hashing the file it describes.
         use std::io::{Read, Write};
 
         let kp = crate::crypto::keys::generate_keypair();
-        let identity: age::x25519::Identity = kp.secret_key.parse().unwrap();
+        let identity: crate::crypto::identity::AnyIdentity = kp.secret_key.parse().unwrap();
         let encrypt = |plain: &[u8]| -> Vec<u8> {
             let enc =
                 crate::staging::build_encryptor(std::slice::from_ref(&kp.public_key)).unwrap();

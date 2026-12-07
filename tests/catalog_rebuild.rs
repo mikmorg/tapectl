@@ -804,7 +804,7 @@ fn rebuild_observing(
     let key_dir = tempfile::tempdir().unwrap();
     let key = key_file(key_dir.path(), "k.age.key", secret);
     let secret_str = tapectl::crypto::keys::read_secret_key(&key)?;
-    let identity: age::x25519::Identity = secret_str.parse().unwrap();
+    let identity: tapectl::crypto::identity::AnyIdentity = secret_str.parse().unwrap();
     // The serial the corroboration check takes and the one the contact
     // records are ONE reading (issue #296), so the test supplies it as the
     // MAM reading it is rather than as a bare string.
@@ -988,7 +988,7 @@ fn a_rebuild_contact_takes_exactly_one_health_reading() {
     let secret = vol.operator_secret.clone();
     let key_dir = tempfile::tempdir().unwrap();
     let key = key_file(key_dir.path(), "k.age.key", &secret);
-    let identity: age::x25519::Identity = tapectl::crypto::keys::read_secret_key(&key)
+    let identity: tapectl::crypto::identity::AnyIdentity = tapectl::crypto::keys::read_secret_key(&key)
         .unwrap()
         .parse()
         .unwrap();
@@ -1127,7 +1127,7 @@ fn a_refused_rebuild_still_records_its_contact_with_a_failed_outcome() {
     let key_dir = tempfile::tempdir().unwrap();
     let key = key_file(key_dir.path(), "k.age.key", &secret);
     let secret_str = tapectl::crypto::keys::read_secret_key(&key).unwrap();
-    let identity: age::x25519::Identity = secret_str.parse().unwrap();
+    let identity: tapectl::crypto::identity::AnyIdentity = secret_str.parse().unwrap();
     let drive_mam = MamInfo {
         serial: Some("SER-IN-DRIVE".to_string()),
         ..MamInfo::default()
@@ -3330,7 +3330,7 @@ fn rebuild_refuses_when_the_catalog_binds_that_volume_to_another_cartridge() {
     let key_dir = tempfile::tempdir().unwrap();
     let key = key_file(key_dir.path(), "k.age.key", &vol.operator_secret);
     let secret_str = tapectl::crypto::keys::read_secret_key(&key).unwrap();
-    let identity: age::x25519::Identity = secret_str.parse().unwrap();
+    let identity: tapectl::crypto::identity::AnyIdentity = secret_str.parse().unwrap();
     let drive_mam = MamInfo {
         serial: Some("SER-DRIVE".to_string()),
         ..MamInfo::default()
@@ -4115,7 +4115,7 @@ fn a_rebuild_reads_no_tape_while_it_holds_the_write_lock() {
 
     let key_dir = tempfile::tempdir().unwrap();
     let key = key_file(key_dir.path(), "k.age.key", &vol.escrow_secret);
-    let identity: age::x25519::Identity = tapectl::crypto::keys::read_secret_key(&key)
+    let identity: tapectl::crypto::identity::AnyIdentity = tapectl::crypto::keys::read_secret_key(&key)
         .unwrap()
         .parse()
         .unwrap();
@@ -5638,7 +5638,7 @@ impl SpanTapes {
         n: usize,
         secret: &str,
     ) -> rebuild::RebuildReport {
-        let identity: age::x25519::Identity = secret.parse().unwrap();
+        let identity: tapectl::crypto::identity::AnyIdentity = secret.parse().unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let (label, store) = &mut self.tapes[n];
         rebuild::rebuild_from_store(
@@ -6712,7 +6712,7 @@ mod tables {
     fn envelopes(
         layout: &Layout,
         store: &MemStore,
-        identities: &[age::x25519::Identity],
+        identities: &[tapectl::crypto::identity::AnyIdentity],
     ) -> Vec<(i32, String, Members)> {
         let size = layout
             .entries
@@ -7035,7 +7035,7 @@ fn rebuild_with_seal_read(
     let secret = vol.operator_secret.clone();
     let key_dir = tempfile::tempdir().unwrap();
     let key = key_file(key_dir.path(), "k.age.key", &secret);
-    let identity: age::x25519::Identity = tapectl::crypto::keys::read_secret_key(&key)
+    let identity: tapectl::crypto::identity::AnyIdentity = tapectl::crypto::keys::read_secret_key(&key)
         .unwrap()
         .parse()
         .unwrap();

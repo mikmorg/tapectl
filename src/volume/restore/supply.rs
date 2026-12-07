@@ -109,6 +109,7 @@ use sha2::Digest;
 use tracing::{info, warn};
 
 use super::{Detachable, WritePositionInfo};
+use crate::crypto::identity::AnyIdentity;
 use crate::config::{Config, LtoBackendConfig};
 use crate::crypto::chunks::{self, Next};
 use crate::error::{Result, TapectlError};
@@ -960,7 +961,7 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
     pub(super) fn read_slice(
         &mut self,
         wp: &WritePositionInfo,
-        identities: &[age::x25519::Identity],
+        identities: &[AnyIdentity],
         compression: Option<Algorithm>,
     ) -> Result<SliceRead> {
         let mut out = SliceOut::new(wp.slice_number, compression, wp.size_bytes.max(0) as u64);
@@ -1007,7 +1008,7 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
     fn fill_slice(
         &mut self,
         wp: &WritePositionInfo,
-        identities: &[age::x25519::Identity],
+        identities: &[AnyIdentity],
         out: &mut SliceOut,
     ) -> Result<Fate> {
         let mut holders: Option<Vec<Holder>> = None;
@@ -1204,7 +1205,7 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
     fn salvage(
         &mut self,
         wp: &WritePositionInfo,
-        identities: &[age::x25519::Identity],
+        identities: &[AnyIdentity],
         out: &mut SliceOut,
         first: Option<(String, Defect)>,
     ) -> Result<Option<String>> {
@@ -1610,7 +1611,7 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
         &mut self,
         position: u32,
         wp: &WritePositionInfo,
-        identities: &[age::x25519::Identity],
+        identities: &[AnyIdentity],
         out: &mut SliceOut,
     ) -> Result<Attempt> {
         let delivered_before = out.delivered();
@@ -1728,7 +1729,7 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
         &mut self,
         position: u32,
         wp: &WritePositionInfo,
-        identities: &[age::x25519::Identity],
+        identities: &[AnyIdentity],
         out: &mut SliceOut,
         mode: Mode,
     ) -> Result<Raw> {
@@ -1987,7 +1988,7 @@ fn short_cause(defect: &Defect) -> String {
 /// the caller computes.
 fn decrypt_chunks(
     src: std::io::PipeReader,
-    identities: &[age::x25519::Identity],
+    identities: &[AnyIdentity],
     encrypted: u64,
     mode: Mode,
     out: &mut SliceOut,

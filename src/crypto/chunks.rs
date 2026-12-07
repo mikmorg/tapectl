@@ -56,6 +56,7 @@ use age_core::format::{FileKey, Stanza};
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 
+use crate::crypto::identity::AnyIdentity;
 use crate::error::{Result, TapectlError};
 
 /// age's plaintext chunk size.
@@ -88,7 +89,7 @@ impl<R: Read> Read for Tap<R> {
 /// An identity that tries `identities` as age would, and notes the file key
 /// the one that matched unwrapped.
 struct KeyGrab<'a> {
-    identities: &'a [age::x25519::Identity],
+    identities: &'a [AnyIdentity],
     /// The noted key, wiped on drop like age's own wrapper it was copied from.
     key: RefCell<Option<SecretBox<[u8; 16]>>>,
 }
@@ -159,7 +160,7 @@ pub struct ChunkReader<R> {
 /// own; the errors are worded as `read_slice` has always worded them.
 pub fn open<R: Read>(
     src: R,
-    identities: &[age::x25519::Identity],
+    identities: &[AnyIdentity],
     encrypted_len: u64,
 ) -> Result<ChunkReader<R>> {
     let mut tap = Tap {
@@ -325,10 +326,10 @@ mod tests {
     use chacha20poly1305::aead::Aead;
     use std::io::{Cursor, Seek, SeekFrom};
 
-    fn keypair() -> (age::x25519::Identity, String) {
+    fn keypair() -> (AnyIdentity, String) {
         #[allow(deprecated)] // X25519 until item 336's next step
-        let id = age::x25519::Identity::generate();
-        let public = id.to_public().to_string();
+        let id = AnyIdentity::from(age::x25519::Identity::generate());
+        let public = id.to_public();
         (id, public)
     }
 
@@ -338,7 +339,7 @@ mod tests {
 
     /// Every chunk of `cipher` through [`ChunkReader`], collected, with the
     /// damaged spans.
-    fn read_all(cipher: &[u8], id: &age::x25519::Identity) -> (Vec<u8>, Vec<(u64, usize)>, u64) {
+    fn read_all(cipher: &[u8], id: &AnyIdentity) -> (Vec<u8>, Vec<(u64, usize)>, u64) {
         let mut reader = open(
             Cursor::new(cipher.to_vec()),
             std::slice::from_ref(id),
@@ -564,7 +565,7 @@ mod tests {
     /// Every chunk of `cipher` read as a file of `len` bytes: the outcomes,
     /// and the plaintext with zeros where a chunk was damaged. A damaged
     /// chunk leaves the buffer empty, always.
-    fn outcomes(cipher: &[u8], ids: &[age::x25519::Identity], len: u64) -> (Vec<Next>, Vec<u8>) {
+    fn outcomes(cipher: &[u8], ids: &[AnyIdentity], len: u64) -> (Vec<Next>, Vec<u8>) {
         let mut r = open(Cursor::new(cipher.to_vec()), ids, len).unwrap();
         let (mut v, mut plain, mut buf) = (Vec::new(), Vec::new(), Zeroizing::default());
         loop {

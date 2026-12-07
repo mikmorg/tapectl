@@ -71,7 +71,7 @@ mod tests {
         /// write left it (#360's "lost write").
         pub backup: PathBuf,
         /// The operator's identity: opens the operator envelope and every slice.
-        pub operator: age::x25519::Identity,
+        pub operator: crate::crypto::identity::AnyIdentity,
         pub _dirs: Vec<TempDir>,
     }
 
@@ -166,7 +166,7 @@ mod tests {
             .into_iter()
             .next()
             .expect("the operator's key is in the home");
-        assert_eq!(operator.to_public().to_string(), operator_public);
+        assert_eq!(operator.to_public(), operator_public);
 
         conn.execute(
             "INSERT INTO volumes (label, uuid, backend_type, backend_name, media_type,

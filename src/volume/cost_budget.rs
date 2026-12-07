@@ -432,7 +432,7 @@ impl Written {
             }
             Path::Rebuild => {
                 let fresh = db::open_memory().unwrap();
-                let identity: age::x25519::Identity = self.operator_secret.parse().unwrap();
+                let identity: crate::crypto::identity::AnyIdentity = self.operator_secret.parse().unwrap();
                 crate::volume::rebuild::rebuild_from_store(
                     &fresh,
                     &mut store,
@@ -450,7 +450,7 @@ impl Written {
                 crate::volume::raw::restore_raw(&mut store, scratch.path(), Some(LABEL)).unwrap();
             }
             Path::Envelope => {
-                let identity: age::x25519::Identity = self.operator_secret.parse().unwrap();
+                let identity: crate::crypto::identity::AnyIdentity = self.operator_secret.parse().unwrap();
                 let entry = self.entry(|k| matches!(k, ZoneKind::OperatorEnvelope));
                 crate::volume::envelope::open_envelope(
                     &mut store,

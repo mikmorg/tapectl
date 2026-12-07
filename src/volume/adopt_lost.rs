@@ -1123,7 +1123,7 @@ mod tests {
         /// `datetime('now')`'s one-second resolution.
         fn rebuild(&mut self) {
             let scratch = tempfile::tempdir().unwrap();
-            let identity: age::x25519::Identity = self.operator_secret.parse().unwrap();
+            let identity: crate::crypto::identity::AnyIdentity = self.operator_secret.parse().unwrap();
             crate::volume::rebuild::rebuild_from_store(
                 &self.conn,
                 &mut self.store,
@@ -1953,7 +1953,7 @@ mod tests {
         ) -> (rusqlite::Connection, crate::volume::rebuild::RebuildReport) {
             let conn = db::open(backup).unwrap();
             let scratch = tempfile::tempdir().unwrap();
-            let identity: age::x25519::Identity = operator_secret.parse().unwrap();
+            let identity: crate::crypto::identity::AnyIdentity = operator_secret.parse().unwrap();
             let report = crate::volume::rebuild::rebuild_from_store(
                 &conn,
                 store,

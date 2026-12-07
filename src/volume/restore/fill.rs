@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::supply::{Changed, Damage, Supply};
 use super::*;
+use crate::crypto::identity::AnyIdentity;
 use crate::volume::filetable::{self, Row};
 use crate::volume::slice_holders::{self, StageCopy, StageHolder, Standing};
 
@@ -56,7 +57,7 @@ pub(super) struct Extracted {
 pub(super) struct Finish<'x> {
     pub conn: &'x Connection,
     pub config: &'x Config,
-    pub identities: &'x [age::x25519::Identity],
+    pub identities: &'x [AnyIdentity],
     pub unit_name: &'x str,
     pub version: i64,
     pub stage_set_id: i64,
