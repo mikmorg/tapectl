@@ -35,11 +35,11 @@ tabled = "0.15"
 walkdir = "2"
 bytesize = "2"
 glob = "0.3"
-age = { version = "0.11", features = ["cli-common"] }
+age = "0.13"
 # `crypto::chunks` reads an age payload one chunk at a time (issue #480); both are
 # already in the tree under `age`, at these versions.
-age-core = "0.11"
-chacha20poly1305 = "0.10"
+age-core = "0.13"
+chacha20poly1305 = "0.11"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 # `termination`: SIGTERM and SIGHUP reach the same handler as SIGINT (issue #404).
