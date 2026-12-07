@@ -4707,3 +4707,56 @@ second step).
        cartridge prompt and its `read` is taken only at the next input. It hung 13 of 3,000
        runs of a minimal script. A fix changes RESTORE.sh's bytes: by item 201 that is a
        minor version and a pin move, both the CTO's. It stays open, low.
+
+336. **Everything tapectl writes is post-quantum, in 2.2.0.** (2026-12-07.) The CTO: "I am
+     now requiring post-quantum end to end. Resolve this." The CTO then ruled the four
+     questions that followed ("2.2.0, Layout 3 + fence", "Land and tag, never install",
+     "Kit carries static age", "Yes, ride along"). This item **replaces 2026-10-06 item 8**
+     ("Encryption is X25519-only"). That item named its own trigger: age adding a
+     post-quantum recipient type in a stable release. Go age 1.3.0 did, and the Rust `age`
+     crate 0.13.0 (2026-12-01) ships the same type as `age::pq`.
+     - **The recipient** is age's `mlkem768x25519`. It is the C2SP age spec's hybrid
+       recipient: HPKE with the MLKEM768-X25519 KEM (X-Wing) wraps the file key, and
+       Go age ≥ 1.3 reads it. Every slice, tenant envelope, operator envelope and the
+       kit's `catalog.db.age` is encrypted to such recipients only. The payload stays age's
+       ChaCha20-Poly1305 STREAM, and the scrypt path is already post-quantum.
+       - **Every key is post-quantum:** tenant, operator and escrow. age refuses to mix
+         post-quantum and X25519 recipients in one file, so tapectl refuses an X25519
+         recipient for any write, by name.
+     - **Reading X25519 stays, for one reason:** `tests/fixtures/recorded-2.0.0` must keep
+       reading (the never-re-record rule). No production tape exists in X25519 (items 235
+       to 238). L6-0001, L6-0002 and home2's catalog are test articles.
+     - **The escrow is minted again, as post-quantum.** This amends ADR-0005, which says
+       the escrow is never replaced. ADR-0005's own remedy, "swap in a fresh escrow
+       recipient", applies, and it orphans nothing, because no production tape was
+       written to the X25519 escrow. home2's X25519 escrow paper (item 39, kept by
+       `contrib/hosts/home2.profile`) is retired. The operator writes a new paper at the
+       fresh start and seals it in two failure domains.
+     - **2.2.0, Layout 3, fenced.** A post-quantum tape lists an entry in File 0's
+       `requires`, so 2.0 and 2.1 tapectl and their RESTORE.sh refuse it by name instead
+       of reporting a wrong key. Layout 3 kept that key for exactly this (`volume-format-v3.md`
+       §1.2). By item 201 this is a minor version.
+       - **The pins this authorizes:** File 1 (both drive generations), RECOVERY.md where
+         it names keys, and RESTORE.sh's sha256. Each moves in a commit of its own.
+     - **The heir's age.** Stock Ubuntu 26.04 and Debian trixie ship age 1.2.1, which cannot
+       read the post-quantum stanza. Item 273 applies: the design is not lowered to an
+       old tool.
+       - The Heir Kit carries pinned upstream static `age` and `age-keygen` (≥ 1.3), with
+         their sha256 in the kit.
+       - RESTORE.sh checks `age --version` and names an age too old to read the tape.
+       - File 1 drops its promise that any age from 1.0.0-rc.1 opens the files, and says
+         where to get ≥ 1.3.
+     - **#627 rides along.** Its fix is in 2.2.0, with its failing test first, inside
+       RESTORE.sh's pin move.
+     - **2.1.1** finishes its serde_json chain, lands, and is tagged as a tested release
+       that no host installs, like `v2.0.0`. home2's first install is 2.2.0.
+     - **The crates and the proof.**
+       - `age` moves from 0.11 to 0.13. Its post-quantum KEM comes through `hpke` 0.15
+         (`XWingRejectNonContrib`), `x-wing` and `ml-kem`. None of these has had an
+         independent audit. The hybrid keeps X25519's classical strength as its floor,
+         provided the combiner is right.
+       - **Proof of the combiner:** C2SP's CCTV `hybrid_*` vectors run through tapectl's
+         own decrypt path, and the real Go age ≥ 1.3 decrypts tapectl's slices and
+         envelopes in the gate and in the Ubuntu 26.04 container.
+       - **A new recorded tape,** written by 2.2.0 beside `recorded-2.0.0`, holds the
+         post-quantum format for every later build.
