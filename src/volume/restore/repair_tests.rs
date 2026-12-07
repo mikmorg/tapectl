@@ -337,7 +337,7 @@ pub(crate) mod tests {
 
     /// Whether `encrypt_data_with_header_len` reaches every header length of
     /// `lens` for the recipients of `h`'s staging with near certainty. age
-    /// 0.11 adds a grease stanza of random size to every header (13 to 190
+    /// (0.11 and 0.13 alike) adds a grease stanza of random size to every header (13 to 190
     /// bytes, each size from 41 to 148 drawn about 0.7% of the time and the
     /// extremes as rarely as 6e-8, #489), so 10,000 tries miss a common
     /// length with probability below e^-40 and a rare one almost surely. The

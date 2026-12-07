@@ -245,7 +245,7 @@ said `ok`, and a gate run turns an on-media skip into a failure (#471).
 
 ## Key Rust Dependencies
 
-- `age`/`rage` 0.11 is pinned: its pre-1.0 API is unstable
+- `age`/`rage` 0.13 is pinned (from 2.2.0, ADR-0012 item 336; 0.11 before): its pre-1.0 API is unstable
 
 ## Configuration
 

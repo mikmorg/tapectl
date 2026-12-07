@@ -2405,7 +2405,7 @@ pub fn encrypt_data(data: &[u8], pubkey_strings: &[String]) -> Result<Vec<u8>> {
 /// The age header [`encrypt_data_with_header_len`] gives a test file to one
 /// X25519 recipient when two files must be of one length: 168 bytes (the
 /// version line, the X25519 stanza and the MAC) and a 100-byte grease
-/// stanza. age 0.11 adds a grease stanza of random size to every header, 13
+/// stanza. age (0.11 and 0.13 alike) adds a grease stanza of random size to every header, 13
 /// to 190 bytes; each size from 41 to 148 is drawn about 0.7% of the time,
 /// the extremes as rarely as 6e-8 (#489).
 #[cfg(test)]

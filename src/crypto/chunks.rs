@@ -8,8 +8,9 @@
 //! `encrypted_pos` is reset, so the stale ciphertext stays in its buffer, and
 //! a retry as a last chunk sets the nonce's last flag before the AEAD fails,
 //! so every later call dies at `set_last`. `Seek` re-sets the counter but
-//! never the buffer. (Measured against age 0.11.2, `stream.rs`; the test
-//! `age_stream_reader_cannot_continue_past_a_bad_chunk` pins it.) So one bad
+//! never the buffer. (Measured against age 0.11.2, `stream.rs`; 0.13.0 fails
+//! another way, and the test `age_stream_reader_cannot_continue_past_a_bad_chunk`
+//! pins the outcome both share.) So one bad
 //! 64 KiB chunk of a 1 GiB slice would lose the rest of the slice.
 //!
 //! This module reads the same format itself. It opens the file with the
@@ -502,7 +503,14 @@ mod tests {
 
     /// The finding behind this module, pinned so a future `age` that fixes it
     /// is noticed: after a bad chunk `StreamReader` cannot be driven to the
-    /// next one by `Seek`, because the stale ciphertext stays in its buffer.
+    /// next one by `Seek`, because the failed chunk's state stays behind.
+    ///
+    /// How it fails is age's business; that it gives back no plaintext past
+    /// the bad chunk is the pin. Measured on age 0.11.2: the read after the
+    /// seek errs with "last chunk has been processed". Measured on age 0.13.0:
+    /// the seek itself panics, "attempt to subtract with overflow" in
+    /// `StreamReader::start` (`stream.rs:550`, on the stale `encrypted_pos`),
+    /// in a debug build. No production path seeks age's reader.
     #[test]
     fn age_stream_reader_cannot_continue_past_a_bad_chunk() {
         let (id, public) = keypair();
@@ -519,16 +527,21 @@ mod tests {
         r.read_exact(&mut buf).unwrap();
         assert!(r.read(&mut buf).is_err(), "chunk 1 fails");
         // Skip to chunk 2 (a mid-chunk target, which avoids the length probe).
-        r.seek(SeekFrom::Start(2 * CHUNK as u64 + 1)).ok();
-        let mut rest = Vec::new();
-        let outcome = r.read_to_end(&mut rest);
-        // Measured on age 0.11.2: "last chunk has been processed".
-        assert!(
-            outcome.is_err() && rest.is_empty(),
-            "if this passes age can continue past a bad chunk and this module is no longer \
-             needed: {outcome:?}, {} bytes",
-            rest.len()
-        );
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.seek(SeekFrom::Start(2 * CHUNK as u64 + 1)).ok();
+            let mut rest = Vec::new();
+            let outcome = r.read_to_end(&mut rest);
+            (outcome.map_err(|e| e.to_string()), rest)
+        }));
+        match attempt {
+            Err(_) => {} // age 0.13.0: the seek panics.
+            Ok((outcome, rest)) => assert!(
+                outcome.is_err() && rest.is_empty(),
+                "if this passes age can continue past a bad chunk and this module is no \
+                 longer needed: {outcome:?}, {} bytes",
+                rest.len()
+            ),
+        }
     }
 
     // ── the adversarial review's cases (#480) ─────────────────────────
