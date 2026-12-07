@@ -868,7 +868,8 @@ fn a_damaged_slice_is_replaced_from_a_range_holder() {
     );
     assert_eq!(range_cuts(&h, &[A, B]), [(1, n), (1, 3)]);
     let pos = h.position(A, UNIT, 2);
-    h.flip(A, pos, 2_000);
+    let at = h.payload_start(A, pos) + 1_000;
+    h.flip(A, pos, at);
     let mut bay = h.bay(A, &[Reply::Load(B), Reply::Load(A)]);
     let (r, dest) = h.restore(UNIT, What::Unit, A, &RestoreOptions::default(), &mut bay);
     let report = r.unwrap_or_else(|e| panic!("{e}"));
@@ -974,7 +975,8 @@ fn a_range_is_a_source_for_the_files_it_holds_whole_and_for_no_other() {
     let mut lost: BTreeSet<String> = BTreeSet::new();
     for s in hit {
         let pos = h.position_in(A, one, s);
-        h.flip(A, pos, 2_000);
+        let at = h.payload_start(A, pos) + 1_000;
+        h.flip(A, pos, at);
         lost.extend(
             filetable::members_of(&rows1, SLICE, s as u64)
                 .into_iter()

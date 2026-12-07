@@ -5,24 +5,26 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use age::secrecy::ExposeSecret;
-use age::x25519;
 use rusqlite::Connection;
 
-use crate::crypto::identity::{AnyIdentity, IdentityKind};
+use crate::crypto::identity::{AnyIdentity, IdentityKind, ParseIdentityError};
 use crate::error::{Result, TapectlError};
 
 /// Generated keypair with public key, secret key string, and fingerprint.
 pub struct GeneratedKeypair {
     pub public_key: String,
     pub secret_key: String,
-    /// Fingerprint: the full public key string (age1...) serves as the fingerprint.
+    /// Fingerprint: the full public key string (age1pq1...) serves as the
+    /// fingerprint. Shown shortened (`crypto::recipient::shorten`), never whole.
     pub fingerprint: String,
 }
 
-/// Generate an X25519 age keypair.
+/// Generate a post-quantum age keypair (`mlkem768x25519`, ADR-0012 item
+/// 336): the secret is `AGE-SECRET-KEY-PQ-1…`, the public key `age1pq1…`
+/// (1959 characters). Every key tapectl mints comes from here: tenant,
+/// operator and escrow alike.
 pub fn generate_keypair() -> GeneratedKeypair {
-    #[allow(deprecated)] // X25519 until item 336's next step
-    let secret = x25519::Identity::generate();
+    let secret = age::pq::Identity::generate();
     let public = secret.to_public();
     let public_str = public.to_string();
     let secret_str = secret.to_string().expose_secret().to_string();
@@ -83,16 +85,12 @@ pub fn read_or_parse_public_key(value: &str) -> Result<String> {
     parse_recipient(&key, &format!("the key in {value}"))
 }
 
-/// Parse `key` as an age X25519 recipient (#533): the prefix alone accepts a
-/// mistyped key, which ADR-0005 then makes permanent as the escrow row.
-#[allow(deprecated)] // X25519 until item 336's next step
+/// Parse `key` as a recipient tapectl writes to (#533): the prefix alone
+/// accepts a mistyped key, which ADR-0005 then makes permanent as the escrow
+/// row. Post-quantum only (ADR-0012 items 336 and 337): an X25519 key is
+/// refused by name, by the parse every encryption makes.
 fn parse_recipient(key: &str, what: &str) -> Result<String> {
-    key.parse::<x25519::Recipient>().map_err(|e| {
-        TapectlError::Encryption(format!(
-            "{what} is not an age recipient ({e}): a public key is age1 followed by 58 \
-             characters, with a checksum; check it against the printed copy"
-        ))
-    })?;
+    crate::crypto::recipient::parse_write_recipient(key, what)?;
     Ok(key.to_string())
 }
 
@@ -133,8 +131,9 @@ fn secret_key_line(content: &str) -> Option<String> {
 /// bytes; anything near this is not an identity file.
 const ADOPT_MAX_BYTES: usize = 64 * 1024;
 
-/// An existing age X25519 identity file, validated for adoption as a
-/// tenant's key (issue #424, ADR-0012 2026-10-12 item 42).
+/// An existing post-quantum age identity file, validated for adoption as a
+/// tenant's key (issue #424, ADR-0012 2026-10-12 item 42; post-quantum only
+/// since item 337).
 ///
 /// Holds the file's bytes exactly as read, so the copy stored under `keys/`
 /// is byte-identical to what the key holder kept, and the public key derived
@@ -147,8 +146,12 @@ pub struct AdoptableIdentity {
 
 impl std::fmt::Debug for AdoptableIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Shortened (item 336): a post-quantum public key is 1959 characters.
         f.debug_struct("AdoptableIdentity")
-            .field("public_key", &self.public_key)
+            .field(
+                "public_key",
+                &crate::crypto::recipient::shorten(&self.public_key),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -162,16 +165,17 @@ impl AdoptableIdentity {
 
 /// Read and validate an identity file offered for adoption (#424).
 ///
-/// Refuses, naming the reason, anything but a single native age X25519
-/// identity: no identity, more than one, a malformed `AGE-SECRET-KEY-1…`
-/// line, a plugin identity, a public key, an age-encrypted (passphrase
-/// protected) file, or any other non-comment line. Blank lines and `#`
-/// comments (what `age-keygen -o` writes around the key) are allowed and
-/// kept.
+/// Refuses, naming the reason, anything but a single native post-quantum
+/// age identity (`AGE-SECRET-KEY-PQ-1…`): no identity, more than one, an
+/// X25519 identity (a key made before 2.2.0, ADR-0012 item 337), a malformed
+/// identity line, a plugin identity, a public key, an age-encrypted
+/// (passphrase protected) file, or any other non-comment line. Blank lines
+/// and `#` comments (what `age-keygen -o` writes around the key) are allowed
+/// and kept.
 pub fn read_adoptable_identity(path: &Path) -> Result<AdoptableIdentity> {
     let refuse = |why: String| {
         TapectlError::Encryption(format!(
-            "{} is not a single age X25519 identity: {why}",
+            "{} is not a single post-quantum age identity: {why}",
             path.display()
         ))
     };
@@ -205,8 +209,11 @@ enum IdentityFault {
     PublicKey(usize),
     /// Neither a comment nor an identity, on this line.
     NotAnIdentityLine(usize),
-    /// An `AGE-SECRET-KEY-` line that does not parse, on this line.
-    Invalid(usize),
+    /// An `AGE-SECRET-KEY-` line that does not parse, on this line, and the
+    /// kind its prefix names (`None`: neither kind's prefix).
+    Invalid(usize, Option<IdentityKind>),
+    /// A valid identity of a kind this reader refuses, on this line.
+    Refused(usize, IdentityKind),
 }
 
 /// Which kinds of identity a scan of an identity file accepts.
@@ -214,8 +221,9 @@ enum IdentityFault {
 enum Accept {
     /// Post-quantum and X25519 alike: what every reader for decryption takes.
     AnyKind,
-    /// X25519 alone: adoption's policy until item 336's next step decides it.
-    X25519Only,
+    /// Post-quantum alone: adoption makes a key that will be written to, and
+    /// 2.2.0 writes only post-quantum (ADR-0012 items 336 and 337).
+    PqOnly,
 }
 
 /// Every native identity in `bytes` of a kind `accept` takes, in file order.
@@ -254,12 +262,22 @@ fn scan_identity_lines(
             return Err(IdentityFault::NotAnIdentityLine(n));
         }
         match line.parse::<AnyIdentity>() {
-            Ok(id) if accept == Accept::AnyKind || id.kind() == IdentityKind::X25519 => {
+            Ok(id) if accept == Accept::AnyKind || id.kind() == IdentityKind::MlKem768X25519 => {
                 identities.push(id)
             }
-            // An identity of a kind refused is, to that reader, not a valid
-            // one: what an X25519-only parse of the line always said.
-            Ok(_) | Err(_) => return Err(IdentityFault::Invalid(n)),
+            Ok(id) => return Err(IdentityFault::Refused(n, id.kind())),
+            // A malformed X25519 line is still X25519 to a reader that
+            // refuses the kind: it is refused for its kind, not its typo.
+            Err(ParseIdentityError::Invalid {
+                kind: IdentityKind::X25519,
+                ..
+            }) if accept == Accept::PqOnly => {
+                return Err(IdentityFault::Refused(n, IdentityKind::X25519))
+            }
+            Err(ParseIdentityError::Invalid { kind, .. }) => {
+                return Err(IdentityFault::Invalid(n, Some(kind)))
+            }
+            Err(ParseIdentityError::UnknownKind) => return Err(IdentityFault::Invalid(n, None)),
         }
     }
     Ok(identities)
@@ -270,23 +288,31 @@ fn parse_adoptable_identity(bytes: Vec<u8>) -> std::result::Result<AdoptableIden
     const ENCRYPTED: &str = "it is an age-encrypted file (a passphrase-protected identity?) — \
                              decrypt it with `age -d` first and adopt the plain identity file";
     let mut identities =
-        scan_identity_lines(&bytes, Accept::X25519Only).map_err(|fault| match fault {
+        scan_identity_lines(&bytes, Accept::PqOnly).map_err(|fault| match fault {
             IdentityFault::Encrypted => ENCRYPTED.to_string(),
             IdentityFault::NotText => "it is not a text file".to_string(),
             IdentityFault::Plugin(n) => format!(
-                "line {n} is a plugin identity — tapectl adopts only native X25519 identities \
-             (AGE-SECRET-KEY-1…)"
+                "line {n} is a plugin identity — tapectl adopts only native post-quantum \
+                 identities (AGE-SECRET-KEY-PQ-1…)"
             ),
             IdentityFault::PublicKey(n) => format!(
                 "line {n} is a public key — adoption needs the SECRET identity file \
-             (AGE-SECRET-KEY-1…); `tapectl key import` registers a public key"
+                 (AGE-SECRET-KEY-PQ-1…); `tapectl key import` registers a public key"
             ),
             IdentityFault::NotAnIdentityLine(n) => {
                 format!(
                     "line {n} is neither a comment nor an age identity at the start of its line"
                 )
             }
-            IdentityFault::Invalid(n) => format!("line {n} is not a valid age X25519 identity"),
+            IdentityFault::Refused(n, kind) => format!(
+                "line {n} is an {kind} identity (AGE-SECRET-KEY-1…), a key made before 2.2.0: \
+                 tapectl 2.2.0 adopts only post-quantum (mlkem768x25519) identities, \
+                 AGE-SECRET-KEY-PQ-1…, since everything it writes is sealed to post-quantum \
+                 keys, and a home whose keys were made before 2.2.0 is read, never written \
+                 from. The remedy is a fresh start with a post-quantum key (`age-keygen -pq`, \
+                 age 1.3 or later) (ADR-0012 item 337)"
+            ),
+            IdentityFault::Invalid(n, kind) => invalid_identity_line(n, kind),
         })?;
     let identity = match identities.len() {
         0 => return Err("it holds no age identity".into()),
@@ -308,6 +334,26 @@ fn parse_adoptable_identity(bytes: Vec<u8>) -> std::result::Result<AdoptableIden
         return Err("its identity line would not be read back as written".into());
     }
     Ok(AdoptableIdentity { bytes, public_key })
+}
+
+/// Why line `n`, an `AGE-SECRET-KEY-` line, is not a valid identity: named
+/// for the kind its prefix claims, both kinds named when it claims neither
+/// (PQ first). Never repeats the line.
+fn invalid_identity_line(n: usize, kind: Option<IdentityKind>) -> String {
+    match kind {
+        Some(IdentityKind::MlKem768X25519) => format!(
+            "line {n} is not a valid age post-quantum identity: it starts \
+             AGE-SECRET-KEY-PQ-1 and does not parse as one (a damaged or mistyped key?)"
+        ),
+        Some(IdentityKind::X25519) => format!(
+            "line {n} is not a valid age X25519 identity: it starts AGE-SECRET-KEY-1 and \
+             does not parse as one (a damaged or mistyped key?)"
+        ),
+        None => format!(
+            "line {n} is not a valid age identity: neither post-quantum \
+             (AGE-SECRET-KEY-PQ-1…) nor X25519 (AGE-SECRET-KEY-1…)"
+        ),
+    }
 }
 
 /// An age identity file given to one command with `--key FILE` (ADR-0012
@@ -347,7 +393,7 @@ impl KeyFile {
     pub fn read(path: &Path) -> Result<KeyFile> {
         let refuse = |why: String| {
             TapectlError::Encryption(format!(
-                "--key {} is not an age X25519 identity file: {why}",
+                "--key {} is not an age identity file (post-quantum or X25519): {why}",
                 path.display()
             ))
         };
@@ -375,18 +421,20 @@ impl KeyFile {
                     .to_string(),
                 IdentityFault::NotText => "it is not a text file".to_string(),
                 IdentityFault::Plugin(n) => format!(
-                    "line {n} is a plugin identity — tapectl reads only native X25519 \
-                     identities (AGE-SECRET-KEY-1…)"
+                    "line {n} is a plugin identity — tapectl reads only native identities, \
+                     post-quantum (AGE-SECRET-KEY-PQ-1…) or X25519 (AGE-SECRET-KEY-1…)"
                 ),
                 IdentityFault::PublicKey(n) => format!(
                     "line {n} is a public key — --key needs the SECRET identity file \
-                     (AGE-SECRET-KEY-1…)"
+                     (AGE-SECRET-KEY-PQ-1… or AGE-SECRET-KEY-1…)"
                 ),
                 IdentityFault::NotAnIdentityLine(n) => format!(
                     "line {n} is neither a comment nor an age identity at the start of its line"
                 ),
-                IdentityFault::Invalid(n) => {
-                    format!("line {n} is not a valid age X25519 identity")
+                IdentityFault::Invalid(n, kind) => invalid_identity_line(n, kind),
+                // `--key` reads with every kind (`Accept::AnyKind`).
+                IdentityFault::Refused(n, kind) => {
+                    format!("line {n} is an {kind} identity, a kind this reader refuses")
                 }
             })
         })?;
@@ -622,12 +670,18 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Item 336: every key tapectl mints is post-quantum.
     #[test]
-    fn generate_keypair_produces_age_keys() {
+    fn generate_keypair_produces_post_quantum_age_keys() {
         let kp = generate_keypair();
-        assert!(kp.public_key.starts_with("age1"));
-        assert!(kp.secret_key.starts_with("AGE-SECRET-KEY-"));
+        assert!(kp.public_key.starts_with("age1pq1"), "{}", kp.public_key);
+        assert_eq!(kp.public_key.len(), 1959);
+        assert!(kp.secret_key.starts_with("AGE-SECRET-KEY-PQ-1"));
         assert_eq!(kp.fingerprint, kp.public_key);
+        let id: AnyIdentity = kp.secret_key.parse().unwrap();
+        assert_eq!(id.kind(), IdentityKind::MlKem768X25519);
+        assert_eq!(id.to_public(), kp.public_key);
+        crate::crypto::recipient::parse_write_recipient(&kp.public_key, "k").unwrap();
     }
 
     #[test]
@@ -777,11 +831,16 @@ mod tests {
         );
     }
 
+    /// Item 337: adoption takes exactly one post-quantum identity. Every
+    /// case the X25519-era test had is kept (two identities, a public key, a
+    /// plugin line, garbage), and an X25519 identity, valid or damaged, is
+    /// now refused for being X25519.
     #[test]
-    fn adoption_refuses_anything_but_one_x25519_identity_naming_why() {
+    fn adoption_refuses_anything_but_one_post_quantum_identity_naming_why() {
         let tmp = TempDir::new().unwrap();
         let a = generate_keypair();
         let b = generate_keypair();
+        let (_, x_secret) = x25519_keypair();
         let cases: Vec<(Vec<u8>, &str)> = vec![
             (b"# only a comment\n\n".to_vec(), "holds no age identity"),
             (b"".to_vec(), "holds no age identity"),
@@ -796,7 +855,19 @@ mod tests {
             (b"AGE-PLUGIN-YUBIKEY-1QQQQQQ\n".to_vec(), "plugin identity"),
             (
                 b"AGE-SECRET-KEY-1NOTREALLYAKEY\n".to_vec(),
-                "line 1 is not a valid age X25519 identity",
+                "line 1 is an X25519 identity",
+            ),
+            (
+                b"AGE-SECRET-KEY-PQ-1NOTREALLYAKEY\n".to_vec(),
+                "line 1 is not a valid age post-quantum identity",
+            ),
+            (
+                b"AGE-SECRET-KEY-2NOTREALLYAKEY\n".to_vec(),
+                "line 1 is not a valid age identity: neither post-quantum",
+            ),
+            (
+                format!("{x_secret}\n").into_bytes(),
+                "line 1 is an X25519 identity (AGE-SECRET-KEY-1…), a key made before 2.2.0",
             ),
             (
                 format!("# ok\nhello\n{}\n", a.secret_key).into_bytes(),
@@ -818,12 +889,17 @@ mod tests {
         ];
         for (content, want) in cases {
             let msg = refusal(tmp.path(), &content);
-            assert!(msg.contains("is not a single age X25519 identity"), "{msg}");
-            assert!(msg.contains(want), "want {want:?} in: {msg}");
             assert!(
-                !msg.contains(&a.secret_key) && !msg.contains(&b.secret_key),
-                "a refusal never echoes a secret"
+                msg.contains("is not a single post-quantum age identity"),
+                "{msg}"
             );
+            assert!(msg.contains(want), "want {want:?} in: {msg}");
+            for secret in [&a.secret_key, &b.secret_key, &x_secret] {
+                assert!(
+                    !msg.contains(secret.as_str()),
+                    "a refusal never echoes a secret"
+                );
+            }
         }
     }
 
@@ -837,29 +913,52 @@ mod tests {
         )
     }
 
-    /// Adoption's policy is not changed by item 336's step 2a: a post-quantum
-    /// identity is refused as it always was, as a line that is not a valid
-    /// X25519 identity, alone or after an X25519 line.
+    /// An X25519 identity's (public, secret) text, as a 2.0 or 2.1 home's
+    /// `keys/` holds them: read, never minted (item 336).
+    fn x25519_keypair() -> (String, String) {
+        #[allow(deprecated)] // an X25519 key on purpose: the read side and the refusals
+        let id = age::x25519::Identity::generate();
+        (
+            id.to_public().to_string(),
+            id.to_string().expose_secret().to_string(),
+        )
+    }
+
+    /// Item 337: an X25519 identity is refused for adoption by name, with the
+    /// fresh start, alone or after a post-quantum line; the post-quantum
+    /// line alone is adopted (the control).
     #[test]
-    fn adoption_still_refuses_a_post_quantum_identity_as_not_x25519() {
+    fn adoption_refuses_an_x25519_identity_by_name_alone_or_after_a_post_quantum_one() {
         let tmp = TempDir::new().unwrap();
-        let (_, secret) = pq_keypair();
-        let x = generate_keypair();
+        let (_, secret) = x25519_keypair();
+        let (pq_public, pq_secret) = pq_keypair();
         for (content, want) in [
+            (format!("{secret}\n"), "line 1 is an X25519 identity"),
             (
-                format!("{secret}\n"),
-                "line 1 is not a valid age X25519 identity",
-            ),
-            (
-                format!("{}\n{secret}\n", x.secret_key),
-                "line 2 is not a valid age X25519 identity",
+                format!("{pq_secret}\n{secret}\n"),
+                "line 2 is an X25519 identity",
             ),
         ] {
             let msg = refusal(tmp.path(), content.as_bytes());
-            assert!(msg.contains("is not a single age X25519 identity"), "{msg}");
+            assert!(
+                msg.contains("is not a single post-quantum age identity"),
+                "{msg}"
+            );
             assert!(msg.contains(want), "want {want:?} in: {msg}");
-            assert!(!msg.contains(&secret), "a refusal never echoes a secret");
+            for words in ["made before 2.2.0", "fresh start", "ADR-0012 item 337"] {
+                assert!(msg.contains(words), "want {words:?} in: {msg}");
+            }
+            assert!(
+                !msg.contains(&secret) && !msg.contains(&pq_secret),
+                "a refusal never echoes a secret"
+            );
         }
+        let path = tmp.path().join("pq.key");
+        fs::write(&path, format!("{pq_secret}\n")).unwrap();
+        assert_eq!(
+            read_adoptable_identity(&path).unwrap().public_key,
+            pq_public
+        );
     }
 
     #[test]
@@ -944,6 +1043,14 @@ mod tests {
                 "line 1 is not a valid age X25519 identity",
             ),
             (
+                b"AGE-SECRET-KEY-PQ-1NOTREALLYAKEY\n".to_vec(),
+                "line 1 is not a valid age post-quantum identity",
+            ),
+            (
+                b"AGE-SECRET-KEY-2NOTREALLYAKEY\n".to_vec(),
+                "line 1 is not a valid age identity: neither post-quantum",
+            ),
+            (
                 format!("# ok\nhello\n{}\n", a.secret_key).into_bytes(),
                 "line 2 is neither a comment nor an age identity",
             ),
@@ -956,7 +1063,10 @@ mod tests {
         for (content, want) in cases {
             let msg = key_refusal(tmp.path(), &content);
             assert!(msg.contains("offered.key"), "names the file: {msg}");
-            assert!(msg.contains("is not an age X25519 identity file"), "{msg}");
+            assert!(
+                msg.contains("is not an age identity file (post-quantum or X25519)"),
+                "{msg}"
+            );
             assert!(msg.contains(want), "want {want:?} in: {msg}");
             assert!(!msg.contains(&a.secret_key), "never echoes a secret: {msg}");
         }
@@ -982,9 +1092,9 @@ mod tests {
         assert_eq!(file.identities()[0].to_public(), public);
         assert!(!format!("{file:?}").contains("AGE-SECRET-KEY"));
 
-        let x = generate_keypair();
+        let (_, x_secret) = x25519_keypair();
         let both = tmp.path().join("both.key");
-        fs::write(&both, format!("{}\n{secret}\n", x.secret_key)).unwrap();
+        fs::write(&both, format!("{x_secret}\n{secret}\n")).unwrap();
         let kinds: Vec<IdentityKind> = KeyFile::read(&both)
             .unwrap()
             .identities()
@@ -998,9 +1108,18 @@ mod tests {
         save_public_key(&pub_path, &public).unwrap();
         save_secret_key(&key_path, &secret).unwrap();
         let minted = generate_and_save(&keys_dir, "fam", "primary").unwrap();
+        // Step 2b: reading old secrets stays. An X25519 key a 2.0 or 2.1 home
+        // holds in keys/ still loads, to read an old tape.
+        let (x_public, x_secret) = x25519_keypair();
+        let (x_pub_path, x_key_path) = key_paths(&keys_dir, "fam", "old");
+        save_public_key(&x_pub_path, &x_public).unwrap();
+        save_secret_key(&x_key_path, &x_secret).unwrap();
         let conn = catalog(&["fam"], &[]);
         let loaded = load_tenant_identities(&conn, &keys_dir, "fam").unwrap();
-        assert_eq!(publics(&loaded), sorted(vec![public, minted.public_key]));
+        assert_eq!(
+            publics(&loaded),
+            sorted(vec![public, minted.public_key, x_public])
+        );
     }
 
     #[test]

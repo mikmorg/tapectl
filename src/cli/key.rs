@@ -446,19 +446,17 @@ pub fn run(
                 let t = crate::tenant::require_tenant(conn, tenant)?;
                 let pub_key = keys::read_public_key(Path::new(path))?;
                 // S-4 (#613): parsed here with the encrypt path's own parser
-                // (`staging::build_encryptor`), before anything is planned,
-                // so import refuses, by name, exactly what no encryption
-                // could use (the dry run and `--reactivate` refuse it too).
-                // The prefix alone stored a mistyped key that every later
-                // refusal named no key for.
-                #[allow(deprecated)] // X25519 until item 336's next step
-                if let Err(e) = pub_key.parse::<age::x25519::Recipient>() {
-                    return Err(TapectlError::Encryption(format!(
-                        "the key in {path} ({pub_key}) is not an age recipient ({e}): a public \
-                         key is age1 followed by 58 characters, with a checksum; check it \
-                         against the copy it came from"
-                    )));
-                }
+                // (`crypto::recipient::parse_write_recipient`, which
+                // `staging::build_encryptor` calls), before anything is
+                // planned, so import refuses, by name, exactly what no
+                // encryption could use (the dry run and `--reactivate` refuse
+                // it too). The prefix alone stored a mistyped key that every
+                // later refusal named no key for. Post-quantum only (ADR-0012
+                // items 336 and 337): an X25519 key is refused as one.
+                crate::crypto::recipient::parse_write_recipient(
+                    &pub_key,
+                    &format!("the key in {path}"),
+                )?;
                 let fingerprint = pub_key.clone();
                 let full_alias = alias.map(|a| format!("{tenant}-{a}"));
 
@@ -778,9 +776,10 @@ pub fn adopt_escrow_recipient(
             .map(|t| t.name)
             .unwrap_or_else(|| format!("#{}", existing.tenant_id));
         return Err(TapectlError::Other(format!(
-            "escrow refuses: public key {pub_key} is already registered as \"{}\", a key of \
+            "escrow refuses: public key {} is already registered as \"{}\", a key of \
              tenant \"{owner}\" — a tenant key cannot also be the escrow identity, whose \
              secret is never kept on this machine (ADR-0005)",
+            crate::crypto::recipient::shorten(&pub_key),
             existing.alias
         )));
     }

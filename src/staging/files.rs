@@ -1107,9 +1107,8 @@ mod tests {
     use super::*;
     use std::io::Read;
 
-    fn recipient() -> (age::x25519::Identity, Vec<String>) {
-        #[allow(deprecated)] // X25519 until item 336's next step
-        let id = age::x25519::Identity::generate();
+    fn recipient() -> (age::pq::Identity, Vec<String>) {
+        let id = age::pq::Identity::generate();
         let pk = id.to_public().to_string();
         (id, vec![pk])
     }
@@ -1187,7 +1186,8 @@ mod tests {
             .create_slice("abc_v1_s1", 1, &["not-an-age-key".to_string()], None)
             .err()
             .expect("a malformed recipient is refused");
-        assert!(err.to_string().contains("invalid public key"), "{err}");
+        assert!(matches!(err, TapectlError::NotARecipient { .. }), "{err:?}");
+        assert!(err.to_string().contains("is not an age recipient"), "{err}");
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 

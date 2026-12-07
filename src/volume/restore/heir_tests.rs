@@ -767,10 +767,15 @@ fn a_key_that_is_not_an_identity_is_refused_by_name_before_the_drive_opens() {
                 .expect_err("a bad key file is refused")
                 .to_string();
             assert!(err.contains(&bad_s), "{line:?}: the file is named: {err}");
-            assert!(
-                err.contains("is not an age X25519 identity file") || err.contains("cannot read"),
-                "{line:?}: {err}"
-            );
+            // Each case by its own words (item 336 step 2b reworded the
+            // first): the missing file cannot be read; the others are read
+            // and are not identity files.
+            let want = if bad_s.ends_with("missing.key") {
+                "cannot read"
+            } else {
+                "is not an age identity file (post-quantum or X25519)"
+            };
+            assert!(err.contains(want), "{line:?}: want {want:?} in {err}");
             assert!(
                 !err.contains(&tape.escrow_secret),
                 "a refusal never echoes a secret: {err}"

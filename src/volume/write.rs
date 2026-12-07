@@ -4261,6 +4261,19 @@ fn assemble_session_keys(
     // `key rotate` refuses without one.
     let escrow_public_key = queries::escrow_public_key(conn)?;
 
+    // ADR-0012 items 336 and 337: every recipient this session's envelopes
+    // are sealed to is post-quantum, or the write is refused here, by name,
+    // before the drive is touched (both callers assemble the keys before
+    // `detect`). The same parse `build()`'s encryptor makes.
+    crate::crypto::recipient::check_write_recipients(
+        &tenants
+            .iter()
+            .flat_map(|t| t.public_keys.iter())
+            .chain(operator_public_keys.iter())
+            .chain(escrow_public_key.iter())
+            .collect::<Vec<_>>(),
+    )?;
+
     // Issue #115: "an escrow is registered" and "the slices about to be
     // written were encrypted to it" are different questions, and only the
     // second one is about the bytes that end up on tape. Computed here, in

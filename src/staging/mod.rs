@@ -775,32 +775,6 @@ fn stage_create_inner(
 
     let snapshot = get_snapshot(conn, snapshot_id)?;
     let unit = get_unit_for_snapshot(conn, &snapshot)?;
-    // Where this stage reads the unit's files: the recorded folder, or its
-    // counterpart in the run's snapshot of the collection root (ADR-0012
-    // 2026-10-16 item 75, issue #455). Everything the stage RECORDS keeps
-    // `snapshot.source_path`; only the reads below use `read_root`. A folder
-    // the snapshot lacks is refused here, before anything is staged.
-    let read_root = view::read_path_of(view, &snapshot.source_path)?;
-    if view.is_some() && !Path::new(&read_root).is_dir() {
-        return Err(TapectlError::Other(format!(
-            "unit \"{}\" ({}) has no folder in the snapshot: {read_root} is not a directory",
-            unit.name, snapshot.source_path
-        )));
-    }
-    check_file_list_complete(conn, &snapshot, &unit.name)?;
-    // Resolve policy (dotfile > archive_set > defaults) — issue #47/#48:
-    // stage_create used to read config.defaults.* unconditionally, so an
-    // archive_set or dotfile override of slice_size/compression/preserve_*
-    // was silently discarded even where #48 gives archive_set_id a writer.
-    let resolved = crate::policy::resolve(conn, config, &unit)?;
-    // #493 (ADR-0012 item 148): the policy resolved with the source present,
-    // so freeze the dotfile's own `[policy.copies_at]` for when it is gone.
-    // After `resolve`, so a dotfile it refuses is never frozen.
-    crate::policy::freeze_copies_at(conn, &unit)?;
-    check_unit_fits_staging(config, &unit.name, &snapshot, notices)?;
-    let tenant = queries::get_tenant_by_id(conn, unit.tenant_id)?
-        .ok_or_else(|| TapectlError::Other("tenant not found".into()))?;
-
     // Issue #354 (c): the recipient list is a pure database read, so it is
     // built — and every refusal it can raise is raised — here, before the
     // `stage_sets` INSERT and before tar, beside the escrow check above. It
@@ -833,10 +807,37 @@ fn stage_create_inner(
     let all_pubkeys = queries::recipient_list_with_escrow(conn, all_pubkeys)?;
     // Parse every recipient now, for the same reason: a malformed public key
     // in the database would otherwise surface from the first slice's
-    // encryption, after tar had started. The encryptor itself is rebuilt
-    // per slice (age draws a fresh file key each time); this one is only the
-    // check.
-    build_encryptor(&all_pubkeys)?;
+    // encryption, after tar had started. Post-quantum only (ADR-0012 items
+    // 336 and 337): an X25519 home is refused here by name, before a byte of
+    // its source is read. The encryptor itself is built per slice (age draws
+    // a fresh file key each time) through the same parse.
+    crate::crypto::recipient::check_write_recipients(&all_pubkeys)?;
+
+    // Where this stage reads the unit's files: the recorded folder, or its
+    // counterpart in the run's snapshot of the collection root (ADR-0012
+    // 2026-10-16 item 75, issue #455). Everything the stage RECORDS keeps
+    // `snapshot.source_path`; only the reads below use `read_root`. A folder
+    // the snapshot lacks is refused here, before anything is staged.
+    let read_root = view::read_path_of(view, &snapshot.source_path)?;
+    if view.is_some() && !Path::new(&read_root).is_dir() {
+        return Err(TapectlError::Other(format!(
+            "unit \"{}\" ({}) has no folder in the snapshot: {read_root} is not a directory",
+            unit.name, snapshot.source_path
+        )));
+    }
+    check_file_list_complete(conn, &snapshot, &unit.name)?;
+    // Resolve policy (dotfile > archive_set > defaults) — issue #47/#48:
+    // stage_create used to read config.defaults.* unconditionally, so an
+    // archive_set or dotfile override of slice_size/compression/preserve_*
+    // was silently discarded even where #48 gives archive_set_id a writer.
+    let resolved = crate::policy::resolve(conn, config, &unit)?;
+    // #493 (ADR-0012 item 148): the policy resolved with the source present,
+    // so freeze the dotfile's own `[policy.copies_at]` for when it is gone.
+    // After `resolve`, so a dotfile it refuses is never frozen.
+    crate::policy::freeze_copies_at(conn, &unit)?;
+    check_unit_fits_staging(config, &unit.name, &snapshot, notices)?;
+    let tenant = queries::get_tenant_by_id(conn, unit.tenant_id)?
+        .ok_or_else(|| TapectlError::Other("tenant not found".into()))?;
 
     // #562: `slice_size` is a multiple of 512 wherever it is set, so that a
     // slice's cut is whole tar blocks (`volume-format-v3.md` §3.3). Refused
@@ -2336,18 +2337,20 @@ pub(crate) fn staging_free_bytes(dir: &Path) -> std::result::Result<u64, nix::Er
 /// `encrypt_data` (small, buffered payloads: envelopes/manifests in
 /// `src/volume/build.rs`) and `files::StagingDir::create_slice` (large,
 /// streamed slices; H9 fix, issue #35), so the recipient parsing/boxing dance lives
-/// in exactly one place. Pure extraction: same errors, same messages, same
-/// order of operations as before — `age::Encryptor` doesn't retain any
+/// in exactly one place. `age::Encryptor` doesn't retain any
 /// reference into `pubkey_strings` or the intermediate boxed recipients
 /// once constructed, so returning it by value is safe.
+///
+/// Post-quantum only (ADR-0012 items 336 and 337): each key is parsed by
+/// `crypto::recipient::parse_write_recipient`, which refuses an X25519
+/// recipient by name (`TapectlError::X25519Recipient`) and anything else that
+/// is not an `age1pq1…` key (`TapectlError::NotARecipient`). A command runs the
+/// same parse earlier, over its whole recipient set, through
+/// `crypto::recipient::check_write_recipients`.
 pub(crate) fn build_encryptor(pubkey_strings: &[String]) -> Result<age::Encryptor> {
-    #[allow(deprecated)] // X25519 until item 336's next step
-    let recipients: Vec<age::x25519::Recipient> = pubkey_strings
+    let recipients: Vec<age::pq::Recipient> = pubkey_strings
         .iter()
-        .map(|k| {
-            k.parse::<age::x25519::Recipient>()
-                .map_err(|e| TapectlError::Encryption(format!("invalid public key: {e}")))
-        })
+        .map(|k| crate::crypto::recipient::parse_write_recipient(k, "a key of this home"))
         .collect::<Result<Vec<_>>>()?;
 
     let recipient_refs: Vec<Box<dyn age::Recipient + Send>> = recipients
@@ -2403,13 +2406,16 @@ pub fn encrypt_data(data: &[u8], pubkey_strings: &[String]) -> Result<Vec<u8>> {
 }
 
 /// The age header [`encrypt_data_with_header_len`] gives a test file to one
-/// X25519 recipient when two files must be of one length: 168 bytes (the
-/// version line, the X25519 stanza and the MAC) and a 100-byte grease
-/// stanza. age (0.11 and 0.13 alike) adds a grease stanza of random size to every header, 13
-/// to 190 bytes; each size from 41 to 148 is drawn about 0.7% of the time,
-/// the extremes as rarely as 6e-8 (#489).
+/// post-quantum recipient when two files must be of one length: 1,627 bytes
+/// (the version line, 22; the `mlkem768x25519` stanza, 1,557: its argument
+/// line of 1,513 and its 32-byte body's line of 44; and the MAC line, 48),
+/// measured in step 2b of item 336 over every draw, and a 100-byte grease
+/// stanza. (One X25519 recipient's was 168 + 100.) age (0.11 and 0.13 alike)
+/// adds a grease stanza of random size to every header, 13 to 190 bytes;
+/// each size from 41 to 148 is drawn about 0.7% of the time, the extremes as
+/// rarely as 6e-8 (#489).
 #[cfg(test)]
-pub(crate) const ONE_RECIPIENT_HEADER_LEN: usize = 268;
+pub(crate) const ONE_RECIPIENT_HEADER_LEN: usize = 1_727;
 
 /// `data` encrypted to `pubkey_strings` as [`encrypt_data`] does, with an age
 /// header of exactly `header_len` bytes, for a test that needs two files of
@@ -3236,31 +3242,40 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// What tapectl encrypts carries, per recipient, exactly one `-> X25519`
-    /// stanza, and beside them one grease stanza and nothing else (item 336:
-    /// the age 0.13 move left the header as age 0.11 wrote it). Drawn many
-    /// times, as the grease is random.
+    /// What tapectl encrypts carries, per recipient, exactly one
+    /// `-> mlkem768x25519` stanza (item 336: post-quantum only), each with
+    /// its one argument, the 1120-byte encapsulation, and beside them one
+    /// grease stanza and nothing else. Drawn many times, as the grease is
+    /// random. Replaces step 1's X25519 form of this test.
     #[test]
-    fn header_is_one_x25519_stanza_per_recipient_and_one_grease() {
-        let publics: Vec<String> = (0..3)
-            .map(|_| crate::crypto::keys::generate_keypair().public_key)
-            .collect();
-        for _ in 0..50 {
-            let ct = encrypt_data(b"x", &publics).unwrap();
-            let mac_at = ct.windows(5).position(|w| w == b"\n--- ").unwrap();
-            let header = std::str::from_utf8(&ct[..mac_at]).unwrap();
-            let mut lines = header.lines();
-            assert_eq!(lines.next(), Some("age-encryption.org/v1"));
-            let tags: Vec<Vec<&str>> = lines
-                .filter_map(|l| l.strip_prefix("-> "))
-                .map(|l| l.split(' ').collect())
+    fn header_is_one_mlkem768x25519_stanza_per_recipient_and_one_grease() {
+        for n in 1..=3 {
+            let publics: Vec<String> = (0..n)
+                .map(|_| crate::crypto::keys::generate_keypair().public_key)
                 .collect();
-            let x25519: Vec<&Vec<&str>> = tags.iter().filter(|t| t[0] == "X25519").collect();
-            assert_eq!(x25519.len(), publics.len(), "{header}");
-            assert!(x25519.iter().all(|t| t.len() == 2), "{header}");
-            let grease = tags.iter().filter(|t| t[0].ends_with("-grease")).count();
-            assert_eq!(grease, 1, "{header}");
-            assert_eq!(tags.len(), publics.len() + 1, "{header}");
+            for _ in 0..50 {
+                let ct = encrypt_data(b"x", &publics).unwrap();
+                let mac_at = ct.windows(5).position(|w| w == b"\n--- ").unwrap();
+                let header = std::str::from_utf8(&ct[..mac_at]).unwrap();
+                let mut lines = header.lines();
+                assert_eq!(lines.next(), Some("age-encryption.org/v1"));
+                let tags: Vec<Vec<&str>> = lines
+                    .filter_map(|l| l.strip_prefix("-> "))
+                    .map(|l| l.split(' ').collect())
+                    .collect();
+                let pq: Vec<&Vec<&str>> =
+                    tags.iter().filter(|t| t[0] == "mlkem768x25519").collect();
+                assert_eq!(pq.len(), n, "{header}");
+                for t in &pq {
+                    assert_eq!(t.len(), 2, "{header}");
+                    // 1120 bytes in unpadded base64: ceil(1120 * 4 / 3).
+                    assert_eq!(t[1].len(), 1494, "the X-Wing encapsulation");
+                }
+                assert!(!tags.iter().any(|t| t[0] == "X25519"), "{header}");
+                let grease = tags.iter().filter(|t| t[0].ends_with("-grease")).count();
+                assert_eq!(grease, 1, "{header}");
+                assert_eq!(tags.len(), n + 1, "{header}");
+            }
         }
     }
 

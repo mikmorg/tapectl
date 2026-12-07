@@ -205,7 +205,8 @@ fn a_damaged_slice_is_replaced_from_a_second_copy() {
     h.write("RDR-A");
     h.write("RDR-B");
     let pos = h.position("RDR-A", "alpha", 2);
-    h.flip("RDR-A", pos, 2_000);
+    let at = h.payload_start("RDR-A", pos) + 1_000;
+    h.flip("RDR-A", pos, at);
     let mut bay = h.bay("RDR-A", &[Reply::Load("RDR-B")]);
     let (r, dest) = h.restore(
         "alpha",
@@ -230,7 +231,8 @@ fn a_slice_with_no_copy_leaves_out_exactly_its_members() {
     let in_two = members_in_slice(&h, "alpha", 2);
     assert!(!in_two.is_empty(), "slice 2 holds members");
     let pos = h.position("RDR-A", "alpha", 2);
-    h.flip("RDR-A", pos, 2_000);
+    let at = h.payload_start("RDR-A", pos) + 1_000;
+    h.flip("RDR-A", pos, at);
     let mut bay = h.bay("RDR-A", &[]);
     let (r, dest) = h.restore(
         "alpha",
@@ -263,7 +265,8 @@ fn a_run_with_a_lost_piece_leaves_out_only_its_member() {
     assert!(big.is_run(64 * 1024), "the big file is a run");
     let piece = big.slice + 1;
     let pos = h.position("RDR-A", "alpha", piece as i64);
-    h.flip("RDR-A", pos, 2_000);
+    let at = h.payload_start("RDR-A", pos) + 1_000;
+    h.flip("RDR-A", pos, at);
     let mut bay = h.bay("RDR-A", &[]);
     let (r, dest) = h.restore(
         "alpha",
@@ -305,7 +308,8 @@ fn one_bad_chunk_costs_only_the_files_that_touch_it() {
     let rows = h.rows("alpha");
     let pos = h.position("RDR-A", "alpha", 1);
     // Well inside the ciphertext's second chunk.
-    h.flip("RDR-A", pos, 65_536 + 16 + 1_500);
+    let at = h.payload_start("RDR-A", pos) + 65_536 + 16 + 1_000;
+    h.flip("RDR-A", pos, at);
     let mut bay = h.bay("RDR-A", &[]);
     let (r, dest) = h.restore(
         "alpha",
@@ -345,7 +349,8 @@ fn one_bad_chunk_in_a_compressed_slice_costs_the_files_from_it_to_the_end() {
     let pos = h.position("RDR-A", "alpha", 1);
     // Inside the third 64 KiB chunk: zstd decodes a block of up to 128 KiB
     // at a time, so the first two chunks' bytes are the ones that decode.
-    h.flip("RDR-A", pos, 2 * (65_536 + 16) + 1_500);
+    let at = h.payload_start("RDR-A", pos) + 2 * (65_536 + 16) + 1_000;
+    h.flip("RDR-A", pos, at);
     let mut bay = h.bay("RDR-A", &[]);
     let (r, dest) = h.restore(
         "alpha",
@@ -416,7 +421,8 @@ fn a_hard_link_whose_target_is_damaged_is_listed_damaged_too() {
     let link = rows.iter().find(|r| r.path == "c-link.bin").unwrap();
     assert_ne!(target.slice, link.slice, "the link lies in another slice");
     let pos = h.position("RDR-A", "alpha", target.slice as i64);
-    h.flip("RDR-A", pos, 2_000);
+    let at = h.payload_start("RDR-A", pos) + 1_000;
+    h.flip("RDR-A", pos, at);
     let mut bay = h.bay("RDR-A", &[]);
     let (r, dest) = h.restore(
         "alpha",
@@ -910,7 +916,8 @@ fn the_second_name_of_a_symbolic_link_is_listed_when_the_first_is_lost() {
     let second = rows.iter().find(|r| r.path == "c-s2").unwrap();
     assert_ne!(first.slice, second.slice, "the names lie in two slices");
     let pos = h.position("RDR-A", "alpha", first.slice as i64);
-    h.flip("RDR-A", pos, 2_000);
+    let at = h.payload_start("RDR-A", pos) + 1_000;
+    h.flip("RDR-A", pos, at);
     let mut bay = h.bay("RDR-A", &[]);
     let (r, dest) = h.restore(
         "alpha",

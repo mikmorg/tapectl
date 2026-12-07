@@ -35,8 +35,7 @@ fn tapectl(home: &Path, args: &[&str]) -> Output {
 
 /// An identity file as `age-keygen -o` writes one: (path, public, secret).
 fn identity_file(dir: &Path, name: &str) -> (PathBuf, String, String) {
-    #[allow(deprecated)] // X25519 until item 336's next step
-    let id = age::x25519::Identity::generate();
+    let id = age::pq::Identity::generate();
     let public = id.to_public().to_string();
     let secret = id.to_string().expose_secret().to_string();
     let path = dir.join(name);
@@ -169,10 +168,15 @@ fn a_bad_key_is_refused_by_name_before_the_drive_and_a_good_key_is_not() {
             let (ok, err) = run(&home, &line);
             assert!(!ok, "{line:?} should be refused");
             assert!(err.contains(s(bad)), "{line:?}: names the file: {err}");
-            assert!(
-                err.contains("is not an age X25519 identity file") || err.contains("cannot read"),
-                "{line:?}: {err}"
-            );
+            // Each case by its own words (item 336 step 2b reworded the
+            // first): the missing file cannot be read; the others are read
+            // and are not identity files.
+            let want = if bad == &missing {
+                "cannot read"
+            } else {
+                "is not an age identity file (post-quantum or X25519)"
+            };
+            assert!(err.contains(want), "{line:?}: want {want:?} in {err}");
             assert!(
                 !err.contains("nonexistent"),
                 "{line:?}: the drive was reached before the key was checked: {err}"

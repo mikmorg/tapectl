@@ -7681,10 +7681,11 @@ pub(crate) mod tests {
     #[test]
     fn the_escrow_kit_counts_a_quarantined_sealed_volume() {
         use crate::db::queries;
-        const ESCROW: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+        // Post-quantum: the kit refuses an X25519 escrow (item 337).
+        let escrow = crate::crypto::keys::generate_keypair().public_key;
         let conn = crate::db::open_memory().unwrap();
         let op_id = queries::insert_tenant(&conn, "op", None, true).unwrap();
-        queries::insert_escrow_key(&conn, op_id, "op-escrow", ESCROW, ESCROW, None).unwrap();
+        queries::insert_escrow_key(&conn, op_id, "op-escrow", &escrow, &escrow, None).unwrap();
         conn.execute(
             "INSERT INTO locations (name, kind) VALUES ('home', 'shelf'), ('vault', 'shelf')",
             [],

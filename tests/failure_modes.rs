@@ -16,7 +16,8 @@ use tapectl::db;
 use tapectl::staging::encrypt_data;
 
 fn decrypt_with(ciphertext: &[u8], secret: &str) -> Result<Vec<u8>, String> {
-    let identity: age::x25519::Identity = secret.parse().map_err(|e| format!("parse: {e}"))?;
+    let identity: tapectl::crypto::identity::AnyIdentity =
+        secret.parse().map_err(|e| format!("parse: {e}"))?;
     let decryptor = age::Decryptor::new(ciphertext).map_err(|e| format!("decryptor: {e}"))?;
     let mut reader = decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))

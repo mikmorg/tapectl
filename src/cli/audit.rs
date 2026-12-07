@@ -1781,7 +1781,13 @@ fn escrow_identity_findings(conn: &Connection, escrow: Option<&str>) -> Result<V
         return Ok(Vec::new());
     }
 
-    let candidates: Vec<&str> = shared.iter().map(String::as_str).collect();
+    // Shortened (item 336): a post-quantum key is 1959 characters, and the
+    // whole one is on the heir kit's cover sheet, where the action sends the
+    // operator for it.
+    let candidates: Vec<String> = shared
+        .iter()
+        .map(|k| crate::crypto::recipient::shorten(k))
+        .collect();
     Ok(vec![AuditFinding {
         unit: "archive".into(),
         check: "escrow_identity_mismatch".into(),
@@ -1801,7 +1807,8 @@ fn escrow_identity_findings(conn: &Connection, escrow: Option<&str>) -> Result<V
         action: format!(
             "no command replaces a registered escrow identity (ADR-0005) — re-initialise a \
              fresh tapectl home with `tapectl init --escrow-public-key {}` (the ORIGINAL \
-             escrow public key, from the heir kit), then re-run `tapectl catalog rebuild`",
+             escrow public key, from the heir kit's cover sheet, typed whole: a long key is \
+             shortened here), then re-run `tapectl catalog rebuild`",
             candidates[0]
         ),
     }])

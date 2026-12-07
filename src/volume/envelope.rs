@@ -688,8 +688,7 @@ mod tests {
         let mut map = Vec::new();
         crate::idmap::write(&mut map, &ids).unwrap();
 
-        #[allow(deprecated)] // X25519 until item 336's next step
-        let key = AnyIdentity::from(age::x25519::Identity::generate());
+        let key = AnyIdentity::from(age::pq::Identity::generate());
         let recipient = key.to_public();
         let unit = gen_unit(42, true);
         let manifest_text =
@@ -766,7 +765,7 @@ mod tests {
     fn a_post_quantum_envelope_opens_with_its_identity_among_x25519_ones() {
         let pq = age::pq::Identity::generate();
         let to = pq.to_public();
-        #[allow(deprecated)] // the X25519 keys a home holds today
+        #[allow(deprecated)] // X25519 keys, as a 2.0 or 2.1 home holds them (read only)
         let x25519: Vec<AnyIdentity> = (0..2)
             .map(|_| age::x25519::Identity::generate().into())
             .collect();

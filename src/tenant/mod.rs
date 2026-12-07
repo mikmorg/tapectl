@@ -112,9 +112,10 @@ pub fn plan_adoption(
             "deactivated"
         };
         return Err(TapectlError::Other(format!(
-            "adoption refuses: public key {pk} is already registered as \"{}\", a key of \
+            "adoption refuses: public key {} is already registered as \"{}\", a key of \
              tenant \"{owner}\" ({state}) — a key belongs to one tenant, so it cannot also be \
              tenant \"{name}\"'s",
+            crate::crypto::recipient::shorten(pk),
             existing.alias
         )));
     }
@@ -166,6 +167,7 @@ pub fn refuse_escrow_secret(
 }
 
 fn escrow_secret_refusal(public_key: &str) -> TapectlError {
+    let public_key = crate::crypto::recipient::shorten(public_key);
     TapectlError::Other(format!(
         "adoption refuses: this is the escrow identity's secret (its public key {public_key} \
          is the escrow recipient) — ADR-0005 keeps the escrow secret on paper, in the Heir \

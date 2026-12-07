@@ -353,6 +353,10 @@ pub fn generate_with_programs(
                 .into(),
         )
     })?;
+    // ADR-0012 items 336 and 337: `catalog.db.age` is sealed to the escrow
+    // alone, which must be post-quantum; an X25519 escrow is refused by name
+    // before anything is written.
+    crate::crypto::recipient::check_write_recipients(std::slice::from_ref(&escrow))?;
 
     // #486: whether the program the kit copies is itself static, and the
     // --static-binary file checked, before anything is written.
@@ -1496,6 +1500,10 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// The escrow key the sheet-rendering tests print: an X25519 key, as the
+    /// kit's text (a later step of item 336) is still laid out for one. The
+    /// kit `generate` builds, which seals `catalog.db.age`, takes a
+    /// post-quantum escrow ([`conn_with_escrow`]): an X25519 one is refused.
     const ESCROW: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
 
     fn conn_with_escrow() -> Connection {
@@ -1504,8 +1512,31 @@ mod tests {
         // fixture that guessed otherwise would test nothing.
         let conn = crate::db::open_memory().unwrap();
         let op_id = queries::insert_tenant(&conn, "op", None, true).unwrap();
-        queries::insert_escrow_key(&conn, op_id, "op-escrow", ESCROW, ESCROW, None).unwrap();
+        let escrow = crate::crypto::keys::generate_keypair().public_key;
+        queries::insert_escrow_key(&conn, op_id, "op-escrow", &escrow, &escrow, None).unwrap();
         conn
+    }
+
+    /// Item 337: a kit is never sealed to an X25519 escrow. Refused by name
+    /// before anything is written, the directory included.
+    #[test]
+    fn an_x25519_escrow_is_refused_before_the_kit_writes_anything() {
+        let conn = crate::db::open_memory().unwrap();
+        let op_id = queries::insert_tenant(&conn, "op", None, true).unwrap();
+        queries::insert_escrow_key(&conn, op_id, "op-escrow", ESCROW, ESCROW, None).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let program = fake_program();
+        let err =
+            generate_with_programs(&conn, &home_in(&tmp), &out, program.path(), None, &|_| {
+                Ok(String::new())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, TapectlError::X25519Recipient { .. }),
+            "{err:?}"
+        );
+        assert!(!out.exists(), "nothing was written");
     }
 
     /// A small stand-in for the tapectl binary. `generate` copies the running

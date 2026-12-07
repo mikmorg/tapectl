@@ -194,10 +194,16 @@ fn import_refuses_a_key_that_is_not_an_age_recipient_by_name() {
             ]);
             let err = refused(h, &args);
             assert!(err.contains("not an age recipient"), "{what}: {err}");
+            // Item 336: a post-quantum key is 1959 characters, so the
+            // refusal names it shortened, never whole.
+            let shown = tapectl::crypto::recipient::shorten(&bad);
             assert!(
-                err.contains(&bad),
+                err.contains(&shown),
                 "{what}: the refusal names the key: {err}"
             );
+            if bad.len() > tapectl::crypto::recipient::SHOWN_KEY_CHARS {
+                assert!(!err.contains(&bad), "{what}: never whole: {err}");
+            }
             assert!(err.contains(path), "{what}: and its file: {err}");
         }
         let err = refused(
@@ -216,6 +222,41 @@ fn import_refuses_a_key_that_is_not_an_age_recipient_by_name() {
             .unwrap()
             .iter()
             .all(|r| r["alias"] != "family-bad"),
+        "nothing was stored: {json}"
+    );
+
+    // Item 337: an X25519 public key is refused as one, by name, with the
+    // fresh start, and nothing is stored.
+    #[allow(deprecated)] // an X25519 key on purpose, to be refused
+    let x25519 = age::x25519::Identity::generate().to_public().to_string();
+    let path = h.join("x25519.pub");
+    std::fs::write(&path, format!("{x25519}\n")).unwrap();
+    let err = refused(
+        h,
+        &[
+            "key",
+            "import",
+            "--tenant",
+            "family",
+            "--alias",
+            "old",
+            path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        err.contains("is an X25519 recipient") && err.contains("ADR-0012 item 337"),
+        "{err}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&stdout(&ok(
+        h,
+        &["--json", "key", "list", "--tenant", "family"],
+    )))
+    .unwrap();
+    assert!(
+        json.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["alias"] != "family-old"),
         "nothing was stored: {json}"
     );
 

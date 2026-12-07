@@ -332,6 +332,28 @@ impl Home {
             as usize
     }
 
+    /// Where the age payload of tape file `position` of `label` starts: past
+    /// the header's MAC line and the payload's 16-byte nonce, so `+ k` is
+    /// byte `k` of chunk 0's ciphertext. Item 336: a post-quantum header is
+    /// 70 bytes plus 1,557 per recipient plus a 13-to-190-byte grease stanza
+    /// (measured, step 2b: 7,855 bytes before the grease for the five
+    /// recipients a home has), so a fixed offset no longer lands past it.
+    pub(crate) fn payload_start(&self, label: &str, position: usize) -> usize {
+        let file = &self.tapes[label].files[position];
+        let mac = file
+            .windows(5)
+            .position(|w| w == b"\n--- ")
+            .expect("an age header's MAC line")
+            + 1;
+        let eol = mac
+            + file[mac..]
+                .iter()
+                .position(|b| *b == b'\n')
+                .expect("the MAC line's end")
+            + 1;
+        eol + 16
+    }
+
     /// Flip every bit of the byte at `offset` of the ciphertext of the tape
     /// file `position` of `label`. Offsets past the age header land in a
     /// chunk's data.

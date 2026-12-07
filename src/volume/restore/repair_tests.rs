@@ -143,12 +143,14 @@ pub(crate) mod tests {
     }
 
     /// Flip a byte inside chunk `chunk` of slice `slice` of the stage set
-    /// `set` as cartridge `label` holds it. The age header is a few hundred
-    /// bytes, so 2,000 bytes in is chunk 0's data, and each later chunk is
+    /// `set` as cartridge `label` holds it: 1,000 bytes into the chunk's
+    /// ciphertext, counted from the end of the age header and nonce (a
+    /// post-quantum header is several KB, item 336), and each later chunk is
     /// 65,552 ciphertext bytes on.
     fn damage_in(h: &mut Home, label: &str, set: i64, slice: i64, chunk: u64) {
         let position = h.position_in(label, set, slice);
-        h.flip(label, position, (2_000 + chunk * (CHUNK + 16)) as usize);
+        let at = h.payload_start(label, position) + (1_000 + chunk * (CHUNK + 16)) as usize;
+        h.flip(label, position, at);
     }
 
     /// [`damage_in`] on the latest stage set of the unit.

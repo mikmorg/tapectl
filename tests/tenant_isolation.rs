@@ -7,11 +7,9 @@
 
 use std::io::Read;
 
-#[allow(deprecated)] // X25519 until item 336's next step
-use age::x25519::{Identity, Recipient};
+use age::pq::{Identity, Recipient};
 use tapectl::staging::encrypt_data;
 
-#[allow(deprecated)] // X25519 until item 336's next step
 fn new_keypair() -> (Identity, Recipient) {
     let id = Identity::generate();
     let recip = id.to_public();

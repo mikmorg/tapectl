@@ -327,8 +327,7 @@ mod tests {
     use std::io::{Cursor, Seek, SeekFrom};
 
     fn keypair() -> (AnyIdentity, String) {
-        #[allow(deprecated)] // X25519 until item 336's next step
-        let id = AnyIdentity::from(age::x25519::Identity::generate());
+        let id = AnyIdentity::from(age::pq::Identity::generate());
         let public = id.to_public();
         (id, public)
     }

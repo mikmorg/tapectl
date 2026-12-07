@@ -150,7 +150,8 @@ fn three(label: &str) -> Home {
 /// members it holds cannot be read from this tape.
 fn damage_first_slice(h: &mut Home, label: &str, unit: &str) {
     let pos = h.position(label, unit, 1);
-    h.flip(label, pos, 2_000);
+    let at = h.payload_start(label, pos) + 1_000;
+    h.flip(label, pos, at);
 }
 
 fn count(conn: &Connection, sql: &str) -> i64 {

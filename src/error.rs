@@ -418,6 +418,29 @@ pub enum TapectlError {
     #[error("encryption error: {0}")]
     Encryption(String),
 
+    /// An X25519 recipient offered for a write (ADR-0012 items 336 and 337):
+    /// 2.2.0 writes only to post-quantum recipients, and a home whose keys
+    /// predate it is read, never written from. `shown` is the key shortened
+    /// (`crypto::recipient::shorten`), never whole.
+    #[error(
+        "{what} is an X25519 recipient ({shown}), a key made before 2.2.0: tapectl 2.2.0 \
+         writes only to post-quantum (mlkem768x25519) recipients, age1pq1…, and a home whose \
+         keys were made before 2.2.0 is read, never written from. The remedy is a fresh start: \
+         a new 2.2.0 home, whose tenant, operator and escrow keys are post-quantum \
+         (ADR-0012 item 337)"
+    )]
+    X25519Recipient { what: String, shown: String },
+
+    /// A text offered as a recipient that is not one tapectl writes to and
+    /// not an X25519 key either. `shown` is shortened, never whole, and never
+    /// any part of a secret.
+    #[error("{what} is not an age recipient ({shown}): {reason}")]
+    NotARecipient {
+        what: String,
+        shown: String,
+        reason: String,
+    },
+
     // Unit
     #[error("unit not found: {0}")]
     UnitNotFound(String),

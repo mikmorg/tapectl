@@ -61,8 +61,7 @@ impl Rig {
     /// An identity file in `keys/` as `age-keygen -o` writes one; returns
     /// its public key.
     fn identity(&self, name: &str) -> String {
-        #[allow(deprecated)] // X25519 until item 336's next step
-        let id = age::x25519::Identity::generate();
+        let id = age::pq::Identity::generate();
         let public = id.to_public().to_string();
         let path = self.p(&format!("keys/{name}.key"));
         std::fs::write(
@@ -278,8 +277,7 @@ fn without_adopt_keys_from_first_run_mints_as_before() {
 fn escrow_public_key_in_a_profile_is_adopted_at_init() {
     let rig = Rig::new();
     let profile = rig.profile(false);
-    #[allow(deprecated)] // X25519 until item 336's next step
-    let escrow = age::x25519::Identity::generate().to_public().to_string();
+    let escrow = age::pq::Identity::generate().to_public().to_string();
     let mut text = std::fs::read_to_string(&profile).unwrap();
     text.push_str(&format!("ESCROW_PUBLIC_KEY={escrow}\n"));
     std::fs::write(&profile, text).unwrap();
@@ -349,8 +347,7 @@ fn auto_mints_an_escrow_identity_only_with_mint_escrow() {
 
     let rig = Rig::new();
     let profile = rig.profile(false);
-    #[allow(deprecated)] // X25519 until item 336's next step
-    let escrow = age::x25519::Identity::generate().to_public().to_string();
+    let escrow = age::pq::Identity::generate().to_public().to_string();
     let o = rig.step_with(
         &profile,
         7,

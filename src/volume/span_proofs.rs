@@ -724,10 +724,16 @@ const T94: [&str; 3] = ["SPN94-T1", "SPN94-T2", "SPN94-T3"];
 /// (ADR-0012 item 306, #594): the file table of each staging gained a row and
 /// slice 1 a folder's header and extension header, which pushed every cut
 /// earlier by four blocks, and the figure moved by the same 16,384 bytes.
-/// 2,482,176 bytes is the rest of
+/// Item 336 (step 2b) seals everything to post-quantum recipients, whose age
+/// stanza is 1,557 bytes against X25519's 98: measured, the tape's own files
+/// before `S`'s slice 1 grew to 704,512 bytes (the envelopes), and each of
+/// `S`'s full 128K slices to 34 blocks, so slice 16 ends at 2,789,376 bytes.
+/// The figure moved by 110,592 bytes (27 blocks) to 2,801,664: three blocks
+/// into slice 17 at nominal, and at 1% sooner (2,773,648) 3.8 blocks before
+/// slice 16 ends, the placement the proofs had. 2,592,768 bytes is the rest of
 /// the figure: a change to any other file before `S`'s slice 1 still moves it
 /// by hand, as above.
-const CAP94: u64 = 2_482_176 + RESTORE_SH_BLOCKS * BS as u64;
+const CAP94: u64 = 2_592_768 + RESTORE_SH_BLOCKS * BS as u64;
 /// File 2's size in blocks: RESTORE.sh, padded to the block.
 const RESTORE_SH_BLOCKS: u64 = (crate::volume::heir::RESTORE_SH.len() as u64).div_ceil(BS as u64);
 
