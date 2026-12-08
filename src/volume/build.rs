@@ -443,9 +443,11 @@ pub fn build_with_plan_bound(
         // PLAN.toml is operator-only (`volume-format-v3.md` §1's middle-zone
         // table: PLAN.toml is operator only) — tenant envelopes never carry it.
 
-        let mut recipients: Vec<String> = tenant.public_keys.clone();
-        recipients.extend(inputs.operator_public_keys.iter().cloned());
-        let recipients = with_escrow(recipients, &inputs.escrow_public_key);
+        let recipients = envelope_recipients(
+            &tenant.public_keys,
+            &inputs.operator_public_keys,
+            inputs.escrow_public_key.as_deref(),
+        );
 
         let pos = first_envelope_pos + i as i32;
         let index_members = tenant_index_members(inputs, tenant_id, &tenant.tenant_name)?;
@@ -515,9 +517,10 @@ pub fn build_with_plan_bound(
     // packaging differ).
     let plan_toml = layout::generate_planning_header(&inputs.label, &plan_units_all(inputs));
 
-    let op_recipients = with_escrow(
-        inputs.operator_public_keys.clone(),
-        &inputs.escrow_public_key,
+    let op_recipients = envelope_recipients(
+        &[],
+        &inputs.operator_public_keys,
+        inputs.escrow_public_key.as_deref(),
     );
     let op_index_members: Vec<(&'static str, PathBuf)> = inputs
         .index
@@ -926,16 +929,6 @@ impl BuiltLayout {
 
 // ── helpers ──
 
-/// Append the escrow public key to `recipients` if one is present — every
-/// recipient list `build()` assembles (tenant envelopes, the operator
-/// envelope) ends with it when it exists (`volume-format-v3.md` §1: "esc =
-/// the permanent Escrow Recipient (ADR-0005) — in every encryption").
-/// Extracted so the tenant-envelope and operator-envelope recipient
-/// assemblies can't drift on this (T6 review finding #2: both previously
-/// repeated this identical 3-liner). `build.rs` stays DB-free by design
-/// (no `conn`), so this can't reuse `queries::recipient_list_with_escrow`
-/// (which does its own DB lookup) — it operates on the already-resolved
-/// `Option<String>` `BuildInputs.escrow_public_key` instead.
 /// The operator envelope's `RECOVERY.md` section on its `catalog.db`
 /// (issue #83): what the file holds, for an operator with only `sqlite3`,
 /// and queries that work on it. It describes generation 3
@@ -981,11 +974,30 @@ pub const RECOVERY_CATALOG_DB: &str = "\n## Querying catalog.db\n\n\
      WHERE u.name = 'UNIT' ORDER BY s.version, p.path;\"\n\
      ```\n";
 
-fn with_escrow(mut recipients: Vec<String>, escrow_public_key: &Option<String>) -> Vec<String> {
-    if let Some(escrow) = escrow_public_key {
-        recipients.push(escrow.clone());
-    }
-    recipients
+/// An envelope's recipients: `own` (a tenant envelope's tenant keys; none
+/// for the operator envelope), then the operator's keys, then the escrow
+/// public key when one is present (`volume-format-v3.md` §1: "esc = the
+/// permanent Escrow Recipient (ADR-0005) — in every encryption"), each key
+/// once where it first appears
+/// ([`crate::crypto::recipient::distinct_recipients`]): the operator
+/// tenant's own envelope, for a unit the operator owns, names each operator
+/// key once (item 336, plan step 10). The one assembly of both envelopes'
+/// lists, and of the list `volume write`'s key pre-flight counts against
+/// `MAX_RECIPIENTS` (`write::assemble_session_keys`), so the two cannot
+/// drift. `build.rs` stays DB-free by design (no `conn`), so this can't
+/// reuse `queries::recipient_list_with_escrow` (which does its own DB
+/// lookup); it takes the already-resolved `BuildInputs.escrow_public_key`.
+pub(crate) fn envelope_recipients(
+    own: &[String],
+    operator: &[String],
+    escrow_public_key: Option<&str>,
+) -> Vec<String> {
+    crate::crypto::recipient::distinct_recipients(
+        own.iter()
+            .chain(operator)
+            .cloned()
+            .chain(escrow_public_key.map(str::to_string)),
+    )
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

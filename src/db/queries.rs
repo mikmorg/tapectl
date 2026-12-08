@@ -314,19 +314,20 @@ pub fn escrow_public_key(conn: &Connection) -> Result<Option<String>> {
     .map_err(Into::into)
 }
 
-/// Append the escrow recipient's public key to `base` if one is registered
-/// and not already present (idempotent — safe to call more than once on the
-/// same list). This is the single choke point every recipient-list assembly
-/// must route through (ADR-0005) so a future call site can't forget: the
-/// staging slice encryption path (`src/staging/mod.rs`) and every envelope
-/// encryption in `src/volume/write.rs`.
-pub fn recipient_list_with_escrow(conn: &Connection, mut base: Vec<String>) -> Result<Vec<String>> {
-    if let Some(pk) = escrow_public_key(conn)? {
-        if !base.contains(&pk) {
-            base.push(pk);
-        }
-    }
-    Ok(base)
+/// `base` and then the escrow recipient's public key if one is registered,
+/// each key once, where it first appears
+/// ([`crate::crypto::recipient::distinct_recipients`], item 336 plan step
+/// 10: an operator-owned unit's `base` holds the operator's keys twice).
+/// Idempotent — safe to call more than once on the same list. The staging
+/// slice encryption path (`src/staging/mod.rs`) routes its recipient list
+/// through it (ADR-0005); the envelopes `volume write` seals take theirs from
+/// `volume::build::envelope_recipients`, which has the escrow in hand and
+/// makes the same list the same way.
+pub fn recipient_list_with_escrow(conn: &Connection, base: Vec<String>) -> Result<Vec<String>> {
+    let escrow = escrow_public_key(conn)?;
+    Ok(crate::crypto::recipient::distinct_recipients(
+        base.into_iter().chain(escrow),
+    ))
 }
 
 // ── Archive Sets (issue #48) ──
@@ -1189,6 +1190,35 @@ mod tests {
         let base = vec!["age1tenant".to_string(), "age1esc".to_string()];
         let result = recipient_list_with_escrow(&conn, base.clone()).unwrap();
         assert_eq!(result, base);
+    }
+
+    /// Item 336, plan step 10: a unit the operator tenant owns chains the
+    /// operator's keys twice (the tenant's, then the operator's). Each key is
+    /// one recipient, kept where it first appears, so it neither counts twice
+    /// toward `crypto::recipient::MAX_RECIPIENTS` nor gives age a stanza
+    /// twice.
+    #[test]
+    fn recipient_list_with_escrow_names_each_key_once_in_first_order() {
+        let conn = fresh_conn();
+        let op_id = insert_tenant(&conn, "op", None, true).unwrap();
+        insert_escrow_key(&conn, op_id, "op-escrow", "age1esc", "age1esc", None).unwrap();
+        let base: Vec<String> = ["age1p", "age1b", "age1p", "age1b"]
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(
+            recipient_list_with_escrow(&conn, base).unwrap(),
+            ["age1p", "age1b", "age1esc"]
+        );
+        // The usual list, with nothing repeated, is unchanged in order.
+        let usual: Vec<String> = ["age1t", "age1p", "age1b"]
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        assert_eq!(
+            recipient_list_with_escrow(&conn, usual).unwrap(),
+            ["age1t", "age1p", "age1b", "age1esc"]
+        );
     }
 
     /// The regression this fix exists for: the escrow row's `tenant_id` is

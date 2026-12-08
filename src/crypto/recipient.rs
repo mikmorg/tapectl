@@ -154,6 +154,24 @@ fn parse(key: &str, what: &str, home: bool) -> Result<age::pq::Recipient> {
     })
 }
 
+/// `keys` with each exact repeat dropped, every key where it first appears
+/// (item 336, plan step 10). Every recipient list tapectl seals a file to is
+/// made through it: a slice's (`queries::recipient_list_with_escrow`) and an
+/// envelope's (`volume::build::envelope_recipients`). A unit the operator
+/// tenant owns, as `tapectl setup` makes by default, chains the operator's
+/// keys twice (the tenant's, then the operator's); each is one recipient, so
+/// none counts twice toward [`MAX_RECIPIENTS`] or gives age a stanza twice. A
+/// list with nothing repeated comes back as it went in, in the same order.
+pub fn distinct_recipients<I: IntoIterator<Item = String>>(keys: I) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in keys {
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
+}
+
 /// The pre-flight every command that encrypts runs over each recipient list
 /// it is about to seal one file to (item 336, step 2b), before it reads a
 /// source or touches a drive: each key must be one [`parse_home_recipient`]
@@ -245,6 +263,24 @@ pub(crate) fn scan_age_headers(bytes: &[u8]) -> Vec<ScannedHeader> {
 mod tests {
     use super::*;
     use age::secrecy::ExposeSecret;
+
+    #[test]
+    fn distinct_recipients_drops_repeats_and_keeps_first_order() {
+        let list = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            distinct_recipients(list(&["p", "b", "p", "b", "e"])),
+            list(&["p", "b", "e"])
+        );
+        assert_eq!(
+            distinct_recipients(list(&["t", "p", "b", "e"])),
+            list(&["t", "p", "b", "e"])
+        );
+        assert_eq!(
+            distinct_recipients(list(&["e", "t", "e"])),
+            list(&["e", "t"])
+        );
+        assert!(distinct_recipients(Vec::new()).is_empty());
+    }
 
     fn pq_public() -> String {
         age::pq::Identity::generate().to_public().to_string()

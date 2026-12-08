@@ -805,7 +805,10 @@ fn stage_create_inner(
         .map(|k| k.public_key.clone())
         .collect();
     // ADR-0005: every recipient list gets the escrow public key appended
-    // (a no-op if it's already present; its absence was refused above).
+    // (a no-op if it's already present; its absence was refused above), and
+    // names each key once: a unit the operator tenant owns has the
+    // operator's keys in both halves of the chain above (item 336, plan
+    // step 10).
     let all_pubkeys = queries::recipient_list_with_escrow(conn, all_pubkeys)?;
     // Parse every recipient now, for the same reason: a malformed public key
     // in the database would otherwise surface from the first slice's

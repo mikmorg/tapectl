@@ -140,6 +140,68 @@ fn every_header_stage_create_and_volume_write_make_is_post_quantum_only() {
     );
 }
 
+/// Item 336, plan step 10: a unit the operator tenant owns (`tapectl setup`'s
+/// default tenant for its collection) names each operator key once, in its
+/// slices' headers, in the recipient list its stage set records, and in its
+/// tenant envelope: the operator's keys and the escrow, not the operator's
+/// keys twice.
+#[test]
+fn an_operator_owned_unit_names_each_operator_key_once() {
+    let mut h = Home::new("64K", None, 1);
+    h.unit(OPERATOR, "uo", &[Item::file("o.txt", b"oscar".to_vec())]);
+    let operator = keys_of(&h, OPERATOR);
+    assert!(
+        operator >= 2,
+        "the operator's primary and backup: {operator}"
+    );
+    let recipients = operator + 1;
+
+    let before: Vec<PathBuf> = files_under(Path::new(&h.config.staging.directory));
+    let stage_set = h.stage("uo");
+    let json: String = h
+        .conn
+        .query_row(
+            "SELECT key_fingerprints FROM stage_sets WHERE id = ?1",
+            [stage_set],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let recorded: Vec<String> = serde_json::from_str(&json).unwrap();
+    let distinct: std::collections::BTreeSet<&String> = recorded.iter().collect();
+    assert_eq!(
+        (recorded.len(), distinct.len()),
+        (recipients, recipients),
+        "the recorded list: {recorded:?}"
+    );
+    let mut headers = 0;
+    for file in files_under(Path::new(&h.config.staging.directory)) {
+        if before.contains(&file) {
+            continue;
+        }
+        for header in scan_age_headers(&fs::read(&file).unwrap()) {
+            assert_eq!(header.recipients(), recipients, "{}", file.display());
+            headers += 1;
+        }
+    }
+    assert!(headers >= 1, "a staged header to read");
+
+    h.volume("HO-1");
+    h.write("HO-1");
+    let mut on_tape: Vec<usize> = h.tapes["HO-1"]
+        .files
+        .iter()
+        .flat_map(|file| scan_age_headers(file))
+        .map(|header| header.recipients())
+        .collect();
+    on_tape.sort_unstable();
+    on_tape.dedup();
+    assert_eq!(
+        on_tape,
+        [recipients],
+        "every slice and envelope on the tape, the operator tenant's included"
+    );
+}
+
 /// The positive control: the same scanner over the recorded 2.0.0 tape (read
 /// only, never changed) finds its headers, and they are X25519, so
 /// `is_post_quantum_only` refuses each. A scanner that found nothing, or

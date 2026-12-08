@@ -4267,14 +4267,14 @@ fn assemble_session_keys(
     // drive is touched (both callers assemble the keys before `detect`). The
     // same parse `build()`'s encryptor makes, over the lists `build()` makes:
     // the operator envelope's (operator and escrow) and each tenant's (its
-    // keys, the operator's, the escrow).
+    // keys, the operator's, the escrow), each key once
+    // (`build::envelope_recipients`, the very list `build()` seals to).
     let check = |own: &[String]| {
-        crate::crypto::recipient::check_write_recipients(
-            &own.iter()
-                .chain(operator_public_keys.iter())
-                .chain(escrow_public_key.iter())
-                .collect::<Vec<_>>(),
-        )
+        crate::crypto::recipient::check_write_recipients(&build::envelope_recipients(
+            own,
+            &operator_public_keys,
+            escrow_public_key.as_deref(),
+        ))
     };
     check(&[])?;
     for tenant in &tenants {
@@ -16298,6 +16298,36 @@ mod tests {
             .keys
             .stage_sets_lacking_escrow
             .expect("production assembly must always COMPUTE this field, never leave it None")
+    }
+
+    /// Item 336, plan step 10: an envelope for the operator tenant itself
+    /// (a unit the operator owns, as `tapectl setup` makes by default) names
+    /// each operator key once. With 21 operator keys its list is 21 and the
+    /// escrow, within `MAX_RECIPIENTS` (41); counted with the operator's keys
+    /// twice it was 43, and the write was refused.
+    #[test]
+    fn session_key_assembly_counts_an_operator_owned_tenants_keys_once() {
+        let (conn, _tenant_id, stage_set_id) = escrow_check_fixture();
+        register_escrow(&conn);
+        let operator = queries::get_operator_tenant(&conn).unwrap().unwrap();
+        for n in 1..21 {
+            let kp = crate::crypto::keys::generate_keypair();
+            conn.execute(
+                "INSERT INTO encryption_keys (tenant_id, alias, fingerprint, public_key, key_type, is_active)
+                 VALUES (?1, ?2, ?3, ?4, 'backup', 1)",
+                params![operator.id, format!("operator-key-{n}"), kp.fingerprint, kp.public_key],
+            )
+            .unwrap();
+        }
+        let operator_keys = queries::get_active_keys_for_tenant(&conn, operator.id)
+            .unwrap()
+            .len();
+        assert_eq!(operator_keys, 21);
+        assert!(2 * operator_keys + 1 > crate::crypto::recipient::MAX_RECIPIENTS);
+        let session = assemble_session_keys(&conn, &[operator.id], &[stage_set_id])
+            .unwrap_or_else(|e| panic!("21 operator keys and the escrow fit: {e}"));
+        assert_eq!(session.tenants.len(), 1);
+        assert_eq!(session.tenants[0].public_keys.len(), operator_keys);
     }
 
     /// ADR-0012 items 336 and 337: the write paths' key assembly (which
