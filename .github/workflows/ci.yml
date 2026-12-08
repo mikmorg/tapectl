@@ -153,6 +153,46 @@ jobs:
           cargo run --locked --example gen_man
           git diff --exit-code docs/man
 
+  static-asset:
+    name: Static binary runs without AVX
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # ADR-0012 item 339 (REL-1): the release job's build, made here on every PR and push so a
+    # change that brings AVX back fails before a tag does. The binary is proven and dropped,
+    # never published (the release job publishes, one per tag). The v2.2.0 asset is the control
+    # that the emulated Westmere refuses AVX.
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      CFLAGS_x86_64_unknown_linux_musl: "-march=x86-64 -mtune=generic"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94.1"
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl-tools and qemu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools qemu-user
+
+      - name: Build (release, static)
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Prove it runs without AVX
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p control
+          gh release download v2.2.0 --pattern 'tapectl-2.2.0-x86_64-linux-musl' --dir control
+          echo "b7a29992961cbd174ee1092ab578e6f6eb880b2cf2e29020f66282f56db6bdec  control/tapectl-2.2.0-x86_64-linux-musl" | sha256sum -c -
+          chmod 0755 control/tapectl-2.2.0-x86_64-linux-musl
+          scripts/prove-static-asset.sh --expect-sigill control/tapectl-2.2.0-x86_64-linux-musl
+          scripts/prove-static-asset.sh "target/$TARGET/release/tapectl"
+
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest
