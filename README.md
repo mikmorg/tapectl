@@ -24,7 +24,8 @@ You do not need this repository to get the data back.
 
 - **Start with the tape.** File 0 says how to read File 1, a complete recovery guide
   written for a person or an AI assistant. File 2 is `RESTORE.sh`, which restores with
-  `mt`, `dd`, `age`, `tar` and a few standard tools. Neither needs tapectl.
+  `mt`, `dd`, `age` (1.3 or later for a tape of 2.2.0 or later), `tar` and a few
+  standard tools. Neither needs tapectl.
 - **If you have the Heir Kit**, its `tapectl-X.Y.Z` file is a ready-built copy of the
   program, for Linux on the machine type the cover sheet names. Check it against the
   sha256 on the sheet. It saves you a build.
@@ -41,12 +42,15 @@ You do not need this repository to get the data back.
 
 tapectl 2.x writes **Layout Version 3** and is a new start: it reads and writes nothing
 else, opens no catalog of tapectl 1.x, and has no upgrade from it ([release
-notes](docs/releases/2.0.0.md)). 2.1.1 is the current release ([its
-notes](docs/releases/2.1.1.md)): staging more than twice as fast, the retire family's writes held to what
-they read, and the tape lock out of `/tmp`; 2.1.0 ([notes](docs/releases/2.1.0.md)) brought the
-heir's new RESTORE.sh. It is young: its predecessors were in real use since 1.0.0
+notes](docs/releases/2.0.0.md)). 2.2.0 is the current release ([its
+notes](docs/releases/2.2.0.md)): everything it writes is post-quantum (age's
+`mlkem768x25519` keys, which an heir reads with age 1.3 or later), and it is a fresh start
+again: a home of 2.0 or 2.1 is read, never written from, and has no upgrade to it. 2.1.1
+([notes](docs/releases/2.1.1.md)), tagged and never installed, made staging more than twice as
+fast; 2.1.0 ([notes](docs/releases/2.1.0.md)) brought the heir's new RESTORE.sh. It is young:
+its predecessors were in real use since 1.0.0
 (2026-10-01), proven on one drive model, an HP LTO-6, and other drives have been exercised
-only in a virtual tape library (mhvtl). The cartridges of a 2.0.0 install count as
+only in a virtual tape library (mhvtl). The cartridges of the first 2.x install (2.2.0) count as
 production when the acceptance run's restore drill passes on the real drive
 ([docs/handoff.md](docs/handoff.md)); until then they are test articles.
 
@@ -128,15 +132,18 @@ output of every command.
   `lsscsi`. From `sg3-utils`, tapectl reads the cartridge's chip and the drive's health
   pages, and uses `sg_modes` and `sg_wr_mode` for Logical Block Protection (without
   them it writes without LBP and says so).
-- **`age`** (the command-line tool, with `age-keygen`) is not used by tapectl, which
-  encrypts with the `rage` library. It is needed for recovery — the on-tape
-  `RESTORE.sh` (the heir's path), decrypting the Heir Kit's catalog, checking a typed
-  escrow secret — and by the installer's rehearsal.
+- **`age` 1.3 or later** (the command-line tool, with `age-keygen`) is not used by
+  tapectl, which encrypts with the `age` library (0.13). It is needed for recovery — the
+  on-tape `RESTORE.sh` (the heir's path), decrypting the Heir Kit's catalog, checking a
+  written-down escrow secret — by the installer's rehearsal, and by `key escrow-kit`,
+  which copies the pinned static v1.3.2 into the kit. Every key is post-quantum, which no
+  age before 1.3 reads (Ubuntu 26.04's and Debian 13's package is 1.2.1).
 - Staging space for one tape's worth of data (up to 2.5 TB for a full LTO-6).
 - Rust 1.94.1 to build (pinned in `rust-toolchain.toml`).
 - The guided installer expects a **Debian/Ubuntu host with `sudo`**. It checks for
   a tar at the floor, `mt-st`, `sg3-utils`, `acl`, `python3` and `lsscsi` and offers to install
-  them with `apt`, and offers `age` from its upstream release.
+  them with `apt`, and requires `age` and `age-keygen` 1.3 or later, offering v1.3.2 from
+  its upstream release.
 
 ## Install
 
@@ -169,17 +176,20 @@ resume, reinstall, upgrade, move to a new host, or uninstall. To build by hand:
 
 ## Upgrading
 
-An upgrade in place is from 2.0.0 on, from a checkout of the new release tag:
+An upgrade in place is from 2.2.0 on, from a checkout of the new release tag:
 `scripts/first-run.sh --upgrade`. It backs the catalog up with the old binary and keeps
 that binary, installs the new one (there is no downgrade past a migration), stops at each
 newer release's own steps, rehearses on a test cartridge, regenerates the Heir Kit and
 prints the way back. [docs/install.md, "Upgrading in place"](docs/install.md#10-upgrading-in-place)
 has the steps.
 
-**There is no upgrade from 1.x.** 2.0.0 reads and writes Layout 3 and one baseline schema
-only: from a 1.x install the way is a fresh start with a new catalog, new keys, new units
-and erased cartridges (the same section; [docs/handoff.md](docs/handoff.md) on home2). A
-Layout 2 tape is read with tapectl 1.9.2 or its own `RESTORE.sh`.
+**There is no upgrade from 1.x, 2.0 or 2.1.** 2.0.0 reads and writes Layout 3 and one
+baseline schema only, and 2.2.0 writes only to post-quantum keys, where a 2.0 or 2.1 home
+holds X25519 ones and no command replaces an escrow identity (ADR-0012 item 337). From
+either, the way is a fresh start with a new catalog, new keys (the escrow included), new
+units and erased cartridges (the same section; [docs/handoff.md](docs/handoff.md) on
+home2); `--upgrade` refuses before it changes anything. A Layout 2 tape is read with
+tapectl 1.9.2 or its own `RESTORE.sh`; 2.2.0 reads every tape 2.0 and 2.1 wrote.
 
 ## Documentation
 
