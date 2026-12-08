@@ -95,8 +95,14 @@ jobs:
     # the third are the `lint_` tests of tests/heir_restore.rs; with
     # TAPECTL_REQUIRE_HEIR_TOOLS=1 a missing tool fails them instead of
     # skipping them, so a lint that did not run is never green.
+    #
+    # ADR-0012 item 339 (RV-4, the review's PROOF-1 and PROOF-9): the job also installs the
+    # pinned age v1.3.2 (the Heir Kit's, by the tarball's sha256) and runs the heir suites and
+    # the recorded 2.2.0 tape whole under TAPECTL_REQUIRE_HEIR_TOOLS=1. So the real Go age
+    # opens what tapectl's age crate wrote on every PR, and an awk or BusyBox test that cannot
+    # run fails instead of skipping.
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -107,6 +113,18 @@ jobs:
 
       - name: Cache cargo registry & build
         uses: Swatinem/rust-cache@v2
+
+      - name: Install the pinned age v1.3.2
+        # The pin of src/crypto/heir_age.rs and scripts/first-run.sh (AGE_SHA256).
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/age.tar.gz" \
+            https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-linux-amd64.tar.gz
+          echo "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  $RUNNER_TEMP/age.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/agebin"
+          tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP/agebin" --strip-components=1 age/age age/age-keygen
+          echo "$RUNNER_TEMP/agebin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/agebin/age" --version
 
       - name: Install the lint tools and what the script's tests run
         # acl and attr, the decompressors: the fixtures are real stagings (GNU tar
@@ -131,6 +149,13 @@ jobs:
         run: |
           cargo build --locked --example heir_age
           cargo test --locked --test heir_restore lint_
+
+      - name: The heir suites and the recorded 2.2.0 tape, with the real age
+        env:
+          TAPECTL_REQUIRE_HEIR_TOOLS: "1"
+        run: |
+          age --version
+          cargo test --locked --test heir_restore --test heir_restore_s6 --test recorded_tape_2_2_0 -- --skip lint_
 
   man-drift:
     name: Man pages in sync
