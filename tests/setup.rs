@@ -441,6 +441,26 @@ fn an_adopted_escrow_key_prints_no_secret() {
     }
 }
 
+/// Item 336: setup takes the escrow public key as the file `age-keygen -y
+/// escrow.key > escrow.pub` writes (one `age1pq1…` line and a newline), the
+/// form the Heir Kit gives a rebuilt machine, as `init` does.
+#[test]
+fn an_escrow_public_key_file_as_age_keygen_writes_it_is_adopted() {
+    let w = World::new();
+    let kp = tapectl::crypto::keys::generate_keypair();
+    let dir = TempDir::new().unwrap();
+    let pub_file = dir.path().join("escrow.pub");
+    std::fs::write(&pub_file, format!("{}\n", kp.public_key)).unwrap();
+    let args = setup_args_without_mint(&w, &["--escrow-public-key", pub_file.to_str().unwrap()]);
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (stdout, _) = assert_ok(&w.tapectl(&args_ref), "setup --escrow-public-key FILE");
+    assert!(
+        stdout.contains(&format!("adopted the escrow public key {}", kp.public_key)),
+        "{stdout}"
+    );
+    assert_eq!(escrow_rows(&w.home()), 1);
+}
+
 /// A world whose home has a `config.toml` with a drive in it (made by
 /// `init` and `drive add` in another home) and no catalog: what an operator
 /// restores before setting up again.

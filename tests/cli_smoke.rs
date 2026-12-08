@@ -312,6 +312,40 @@ fn init_with_a_bad_escrow_public_key_creates_nothing() {
     );
 }
 
+/// Item 336: the Heir Kit tells a rebuilt machine to derive the escrow
+/// public key from the secret (`age-keygen -y escrow.key > escrow.pub`, one
+/// `age1pq1…` line and a newline) and give the file, never the 1,959
+/// characters typed. `key import --escrow` takes that file as `init` does.
+#[test]
+fn key_import_escrow_accepts_a_pub_file_as_age_keygen_writes_it() {
+    let kp = tapectl::crypto::keys::generate_keypair();
+    let home = TempDir::new().unwrap();
+    let out = run_tapectl(home.path(), &["init", "--no-escrow"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pub_file = home.path().join("escrow.pub");
+    std::fs::write(&pub_file, format!("{}\n", kp.public_key)).unwrap();
+    let out = run_tapectl(
+        home.path(),
+        &["key", "import", "--escrow", pub_file.to_str().unwrap()],
+    );
+    assert!(
+        out.status.success(),
+        "key import --escrow <file> failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let conn = tapectl::db::open(&home.path().join(".tapectl").join("tapectl.db")).unwrap();
+    assert_eq!(
+        tapectl::db::queries::escrow_public_key(&conn)
+            .unwrap()
+            .as_deref(),
+        Some(kp.public_key.as_str())
+    );
+}
+
 /// ADR-0005: exactly one escrow identity, ever. Adopting at init registers
 /// it just as surely as `key generate --escrow`/`key import --escrow` would,
 /// so a later `key import --escrow` must refuse exactly the same way.
