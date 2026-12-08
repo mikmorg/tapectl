@@ -32,9 +32,20 @@ key-bearing copy of the home off the machine.
 
 ## The keys at a glance
 
-All encryption is [age](https://age-encryption.org) X25519, with several
-recipients per file. Any single recipient's private key decrypts the file on its
-own.
+All encryption is [age](https://age-encryption.org), with several recipients per
+file. Any single recipient's private key decrypts the file on its own. From 2.2.0
+every key tapectl mints, adopts or writes to is post-quantum: age's
+`mlkem768x25519` recipient, ML-KEM-768 and X25519 together (ADR-0012 item 336). A
+secret is `AGE-SECRET-KEY-PQ-1…` (77 characters) and a public key `age1pq1…` (1,959
+characters, never typed by hand). Reading one takes age 1.3 or later; the age 1.2.1
+that Ubuntu 26.04 and Debian 13 install refuses such a key file as `unknown identity
+type`. tapectl refuses an X25519 key (`AGE-SECRET-KEY-1…`, `age1…` without `pq1`)
+wherever one is offered for a write, by name, and points at `age-keygen -pq`. It
+still reads the X25519 tapes 2.0 and 2.1 wrote, with `--key` or a key in `keys/`.
+
+A home made by 2.0 or 2.1 holds X25519 keys. 2.2.0 reads such a home but writes
+nothing from it: 2.2.0 is a fresh start, with new keys and a new escrow paper
+([release notes](releases/2.2.0.md), item 337).
 
 | Key | How many | Where the private half lives | Rotated? |
 |---|---|---|---|
@@ -61,8 +72,8 @@ tenant "family" created (id=2) with primary and backup keys
 ```text
 $ tapectl key list --tenant family
 Alias            Type      Active   Escrow   Fingerprint                   Created
-family-backup    backup    yes               age1d8yanmpas0mk39v4zk7s...   2026-11-22 01:50 UTC
-family-primary   primary   yes               age1hnzyknmslsdeek3dfv65...   2026-11-22 01:50 UTC
+family-backup    backup    yes               age1pq1prjqqf4e9vf38vd07...   2026-12-08 08:48 UTC
+family-primary   primary   yes               age1pq1h7cr6es33gptyuknq...   2026-12-08 08:48 UTC
 ```
 
 The names *primary* and *backup* are labels, not a hierarchy. Both pairs are
@@ -94,7 +105,8 @@ keys/
 ```
 
 **Exporting.** [`key export`](cli/key.md#tapectl-key-export) prints the **public**
-half only, as one `age1…` line. Nothing in tapectl prints or exports a private key.
+half only, as one `age1pq1…` line (1,959 characters). Nothing in tapectl prints or
+exports a private key.
 
 ```bash
 tapectl key export family-primary > family-primary.age.pub
@@ -105,6 +117,15 @@ to a tenant. [`key import`](cli/key.md#tapectl-key-import) adds someone else's
 public key as a recipient (see [Rings of trust](#rings-of-trust-giving-someone-access)).
 Every *active* key of the tenant is a recipient of what is staged or written from
 then on.
+
+**At most 41 recipients per file** (2.2.0, item 336). Each post-quantum recipient
+adds about 1.5 KiB to a file's age header, and tapectl holds the header to 64 KiB,
+what `catalog rebuild` reads off a slice to attest it. A slice and a tenant envelope
+are sealed to the tenant's active keys, the operator's active keys and the escrow,
+so with the operator's usual two keys a tenant may have up to 38 active keys. Past
+that, `stage create`, `volume write` and `volume resume` refuse before they read a
+source or touch the drive, naming `tapectl key list` and `tapectl key rotate --tenant
+NAME`, which leaves the tenant a new primary and backup in place of every active key.
 
 **Rotation.** [`key rotate`](cli/key.md#tapectl-key-rotate) deactivates every
 active key of a tenant and mints a new pair:
@@ -174,17 +195,17 @@ $ tapectl init --operator alice
 
   SECRET -- transcribe this line:
 
-    AGE-SECRET-KEY-1…(redacted)
+    AGE-SECRET-KEY-PQ-1…(redacted)
 
   Public key (already saved to disk and the database -- safe to keep there):
 
-    age1eq8l4a5alxscskaykt8q2cf9nk0jr3evavltj0akve9xawf3ts9qusrs36
+    age1pq1tr9fyrxtcst048g5zkhe…(1,959 characters, on one line)
 
 ================================================================================
 ```
 
 > [!WARNING]
-> **The escrow secret (`AGE-SECRET-KEY-1…`, 74 characters) is shown on that screen
+> **The escrow secret (`AGE-SECRET-KEY-PQ-1…`, 77 characters) is shown on that screen
 > and nowhere else, ever.** tapectl keeps only the public half. Copy it onto paper
 > in CAPITALS before you do anything else, then check the copy (the Heir Kit's
 > cover sheet has the box and the check). Anyone holding the secret and a
@@ -200,11 +221,15 @@ Rules that follow from "one identity, forever":
 
 - **No command replaces a registered escrow identity.** Both `key generate --escrow`
   and `key import --escrow` refuse while one exists.
-- **A rebuilt machine adopts the original.** `init --escrow-public-key age1…`
-  registers an existing public key instead of minting a new one. This is the first
-  step of disaster recovery ([runbook C](#c-the-catalog-is-gone-and-you-hold-the-operator-or-escrow-key)).
+- **A rebuilt machine adopts the original.** `init --escrow-public-key escrow.pub`
+  registers an existing public key instead of minting a new one; `escrow.pub` is
+  derived from the secret on the paper (`age-keygen -y escrow.key > escrow.pub`), and
+  its `sha256sum` is the cover sheet's FINGERPRINT. This is the first step of disaster
+  recovery ([runbook C](#c-the-catalog-is-gone-and-you-hold-the-operator-or-escrow-key)).
   A plain `init` on a rebuilt machine creates a *different* escrow identity that
-  none of your tapes know.
+  none of your tapes know. Only a post-quantum escrow is adopted: the X25519 escrow of
+  a kit made before 2.2.0 is refused by name, and the 2.2.0 fresh start mints a new
+  one (item 336 retires the old paper).
 - **Staging refuses without one.** `init --no-escrow` exists only for adopting an
   escrow identity afterwards with `key import --escrow`. Until one is registered,
   `stage create` and `key rotate` refuse.
@@ -366,9 +391,11 @@ sudo install -m 0600 -o "$USER" \
 
 ### Adding a person's own key instead
 
-If the other person makes their own key pair (`age-keygen -o me.key`, and they send
-you only `age-keygen -y me.key`, the public half), you can add it as an extra
-recipient. No private key changes hands:
+If the other person makes their own post-quantum key pair (`age-keygen -pq -o
+me.key`, age 1.3 or later, and they send you only the public half, `age-keygen -y
+me.key > me.pub`), you can add it as an extra recipient. No private key changes
+hands. (`key import` refuses an X25519 key, which `age-keygen` without `-pq` makes,
+by name.)
 
 ```bash
 tapectl key import --tenant family --alias sister sister.age.pub
@@ -450,13 +477,16 @@ heir kit written to ~/heir-kit
   COVER.txt        the printable cover sheet (print this)
   escrow-kit.html  same content with a QR, for a browser's print dialog
   catalog.db.age   encrypted catalog, 776.5 KiB, covering 1 sealed volume
-  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 203.6 KiB, sha256 e39b03ecde3a… (named on the sheet)
-  tapectl-2.0.0    the program that made this kit, 89.5 MiB, sha256 f52a1c894bed… (named on the sheet)
-note: this tapectl is not static; the sheet names the release's static build, https://github.com/mikmorg/tapectl/releases/download/v2.0.0/tapectl-2.0.0-x86_64-linux-musl. To put it in the kit, download it, check it against that release's SHA256SUMS, and run this again with --static-binary FILE
+  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 207.8 KiB, sha256 d0d56082ef54… (named on the sheet)
+  tapectl-2.2.0    the program that made this kit, 89.5 MiB, sha256 f52a1c894bed… (named on the sheet)
+  age              age v1.3.2, static, for the heir, 6.7 MiB, sha256 eb7dd1b518f0a307c99cd97782623c5321da049154b04acd2d98d21aa7bc9b2c (named on the sheet)
+  age-keygen       age-keygen v1.3.2, static, 3.9 MiB, sha256 0a0009db842259d6717f7eeb30acb6b90d2a2eb924c6acd0a0db0ca1f1537899 (named on the sheet)
+  age-LICENSE      age's licence (BSD 3-Clause), which goes with every copy
+note: this tapectl is not static; the sheet names the release's static build, https://github.com/mikmorg/tapectl/releases/download/v2.2.0/tapectl-2.2.0-x86_64-linux-musl. To put it in the kit, download it, check it against that release's SHA256SUMS, and run this again with --static-binary FILE
 
 still to do, and only you can do it:
   1. print COVER.txt (or the HTML page)
-  2. copy the escrow SECRET (AGE-SECRET-KEY-1..., shown once by `tapectl init`)
+  2. copy the escrow SECRET (AGE-SECRET-KEY-PQ-1..., shown once by `tapectl init`)
      by hand into the box marked WRITE IT HERE -- the kit prints only the
      public half, and without the secret the sheet opens nothing
   3. seal it in a tamper-evident envelope
@@ -468,11 +498,12 @@ same directory is the routine refresh: it writes the kit's files over the old on
 
 | File | What it is |
 |---|---|
-| `COVER.txt` | The cover sheet in plain text. It is the part meant to last decades: readable with `cat` long after browsers change. It prints the escrow **identity** (the public `age1…`, which decrypts nothing) and a boxed area headed `THE ESCROW SECRET -- WRITE IT HERE`. Its example commands say `/dev/nst0`, and the sheet says that is only an example: `ls -l /dev/tape/by-id/` lists the drives on the machine at hand |
-| `escrow-kit.html` | The same words, with the identity also as a QR code. Self-contained; print it from any browser |
+| `COVER.txt` | The cover sheet in plain text. It is the part meant to last decades: readable with `cat` long after browsers change. It prints the escrow **identity** whole (the public `age1pq1…`, 1,959 characters, 60 to a line, which decrypts nothing) with its FINGERPRINT, the sha256 that `sha256sum escrow.pub` prints, and a boxed area headed `THE ESCROW SECRET -- WRITE IT HERE`. Its example commands say `/dev/nst0`, and the sheet says that is only an example: `ls -l /dev/tape/by-id/` lists the drives on the machine at hand |
+| `escrow-kit.html` | The same words, with the identity also as a QR code (byte mode, version 37, printed 110 mm wide: it holds the key's exact lowercase text). Self-contained; print it from any browser |
 | `catalog.db.age` | The **whole** `tapectl.db`, encrypted to the escrow recipient: units, versions, which volume is on which cartridge, and which location it is in. It holds no private keys |
 | `RESTORE.sh` | From 2.1.0: the heir's restore script, the same bytes this tapectl writes as File 2 of every tape (mode 0755). The sheet prints its size and sha256 (check it with `sha256sum`). It reads every Layout 3 tape written by this release or an earlier one, so when a tape's own RESTORE.sh does not read that tape, run the kit's in its place, with the same options |
 | `tapectl-<version>` | A copy of the tapectl program that made the kit (mode 0755), for Linux on the machine type the cover sheet names. The sheet prints its size and sha256 (check it with `sha256sum`). It is the heir's tool for reading around a damaged slice (`restore unit --key escrow.key`), so that does not depend on the repository surviving. A kit made before 1.5.0 has none. The kit copies whichever binary runs `key escrow-kit`, so run the installed production build. Regenerating a kit after an upgrade leaves the older `tapectl-<oldversion>` beside the new one: delete it |
+| `age`, `age-keygen`, `age-LICENSE` | From 2.2.0: the pinned static age v1.3.2 (linux-amd64) and its licence (BSD 3-Clause). The tapes are sealed to post-quantum keys, which only age 1.3 or later reads, and the age many distributions install (1.2.1 on Ubuntu 26.04 and Debian 13) cannot. The sheet prints each program's size and sha256. The kit takes them from `--age-dir DIR` (the unpacked release tarball's `age` directory) or as `command -v` finds them on PATH, and refuses, before it writes anything, any build whose sha256 is not the pinned one. `--without-age` makes the kit without them: the sheet then says it holds no age and names the release tarball by URL and sha256, and an earlier kit's three age files in the folder are removed |
 | `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version (mode 0755). It needs no library from the machine, so it runs on any Linux on x86_64 machines, where the copy above runs only where its C library does. The kit refuses a file that is not a static x86_64 program, or whose `--version` is not the running tapectl's. The sheet names it first, with its size and sha256 |
 
 **The static binary (1.9.1).** Each release from 1.9.1 carries a static build of
@@ -495,19 +526,22 @@ The command stops at the files. The rest of the ceremony is yours:
 
 1. **Print** `COVER.txt` (or the HTML page).
 2. **Hand-copy the secret** from your original transcription into the box, in
-   CAPITALS, one character per cell. It is 74 characters and begins
-   `AGE-SECRET-KEY-1`. After that prefix the letters B, I, O and the digit 1 never
-   occur.
-3. **Check the pair.** Type the secret alone on one line of a file and run
-   `age-keygen -y` on it. The output must be exactly the `age1…` printed on the
-   sheet. A miscopied character is refused with `invalid checksum`. Then delete the
-   file:
+   CAPITALS, one character per cell. It is 77 characters and begins
+   `AGE-SECRET-KEY-PQ-1` (printed in the box; 58 cells remain). After that prefix the
+   letters B, I, O and the digit 1 never occur.
+3. **Check the pair**, in a folder of your own on the machine's disk, never on the
+   kit's medium, with an `age-keygen` of 1.3 or later (the kit's, its folder first on
+   PATH, as the sheet's HOW TO CHECK THE PAIR says). Type the secret alone on one line
+   of a file and derive its public key; `sha256sum` of that must print the sheet's
+   FINGERPRINT. A miscopied character is refused with `invalid checksum`. Then delete
+   the files:
    ```bash
-   age-keygen -y escrow.key      # must print the sheet's age1… exactly
+   age-keygen -y escrow.key > escrow.pub
+   sha256sum escrow.pub          # the 64 digits must be the sheet's FINGERPRINT
    shred -u escrow.key
    ```
-4. **Seal** the sheet, with `catalog.db.age`, `RESTORE.sh` and `tapectl-<version>` on a USB
-   stick or disc, in a tamper-evident envelope.
+4. **Seal** the sheet, with `catalog.db.age`, `RESTORE.sh`, `tapectl-<version>`, `age`,
+   `age-keygen` and `age-LICENSE` on a USB stick or disc, in a tamper-evident envelope.
 5. **Store two copies in independent failure domains**, not two shelves in one
    building. Paper belongs in a UL-350 rated safe, or Class-125 if it shares the
    safe with tape.
@@ -521,14 +555,16 @@ made. The heir can still recover a later tape with the secret, through
 it. The cover sheet's CUSTODY section says so:
 
 ```text
-  * REFRESH after each writing session. The secret opens EVERY
-    tape ever written -- it is a recipient of all of them, old
-    and new. What goes stale is catalog.db.age in this envelope:
-    it lists only the volumes that existed when this kit was
-    made (see GENERATED). For a tape written later, rebuild the
-    catalog from that tape (tapectl catalog rebuild
-    --from-volume) or generate a fresh kit. Running
-    `tapectl audit` warns when this kit has fallen behind.
+  * REFRESH after each writing session, and when a tape moves
+    to another place. The secret opens EVERY tape ever written
+    -- it is a recipient of all of them, old and new. What goes
+    stale is catalog.db.age in this envelope, and the places
+    listed above: they show only the volumes and places that
+    existed when this kit was made (see GENERATED). For a tape
+    written later, rebuild the catalog from that tape (tapectl
+    catalog rebuild --from-volume) or generate a fresh kit.
+    Running `tapectl audit` warns when this kit has fallen
+    behind.
 ```
 
 `key escrow-kit` records when it ran, and `audit` warns (exit 1, never blocking)
@@ -645,6 +681,16 @@ tools that mode runs, and stops with `FATAL: missing required tool: <name>`: `--
 `--where`, `--find` and a whole-unit `--restore` add `age` and `tar`; `--restore --path` and
 `--paths-from` add `tail`.
 
+**`age` must be 1.3 or later** for a tape 2.2.0 wrote: its files are sealed to
+post-quantum keys. On such a tape (File 0 says `requires = ["mlkem768x25519"]`),
+every mode that runs `age` asks `age --version` before it reads an envelope or a
+slice, and refuses an older one by name, with its version and path (`FATAL: this
+tape's files are sealed to post-quantum keys …`). A version it cannot read is a
+warning, and the run goes on. The Heir Kit carries age 1.3.2: put the kit's folder
+first on PATH. The age 1.2.1 that Ubuntu 26.04 and Debian 13 install is too old; it
+refuses a post-quantum key file as `unknown identity type`. A tape of 2.0 or 2.1
+(`requires = []`) is read by any age, as before.
+
 A restore reads one slice at a time, checks it against the front index and the manifest,
 decrypts it (and decompresses it, for a compressed unit) into a work directory and gives it
 to `tar`. A slice that is not on this tape or fails a check is left out, and **nothing is
@@ -670,12 +716,14 @@ next one at a prompt (see step 5).
    error: tapectl is not initialized at /home/heir/.tapectl: there is no catalog /home/heir/.tapectl/tapectl.db there. The home was chosen because nothing named a home (no --home, TAPECTL_HOME or --config, no ~/.tapectl and no home pointer), so it is ~/.tapectl. To start a new archive there: `tapectl init`, which mints a NEW escrow identity with a new secret shown once, that no tape knows. To read tapes of an existing archive, give the home that archive's escrow public key (it is on the Heir Kit's sheet): `tapectl init --operator NAME --escrow-public-key KEY`.
    ```
    Do not answer that with a plain `init`, which mints a new escrow identity that
-   none of the tapes know. With the Heir Kit cover sheet's `age1…` public key
-   in hand, `tapectl init --operator <name> --escrow-public-key age1…` adopts
-   the original identity ([runbook C](#c-the-catalog-is-gone-and-you-hold-the-operator-or-escrow-key),
+   none of the tapes know. With the escrow secret in `escrow.key`, derive the
+   public key (`age-keygen -y escrow.key > escrow.pub`, age 1.3 or later; its
+   `sha256sum` is the cover sheet's FINGERPRINT), and
+   `tapectl init --operator <name> --escrow-public-key escrow.pub` adopts the
+   original identity ([runbook C](#c-the-catalog-is-gone-and-you-hold-the-operator-or-escrow-key),
    step 3). Without it, `tapectl init --operator <name> --no-escrow` makes a
-   home with none, and `tapectl key import --escrow age1…` adopts the original
-   once you find it. A second `init` on that home is refused
+   home with none, and `tapectl key import --escrow escrow.pub` adopts the
+   original once you have it. A second `init` on that home is refused
    (`error: tapectl is already initialized at …`).
 
    File 0 then tells you how to read the recovery guide (File 1) with a
@@ -779,9 +827,11 @@ is the same procedure for a service-user host.
    from source only if it will not run.
 
 2. **Make the key file.** For the escrow secret, type it from the cover sheet
-   alone on one line of `escrow.key`, then check it:
+   alone on one line of `escrow.key`, then derive its public key and check it
+   (`age-keygen` 1.3 or later, such as the kit's):
    ```bash
-   age-keygen -y escrow.key      # must print the sheet's age1… exactly
+   age-keygen -y escrow.key > escrow.pub
+   sha256sum escrow.pub          # the 64 digits must be the sheet's FINGERPRINT
    ```
    For the operator key, use the operator's `.age.key` file from wherever it
    survived.
@@ -791,7 +841,7 @@ is the same procedure for a service-user host.
    no command can undo that (you would have to delete the new home and start
    again).
    ```bash
-   tapectl init --operator alice --escrow-public-key age1eq8l4a5alxscskaykt8q2cf9nk0jr3evavltj0akve9xawf3ts9qusrs36
+   tapectl init --operator alice --escrow-public-key escrow.pub
    ```
    From the recorded session, which rebuilt into a separate `--home ~/.tapectl-rebuilt`
    (on a real rebuild, use your normal home):
@@ -800,7 +850,7 @@ is the same procedure for a service-user host.
      operator: alice
      database: ~/.tapectl-rebuilt/tapectl.db
      config:   ~/.tapectl-rebuilt/config.toml
-     escrow:   adopted age1eq8l4a5alxscskaykt8q2cf9nk0jr3evavltj0akve9xawf3ts9qusrs36 (imported — its secret lives on the heir kit, not here)
+     escrow:   adopted age1pq1yf26mekjentrvjdw7fgs…(the whole key) (imported — its secret lives on the heir kit, not here)
      tar:      tar (GNU tar) 1.35 (found at /usr/bin/tar)
 
    next steps:
@@ -809,6 +859,11 @@ is the same procedure for a service-user host.
    ```
    The `next steps:` block that follows is the list for a new archive; on a
    rebuild, the steps below take its place.
+
+   2.2.0 adopts only a post-quantum escrow. A Heir Kit made before 2.2.0 holds
+   an X25519 one, which `init` refuses by name; the tapes of that archive are
+   read with that kit's own tapectl and RESTORE.sh, or each tape's own
+   RESTORE.sh.
 
    **`config.toml` comes back before this step**, if a copy survived (a home
    tarball, or the host's own backup of it): put it in the new home first
@@ -827,7 +882,7 @@ is the same procedure for a service-user host.
 
    If you hold only the operator key and cannot find the escrow public key, run
    `tapectl init --operator mike --no-escrow` now and
-   `tapectl key import --escrow age1…` once you find it. Until then escrow
+   `tapectl key import --escrow escrow.pub` once you find it. Until then escrow
    coverage cannot be confirmed, and `audit` does **not** say so: with no
    identity to compare against, it skips its escrow checks, so a clean `audit`
    tells you nothing about escrow. `catalog locate` shows `-` in its Escrow
@@ -1152,7 +1207,9 @@ A rebuilt machine starts a **fresh** catalog (`init`, then `tenant add`), but
 the people who hold a tenant's key, or the operator's, already have it and
 should not need a new one. Each tenant, and the operator at `init`, can
 **adopt** its existing age key pair instead of minting one (ADR-0012,
-2026-10-12, item 42). This is not for a catalog that comes back from a backup
+2026-10-12, item 42). From 2.2.0 only a post-quantum key (`AGE-SECRET-KEY-PQ-1…`)
+is adopted: the X25519 keys of a home made by 2.0 or 2.1 are refused by name, so
+the 2.2.0 fresh start mints new keys for every tenant (item 337). This is not for a catalog that comes back from a backup
 or the kit: those carry their own tenant and key rows, and the key files just
 go back into `keys/` (runbooks C and D).
 
@@ -1186,8 +1243,8 @@ go back into `keys/` (runbooks C and D).
    old `keys/` (backup and rotated keys) with your key-bearing backup: older
    tapes may need them.
 
-2. **Check each file.** `age-keygen -y` prints the public key of an identity
-   file; it must be the one the old home registered (`tapectl key list` there,
+2. **Check each file.** `age-keygen -y` (age 1.3 or later) prints the public key
+   of an identity file; it must be the one the old home registered (`tapectl key list` there,
    or the `.age.pub` beside each `.age.key`):
 
    ```bash
@@ -1200,14 +1257,14 @@ go back into `keys/` (runbooks C and D).
    nothing:
 
    ```bash
-   tapectl --dry-run init --operator mike --operator-key /srv/adopt-keys/mike.key --escrow-public-key age1eq8l4a5alxscskaykt8q2cf9nk0jr3evavltj0akve9xawf3ts9qusrs36
-   tapectl init --operator mike --operator-key /srv/adopt-keys/mike.key --escrow-public-key age1eq8l4a5alxscskaykt8q2cf9nk0jr3evavltj0akve9xawf3ts9qusrs36
+   tapectl --dry-run init --operator mike --operator-key /srv/adopt-keys/mike.key --escrow-public-key escrow.pub
+   tapectl init --operator mike --operator-key /srv/adopt-keys/mike.key --escrow-public-key escrow.pub
    tapectl --dry-run tenant add family -d "family photos and letters" --adopt-key /srv/adopt-keys/family.key
    tapectl tenant add family -d "family photos and letters" --adopt-key /srv/adopt-keys/family.key
    ```
 
    ```text
-   tenant "family" created (id=2) with the adopted key "family-primary" (age17f6l4ke42azcze5m9mc6m0p02cwtpdrfat3y5ml6yhe3vrwmvfzsfsa5fe); no key was minted
+   tenant "family" created (id=2) with the adopted key "family-primary" (age1pq1mxfrlkn8jaack6y7ugcs…(the whole key)); no key was minted
    ```
 
    With `scripts/first-run.sh`, set `ADOPT_KEYS_FROM=/srv/adopt-keys` in the
@@ -1227,8 +1284,8 @@ go back into `keys/` (runbooks C and D).
    ```
 
    Adoption refuses, and creates nothing, when the file is not exactly one
-   native age X25519 identity (a public key, a plugin identity, a
-   passphrase-protected file, two keys in one file), when its public key is
+   native age post-quantum identity (an X25519 identity, by name; a public key, a
+   plugin identity, a passphrase-protected file, two keys in one file), when its public key is
    already registered (to any tenant, active or deactivated), and when it is
    the escrow identity's secret: that secret lives on paper, never on a
    machine (ADR-0005). `key import` still takes public keys only.
@@ -1277,15 +1334,19 @@ tapectl, needs to know this:
   limit, with the tapes that hold each; `--find TEXT` finds a path. The newest tape's index
   is the most complete.
 - **Tools:** `mt` (package `mt-st`), `dd`, `head`, `tail`, `tar`,
-  `sha256sum`, `age` and `age-keygen` ([age-encryption.org](https://age-encryption.org);
-  the files are age v1 format, which `rage` reads too, but RESTORE.sh runs a
-  program named `age`), `gzip`, `xz` or `zstd` only for a unit stored compressed,
+  `sha256sum`, `age` and `age-keygen` 1.3 or later
+  ([age-encryption.org](https://age-encryption.org); a 2.2.0 tape's files are
+  sealed to post-quantum keys, which no older age reads, and RESTORE.sh refuses an
+  older age by name. The kit carries age 1.3.2 beside its RESTORE.sh), `gzip`, `xz` or `zstd` only for a unit stored compressed,
   and `bash`. Any Linux machine has them or can
   install them; RESTORE.sh checks, before it reads the tape,
   the tools the mode you ran needs.
-- **The key is the secret handwritten on the cover sheet** (`AGE-SECRET-KEY-1…`).
-  The printed `age1…` value is only a check. Type the secret on one line of a
-  file and confirm that `age-keygen -y` on that file prints the `age1…`.
+- **The key is the secret handwritten on the cover sheet** (`AGE-SECRET-KEY-PQ-1…`,
+  77 characters). The printed `age1pq1…` value and its FINGERPRINT are only a
+  check. Type the secret on one line of a file `escrow.key`, then
+  `age-keygen -y escrow.key > escrow.pub` and `sha256sum escrow.pub`: the digits
+  must be the sheet's FINGERPRINT. An age older than 1.3 refuses the file as
+  `unknown identity type`; that is the age, not the key.
 - **Every tape explains itself.** File 0 says what the tape is. **File 1 is a
   complete recovery guide**, written so that a person or an AI assistant can
   follow it, including a by-hand procedure if the script is damaged. File 2 is
@@ -1300,8 +1361,8 @@ tapectl, needs to know this:
   home and naming both a plain `tapectl init`, which mints a new escrow identity,
   and the recovery form `tapectl init --operator NAME --escrow-public-key KEY`).
   Do **not** run a plain `init`, which makes a new escrow identity that none of
-  the tapes know. Use the identity printed on the cover sheet:
-  `tapectl init --operator <name> --escrow-public-key age1…`
+  the tapes know. Give it the identity derived from the secret:
+  `tapectl init --operator <name> --escrow-public-key escrow.pub`
   ([runbook C](#c-the-catalog-is-gone-and-you-hold-the-operator-or-escrow-key),
   step 3). Then `tapectl volume identify --device <drive>` prints a tape's File 0,
   and `tapectl restore raw-volume --device <drive> --to ./out` dumps every file
