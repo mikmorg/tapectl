@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# record-recorded-tape.sh -- record the tape under tests/fixtures/recorded-2.0.0/ (#552, plan T6.4).
+# record-recorded-tape.sh -- record a tape for tests/fixtures/recorded-<version>/ (#552, plan T6.4;
+# recorded-2.0.0 by tapectl 2.0.0, recorded-2.2.0 by tapectl 2.2.0, ADR-0012 item 336).
 #
 # WHAT IT MAKES. A small tape written by the tapectl binary it is given, through the real
 # staging path (GNU tar, the cut at member starts, each slice compressed alone when asked and
@@ -8,6 +9,14 @@
 # the fixture directory as file-000, file-001, ... It also writes the test keys, EXPECTED.toml
 # (what the tape holds, made from the source trees alone, never from tapectl's own catalog) and
 # RECORDED.md (what made the tape).
+#
+# --out IS REQUIRED and names the fixture. There is no default: a recorded tape is never recorded
+# over (a directory that is not empty is refused), so a default could only ever point at a fixture
+# that exists, and invites the wrong target. Its last component must be the fixture's name,
+# recorded-<version> (e.g. /scratch/rec/recorded-2.2.0, later copied to tests/fixtures/): the
+# script names the fixture by it in RECORDED.md's title, EXPECTED.toml's header and the escrow
+# key's comment. (recorded-2.2.0 was recorded into a directory named `out`, before this rule,
+# and its RECORDED.md title line was corrected by hand afterwards.)
 #
 # THE TAPE. Two tenants and the operator key (and the escrow recipient every write needs):
 #   rec-alpha:  alpha-main  (no compression; several slices at slice_size 64K; the unit's root has
@@ -31,7 +40,7 @@
 # is made with --home pointing at a scratch directory made here; never ~/.tapectl.
 #
 # usage: scripts/record-recorded-tape.sh --device /dev/tape/by-id/scsi-XYZZY_A2-nst \
-#            --bin <tapectl> --work <empty or absent scratch dir> [--out <fixture dir>]
+#            --bin <tapectl> --work <empty or absent scratch dir> --out <.../recorded-X.Y.Z>
 set -euo pipefail
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
@@ -40,20 +49,26 @@ REPO="$(dirname "$SCRIPT_DIR")"
 die() { echo "record-recorded-tape: $*" >&2; exit 2; }
 
 ARGS="$*"
-DEVICE=""; BIN=""; WORK=""; OUT="$REPO/tests/fixtures/recorded-2.0.0"
+DEVICE=""; BIN=""; WORK=""; OUT=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --device) DEVICE="${2:-}"; shift 2 ;;
         --bin) BIN="${2:-}"; shift 2 ;;
         --work) WORK="${2:-}"; shift 2 ;;
         --out) OUT="${2:-}"; shift 2 ;;
-        -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,43p' "$0"; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
 [ -n "$DEVICE" ] || die "--device is required (no default)"
 [ -n "$BIN" ] || die "--bin is required"
 [ -n "$WORK" ] || die "--work is required"
+[ -n "$OUT" ] || die "--out is required (no default: it names the fixture, recorded-<version>)"
+FIXTURE="$(basename "$OUT")"
+case "$FIXTURE" in
+    recorded-[0-9]*) ;;
+    *) die "--out $OUT: its last component must be the fixture's name, recorded-<version> (it titles RECORDED.md)" ;;
+esac
 [ -x "$BIN" ] || die "--bin $BIN is not executable"
 
 # Only an mhvtl drive, named by its by-id link: the real drive's serial is HUJ808A5L4.
@@ -126,7 +141,7 @@ import hashlib, os, sys
 
 # make: build the source trees (before `unit init`); expect: write EXPECTED.toml from them
 # (after `unit init`, which adds each unit's .tapectl-unit.toml, a member of the tape).
-mode, src, expected, label, operator, alpha, bravo = sys.argv[1:8]
+mode, src, expected, label, operator, alpha, bravo, fixture = sys.argv[1:9]
 
 
 def noise(n, seed):
@@ -204,7 +219,7 @@ def toml_str(s):
 
 
 lines = [
-    "# What tests/fixtures/recorded-2.0.0 holds, made from the source trees by",
+    f"# What tests/fixtures/{fixture} holds, made from the source trees by",
     "# scripts/record-recorded-tape.sh and never from tapectl's own catalog.",
     "# kind: file | dir | symlink.  A hard link's second name is a file of the same bytes",
     "# (`hardlink_of` names the first).  `sha256` is of a file's bytes; `target` is a symlink's, and",
@@ -259,7 +274,7 @@ for name, tenant, aset, mode, root in sorted(units):
         lines.append("")
 open(expected, "w").write("\n".join(lines))
 PY
-python3 "$GEN" make "$SRC" "$OUT/EXPECTED.toml" "$LABEL" "$OPERATOR" "$ALPHA" "$BRAVO"
+python3 "$GEN" make "$SRC" "$OUT/EXPECTED.toml" "$LABEL" "$OPERATOR" "$ALPHA" "$BRAVO" "$FIXTURE"
 
 step "units"
 TCTL unit init "$SRC/alpha-main" --tenant "$ALPHA" --name alpha-main >>"$LOG" 2>&1
@@ -272,7 +287,7 @@ step "snapshot, stage (the real path: GNU tar, cut, pack, age)"
 TCTL snapshot create alpha-main bravo-zstd bravo-gzip >>"$LOG" 2>&1
 TCTL stage create alpha-main bravo-zstd bravo-gzip >>"$LOG" 2>&1
 # EXPECTED.toml, from the source trees as they are now: the unit dotfiles are on the tape.
-python3 "$GEN" expect "$SRC" "$OUT/EXPECTED.toml" "$LABEL" "$OPERATOR" "$ALPHA" "$BRAVO"
+python3 "$GEN" expect "$SRC" "$OUT/EXPECTED.toml" "$LABEL" "$OPERATOR" "$ALPHA" "$BRAVO" "$FIXTURE"
 
 # ---- the tape: a freshly erased cartridge, one volume ----
 step "erase the cartridge, volume init, volume write"
@@ -321,15 +336,15 @@ for who in "$OPERATOR:operator" "$ALPHA:tenant-alpha" "$BRAVO:tenant-bravo"; do
     key="$(ls "$HOME_DIR"/keys/"$name"-primary.age.key 2>/dev/null)" || die "no primary key of $name"
     install -m 0600 "$key" "$OUT/keys/$as.key"
 done
-printf '# test key, made for tests/fixtures/recorded-2.0.0 alone: the escrow recipient\n%s\n' \
-    "$ESCROW_SECRET" >"$OUT/keys/escrow.key"
+printf '# test key, made for tests/fixtures/%s alone: the escrow recipient\n%s\n' \
+    "$FIXTURE" "$ESCROW_SECRET" >"$OUT/keys/escrow.key"
 chmod 0600 "$OUT/keys/escrow.key"
 
 # ---- RECORDED.md ----
 step "RECORDED.md"
 DRIVE_LINE="$(lsscsi 2>/dev/null | grep -F "$(basename "$TAPE_DEV" | sed 's/^n//')" | head -n 1 || true)"
 {
-    echo "# How tests/fixtures/recorded-2.0.0 was recorded"
+    echo "# How tests/fixtures/$FIXTURE was recorded"
     echo
     echo "- tapectl: $("$BIN" --version)"
     echo "- recording script at commit (the repository HEAD when it ran; the binary's own commit is the one its --version line names): $(git -C "$REPO" rev-parse HEAD)"
