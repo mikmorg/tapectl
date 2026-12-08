@@ -3187,14 +3187,15 @@ sp_hook_only_on() { # sp_hook_only_on <hooked err>... -- <unhooked err>...
     done
     echo "the hook was announced by the hooked writes and by no other"
 }
-# File 0's requires line of the tape in the drive: Layout 3 states `requires = []` on every tape, a
-# spanning one too (the short seal and a unit on another cartridge are part of the layout, item
-# 288; volume-format-v3.md 1.2). A tape that fenced an older reader would say so here.
+# File 0's requires line of the tape in the drive: 2.2.0 states the post-quantum fence alone,
+# `requires = ["mlkem768x25519"]`, on every tape, a spanning one too (the short seal and a unit on
+# another cartridge are part of the layout and need no feature, item 288; the fence is item 336;
+# volume-format-v3.md 1.2). Any other feature here would fence a reader the layout does not need to.
 sp_requires_none() { # sp_requires_none <label>
     local line
     line="$(mt -f "$TAPE_DEV" rewind && dd if="$TAPE_DEV" bs=512k count=1 2>/dev/null | tr -d '\0' | grep -E '^requires = ')"
-    [ "$line" = 'requires = []' ] \
-        || { echo "$1: File 0 says '${line:-no requires line}', want requires = []"; return 1; }
+    [ "$line" = 'requires = ["mlkem768x25519"]' ] \
+        || { echo "$1: File 0 says '${line:-no requires line}', want requires = [\"mlkem768x25519\"]"; return 1; }
 }
 # RESTORE.sh (file 2) of the tape in the drive, into <dir>.
 sp_restore_sh() { # sp_restore_sh <dir>

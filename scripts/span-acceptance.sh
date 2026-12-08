@@ -695,14 +695,15 @@ tape_file() { # <position> <out>
     if [ "$1" -gt 0 ]; then mt -f "$TAPE_DEV" fsf "$1" || fail "mt fsf $1 failed"; fi
     dd if="$TAPE_DEV" bs=512k 2>"$2.dd.err" | tr -d '\0' > "$2" || fail "dd of tape file $1 failed"
 }
-# The `requires` line of the tape file at <position> must be Layout 3's: empty (volume-format-v3.md
-# 1.2; "short-seal" and "spanning" are not features of Layout 3, item 258(a) and item 288).
+# The `requires` line of the tape file at <position> must be 2.2.0's: the post-quantum fence alone
+# (volume-format-v3.md 1.2, ADR-0012 item 336; "short-seal" and "spanning" are not features of
+# Layout 3, item 258(a) and item 288).
 assert_requires_spanning() { # <position> <what>
     local f="$STEP_DIR/tape-file-$1.txt" line
     tape_file "$1" "$f"
     line="$(grep -E '^requires = ' "$f" | sed -n 1p || true)"
-    [ "$line" = 'requires = []' ] \
-        || fail "$2 (tape file $1) says '${line:-no requires line}', want requires = [] (Layout 3)"
+    [ "$line" = 'requires = ["mlkem768x25519"]' ] \
+        || fail "$2 (tape file $1) says '${line:-no requires line}', want requires = [\"mlkem768x25519\"] (item 336)"
     log "  $2 (tape file $1): $line"
 }
 
