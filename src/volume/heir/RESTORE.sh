@@ -3179,7 +3179,9 @@ function refused(p,    d, t, nd, np) {
 # are read, and the decompressor its staging needs is found.
 U_POS="" U_IDX="" U_NAME="" U_VER="" U_UUID="" U_COMP="" U_SB="" U_FT="" U_IDM="" U_NS="" U_TABLE=""
 U_REFUSED=""     # the words that refuse the unit open's file table, or nothing
+U_REFUSED_AWK=0  # 1 when awk failed on the table's paths: the table was not judged
 TABLE_REFUSED="" # the units a whole restore refused by their tables
+AWK_REFUSED=""   # the units a whole restore refused because awk failed on their tables (HEIR-8)
 unit_open() { # <chosen row>
   IFS='|' read -r U_POS U_IDX U_NAME U_VER _ U_UUID U_COMP U_SB U_FT U_IDM U_NS <<<"$1"
   U_TABLE=$(unit_table_path "$U_POS" "$U_FT")
@@ -3187,9 +3189,17 @@ unit_open() { # <chosen row>
   # A table with a path that would leave the destination (or is not written
   # as 1.5 writes one) is refused before anything is removed, made or linked
   # (#606 C-2): the caller says so and writes nothing of the unit.
-  local bad
+  # An awk that fails here has judged nothing: the unit is refused, never
+  # written unchecked (HEIR-8).
+  local bad rc=0
   U_REFUSED=""
-  bad=$(awk -F'\t' "$AWK_INDEX_COMMON $AWK_TABLE_PATHS" "$U_TABLE") || bad=""
+  U_REFUSED_AWK=0
+  bad=$(awk -F'\t' "$AWK_INDEX_COMMON $AWK_TABLE_PATHS" "$U_TABLE" 2>"$WORK/awk.err") || rc=$?
+  if [ "$rc" != 0 ]; then
+    U_REFUSED="awk could not check the paths of the file table of unit $(safe_str "$U_NAME") (it ended with status $rc: $(safe_str "$(head -n 1 "$WORK/awk.err" 2>/dev/null || true)")), so they are not known to stay inside the destination. Nothing of this unit was written. This is the awk of this computer, not the tape: put another awk (gawk, mawk or BusyBox awk) first on PATH and run the same command again."
+    U_REFUSED_AWK=1
+    return 0
+  fi
   if [ -n "$bad" ]; then
     U_REFUSED="the file table of unit $(safe_str "$U_NAME") holds a path this script will not write: $(visible_text "${bad#*$'\t'}") (${bad%%$'\t'*}). The envelope is damaged; try another copy of this tape. Nothing of this unit was written."
     return 0
@@ -3382,7 +3392,11 @@ restore_one() { # <chosen row> <destination>
   unit_open "$1"
   if [ -n "$U_REFUSED" ]; then
     warn "$U_REFUSED"
-    TABLE_REFUSED="${TABLE_REFUSED:+$TABLE_REFUSED, }$(safe_str "$U_NAME")"
+    if [ "$U_REFUSED_AWK" = 1 ]; then
+      AWK_REFUSED="${AWK_REFUSED:+$AWK_REFUSED, }$(safe_str "$U_NAME")"
+    else
+      TABLE_REFUSED="${TABLE_REFUSED:+$TABLE_REFUSED, }$(safe_str "$U_NAME")"
+    fi
     return 0
   fi
   table=$U_TABLE pos=$U_POS name=$U_NAME ver=$U_VER uuid=$U_UUID idm=$U_IDM ns=$U_NS sb=$U_SB
@@ -4173,6 +4187,9 @@ do_restore() {
   if [ -n "$TABLE_REFUSED" ]; then
     say "RESTORE INCOMPLETE: the file table of unit(s) $TABLE_REFUSED holds a path that would leave the destination or is not written as a path is written, so nothing of it was restored: restore it from another copy of this tape."
   fi
+  if [ -n "$AWK_REFUSED" ]; then
+    say "RESTORE INCOMPLETE: awk could not check the paths of the file table of unit(s) $AWK_REFUSED, so nothing of them was restored (see the WARNING): put another awk first on PATH and run the same command again."
+  fi
   if [ -n "$NAME_REFUSED" ]; then
     say "RESTORE INCOMPLETE: unit(s) $NAME_REFUSED have a name that is not one tapectl gives a unit, so nothing of them was restored under --to (see the WARNING): restore each alone, --unit NAME --to DIR."
   fi
@@ -4188,7 +4205,7 @@ do_restore() {
     say "RESTORE INCOMPLETE: tar ended with a status other than 0, and --no-file-check runs no check to say what it restored. Run again without --no-file-check to learn which files are whole."
     return 1
   fi
-  [ -z "$TABLE_REFUSED" ] && [ -z "$NAME_REFUSED" ] || return 1
+  [ -z "$TABLE_REFUSED" ] && [ -z "$NAME_REFUSED" ] && [ -z "$AWK_REFUSED" ] || return 1
   if [ ${#PATHS[@]} -gt 0 ] || [ -n "$PATHS_FROM" ]; then
     say "RESTORE COMPLETE: the named path(s) of unit $(safe_str "$U_NAME") are restored into $TO."
   else
