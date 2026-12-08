@@ -2142,7 +2142,8 @@ mod parallel_tests {
     /// The stream refused after slices were staged: a late file shrunk
     /// under tar. What tar says of it depends on how far tar had read the
     /// file when it shrank, a race of tar's own, so the two runs' errors are
-    /// held to naming the file and refusing; the rest as every failure.
+    /// held to naming the file and refusing; the rest as every failure. When
+    /// tar had read it whole first, the refusal is step 5's recheck.
     #[test]
     fn a_stream_refused_after_slices_fails_the_stage_the_same_on_threads() {
         let (serial, parallel) = failing_stages("none", shrink_late);
@@ -2154,10 +2155,22 @@ mod parallel_tests {
             );
             assert!(!f.panicked, "{f:?}");
             assert_ne!(f.status.as_deref(), Some("staged"), "{f:?}");
-            // The same race: tar refused the stream itself (exit 1), or
-            // the reader refused it first.
+            // The same race, three ways (tar's report, `tar_report`):
+            // - "failed": the reader refused the stream first (tar's own
+            //   exit unread, or exit 2);
+            // - "files_changed": tar saw the shrink and exited 1;
+            // - "complete": tar had read z-late.bin whole before the hook
+            //   shrank it (it runs ahead of the reader by the pipe and its
+            //   own buffer, and the rest of the stream after c-run.bin is
+            //   about 95 KiB), exited 0, and the stream passed every check;
+            //   step 5's recheck (`recheck`, invariant 7: whatever tar
+            //   said) then finds the file's size and mtime changed and
+            //   refuses the stage. The report is tar's run, true as kept.
             assert!(
-                matches!(f.tar_outcome.as_deref(), Some("failed" | "files_changed")),
+                matches!(
+                    f.tar_outcome.as_deref(),
+                    Some("failed" | "files_changed" | "complete")
+                ),
                 "{f:?}"
             );
             assert!(f.unrecorded.is_empty(), "{f:?}");
