@@ -5779,6 +5779,137 @@ fn a_signal_at_the_prompt_or_mid_slice_leaves_no_work_directory_and_no_partial_f
     }
 }
 
+/// The named functions of the shipped RESTORE.sh, each from its `NAME() {`
+/// line to the `}` that closes it at the start of a line, byte for byte.
+fn shipped_functions(names: &[&str]) -> String {
+    let text = tapectl::volume::heir::RESTORE_SH;
+    let mut out = String::new();
+    for name in names {
+        let head = format!("\n{name}() {{");
+        let start = text
+            .find(&head)
+            .unwrap_or_else(|| panic!("RESTORE.sh has no {name}()"))
+            + 1;
+        let end = start + text[start..].find("\n}\n").expect("the function is closed") + 3;
+        out.push_str(&text[start..end]);
+    }
+    out
+}
+
+/// #627: a trapped INT, HUP or TERM that lands between the cartridge prompt's
+/// last line and the `read` that waits for the answer must be taken at once,
+/// not at the heir's next ENTER (bash 5.3 runs a pending trap only when `read`
+/// returns). The shipped `eject_first`, `ask_cartridge` and `swap_for`, and the
+/// script's own three trap lines, run in a small driver whose input is a pipe
+/// nobody writes. Each attempt sends the signal a little after the prompt's
+/// last line arrives, the delay swept from 0 to 198 microseconds in steps of
+/// two (twice), because the window is some tens of microseconds wide and where
+/// it falls depends on the machine. An attempt that has not ended 5 s after
+/// its signal is a hang; it is then given one newline, and that it ends then,
+/// with the trap's status, names the cause.
+#[test]
+#[ignore = "#627: fails on the current RESTORE.sh (a signal at the prompt waits for input); un-ignored by its fix"]
+fn a_signal_between_the_cartridge_prompt_and_its_read_is_taken_at_once() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
+    const ATTEMPTS: usize = 200;
+    let traps = "\ntrap 'exit 130' INT\ntrap 'exit 129' HUP\ntrap 'exit 143' TERM\n";
+    assert!(
+        tapectl::volume::heir::RESTORE_SH.contains(traps),
+        "the script's own trap lines"
+    );
+    let last = "Type quit and ENTER to stop the restore.";
+    let functions = shipped_functions(&["eject_first", "ask_cartridge", "swap_for"]);
+    assert!(functions.contains(last), "the prompt's last line");
+    let dir = tempfile::tempdir().unwrap();
+    let driver = dir.path().join("prompt.sh");
+    std::fs::write(
+        &driver,
+        format!(
+            "#!/bin/bash\nset -euo pipefail{traps}\
+             safe_str() {{ printf '%s' \"${{1:0:120}}\"; }}\n\
+             holders_of() {{ return 1; }}\n\
+             recheck_drive() {{ :; }}\n\
+             accept_cartridge() {{ return 1; }}\n\
+             {functions}\
+             DEVICE=/dev/null U_NAME=unit U_VER=1 NSL=2 GAVE_UP=0 WORK=/nonexistent U_POS=0\n\
+             SL_ENC=(0 10 20)\nSL_SHAE=(- aa bb)\n\
+             swap_for 2\nexit 7\n"
+        ),
+    )
+    .unwrap();
+    fn ended_within(child: &mut Child, bound: Duration) -> Option<ExitStatus> {
+        let start = Instant::now();
+        loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                return Some(s);
+            }
+            if start.elapsed() > bound {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let signals = [
+        (nix::libc::SIGINT, "INT", 130),
+        (nix::libc::SIGHUP, "HUP", 129),
+        (nix::libc::SIGTERM, "TERM", 143),
+    ];
+    let mut hung = Vec::new();
+    for attempt in 0..ATTEMPTS {
+        let (sig, name, code) = signals[attempt % signals.len()];
+        let mut child = Command::new("bash")
+            .arg(&driver)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut err = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = err.read_line(&mut line).unwrap();
+            assert!(
+                n > 0,
+                "attempt {attempt}: the prompt ended before its last line"
+            );
+            if line.contains(last) {
+                break;
+            }
+        }
+        let at = Instant::now() + Duration::from_micros(2 * (attempt % 100) as u64);
+        while Instant::now() < at {
+            std::hint::spin_loop();
+        }
+        // SAFETY: kill(2) on the pid of a child this test spawned and has
+        // not yet waited for.
+        let rc = unsafe { nix::libc::kill(child.id() as nix::libc::pid_t, sig) };
+        assert_eq!(rc, 0, "kill -{name}");
+        match ended_within(&mut child, Duration::from_secs(5)) {
+            Some(s) => assert_eq!(s.code(), Some(code), "SIG{name}, attempt {attempt}"),
+            None => {
+                let _ = child.stdin.as_mut().unwrap().write_all(b"\n");
+                let then = ended_within(&mut child, Duration::from_secs(5));
+                if then.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                hung.push(format!(
+                    "attempt {attempt}: SIG{name} not taken in 5 s; after one newline: {:?}",
+                    then.map(|s| s.code())
+                ));
+            }
+        }
+    }
+    assert!(
+        hung.is_empty(),
+        "#627: {} of {ATTEMPTS} signals waited at the prompt for input: {hung:#?}",
+        hung.len()
+    );
+}
+
 /// #596 C-1: `prepare_slice` sets the slice being fed to k+1 as soon as slice
 /// k's `cat` has returned, while tar may still be reading the last bytes of k.
 /// A signal then must not leave the last member of slice k on disk short.
