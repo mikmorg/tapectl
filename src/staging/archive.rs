@@ -2128,22 +2128,35 @@ mod parallel_tests {
         assert!(f.error.contains("past the bound"), "{f:?}");
     }
 
-    /// The late file, whole again, and set to shrink under tar once
-    /// `c-run.bin` has passed: the stream is refused after slices were
-    /// staged.
+    /// The late file, whole again, and set to shrink once `a0.txt`, the
+    /// first file, has passed: tar archives it short, and the reader
+    /// refuses the stream at its header ("the member holds 11 bytes; the
+    /// list says 50000"), after slices were staged.
+    ///
+    /// The shrink lands before tar has opened z-late.bin, always. The hook
+    /// runs on the reader's thread once a0.txt's row is out, about 5 KiB
+    /// into the stream; z-late.bin's header is at about 365 KiB. tar can be
+    /// ahead of the reader by no more than the reader's buffer
+    /// ([`crate::tar::stream::CHUNK`], 64 KiB: a header is read to its
+    /// exact length, data through `fill_buf`), the pipe (64 KiB: neither
+    /// tapectl nor tar resizes it) and tar's record (10 KiB): about 140 KiB,
+    /// so tar is still inside c-run.bin or before it. (Triggered at
+    /// c-run.bin, about 95 KiB before the late file, tar could have read
+    /// z-late.bin whole first, exited 0, and left the refusal to step 5's
+    /// recheck; or been inside it, and said "File shrank". Both happened.)
+    /// Not later than a0.txt either: the tests that hold a slice or the
+    /// member hasher need the refusal inside the eight slices in flight.
     fn shrink_late(src: &Path) {
         let late = src.join("z-late.bin");
         fs::write(&late, mixed_bytes(50_000, 11)).unwrap();
-        row_hook::on("c-run.bin", move || {
+        row_hook::on("a0.txt", move || {
             fs::write(&late, b"shorter now").unwrap();
         });
     }
 
     /// The stream refused after slices were staged: a late file shrunk
-    /// under tar. What tar says of it depends on how far tar had read the
-    /// file when it shrank, a race of tar's own, so the two runs' errors are
-    /// held to naming the file and refusing; the rest as every failure. When
-    /// tar had read it whole first, the refusal is step 5's recheck.
+    /// before tar reached it ([`shrink_late`]). The two runs' errors are
+    /// held to naming the file and refusing; the rest as every failure.
     #[test]
     fn a_stream_refused_after_slices_fails_the_stage_the_same_on_threads() {
         let (serial, parallel) = failing_stages("none", shrink_late);
@@ -2155,22 +2168,12 @@ mod parallel_tests {
             );
             assert!(!f.panicked, "{f:?}");
             assert_ne!(f.status.as_deref(), Some("staged"), "{f:?}");
-            // The same race, three ways (tar's report, `tar_report`):
-            // - "failed": the reader refused the stream first (tar's own
-            //   exit unread, or exit 2);
-            // - "files_changed": tar saw the shrink and exited 1;
-            // - "complete": tar had read z-late.bin whole before the hook
-            //   shrank it (it runs ahead of the reader by the pipe and its
-            //   own buffer, and the rest of the stream after c-run.bin is
-            //   about 95 KiB), exited 0, and the stream passed every check;
-            //   step 5's recheck (`recheck`, invariant 7: whatever tar
-            //   said) then finds the file's size and mtime changed and
-            //   refuses the stage. The report is tar's run, true as kept.
+            // tar refused the stream itself (exit 1), or the reader
+            // refused it first. Never "complete" (tar exited 0, and step
+            // 5's recheck refused): [`shrink_late`] shrinks z-late.bin
+            // before tar can have opened it, so tar never reads it whole.
             assert!(
-                matches!(
-                    f.tar_outcome.as_deref(),
-                    Some("failed" | "files_changed" | "complete")
-                ),
+                matches!(f.tar_outcome.as_deref(), Some("failed" | "files_changed")),
                 "{f:?}"
             );
             assert!(f.unrecorded.is_empty(), "{f:?}");
