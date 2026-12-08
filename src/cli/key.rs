@@ -1318,9 +1318,9 @@ mod tests {
             argv.extend_from_slice(extra);
             crate::cli::Cli::try_parse_from(argv)
         };
-        let err = parse(&["--age-dir", "./age", "--without-age"])
-            .err()
-            .expect("refused by clap");
+        let Err(err) = parse(&["--age-dir", "./age", "--without-age"]) else {
+            panic!("refused by clap");
+        };
         assert_eq!(
             err.kind(),
             clap::error::ErrorKind::ArgumentConflict,

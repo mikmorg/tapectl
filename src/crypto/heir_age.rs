@@ -124,6 +124,19 @@ pub fn sha256_of_file(path: &Path) -> std::io::Result<String> {
     Ok(hashing.finalize_hex())
 }
 
+/// Where `source` says the program `name` is: `command -v`'s answer for a
+/// PATH, `DIR/name` when it is a file for `--age-dir`.
+fn locate(source: AgeSource, name: &str) -> Option<PathBuf> {
+    match source {
+        AgeSource::Without => None,
+        AgeSource::Path(path) => find_on_path(name, path),
+        AgeSource::Dir(dir) => {
+            let p = dir.join(name);
+            fs::metadata(&p).is_ok_and(|m| m.is_file()).then_some(p)
+        }
+    }
+}
+
 /// What the check saw of one program.
 enum Looked {
     NotFound,
@@ -136,21 +149,12 @@ enum Looked {
 /// looked at (each path and its sha256, or "not found"), the pins, and the
 /// remedy. Writes nothing.
 pub fn check(source: AgeSource, pins: &AgePins) -> Result<Option<AgeFound>> {
-    let (find, where_): (Box<dyn Fn(&str) -> Option<PathBuf>>, String) = match source {
+    let where_ = match source {
         AgeSource::Without => return Ok(None),
-        AgeSource::Path(path) => (
-            Box::new(move |name| find_on_path(name, path)),
-            "on PATH".to_string(),
-        ),
-        AgeSource::Dir(dir) => (
-            Box::new(move |name| {
-                let p = dir.join(name);
-                fs::metadata(&p).is_ok_and(|m| m.is_file()).then_some(p)
-            }),
-            format!("in --age-dir {}", dir.display()),
-        ),
+        AgeSource::Path(_) => "on PATH".to_string(),
+        AgeSource::Dir(dir) => format!("in --age-dir {}", dir.display()),
     };
-    let look = |name: &str| match find(name) {
+    let look = |name: &str| match locate(source, name) {
         None => Looked::NotFound,
         Some(p) => match sha256_of_file(&p) {
             Ok(sha) => Looked::Hashed(p, sha),
