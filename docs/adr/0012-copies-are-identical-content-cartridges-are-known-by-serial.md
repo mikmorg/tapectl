@@ -4779,3 +4779,44 @@ second step).
        is 2.2.0, a fresh start with a post-quantum escrow (item 336).
      - `scripts/upgrade-mhvtl.sh` is not part of 2.2.0's chain, as for 2.0.0 (item 244). It
        returns from 2.2.1, upgrading from `v2.2.0`.
+
+338. **2.2.0's chain is green, the fence's pins were inside item 336, and 2.2.0 is merged and
+     tagged.** (2026-12-08.)
+     - **The chain.** It ran whole on `be6ebfd4`, and every leg but one passed
+       (`docs/runs/2026-12-08-2.2.0-chain-be6ebfd4.md`). The red leg was fr414's rehearsal,
+       a fault in `scripts/first-run.sh`.
+       - **The fault.** Step 12 put the floor tar's directory first on PATH. With
+         `/usr/bin/tar` that brought Ubuntu's age 1.2.1 ahead of the 1.3.2 step 2 checked,
+         and the tape's own RESTORE.sh refused it by name.
+       - **The fix,** `5f34d10e`, runs the rehearsal's `tar`, `age` and `age-keygen` through
+         links to the ones checked.
+       - **What ran again on it:** every test binary that runs or reads `first-run.sh`, and
+         fr414 (35 of 35).
+     - **Item 336's real-age proofs hold.**
+       - **In the Ubuntu 26.04 container,** `recorded_tape_2_2_0` ran with the pinned age
+         v1.3.2 and `TAPECTL_REQUIRE_HEIR_TOOLS=1`. The real `age -d` opened the recorded
+         2.2.0 tape's envelopes and a slice.
+       - **In the gate** (85 of 85), the heir legs ran the real age v1.3.2.
+     - **The fence's pins were inside item 336** (the CTO: "Authorized, tag"). Item 336
+       listed File 1, RECOVERY.md and RESTORE.sh's sha256. The fence it ruled, `requires` in
+       File 0, also moved these, each in a commit of its own:
+       - `FILE_0`;
+       - `SEAL_MARKER_FULL` and `SEAL_MARKER_SHORT`;
+       - `span_proofs.rs`'s `CAP94`, by 16,384 bytes, because RECOVERY.md grew.
+     - **The coordinator's step-level rulings inside item 336 stand**, as built. The CTO
+       changed none of them:
+       - **A file is sealed to at most 41 recipients.** Its age header is bounded at 64 KiB
+         (`MAX_AGE_HEADER_BYTES`), what `catalog rebuild` reads to attest a slice. A write
+         over that is refused before anything is read, naming `key rotate`.
+       - **The Heir Kit carries only the pinned age v1.3.2,** by sha256. `setup` and
+         `first-run.sh` step 2 accept any 1.3 or later, so a different 1.3.x stops at the
+         kit, with the remedy named (`--age-dir`, `--without-age`).
+       - **`setup`'s age check is a line in its root block, not a stop,** as for its other
+         tools.
+       - **The kit's cover sheet prints the secret and the public key at 64 characters a
+         line.**
+     - **Each key is named once** in every recipient list (`distinct_recipients`). An
+       operator-owned unit, `setup`'s default, had listed the operator's keys twice.
+     - **2.2.0 is merged and tagged.** PR #630 carries it. Once its CI passes, the
+       coordinator fast-forwards `master` and tags `v2.2.0` on that commit. home2's first
+       install is 2.2.0, a fresh start (`docs/handoff.md`), then the drill (#548).
