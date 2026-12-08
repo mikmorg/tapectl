@@ -251,7 +251,7 @@ const RESTORE_TOOLS: &[RestoreTool] = &[
     RestoreTool {
         name: "age",
         modes: DECRYPTING,
-        role: "decryption (age-encryption.org; package age on Debian 11 and later and on Ubuntu 22.04 and later, none on Debian 10, where a release from github.com/FiloSottile/age/releases does). The encrypted files are in the age v1 format, which is stable and which the `age` program and `rage` both read; any age from 1.0.0-rc.1 (March 2021) on opens them, the oldest tried. RESTORE.sh runs a program named `age`, so with only `rage` link it under that name",
+        role: "decryption (age-encryption.org). Every encrypted file on this tape is sealed to post-quantum keys (age's mlkem768x25519 recipients), which only age 1.3.0 or later reads: the age that Debian 13 and Ubuntu 26.04 install (1.2.1), every older age, and `rage` 0.11 cannot. The Heir Kit carries one that can, its `age` and `age-keygen` beside its RESTORE.sh; otherwise take a release of 1.3.0 or later from github.com/FiloSottile/age/releases, whose Linux build needs no installation. `age --version` says which you have, and RESTORE.sh checks it before it decrypts anything",
     },
     RestoreTool {
         name: "sha256sum",
@@ -739,8 +739,9 @@ Unit, envelope, index, cover sheet: "Words this guide uses" says what each is.
 
 1. Check your key: "Which file is your key". A tenant's key opens that
    tenant's units only; the operator key and the escrow key open every
-   tenant's. With `age` installed (step 2), check it against the record you
-   hold of its public half (`age-keygen -y`); with only a key file, the
+   tenant's. With `age` 1.3 or later installed (step 2), check it against
+   the record you hold of its public half (`age-keygen -y`); with only a
+   key file, the
    check is that it opens an envelope (`--find-envelope`, step 5).
    `--find-envelope` also tells which kind of key you hold: "Which kind of
    key you hold", in that section.
@@ -925,18 +926,25 @@ escrow key (a tenant's key has no route around it).
 
 ## Which file is your key
 
-An age identity file is a text file with a line `AGE-SECRET-KEY-1...`
-(74 characters, in capitals; a file made by `age-keygen` also carries
-`#` comment lines, which do no harm). That line is the SECRET half, and the
-only thing that decrypts. A line `age1...` is the PUBLIC half (a recipient): it names who a
-file was encrypted for and decrypts nothing, so a file holding only that is
-not a key. After `AGE-SECRET-KEY-1` the letters B, I, O and the digit 1
-never occur, so a doubtful character on paper is one of the others. If
-you copied a secret by hand, check the copy: type the line
-alone into a file and run `age-keygen -y YOUR_KEY.age.key`; it prints the
-public `age1...` that goes with that one key, which must equal the one in
-the record you have for THAT key (the cover sheet's `age1...` is the escrow
-key's alone). A character miscopied is refused with "invalid checksum".
+An age identity file is a text file with a line
+`AGE-SECRET-KEY-PQ-1...` (77 characters, in capitals; a file made by
+`age-keygen` also carries `#` comment lines, which do no harm). That line
+is the SECRET half, and the only thing that decrypts. A line `age1pq1...`
+(1,959 characters) is the PUBLIC half (a recipient): it names who a file
+was encrypted for and decrypts nothing, so a file holding only that is not
+a key. After `AGE-SECRET-KEY-PQ-1` the letters B, I, O and the digit 1
+never occur, so a doubtful character on paper is one of the others. A
+line `AGE-SECRET-KEY-1...` (74 characters, no `PQ`) is an older kind of
+key, and opens nothing on this tape: every file on it is sealed to
+post-quantum keys alone. If you copied a secret by hand, check the copy:
+type the line alone into a file named escrow.key and run, with age 1.3 or
+later (an older `age-keygen` cannot read this kind of secret),
+`age-keygen -y escrow.key > escrow.pub` and then `sha256sum escrow.pub`.
+The first writes the public half that goes with that one key to
+escrow.pub; the second prints its sha256, 64 hexadecimal digits, which
+must equal the fingerprint in the record you have for THAT key (the cover
+sheet's FINGERPRINT is the escrow key's alone). A character miscopied is
+refused with "invalid checksum".
 
 If the key file was itself encrypted with a passphrase (it starts with
 `age-encryption.org/v1`, or `-----BEGIN AGE ENCRYPTED FILE-----`), age
@@ -952,7 +960,10 @@ file when you are done.
 A key opens a tape only if the tape was written for it. If the escrow key
 opens nothing (RESTORE.sh ends "no envelope on this tape ... opens with the
 key given"; `age` itself says "no identity matched any of the recipients"
-(`rage`: "No matching keys found") for every envelope), check it first as above; then try the operator key and every
+for every envelope), check `age --version` first: an age older than 1.3
+says that of every file on this tape, whatever the key (RESTORE.sh refuses
+such an age by name). Then check the key as above; then try the operator
+key and every
 tenant key you hold, one after another or together (`--key` may be
 repeated); then ask whether this tape was written by another installation,
 whose escrow is a different key. The keys that opened an envelope are
@@ -985,17 +996,19 @@ a tape says nothing there about its kind.
 write without an escrow recipient, so the ESCROW key opens every tape its
 own installation wrote, old and new. (An operator or a tenant key does not
 promise that: after a key rotation an older tape needs the older key, so try
-every key you hold.) For an escrow key, run `age-keygen -y YOUR_KEY.age.key`
-and compare with the `age1...` on the cover sheet or in your record:
+every key you hold.) For an escrow key in a file named escrow.key, run,
+with age 1.3 or later, `age-keygen -y escrow.key > escrow.pub` and then
+`sha256sum escrow.pub`, and compare the 64 digits with the FINGERPRINT on
+the cover sheet or in your record:
 
-- It prints an error: the file is not a key, and nothing about any tape is
-  learned from it. Type it again from the paper ("invalid checksum" is a
-  miscopied character).
-- It prints a different `age1...` from the sheet's: this file is not the
+- `age-keygen` prints an error: the file is not a key, and nothing about
+  any tape is learned from it. Type it again from the paper ("invalid
+  checksum" is a miscopied character).
+- The digits are not the sheet's FINGERPRINT: this file is not the
   escrow key the sheet names. It may be the operator's or a tenant's key,
   or a good key of another installation; trying it on the tapes (the
   paragraphs above) is the only way to tell.
-- It prints the same `age1...`: the file is the right key. A tape it opens
+- The digits are the sheet's FINGERPRINT: the file is the right key. A tape it opens
   nothing on, when it opens others, was written by another installation
   (its envelope is not damaged: a damaged one is reported as DAMAGED, and
   its backup copy is read). It needs that installation's own keys. If the
@@ -1063,20 +1076,23 @@ box has its own: File 0 of that tape gives it (`total_files`, and
   (util-linux), `lsmod` and `modprobe` (kmod), `sudo` (sudo) and `usermod`
   (passwd) (to find the drive, load its driver and get permission to use
   it: "Loading the tape, and a drive that does not show up"), and
-  `age-keygen`, which comes with `age` ("Which file is your key"). Each is
+  `age-keygen`, which comes with `age` and must be 1.3 or later as it is
+  ("Which file is your key"). Each is
   named where this guide uses it.
 - `sqlite3` (package sqlite3) — optional, only to read the Heir Kit's
   `catalog.db.age` ("The Heir Kit's catalogue"); no restore needs it.
 
-On Debian 11 or later and Ubuntu 22.04 or later every one of these is a
-package of the same name or one named above (`apt` installs them): mt-st,
-coreutils, tar, age, gzip, xz-utils, zstd, sqlite3, lsscsi, pciutils, kmod
-and, for tapectl itself, sg3-utils ("tapectl itself", for the operator or
-escrow key). Debian 10 has every one of those packages but `age`: install
-the others the same way and take age from a release
+On Debian 10 or later and Ubuntu 22.04 or later every one of these but
+`age` is a package of the same name or one named above (`apt` installs
+them): mt-st, coreutils, tar, gzip, xz-utils, zstd, sqlite3, lsscsi,
+pciutils, kmod and, for tapectl itself, sg3-utils ("tapectl itself", for
+the operator or escrow key). Their `age` package cannot read this tape:
+Debian 13's and Ubuntu 26.04's is 1.2.1, the others' older, and Debian 10
+has none. Take age 1.3 or later from the Heir Kit (its `age` and
+`age-keygen`, beside its RESTORE.sh) or from a release
 (github.com/FiloSottile/age/releases has a Linux build that needs no
-installation). Package names are Debian's and Ubuntu's; other systems name
-the same programs their own way.
+installation), and put its directory first on PATH. Package names are
+Debian's and Ubuntu's; other systems name the same programs their own way.
 
 RESTORE.sh checks for the tools each mode runs, before it reads the tape,
 and names any that is missing: `--info` and `--verify` need only {read_only}.
@@ -1950,11 +1966,13 @@ installs it), a network connection to download its libraries, and `mt-st`
 and `sg3-utils` installed ("Tools Required"); the repository's own
 documentation (`docs/keys-and-recovery.md`, runbook C) gives the commands.
 
-The route with the operator or escrow key, in order. ESCROW_PUBLIC is the
-`age1...` line of the cover sheet, the ESCROW key's public half
-(`age-keygen -y` of the ESCROW secret prints it, and of any other key prints
-a different one, which `init` would register as the escrow identity, so use
-it only on the escrow secret). OPERATOR_NAME is the operator's name where you
+The route with the operator or escrow key, in order. ESCROW_PUBLIC is a
+file that holds the ESCROW key's public half: with the ESCROW secret in
+escrow.key, `age-keygen -y escrow.key > escrow.pub` writes it, and
+`sha256sum escrow.pub` must print the cover sheet's FINGERPRINT; give
+escrow.pub as ESCROW_PUBLIC. Of any other key `age-keygen -y` writes a
+different one, which `init` would register as the escrow identity, so use
+it only on the escrow secret. OPERATOR_NAME is the operator's name where you
 know it (the Heir Kit's catalogue has it); otherwise give any name, your
 own say, because the rebuild takes the tenants' names from the tape. Use
 your own device ("Which device?"):
@@ -2366,8 +2384,8 @@ the tape was written, and the operator and escrow keys open every one.
        head -c $((size - tail_len + keep)) candidate.raw > candidate.stripped
 
 3. Try `age -d -i YOUR_KEY.age.key candidate.stripped > candidate.dec`.
-   "no identity matched" (`rage`: "No matching keys found") means the file is
-   not sealed to your key: try the next one. Any other error: real ciphertext can end in a zero byte, so
+   "no identity matched" means the file is not sealed to your key (or
+   your age is older than 1.3: `age --version`): try the next one. Any other error: real ciphertext can end in a zero byte, so
    re-append a single zero byte and retry, up to four times:
    `printf '\0' >> candidate.stripped`, then the `age -d` line again. The
    retries add up, they do not start over: after the first failure one zero
@@ -5092,9 +5110,11 @@ verify any entry by hashing the file it describes.
         let g = guide17();
         let f = flat_text(guide_section(&g, "Which file is your key"));
         for needle in [
-            "A line `age1...` is the PUBLIC half (a recipient)",
+            "A line `age1pq1...` (1,959 characters) is the PUBLIC half (a recipient)",
             "decrypts nothing, so a file holding only that is not a key",
-            "`age-keygen -y YOUR_KEY.age.key`",
+            "`AGE-SECRET-KEY-PQ-1...` (77 characters, in capitals",
+            "A line `AGE-SECRET-KEY-1...` (74 characters, no `PQ`) is an older kind of key, and opens nothing on this tape",
+            "`age-keygen -y escrow.key > escrow.pub` and then `sha256sum escrow.pub`",
             "age asks for the passphrase every time it opens the file",
             "`age -d -o YOUR_KEY.decrypted.age.key PROTECTED_FILE`",
             "If the escrow key opens nothing",
@@ -5653,10 +5673,10 @@ verify any entry by hashing the file it describes.
         for needle in [
             "**A bad key file, or a tape of another installation?** tapectl refuses to write without an escrow recipient, so the ESCROW key opens every tape its own installation wrote, old and new",
             "(An operator or a tenant key does not promise that: after a key rotation an older tape needs the older key, so try every key you hold.)",
-            "run `age-keygen -y YOUR_KEY.age.key` and compare with the `age1...` on the cover sheet or in your record",
-            "It prints an error: the file is not a key",
-            "It prints a different `age1...` from the sheet's: this file is not the escrow key the sheet names. It may be the operator's or a tenant's key, or a good key of another installation; trying it on the tapes (the paragraphs above) is the only way to tell",
-            "It prints the same `age1...`: the file is the right key. A tape it opens nothing on, when it opens others, was written by another installation",
+            "run, with age 1.3 or later, `age-keygen -y escrow.key > escrow.pub` and then `sha256sum escrow.pub`, and compare the 64 digits with the FINGERPRINT on the cover sheet or in your record",
+            "`age-keygen` prints an error: the file is not a key",
+            "The digits are not the sheet's FINGERPRINT: this file is not the escrow key the sheet names. It may be the operator's or a tenant's key, or a good key of another installation; trying it on the tapes (the paragraphs above) is the only way to tell",
+            "The digits are the sheet's FINGERPRINT: the file is the right key. A tape it opens nothing on, when it opens others, was written by another installation",
             "a damaged one is reported as DAMAGED, and its backup copy is read",
             "If the right key opens NO tape you hold, the cover sheet and these tapes did not come from the same archive",
             "a key file that opens an envelope on even one tape is a good file. One that opens nothing on any tape is a bad file or the wrong installation's, and nothing on the tapes says which",
@@ -5724,20 +5744,26 @@ verify any entry by hashing the file it describes.
         for needle in [
             "`mt` (mt-st package)",
             "`dd` — reading raw data from tape (coreutils)",
-            "`age` — decryption (age-encryption.org; package age on Debian 11 and later and on Ubuntu 22.04 and later, none on Debian 10, where a release from github.com/FiloSottile/age/releases does)",
-            "any age from 1.0.0-rc.1 (March 2021) on opens them, the oldest tried",
-            "`tar` — unpacking your decrypted envelope, and restoring a unit",
+            "`age` — decryption (age-encryption.org). Every encrypted file on this tape is sealed to post-quantum keys (age's mlkem768x25519 recipients), which only age 1.3.0 or later reads",
+            "the age that Debian 13 and Ubuntu 26.04 install (1.2.1), every older age, and `rage` 0.11 cannot",
+            "The Heir Kit carries one that can, its `age` and `age-keygen` beside its RESTORE.sh",
+            "github.com/FiloSottile/age/releases",
+"`tar` — unpacking your decrypted envelope, and restoring a unit",
             "`truncate` (coreutils) — only the manual steps use it",
             "`gzip`, `xz` (package xz-utils) or `zstd` — only for a unit that states `compression`",
             "Packages: bash; mawk or gawk (either is `awk`); coreutils; sed; grep",
             "`lsscsi` (package lsscsi), `lspci` (pciutils), `dmesg` (util-linux), `lsmod` and `modprobe` (kmod), `sudo` (sudo) and `usermod` (passwd)",
-            "Debian 10 has every one of those packages but `age`",
+            "Their `age` package cannot read this tape: Debian 13's and Ubuntu 26.04's is 1.2.1, the others' older, and Debian 10 has none",
+            "Take age 1.3 or later from the Heir Kit",
         ] {
             assert!(tools.contains(needle), "{needle:?}: {tools}");
         }
         // The packages, as one sentence in the order the section lists the tools.
-        let sentence = "mt-st, coreutils, tar, age, gzip, xz-utils, zstd, sqlite3, lsscsi, pciutils, kmod and, for tapectl itself, sg3-utils";
+        let sentence = "mt-st, coreutils, tar, gzip, xz-utils, zstd, sqlite3, lsscsi, pciutils, kmod and, for tapectl itself, sg3-utils";
         assert!(tools.contains(sentence), "{tools}");
+        for gone in ["1.0.0-rc.1", "link it under that name"] {
+            assert!(!tools.contains(gone), "item 336: {gone:?}: {tools}");
+        }
         for gone in ["dar", "gpg", "gnupg", "dar_version", "mkfifo", "tee"] {
             assert!(
                 !tools
@@ -5876,7 +5902,8 @@ verify any entry by hashing the file it describes.
             "needs the OPERATOR key or the ESCROW secret",
             "With a tenant's key it is refused",
             "A holder of only a tenant's key has RESTORE.sh, the manual steps and the one repair from another copy of the tape, and nothing else",
-            "`age-keygen -y` of the ESCROW secret prints it, and of any other key prints a different one",
+            "with the ESCROW secret in escrow.key, `age-keygen -y escrow.key > escrow.pub` writes it, and `sha256sum escrow.pub` must print the cover sheet's FINGERPRINT",
+            "Of any other key `age-keygen -y` writes a different one, which `init` would register as the escrow identity",
         ] {
             assert!(itself.contains(needle), "{needle:?}: {itself}");
         }
@@ -5918,9 +5945,14 @@ verify any entry by hashing the file it describes.
                 text.contains("no identity matched any of the recipients"),
                 "{what}"
             );
-            // rage, which both texts tell an heir to link as `age`, says it
-            // its own way (#596 heir-C3, the `age` crate's err-no-matching-keys).
-            assert!(text.contains("No matching keys found"), "{what}");
+            // rage's way of saying it (#596 heir-C3) is gone from File 1:
+            // rage 0.11 cannot read the post-quantum files of a 2.2.0 tape
+            // (ADR-0012 item 336), so File 1 no longer offers it as `age`.
+            assert_eq!(
+                text.contains("No matching keys found"),
+                what == "RECOVERY.md",
+                "{what}"
+            );
         }
         let flat = flat_text(&g);
         assert!(
@@ -6021,7 +6053,7 @@ verify any entry by hashing the file it describes.
             "\"The key opens the envelope at file N (tenant_envelope).\"",
             "The operator envelope is encrypted to the operator and escrow keys alone",
             "a key that opens a `tenant_envelope` and no `operator_envelope` is a tenant's",
-            "which must equal the one in the record you have for THAT key (the cover sheet's `age1...` is the escrow key's alone)",
+            "which must equal the fingerprint in the record you have for THAT key (the cover sheet's FINGERPRINT is the escrow key's alone)",
         ] {
             assert!(key.contains(needle), "{needle:?}: {key}");
         }
