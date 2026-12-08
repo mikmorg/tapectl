@@ -11,8 +11,8 @@
 //!
 //! | file | what it is |
 //! |---|---|
-//! | `COVER.txt` | The plain-text cover sheet. The artifact with the decades-scale claim: no browser, no tooling, readable with `cat`. Carries the escrow IDENTITY (the public half, in retypable Bech32) and a boxed hand-fill area for the escrow SECRET, which `tapectl init` printed once and nothing on this machine holds (ADR-0005, issue #341). The public half decrypts nothing; the sheet says so and tells the operator to write the secret in. It also names the drives that read the sealed volumes' media generations ([`Generation::can_read`], issue #448), lists the places the catalog shelves them beside a hand-fill "Tapes are at" box, and gives RESTORE.sh's tool list. |
-//! | `escrow-kit.html` | The same content, self-contained, with the identity as an inline SVG QR and print styling. Exists so the ceremony is one keystroke, because ADR-0005 requires repeating it after every write session and a ceremony with friction is one that gets skipped. |
+//! | `COVER.txt` | The plain-text cover sheet. The artifact with the decades-scale claim: no browser, no tooling, readable with `cat`. Carries the escrow IDENTITY (the public half: a post-quantum key of 1,959 characters printed whole, and its sha256 FINGERPRINT, which is what a person compares; ADR-0012 item 336) and a boxed hand-fill area for the escrow SECRET (77 characters, `AGE-SECRET-KEY-PQ-1` and 58 cells), which `tapectl init` printed once and nothing on this machine holds (ADR-0005, issue #341). The public half decrypts nothing; the sheet says so and tells the operator to write the secret in. It also names the drives that read the sealed volumes' media generations ([`Generation::can_read`], issue #448), lists the places the catalog shelves them beside a hand-fill "Tapes are at" box, and gives RESTORE.sh's tool list. |
+//! | `escrow-kit.html` | The same content, self-contained, with the identity as an inline SVG QR (the key's exact text, at least half a millimetre a module when printed) and print styling. Exists so the ceremony is one keystroke, because ADR-0005 requires repeating it after every write session and a ceremony with friction is one that gets skipped. |
 //! | `catalog.db.age` | The **full** `tapectl.db`, age-encrypted to the escrow recipient. |
 //! | `RESTORE.sh` | The heir's restore script exactly as this build writes it as File 2 of every tape ([`crate::volume::heir::RESTORE_SH`], never a second copy), mode 0755 (ADR-0012 item 317). It reads every Layout 3 tape written by its own release or an earlier one (`tests/recorded_tape.rs` holds that for an older tape), so when a tape's own File 2 does not read, the heir runs the kit's in its place. The cover sheet and the HTML page name it with its size and sha256. |
 //! | `tapectl-<version>` | A copy of the tapectl program that generated the kit (`std::env::current_exe`), mode 0755, so the heir's one tool for reading around a damaged slice does not depend on a repository still existing (ADR-0012 item 109, #485). The cover sheet and the HTML page name it with its size and sha256. |
@@ -868,8 +868,8 @@ fn generations_text(generations: &[GenerationFact]) -> String {
         return "\
    The catalog lists no sealed cartridge, so this sheet cannot say
    which drives read them. The cartridge's label names its
-   generation (LTO-6, LTO-7, ...): look up which drives read it in
-   the maker's compatibility table.
+   generation (LTO-6, LTO-7, ...): look up which drives read it
+   in the maker's compatibility table.
 "
         .to_string();
     }
@@ -1010,6 +1010,16 @@ Treat the tapes as the authoritative copy.
 /// hand-fill box for the secret, so the ceremony cannot skip the one thing
 /// that makes the kit worth anything. The box geometry is pinned by the
 /// `the_secret_box_has_exactly_one_cell_per_secret_character` test.
+///
+/// Item 336: the escrow is post-quantum. Its public key is 1,959 characters,
+/// which nobody retypes: it is printed whole ([`key_lines`]) with a short
+/// FINGERPRINT ([`fingerprint_lines`]) that `age-keygen -y escrow.key >
+/// escrow.pub` and `sha256sum escrow.pub` reproduce, and a rebuilt machine
+/// derives it from the secret. The secret is 77 characters: the box prints
+/// `AGE-SECRET-KEY-PQ-1` and has 58 cells, 20, 20 and 18, the rows aligned
+/// under the first cell; the box is the sheet's full 64 columns wide, as the
+/// longer prefix and 20 cells of two columns do not fit in the 62 the X25519
+/// box had.
 fn render_cover_text(f: &KitFacts) -> String {
     format!(
         "\
@@ -1020,11 +1030,11 @@ fn render_cover_text(f: &KitFacts) -> String {
 WHAT THIS IS
 ------------
 Somewhere with this sheet there are one or more magnetic tape
-cartridges (LTO). They hold a long-term backup of personal files:
-documents, photos, and similar. The tapes are encrypted. Opening
-them takes a SECRET that was shown exactly once, on the screen
-of the person who set this archive up, and was never stored on
-any computer. This sheet does three things:
+cartridges (LTO). They hold a long-term backup of personal
+files: documents, photos, and similar. The tapes are encrypted.
+Opening them takes a SECRET that was shown exactly once, on the
+screen of the person who set this archive up, and was never
+stored on any computer. This sheet does three things:
 
   1. It names WHICH secret is needed: the escrow identity
      printed below. That printed value opens nothing by itself.
@@ -1041,13 +1051,18 @@ THE ESCROW IDENTITY (public half -- says WHICH secret is needed)
 This is the PUBLIC half of the escrow key pair. It is safe to
 show to anyone and it cannot decrypt anything. It is printed so
 that a secret you find can be checked against it (see HOW TO
-CHECK THE PAIR) and so that a rebuilt machine can register the
-same identity (tapectl init --escrow-public-key).
+CHECK THE PAIR) and so that this paper says whom the tapes were
+encrypted for. It is a post-quantum age key of 1,959
+characters, printed whole on the lines below:
 
-    {key}
+{key_lines}
 
-It is case-insensitive and has a built-in checksum, so a
-mistyped character is rejected rather than silently accepted.
+    FINGERPRINT (its sha256, see HOW TO CHECK THE PAIR)
+{fingerprint}
+
+Nobody is expected to type it. A secret is checked against the
+fingerprint (HOW TO CHECK THE PAIR), and a rebuilt machine
+derives the key from the secret (step 5 of WHAT TO DO FIRST).
 (The HTML version of this sheet also carries it as a QR code.)
 
 THE ESCROW SECRET -- WRITE IT HERE
@@ -1055,19 +1070,19 @@ THE ESCROW SECRET -- WRITE IT HERE
 `tapectl init` showed the secret ONCE, when this archive was
 created. Whoever ran it copies it into this box by hand, in
 CAPITALS, one character per cell, and checks it character by
-character. It is 74 characters long and always begins
-AGE-SECRET-KEY-1 (already printed). After that prefix the
+character. It is 77 characters long and always begins
+AGE-SECRET-KEY-PQ-1 (already printed). After that prefix the
 letters B, I and O and the digit 1 never occur.
 
-  +------------------------------------------------------------+
-  |                                                            |
-  |  AGE-SECRET-KEY-1 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _  |
-  |                                                            |
-  |                   _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _  |
-  |                                                            |
-  |                   _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _      |
-  |                                                            |
-  +------------------------------------------------------------+
++--------------------------------------------------------------+
+|                                                              |
+|  AGE-SECRET-KEY-PQ-1 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ |
+|                                                              |
+|                      _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ |
+|                                                              |
+|                      _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _     |
+|                                                              |
++--------------------------------------------------------------+
 
   Written and checked by: ______________________  Date: ________
 
@@ -1077,15 +1092,22 @@ encrypted to it, and so is catalog.db.age in this envelope.
 {places}HOW TO CHECK THE PAIR
 ---------------------
 Type the secret, alone, on one line of a file (say escrow.key)
-and run:
+and run these two commands, with age 1.3 or newer (an older
+age-keygen cannot read this kind of secret; `age --version`
+says which you have):
 
-    age-keygen -y escrow.key
+    age-keygen -y escrow.key > escrow.pub
+    sha256sum escrow.pub
 
-It prints an age1... value. That value must be identical to the
-escrow identity printed above. If it is not, either a character
-was miscopied (a wrong one is refused with \"invalid checksum\")
-or this is the secret of a different archive. The same file is
-what every recovery tool takes as its key:
+The first writes the public key that belongs to the secret to
+escrow.pub, the line the identity above was printed from. The
+second prints 64 hexadecimal digits and the file's name: the
+digits must be the FINGERPRINT printed above, in the same order
+(the sheet groups them in fours). If they are not, either a
+character was miscopied (age-keygen refuses a wrong one with
+\"invalid checksum\") or this is the secret of a different
+archive. The same escrow.key is what every recovery tool takes
+as its key:
 
     ./RESTORE.sh --list --key escrow.key
     ./RESTORE.sh --restore --key escrow.key --all --to ./out
@@ -1093,8 +1115,9 @@ what every recovery tool takes as its key:
     tapectl catalog rebuild --from-volume --device /dev/nst0 \\
         --key escrow.key
 
-(/dev/nst0 is only an example: list the drives on the machine you
-are using with `ls -l /dev/tape/by-id/` and use yours everywhere.)
+(/dev/nst0 is only an example: list the drives on the machine
+you are using with `ls -l /dev/tape/by-id/` and use yours
+everywhere.)
 
 One key can open only PART of a tape: a tenant's key opens that
 tenant's envelope alone. The escrow key opens every envelope, so
@@ -1188,16 +1211,15 @@ WHAT TO DO FIRST
    names any that is missing. It needs:
      mt     package mt-st (it can set the tape's block size)
      dd, head, tail, tar, sha256sum
-            standard on Linux (coreutils, tar). Any tar reads the
-            tape; it need not be GNU tar.
-     age    age-encryption.org. The files are in the stable age v1
-            format, which the `age` program and `rage` both read.
-            RESTORE.sh runs a program named `age`: if you have
-            only rage, link it under that name.
+            standard on Linux (coreutils, tar). Any tar reads
+            the tape; it need not be GNU tar.
+     age    age-encryption.org, version 1.3 or newer. The files
+            are in the age v1 format, encrypted to post-quantum
+            keys, which an older age cannot read.
      gzip, xz, zstd
-            only for a unit that was stored compressed (its guide
-            and RECOVERY.md say which one): the one it names,
-            packages gzip, xz-utils and zstd.
+            only for a unit that was stored compressed (its
+            guide and RECOVERY.md say which one): the one it
+            names, packages gzip, xz-utils and zstd.
 
    If every read of a tape fails with an I/O error, and tapectl
    crashed or was killed on that machine just before, switch the
@@ -1218,11 +1240,14 @@ WHAT TO DO FIRST
    this archive's escrow identity. Every command but `init`
    stops without one, and a plain `tapectl init` would make a
    NEW escrow identity that no tape knows, with a new secret:
-   never run it here without --escrow-public-key.
+   never run it here without --escrow-public-key. Derive the
+   identity from the secret (escrow.key, as in HOW TO CHECK THE
+   PAIR) and give init that file:
 
        export TAPECTL_HOME=/recovery/home
-       tapectl init --operator ANY_NAME --escrow-public-key \\
-           {key}
+       age-keygen -y escrow.key > escrow.pub
+       tapectl init --operator ANY_NAME \\
+           --escrow-public-key escrow.pub
 
    Then these two commands need no key and no catalog that knows
    the tape. The first prints File 0 of the loaded tape, the
@@ -1260,7 +1285,8 @@ GENERATED
 
 ================================================================
 ",
-        key = f.escrow_public_key,
+        key_lines = key_lines(f.escrow_public_key),
+        fingerprint = fingerprint_lines(f.escrow_public_key),
         bytes = f.catalog_bytes,
         sealed = f.sealed_volumes,
         warehouse = warehouse_section(f.warehouse_deposits),
@@ -1270,6 +1296,45 @@ GENERATED
         program_entry = program_entry(f.program.as_ref(), f.static_binary.as_ref()),
         program_hint = program_hint(f.program.as_ref(), f.static_binary.as_ref()),
     )
+}
+
+/// The characters of one line of the escrow public key on the sheet: with
+/// its indent of four, the sheet's 64 columns. A post-quantum key is 1,959
+/// characters (3 × 653), so no width that fits gives equal lines: every line
+/// is this wide but the last.
+const KEY_LINE_WIDTH: usize = 60;
+
+/// The escrow public key printed whole (item 336): [`KEY_LINE_WIDTH`]
+/// characters a line, indented four, nothing added or left out.
+fn key_lines(key: &str) -> String {
+    key.as_bytes()
+        .chunks(KEY_LINE_WIDTH)
+        .map(|c| format!("    {}", String::from_utf8_lossy(c)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The escrow identity's FINGERPRINT (item 336): the sha256 of the line
+/// `age-keygen -y` writes for it, the key and one newline (1,960 bytes,
+/// measured with age 1.3.2), in lowercase hex as `sha256sum escrow.pub`
+/// prints it, as two lines of eight groups of four digits, indented eight.
+/// Each line is one half of what `sha256sum` prints.
+fn fingerprint_lines(key: &str) -> String {
+    let line = format!("{key}\n");
+    let mut hashing = crate::util::HashingReader::new(line.as_bytes());
+    std::io::copy(&mut hashing, &mut std::io::sink()).expect("reading a string cannot fail");
+    let hex = hashing.finalize_hex();
+    hex.as_bytes()
+        .chunks(32)
+        .map(|half| {
+            let groups: Vec<&str> = half
+                .chunks(4)
+                .map(|g| std::str::from_utf8(g).expect("hex is ASCII"))
+                .collect();
+            format!("        {}", groups.join(" "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The list entry for the RESTORE.sh in the kit's folder (item 317), with the
@@ -1426,11 +1491,20 @@ fn program_hint(p: Option<&ProgramFact>, s: Option<&StaticFact>) -> String {
 /// is one inline `<style>`. A page that fetched anything would be a page that
 /// renders blank in the situation it exists for.
 ///
-/// The QR and the boxed `age1…` at the top are the escrow IDENTITY (public
+/// The QR and the boxed `age1pq1…` at the top are the escrow IDENTITY (public
 /// half) and are captioned as such — a black box around a Bech32 string is
 /// exactly what an heir would otherwise take for "the key" (issue #341). The
 /// hand-fill box for the secret is the one inside the `<pre>` text, so there
 /// is a single place to write it on either rendering.
+///
+/// The QR (item 336) carries the 1,959-character key as its exact, lowercase
+/// text, in byte mode: Go age refuses the upper-cased `AGE1PQ1…` that the
+/// smaller alphanumeric mode would carry ("unknown recipient type"), so that
+/// would scan to a key nothing takes. That is QR version 37 at the crate's
+/// default error correction (M; measured over 40 keys, every one 37), 165
+/// modules and 8 of quiet zone; printed 110 mm wide, a module is 110 / 173 =
+/// 0.64 mm (0.59 mm even at version 40), and 110 mm fits an A4 or Letter
+/// page.
 fn render_cover_html(f: &KitFacts) -> Result<String> {
     let qr = qr_svg(f.escrow_public_key)?;
     let text = render_cover_text(f);
@@ -1445,7 +1519,7 @@ fn render_cover_html(f: &KitFacts) -> Result<String> {
   body {{ font-family: Georgia, 'Times New Roman', serif; margin: 2rem auto;
           max-width: 46rem; line-height: 1.45; }}
   .qr {{ text-align: center; margin: 1.5rem 0; }}
-  .qr svg {{ width: 240px; height: 240px; }}
+  .qr svg {{ width: 110mm; height: 110mm; }}
   .label {{ text-align: center; font-weight: bold; letter-spacing: .04em;
             margin: .5rem 0 .25rem; }}
   .caption {{ text-align: center; font-size: .9rem; margin: 0 0 .5rem; }}
@@ -1500,11 +1574,19 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// The escrow key the sheet-rendering tests print: an X25519 key, as the
-    /// kit's text (a later step of item 336) is still laid out for one. The
-    /// kit `generate` builds, which seals `catalog.db.age`, takes a
-    /// post-quantum escrow ([`conn_with_escrow`]): an X25519 one is refused.
-    const ESCROW: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+    /// The escrow key the sheet-rendering tests print: a real post-quantum
+    /// public key (`age1pq1…`, 1,959 characters), made once per test binary
+    /// by the generator `key generate --escrow` and `init` use. The kit is
+    /// laid out for this kind of key alone (ADR-0012 item 336).
+    fn escrow() -> &'static str {
+        static KEY: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| crate::crypto::keys::generate_keypair().public_key);
+        KEY.as_str()
+    }
+
+    /// An X25519 escrow public key, as a 2.0 or 2.1 home holds: the kit
+    /// refuses it (item 337).
+    const X25519_ESCROW: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
 
     fn conn_with_escrow() -> Connection {
         // Built through the real helpers, not hand-rolled SQL: the escrow key
@@ -1523,7 +1605,15 @@ mod tests {
     fn an_x25519_escrow_is_refused_before_the_kit_writes_anything() {
         let conn = crate::db::open_memory().unwrap();
         let op_id = queries::insert_tenant(&conn, "op", None, true).unwrap();
-        queries::insert_escrow_key(&conn, op_id, "op-escrow", ESCROW, ESCROW, None).unwrap();
+        queries::insert_escrow_key(
+            &conn,
+            op_id,
+            "op-escrow",
+            X25519_ESCROW,
+            X25519_ESCROW,
+            None,
+        )
+        .unwrap();
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("kit");
         let program = fake_program();
@@ -2224,7 +2314,7 @@ mod tests {
     #[test]
     fn the_cover_sheet_carries_the_identity_the_secret_box_and_the_custody_rules() {
         let f = KitFacts {
-            escrow_public_key: ESCROW,
+            escrow_public_key: escrow(),
             sealed_volumes: 3,
             catalog_bytes: 4096,
             warehouse_deposits: 0,
@@ -2235,16 +2325,19 @@ mod tests {
             static_binary: None,
         };
         let txt = render_cover_text(&f);
-        assert!(
-            txt.contains(ESCROW),
-            "the escrow public key must be on the sheet — it is how a found secret is checked"
+        assert_eq!(
+            printed_key(&txt).0,
+            escrow(),
+            "the escrow public key must be on the sheet, whole — it is how a found secret is checked"
         );
         for required in [
             "ESCROW IDENTITY",
             "public half",
             "WRITE IT HERE",
-            "AGE-SECRET-KEY-1",
-            "age-keygen -y",
+            "AGE-SECRET-KEY-PQ-1",
+            "age-keygen -y escrow.key > escrow.pub",
+            "sha256sum escrow.pub",
+            "FINGERPRINT",
             "tamper-evident",
             "TWO copies",
             "RESTORE.sh",
@@ -2265,7 +2358,7 @@ mod tests {
     #[test]
     fn the_cover_sheet_never_calls_the_public_key_the_key_that_decrypts() {
         let f = KitFacts {
-            escrow_public_key: ESCROW,
+            escrow_public_key: escrow(),
             sealed_volumes: 3,
             catalog_bytes: 4096,
             warehouse_deposits: 0,
@@ -2293,18 +2386,34 @@ mod tests {
         );
     }
 
-    /// The hand-fill box must hold exactly one age X25519 secret: 74
-    /// characters, of which the 16-character prefix `AGE-SECRET-KEY-1` is
-    /// pre-printed, leaving 58 cells to write. Measured, not assumed: on this
-    /// machine `age-keygen` produces a 74-character secret and refuses a
-    /// lowercased or one-character-altered copy (invalid checksum). A box with
-    /// the wrong cell count would have the writer run out of room or leave a
-    /// gap, and either invites the transcription error the checksum then
-    /// catches only at recovery time.
+    /// The hand-fill box must hold exactly one age post-quantum secret
+    /// (ADR-0012 item 336): 77 characters, of which the 19-character prefix
+    /// `AGE-SECRET-KEY-PQ-1` (the Bech32 part before the data, up to its last
+    /// `1`) is pre-printed, leaving 58 cells to write. Measured, not assumed:
+    /// the numbers are read off a secret the generator `init` uses makes,
+    /// and pinned (age-keygen 1.3.2 `-pq` makes the same 77; it refuses a
+    /// one-character-altered copy with "invalid checksum" and a lowercased one
+    /// as "unknown identity type"). A box with the wrong cell count would have
+    /// the writer run out of room or leave a gap, and either invites the
+    /// transcription error the checksum then catches only at recovery time.
+    /// The secret itself is never printed by this test.
     #[test]
     fn the_secret_box_has_exactly_one_cell_per_secret_character() {
+        let secret = crate::crypto::keys::generate_keypair().secret_key;
+        let prefix_len = secret.rfind('1').expect("a Bech32 separator") + 1;
+        let prefix = &secret[..prefix_len];
+        assert_eq!(
+            prefix, "AGE-SECRET-KEY-PQ-1",
+            "the prefix of a post-quantum secret"
+        );
+        assert_eq!(
+            (secret.len(), prefix_len, secret.len() - prefix_len),
+            (77, 19, 58),
+            "a post-quantum secret is 77 characters: a 19-character prefix and 58 to write"
+        );
+
         let f = KitFacts {
-            escrow_public_key: ESCROW,
+            escrow_public_key: escrow(),
             sealed_volumes: 0,
             catalog_bytes: 1,
             warehouse_deposits: 0,
@@ -2337,18 +2446,177 @@ mod tests {
             1,
             "every box line must be the same width or the border is ragged: {box_lines:#?}"
         );
+        assert!(
+            widths.iter().all(|w| *w <= 64),
+            "the box must fit the sheet's 64 columns: {box_lines:#?}"
+        );
         let cells = box_lines
             .iter()
             .map(|l| l.matches('_').count())
             .sum::<usize>();
         assert_eq!(
             cells,
-            74 - "AGE-SECRET-KEY-1".len(),
+            secret.len() - prefix_len,
             "the box must have one cell per secret character after the printed prefix"
         );
         assert!(
-            box_lines.iter().any(|l| l.contains("AGE-SECRET-KEY-1")),
+            box_lines.iter().any(|l| l.contains(prefix)),
             "the prefix must be pre-printed inside the box"
+        );
+        let section = &txt[start..end];
+        assert!(
+            !section.replace(prefix, "").contains("AGE-SECRET-KEY-1"),
+            "the X25519 prefix is not the secret this kit needs"
+        );
+        let prose = flat(section);
+        assert!(
+            prose.contains("It is 77 characters long and always begins AGE-SECRET-KEY-PQ-1"),
+            "{prose}"
+        );
+        // The note's letters are the ones Bech32's alphabet leaves out, and
+        // the real secret's data part has none of them.
+        assert!(
+            prose.contains("the letters B, I and O and the digit 1 never occur"),
+            "{prose}"
+        );
+        assert!(
+            !secret[prefix_len..].contains(['B', 'I', 'O', '1']),
+            "a post-quantum secret's data part holds B, I, O or 1 after all"
+        );
+    }
+
+    /// The printed escrow public key, reassembled from the sheet: the run of
+    /// lines under the identity heading that starts `    age1pq1` and holds
+    /// nothing but Bech32 characters, and those lines.
+    fn printed_key(txt: &str) -> (String, Vec<&str>) {
+        let from = txt
+            .find("THE ESCROW IDENTITY")
+            .expect("the identity section");
+        let lines: Vec<&str> = txt[from..]
+            .lines()
+            .skip_while(|l| !l.starts_with("    age1pq1"))
+            .take_while(|l| {
+                l.starts_with("    ")
+                    && l.len() > 4
+                    && l[4..]
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            })
+            .collect();
+        (lines.iter().map(|l| &l[4..]).collect(), lines)
+    }
+
+    /// Item 336: a post-quantum public key is 1,959 characters, which no line
+    /// of the sheet holds. It is printed whole, wrapped on lines of one width
+    /// (1,959 is 3 × 653, so no width that fits gives equal lines: the last
+    /// is shorter), and reassembles to the key.
+    #[test]
+    fn the_sheet_prints_the_whole_public_key_on_lines_of_one_width() {
+        let txt = render_cover_text(&facts_for(&[], &[]));
+        assert_eq!(escrow().len(), 1959, "a post-quantum public key's length");
+        let (key, lines) = printed_key(&txt);
+        assert_eq!(key, escrow(), "the key reassembled from the sheet");
+        let (last, full) = lines.split_last().expect("at least one line");
+        let widths: std::collections::BTreeSet<usize> = full.iter().map(|l| l.len()).collect();
+        assert_eq!(
+            widths.len(),
+            1,
+            "the key's lines are not one width: {lines:#?}"
+        );
+        let width = *widths.iter().next().unwrap();
+        assert!(width <= 64, "a key line is wider than the sheet: {width}");
+        assert!(
+            last.len() <= width,
+            "the last line is the longest: {lines:#?}"
+        );
+    }
+
+    /// Every line of the sheet fits its 64 columns, the key's included.
+    #[test]
+    fn every_line_of_the_cover_sheet_fits_its_64_columns() {
+        let txt = render_cover_text(&facts_for(&[], &[]));
+        let wide: Vec<(usize, usize, String)> = txt
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.chars().count() > 64)
+            .map(|(n, l)| (n + 1, l.chars().count(), l.chars().take(80).collect()))
+            .collect();
+        assert!(
+            wide.is_empty(),
+            "lines wider than 64 columns (line, width, text): {wide:#?}"
+        );
+    }
+
+    /// Item 336: the 1,959-character key is checked by its FINGERPRINT, the
+    /// sha256 of the line `age-keygen -y` writes (the key and its newline:
+    /// 1,960 bytes, measured with age 1.3.2), printed as the sheet's command
+    /// `sha256sum escrow.pub` prints it, in groups of four. Computed here
+    /// apart from the sheet's own code.
+    #[test]
+    fn the_fingerprint_is_what_the_printed_check_command_prints() {
+        use sha2::Digest;
+        let txt = render_cover_text(&facts_for(&[], &[]));
+        let want: String = sha2::Sha256::digest(format!("{}\n", escrow()).as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let at = txt
+            .find("FINGERPRINT")
+            .expect("the sheet prints a fingerprint");
+        let groups: Vec<&str> = txt[at..]
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.trim().is_empty())
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert!(
+            groups.iter().all(|g| g.len() == 4),
+            "the fingerprint is printed in groups of four: {groups:?}"
+        );
+        assert_eq!(groups.concat(), want, "the printed fingerprint");
+        let check = txt
+            .find("HOW TO CHECK THE PAIR")
+            .expect("the check section");
+        let check = &txt[check..];
+        let keygen = check
+            .find("    age-keygen -y escrow.key > escrow.pub\n")
+            .expect("the check derives escrow.pub from the secret");
+        let sum = check
+            .find("    sha256sum escrow.pub\n")
+            .expect("the check hashes escrow.pub");
+        assert!(keygen < sum, "the key is derived before it is hashed");
+        assert!(
+            flat(check).contains("age 1.3 or newer"),
+            "the check names the age that reads a post-quantum secret"
+        );
+    }
+
+    /// Item 336: nobody retypes 1,959 characters. The sheet no longer offers
+    /// the key's checksum as help for typing it, and a rebuilt machine derives
+    /// it from the secret.
+    #[test]
+    fn the_sheet_never_asks_anyone_to_type_the_public_key() {
+        let txt = render_cover_text(&facts_for(&[], &[]));
+        let prose = flat(&txt);
+        for forbidden in [
+            "case-insensitive",
+            "a mistyped character is rejected",
+            "typed whole",
+        ] {
+            assert!(
+                !prose.contains(forbidden),
+                "the sheet still says {forbidden:?}"
+            );
+        }
+        assert!(
+            prose.contains("Nobody is expected to type it"),
+            "the sheet says the key is not for typing"
+        );
+        // The one place a key is given to tapectl takes the derived file.
+        assert_eq!(
+            txt.matches(escrow()).count() + txt.matches(&escrow()[..64]).count(),
+            0,
+            "the key appears unwrapped somewhere (a command line?)"
         );
     }
 
@@ -2359,7 +2627,7 @@ mod tests {
     #[test]
     fn the_cover_sheet_warns_about_cloud_copies_when_deposits_exist() {
         let f = KitFacts {
-            escrow_public_key: ESCROW,
+            escrow_public_key: escrow(),
             sealed_volumes: 2,
             catalog_bytes: 4096,
             warehouse_deposits: 2,
@@ -2386,7 +2654,7 @@ mod tests {
     #[test]
     fn the_cover_sheet_is_silent_about_cloud_copies_when_there_are_none() {
         let f = KitFacts {
-            escrow_public_key: ESCROW,
+            escrow_public_key: escrow(),
             sealed_volumes: 2,
             catalog_bytes: 4096,
             warehouse_deposits: 0,
@@ -2414,7 +2682,7 @@ mod tests {
     #[test]
     fn the_custody_section_says_the_secret_opens_every_tape_and_only_the_catalog_goes_stale() {
         let f = KitFacts {
-            escrow_public_key: ESCROW,
+            escrow_public_key: escrow(),
             sealed_volumes: 3,
             catalog_bytes: 4096,
             warehouse_deposits: 0,
@@ -2477,7 +2745,7 @@ mod tests {
 
     fn facts_for<'a>(generations: &'a [GenerationFact], places: &'a [PlaceFact]) -> KitFacts<'a> {
         KitFacts {
-            escrow_public_key: ESCROW,
+            escrow_public_key: escrow(),
             sealed_volumes: 2,
             catalog_bytes: 4096,
             warehouse_deposits: 0,
@@ -2611,7 +2879,8 @@ mod tests {
     /// at 512 KiB); the tapectl step starts with `init --operator NAME
     /// --escrow-public-key ...` with this archive's identity, says what a
     /// plain `init` would mint, and no longer says any command works "with
-    /// no database at all".
+    /// no database at all". Item 336: the identity is the file `age-keygen
+    /// -y` derives from the secret, never the 1,959-character key typed in.
     #[test]
     fn the_cover_sheet_reads_file_0_and_starts_tapectl_with_the_identity() {
         let txt = render_cover_text(&facts_for(&[], &[]));
@@ -2621,14 +2890,18 @@ mod tests {
         assert!(prose.contains("Cannot allocate memory"));
         assert!(!prose.contains("no database at all"), "the false claim");
         let init = txt
-            .find("tapectl init --operator ANY_NAME --escrow-public-key \\\n")
-            .expect("the first tapectl command is init with the identity");
+            .find(
+                "tapectl init --operator ANY_NAME \\\n           --escrow-public-key escrow.pub\n",
+            )
+            .expect("the first tapectl command is init with the identity, from escrow.pub");
         let raw = txt.find("restore raw-volume").unwrap();
         assert!(init < raw, "init comes before every other tapectl command");
-        assert!(
-            txt[init..].contains(&format!("\\\n           {ESCROW}\n")),
-            "init is given this archive's escrow identity"
-        );
+        let step5 = txt.find("5. If you do have tapectl").expect("step 5");
+        let derive = txt[step5..]
+            .find("age-keygen -y escrow.key > escrow.pub\n")
+            .expect("step 5 derives escrow.pub from the secret")
+            + step5;
+        assert!(derive < init, "escrow.pub is made before init reads it");
         for required in [
             "a plain `tapectl init` would make a NEW escrow identity that no tape knows",
             "never run it here without --escrow-public-key",
@@ -2721,8 +2994,8 @@ mod tests {
         let prose = flat(&txt);
         for required in [
             "mt package mt-st",
-            "stable age v1 format",
-            "`age` program and `rage` both read.",
+            "age-encryption.org, version 1.3 or newer.",
+            "encrypted to post-quantum keys, which an older age cannot read.",
             "only for a unit that was stored compressed",
             "packages gzip, xz-utils and zstd",
             "Any tar reads the tape",
@@ -2989,7 +3262,7 @@ mod tests {
     #[test]
     fn the_html_page_is_self_contained() {
         let f = KitFacts {
-            escrow_public_key: ESCROW,
+            escrow_public_key: escrow(),
             sealed_volumes: 0,
             catalog_bytes: 1,
             warehouse_deposits: 0,
@@ -3002,7 +3275,7 @@ mod tests {
         let html = render_cover_html(&f).unwrap();
         assert!(html.contains("<svg"), "the QR must be inlined as SVG");
         assert!(
-            html.contains(ESCROW),
+            html.contains(escrow()),
             "the escrow public key must be printed as text too"
         );
         // Issue #341: the QR and the boxed age1… are the identity, and the
@@ -3033,5 +3306,44 @@ mod tests {
                 "the page must not reference {forbidden:?} — it has to render offline"
             );
         }
+    }
+
+    /// Item 336: the QR holds the whole 1,959-character key, as its exact
+    /// text (Go age refuses an upper-cased `AGE1PQ1…` as "unknown recipient
+    /// type", so the alphanumeric mode's upper case would scan to a key
+    /// nothing takes), and is printed at half a millimetre a module or more:
+    /// the SVG's width is given in millimetres, divided by the modules across
+    /// with the quiet zone, and fits an A4 or Letter page's printable width.
+    #[test]
+    fn the_qr_holds_the_whole_key_at_half_a_millimetre_a_module() {
+        let html = render_cover_html(&facts_for(&[], &[])).unwrap();
+        let rule = html
+            .lines()
+            .find(|l| l.contains(".qr svg"))
+            .expect("the QR's size rule");
+        let mm: f64 = rule
+            .split("width:")
+            .nth(1)
+            .and_then(|w| w.trim().split("mm").next())
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or_else(|| panic!("the QR's printed width is not given in mm: {rule}"));
+        for _ in 0..8 {
+            let key = crate::crypto::keys::generate_keypair().public_key;
+            let code = qrcode::QrCode::new(key.as_bytes()).expect("one QR holds the key");
+            let qrcode::Version::Normal(v) = code.version() else {
+                panic!("a micro QR for 1,959 characters?")
+            };
+            let across = code.width() + 8;
+            assert_eq!(across, 17 + 4 * v as usize + 8);
+            let module = mm / across as f64;
+            assert!(
+                module >= 0.5,
+                "version {v}: {across} modules in {mm} mm is {module:.2} mm a module"
+            );
+        }
+        assert!(
+            mm <= 170.0,
+            "{mm} mm does not fit an A4 or Letter page's printable width"
+        );
     }
 }

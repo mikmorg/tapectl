@@ -648,7 +648,7 @@ fn escrow_kit_lines(report: &crate::crypto::escrow_kit::KitReport) -> Vec<String
     lines.push("still to do, and only you can do it:".to_string());
     lines.push("  1. print COVER.txt (or the HTML page)".to_string());
     lines.push(
-        "  2. copy the escrow SECRET (AGE-SECRET-KEY-1..., shown once by `tapectl init`)"
+        "  2. copy the escrow SECRET (AGE-SECRET-KEY-PQ-1..., shown once by `tapectl init`)"
             .to_string(),
     );
     lines.push(

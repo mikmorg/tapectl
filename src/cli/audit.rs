@@ -1806,9 +1806,12 @@ fn escrow_identity_findings(conn: &Connection, escrow: Option<&str>) -> Result<V
         ),
         action: format!(
             "no command replaces a registered escrow identity (ADR-0005) — re-initialise a \
-             fresh tapectl home with `tapectl init --escrow-public-key {}` (the ORIGINAL \
-             escrow public key, from the heir kit's cover sheet, typed whole: a long key is \
-             shortened here), then re-run `tapectl catalog rebuild`",
+             fresh tapectl home with the ORIGINAL escrow identity ({}, shortened here), \
+             derived from its secret on the heir kit's paper in a file escrow.key, never \
+             typed: `age-keygen -y escrow.key > escrow.pub` (age 1.3 or newer), then \
+             `tapectl init --escrow-public-key escrow.pub`; its sha256 (`sha256sum \
+             escrow.pub`) is the FINGERPRINT on the kit's cover sheet. Then re-run \
+             `tapectl catalog rebuild`",
             candidates[0]
         ),
     }])
@@ -5248,12 +5251,20 @@ mod tests {
             // identity — the recipe is a fresh `init --escrow-public-key`,
             // never `key import --escrow` (that is always refused here,
             // since this finding only fires while an escrow IS registered).
-            assert!(
-                f[0].action
-                    .contains("tapectl init --escrow-public-key age1old"),
-                "{}",
-                f[0].action
-            );
+            // Item 336: the key is derived from the secret, never typed.
+            for required in [
+                "age-keygen -y escrow.key > escrow.pub",
+                "tapectl init --escrow-public-key escrow.pub",
+                "age1old",
+                "FINGERPRINT",
+            ] {
+                assert!(
+                    f[0].action.contains(required),
+                    "{required:?}: {}",
+                    f[0].action
+                );
+            }
+            assert!(!f[0].action.contains("typed whole"), "{}", f[0].action);
             assert!(f[0].action.contains("catalog rebuild"), "{}", f[0].action);
             assert!(
                 !f[0].action.contains("key import --escrow"),
