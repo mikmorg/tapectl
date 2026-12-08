@@ -5,7 +5,9 @@
 #
 # It restores data from this tape WITHOUT tapectl: it needs the tape drive,
 # mt, dd, age, tar and sha256sum (and gzip, xz or zstd for a unit that was
-# compressed), and your age key file.
+# compressed), and your age key file. A tape whose File 0 requires
+# mlkem768x25519 (every tape tapectl 2.2.0 or later writes) needs age 1.3 or
+# later: its files are sealed to post-quantum keys.
 #
 # Usage:
 #   RESTORE.sh --info                          what this tape is (no key)
@@ -1036,14 +1038,63 @@ unknown_features() {
   printf '%s' "$out"
 }
 
-# A feature this script does not know is refused by name.
+# 1 once File 0 or a seal marker of this run requires mlkem768x25519
+# (check_requires); PQ_WHAT names the first that did.
+PQ_TAPE=0
+PQ_WHAT=""
+AGE_CHECKED=0
+
+# A feature this script does not know is refused by name. One it knows is
+# noted: mlkem768x25519 is what check_age asks the age for.
 check_requires() { # <what> <file>
-  local feats way="Use a newer tapectl, the tapectl that wrote this tape, or the RESTORE.sh in this tape's own File 2."
-  feats=$(unknown_features "$(requires_of "$2")")
+  local all feats way="Use a newer tapectl, the tapectl that wrote this tape, or the RESTORE.sh in this tape's own File 2."
+  all=$(requires_of "$2")
+  case " $all " in
+  *" mlkem768x25519 "*)
+    [ "$PQ_TAPE" = 1 ] || PQ_WHAT=$1
+    PQ_TAPE=1
+    ;;
+  esac
+  feats=$(unknown_features "$all")
   [ -n "$feats" ] || return 0
   [ "$1" != "File 0" ] || way=$(file0_way_on "$way")
   die "$1 requires feature(s) this RESTORE.sh does not know: $(safe_str "$feats").
        $way"
+}
+
+# Only age 1.3 or later reads a file sealed to a post-quantum key (ADR-0012
+# item 336). On a tape that requires mlkem768x25519, before age runs on
+# anything, and only in a mode that runs it, the age on PATH is asked its
+# version: one below 1.3 is refused, naming it and where it is. A version this
+# cannot read (a build from source says "(devel)") is warned about and the run
+# goes on: an heir is never stopped by the words a working age prints. A tape
+# that requires nothing (tapectl 2.0 and 2.1 wrote it) is not checked.
+check_age() {
+  { [ "$PQ_TAPE" = 1 ] && [ "$AGE_CHECKED" = 0 ]; } || return 0
+  case " $(tools_of_mode "$MODE") " in
+  *" age "*) ;;
+  *) return 0 ;;
+  esac
+  AGE_CHECKED=1
+  local path out shown word major rest minor why get
+  path=$(command -v age 2>/dev/null || true)
+  out=$(age --version 2>&1 </dev/null | head -n 1 || true)
+  shown=$(printf '%s' "${out:0:120}" | tr -c 'A-Za-z0-9 ._/:=,+()-' '?')
+  word=${out%% *}
+  word=${word#v}
+  major=${word%%.*}
+  rest=${word#*.}
+  minor=${rest%%[!0-9]*}
+  why="this tape's files are sealed to post-quantum keys ($PQ_WHAT requires mlkem768x25519), which only age 1.3 or later can read"
+  get="age 1.3 or later: if you have the Heir Kit, the \`age\` in the Heir Kit, beside this RESTORE.sh; otherwise a release of 1.3.0 or later from https://github.com/FiloSottile/age/releases (its Linux build needs no installation). The age that Ubuntu 26.04 and Debian 13 (trixie) install, 1.2.1, is too old. Put the directory that holds the newer age first on PATH (PATH=/that/directory:\$PATH) and run the same command again."
+  if [ "$major" = "$word" ] || ! is_uint "$major" || ! is_uint "$minor" || [ "${#major}" -gt 9 ] || [ "${#minor}" -gt 9 ]; then
+    warn "the age this script runs ($(safe_str "${path:-age}")) gives a version this script cannot read ('$shown'), and $why. Going on: if this age is older than 1.3, it will fail to decrypt the files, and that looks like a wrong key (\"no identity matched any of the recipients\"). If it does, use $get"
+    return 0
+  fi
+  if [ $((10#$major)) -lt 1 ] || { [ $((10#$major)) -eq 1 ] && [ $((10#$minor)) -lt 3 ]; }; then
+    die "$why, and the age this script runs is version $(safe_str "$word") ($(safe_str "${path:-age}")). Nothing of this tape's envelopes or slices has been read.
+       Use $get"
+  fi
 }
 
 # The seal marker's own claims. A layout_version other than 3 is another
@@ -1300,6 +1351,7 @@ establish() {
     learn_end
     label_from_map
     START_LABEL=$LABEL
+    check_age
     return 0
   fi
   warn "the front index (file $FRONT_INDEX) is unreadable or inconsistent: falling back to the seal marker's own copy of it. The front of the tape may be damaged; treat this recovery as degraded."
@@ -1311,6 +1363,7 @@ establish() {
     SEAL_BINDS=""
     label_from_map
     START_LABEL=$LABEL
+    check_age
     return 0
   fi
   local none="neither the front index nor the seal marker can be read, so there is no map of the tape."
@@ -1944,7 +1997,14 @@ probe_cartridge() { # <dir> <slice>
     echo "NOTE: this cartridge is a tapectl volume of Layout $(safe_str "${lv:-unknown}") (magic $(safe_str "${magic:-none}")), label $(safe_str "$label"); this RESTORE.sh reads Layout 3 only, so nothing is taken from it. $(file0_way_on "Read it with the tapectl that wrote it or with the RESTORE.sh in its own File 2.")" >&2
     exit 2
   fi
-  feats=$(unknown_features "$(requires_of "$WORK/file0.txt")")
+  feats=$(requires_of "$WORK/file0.txt")
+  case " $feats " in
+  *" mlkem768x25519 "*)
+    [ "$PQ_TAPE" = 1 ] || PQ_WHAT="this cartridge's File 0"
+    PQ_TAPE=1
+    ;;
+  esac
+  feats=$(unknown_features "$feats")
   if [ -n "$feats" ]; then
     echo "NOTE: this cartridge requires feature(s) $(safe_str "$feats"), which this RESTORE.sh does not know, so nothing is taken from it. $(file0_way_on "Use a newer tapectl, the tapectl that wrote this tape, or the RESTORE.sh in this tape's own File 2.")" >&2
     exit 2
@@ -1990,6 +2050,8 @@ probe_cartridge() { # <dir> <slice>
     echo "NOTE: Its seal marker cannot be read (or the tape is not sealed), so nothing is taken from it: a cartridge gives a slice only at a position its seal marker says the tape holds (R8)." >&2
     exit 2
   fi
+  # A cartridge that requires mlkem768x25519 where the run's first did not.
+  check_age
   h16=${NEED_HASH:0:16}
   pos=$(NEED_HASH="$NEED_HASH" NEED_SIZE="$NEED_SIZE" awk -F'|' '$2 == "data_slice" && ($4 "") == (ENVIRON["NEED_HASH"] "") && ($3 "") == (ENVIRON["NEED_SIZE"] "") { print $1; exit }' "$FILES_TXT")
   if [ -z "$pos" ]; then

@@ -575,6 +575,199 @@ fn the_post_quantum_feature_is_known_an_empty_list_reads_and_another_is_refused_
     }
 }
 
+// ---- the age a post-quantum tape needs (ADR-0012 item 336) ----
+
+/// An `age` in front of the stand-in that answers `--version` with `version`
+/// (a line of its own; "" prints nothing) and runs the stand-in for anything
+/// else.
+fn age_saying(h: &Heir, version: &str) {
+    let real = heir::heir_age_binary();
+    h.put_tool(
+        "age",
+        &format!(
+            "#!/bin/bash\nif [ \"${{1:-}}\" = --version ]; then printf '%s\\n' '{version}'; exit 0; fi\nexec {} \"$@\"\n",
+            real.display()
+        ),
+    );
+}
+
+/// What the refusal of an age too old to read a post-quantum tape names.
+fn assert_age_refused(h: &Heir, o: &heir::Out, version: &str) {
+    let age = h.bin().join("age");
+    assert_eq!(o.code, 1, "{version}: {}", o.all());
+    for needle in [
+        format!(
+            "the age this script runs is version {version} ({})",
+            age.display()
+        ),
+        "this tape's files are sealed to post-quantum keys (File 0 requires mlkem768x25519), \
+         which only age 1.3 or later can read"
+            .to_string(),
+        "the `age` in the Heir Kit, beside this RESTORE.sh".to_string(),
+        "https://github.com/FiloSottile/age/releases".to_string(),
+        "a release of 1.3.0 or later".to_string(),
+        "Nothing of this tape's envelopes or slices has been read.".to_string(),
+    ] {
+        assert!(
+            o.stderr.contains(&needle),
+            "{version}: {needle}\n{}",
+            o.stderr
+        );
+    }
+}
+
+/// RESTORE.sh asks the `age` it runs for its version before it runs it on
+/// anything of a tape that requires `mlkem768x25519`, and refuses one older
+/// than 1.3, naming the version and the path, before any envelope or slice is
+/// read and leaving no work directory. 1.3.0 and 1.3.2 pass.
+#[test]
+fn an_age_older_than_1_3_is_refused_by_name_before_anything_it_would_decrypt_is_read() {
+    let t = two();
+    let last = t.files.len() - 1;
+    for version in ["1.2.1", "v1.2.1"] {
+        let h = Heir::of(t);
+        age_saying(&h, version);
+        let ka = key(&h, Who::TenantA);
+        let dest = h.dest("out");
+        let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
+        assert_age_refused(&h, &o, version.trim_start_matches('v'));
+        // File 0, the front index and the seal marker, and nothing after.
+        let reads = h.dd_reads();
+        assert!(
+            reads.iter().all(|&n| n <= 3 || n == last),
+            "{version}: no envelope or slice is read: {reads:?}"
+        );
+        assert!(reads.contains(&0) && reads.contains(&3), "{reads:?}");
+        assert!(
+            std::fs::read_dir(&dest)
+                .map(|d| d.count() == 0)
+                .unwrap_or(true),
+            "{version}: no work directory and nothing else is left in --to"
+        );
+        // Every mode that runs age asks first; --info runs none and does not.
+        for args in [
+            vec!["--find-envelope", "--key", &ka],
+            vec!["--list", "--key", &ka],
+            vec!["--where", "--all", "--key", &ka],
+        ] {
+            let o = h.run(&args);
+            assert_age_refused(&h, &o, version.trim_start_matches('v'));
+        }
+        let o = h.run(&["--info"]);
+        assert_eq!(o.code, 0, "{version}: {}", o.all());
+        assert!(!o.stderr.contains("age 1.3"), "{}", o.stderr);
+    }
+
+    for version in ["v1.3.0", "v1.3.2", "1.3.2"] {
+        let h = Heir::of(t);
+        age_saying(&h, version);
+        let ka = key(&h, Who::TenantA);
+        let dest = h.dest("out");
+        let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
+        assert_eq!(o.code, 0, "{version}: {}", o.all());
+        assert!(!o.stderr.contains("age 1.3"), "{version}: {}", o.stderr);
+        assert_restored(t, UNIT_A, &dest);
+    }
+}
+
+/// How RESTORE.sh reads `age --version` (ADR-0012 item 336): the first word
+/// of the first line, a leading `v` dropped, major and minor compared as
+/// numbers. Only a version that parses and is below 1.3 is refused; one that
+/// does not parse is warned about, naming it, and the run goes on.
+#[test]
+fn the_age_version_parse_refuses_only_a_parsed_version_below_1_3() {
+    let t = two();
+    let refused = [
+        "1.2.1",
+        "v1.2.1",
+        "v1.0.0",
+        "v1.0.0-rc.1",
+        "0.11.1",
+        "v1.2.99",
+    ];
+    let passed = ["v1.3.0", "1.3.2", "v1.3.0-rc.1", "v1.10.0", "v2.0.0"];
+    let unread = ["(devel)", "", "rage 0.11.1", "1", "vX.Y"];
+    for version in refused.iter().chain(&passed).chain(&unread) {
+        let h = Heir::of(t);
+        age_saying(&h, version);
+        let ka = key(&h, Who::TenantA);
+        let o = h.run(&["--find-envelope", "--key", &ka]);
+        if refused.contains(version) {
+            assert_age_refused(&h, &o, version.trim_start_matches('v'));
+            continue;
+        }
+        assert_eq!(o.code, 0, "{version:?}: {}", o.all());
+        assert!(
+            o.stdout.contains("The key opens"),
+            "{version:?}: {}",
+            o.stdout
+        );
+        let warned = o.stderr.contains("gives a version this script cannot read");
+        assert_eq!(
+            warned,
+            unread.contains(version),
+            "{version:?}: {}",
+            o.stderr
+        );
+        if warned {
+            for needle in [
+                format!("('{version}')"),
+                "it will fail to decrypt the files".to_string(),
+                "https://github.com/FiloSottile/age/releases".to_string(),
+            ] {
+                assert!(
+                    o.stderr.contains(&needle),
+                    "{version:?}: {needle}\n{}",
+                    o.stderr
+                );
+            }
+        }
+    }
+}
+
+/// A tape that requires nothing (tapectl 2.0 and 2.1 wrote it) gets no age
+/// check at all: an age reporting 1.2.1 reads it, with no word about age.
+#[test]
+fn a_tape_that_requires_nothing_is_read_with_any_age_and_no_check() {
+    const STATED: &str = "requires = [\"mlkem768x25519\"]";
+    let t = two();
+    let last = t.files.len() - 1;
+    let file0 = String::from_utf8(file_0_with(t, |s| s.to_string())).unwrap();
+    let seal = String::from_utf8_lossy(&t.files[last])
+        .trim_end_matches('\0')
+        .to_string();
+    let h = Heir::of(t);
+    h.replace(0, file0.replacen(STATED, "requires = []", 1).as_bytes());
+    h.replace(last, seal.replacen(STATED, "requires = []", 1).as_bytes());
+    age_saying(&h, "1.2.1");
+    let ka = key(&h, Who::TenantA);
+    let dest = h.dest("out");
+    let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_A, &dest);
+    assert!(
+        !o.stderr.contains("post-quantum") && !o.stderr.contains("age 1.3"),
+        "{}",
+        o.stderr
+    );
+
+    // File 0 states no feature and the seal marker states it: the check is
+    // made, and names the seal marker.
+    let h = Heir::of(t);
+    h.replace(0, file0.replacen(STATED, "requires = []", 1).as_bytes());
+    age_saying(&h, "1.2.1");
+    let ka = key(&h, Who::TenantA);
+    let o = h.run(&["--find-envelope", "--key", &ka]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr
+            .contains("(the seal marker requires mlkem768x25519)")
+            && o.stderr.contains("version 1.2.1"),
+        "{}",
+        o.stderr
+    );
+}
+
 // ---- --info ----
 
 #[test]

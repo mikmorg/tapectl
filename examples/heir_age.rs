@@ -14,7 +14,10 @@
 //! post-quantum (`AGE-SECRET-KEY-PQ-1…`, mlkem768x25519) and X25519
 //! (`AGE-SECRET-KEY-1…`), each line by its prefix (ADR-0012 item 336).
 //!
-//! `heir_age --version` prints a version line, as `age --version` does.
+//! `heir_age --version` prints `v1.3.2`, as Go `age` 1.3.2 does: RESTORE.sh
+//! asks it before it reads a tape that requires `mlkem768x25519`, and refuses
+//! an age older than 1.3. A test that wants another answer puts a wrapper in
+//! front of this one that answers `--version` itself.
 
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -29,7 +32,7 @@ fn main() -> ExitCode {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--version" => {
-                println!("heir-age (a stand-in built from the age crate) 1.1.1");
+                println!("v1.3.2");
                 return ExitCode::SUCCESS;
             }
             "-d" | "--decrypt" => decrypt = true,
