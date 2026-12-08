@@ -271,6 +271,10 @@ pub(crate) struct VolumeReturn {
     pub(crate) cartridge_back: Option<(i64, String)>,
 }
 
+/// The event that moved a volume into `retired`: its id, action, old value,
+/// details and timestamp ([`plan_volume_return`]).
+type Retirement = (i64, String, Option<String>, Option<String>, String);
+
 /// Read what `volume retire` recorded of `vol_id`'s retirement and decide
 /// whether [`crate::cli::operations::volume_unretire`] may undo it, or refuse, naming why. Read
 /// again inside the transaction that writes the change.
@@ -301,7 +305,7 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
     // retirement of a volume already retired (`volume retire` accepts any
     // status; `cartridge retire` logs every volume on its cartridge), which
     // records no status to return to.
-    let retirement: Option<(i64, String, Option<String>, Option<String>, String)> = conn
+    let retirement: Option<Retirement> = conn
         .query_row(
             "SELECT id, action, old_value, details, timestamp FROM events
              WHERE entity_type = 'volume' AND entity_id = ?1
