@@ -131,14 +131,18 @@ and never exit 2 (item 331's reading; item 33 of 2026-10-07;
 **Locks and transactions.** A command that changes a volume's status takes that volume's
 session lock without waiting and refuses while a live session holds it, exit 75; a dry run
 takes none (#461; `src/staging/lock.rs:234-243`; `src/destructive/volume.rs:55-63`). `volume
-unretire` takes the retire family's lock (item 326; `src/destructive/volume.rs:182-191`). The
-floor's re-reads run in IMMEDIATE transactions (item 323; `src/db/busy.rs:146`), and so does
-`snapshot delete`, whose checks are read inside the transaction that deletes (#613, A-5;
-`src/destructive/snapshot.rs:172`). `cartridge unretire`, `snapshot purge`, `snapshot
-mark-reclaimable` and the erase's record step use a deferred transaction, with the restated
-status as their guard (`src/destructive/cartridge.rs:809`; `src/destructive/snapshot.rs:468`,
-`:565`; `src/volume/erase.rs:1415`). Each status change and its audit row are one transaction
-(`src/destructive/volume.rs:110-156`; `src/destructive/unit.rs:441-488`).
+unretire` takes the retire family's lock (item 326; `src/destructive/volume.rs:182-191`), and
+`cartridge unretire` takes the lock of each volume mounted on the cartridge, held through its
+commit (item 339, DELTA-2; `src/destructive/cartridge.rs:753-767`). `cartridge erase` reads
+again, under its locks, that each volume is still given up (item 339;
+`src/volume/erase.rs:909-929`). The floor's re-reads run in IMMEDIATE transactions (item 323;
+`src/db/busy.rs:146`), and so does `snapshot delete`, whose checks are read inside the
+transaction that deletes (#613, A-5; `src/destructive/snapshot.rs:172`). `cartridge unretire`,
+`snapshot purge`, `snapshot mark-reclaimable` and the erase's record step use a deferred
+transaction, with the restated status as their guard (`src/destructive/cartridge.rs:854`;
+`src/destructive/snapshot.rs:468`, `:565`; `src/volume/erase.rs:1463`). Each status change and
+its audit row are one transaction (`src/destructive/volume.rs:110-156`;
+`src/destructive/unit.rs:441-488`).
 
 **Refusals under `--json` are one document** (item 212). A refusal carries its facts in the
 error, and `main` prints one object, the payload's keys with `error` and `exit_code`
