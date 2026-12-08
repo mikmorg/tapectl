@@ -3177,10 +3177,10 @@ pub fn generate_recovery_md_at(
          This tape holds age-encrypted pieces of tar archives: each unit is one tar\n\
          stream, cut into slices that begin where a file begins, and each slice is\n\
          encrypted on its own. With your age key(s) and the standard tools (`mt`,\n\
-         `dd`, `truncate`, `age`, `tar`, `sha256sum`) you can recover your data by\n\
-         hand — no tapectl required. The automated `RESTORE.sh` (tape file 2) does\n\
-         the same for you, and checks every restored file against the unit's file\n\
-         table; use it if you can.\n\n\
+         `dd`, `truncate`, `age` 1.3 or later, `tar`, `sha256sum`) you can recover\n\
+         your data by hand — no tapectl required. The automated `RESTORE.sh` (tape\n\
+         file 2) does the same for you, and checks every restored file against the\n\
+         unit's file table; use it if you can.\n\n\
          The commands below are written for the directory this envelope was\n\
          unpacked in (`env/` in the guide's steps): run them from the directory\n\
          that holds `env/`. Each unit's block makes a work directory and a\n\
@@ -3198,13 +3198,15 @@ pub fn generate_recovery_md_at(
          ```\n\n\
          Name only key files that exist:\n\
          one unreadable `-i` path fails the whole command.\n\
-         If every key fails with `no identity matched any of the recipients` (`rage`:\n\
-         `No matching keys found`), the\n\
-         slice was sealed to a key you have not supplied — the data is not corrupt.\n\
-         `age-keygen -y YOUR_KEY.age.key` shows whether a file is a key at all (it\n\
-         prints that one key's public `age1...` line, or an error), and the guide on\n\
-         this tape (File 1, \"Which file is your key\") tells a bad key file from a\n\
-         tape of another installation.\n\n\
+         If every key fails with `no identity matched any of the recipients`, the\n\
+         slice was sealed to a key you have not supplied — the data is not corrupt —\n\
+         or your `age` is older than 1.3: every file on this tape is sealed to\n\
+         post-quantum keys (`AGE-SECRET-KEY-PQ-1...`), which only age 1.3 or later\n\
+         reads, and an older one says that of every file (`age --version`).\n\
+         `age-keygen -y YOUR_KEY.age.key` (age 1.3 or later) shows whether a file is\n\
+         a key at all (it prints that one key's public `age1pq1...` line, or an\n\
+         error), and the guide on this tape (File 1, \"Which file is your key\")\n\
+         tells a bad key file from a tape of another installation.\n\n\
          ## Units in this envelope\n\n\
          | Unit | Snapshot | Slices | Tape files |\n\
          |------|----------|--------|------------|\n"
@@ -3333,9 +3335,9 @@ pub fn generate_recovery_md_at(
            against the file table names what is missing; tar's exit status never does.\n\
          - **sha256 mismatch** — re-read the slice from tape; a short read or the wrong\n\
            block mode (must be 512KB fixed) is the usual cause.\n\
-         - **age: \"no identity matched any of the recipients\"** (`rage`: \"No matching\n\
-           keys found\") — none of the keys\n\
-           you passed is the one this slice was sealed to. It may be an older key from\n\
+         - **age: \"no identity matched any of the recipients\"** — none of the keys\n\
+           you passed is the one this slice was sealed to, or your `age` is older than\n\
+           1.3 and reads no file of this tape (`age --version`). It may be an older key from\n\
            before a rotation (see \"Which key\"), or the operator key, which can read\n\
            every unit; or the tape may be another installation's. Pass them all with\n\
            repeated `-i`.\n",
@@ -5945,14 +5947,11 @@ verify any entry by hashing the file it describes.
                 text.contains("no identity matched any of the recipients"),
                 "{what}"
             );
-            // rage's way of saying it (#596 heir-C3) is gone from File 1:
-            // rage 0.11 cannot read the post-quantum files of a 2.2.0 tape
-            // (ADR-0012 item 336), so File 1 no longer offers it as `age`.
-            assert_eq!(
-                text.contains("No matching keys found"),
-                what == "RECOVERY.md",
-                "{what}"
-            );
+            // rage's way of saying it (#596 heir-C3) is gone from both: rage
+            // 0.11 cannot read the post-quantum files of a 2.2.0 tape
+            // (ADR-0012 item 336), so neither text offers it as `age`.
+            assert!(!text.contains("No matching keys found"), "{what}");
+            assert!(text.contains("older than 1.3"), "{what}");
         }
         let flat = flat_text(&g);
         assert!(
