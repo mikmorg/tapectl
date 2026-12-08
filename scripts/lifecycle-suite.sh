@@ -1334,20 +1334,21 @@ open(cfg, "w").write(t)
 PY
 }
 
-# capture_escrow_secret <check-name> — pulls the AGE-SECRET-KEY-1... line
+# capture_escrow_secret <check-name> — pulls the AGE-SECRET-KEY-PQ-1... line
 # `key generate --escrow` printed into that check's log (never re-printed;
 # ADR-0005 shows it exactly once) into $ESCROW_KEY_PATH (mode 600), and
 # locks the log down to 600 too so the secret doesn't sit world-readable —
 # it must never reach REPORT.md, only the public key does.
 capture_escrow_secret() {
     if [ "$DRY_RUN" = 1 ]; then
-        echo "PLAN: parse AGE-SECRET-KEY-1... from log-$1.txt into \$ESCROW_KEY_PATH (mode 600); record only the public key"
+        echo "PLAN: parse AGE-SECRET-KEY-PQ-1... from log-$1.txt into \$ESCROW_KEY_PATH (mode 600); record only the public key"
         return 0
     fi
     local log="$RUN/log-$1.txt" secret pub
     [ -f "$log" ] || return 0
-    secret="$(grep -oE 'AGE-SECRET-KEY-1[A-Z0-9]+' "$log" | head -1)"
-    pub="$(grep -oE 'age1[a-z0-9]+' "$log" | head -1)"
+    # Post-quantum (ADR-0012 item 336): 77 and 1,959 characters.
+    secret="$(grep -oE 'AGE-SECRET-KEY-PQ-1[A-Z0-9]{58}' "$log" | head -1)"
+    pub="$(grep -oE 'age1pq1[a-z0-9]+' "$log" | head -1)"
     if [ -n "$secret" ]; then
         printf '%s\n' "$secret" >"$ESCROW_KEY_PATH"
         chmod 600 "$ESCROW_KEY_PATH"
@@ -2940,8 +2941,10 @@ action = hits[0]["action"]
 # ADR-0005 says no command does that. The recipe is a fresh home adopting the
 # original key at init (#139). Asserting both halves pins the ADR rather than
 # whichever sentence currently expresses it -- a string pin is what let this
-# check go stale unnoticed in the first place.
-assert "init --escrow-public-key age1" in action, action
+# check go stale unnoticed in the first place. Item 336: the original key is
+# derived from its secret into escrow.pub, never typed (1,959 characters).
+assert "age-keygen -y escrow.key > escrow.pub" in action, action
+assert "init --escrow-public-key escrow.pub" in action, action
 assert "key import --escrow" not in action, (
     "audit recommends a key import that ADR-0005 refuses", action)
 ' "$alog3" || { echo "audit did not diagnose the replaced escrow identity once, naming the ADR-0005 recipe:"; cat "$alog3"; return 1; }

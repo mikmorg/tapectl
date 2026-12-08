@@ -1114,7 +1114,7 @@ step_heir_find() {
     if grep -E "unitA|unitC" >/dev/null <<<"$out"; then echo "heir_find_envelope: bob's key shows alice's unit"; return 1; fi
     # A key that is not a recipient: exit 1, said as a wrong key, never as damage
     # (tests/heir_restore.rs a_key_that_is_not_a_recipient_opens_nothing_and_says_so).
-    age-keygen -o "$stranger" >/dev/null 2>&1 || { echo "age-keygen failed"; return 1; }
+    age-keygen -pq -o "$stranger" >/dev/null 2>&1 || { echo "age-keygen -pq failed"; return 1; }
     out="$(heir_sh --find-envelope --key "$stranger" 2>&1)"; rc=$?
     [ "$rc" -eq 1 ] || { printf '%s\n' "$out"; echo "heir_find_envelope: a key that opens nothing exited $rc, want 1"; return 1; }
     for needle in "no envelope on this tape" "opens with the key given"; do
@@ -3773,7 +3773,7 @@ check span_floor_target_1 step_span_floor_target_1
 step_span_rebuild_tape_3() {
     local db="$SP/r/home/tapectl.db" pub key="$SP/a/home/keys/gate-span-a-primary.age.key"
     sp_ready && sp_a_figures || return 1
-    pub="$(grep -ohE 'age1[a-z0-9]+' "$SP/a/escrow.out" | head -n 1)"
+    pub="$(grep -ohE 'age1pq1[a-z0-9]+' "$SP/a/escrow.out" | head -n 1)"
     [ -n "$pub" ] && [ -f "$key" ] || { echo "home A's escrow recipient or operator key is missing"; return 1; }
     mkdir -p "$SP/r/home"
     # The DR recipe (#139): a new home adopting the original escrow recipient; the rebuild reads

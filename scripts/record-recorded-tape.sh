@@ -82,7 +82,9 @@ OPERATOR="rec-operator"; ALPHA="rec-alpha"; BRAVO="rec-bravo"
 # ---- the home, the config, the keys ----
 step "init"
 TCTL init --operator "$OPERATOR" >"$WORK/init.out" 2>&1
-ESCROW_SECRET="$(grep -o 'AGE-SECRET-KEY-1[A-Z0-9]*' "$WORK/init.out" | head -n 1)"
+# The escrow secret init printed, post-quantum (ADR-0012 item 336): 77
+# characters, AGE-SECRET-KEY-PQ-1 and 58 more.
+ESCROW_SECRET="$(grep -oE 'AGE-SECRET-KEY-PQ-1[A-Z0-9]{58}' "$WORK/init.out" | head -n 1)"
 [ -n "$ESCROW_SECRET" ] || die "init printed no escrow secret"
 python3 - "$CFG" "$STAGING" "$TAPE_DEV" "$TAR_BIN" <<'PY'
 import re, sys

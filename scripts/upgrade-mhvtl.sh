@@ -307,7 +307,7 @@ sudo systemctl daemon-reload && sudo systemctl start tapectl-drive-poll.timer ||
 systemctl is-active --quiet tapectl-drive-poll.timer || die "the stand-in timer is not active"
 
 ESCROW_KEY="$RUN/escrow.key"
-age-keygen -o "$ESCROW_KEY" 2>/dev/null || die "age-keygen failed"
+age-keygen -pq -o "$ESCROW_KEY" 2>/dev/null || die "age-keygen -pq failed (age 1.3.0 or newer makes a post-quantum key)"
 ESCROW_PUB="$(age-keygen -y "$ESCROW_KEY")"
 for u in a b; do
     mkdir -p "$RUN/src/keepsake/$u"

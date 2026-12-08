@@ -535,9 +535,11 @@ log "home: $TAPECTL_HOME; rebuild home: $REBUILD_HOME; staging: $STAGING; filler
 begin_step 1 setup "a throwaway home, four units staged, the filler's rows (no tape)"
 run init 0 tctl init --operator "$OPERATOR" --no-escrow
 run escrow 0 tctl key generate --escrow
-ESCROW_SECRET="$(grep -oE 'AGE-SECRET-KEY-1[A-Z0-9]+' "$STEP_DIR/escrow.out" "$STEP_DIR/escrow.err" | sed -n 1p | sed 's/^[^:]*://')"
+# Post-quantum (ADR-0012 item 336): the secret is AGE-SECRET-KEY-PQ-1 and 58
+# more, the public key age1pq1 and 1,952 more.
+ESCROW_SECRET="$(grep -oE 'AGE-SECRET-KEY-PQ-1[A-Z0-9]{58}' "$STEP_DIR/escrow.out" "$STEP_DIR/escrow.err" | sed -n 1p | sed 's/^[^:]*://')"
 [ -n "$ESCROW_SECRET" ] || fail "key generate --escrow printed no secret"
-ESCROW_PUB="$(grep -ohE 'age1[a-z0-9]+' "$STEP_DIR/escrow.out" "$STEP_DIR/escrow.err" | sed -n 1p)"
+ESCROW_PUB="$(grep -ohE 'age1pq1[a-z0-9]+' "$STEP_DIR/escrow.out" "$STEP_DIR/escrow.err" | sed -n 1p)"
 [ -n "$ESCROW_PUB" ] || fail "key generate --escrow printed no public key"
 mkdir -p "$RUN/keys"; umask_old="$(umask)"; umask 077
 printf '%s\n' "$ESCROW_SECRET" > "$RUN/keys/escrow.key"
