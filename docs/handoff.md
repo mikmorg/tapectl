@@ -76,7 +76,7 @@ A 2.x home is never carried forward (item 337). Steps 2 to 4 are done with `v2.2
   first, or step 7 refuses it by name:
 
   ```bash
-  grep -n ESCROW_PUBLIC_KEY ~/.config/tapectl/home2.local.profile   # an age1… line is the old one
+  grep -n ESCROW_PUBLIC_KEY ~/.config/tapectl/home2.local.profile   # a key not starting age1pq1 is the old one
   ```
 
   Delete or comment that line, and pass `--mint-escrow` (below). Have the paper ready: step 7
@@ -84,7 +84,9 @@ A 2.x home is never carried forward (item 337). Steps 2 to 4 are done with `v2.2
   keeps it. Write it by hand, check it with the cover sheet's FINGERPRINT once step 9 has made
   the kit (`age-keygen -y escrow.key > escrow.pub`, then `sha256sum escrow.pub`, with the kit's
   `age-keygen`: [Keys and recovery](keys-and-recovery.md) says how), and seal it in two failure
-  domains. No command replaces an escrow identity later (ADR-0005). The old paper and kits
+  domains. Then clear tmux's scrollback (`tmux clear-history`), which still holds the secret.
+  Before step 9, move the 1.9.2 kit aside, so the new kit is made in an empty folder and the old
+  one stays whole until the tidy: `mv ~/tapectl-heir-kit ~/tapectl-heir-kit-1.9.2`. No command replaces an escrow identity later (ADR-0005). The old paper and kits
   stay until the old tapes are erased, and are destroyed at the tidy.
 - **age 1.3.** Every key 2.2.0 makes is post-quantum, which only age 1.3 or later reads.
   `first-run.sh` step 2 requires `age` and `age-keygen` 1.3 or later and installs the pinned
@@ -156,8 +158,8 @@ escrow identity, its secret prints there once.
      (write its secret on the paper now; never run this step under `script` or `tee`) and the
      new operator key, writes `[tar] binary`, and with `OPS_GROUP` writes `[ops] group` again;
    - **step 8** registers the drive with `post_warning_bytes = 99008M` from the profile;
-   - **step 9** generates the Heir Kit in `~/tapectl-heir-kit` (answer yes if it finds the
-     old one: its `catalog.db.age` is the old catalog), with this release's static binary and
+   - **step 9** generates the Heir Kit in `~/tapectl-heir-kit` (empty, once the 1.9.2 kit is
+     moved aside as above), with a copy of the installed tapectl and
      the pinned `age` and `age-keygen` v1.3.2 (and `age-LICENSE`), which it finds on the
      service user's PATH in `/usr/local/bin`. If it refuses the age it finds, its message says
      why: install the pinned one there, or run the kit by hand with `--age-dir`;
@@ -239,17 +241,19 @@ tape as soon as the first one reads back.
 
    Copy 2's step 13 regenerated the Heir Kit with both tapes in its catalog. It holds a copy
    of the installed binary, `tapectl-2.2.0`, which needs this host's C library, and the
-   static `age` and `age-keygen` v1.3.2 the tapes need; the release's
-   static build goes in beside it with `key escrow-kit … --static-binary FILE`, and
-   `first-run.sh`'s step 9 does not pass that flag
-   ([Keys and recovery](keys-and-recovery.md#the-heir-kit) says how). Print the new
+   static `age` and `age-keygen` v1.3.2 the tapes need. Add the release's static build
+   (`key escrow-kit … --static-binary FILE`; step 9 does not pass that flag) only once it has
+   opened a catalog on home2: `./tapectl-<version>-x86_64-linux-musl --home "$(mktemp -d)" init
+   --operator probe --no-escrow` must succeed there. The release builds up to 2.2.0 die on a CPU
+   without AVX, home2's Westmere included (ADR-0012 item 339;
+   [Keys and recovery](keys-and-recovery.md#the-heir-kit) says how to add it). Print the new
    `COVER.txt` and replace the one in each envelope, with the new `catalog.db.age`, the
    kit's `RESTORE.sh`, `age`, `age-keygen` and the binaries on the media; the handwritten
-   secret stays. For the next rebuild, keep the new escrow's public half: in a folder of your
-   own, `age-keygen -y escrow.key > escrow.pub` with the kit's `age-keygen`, check
-   `sha256sum escrow.pub` against the sheet's FINGERPRINT, and point the local profile's
-   `ESCROW_PUBLIC_KEY` at that file (`ESCROW_PUBLIC_KEY=/path/to/escrow.pub`). Delete
-   `escrow.key` afterwards: the secret lives on paper only.
+   secret stays. For the next rebuild, keep the new escrow's public half, which needs no
+   secret typed again: `tapectl-op key export OPERATOR-escrow > escrow.pub` (OPERATOR is the
+   profile's operator name; `tapectl-op key list` shows the alias), check `sha256sum
+   escrow.pub` against the sheet's FINGERPRINT, and point the local profile's
+   `ESCROW_PUBLIC_KEY` at that file (`ESCROW_PUBLIC_KEY=/path/to/escrow.pub`).
 
 ## The drill (step 4 of the plan; #548)
 

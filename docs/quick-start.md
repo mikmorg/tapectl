@@ -43,8 +43,8 @@ It checks `sg3-utils`, `age` and `mt-st` later and prints the install line for w
 missing.
 
 `age` must be 1.3 or later: every key tapectl 2.2.0 makes is post-quantum, and an older
-age cannot read one. Setup checks only that an `age` is there, not its version, and the
-`age` package of Debian 13 and Ubuntu 26.04 is 1.2.1, too old. Take age v1.3.2 from its
+age cannot read one. Setup checks the version and names an older age, and the `age`
+package of Debian 13 and Ubuntu 26.04 is 1.2.1, too old. Take age v1.3.2 from its
 release (<https://github.com/FiloSottile/age/releases>; a static `age` and `age-keygen`
 that need no installation) and put them first on PATH, in `/usr/local/bin` say; the Heir
 Kit in step 3 copies that build and no other.

@@ -504,7 +504,7 @@ same directory is the routine refresh: it writes the kit's files over the old on
 | `RESTORE.sh` | From 2.1.0: the heir's restore script, the same bytes this tapectl writes as File 2 of every tape (mode 0755). The sheet prints its size and sha256 (check it with `sha256sum`). It reads every Layout 3 tape written by this release or an earlier one, so when a tape's own RESTORE.sh does not read that tape, run the kit's in its place, with the same options |
 | `tapectl-<version>` | A copy of the tapectl program that made the kit (mode 0755), for Linux on the machine type the cover sheet names. The sheet prints its size and sha256 (check it with `sha256sum`). It is the heir's tool for reading around a damaged slice (`restore unit --key escrow.key`), so that does not depend on the repository surviving. A kit made before 1.5.0 has none. The kit copies whichever binary runs `key escrow-kit`, so run the installed production build. Regenerating a kit after an upgrade leaves the older `tapectl-<oldversion>` beside the new one: delete it |
 | `age`, `age-keygen`, `age-LICENSE` | From 2.2.0: the pinned static age v1.3.2 (linux-amd64) and its licence (BSD 3-Clause). The tapes are sealed to post-quantum keys, which only age 1.3 or later reads, and the age many distributions install (1.2.1 on Ubuntu 26.04 and Debian 13) cannot. The sheet prints each program's size and sha256. The kit takes them from `--age-dir DIR` (the unpacked release tarball's `age` directory) or as `command -v` finds them on PATH, and refuses, before it writes anything, any build whose sha256 is not the pinned one. `--without-age` makes the kit without them: the sheet then says it holds no age and names the release tarball by URL and sha256, and an earlier kit's three age files in the folder are removed |
-| `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version (mode 0755). It needs no library from the machine, so it runs on any Linux on x86_64 machines, where the copy above runs only where its C library does. The kit refuses a file that is not a static x86_64 program, or whose `--version` is not the running tapectl's. The sheet names it first, with its size and sha256 |
+| `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version (mode 0755). It needs no library from the machine, so it runs on any Linux on x86_64 machines whose CPU has AVX, where the copy above runs only where its C library does. The release builds up to 2.2.0 die on a CPU without AVX, at the first command that opens a catalog (ADR-0012 item 339): prove one with `--home "$(mktemp -d)" init --operator probe --no-escrow` on the machine at hand before you rely on it. The kit refuses a file that is not a static x86_64 program, or whose `--version` is not the running tapectl's. The sheet names it first, with its size and sha256 |
 
 **The static binary (1.9.1).** Each release from 1.9.1 carries a static build of
 tapectl, `tapectl-<version>-x86_64-linux-musl`, beside a `SHA256SUMS` file. When the
@@ -1345,8 +1345,9 @@ tapectl, needs to know this:
   77 characters). The printed `age1pq1…` value and its FINGERPRINT are only a
   check. Type the secret on one line of a file `escrow.key`, then
   `age-keygen -y escrow.key > escrow.pub` and `sha256sum escrow.pub`: the digits
-  must be the sheet's FINGERPRINT. An age older than 1.3 refuses the file as
-  `unknown identity type`; that is the age, not the key.
+  must be the sheet's FINGERPRINT. `unknown identity type` means an age older than
+  1.3, or a key line not typed as the paper shows it (in capitals, starting
+  `AGE-SECRET-KEY-PQ-1`): check `age --version`, then the line.
 - **Every tape explains itself.** File 0 says what the tape is. **File 1 is a
   complete recovery guide**, written so that a person or an AI assistant can
   follow it, including a by-hand procedure if the script is damaged. File 2 is

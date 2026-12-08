@@ -9,7 +9,8 @@
 #     with --keep-staging and ended by the drive's REAL early warning inside that unit. Its
 #     write row is `range`, every written position at or before ended_after; what was written
 #     past the warning reads back (item 114); File 0 and the short seal state
-#     `requires = []` (Layout 3: neither is a feature a reader must know, item 258(a)).
+#     `requires = ["mlkem768x25519"]` (2.2.0 on, item 336; spanning is not a feature a reader
+#     must know, item 258(a)).
 #   2 RESTORE.sh, read off tape 1, restores tape 1's range (each slice read, checked, decrypted
 #     and handed to tar as it is read; Layout 3 keeps no slice in its --work directory, item
 #     267) and stops at its prompt for the next cartridge. The script HOLDS that run: its

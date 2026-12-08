@@ -3096,7 +3096,9 @@ When it cannot read the version (`(devel)`, nothing), it warns and goes on. If t
 age is older than 1.3, the run then fails in a way that is not the tape's fault: an
 age older than 1.3 refuses a post-quantum key file as `unknown identity type`, and
 RESTORE.sh may call an envelope `DAMAGED` that is not. By hand, `age -d -i KEY` with
-an old age prints `error at line 3: unknown identity type`: the age, not the key.
+an old age prints `error at line 3: unknown identity type`. Age 1.3 or later prints the same
+for a key line not typed as the paper shows it (in capitals, starting
+`AGE-SECRET-KEY-PQ-1`): check `age --version` first, then the line.
 
 ### RESTORE.sh: an envelope is `DAMAGED`
 

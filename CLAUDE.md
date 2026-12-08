@@ -79,7 +79,7 @@ cargo fmt --check
 ```
 
 CI (`.github/workflows/ci.yml`) runs `fmt --check`, `clippy -D warnings`, `cargo test`
-(with GNU tar and the decompressors), a `docs/man` drift check and a non-blocking `cargo audit` — but only
+(with GNU tar and the decompressors), a `docs/man` drift check and a blocking `cargo audit` (item 323) — but only
 on pushes and PRs to `master`. Run `clippy`, `fmt --check`, and `cargo test` locally
 before committing; nothing checks a push to any other branch.
 

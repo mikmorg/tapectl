@@ -38,7 +38,7 @@ runs `config check` on every whole `config.toml` example, and refuses a hard-cod
 fmt before committing a change to the docs or the CLI.
 
 CI runs fmt, clippy, `cargo test` (with a GNU tar at the floor installed), the `docs/man` drift check and
-a non-blocking `cargo audit`, on pushes and pull requests to `master` only. Its runner
+a blocking `cargo audit` (ADR-0012 item 323), on pushes and pull requests to `master` only. Its runner
 is GitHub's `ubuntu-latest`, Ubuntu 26.04 as of 1.8.0, whose coreutils are uutils, so
 a change to `RESTORE.sh` should pass
 `tests/heir_restore.rs` in an `ubuntu:26.04` container as an ordinary user (root
@@ -46,7 +46,8 @@ hides a pipe-size difference), or in a pull request's CI, before it reaches `mas
 
 **Byte pins.** `tests/on_tape_golden.rs` is where the pins of the plaintext on-tape
 documents go (`RESTORE.sh`, `MANIFEST.toml`). Layout 2's pins were removed when the
-layout changed and Layout 3's are pinned once, with the release candidate, so none holds
+layout changed. Layout 3's have been pinned since 2.0.0, and each move since is an ADR-0012
+item, so every one holds
 today. Once pinned, a failure means the on-tape format changed: that is a decision
 recorded in an ADR, never a pin refreshed to make a test pass. No pin holds the bytes of
 a data slice: two tar versions write different streams.

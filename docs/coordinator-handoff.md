@@ -156,7 +156,7 @@ an older item, an issue body or a paragraph of `CLAUDE.md` misleads when read al
 | Items 9, 99, 112: units are never split; the `cut` unit | Every unit continues on the next cartridge at the early warning (288). |
 | Items 82 to 84, 94, 95, 123 to 125, 147, and the second half of 122's order: spanning by opt-in | No opt-in, one class in the plan, one bound, the queue filled to the warning (288, 289, D19, D20). Item 122's first rule (owed slices first) stands. |
 | Item 133: `volume rewrite` and compaction refuse a range | They carry it (288, D21). |
-| Item 258(a): `spanning` is `requires`' one entry | `requires` is empty on every Layout 3 tape (D1). |
+| Item 258(a): `spanning` is `requires`' one entry | `requires` was empty on every tape 2.0 and 2.1 wrote (D1); from 2.2.0 it is `["mlkem768x25519"]` (item 336). |
 | Items 88, 132: the heir joins a span in scratch space | Withdrawn by item 267: one stream across the swap. Items 131, 266 and 267 stand. |
 | Item 143: a range is never a source | Amended by item 260: a range is a source for the files it holds whole. |
 | Item 243: the on-tape authorization ends at the install | It ends when the drill passes on the production run (268). |

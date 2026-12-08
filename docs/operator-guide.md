@@ -4164,7 +4164,8 @@ sha256sum escrow.pub          # the 64 digits must be the sheet's FINGERPRINT
 tapectl init --operator mike --escrow-public-key escrow.pub   # the ORIGINAL identity
 ```
 
-A miscopied character is refused by `age-keygen` with `invalid checksum`; digits
+A miscopied character is refused by `age-keygen`, as `invalid checksum`, or as `invalid
+character data part` for a B, I, O or 1, which the key's alphabet lacks; digits
 that are not the FINGERPRINT mean the secret of another archive. 2.2.0 adopts only
 a post-quantum escrow: the X25519 escrow of a kit made before 2.2.0 is refused by
 name.
