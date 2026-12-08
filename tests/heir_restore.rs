@@ -727,7 +727,12 @@ fn the_age_version_parse_refuses_only_a_parsed_version_below_1_3() {
 }
 
 /// A tape that requires nothing (tapectl 2.0 and 2.1 wrote it) gets no age
-/// check at all: an age reporting 1.2.1 reads it, with no word about age.
+/// check from the tape: an age reporting 1.2.1 reads it, with no word about
+/// age, when the key given is not post-quantum (`tests/recorded_tape.rs`
+/// holds that on the recorded 2.0.0 tape and its X25519 keys). This harness's
+/// keys are post-quantum, and a post-quantum key file asks the age its
+/// version all the same (HEIR-1, ADR-0012 item 339): the refusal names the
+/// key file. An age that says 1.3.2 reads it with no word about age.
 #[test]
 fn a_tape_that_requires_nothing_is_read_with_any_age_and_no_check() {
     const STATED: &str = "requires = [\"mlkem768x25519\"]";
@@ -740,7 +745,7 @@ fn a_tape_that_requires_nothing_is_read_with_any_age_and_no_check() {
     let h = Heir::of(t);
     h.replace(0, file0.replacen(STATED, "requires = []", 1).as_bytes());
     h.replace(last, seal.replacen(STATED, "requires = []", 1).as_bytes());
-    age_saying(&h, "1.2.1");
+    age_saying(&h, "v1.3.2");
     let ka = key(&h, Who::TenantA);
     let dest = h.dest("out");
     let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
@@ -748,6 +753,17 @@ fn a_tape_that_requires_nothing_is_read_with_any_age_and_no_check() {
     assert_restored(t, UNIT_A, &dest);
     assert!(
         !o.stderr.contains("post-quantum") && !o.stderr.contains("age 1.3"),
+        "{}",
+        o.stderr
+    );
+    age_saying(&h, "1.2.1");
+    let dest = h.dest("out-old-age");
+    let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains(&format!(
+            "the key file '{ka}' holds a post-quantum key (AGE-SECRET-KEY-PQ-1...), which only age 1.3 or later can read"
+        )) && o.stderr.contains("version 1.2.1"),
         "{}",
         o.stderr
     );
@@ -767,6 +783,235 @@ fn a_tape_that_requires_nothing_is_read_with_any_age_and_no_check() {
         "{}",
         o.stderr
     );
+}
+
+// ---- a key file age cannot read (HEIR-1, ADR-0012 item 339) ----
+
+/// The key line of `who`'s key file (the one line that is not a comment).
+fn key_line(h: &Heir, who: Who) -> String {
+    let text = std::fs::read_to_string(h.key(who)).unwrap();
+    text.lines()
+        .find(|l| l.starts_with("AGE-SECRET-KEY-PQ-1"))
+        .unwrap_or_else(|| panic!("no post-quantum key line in {}", h.key(who).display()))
+        .to_string()
+}
+
+/// Write a key file of `text` beside the harness's keys; its path.
+fn bad_key(h: &Heir, name: &str, text: &str) -> String {
+    let p = h.root.path().join("keys").join(name);
+    std::fs::write(&p, text).unwrap();
+    p.to_string_lossy().into_owned()
+}
+
+/// The key line of TenantA's key with the character at `at` changed to
+/// another letter of the same case: a character miscopied from paper.
+fn miscopied(line: &str, at: usize) -> String {
+    let mut b = line.as_bytes().to_vec();
+    b[at] = if b[at] == b'Q' { b'P' } else { b'Q' };
+    String::from_utf8(b).unwrap()
+}
+
+/// What the stop for a key file age cannot read says, and does not say.
+fn assert_key_file_fault(o: &heir::Out, file: &str, age_words: &str, what: &str) {
+    assert_eq!(o.code, 1, "{what}: {}", o.all());
+    for needle in [
+        format!("FATAL: age cannot read the key file '{file}'"),
+        "age says: ".to_string(),
+        age_words.to_string(),
+        "This is about the key file, not the tape".to_string(),
+        "age --version".to_string(),
+        "1.3 or later".to_string(),
+        "typed exactly as the paper shows it, in capitals, starting AGE-SECRET-KEY-PQ-1"
+            .to_string(),
+    ] {
+        assert!(
+            o.stderr.contains(&needle),
+            "{what}: {needle:?}\n{}",
+            o.stderr
+        );
+    }
+    for never in [
+        "DAMAGED",
+        "another copy",
+        "Another copy",
+        "matched the envelope",
+    ] {
+        assert!(!o.all().contains(never), "{what}: {never:?}\n{}", o.all());
+    }
+    assert_eq!(
+        o.stderr.matches("FATAL").count(),
+        1,
+        "{what}: one stop\n{}",
+        o.stderr
+    );
+}
+
+/// HEIR-1: age reads every key file before the file it decrypts, so a key
+/// file it cannot read is a fault in that file, not envelope damage. A key
+/// typed in lowercase, one with a character miscopied, and an empty file each
+/// stop the run once, naming the file and age's words, and never call an
+/// envelope damaged or send the heir to another copy. A good key beside a bad
+/// one is the same stop (age itself stops at the bad file, whatever the
+/// order), naming the bad one. The fake age says what Go age 1.3.2 says
+/// (`examples/heir_age.rs`).
+#[test]
+fn a_key_file_age_cannot_read_is_named_and_never_called_envelope_damage() {
+    let t = two();
+    let h = Heir::of(t);
+    let good = key(&h, Who::TenantA);
+    let line = key_line(&h, Who::TenantA);
+    let lower = bad_key(&h, "lower.key", &format!("{}\n", line.to_lowercase()));
+    let miscopy = bad_key(&h, "miscopy.key", &format!("{}\n", miscopied(&line, 40)));
+    let empty = bad_key(&h, "empty.key", "");
+    for (file, words, keys) in [
+        (
+            &lower,
+            "error at line 1: unknown identity type",
+            vec![lower.as_str()],
+        ),
+        (
+            &miscopy,
+            "error at line 1: malformed secret key",
+            vec![miscopy.as_str()],
+        ),
+        (&empty, "no identities found", vec![empty.as_str()]),
+        (
+            &miscopy,
+            "error at line 1: malformed secret key",
+            vec![good.as_str(), miscopy.as_str()],
+        ),
+        (
+            &lower,
+            "error at line 1: unknown identity type",
+            vec![lower.as_str(), good.as_str()],
+        ),
+    ] {
+        let mut args = vec!["--restore"];
+        for k in &keys {
+            args.extend(["--key", k]);
+        }
+        let dest = h.dest("out");
+        args.extend(["--to", dest.to_str().unwrap()]);
+        let o = h.run(&args);
+        assert_key_file_fault(&o, file, words, &format!("{keys:?}"));
+        assert!(heir::tree(&dest).is_empty(), "{keys:?}: nothing restored");
+        let mut args = vec!["--find-envelope"];
+        for k in &keys {
+            args.extend(["--key", k]);
+        }
+        let o = h.run(&args);
+        assert_key_file_fault(&o, file, words, &format!("--find-envelope {keys:?}"));
+    }
+    // The good key alone still opens the tape.
+    let dest = h.dest("out-good");
+    let o = h.run(&["--restore", "--key", &good, "--to", dest.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_A, &dest);
+}
+
+/// HEIR-1: a key file that holds a post-quantum key line asks the age its
+/// version even where neither File 0 nor the seal marker reads (DI-1's
+/// path, where nothing of the tape says it requires mlkem768x25519): an age
+/// older than 1.3 is named, never left to call every envelope damaged.
+#[test]
+fn a_post_quantum_key_file_asks_the_age_its_version_when_file_0_and_the_seal_do_not_read() {
+    let t = two();
+    let last = t.files.len() - 1;
+    let h = Heir::of(t);
+    std::fs::write(h.root.path().join("files").join(".fail.0"), "").unwrap();
+    std::fs::write(
+        h.root.path().join("files").join(format!(".fail.{last}")),
+        "",
+    )
+    .unwrap();
+    age_saying(&h, "1.2.1");
+    let ka = key(&h, Who::TenantA);
+    let dest = h.dest("out");
+    let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    for needle in [
+        format!("the key file '{ka}' holds a post-quantum key (AGE-SECRET-KEY-PQ-1...), which only age 1.3 or later can read"),
+        "the age this script runs is version 1.2.1".to_string(),
+        "Nothing of this tape's envelopes or slices has been read.".to_string(),
+    ] {
+        assert!(o.stderr.contains(&needle), "{needle}\n{}", o.stderr);
+    }
+    assert!(!o.all().contains("DAMAGED"), "{}", o.all());
+    assert!(heir::tree(&dest).is_empty());
+}
+
+/// The real Go `age` (1.3 or later, when one is on PATH) refuses a key file
+/// in the words RESTORE.sh reads as a fault in that file: run under the real
+/// age, a lowercase key and a miscopied one each stop the run naming the file
+/// and age's own words (`unknown identity type`, `invalid checksum`), and the
+/// good key opens the harness's tape. Skips without such an age, and fails
+/// under `TAPECTL_REQUIRE_HEIR_TOOLS=1`.
+#[test]
+fn under_the_real_age_a_key_file_it_cannot_read_is_named_as_such() {
+    let Some(real) = real_age_1_3() else {
+        return;
+    };
+    let t = two();
+    let h = Heir::of(t);
+    h.link_tool("age", &real);
+    let good = key(&h, Who::TenantA);
+    let line = key_line(&h, Who::TenantA);
+    let lower = bad_key(&h, "lower.key", &format!("{}\n", line.to_lowercase()));
+    let miscopy = bad_key(&h, "miscopy.key", &format!("{}\n", miscopied(&line, 40)));
+    for (file, words) in [
+        (&lower, "error at line 1: unknown identity type"),
+        (
+            &miscopy,
+            "error at line 1: malformed secret key: invalid checksum",
+        ),
+    ] {
+        let o = h.run(&["--find-envelope", "--key", &good, "--key", file]);
+        assert_key_file_fault(&o, file, words, &format!("real age, {file}"));
+    }
+    let o = h.run(&["--find-envelope", "--key", &good]);
+    assert_eq!(o.code, 0, "real age, the good key: {}", o.all());
+    assert!(o.stdout.contains("The key opens"), "{}", o.stdout);
+}
+
+/// A real Go `age` 1.3 or later on PATH; `None` (with a line saying so)
+/// where there is none, unless `TAPECTL_REQUIRE_HEIR_TOOLS=1`.
+fn real_age_1_3() -> Option<std::path::PathBuf> {
+    let why = match heir::host_tool("age") {
+        None => "no `age` is on PATH".to_string(),
+        Some(age) => {
+            let out = std::process::Command::new(&age).arg("--version").output();
+            let text = out
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            let word = text.split_whitespace().next().unwrap_or("");
+            let word = word.strip_prefix('v').unwrap_or(word);
+            let mut parts = word.split('.');
+            let major: Option<u64> = parts.next().and_then(|m| m.parse().ok());
+            let minor: Option<u64> = parts.next().and_then(|m| {
+                m.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse()
+                    .ok()
+            });
+            match (major, minor) {
+                (Some(a), Some(b)) if (a, b) >= (1, 3) => {
+                    eprintln!("the real age: {} ({text})", age.display());
+                    return Some(age);
+                }
+                _ => format!(
+                    "the `age` on PATH ({}) says {text:?}, not 1.3 or later",
+                    age.display()
+                ),
+            }
+        }
+    };
+    assert!(
+        !optional_tools_required(),
+        "TAPECTL_REQUIRE_HEIR_TOOLS=1 and no real age 1.3 or later: {why}"
+    );
+    eprintln!("SKIPPED: the real-age check: {why}. Put Go age 1.3 or later on PATH to run it.");
+    None
 }
 
 // ---- --info ----
@@ -1752,6 +1997,248 @@ fn a_full_work_directory_while_an_envelope_is_unpacked_is_not_called_damage() {
         "{}",
         o.stderr
     );
+}
+
+// ---- a destination that fills (HEIR-3, ADR-0012 item 339) ----
+
+/// A `tar` that says the destination under `under` is full (it reads its
+/// input and writes nothing), and is the host's own tar for everything else:
+/// its version, and the envelopes unpacked in the work directory.
+fn full_tar(real: &Path, under: &Path) -> String {
+    format!(
+        "#!/bin/bash\nfor a; do case \"$a\" in --version) exec {real} \"$a\" ;; esac; done\n\
+         case \"$*\" in\n  *\"-C {under}/.tapectl-work\"*) exec {real} \"$@\" ;;\n  *\"-C {under}\"*)\n    \
+         cat >/dev/null\n    echo 'tar: big.bin: Cannot write: No space left on device' >&2\n    \
+         echo 'tar: Exiting with failure status due to previous errors' >&2\n    exit 2 ;;\nesac\n\
+         exec {real} \"$@\"\n",
+        real = real.display(),
+        under = under.display()
+    )
+}
+
+fn assert_full_named(o: &heir::Out, dest: &Path, what: &str) {
+    assert_eq!(o.code, 1, "{what}: {}", o.all());
+    for needle in [
+        format!(
+            "RESTORE INCOMPLETE: the destination {} is full",
+            dest.display()
+        ),
+        "No space left on device".to_string(),
+        "Nothing on the tape is wrong".to_string(),
+        "allow at least 4 KiB more for each file".to_string(),
+        "NOT RESTORED: ".to_string(),
+    ] {
+        assert!(
+            o.stdout.contains(&needle),
+            "{what}: {needle:?}\n{}",
+            o.all()
+        );
+    }
+    for never in ["another copy", "DAMAGED:", "work directory"] {
+        assert!(!o.all().contains(never), "{what}: {never:?}\n{}", o.all());
+    }
+}
+
+/// HEIR-3: a destination that fills while tar writes a unit is named as full,
+/// with nothing on the tape called wrong and no word of another copy; the
+/// damaged-file list is left, and the same command, run again once there is
+/// room, continues from it and finishes the unit.
+#[test]
+fn a_full_destination_is_named_as_one_and_the_same_command_continues() {
+    let t = two();
+    let h = Heir::of(t);
+    let real = heir::host_tool("tar").unwrap();
+    let dest = h.dest("out");
+    let ka = key(&h, Who::TenantA);
+    h.put_tool("tar", &full_tar(&real, &dest));
+    let args = ["--restore", "--key", &ka, "--to", dest.to_str().unwrap()];
+    let o = h.run(&args);
+    assert_full_named(&o, &dest, "one unit");
+    assert!(
+        o.stdout
+            .contains("run the same command again: it continues from the damaged-file list"),
+        "{}",
+        o.stdout
+    );
+    assert!(dest.join(".tapectl-damaged-files.txt").is_file());
+    h.link_tool("tar", &real);
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.stdout);
+    assert_restored(t, UNIT_A, &dest);
+    assert!(!dest.join(".tapectl-damaged-files.txt").exists());
+
+    // A named path: the same command with --overwrite.
+    let h = Heir::of(t);
+    let dest = h.dest("out");
+    h.put_tool("tar", &full_tar(&real, &dest));
+    let (path, _) = &unit_files(t, UNIT_A)[0];
+    let ka = key(&h, Who::TenantA);
+    let args = [
+        "--restore",
+        "--key",
+        &ka,
+        "--unit",
+        UNIT_A,
+        "--path",
+        path,
+        "--to",
+        dest.to_str().unwrap(),
+    ];
+    let o = h.run(&args);
+    assert_full_named(&o, &dest, "a named path");
+    assert!(
+        o.stdout
+            .contains("run the same command again with --overwrite"),
+        "{}",
+        o.stdout
+    );
+    h.link_tool("tar", &real);
+    let mut again = args.to_vec();
+    again.push("--overwrite");
+    let o = h.run(&again);
+    assert_eq!(o.code, 0, "{}", o.all());
+}
+
+/// HEIR-3, a restore of several units: the run stops at the unit whose
+/// destination filled, and names the one command that continues it and
+/// restores the units after it, which it did not begin; that command, run once
+/// there is room, restores both.
+#[test]
+fn a_full_destination_in_a_restore_of_several_units_names_the_command_that_continues() {
+    let t = two();
+    let h = Heir::of(t);
+    let real = heir::host_tool("tar").unwrap();
+    let to = h.dest("box");
+    let ke = key(&h, Who::Escrow);
+    h.put_tool("tar", &full_tar(&real, &to));
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ke,
+        "--to",
+        to.to_str().unwrap(),
+        "--all",
+    ]);
+    let first = [UNIT_A, UNIT_B]
+        .into_iter()
+        .find(|u| to.join(u).join(".tapectl-damaged-files.txt").is_file())
+        .unwrap_or_else(|| panic!("no unit holds a list: {}", o.all()));
+    let second = if first == UNIT_A { UNIT_B } else { UNIT_A };
+    assert_full_named(&o, &to.join(first), "several units");
+    assert!(
+        !to.join(second).exists(),
+        "{second} was not begun: {}",
+        o.all()
+    );
+    let cmd = format!(
+        "--restore --key KEY --unit {first} --unit {second} --to {}",
+        to.display()
+    );
+    assert!(o.stdout.contains(&cmd), "{cmd}\n{}", o.stdout);
+    assert!(
+        o.stdout.contains("which this run did not begin"),
+        "{}",
+        o.stdout
+    );
+    h.link_tool("tar", &real);
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ke,
+        "--unit",
+        first,
+        "--unit",
+        second,
+        "--to",
+        to.to_str().unwrap(),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_A, &to.join(UNIT_A));
+    assert_restored(t, UNIT_B, &to.join(UNIT_B));
+}
+
+/// HEIR-3: a damaged-file list the destination cannot take (here a full
+/// destination where a directory stands in the list's place) names the
+/// destination, never "the work directory", and does not offer --work for it.
+#[test]
+fn a_damaged_file_list_the_destination_cannot_take_names_the_destination() {
+    let h = Heir::of(two());
+    let real = heir::host_tool("tar").unwrap();
+    let dest = h.dest("out");
+    std::fs::create_dir(dest.join(".tapectl-damaged-files.txt")).unwrap();
+    h.put_tool("tar", &full_tar(&real, &dest));
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dest.to_str().unwrap(),
+        "--overwrite",
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    for needle in [
+        "FATAL: cannot write the damaged-file list".to_string(),
+        "Is a directory".to_string(),
+        format!("The destination {} cannot take it", dest.display()),
+        "Nothing on the tape is wrong".to_string(),
+        "run the same command again".to_string(),
+    ] {
+        assert!(o.stderr.contains(&needle), "{needle:?}\n{}", o.all());
+    }
+    assert!(!o.stderr.contains("work directory"), "{}", o.all());
+    assert!(!o.stderr.contains("--work"), "{}", o.all());
+}
+
+// ---- an awk that fails on the file table's path guard (HEIR-8) ----
+
+/// HEIR-8: the guard that holds every path of a unit's file table inside the
+/// destination fails closed: an awk that ends non-zero on it refuses the unit,
+/// naming awk and its status, and writes nothing of it; the run does not send
+/// the heir to another copy of the tape for it.
+#[test]
+fn an_awk_that_fails_on_the_table_path_guard_refuses_the_unit() {
+    let t = two();
+    let real = heir::host_tool("awk").unwrap();
+    for (mode, extra) in [
+        ("restore", vec![]),
+        ("path", vec!["--unit", UNIT_A, "--path", "."]),
+    ] {
+        let h = Heir::of(t);
+        h.put_tool(
+            "awk",
+            &format!(
+                "#!/bin/bash\ncase \"$*\" in\n  *'function refused('*) echo 'awk: out of memory' >&2; exit 2 ;;\nesac\nexec {} \"$@\"\n",
+                real.display()
+            ),
+        );
+        let dest = h.dest("out");
+        let ka = key(&h, Who::TenantA);
+        let mut args = vec!["--restore", "--key", &ka];
+        args.extend(extra);
+        args.extend(["--to", dest.to_str().unwrap()]);
+        let o = h.run(&args);
+        assert_eq!(o.code, 1, "{mode}: {}", o.all());
+        for needle in [
+            format!("awk could not check the paths of the file table of unit {UNIT_A}"),
+            "status 2".to_string(),
+            "awk: out of memory".to_string(),
+            "Nothing of this unit was written".to_string(),
+        ] {
+            assert!(
+                o.stderr.contains(&needle),
+                "{mode}: {needle:?}\n{}",
+                o.all()
+            );
+        }
+        assert!(!o.all().contains("another copy"), "{mode}: {}", o.all());
+        assert!(
+            !o.stdout.contains("RESTORE COMPLETE"),
+            "{mode}: {}",
+            o.all()
+        );
+        assert!(heir::tree(&dest).is_empty(), "{mode}: nothing restored");
+    }
 }
 
 // ---- damaged slices and the damaged-file list ----

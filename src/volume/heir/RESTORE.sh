@@ -466,6 +466,50 @@ not_a_recipient() { # <age's words>
   printf '%s' "$1" | grep -i -e 'no identity matched' -e 'no matching keys found' >/dev/null 2>&1
 }
 
+# age reads every key file it is given before the file it decrypts, and stops
+# at the first it cannot read. Go age (1.2 and 1.3) then says 'reading "KEY":
+# failed to read "KEY": ...': "unknown identity type" (an age older than 1.3
+# on a post-quantum key, or a key line not typed as the paper shows it),
+# "malformed secret key: invalid checksum" or "mixed case" (a character
+# miscopied), "no identities found" (no key line). That is a fault in the key
+# file, never in the tape (HEIR-1): one stop, naming the file and age's words,
+# and no envelope or slice is called damaged. Returns 0, with the words of the
+# stop in REPLY, when age's words are about a key file.
+key_file_fault() { # <age's words>
+  local rest reason k named=""
+  case $1 in
+  *'failed to read "'* | *'error: reading "'*) ;;
+  *) return 1 ;;
+  esac
+  for k in ${KEYS[@]+"${KEYS[@]}"}; do
+    case $1 in
+    *"reading \"$k\": "*)
+      named=$k
+      break
+      ;;
+    esac
+  done
+  case $1 in
+  *'failed to read "'*) rest=${1#*'failed to read "'} ;;
+  *) rest=${1#*'error: reading "'} ;;
+  esac
+  rest=${rest%%$'\n'*}
+  reason=${rest#*'": '}
+  if [ -n "$named" ]; then
+    named="the key file '$(safe_str "$named")'"
+  else
+    named="one of the key files given"
+  fi
+  REPLY="age cannot read $named. age says: $(safe_str "$reason")
+       This is about the key file, not the tape: nothing on the tape has been called damaged.
+       Check two things, then run the same command again:
+       - \`age --version\` must say 1.3 or later: an older age cannot read a post-quantum key file, and says \"unknown identity type\";
+       - the key line in that file must be typed exactly as the paper shows it, in capitals, starting AGE-SECRET-KEY-PQ-1
+         (AGE-SECRET-KEY-1 for a key made before tapectl 2.2.0), with nothing else on its line.
+       age stops at the first key file it cannot read: give only files that are keys."
+  return 0
+}
+
 free_kb() { # <directory>: free KiB, or nothing when df cannot say
   { df -Pk -- "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'; } || true
 }
@@ -1039,10 +1083,31 @@ unknown_features() {
 }
 
 # 1 once File 0 or a seal marker of this run requires mlkem768x25519
-# (check_requires); PQ_WHAT names the first that did.
+# (check_requires; PQ_WHAT names the first that did), or a key file given
+# holds a post-quantum key (PQ_KEYFILE, below).
 PQ_TAPE=0
 PQ_WHAT=""
 AGE_CHECKED=0
+
+# A key file that holds a post-quantum key line (AGE-SECRET-KEY-PQ-1) asks the
+# age its version too, whatever the tape states: where neither File 0 nor the
+# seal marker reads, nothing else would, and an age older than 1.3 cannot read
+# such a key file (HEIR-1). PQ_KEYFILE names the first.
+PQ_KEYFILE=""
+key_holds_pq() { # <key file>
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in AGE-SECRET-KEY-PQ-1*) return 0 ;; esac
+  done <"$1" 2>/dev/null
+  return 1
+}
+for k in ${KEYS[@]+"${KEYS[@]}"}; do
+  if key_holds_pq "$k"; then
+    PQ_KEYFILE=$k
+    PQ_TAPE=1
+    break
+  fi
+done
 
 # A feature this script does not know is refused by name. One it knows is
 # noted: mlkem768x25519 is what check_age asks the age for.
@@ -1051,7 +1116,7 @@ check_requires() { # <what> <file>
   all=$(requires_of "$2")
   case " $all " in
   *" mlkem768x25519 "*)
-    [ "$PQ_TAPE" = 1 ] || PQ_WHAT=$1
+    [ -n "$PQ_WHAT" ] || PQ_WHAT=$1
     PQ_TAPE=1
     ;;
   esac
@@ -1085,7 +1150,11 @@ check_age() {
   major=${word%%.*}
   rest=${word#*.}
   minor=${rest%%[!0-9]*}
-  why="this tape's files are sealed to post-quantum keys ($PQ_WHAT requires mlkem768x25519), which only age 1.3 or later can read"
+  if [ -n "$PQ_WHAT" ]; then
+    why="this tape's files are sealed to post-quantum keys ($PQ_WHAT requires mlkem768x25519), which only age 1.3 or later can read"
+  else
+    why="the key file '$(safe_str "$PQ_KEYFILE")' holds a post-quantum key (AGE-SECRET-KEY-PQ-1...), which only age 1.3 or later can read"
+  fi
   get="age 1.3 or later: if you have the Heir Kit, the \`age\` in the Heir Kit, beside this RESTORE.sh; otherwise a release of 1.3.0 or later from https://github.com/FiloSottile/age/releases (its Linux build needs no installation). The age that Ubuntu 26.04 and Debian 13 (trixie) install, 1.2.1, is too old. Put the directory that holds the newer age first on PATH (PATH=/that/directory:\$PATH) and run the same command again."
   if [ "$major" = "$word" ] || ! is_uint "$major" || ! is_uint "$minor" || [ "${#major}" -gt 9 ] || [ "${#minor}" -gt 9 ]; then
     warn "the age this script runs ($(safe_str "${path:-age}")) gives a version this script cannot read ('$shown'), and $why. Going on: if this age is older than 1.3 it cannot read the files: it refuses a post-quantum key file (\"unknown identity type\"), and this script may then call an envelope damaged that is not. If it does, use $get"
@@ -1630,6 +1699,10 @@ try_envelope_at() { # <position of this copy> <primary position> <true bytes> <h
   arc=$(cat "$WORK/age.rc" 2>/dev/null || echo 1)
   trc=$(cat "$WORK/tar.rc" 2>/dev/null || echo 1)
   text="$(cat "$WORK/age.err" "$WORK/tar.err" 2>/dev/null || true)"
+  if [ "$arc" != 0 ] && key_file_fault "$(cat "$WORK/age.err" 2>/dev/null || true)"; then
+    rm -rf "$dir"
+    die "$REPLY"
+  fi
   if [ "$arc" != 0 ] && not_a_recipient "$text"; then
     rm -rf "$dir"
     return 2
@@ -2482,6 +2555,10 @@ prepare_slice() { # <slice number>
   text="$(cat "$WORK/age.err" "$WORK/decomp.err" 2>/dev/null || true)"
   [ -z "$msg" ] || text="${text:+$text
 }$msg"
+  if [ "$arc" != 0 ] && key_file_fault "$(cat "$WORK/age.err" 2>/dev/null || true)"; then
+    rm -f "$WORK/slice.plain"
+    feeder_fatal "$REPLY"
+  fi
   if is_full_text "$text"; then
     feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. Nothing on the tape is wrong: free space there or give --work DIR on a larger disk."
   fi
