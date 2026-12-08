@@ -1220,10 +1220,7 @@ digits must be the FINGERPRINT printed above, in the same order
 character was miscopied (age-keygen refuses a wrong one with
 \"invalid checksum\") or this is the secret of a different
 archive. The same escrow.key is what every recovery tool takes
-{as_its_key}
-    ./RESTORE.sh --list --key escrow.key
-    ./RESTORE.sh --restore --key escrow.key --all --to ./out
-    age -d -i escrow.key -o catalog.db catalog.db.age
+{recovery_lines}
     tapectl catalog rebuild --from-volume --device /dev/nst0 \\
         --key escrow.key
 
@@ -1263,7 +1260,7 @@ it, or quit to stop. The files left out are restored from
 another copy of the same unit (another cartridge that holds it),
 with that list:
 
-    ./RESTORE.sh --restore \\
+    {restore_cmd} --restore \\
         --paths-from ./out/UNIT/.tapectl-damaged-files.txt \\
         --key escrow.key --to ./out/UNIT
 
@@ -1357,7 +1354,7 @@ WHAT TO DO FIRST
    PAIR) and give init that file:
 
        export TAPECTL_HOME=/recovery/home
-       {keygen} -y escrow.key > escrow.pub
+       age-keygen -y escrow.key > escrow.pub
        tapectl init --operator ANY_NAME \\
            --escrow-public-key escrow.pub
 
@@ -1408,32 +1405,45 @@ GENERATED
         program_entry = program_entry(f.program.as_ref(), f.static_binary.as_ref()),
         program_hint = program_hint(f.program.as_ref(), f.static_binary.as_ref()),
         pair_check = pair_check(f.age.as_ref()),
-        as_its_key = as_its_key(f.age.as_ref()),
+        recovery_lines = recovery_lines(f.age.as_ref()),
+        restore_cmd = match f.age {
+            Some(AgeFact::InKit { .. }) => "\"$KIT/RESTORE.sh\"",
+            _ => "./RESTORE.sh",
+        },
         age_tool_note = age_tool_note(f.age.as_ref()),
         age_entry = age_entry(f.age.as_ref()),
-        keygen = match f.age {
-            Some(AgeFact::InKit { .. }) => "./age-keygen",
-            _ => "age-keygen",
-        },
     )
 }
 
-/// HOW TO CHECK THE PAIR's commands (item 336). With age in the kit, the
-/// check runs the kit's own age-keygen, and says why the `./`; otherwise
-/// any age 1.3 or newer.
+/// HOW TO CHECK THE PAIR's commands (item 336), File 1's words exactly
+/// (`age-keygen -y escrow.key > escrow.pub`, then `sha256sum escrow.pub`).
+/// With age in the kit, the heir first puts the kit's folder first on PATH
+/// by its real path, from a working folder of their own: the secret is
+/// typed there, never onto the kit's medium (often a USB stick, which
+/// travels with the kit). Otherwise any age 1.3 or newer.
 fn pair_check(age: Option<&AgeFact>) -> String {
     match age {
         Some(AgeFact::InKit { version, .. }) => format!(
             "\
-Type the secret, alone, on one line of a file (say escrow.key)
-in this kit's folder, and run these two commands there:
+Work in a folder of your own on this machine's disk, NOT on the
+kit's medium: the secret must never be left beside the kit. Put
+this kit's folder first on PATH, so that the age and age-keygen
+in it (age {version}) run, not an older age the machine may
+have, which cannot read this kind of secret. Give the folder's
+real path, where the kit's medium is mounted
+(/media/usb/heir-kit below is only an example):
 
-    ./age-keygen -y escrow.key > escrow.pub
+    KIT=/media/usb/heir-kit
+    export PATH=\"$KIT:$PATH\"
+    command -v age-keygen
+
+The last command must print the kit's folder followed by
+/age-keygen. Then type the secret, alone, on one line of a file
+in your own folder (say escrow.key), and there run these two
+commands:
+
+    age-keygen -y escrow.key > escrow.pub
     sha256sum escrow.pub
-
-The ./ runs the age-keygen in this kit (age {version}), not one
-the machine may have: an age-keygen older than 1.3 cannot read
-this kind of secret.
 "
         ),
         _ => "\
@@ -1449,19 +1459,31 @@ says which you have):
     }
 }
 
-/// The lead into the recovery commands (item 336): with age in the kit,
-/// the kit's folder goes first on PATH, so RESTORE.sh, which runs `age`
-/// from PATH, and the `age -d` line run the kit's age.
-fn as_its_key(age: Option<&AgeFact>) -> String {
+/// The recovery commands (item 336). With age in the kit they run from
+/// the heir's own folder, the kit's folder first on PATH (so RESTORE.sh,
+/// which runs `age` from PATH, and the `age -d` line run the kit's age),
+/// the kit's RESTORE.sh and catalog.db.age named by their path, and the
+/// plaintext catalog written to the heir's folder, not the kit's medium.
+fn recovery_lines(age: Option<&AgeFact>) -> String {
     match age {
         Some(AgeFact::InKit { .. }) => "\
-as its key. First, in this kit's folder, put the kit's age first
-on PATH, so that RESTORE.sh and the age command below run it and
-not an older age the machine may have:
+as its key. Run these from your own folder, with the kit's
+folder first on PATH as above (in a new shell, set KIT and PATH
+again): the kit's RESTORE.sh and catalog.db.age are named by
+their path.
 
-    export PATH=\"$PWD:$PATH\""
+    \"$KIT/RESTORE.sh\" --list --key escrow.key
+    \"$KIT/RESTORE.sh\" --restore --key escrow.key \\
+        --all --to ./out
+    age -d -i escrow.key -o catalog.db \"$KIT/catalog.db.age\""
             .to_string(),
-        _ => "as its key:\n".to_string(),
+        _ => "\
+as its key:
+
+    ./RESTORE.sh --list --key escrow.key
+    ./RESTORE.sh --restore --key escrow.key --all --to ./out
+    age -d -i escrow.key -o catalog.db catalog.db.age"
+            .to_string(),
     }
 }
 
@@ -3772,19 +3794,31 @@ mod tests {
                     "{what}: {entry}"
                 );
             }
-            assert!(
-                text.contains("    ./age-keygen -y escrow.key > escrow.pub\n"),
-                "{what}: the pair check runs the kit's age-keygen:\n{text}"
-            );
-            assert!(
-                text.contains("    export PATH=\"$PWD:$PATH\"\n    ./RESTORE.sh --list"),
-                "{what}: the kit's age goes first on PATH before RESTORE.sh:\n{text}"
-            );
+            assert!(!text.contains("./age-keygen"), "{what}:\n{text}");
+            assert!(!text.contains("./RESTORE.sh"), "{what}:\n{text}");
+            let kit_path = text
+                .find("    KIT=/media/usb/heir-kit\n    export PATH=\"$KIT:$PATH\"\n")
+                .unwrap_or_else(|| panic!("{what}: the kit's folder goes first on PATH:\n{text}"));
+            let check = text
+                .find(&file1_pair_check())
+                .unwrap_or_else(|| panic!("{what}: File 1's check:\n{text}"));
+            assert!(kit_path < check, "{what}: PATH is set before the check");
+            for line in [
+                "    \"$KIT/RESTORE.sh\" --list --key escrow.key\n",
+                "    \"$KIT/RESTORE.sh\" --restore --key escrow.key \\\n        --all --to ./out\n",
+                "    age -d -i escrow.key -o catalog.db \"$KIT/catalog.db.age\"\n",
+                "    \"$KIT/RESTORE.sh\" --restore \\\n        --paths-from",
+            ] {
+                assert!(text.contains(line), "{what} lacks {line:?}:\n{text}");
+            }
             let flat = flat(&text);
             for needle in [
                 "age 1.3.2 (age-encryption.org), the program that decrypts the tapes",
                 "It is static: it needs no library from the machine and no installation.",
-                "The ./ runs the age-keygen in this kit (age 1.3.2)",
+                "so that the age and age-keygen in it (age 1.3.2) run",
+                "Work in a folder of your own on this machine's disk, NOT on the kit's medium",
+                "Give the folder's real path, where the kit's medium is mounted",
+                "type the secret, alone, on one line of a file in your own folder",
                 "age-LICENSE The licence age is distributed under (BSD 3-Clause)",
                 "This kit's folder holds age 1.3.2",
             ] {
@@ -4078,6 +4112,79 @@ mod tests {
                 })
                 .collect();
             assert!(wide.is_empty(), "{age:?}: wider than 64: {wide:#?}");
+        }
+    }
+
+    /// The pair check as File 1 (`layout::generate_system_guide_v2`, the
+    /// guide on every tape) words it: its two backquoted commands, as the
+    /// sheet's two indented command lines.
+    fn file1_pair_check() -> String {
+        let guide = crate::volume::layout::generate_system_guide_v2("L6-0001", 4);
+        let guide = flat(&guide);
+        let span = |from: usize, start: &str| -> (String, usize) {
+            let at = guide[from..]
+                .find(&format!("`{start}"))
+                .unwrap_or_else(|| panic!("File 1 has `{start}"))
+                + from
+                + 1;
+            let end = at + guide[at..].find('`').unwrap();
+            (guide[at..end].to_string(), end)
+        };
+        let (keygen, end) = span(0, "age-keygen -y escrow.key");
+        let (sum, _) = span(end, "sha256sum ");
+        assert_eq!(
+            (keygen.as_str(), sum.as_str()),
+            (
+                "age-keygen -y escrow.key > escrow.pub",
+                "sha256sum escrow.pub"
+            ),
+            "the File 1 wording this sheet follows"
+        );
+        format!("\n    {keygen}\n    {sum}\n")
+    }
+
+    /// Item 336: the sheet's pair check is File 1's word for word, with age
+    /// in the kit, without it, and in the general text; no `./age-keygen`.
+    #[test]
+    fn the_pair_check_is_file_1s_word_for_word() {
+        let want = file1_pair_check();
+        let mut variants = vec![("general", None)];
+        variants.push((
+            "in the kit",
+            Some(AgeFact::InKit {
+                version: "1.3.2".into(),
+                arch: "x86_64".into(),
+                age: (HEIR_AGE.age_sha256.into(), HEIR_AGE.age_bytes),
+                age_keygen: (HEIR_AGE.keygen_sha256.into(), HEIR_AGE.keygen_bytes),
+            }),
+        ));
+        variants.push((
+            "at its release",
+            Some(AgeFact::AtRelease {
+                version: "1.3.2".into(),
+                url: HEIR_AGE.tarball_url.into(),
+                tarball_name: heir_age::tarball_name(&HEIR_AGE),
+                sha256: HEIR_AGE.tarball_sha256.into(),
+            }),
+        ));
+        for (what, age) in variants {
+            let mut f = facts_for(&[], &[]);
+            f.age = age;
+            let txt = render_cover_text(&f);
+            let section = txt.find("HOW TO CHECK THE PAIR\n---").unwrap();
+            let next = section + txt[section..].find("\nThe first writes").unwrap();
+            assert!(
+                txt[section..next].contains(&want),
+                "{what}: the check is File 1's {want:?}:\n{}",
+                &txt[section..next]
+            );
+            assert!(!txt.contains("./age-keygen"), "{what}");
+            // Step 5 derives escrow.pub with the same command.
+            let step5 = txt.find("5. If you do have tapectl").unwrap();
+            assert!(
+                txt[step5..].contains("       age-keygen -y escrow.key > escrow.pub\n"),
+                "{what}"
+            );
         }
     }
 }
