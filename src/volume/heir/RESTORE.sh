@@ -137,6 +137,9 @@ GAVE_UP=0        # 1 once the heir said "I do not have it" for this unit
 QUIT=0           # 1 once the heir typed quit
 TO_HELD_LIST=0   # 1 when --to held an earlier run's damaged-file list
 TAR_FAILED=0     # 1 once tar ended non-zero under --no-file-check: no check judges it, so the run is incomplete (item 301)
+DEST_FULL=""     # the destination tar said is full, once it has (HEIR-3)
+DEST_FULL_TEXT="" # tar's words for it
+NOT_BEGUN=""     # the units of a restore of several not begun after DEST_FULL
 DRIVE_HOLDS=""   # the slice the last "done" probe found the cartridge in the drive does hold
 ABSENT_HOW=fresh # which restore says what to do about slices not in the drive: fresh, continue, path or repair
 ABSENT_DEST=""
@@ -449,6 +452,28 @@ die_io() { # <what failed> <text the tool printed> <directory written to>
   echo "       (a directory on a file system that holds files and directories), and run the same command again." >&2
   : >"$WORK/fatal.flag" 2>/dev/null || true
   exit 1
+}
+
+# The same, for the destination: the restored files and the damaged-file list
+# are written there, never in the work directory (HEIR-3).
+die_dest_io() { # <what failed> <text the tool printed> <destination>
+  echo "FATAL: $1: $(printf '%s' "${2:-}" | head -n 1)" >&2
+  echo "       The destination $(safe_str "$3") cannot take it: it is full, or not writable." >&2
+  echo "       Nothing on the tape is wrong. Free space there (or make it writable) and run the same command again;" >&2
+  echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+  : >"$WORK/fatal.flag" 2>/dev/null || true
+  exit 1
+}
+
+# tar's words for a destination that has no room: only these. tar's "Cannot
+# change mode" or "Cannot create symlink" ("Operation not permitted") on a file
+# system that keeps no Unix permissions is no full disk: the per-file check
+# judges the files, and the restore goes on.
+is_space_text() {
+  case $(printf '%s' "$1" | tr 'A-Z' 'a-z') in
+  *"no space left"* | *"disk quota"* | *"read-only file system"*) return 0 ;;
+  esac
+  return 1
 }
 
 is_full_text() {
@@ -2705,6 +2730,17 @@ unesc() {
 
 # What tar's non-zero status means to the heir: the per-file check decides what
 # was restored, and under --no-file-check no check runs, so nothing does.
+# A tar that ended non-zero, saying the destination has no room: the run
+# stops after this unit's check and list (HEIR-3).
+dest_full_check() { # <destination>
+  local text
+  text=$(cat "$WORK/tar.err" 2>/dev/null || true)
+  is_space_text "$text" || return 0
+  DEST_FULL=$1
+  DEST_FULL_TEXT=$(printf '%s
+' "$text" | awk '{ l = tolower($0) } l ~ /no space left|disk quota|read-only file system/ { print; exit }' || true)
+}
+
 tar_status_note() { # <status>
   if [ "$NO_FILE_CHECK" = 1 ]; then
     TAR_FAILED=1
@@ -3188,11 +3224,15 @@ write_damaged_list() { # <destination> <name> <uuid> <version> <file of paths>
   {
     printf '#tapectl-damaged-files\t1\tunit=%s\tuuid=%s\tversion=%s\n' "$2" "$3" "$4"
     cat "$5"
-  } >"$list" || die_io "cannot write the damaged-file list" "" "$1"
+  } 2>"$WORK/list.err" >"$list" || die_dest_io "cannot write the damaged-file list $(safe_str "$list")" "$(cat "$WORK/list.err" 2>/dev/null || true)" "$1"
 }
 
 print_damaged() { # <file of paths> <count> <list path>
-  say "DAMAGED: $2 path(s) were left out or failed the check. They are listed in $3:"
+  if [ -n "$DEST_FULL" ]; then
+    say "NOT RESTORED: $2 path(s) were not written whole, the destination being full, or failed the check. They are listed in $3:"
+  else
+    say "DAMAGED: $2 path(s) were left out or failed the check. They are listed in $3:"
+  fi
   awk "$AWK_INDEX_COMMON"' NR <= 41 { print "  " vis($0) }' "$1"
   if [ "$2" -gt 40 ]; then say "  ... and $(($2 - 40)) more, in the list."; fi
 }
@@ -3384,6 +3424,7 @@ restore_one() { # <chosen row> <destination>
     tarrc=$(cat "$WORK/tar.rc" 2>/dev/null || echo "?")
     if [ "$tarrc" != 0 ]; then
       tar_status_note "$tarrc"
+      dest_full_check "$dest"
     fi
     case $state in
     done) break ;;
@@ -3401,11 +3442,12 @@ restore_one() { # <chosen row> <destination>
       set -- $state
       if [ "$tarrc" = 0 ] && [ "${2:-}" = "$NSL" ]; then break; fi
       warn "tar stopped reading at slice ${2:-?} (tar: $(head -n 2 "$WORK/tar.err" 2>/dev/null | tr '\n' ' ')); the slices from there on were not given to it."
-      for ((k = ${2:-1}; k <= NSL; k++)); do mark_bad "$k" "tar stopped reading before it"; done
+      for ((k = ${2:-1}; k <= NSL; k++)); do mark_bad "$k" "tar stopped reading before it${DEST_FULL:+: the destination is full}"; done
       break
       ;;
     *) break ;;
     esac
+    [ -z "$DEST_FULL" ] || break
   done
   # What was left out, and why.
   local nbad
@@ -3444,6 +3486,7 @@ restore_one() { # <chosen row> <destination>
     report_absent "$WORK/damaged.paths"
   else
     rm -f -- "$list"
+    if [ "$NO_FILE_CHECK" = 0 ]; then DEST_FULL=""; fi
   fi
   print_id_map "$pos" "$idm"
   UNITS_DONE=$((UNITS_DONE + 1))
@@ -3842,6 +3885,7 @@ restore_paths() { # <destination> <how>
     tarrc=$(cat "$WORK/tar.rc" 2>/dev/null || echo "?")
     if [ "$tarrc" != 0 ]; then
       tar_status_note "$tarrc"
+      dest_full_check "$dest"
     fi
     case $state in
     done) break ;;
@@ -3861,6 +3905,7 @@ restore_paths() { # <destination> <how>
       break
       ;;
     esac
+    [ -z "$DEST_FULL" ] || break
   done
   if [ -s "$WORK/absent.slices" ] && [ ! -s "$WORK/absent.paths" ]; then
     note "$(wc -l <"$WORK/left.out" | tr -d ' ') of the paths lie in slices this tape does not hold whole (a unit across cartridges, or a tape that ended early): they were not read and stay on the list."
@@ -3924,6 +3969,7 @@ restore_paths() { # <destination> <how>
     report_absent "$WORK/damaged.paths"
   fi
   DAMAGED_TOTAL=$((DAMAGED_TOTAL + counted))
+  if [ "$ndam" -eq 0 ] && [ "$NO_FILE_CHECK" = 0 ]; then DEST_FULL=""; fi
   if [ "$NO_FILE_CHECK" = 1 ] && [ "$how" != path ] && [ "$merged" = 0 ] && [ "$LIST_LEFT" -gt 0 ]; then
     if [ "$LIST_EXISTED" = 1 ]; then
       say "The damaged-file list in $dest is kept with $LIST_LEFT path(s): --no-file-check judges nothing, so no path leaves it. The same run without --no-file-check (or the repair, --paths-from, on a tape that holds them) removes each path that passes."
@@ -4098,9 +4144,12 @@ do_restore() {
       done <"$WORK/chosen.txt"
     fi
     # fd 3, so that nothing a unit's restore runs can read the list from stdin.
+    local begun=0
     while IFS= read -r row <&3; do
       IFS='|' read -r _ _ name _ <<<"$row"
       [ "$QUIT" = 0 ] || break
+      [ -z "$DEST_FULL" ] || break
+      begun=$((begun + 1))
       if [ "$n" -eq 1 ]; then
         dest=$TO
       elif unit_name_refused "$name"; then
@@ -4112,6 +4161,9 @@ do_restore() {
       fi
       restore_one "$row" "$dest"
     done 3<"$WORK/chosen.txt"
+    if [ -n "$DEST_FULL" ]; then
+      NOT_BEGUN=$(awk -F'|' -v n="$begun" 'NR > n { print $3 }' "$WORK/chosen.txt")
+    fi
   fi
   say "The tar used: ${TAR_NAME:-unknown}. What it does not restore: $TAR_LOSES."
   if [ "$QUIT" = 1 ]; then
@@ -4123,6 +4175,10 @@ do_restore() {
   fi
   if [ -n "$NAME_REFUSED" ]; then
     say "RESTORE INCOMPLETE: unit(s) $NAME_REFUSED have a name that is not one tapectl gives a unit, so nothing of them was restored under --to (see the WARNING): restore each alone, --unit NAME --to DIR."
+  fi
+  if [ -n "$DEST_FULL" ]; then
+    say_dest_full
+    return 1
   fi
   if [ "$DAMAGED_TOTAL" -gt 0 ]; then
     say "RESTORE INCOMPLETE: $DAMAGED_TOTAL path(s) are damaged or left out; restore them from another copy (the list is the one repair: give it to --paths-from on a tape that holds the same version)."
@@ -4137,6 +4193,35 @@ do_restore() {
     say "RESTORE COMPLETE: the named path(s) of unit $(safe_str "$U_NAME") are restored into $TO."
   else
     say "RESTORE COMPLETE: $UNITS_DONE unit(s) restored into $TO."
+  fi
+}
+
+# The end of a run whose destination filled (HEIR-3): nothing on the tape is
+# wrong, and the way on is the command that continues from the damaged-file
+# list this run left: the same command for one unit or a repair, the named
+# paths again with --overwrite, and for several units the one that filled with
+# the units not begun after it.
+say_dest_full() {
+  local unit units="" n
+  say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong: the files not restored are not damaged on the tape, they found no room."
+  say "Free space there: a unit of many small files takes more room than its bytes (allow at least 4 KiB more for each file). Then:"
+  if [ ${#PATHS[@]} -gt 0 ]; then
+    say "  run the same command again with --overwrite: the named paths are restored again."
+  elif [ -n "$PATHS_FROM" ] || [ "$RUN_UNITS" -le 1 ]; then
+    say "  run the same command again: it continues from the damaged-file list in $(safe_str "$DEST_FULL"), and restores only what that list names."
+  else
+    unit=${DEST_FULL#"$TO"/}
+    units="--unit $(safe_str "$unit")"
+    while IFS= read -r n; do
+      [ -n "$n" ] || continue
+      units="$units --unit $(safe_str "$n")"
+    done <<<"$NOT_BEGUN"
+    say "  $0 --restore --key KEY $units --to $(safe_str "$TO")"
+    if [ -n "$NOT_BEGUN" ]; then
+      say "  It continues unit $(safe_str "$unit") from the damaged-file list in its directory, and restores the unit(s) after it, which this run did not begin."
+    else
+      say "  It continues unit $(safe_str "$unit") from the damaged-file list in its directory."
+    fi
   fi
 }
 
