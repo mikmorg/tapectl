@@ -5774,7 +5774,9 @@ slice was sealed to a key you have not supplied — the data is not corrupt.
 Every file on this tape is sealed to post-quantum keys
 (`AGE-SECRET-KEY-PQ-1...`), which only age 1.3 or later reads: an older
 `age` opens no file of this tape, and refuses such a key file as
-`unknown identity type` (`age --version` says which you have).
+`unknown identity type` (`age --version` says which you have), as any
+age does a key line not typed as the paper shows it (in capitals,
+starting `AGE-SECRET-KEY-PQ-1`).
 `age-keygen -y YOUR_KEY.age.key` (age 1.3 or later) shows whether a file is
 a key at all (it prints that one key's public `age1pq1...` line, or an
 error), and the guide on this tape (File 1, "Which file is your key")
@@ -6012,7 +6014,7 @@ missing or differs.
 
 ## Troubleshooting
 
-- **age: "failed to decrypt and authenticate payload chunk"** (age 1.1.1) — the
+- **age: "failed to decrypt and authenticate payload chunk"** (age 1.3.2) — the
 file still has 512KB block padding, or a part of it is damaged. Re-run
 `truncate -s <bytes>` to the exact `encrypted_bytes` shown above (a slice's
 `size_bytes` in MANIFEST.toml is its PLAIN length: never trim to that); if the
@@ -6027,9 +6029,10 @@ missing, left out, or the first begins in the middle of a file. The check
 against the file table names what is missing; tar's exit status never does.
 - **sha256 mismatch** — re-read the slice from tape; a short read or the wrong
 block mode (must be 512KB fixed) is the usual cause.
-- **age: "unknown identity type"** (reading a key file) — your `age` is
-older than 1.3 and cannot read a post-quantum key (`age --version`); use
-age 1.3 or later. The key and the slice are not at fault.
+- **age: "unknown identity type"** (reading a key file) — an `age` older
+than 1.3, which cannot read a post-quantum key, or a key line not typed as
+the paper shows it (in capitals, starting `AGE-SECRET-KEY-PQ-1`). Check
+`age --version` (1.3 or later), then the key file. The slice is not at fault.
 - **age: "no identity matched any of the recipients"** — none of the keys
 you passed is the one this slice was sealed to. It may be an older key from
 before a rotation (see "Which key"), or the operator key, which can read
