@@ -1,0 +1,329 @@
+//! `scripts/first-run.sh` for tapectl 2.2.0's post-quantum keys (ADR-0012
+//! items 336 and 337), run for real with stubs first on `PATH`: no tape, no
+//! account, no sudo (the `sudo` stub only records what it was asked), and
+//! `--auto`, so no prompt reads a terminal.
+//!
+//! - `--upgrade` from an installed 2.0 or 2.1 refuses by name before anything
+//!   changes (item 337). The installed binary is a stub reached through
+//!   `TAPECTL_INSTALL_BIN`, the seam `scripts/upgrade-mhvtl.sh` uses; a stub
+//!   saying 2.2.0 is the positive control.
+//! - Step 2 requires `age` and `age-keygen` 1.3.0 or newer, names what it
+//!   found, and installs the pinned release when they are older (item 336).
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+struct Rig {
+    tmp: TempDir,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        for d in ["h", "state", "work", "bin", "inst", "backup", "home"] {
+            std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+        }
+        let rig = Rig { tmp };
+        // Every stub logs its call; none reaches the host.
+        let calls = rig.p("calls");
+        let calls = calls.display();
+        for (name, body) in [
+            ("sudo", format!("echo \"sudo $*\" >> {calls}\nexit 0")),
+            ("curl", format!("echo \"curl $*\" >> {calls}\nexit 22")),
+            // Other sessions on the host may run tapectl as this user.
+            ("pgrep", "exit 1".to_string()),
+            ("systemctl", "echo inactive\nexit 3".to_string()),
+            ("mt", "exit 0".to_string()),
+            ("sg_read_attr", "exit 0".to_string()),
+            ("sg_logs", "exit 0".to_string()),
+            ("sg_modes", "exit 0".to_string()),
+            ("sg_wr_mode", "exit 0".to_string()),
+            ("lsscsi", "exit 0".to_string()),
+            // No ACL on a file: step 2's tar ACL proof is skipped, by note.
+            ("setfacl", "exit 1".to_string()),
+        ] {
+            rig.stub(&format!("bin/{name}"), &body);
+        }
+        rig
+    }
+    fn p(&self, rel: &str) -> PathBuf {
+        self.tmp.path().join(rel)
+    }
+    fn stub(&self, rel: &str, body: &str) -> PathBuf {
+        let path = self.p(rel);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.p("calls")).unwrap_or_default()
+    }
+    fn run(&self, args: &[&str], install_bin: Option<&Path>) -> Output {
+        let path = format!(
+            "{}:{}",
+            self.p("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut c = Command::new("bash");
+        c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/first-run.sh"))
+            .args(["--no-service-user", "--auto", "--work-dir"])
+            .arg(self.p("work"))
+            .args(args)
+            .env("PATH", path)
+            .env("HOME", self.p("h"))
+            .env("USER", "fr-tester")
+            .env("XDG_STATE_HOME", self.p("state"))
+            .env("TAPECTL_HOME_POINTER", self.p("home-pointer"))
+            .env_remove("TAPECTL_HOME")
+            .env_remove("TAPECTL_LOCAL_PROFILE")
+            .env_remove("TAPECTL_INSTALL_BIN")
+            .env_remove("TAPECTL_UNIT_DIR")
+            .env_remove("XDG_CACHE_HOME")
+            .stdin(std::process::Stdio::null());
+        if let Some(bin) = install_bin {
+            c.env("TAPECTL_INSTALL_BIN", bin);
+        }
+        c.output().expect("spawn first-run.sh")
+    }
+    /// `first-run.sh --upgrade` with an installed tapectl that says `version`.
+    fn upgrade_from(&self, version: &str) -> (Output, PathBuf, Vec<u8>) {
+        let bin = self.stub(
+            "inst/tapectl",
+            &format!("echo \"tapectl {version} (v{version}, 0123abcd)\""),
+        );
+        let before = std::fs::read(&bin).unwrap();
+        let out = self.run(
+            &[
+                "--upgrade",
+                "--home",
+                self.p("home").to_str().unwrap(),
+                "--backup-dir",
+                self.p("backup").to_str().unwrap(),
+            ],
+            Some(&bin),
+        );
+        (out, bin, before)
+    }
+    /// Every file under `rel`, relative to it.
+    fn files(&self, rel: &str) -> Vec<String> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, root, out);
+                } else {
+                    out.push(p.strip_prefix(root).unwrap().display().to_string());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.p(rel), &self.p(rel), &mut out);
+        out.sort();
+        out
+    }
+}
+
+fn text(o: &Output) -> (String, String) {
+    (
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+const REFUSAL_337: &str =
+    "there is no upgrade from 2.0 or 2.1 to 2.2.0 or later (ADR-0012 item 337)";
+
+/// Item 337: `--upgrade` from a 2.0 or 2.1 install refuses by name, pointing
+/// at the fresh start, before anything changes: no upgrade record, no backup,
+/// no kept copy of the old binary, the binary itself untouched, nothing in
+/// the home, and no command run through sudo.
+#[test]
+fn upgrade_from_2_0_or_2_1_is_refused_by_name_before_anything_changes() {
+    for version in ["2.0.0", "2.1.0", "2.1.1"] {
+        let rig = Rig::new();
+        let (o, bin, before) = rig.upgrade_from(version);
+        let (out, err) = text(&o);
+        assert_eq!(o.status.code(), Some(1), "{version}\n{out}\n{err}");
+        for required in [
+            &format!("the installed tapectl is {version}, and ") as &str,
+            REFUSAL_337,
+            "its home holds X25519 tenant, operator and escrow keys",
+            "The way is a fresh start: a new home made by 2.2.0",
+            "Nothing was changed",
+        ] {
+            assert!(
+                err.contains(required),
+                "{version}: missing {required:?}\n{err}"
+            );
+        }
+        // The refusal is the upgrade's preflight, not some earlier failure.
+        assert!(out.contains("Upgrade step 1 — Preflight"), "{out}");
+        let state = rig.files("state");
+        assert!(
+            state.iter().all(|f| !f.contains("upgrade-")),
+            "an upgrade record was written: {state:?}"
+        );
+        assert_eq!(std::fs::read(&bin).unwrap(), before, "the binary changed");
+        assert_eq!(rig.files("inst"), ["tapectl"], "a copy was kept beside it");
+        assert!(rig.files("backup").is_empty(), "a backup was taken");
+        assert!(rig.files("home").is_empty(), "the home was touched");
+        assert_eq!(rig.calls(), "", "a command ran through a stub");
+    }
+}
+
+/// The positive control: the same run with a 2.2.0 install (and a 1.x one,
+/// whose own refusal, pre-2.0.0, comes later, after the checkout is checked)
+/// passes the item-337 refusal and stops at a later preflight check. Where it
+/// stops depends on the checkout (a tagged HEAD gets further), so only the
+/// refusal's absence and a stop are asserted, and that nothing changed.
+#[test]
+fn upgrade_from_2_2_or_1_x_passes_the_item_337_refusal() {
+    for version in ["2.2.0", "1.8.0"] {
+        let rig = Rig::new();
+        let (o, bin, before) = rig.upgrade_from(version);
+        let (out, err) = text(&o);
+        assert!(
+            !err.contains(REFUSAL_337),
+            "{version}: refused as 2.0/2.1\n{err}"
+        );
+        assert!(!err.contains("X25519"), "{version}\n{err}");
+        assert!(out.contains("Upgrade step 1 — Preflight"), "{out}");
+        assert!(
+            !o.status.success(),
+            "{version}: an upgrade ran on a stub\n{out}\n{err}"
+        );
+        assert!(
+            err.contains('✗'),
+            "{version}: no refusal at all\n{out}\n{err}"
+        );
+        assert_eq!(std::fs::read(&bin).unwrap(), before);
+    }
+}
+
+/// Item 336: step 2 names the age it found and, when it is older than 1.3.0,
+/// installs the pinned release (here the stub `curl` fails, so the step
+/// stops at the download, having tried it). An age-keygen too old beside a
+/// new age is refused the same way: the kit's check runs age-keygen.
+#[test]
+fn step_2_installs_the_pinned_age_when_the_one_found_is_older_than_1_3() {
+    for (age, keygen) in [
+        ("v1.2.1", "v1.2.1"),
+        ("v1.3.2", "v1.2.1"),
+        ("(devel)", "v1.3.2"),
+    ] {
+        let rig = Rig::new();
+        rig.stub("bin/age", &format!("echo '{age}'"));
+        rig.stub("bin/age-keygen", &format!("echo '{keygen}'"));
+        let o = rig.run(&["--from", "2", "--to", "2"], None);
+        let (out, err) = text(&o);
+        let bin = rig.p("bin");
+        let found = format!(
+            "found: age {age} at {}/age, age-keygen {keygen} at {}/age-keygen",
+            bin.display(),
+            bin.display()
+        );
+        assert!(
+            out.contains(&found),
+            "{age}/{keygen}: {found:?} not said\n{out}\n{err}"
+        );
+        assert!(
+            rig.calls().contains("curl -fsSL -o")
+                && rig.calls().contains("age-v1.3.2-linux-amd64.tar.gz"),
+            "{age}/{keygen}: the pinned release was not fetched: {}",
+            rig.calls()
+        );
+        assert_eq!(o.status.code(), Some(1), "{out}\n{err}");
+        assert!(err.contains("download failed"), "{err}");
+    }
+}
+
+/// The positive control: an age and age-keygen at 1.3.0 or newer pass, named,
+/// and nothing is fetched. (Whether the step goes on to pass depends on the
+/// host's tar, which this test does not judge.)
+#[test]
+fn step_2_takes_an_age_of_1_3_or_newer_and_names_it() {
+    for v in ["v1.3.0", "v1.3.2", "v1.10.0"] {
+        let rig = Rig::new();
+        rig.stub("bin/age", &format!("echo '{v}'"));
+        rig.stub("bin/age-keygen", &format!("echo '{v}'"));
+        let o = rig.run(&["--from", "2", "--to", "2"], None);
+        let (out, err) = text(&o);
+        let bin = rig.p("bin");
+        let ok = format!(
+            "age: age {v} at {}/age, age-keygen {v} at {}/age-keygen",
+            bin.display(),
+            bin.display()
+        );
+        assert!(out.contains(&ok), "{v}: {ok:?} not said\n{out}\n{err}");
+        assert!(!out.contains("found: age"), "{v}: taken for too old\n{out}");
+        assert!(
+            !rig.calls().contains("curl"),
+            "{v}: fetched: {}",
+            rig.calls()
+        );
+    }
+}
+
+/// Item 337: step 7 refuses an X25519 escrow public key (ESCROW_PUBLIC_KEY,
+/// `--escrow-public-key`) with the binary's own refusal, from init's dry run,
+/// before the paper is asked for and before anything is created. A
+/// post-quantum key passes the same dry run: the positive control.
+#[test]
+fn step_7_refuses_an_x25519_escrow_public_key_before_the_paper() {
+    const X25519: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+    let pq = tapectl::crypto::keys::generate_keypair().public_key;
+    for (key, refused) in [(X25519.to_string(), true), (pq, false)] {
+        let rig = Rig::new();
+        let home = rig.p("home/t");
+        let o = rig.run(
+            &[
+                "--from",
+                "7",
+                "--to",
+                "7",
+                "--home",
+                home.to_str().unwrap(),
+                "--tapectl",
+                env!("CARGO_BIN_EXE_tapectl"),
+                "--staging",
+                rig.p("work").to_str().unwrap(),
+                "--escrow-public-key",
+                &key,
+            ],
+            None,
+        );
+        let (out, err) = text(&o);
+        let all = format!("{out}\n{err}");
+        assert!(
+            out.contains("--dry-run init --operator"),
+            "no dry run\n{all}"
+        );
+        if refused {
+            assert_eq!(o.status.code(), Some(1), "{all}");
+            for required in [
+                "is an X25519 recipient",
+                "tapectl 2.2.0 writes only to post-quantum (mlkem768x25519) recipients",
+                "init refuses the escrow public key age1ql3z",
+                "tapectl 2.2.0 adopts only post-quantum keys, ADR-0012 items 336 and 337",
+                "nothing was created",
+            ] {
+                assert!(all.contains(required), "missing {required:?}\n{all}");
+            }
+            assert!(
+                !out.contains("PAPER READY"),
+                "the paper was asked for\n{all}"
+            );
+            assert!(!home.join("tapectl.db").exists(), "a home was made");
+        } else {
+            assert!(!all.contains("X25519"), "{all}");
+            assert!(
+                out.contains("PAPER READY"),
+                "the dry run refused a PQ key\n{all}"
+            );
+            assert!(home.join("tapectl.db").exists(), "init did not run\n{all}");
+        }
+    }
+}

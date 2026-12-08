@@ -8,7 +8,8 @@
 #
 #    1  Rust toolchain (rustup; the repo pins 1.94.1 in rust-toolchain.toml)
 #    2  runtime tools: GNU tar >= 1.35 with ACL support (checked, never installed), mt,
-#       sg3-utils, acl, python3, lsscsi (age optional: heir path + rehearsal)
+#       sg3-utils, acl, python3, lsscsi, and age 1.3.0 or newer (it reads the
+#       post-quantum keys, ADR-0012 item 336; the pinned release if older)
 #    3  build tapectl (release) and install it system-wide
 #    4  the ungated test suite (no tape needed)
 #    5  the SERVICE USER: a nologin `tapectl` account owns the keys, catalog and staging;
@@ -103,14 +104,14 @@ TAPE_NICE=-10          # step 13: the nice value this run raises ITSELF to, once
                        # tapectl-op and the drive-poll unit, which raise a tape command as root and then drop to the
                        # service user (ADR-0012 2026-10-15 item 58). Empty = never raise.
 TAPE_IONICE="-c2 -n0"  # the ionice arguments that go with it (best-effort, level 0). Empty = no I/O priority change.
-ESCROW_PUBLIC_KEY=""   # step 7: the ORIGINAL escrow public key (age1…, or a .pub path) for init to adopt instead of
+ESCROW_PUBLIC_KEY=""   # step 7: the ORIGINAL escrow public key (age1pq1…, post-quantum, or a .pub path) for init to adopt instead of
                        # minting one — a rebuilt or fresh home that keeps the Heir Kit (ADR-0005, #139). Empty = ask
                        # (under --auto: refuse, unless --mint-escrow is on the command line; ADR-0012 item 188).
 ERASE_LABEL=""         # step 13: set by --erase-label ONLY, never by a profile (#469): the File 0 label (or, for a
                        # tape tapectl did not write, the chip serial) of a SEALED tape step 13 may `cartridge erase`
                        # under --auto when `volume init` refuses it. Empty = ask interactively, and never erase
                        # under --auto (a default is never consent to erase).
-ADOPT_KEYS_FROM=""     # steps 7 and 11: a directory of <tenant>.key age identity files (the SECRETS, copied out of an
+ADOPT_KEYS_FROM=""     # steps 7 and 11: a directory of <tenant>.key post-quantum age identity files (the SECRETS, copied out of an
                        # old home: docs/keys-and-recovery.md) that the operator and the profile's tenants ADOPT instead
                        # of minting new keys (issue #424). Every one of them must have its file. Empty = mint, as usual.
 # CONTENDER_UNITS is left UNSET here on purpose: unset means "this VM's homorg
@@ -275,13 +276,13 @@ $(printf '%s\n' "${PROFILE_VARS[*]}" | fold -s -w 72 | sed 's/ *$//; s/^/       
                     step 14 gives tapectl-op and the drive-poll unit (default -10; empty = never raise)
   --tape-ionice ARGS  ionice arguments for them (default '-c2 -n0'; empty = no I/O priority change)
   --adopt-keys-from DIR
-                    steps 7 and 11 adopt DIR/<name>.key (an age identity file) as the operator's and
+                    steps 7 and 11 adopt DIR/<name>.key (a post-quantum age identity file) as the operator's and
                     each profile tenant's key instead of minting one (docs/keys-and-recovery.md)
   --erase-label L   step 13: when \`volume init\` refuses a tape holding a SEALED volume, \`cartridge erase\`
                     it under --auto only if L is the label its File 0 carries (a flag only: a profile's
                     ERASE_LABEL is ignored, because a word in a file would be standing consent)
   --escrow-public-key KEY
-                    step 7 adopts KEY (age1… or a .pub path) as the escrow identity instead of
+                    step 7 adopts KEY (age1pq1… or a .pub path) as the escrow identity instead of
                     minting one, so an existing Heir Kit stays valid (ESCROW_PUBLIC_KEY in a profile)
   --mint-escrow     step 7 under --auto, on a fresh home with no ESCROW_PUBLIC_KEY: mint a NEW escrow
                     identity. Without it --auto refuses there: no command replaces an escrow identity
@@ -1113,6 +1114,19 @@ if command -v systemctl >/dev/null 2>&1; then
     case "$_s" in active | activating | deactivating | reloading) die "$_u is running now ($_s); wait for it to finish (systemctl status $_u), then run --upgrade again" ;; esac
   done
 fi
+[ -x "$INSTALL_BIN" ] || die "nothing is installed at $INSTALL_BIN, so there is nothing to upgrade: a first install is scripts/first-run.sh without --upgrade"
+INST_LINE="$("$INSTALL_BIN" --version 2>/dev/null || true)"
+INST_VER="$(printf '%s' "$INST_LINE" | awk '$1 == "tapectl" { print $2; exit }')"
+[ -n "$INST_VER" ] || die "$INSTALL_BIN --version printed '${INST_LINE}', not a tapectl version"
+# ADR-0012 item 337: a 2.0 or 2.1 home holds X25519 tenant, operator and
+# escrow keys. 2.2.0 writes only to post-quantum keys, reads such a home and
+# never writes from it, and no command replaces an escrow identity, so there is
+# no upgrade from it: refused by name here, before the checkout is looked at
+# and before anything changes. This script is 2.2.0's or a later release's,
+# so this holds for every tag it builds.
+if vercmp_ge "$INST_VER" 2.0.0 && ! vercmp_ge "$INST_VER" 2.2.0; then
+  die "the installed tapectl is $INST_VER, and there is no upgrade from 2.0 or 2.1 to 2.2.0 or later (ADR-0012 item 337): its home holds X25519 tenant, operator and escrow keys, and tapectl 2.2.0 writes only to post-quantum (mlkem768x25519) keys, reads such a home and never writes from it, and no command replaces an escrow identity. The way is a fresh start: a new home made by 2.2.0, whose tenant, operator and escrow keys are post-quantum, with a new escrow paper (scripts/first-run.sh without --upgrade). Nothing was changed"
+fi
 TAG="$(git -C "$REPO" describe --exact-match HEAD 2>/dev/null || true)"
 [ -n "$TAG" ] || die "the checkout $REPO is at $(git -C "$REPO" describe --tags --always 2>/dev/null || echo '?'), not exactly an annotated release tag: check out the release first (git fetch --tags && git checkout vX.Y.Z)"
 [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "HEAD's tag $TAG is not a release tag of the form vX.Y.Z"
@@ -1128,10 +1142,6 @@ _cargo_ver="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/Cargo.toml" | head -n
 [ "$_cargo_ver" = "$NEW_VER" ] || die "$TAG's Cargo.toml says version $_cargo_ver, not $NEW_VER"
 U_NOTES="$REPO/docs/releases/$NEW_VER.md"
 [ -f "$U_NOTES" ] || die "$TAG has no release notes ($U_NOTES), and step 7 stops at them"
-[ -x "$INSTALL_BIN" ] || die "nothing is installed at $INSTALL_BIN, so there is nothing to upgrade: a first install is scripts/first-run.sh without --upgrade"
-INST_LINE="$("$INSTALL_BIN" --version 2>/dev/null || true)"
-INST_VER="$(printf '%s' "$INST_LINE" | awk '$1 == "tapectl" { print $2; exit }')"
-[ -n "$INST_VER" ] || die "$INSTALL_BIN --version printed '${INST_LINE}', not a tapectl version"
 U_STATE="$(dirname "$LOG")/upgrade-$NEW_VER"
 OLD_VER="$(ustate old)"
 UNIT_FILE="${TAPECTL_UNIT_DIR:-/etc/systemd/system}/tapectl-backup.service"
@@ -1535,7 +1545,7 @@ ok "rustc $(rustc --version | awk '{print $2}'), cargo $(cargo --version | awk '
 hdr 2 "Runtime tools"
 skip_if || {
 explain <<'EOF'
-tapectl runs GNU tar for every archive it stages, and holds it to a floor: GNU tar 1.35 built with ACL support (ADR-0012 item 274; below 1.35 `--numeric-owner` does not reach an ACL entry, so a name would be written into the stream, and a 1.35 built without ACL support writes no ACL at all). This step checks the tar it would use and never installs one: Debian 13 and Ubuntu 24.04 and later ship one, and on an older host contrib/hosts/<host>-prep.sh builds it (docs/install.md, "The writer's tar"). It also uses `mt` and the sg3-utils for drive control, health pages, the cartridge's MAM and, from 1.7.2, the drive's Logical Block Protection page (`sg_modes`, `sg_wr_mode`). `age` is not used by the binary itself — it uses the rage crate — but the on-tape RESTORE.sh, the heir path, needs it, and so does the rehearsal in step 12. `setfacl` (package acl) grants the service user read on your data in step 11. `lsscsi` and `python3` are for step 6 and the lifecycle suite.
+tapectl runs GNU tar for every archive it stages, and holds it to a floor: GNU tar 1.35 built with ACL support (ADR-0012 item 274; below 1.35 `--numeric-owner` does not reach an ACL entry, so a name would be written into the stream, and a 1.35 built without ACL support writes no ACL at all). This step checks the tar it would use and never installs one: Debian 13 and Ubuntu 24.04 and later ship one, and on an older host contrib/hosts/<host>-prep.sh builds it (docs/install.md, "The writer's tar"). It also uses `mt` and the sg3-utils for drive control, health pages, the cartridge's MAM and, from 1.7.2, the drive's Logical Block Protection page (`sg_modes`, `sg_wr_mode`). `age` 1.3.0 or newer is not used by the binary itself — it uses the age crate — but the on-tape RESTORE.sh, the heir path, needs it to read post-quantum keys, and so does the rehearsal in step 12. `setfacl` (package acl) grants the service user read on your data in step 11. `lsscsi` and `python3` are for step 6 and the lifecycle suite.
 EOF
 MISSING=()
 for t in mt sg_read_attr sg_logs sg_modes sg_wr_mode setfacl python3 lsscsi; do command -v "$t" >/dev/null 2>&1 || MISSING+=("$t"); done
@@ -1548,9 +1558,37 @@ Debian/Ubuntu package names: tar, mt-st, sg3-utils, acl, python3, lsscsi.
 EOF
   if confirm "Run: sudo apt install tar mt-st sg3-utils acl python3 lsscsi ?"; then run sudo apt install -y tar mt-st sg3-utils acl python3 lsscsi; else die "install the missing tools and re-run with --from 2"; fi
 fi
-if ! command -v age >/dev/null 2>&1; then
+# The heir's age (ADR-0012 item 336): every key tapectl 2.2.0 makes is
+# post-quantum (mlkem768x25519), which age reads from 1.3.0 on; 1.2.1, what
+# Ubuntu 26.04 and Debian trixie ship, cannot. Both programs are checked:
+# RESTORE.sh runs `age`, and the Heir Kit's check of the pair `age-keygen -y`.
+AGE_FLOOR="1.3.0"
+# age_found: "PROGRAM VERSION at PATH" for age and age-keygen, a word for
+# each that is absent or prints no version (a build from source prints
+# "(devel)"). age_ok: both present at AGE_FLOOR or later.
+age_found() {
+  local t v out=""
+  for t in age age-keygen; do
+    if ! command -v "$t" >/dev/null 2>&1; then out="$out${out:+, }$t absent"; continue; fi
+    v="$("$t" --version </dev/null 2>/dev/null | head -n 1)"
+    out="$out${out:+, }$t ${v:-<no version>} at $(command -v "$t")"
+  done
+  printf '%s' "$out"
+}
+age_ok() {
+  local t v
+  for t in age age-keygen; do
+    command -v "$t" >/dev/null 2>&1 || return 1
+    v="$("$t" --version </dev/null 2>/dev/null | head -n 1)"
+    v="${v#v}"; v="${v%% *}"
+    case "$v" in [0-9]*.[0-9]*) ;; *) return 1 ;; esac
+    vercmp_ge "$v" "$AGE_FLOOR" || return 1
+  done
+}
+if ! age_ok; then
+  note "found: $(age_found)"
   explain <<'EOF'
-`age` (the CLI) is NOT needed by tapectl itself — the binary uses the rage crate. It is needed by RESTORE.sh, the heir path written to every tape, and therefore by the step-12 rehearsal, which runs that script off the tape. Debian ships an `age` package only from bookworm (12) onward; older releases have none, which is why apt cannot find it. Install it from the upstream release (a single static Go binary), or with `go install filippo.io/age/cmd/...@latest`, or skip it for now — step 12 will refuse to run without it, and nothing else here needs it.
+`age` (the CLI) is not used by tapectl itself, which uses the age crate. It is needed by RESTORE.sh, the heir path written to every tape, and therefore by the step-12 rehearsal, which runs that script off the tape; `age-keygen -y` is how the Heir Kit's cover sheet checks the escrow secret against its fingerprint. Every key tapectl 2.2.0 makes is post-quantum (ADR-0012 item 336), and only age 1.3.0 or newer reads one: the age 1.2.1 that Ubuntu 26.04 and Debian trixie ship cannot (it calls the key an unknown identity type). So this step needs age and age-keygen 1.3.0 or newer, and installs the pinned upstream release when they are absent or older: a single static Go binary each, whose tarball's sha256 is pinned below.
 EOF
   if confirm "Install age v1.3.2 from the upstream GitHub release into /usr/local/bin now?"; then
     AGE_TAG="v1.3.2"
@@ -1565,9 +1603,14 @@ EOF
     if ! { mkdir "$TMPD/x" && tar -xzf "$TMPD/age.tar.gz" -C "$TMPD/x"; }; then rm -rf "$TMPD"; die "could not unpack the age tarball"; fi
     run sudo install -m 0755 "$TMPD/x/age/age" "$TMPD/x/age/age-keygen" /usr/local/bin/
     rm -rf "$TMPD"
-    run age --version
-  else note "continuing without age — the step-12 rehearsal will be unavailable until it is installed"; fi
+    hash -r
+    # An older copy earlier on PATH (~/.local/bin, say) still answers first.
+    age_ok || die "installed age $AGE_TAG into /usr/local/bin, but PATH still finds $(age_found): remove or update that copy, or put /usr/local/bin first, then re-run with --from 2"
+  else
+    die "tapectl 2.2.0 needs age and age-keygen $AGE_FLOOR or newer to read its post-quantum keys (ADR-0012 item 336); found $(age_found). Install them (this step offers the pinned v1.3.2), then re-run with --from 2"
+  fi
 fi
+ok "age: $(age_found)"
 # The writer's floor (ADR-0012 item 274; #563): GNU tar 1.35 built with ACL
 # support. Both halves are proved here, not assumed from a version number:
 # the version, and a real ACL entry written by number with no name beside it.
@@ -1587,7 +1630,7 @@ if ( cd "$ACLDIR" && : > f && setfacl -m u:1:r,g:2:r f 2>/dev/null && getfacl -p
   esac
 else note "could not make an ACL on a file under ${ACLDIR%/*} (no ACL support on that filesystem?): the ACL check is skipped here; tapectl's own check of the stream is the proof at stage time"; fi
 rm -rf "$ACLDIR"
-ok "tar $TARN ($TAR), mt, sg3-utils, setfacl, python3, lsscsi present$(command -v age >/dev/null 2>&1 && echo ", age present" || echo "; age ABSENT (heir-path script and rehearsal only)")"
+ok "tar $TARN ($TAR), mt, sg3-utils, setfacl, python3, lsscsi present; age $AGE_FLOOR or newer"
 }
 
 # ================================================================ step 3
@@ -1785,7 +1828,7 @@ EOF
     die "--mint-escrow and an escrow public key to adopt ($ADOPT, from ESCROW_PUBLIC_KEY or --escrow-public-key) contradict each other: pass one of them. Nothing was created"
   fi
   if [ -n "$ADOPT" ]; then note "adopting the escrow public key from ESCROW_PUBLIC_KEY: $ADOPT (no new escrow identity is minted)"
-  elif [ "$AUTO" != 1 ]; then ask ADOPT "existing escrow PUBLIC key to adopt (age1…, or a .pub path) — leave empty to mint a new one" ""
+  elif [ "$AUTO" != 1 ]; then ask ADOPT "existing post-quantum escrow PUBLIC key to adopt (a .pub path, as age-keygen -y writes it, or age1pq1…) — leave empty to mint a new one" ""
   elif [ "$MINT_ESCROW" = 1 ]; then note "--mint-escrow: init mints a NEW escrow identity (none is given to adopt)"
   else
     die "this home is new and no escrow public key is given, so init would mint a NEW escrow identity, which --auto never does unless told to: no command replaces an escrow identity once it is registered (ADR-0005), so a minted one cannot be taken back. To keep an existing Heir Kit, set ESCROW_PUBLIC_KEY (the profile, or --escrow-public-key), or run step 7 without --auto and answer its question; to mint one, re-run with --mint-escrow (ADR-0012 item 188). Nothing was created"
@@ -1801,7 +1844,15 @@ ADOPTING THE OPERATOR KEY. ADOPT_KEYS_FROM is $ADOPT_KEYS_FROM, so init register
 EOF
     adopt_key_for "$OPERATOR"
     INIT_ARGS+=(--operator-key "$ADOPT_FILE")
-    run tc --dry-run "${INIT_ARGS[@]}" || die "init refuses $ADOPT_FILE (read the reason above) — nothing was created"
+  fi
+  # Items 336 and 337: every key init adopts is post-quantum. The dry run
+  # checks the escrow public key and the operator's identity file with the
+  # binary's own refusals (an X25519 one is refused by name, a key made before
+  # 2.2.0), creating nothing, before the paper is asked for.
+  if [ -n "$ADOPT" ] || [ -n "$ADOPT_KEYS_FROM" ]; then
+    _what="${ADOPT:+the escrow public key $ADOPT}"
+    [ -n "$ADOPT_KEYS_FROM" ] && _what="${_what:+$_what or }$ADOPT_FILE"
+    run tc --dry-run "${INIT_ARGS[@]}" || die "init refuses $_what (read the reason above; tapectl 2.2.0 adopts only post-quantum keys, ADR-0012 items 336 and 337) — nothing was created"
   fi
   # Issue #437: a home pointer left from a deleted home names a directory that
   # no longer exists, and init would refuse on it. It is rewritten in step 7.
@@ -2031,7 +2082,7 @@ fi
 hdr 9 "The Heir Kit"
 skip_if || {
 explain <<'EOF'
-`key escrow-kit` writes five files: COVER.txt (the escrow key in retypable Bech32 plus instructions — the decades-scale artifact, readable with cat), escrow-kit.html (the same with a QR, for printing from a browser) catalog.db.age (the whole catalog encrypted to the escrow key) and, from 2.1.0, RESTORE.sh (the restore script this release writes to every tape; it reads every older Layout 3 tape too, so it stands in when a tape's own script does not read), and from 1.5.0 a fifth, tapectl-<version> (a copy of the installed binary, whose size and sha256 COVER.txt prints). Yours to do afterwards: PRINT COVER.txt, put the handwritten escrow SECRET from step 7 in the same envelope (the kit prints only the public key; without the secret it opens nothing), seal it tamper-evident, and keep copies in at least two independent failure domains. Generate it now, before any data — `audit` will remind you (escrow_kit_stale, a warning) after every write, which is the cue to regenerate with the real catalog.
+`key escrow-kit` writes five files: COVER.txt (the escrow public key printed whole with its sha256 fingerprint, a box for the secret, plus instructions — the decades-scale artifact, readable with cat), escrow-kit.html (the same with a QR, for printing from a browser) catalog.db.age (the whole catalog encrypted to the escrow key) and, from 2.1.0, RESTORE.sh (the restore script this release writes to every tape; it reads every older Layout 3 tape too, so it stands in when a tape's own script does not read), and from 1.5.0 a fifth, tapectl-<version> (a copy of the installed binary, whose size and sha256 COVER.txt prints). Yours to do afterwards: PRINT COVER.txt, put the handwritten escrow SECRET from step 7 in the same envelope (the kit prints only the public key; without the secret it opens nothing), seal it tamper-evident, and keep copies in at least two independent failure domains. Generate it now, before any data — `audit` will remind you (escrow_kit_stale, a warning) after every write, which is the cue to regenerate with the real catalog.
 EOF
 ask KIT_OUT "kit output directory" "${KIT_OUT:-$HOME/heir-kit}"
 if [ -f "$KIT_OUT/COVER.txt" ] && ! confirm "A kit already exists in $KIT_OUT — regenerate?"; then ok "keeping the existing kit"; else
@@ -2191,7 +2242,10 @@ while [ "$ADD_MORE" = 1 ]; do
   ask TENANT "tenant name (letters, digits, dot, underscore, dash)" "${TENANT:-alice}"
   ask TDESC "description" "$TENANT's data"
   if [ -n "$ADOPT_KEYS_FROM" ] && svc_test -r "$ADOPT_KEYS_FROM/$TENANT.key"; then
-    run tc tenant add "$TENANT" -d "$TDESC" --adopt-key "$ADOPT_KEYS_FROM/$TENANT.key" || note "(already exists, or the key was refused — read above)"
+    # Item 337: a key the binary refuses (an X25519 one by name) stops here,
+    # as it does for a profile's tenant, rather than passing as a note.
+    run tc --dry-run tenant add "$TENANT" -d "$TDESC" --adopt-key "$ADOPT_KEYS_FROM/$TENANT.key" || die "tenant add $TENANT refuses $ADOPT_KEYS_FROM/$TENANT.key (read the reason above; tapectl 2.2.0 adopts only post-quantum keys, ADR-0012 items 336 and 337) — nothing was created for it"
+    run tc tenant add "$TENANT" -d "$TDESC" --adopt-key "$ADOPT_KEYS_FROM/$TENANT.key" || die "tenant add $TENANT --adopt-key failed"
   else
     [ -n "$ADOPT_KEYS_FROM" ] && note "no $ADOPT_KEYS_FROM/$TENANT.key — minting new keys for $TENANT"
     run tc tenant add "$TENANT" -d "$TDESC" || note "(already exists?)"
