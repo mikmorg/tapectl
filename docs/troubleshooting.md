@@ -405,8 +405,10 @@ Its last sentence says what to do:
   looks like a new machine: run [`tapectl init`](cli/init.md#tapectl-init) if it
   is one. If you are reading tapes of an archive that already exists (an heir, or
   a rebuilt host), do not: run the form the message names next,
-  `tapectl init --operator NAME --escrow-public-key KEY`, with the escrow public
-  key from the Heir Kit's sheet, so the home adopts the identity the tapes know.
+  `tapectl init --operator NAME --escrow-public-key KEY`, so the home adopts the
+  identity the tapes know. KEY is best a file, `escrow.pub`, derived from the
+  escrow secret with `age-keygen -y escrow.key > escrow.pub` (age 1.3 or later);
+  its `sha256sum` is the FINGERPRINT on the Heir Kit's sheet.
 - **`TAPECTL_HOME is set, so the archive is meant to be there already`**, or
   **`This host has a home pointer (…), so its archive is meant to exist
   already`**: tapectl offers no `init`, because one would make a second archive
@@ -874,6 +876,30 @@ home (for reading its Layout 2 tapes), or start a new home with `tapectl setup` 
 Every command that opens a catalog refuses, so move the old home aside first; `first-run.sh`
 runs `init` only when the home has no catalog.
 
+### `is an X25519 recipient`
+
+```text
+error: the key in x.pub is an X25519 recipient (age1jzw95z9x8zs8ewc9x3xj…): tapectl 2.2.0 writes only to post-quantum (mlkem768x25519) recipients, age1pq1…; give a post-quantum public key in its place (`age-keygen -pq`, age 1.3 or later, makes one) (ADR-0012 items 336 and 337)
+```
+
+Every key tapectl 2.2.0 writes to is post-quantum (ADR-0012 item 336), and age
+cannot seal one file to both kinds. A key offered to `init --escrow-public-key`,
+`key import` (with or without `--escrow`) or `setup` that is X25519 (`age1…`
+without `pq1`) is refused by name, and nothing is created. Make a post-quantum pair
+with `age-keygen -pq -o NAME.key` (age 1.3 or later) and give its public half,
+`age-keygen -y NAME.key > NAME.pub`. An identity file offered to
+`tenant add --adopt-key` or `init --operator-key` is refused the same way when it
+holds an X25519 secret (`AGE-SECRET-KEY-1…`): `is not a single post-quantum age
+identity: line N is an X25519 identity …`.
+
+When the X25519 key is one **this home** holds, the message says `a key made before
+2.2.0` and names the fresh start instead: the home was made by tapectl 2.0 or 2.1.
+`stage create`, `volume write`, `volume resume` and `key escrow-kit` refuse before
+they read a source or touch the drive. 2.2.0 reads such a home and its tapes but
+writes nothing from it, and no command migrates it (item 337): the way is a new home
+made by 2.2.0, with new keys and a new escrow paper ([2.2.0's
+notes](releases/2.2.0.md), [install.md §10](install.md#10-upgrading-in-place)).
+
 ### `configuration error: … unknown field` for `[dar]`, `allow_spanning` or `preserve_fsa`
 
 ```text
@@ -937,6 +963,21 @@ tapectl key generate --escrow
 `key generate --escrow` shows the escrow **secret** once. Read
 [keys-and-recovery.md](keys-and-recovery.md) before you run it, and have
 somewhere to write the secret down.
+
+### `one file of this write would be sealed to <n> recipients`
+
+```text
+error: one file of this write would be sealed to 42 recipients, more than the 41 whose age header fits in the 65536 bytes `catalog rebuild` reads to attest a slice (ADR-0012 item 336): `tapectl key list` shows each tenant's active keys, and `tapectl key rotate --tenant NAME` deactivates a tenant's keys and leaves it a new primary and backup
+```
+
+Each post-quantum recipient adds about 1.5 KiB to a file's age header, and tapectl
+holds every header to 64 KiB, so a file has at most 41 recipients. A slice and a
+tenant envelope are sealed to the tenant's active keys, the operator's active keys
+and the escrow. `stage create`, `volume write` and `volume resume` count each list
+before they read a source or touch the drive, so nothing has been written. Find the
+tenant with too many active keys (`tapectl key list`); `tapectl key rotate --tenant
+NAME` replaces all of them with a new primary and backup (keep the old key files:
+older tapes need them).
 
 ### The tenant has no active keys
 
@@ -2765,9 +2806,11 @@ cannot help here: it registers a public key only. Or give the key for this one
 command: `restore unit|file|volume --key FILE` (repeatable, 1.4.0) adds an age
 identity file to the home's keys without copying it in. When none of them opens the
 slice, the refusal ends `(none of the identities in the --key file(s) given — a.key —
-nor the home's own keys opens this slice)`. A file that is not an identity is refused
-before the drive is opened: `error: encryption error: --key PATH is not an age X25519
-identity file: <why>`. `catalog rebuild --key` takes the same flag. Otherwise recover
+nor the home's own keys opens this slice)`. `--key` takes a post-quantum
+(`AGE-SECRET-KEY-PQ-1…`) or an X25519 (`AGE-SECRET-KEY-1…`, a tape of 2.0 or 2.1)
+identity. A file that is neither is refused before the drive is opened:
+`error: encryption error: --key PATH is not an age identity file (post-quantum or
+X25519): <why>`. `catalog rebuild --key` takes the same flag. Otherwise recover
 with the operator or escrow key. See [keys-and-recovery.md](keys-and-recovery.md).
 
 ### A slice fails its checksum on the way back
@@ -3023,7 +3066,10 @@ FATAL: this tape requires feature(s) <name>, which this script does not know
 A tape written by a newer tapectl says in File 0 (and its seal marker) what a
 reader must understand, as `requires = [...]`. A RESTORE.sh or tapectl that
 does not know a feature refuses rather than misread the tape. Use the
-RESTORE.sh on that tape (file 2), which knows, or a newer tapectl. tapectl
+RESTORE.sh on that tape (file 2), which knows, or a newer tapectl. Every tape 2.2.0
+writes states `requires = ["mlkem768x25519"]` (its keys are post-quantum), so a
+RESTORE.sh or tapectl of 2.0 or 2.1 refuses it this way, naming `mlkem768x25519`:
+the remedy is that tape's own RESTORE.sh, or tapectl 2.2.0 or later. tapectl
 itself refuses the same way, before a scratch directory, a key or a slice:
 `restore raw-volume` and `catalog rebuild`, and also `restore unit`, `restore file`, `restore volume`, `volume verify`,
 `volume read-slices`, `volume compact-read`, `volume compact` and `volume
@@ -3031,11 +3077,33 @@ resume`. `volume verify` exits 3 and records nothing for a File 0 it refuses,
 and reports a seal that needs an unknown feature as unreadable. Either way it
 is inconclusive, never a reason to quarantine the cartridge.
 
+### RESTORE.sh: `which only age 1.3 or later can read`
+
+```text
+FATAL: this tape's files are sealed to post-quantum keys (File 0 requires mlkem768x25519), which only age 1.3 or later can read, and the age this script runs is version 1.2.1 (/usr/bin/age). Nothing of this tape's envelopes or slices has been read.
+```
+
+The tape was written by tapectl 2.2.0 or later, and the `age` first on PATH is
+older than 1.3 (Ubuntu 26.04's and Debian 13's is 1.2.1). Nothing was read. Use the
+`age` in the Heir Kit, beside its RESTORE.sh, or a release of 1.3.0 or later from
+<https://github.com/FiloSottile/age/releases> (its Linux build needs no
+installation): put its directory first on PATH (`PATH=/that/directory:$PATH`) and
+run the same command again. RESTORE.sh asks `age --version` once, before any
+envelope or slice, in every mode that runs age; `--info` and `--verify` do not.
+
+When it cannot read the version (`(devel)`, nothing), it warns and goes on. If that
+age is older than 1.3, the run then fails in a way that is not the tape's fault: an
+age older than 1.3 refuses a post-quantum key file as `unknown identity type`, and
+RESTORE.sh may call an envelope `DAMAGED` that is not. By hand, `age -d -i KEY` with
+an old age prints `error at line 3: unknown identity type`: the age, not the key.
+
 ### RESTORE.sh: an envelope is `DAMAGED`
 
 A key matched the envelope (age got past its header) but the payload would
 not decrypt, or the envelope's bytes do not match the front index. That is
-damage, not a wrong key: another key will not help. (A RESTORE.sh says
+damage, not a wrong key: another key will not help. On a tape of 2.2.0 or later,
+first rule out an `age` older than 1.3 (`age --version`; the section above):
+it refuses the key file, and RESTORE.sh can take that for damage. (A RESTORE.sh says
 "a key matched" only when one did. When the envelopes
 could not be read or failed their hash and no key opened any of them, it says so
 and suggests other keys: it is then damage, a key that is not a recipient, or
@@ -3241,7 +3309,7 @@ below) run only for a whole-archive audit, not with `--unit`. The `short_seal` f
 | `compaction_candidate` | warning | `live data is <n>% of the archive data on this volume (<live> live, <r> in reclaimable/purged snapshots), below the <t>% compaction threshold` | Part of the volume's data belongs to snapshots marked reclaimable or purged, and the live share has fallen below `[compaction] utilization_threshold`. Only data slices count, never the fixed per-volume metadata, and a volume with nothing reclaimable is never a candidate. Fix: [compaction](operator-guide.md#compaction), starting with `volume compact-read <label>`. |
 | `escrow_kit_missing` | warning | `<n> sealed volumes exist but no heir kit has ever been generated — nothing off-site can decrypt them` (`1 sealed volume exists …` for one) | Fix: `tapectl key escrow-kit <dir>`, then do the paper steps it lists ([keys-and-recovery.md](keys-and-recovery.md)). |
 | `escrow_kit_stale` | warning | `` <n> volumes were sealed after the last heir kit (<date>): the kit's escrow secret still opens them (it is a recipient of every tape), but the kit's encrypted catalog (catalog.db.age) does not list them — regenerate the kit, or rebuild the catalog from those tapes with `tapectl catalog rebuild --from-volume` `` | Only the kit's catalog (and the cover sheet's list of places) is behind; its secret opens every tape. Two causes, one finding: a volume sealed after the kit, or a volume moved with `volume move` / `cartridge move` after it; for a move the message adds `<n> volumes were moved to another place after the last heir kit` (#448). Fix: `tapectl key escrow-kit <dir>`, reprint COVER.txt, correct its "Tapes are at" box, and replace the stored copies. The escrow secret itself does not change. |
-| `escrow_identity_mismatch` | warning | `<n> stage sets the current escrow key cannot open all name a recipient this catalog does not recognise: <key> — …` | Typical after a disaster rebuild that created a **new** escrow identity. No command replaces a registered escrow identity. The fix is to re-initialise a fresh home with `tapectl init --escrow-public-key <original>` (from the heir kit) and run `catalog rebuild` again. |
+| `escrow_identity_mismatch` | warning | `<n> stage sets the current escrow key cannot open all name a recipient this catalog does not recognise: <key> — …` | Typical after a disaster rebuild that created a **new** escrow identity. No command replaces a registered escrow identity. The fix is to re-initialise a fresh home with the ORIGINAL escrow identity, derived from the heir kit's secret, never typed: with the secret in `escrow.key`, `age-keygen -y escrow.key > escrow.pub` (age 1.3 or newer), then `tapectl init --escrow-public-key escrow.pub` (its `sha256sum` is the FINGERPRINT on the kit's cover sheet), and run `catalog rebuild` again. |
 | `drill_age` | warning | `no heir drill is recorded: nothing shows that RESTORE.sh restores a tape with the stock tools alone`, or `the newest recorded heir drill is from <date>, <n> days ago (more than the <m> days of drill_interval_days)` | Silent until a volume holds written bytes. Fix: run `RESTORE.sh` from a sealed tape as an heir would, with the stock tools alone, then `tapectl drill record <label>`. The interval is `[defaults] drill_interval_days` (365 when unset). |
 | `no_full_verify` | warning | `volume "<label>" is sealed with no full readback recorded — its write confirmed the front index and seal only` | A write's confirm reads back only the front index and the seal marker unless `--full-confirm` was given (ADR-0012, 2026-10-06), so this volume counts as a copy with none of its data read back yet. Fix: `tapectl volume verify <label>` (full, the default); a passing one clears it, a `--quick` one does not. |
 | `volume_verify_age` | warning | `volume "<label>" (cartridge <barcode>, at <place>) was last read back in full on <date>, <n> days ago: past the <d>-day verify interval of the unit on it with the shortest one, whatever the unit's other copies show` | The per-volume clock (#454): `verify_age` is satisfied by the newest readback of any copy, so a fresh home copy would hide a stale offsite one. The interval is the shortest resolved `verify_interval_days` among the units on the volume (an archive set's, else `[defaults]`, 365 days when that is absent). A volume never read back in full is `no_full_verify`'s alone. Fix: fetch the cartridge from the place named and run `tapectl volume verify <label>`. |
@@ -3329,6 +3397,28 @@ on a different home. The first lines of every run print the `home:` and
 [install.md §5](install.md#5-resuming).
 
 **Stops you can still meet.**
+
+- **Step 2, age older than 1.3.** tapectl 2.2.0's keys are post-quantum, and only
+  age and age-keygen 1.3.0 or newer read them. Step 2 names each one it found with
+  its version and offers the pinned v1.3.2 into `/usr/local/bin`; declined, it stops
+  (`tapectl 2.2.0 needs age and age-keygen 1.3.0 or newer …`). After the install it
+  checks again: an older copy earlier on PATH is named, to remove or put after
+  `/usr/local/bin`.
+- **Step 7, `init refuses …`.** The dry run refused the escrow public key or the
+  operator's key file to adopt; the reason is above it. tapectl 2.2.0 adopts only
+  post-quantum keys: an escrow from a kit made before 2.2.0 is X25519 and cannot be
+  adopted ([above](#is-an-x25519-recipient)). Nothing was created.
+- **Step 9, `key escrow-kit exited …` after it refused the age.** The kit copies only
+  the pinned age v1.3.2, found on the PATH tapectl runs with (as the service user,
+  sudo's `secure_path`), where step 2 accepted any age 1.3 or newer on your own
+  PATH. Install v1.3.2 where that PATH reaches first (`/usr/local/bin`), from the
+  tarball the refusal names, checked against its sha256, and re-run `--from 9 --to
+  9`; or make the kit by hand with `key escrow-kit KIT --age-dir DIR` (DIR: the unpacked tarball's `age` directory) or
+  `--without-age`.
+- **`--upgrade`, `there is no upgrade from 2.0 or 2.1 to 2.2.0 or later`.** The
+  installed tapectl is 2.0.x or 2.1.x, whose home holds X25519 keys (item 337).
+  Nothing was changed. The way is a fresh start, `first-run.sh` without
+  `--upgrade` ([install.md §10](install.md#10-upgrading-in-place)).
 
 - **Step 0, the config uses renamed keys.** A home initialised by an older
   version carries `min_copies_for_tape_only` and `min_locations_for_tape_only`
