@@ -46,10 +46,12 @@ Rules that outlived the history:
 - **Never argue a design choice from what `keepsake` holds** (item 281), and never bend the
   format to home2's older tools (item 273). Weigh a format choice by what one slice gives
   the stock tools alone, with no file table.
-- **The recorded tape** (`tests/fixtures/recorded-2.0.0/`, read by `tests/recorded_tape.rs` in
-  plain `cargo test`; #552): a tape 2.0.0 wrote on mhvtl, restored, rebuilt and verified by every
-  later build, its own RESTORE.sh included. A build that cannot read it is a format break, the
-  CTO's decision; it is never re-recorded to make a test pass.
+- **The recorded tapes** (`tests/fixtures/recorded-2.0.0/` and, from 2.2.0, `recorded-2.2.0/`,
+  read by `tests/recorded_tape.rs` and `tests/recorded_tape_2_2_0.rs` in plain `cargo test`;
+  #552, ADR-0012 item 336): tapes 2.0.0 (X25519) and 2.2.0 (post-quantum) wrote on mhvtl,
+  restored, rebuilt and verified by every later build, each one's own RESTORE.sh included. A
+  build that cannot read one is a format break, the CTO's decision; neither is ever re-recorded
+  to make a test pass.
 - **Prove a RESTORE.sh change** in the `tapectl-u26` container (`/scratch/tapectl-u26`) as
   uid 1000, and in a PR's CI: Ubuntu 26.04's uutils hang on `tail -c 1 <fifo` and enlarge
   pipes to 1 MiB where GNU coreutils do not (item 184), and root hides it.
@@ -182,9 +184,11 @@ tagged in its clone only), builds both in debug, and stands in for the host's un
 transient `tapectl-drive-poll.timer` in `/run/systemd/system`, an installed backup unit under
 `TAPECTL_UNIT_DIR`, the binary at `TAPECTL_INSTALL_BIN`. It needs a committed HEAD and two
 cartridges of the drive's generation. Not covered: tidy's removal (a typed word), step 11's
-real backup service, a release build. **2.0.0 has no 2.x predecessor** (a 1.x home is not
-upgraded in place: item 244's fresh start), so the harness is not part of 2.0.0's chain (plan
-T3.4, T6.5) and runs again from 2.0.1 on.
+real backup service, a release build. **2.0.0 and 2.2.0 have no predecessor to upgrade
+from**: a 1.x home is not upgraded in place (item 244's fresh start), and neither is a 2.0 or
+2.1 home, whose X25519 keys 2.2.0 reads but never writes to (item 337: `--upgrade` refuses it).
+So the harness is not part of 2.0.0's chain (plan T3.4, T6.5) nor 2.2.0's, and runs again from
+2.2.1 on, from the `v2.2.0` tag.
 
 ```bash
 TAPECTL_MHVTL=1 bash scripts/upgrade-mhvtl.sh \
@@ -194,13 +198,15 @@ TAPECTL_MHVTL=1 bash scripts/upgrade-mhvtl.sh \
 **Layout 3's on-tape bytes are held twice in plain `cargo test`:** `tests/on_tape_golden.rs`
 pins every plaintext file and envelope text a build generates (File 0, File 1, RESTORE.sh by
 sha256, MANIFEST, the front index, the seal, RECOVERY.md, the file table and id map), and
-`tests/recorded_tape.rs` reads a tape 2.0.0 wrote (rebuild, restores, verify, and that tape's
-own RESTORE.sh under the heir harness).
+`tests/recorded_tape.rs` and `tests/recorded_tape_2_2_0.rs` read the tapes 2.0.0 and 2.2.0 wrote
+(rebuild, restores, verify, and each tape's own RESTORE.sh under the heir harness).
 
 **The heir path's only test with real tools is the mhvtl gate** (ADR-0012 item 70,
 #457). `tests/heir_restore.rs` (with `heir_restore_s6.rs`) runs RESTORE.sh with `mt`, `dd` and `age` faked (CI
 has no age CLI); only the gate's RESTORE.sh legs (`heir_*`) and home2's real-drive
-proof run it with the real `age`, `mt`, `tar` and decompressors. A release is not proven on
+proof run it with the real `age`, `mt`, `tar` and decompressors. (`tests/recorded_tape_2_2_0.rs`
+also decrypts that tape's envelopes and a slice with a real age ≥ 1.3 when one is on PATH; it
+skips loudly without one, and fails instead under `TAPECTL_REQUIRE_HEIR_TOOLS=1`.) A release is not proven on
 the heir path until the gate has run; each run record names the age version it used
 (`age --version`). The gate has one heir leg per RESTORE.sh mode (`heir_*`), each
 compression included (`heir_gzip_*`, `heir_xz_*`, `heir_zstd_*`). The gate's Rust legs pass only when every test they name ran and
@@ -239,9 +245,15 @@ said `ok`, and a gate run turns an on-media skip into a failure (#471).
 - `mhvtl` — virtual tape library for development/testing
 - `lsscsi`, `mt-st` — the binary never calls them (device discovery and debugging), but
   `scripts/first-run.sh` step 2 requires both, along with `acl` (`setfacl`) and `python3`
-- the `age` CLI — not used by the binary (it uses the `age` crate), but the on-tape
-  RESTORE.sh (the heir path) refuses to run without it, `tar` or `mt`, and needs the
-  decompressor of a compressed staging
+- the `age` CLI **1.3 or later** — not used by the binary (it uses the `age` crate), but the
+  on-tape RESTORE.sh (the heir path) refuses to run without it, `tar` or `mt`, and needs the
+  decompressor of a compressed staging. From 2.2.0 every key is post-quantum
+  (`mlkem768x25519`, ADR-0012 item 336), which only age 1.3+ reads: Ubuntu 26.04's and
+  Debian 13's age 1.2.1 refuses such a key file ("unknown identity type"). RESTORE.sh checks
+  the version on a 2.2.0 tape; the Heir Kit carries the pinned static v1.3.2
+  (`src/crypto/heir_age.rs`, the same pin as `first-run.sh`'s `AGE_SHA256`). On vm-desk1 the
+  gate's age is `~/.local/bin/age`, that pinned build; `/usr/bin/age` is 1.2.1. The u26
+  container has no age: a real-age leg there mounts the pinned one
 
 ## Key Rust Dependencies
 
