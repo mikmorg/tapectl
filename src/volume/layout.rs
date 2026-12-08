@@ -961,9 +961,9 @@ A key opens a tape only if the tape was written for it. If the escrow key
 opens nothing (RESTORE.sh ends "no envelope on this tape ... opens with the
 key given"; `age` itself says "no identity matched any of the recipients"
 for every envelope), check `age --version` first: an age older than 1.3
-says that of every file on this tape, whatever the key (RESTORE.sh refuses
-such an age by name). Then check the key as above; then try the operator
-key and every
+opens no file of this tape, whatever the key (it refuses a post-quantum
+key file as "unknown identity type", and RESTORE.sh refuses such an age by
+name). Then check the key as above; then try the operator key and every
 tenant key you hold, one after another or together (`--key` may be
 repeated); then ask whether this tape was written by another installation,
 whose escrow is a different key. The keys that opened an envelope are
@@ -1008,12 +1008,12 @@ the cover sheet or in your record:
   escrow key the sheet names. It may be the operator's or a tenant's key,
   or a good key of another installation; trying it on the tapes (the
   paragraphs above) is the only way to tell.
-- The digits are the sheet's FINGERPRINT: the file is the right key. A tape it opens
-  nothing on, when it opens others, was written by another installation
-  (its envelope is not damaged: a damaged one is reported as DAMAGED, and
-  its backup copy is read). It needs that installation's own keys. If the
-  right key opens NO tape you hold, the cover sheet and these tapes did not
-  come from the same archive.
+- The digits are the sheet's FINGERPRINT: the file is the right key. A
+  tape it opens nothing on, when it opens others, was written by another
+  installation (its envelope is not damaged: a damaged one is reported as
+  DAMAGED, and its backup copy is read). It needs that installation's own
+  keys. If the right key opens NO tape you hold, the cover sheet and these
+  tapes did not come from the same archive.
 - With no sheet to compare: a key file that opens an envelope on even one
   tape is a good file. One that opens nothing on any tape is a bad file or
   the wrong installation's, and nothing on the tapes says which. Try every
@@ -2384,8 +2384,10 @@ the tape was written, and the operator and escrow keys open every one.
        head -c $((size - tail_len + keep)) candidate.raw > candidate.stripped
 
 3. Try `age -d -i YOUR_KEY.age.key candidate.stripped > candidate.dec`.
-   "no identity matched" means the file is not sealed to your key (or
-   your age is older than 1.3: `age --version`): try the next one. Any other error: real ciphertext can end in a zero byte, so
+   "no identity matched" means the file is not sealed to your key: try the
+   next one. "unknown identity type" means your age is older than 1.3 and
+   cannot read the key (`age --version`): use age 1.3 or later, and read
+   nothing into the failure. Any other error: real ciphertext can end in a zero byte, so
    re-append a single zero byte and retry, up to four times:
    `printf '\0' >> candidate.stripped`, then the `age -d` line again. The
    retries add up, they do not start over: after the first failure one zero
