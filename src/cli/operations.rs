@@ -1323,7 +1323,7 @@ pub fn cartridge_unretire(
     dry_run: bool,
     json_output: bool,
 ) -> Result<()> {
-    let unretire = crate::destructive::cartridge::plan_unretire(conn, barcode)?;
+    let unretire = crate::destructive::cartridge::plan_unretire(conn, barcode, dry_run)?;
     let (status, restored_cartridge_status, cartridge_event_found) = (
         &unretire.status,
         &unretire.restored_cartridge_status,
@@ -8580,12 +8580,38 @@ mod tests {
                 .unwrap();
                 (conn, db_file, a, cart, tmp)
             };
-            // The cartridge's own row: another `cartridge unretire` ran.
+            // Another `cartridge unretire` at the same time: since ADR-0012
+            // item 339 (DELTA-2) each takes the session lock of every volume
+            // mounted on the cartridge and holds it through its commit, so
+            // the other is refused, exit 75, and this one commits.
+            let (conn, db_file, a, cart, _tmp) = retired();
+            before_the_commit_on_another_connection(&db_file, |other| {
+                let busy = cartridge_unretire(other, "BC-RET", false, false)
+                    .expect_err("the other unretire waits for the lock");
+                assert!(
+                    matches!(busy, TapectlError::VolumeBusy { .. }),
+                    "the volume's lock refuses it: {busy}"
+                );
+            });
+            let run = cartridge_unretire(&conn, "BC-RET", false, false);
+            take_the_hook();
+            run.expect("this one holds the locks and commits");
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+            assert_eq!(status_of(&conn, "volumes", a), "sealed");
+            assert_eq!(
+                events_by_action(&conn, "unretired"),
+                2,
+                "this one's two rows (cartridge, volume) only"
+            );
+
+            // The cartridge's own row, changed by a writer that takes no
+            // volume lock.
             let (conn, db_file, a, cart, _tmp) = retired();
             let events_before = events(&conn);
-            before_the_commit_on_another_connection(&db_file, |other| {
-                cartridge_unretire(other, "BC-RET", false, false).expect("the other unretire");
-            });
+            before_the_commit_run(
+                &db_file,
+                "UPDATE cartridges SET status = 'in_use' WHERE barcode = 'BC-RET'",
+            );
             let run = cartridge_unretire(&conn, "BC-RET", false, false);
             take_the_hook();
             let err = run.expect_err("BC-RET changed: the write matches nothing");
@@ -8601,13 +8627,8 @@ mod tests {
                 "in_use",
                 "the other's"
             );
-            assert_eq!(status_of(&conn, "volumes", a), "sealed", "the other's");
-            assert_eq!(
-                events_by_action(&conn, "unretired"),
-                2,
-                "the other's two rows (cartridge, volume) only"
-            );
-            assert_eq!(events(&conn), events_before + 2);
+            assert_eq!(status_of(&conn, "volumes", a), "retired", "untouched");
+            assert_eq!(events(&conn), events_before, "no audit row");
             assert_eq!(
                 exit_code_of(
                     &["tapectl", "--json", "cartridge", "unretire", "BC-RET"],

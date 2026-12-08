@@ -15,7 +15,7 @@
 
 use rusqlite::{params, Connection};
 use tapectl::cli::operations::{
-    cartridge_mark_erased, cartridge_retire, volume_retire, volume_unretire,
+    cartridge_mark_erased, cartridge_retire, cartridge_unretire, volume_retire, volume_unretire,
 };
 use tapectl::cli::volume::VolumeCommands;
 use tapectl::config::{Config, TapectlPaths};
@@ -327,4 +327,45 @@ fn volume_unretire_is_refused_while_a_session_holds_the_volume_and_changes_nothi
     volume_unretire(&f.conn, LABEL, false, false).expect("a free lock does not refuse");
     assert_eq!(f.volume_status(), "initialized");
     assert_eq!(f.cartridge_status(), "in_use");
+}
+
+/// ADR-0012 item 339 (DELTA-2): `cartridge unretire` returns each volume it
+/// restores to service, so it takes each mounted volume's session lock, as
+/// `cartridge retire` and `cartridge mark-erased` do. A live session on one
+/// (a `cartridge erase` waiting at its typed label holds it) refuses it,
+/// exit 75, and nothing changes.
+#[test]
+fn cartridge_unretire_is_refused_while_a_session_holds_a_volume_and_changes_nothing() {
+    let f = fixture("initialized", "in_use");
+    cartridge_retire(
+        &f.conn,
+        &Config::default(),
+        BARCODE,
+        None,
+        true,
+        true,
+        false,
+        false,
+    )
+    .expect("retired");
+    assert_eq!(f.cartridge_status(), "retired_permanent");
+    assert_eq!(f.volume_status(), "retired");
+    let held = f.hold();
+    let events_before = f.events();
+
+    let err = cartridge_unretire(&f.conn, BARCODE, false, false)
+        .expect_err("returning a volume under a live session must be refused");
+    assert_busy(err, "unretire cartridge");
+    assert_eq!(f.cartridge_status(), "retired_permanent", "untouched");
+    assert_eq!(f.volume_status(), "retired", "the volume too");
+    assert_eq!(f.events(), events_before, "no audit row was written");
+
+    // A dry run changes nothing and is not refused.
+    cartridge_unretire(&f.conn, BARCODE, true, false).expect("a dry run takes no lock");
+
+    // Positive control: with the session gone, the same call returns both.
+    drop(held);
+    cartridge_unretire(&f.conn, BARCODE, false, false).expect("a free lock does not refuse");
+    assert_eq!(f.cartridge_status(), "in_use");
+    assert_eq!(f.volume_status(), "initialized");
 }

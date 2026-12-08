@@ -685,8 +685,9 @@ pub(crate) fn apply_mark_erased(conn: &Connection, erase: &MarkErased) -> Result
 }
 
 /// `cartridge unretire`'s facts ([`plan_unretire`]): the cartridge, the
-/// status it goes back to, and what each `retired` volume mounted on it
-/// goes back to, read from the `events` audit trail. No lock and no tier:
+/// status it goes back to, what each `retired` volume mounted on it goes
+/// back to, read from the `events` audit trail, and each mounted volume's
+/// session lock (ADR-0012 item 339, DELTA-2; none on a dry run). No tier:
 /// it asks nothing (ADR-0008 Tier 1).
 pub(crate) struct CartridgeUnretire {
     id: i64,
@@ -704,11 +705,17 @@ pub(crate) struct CartridgeUnretire {
     pub(crate) volumes_not_restored: Vec<String>,
     /// The volumes whose quarantine is recovered as `observed_condition`.
     pub(crate) volumes_quarantine_recovered: Vec<String>,
+    /// Held to the end of the command, through its prints.
+    _volume_locks: Vec<VolumeLock>,
 }
 
 /// Read `cartridge unretire`'s facts. Writes nothing; a cartridge that is
 /// not `retired_permanent` is refused, the refusal the `Err`.
-pub(crate) fn plan_unretire(conn: &Connection, barcode: &str) -> Result<CartridgeUnretire> {
+pub(crate) fn plan_unretire(
+    conn: &Connection,
+    barcode: &str,
+    dry_run: bool,
+) -> Result<CartridgeUnretire> {
     let (id, status): (i64, String) = conn
         .query_row(
             "SELECT id, status FROM cartridges WHERE barcode = ?1",
@@ -724,6 +731,41 @@ pub(crate) fn plan_unretire(conn: &Connection, barcode: &str) -> Result<Cartridg
         )));
     }
 
+    let mut stmt = conn.prepare(
+        "SELECT v.id, v.label, v.status FROM cartridge_volumes cv
+         JOIN volumes v ON v.id = cv.volume_id
+         WHERE cv.cartridge_id = ?1 AND cv.unmounted_at IS NULL
+         ORDER BY v.label",
+    )?;
+    let mounted: Vec<(i64, String, String)> = stmt
+        .query_map(params![id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    // ADR-0012 item 339 (DELTA-2): the volumes this returns to service, as
+    // `cartridge retire` and `cartridge mark-erased` guard the volumes they
+    // change. A live session on any of them (a write, a verify, or a
+    // `cartridge erase` waiting at its typed label) refuses, without
+    // waiting, before the retirement is read, and nothing is changed. Held
+    // through the commit. A dry run takes none.
+    let _volume_locks = if dry_run {
+        Vec::new()
+    } else {
+        mounted
+            .iter()
+            .map(|(vol_id, vol_label, _)| {
+                crate::staging::lock::acquire_volume_to_change(
+                    conn,
+                    *vol_id,
+                    vol_label,
+                    &format!("unretire cartridge \"{barcode}\""),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
     let prior_cartridge_status: Option<String> = conn
         .query_row(
             "SELECT old_value FROM events
@@ -737,19 +779,6 @@ pub(crate) fn plan_unretire(conn: &Connection, barcode: &str) -> Result<Cartridg
     let cartridge_event_found = prior_cartridge_status.is_some();
     let restored_cartridge_status =
         prior_cartridge_status.unwrap_or_else(|| "available".to_string());
-
-    let mut stmt = conn.prepare(
-        "SELECT v.id, v.label, v.status FROM cartridge_volumes cv
-         JOIN volumes v ON v.id = cv.volume_id
-         WHERE cv.cartridge_id = ?1 AND cv.unmounted_at IS NULL
-         ORDER BY v.label",
-    )?;
-    let mounted: Vec<(i64, String, String)> = stmt
-        .query_map(params![id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    drop(stmt);
 
     // Only volumes still `retired` are this command's business: anything
     // else (already erased, or moved on some other route since) is not
@@ -806,6 +835,7 @@ pub(crate) fn plan_unretire(conn: &Connection, barcode: &str) -> Result<Cartridg
         volumes_restored,
         volumes_not_restored,
         volumes_quarantine_recovered,
+        _volume_locks,
     })
 }
 

@@ -897,26 +897,35 @@ fn cross_check(
         return Err(refusal);
     }
     for v in &volumes {
-        if !coverage::is_given_up(conn, v.id)? {
-            let copy = if coverage::counts_as_copy(conn, &v.label)? {
-                "it counts as a live copy"
-            } else {
-                "the catalog has not given it up"
-            };
-            return Err(TapectlError::Other(format!(
-                "cartridge erase refused: the tape in {device} holds volume \"{}\" (matched by \
-                 {}), which the catalog holds as {} (condition {}) — {copy}. `volume retire` is \
-                 the only way to give a volume up (ADR-0012, 2026-10-12 item 51): run \
-                 `tapectl volume retire {}`, then erase. Nothing was written.",
-                v.label, v.matched_by, v.status, v.condition, v.label
-            )));
-        }
+        refuse_unless_given_up(conn, device, v)?;
     }
+    before_the_locks();
     // A live session on one of them refuses here (issue #376): nothing may
     // erase a tape under its writer, or under a verify.
     let mut locks = Vec::new();
     for v in &volumes {
         locks.push(crate::staging::lock::acquire_volume(conn, v.id, &v.label)?);
+    }
+    // ADR-0012 item 339 (DELTA-2): read again under the locks. A `volume
+    // unretire` that committed between the reading above and the lock put the
+    // volume back in service, and the unretires take this lock, so from here
+    // none can. Refused as the first reading refuses, in its words, with the
+    // status read now.
+    for v in &volumes {
+        let (status, condition): (String, String) = conn.query_row(
+            "SELECT status, observed_condition FROM volumes WHERE id = ?1",
+            params![v.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        refuse_unless_given_up(
+            conn,
+            device,
+            &CatalogVolume {
+                status,
+                condition,
+                ..v.clone()
+            },
+        )?;
     }
     Ok(CrossChecked {
         cartridge,
@@ -924,6 +933,45 @@ fn cross_check(
         _locks: locks,
     })
 }
+
+/// The cross-check's refusal of a volume the catalog has not given up
+/// (`coverage::is_given_up`): `volume retire` is the only way to give one up.
+fn refuse_unless_given_up(conn: &Connection, device: &str, v: &CatalogVolume) -> Result<()> {
+    if coverage::is_given_up(conn, v.id)? {
+        return Ok(());
+    }
+    let copy = if coverage::counts_as_copy(conn, &v.label)? {
+        "it counts as a live copy"
+    } else {
+        "the catalog has not given it up"
+    };
+    Err(TapectlError::Other(format!(
+        "cartridge erase refused: the tape in {device} holds volume \"{}\" (matched by \
+         {}), which the catalog holds as {} (condition {}) — {copy}. `volume retire` is \
+         the only way to give a volume up (ADR-0012, 2026-10-12 item 51): run \
+         `tapectl volume retire {}`, then erase. Nothing was written.",
+        v.label, v.matched_by, v.status, v.condition, v.label
+    )))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's step between the cross-check's first reading of each
+    /// volume's given-up status and its locks ([`before_the_locks`]): what
+    /// another command commits in that window (ADR-0012 item 339, DELTA-2).
+    pub(crate) static BEFORE_THE_LOCKS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_the_locks() {
+    if let Some(step) = BEFORE_THE_LOCKS.with(|hook| hook.borrow_mut().take()) {
+        step();
+    }
+}
+
+#[cfg(not(test))]
+fn before_the_locks() {}
 
 /// The open mounts on cartridge `cartridge_id`, as the cross-check reports
 /// them: matched by the chip serial.
@@ -2497,6 +2545,51 @@ mod tests {
                 assert_eq!(status_of(&conn, "cartridges", c), "in_use");
             }
         }
+    }
+
+    /// ADR-0012 item 339 (DELTA-2): the cross-check reads each volume's
+    /// given-up status, then takes its lock. A `volume unretire` (or
+    /// `cartridge unretire`) that commits between the two returns the volume
+    /// to service; the erase reads it again under the lock and refuses, as
+    /// its first reading would have, before anything is written.
+    #[test]
+    fn a_volume_returned_to_service_before_the_locks_is_refused_untouched() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_file = tmp.path().join("tapectl.db");
+        let conn = crate::db::open(&db_file).unwrap();
+        let c = add_cartridge(&conn, "L6-0001", SERIAL, "pending_erase");
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        BEFORE_THE_LOCKS.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let other = crate::db::open(&db_file).unwrap();
+                let back = "UPDATE volumes SET status = 'sealed' WHERE label = 'L6-0001';
+                            UPDATE cartridges SET status = 'in_use' WHERE barcode = 'L6-0001';";
+                other.execute_batch(back).unwrap();
+            }));
+        });
+        let fake = sealed_tape("L6-0001");
+        let before = fake.state().files.clone();
+        let run = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some("L6-0001"), false),
+            &[Some(SERIAL)],
+        );
+        BEFORE_THE_LOCKS.with(|hook| hook.borrow_mut().take());
+        let err = run.expect_err("the volume is in service again");
+        let text = err.to_string();
+        assert!(
+            text.contains("holds volume \"L6-0001\"")
+                && text.contains("which the catalog holds as sealed")
+                && text.contains("Nothing was written"),
+            "{text}"
+        );
+        assert_eq!(exit_code(err), 2);
+        assert!(writes(&fake).is_empty(), "nothing was written");
+        assert_eq!(fake.state().files, before);
+        assert_eq!(status_of(&conn, "volumes", v), "sealed");
+        assert_eq!(status_of(&conn, "cartridges", c), "in_use");
     }
 
     /// #388: the short erase's filemark refused with Logical Block
