@@ -712,7 +712,8 @@ fn the_age_version_parse_refuses_only_a_parsed_version_below_1_3() {
         if warned {
             for needle in [
                 format!("('{version}')"),
-                "it will fail to decrypt the files".to_string(),
+                "it cannot read the files: it refuses a post-quantum key file (\"unknown identity type\")"
+                    .to_string(),
                 "https://github.com/FiloSottile/age/releases".to_string(),
             ] {
                 assert!(
