@@ -407,7 +407,9 @@ pub fn generate_with_programs(
         TapectlError::Other(
             "no escrow recipient is registered, so there is nobody to address the kit to \
              (ADR-0005). Create one with `tapectl key generate --escrow`, or adopt an \
-             existing public key with `tapectl key import --escrow <age1...>`."
+             existing public key with `tapectl key import --escrow escrow.pub`, where \
+             escrow.pub is what `age-keygen -y escrow.key > escrow.pub` writes from its \
+             secret (age 1.3 or later)."
                 .into(),
         )
     })?;
@@ -1958,6 +1960,14 @@ mod tests {
         assert!(
             msg.contains("key generate --escrow"),
             "the refusal must tell the operator how to fix it; got: {msg}"
+        );
+        // Item 336, plan step 10: a post-quantum public key is 1,959
+        // characters, so the hint names a file, and how to make it.
+        assert!(
+            msg.contains("`tapectl key import --escrow escrow.pub`")
+                && msg.contains("`age-keygen -y escrow.key > escrow.pub`")
+                && !msg.contains("<age1"),
+            "{msg}"
         );
     }
 

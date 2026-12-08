@@ -768,7 +768,9 @@ fn stage_create_inner(
             "no escrow recipient is registered — staged slices would be unrecoverable \
              with the escrow key and volume write would refuse them (ADR-0005). \
              Register one first: `tapectl key generate --escrow`, or adopt an existing \
-             public key with `tapectl key import --escrow <age1...>`"
+             public key with `tapectl key import --escrow escrow.pub`, where escrow.pub is \
+             what `age-keygen -y escrow.key > escrow.pub` writes from its secret (age 1.3 \
+             or later)"
                 .into(),
         ));
     }
@@ -4431,6 +4433,14 @@ mod tests {
         assert!(
             msg.contains("key generate --escrow") && msg.contains("key import --escrow"),
             "the refusal must name both ways to register one: {msg}"
+        );
+        // Item 336, plan step 10: a post-quantum public key is 1,959
+        // characters, so the hint names a file, and how to make it.
+        assert!(
+            msg.contains("`tapectl key import --escrow escrow.pub`")
+                && msg.contains("`age-keygen -y escrow.key > escrow.pub`")
+                && !msg.contains("<age1"),
+            "{msg}"
         );
         assert!(
             !msg.contains("tar-must-never-run"),
