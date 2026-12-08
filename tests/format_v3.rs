@@ -628,11 +628,12 @@ fn front_index_self_consistency_and_seal_file_count_match() {
     assert_eq!(seal.file_count as usize, t.store.files.len());
     assert_eq!(seal.ended_after, Some(entries.len() as u64 - 2));
     assert_eq!(seal.layout_version, 3);
-    assert!(seal.requires.is_empty() && seal.requires_stated, "D1");
+    assert_eq!(seal.requires, ["mlkem768x25519"], "item 336");
+    assert!(seal.requires_stated);
 }
 
 /// File 0 (§1.1, §1.2; D1): Layout 3's magic and layout version, `requires
-/// = []` on the line after it, the planned seal and count, and `[media]`
+/// = ["mlkem768x25519"]` on the line after it (item 336), the planned seal and count, and `[media]`
 /// last, saying how the serial was established, all read with no key from
 /// the recorded bytes.
 #[test]
@@ -641,7 +642,7 @@ fn file_0_states_layout_3_and_how_the_cartridge_serial_was_established() {
     let text = String::from_utf8_lossy(format::without_nul_padding(&t.store.files[0])).into_owned();
     assert!(text.contains("\nmagic = \"tapectl-volume-v3\"\n"), "{text}");
     assert!(
-        text.contains("\nlayout_version = 3\nrequires = []\n"),
+        text.contains("\nlayout_version = 3\nrequires = [\"mlkem768x25519\"]\n"),
         "{text}"
     );
     format::check_id_thunk_readable(&text).unwrap();
@@ -1009,7 +1010,7 @@ fn a_seal_requiring_an_unknown_feature_is_inconclusive_not_medium_bad() {
     let t = full_tape();
     let last = t.store.files.len() - 1;
     let seal = String::from_utf8_lossy(&t.store.files[last]).to_string();
-    let stated = "requires = []";
+    let stated = "requires = [\"mlkem768x25519\"]";
     assert!(seal.contains(&format!("\n{stated}\n")), "D1: {seal}");
     let with = |s: String| {
         let mut store = MemStore::new(BS as usize);

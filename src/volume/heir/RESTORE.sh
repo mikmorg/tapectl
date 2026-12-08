@@ -996,8 +996,8 @@ LABEL_FROM="" # where the label came from, when File 0 gave none (label_from_map
 file0_way_on() { # <the way on otherwise>
   local lv=""
   if read_seal; then lv=$(toml_val "$WORK/seal.toml" layout_version || true); fi
-  if [ "$lv" = 3 ] && [ -z "$(requires_of "$WORK/seal.toml" || true)" ]; then
-    printf '%s' "But the seal marker at the end of this tape states layout_version = 3 and requires no feature, which is what this script reads: File 0 may be damaged. This script refuses on File 0's word all the same, and so does the RESTORE.sh in this tape's File 2 if it is this script.
+  if [ "$lv" = 3 ] && [ -z "$(unknown_features "$(requires_of "$WORK/seal.toml" || true)")" ]; then
+    printf '%s' "But the seal marker at the end of this tape states layout_version = 3 and requires no feature this script does not know, which is what this script reads: File 0 may be damaged. This script refuses on File 0's word all the same, and so does the RESTORE.sh in this tape's File 2 if it is this script.
        Restore by hand, by the steps of File 1: mt -f $DEVICE rewind; mt -f $DEVICE fsf 1; dd if=$DEVICE bs=512k | tr -d '\\0' | less"
   else
     printf '%s' "$1"
@@ -1017,11 +1017,29 @@ requires_of() {
   printf '%s' "$v" | tr -d '[]",' | tr -s ' ' | sed 's/^ //; s/ $//'
 }
 
-# A feature this script does not know is refused by name; this script knows
-# none (Layout 3's `requires` is empty on every tape).
+# The features this script knows (volume-format-v3.md 1.2): mlkem768x25519,
+# every age file on the tape sealed to post-quantum keys (tapectl 2.2.0 and
+# later; ADR-0012 item 336). A tape tapectl 2.0 or 2.1 wrote requires none.
+KNOWN_FEATURES="mlkem768x25519"
+
+# $1 is a feature list as requires_of gives it; the features in it this
+# script does not know, in its order.
+unknown_features() {
+  local f out="" feats=()
+  read -r -a feats <<<"${1:-}" || true
+  for f in ${feats[@]+"${feats[@]}"}; do
+    case " $KNOWN_FEATURES " in
+    *" $f "*) ;;
+    *) out="${out:+$out }$f" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# A feature this script does not know is refused by name.
 check_requires() { # <what> <file>
   local feats way="Use a newer tapectl, the tapectl that wrote this tape, or the RESTORE.sh in this tape's own File 2."
-  feats=$(requires_of "$2")
+  feats=$(unknown_features "$(requires_of "$2")")
   [ -n "$feats" ] || return 0
   [ "$1" != "File 0" ] || way=$(file0_way_on "$way")
   die "$1 requires feature(s) this RESTORE.sh does not know: $(safe_str "$feats").
@@ -1926,7 +1944,7 @@ probe_cartridge() { # <dir> <slice>
     echo "NOTE: this cartridge is a tapectl volume of Layout $(safe_str "${lv:-unknown}") (magic $(safe_str "${magic:-none}")), label $(safe_str "$label"); this RESTORE.sh reads Layout 3 only, so nothing is taken from it. $(file0_way_on "Read it with the tapectl that wrote it or with the RESTORE.sh in its own File 2.")" >&2
     exit 2
   fi
-  feats=$(requires_of "$WORK/file0.txt")
+  feats=$(unknown_features "$(requires_of "$WORK/file0.txt")")
   if [ -n "$feats" ]; then
     echo "NOTE: this cartridge requires feature(s) $(safe_str "$feats"), which this RESTORE.sh does not know, so nothing is taken from it. $(file0_way_on "Use a newer tapectl, the tapectl that wrote this tape, or the RESTORE.sh in this tape's own File 2.")" >&2
     exit 2

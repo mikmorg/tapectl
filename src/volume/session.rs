@@ -11944,13 +11944,16 @@ mod tests {
                 .unwrap()
         }
 
-        /// File 0 as every Layout 3 tape states it, which needs no feature
-        /// for a short seal (D1, `volume-format-v3.md` §1.2): `requires =
-        /// []`. A no-op that checks it; it was 1.6.0's rewrite to
-        /// `["short-seal"]`.
+        /// File 0 as every tape 2.2.0 writes states it, which needs no
+        /// feature for a short seal (D1, `volume-format-v3.md` §1.2):
+        /// `requires = ["mlkem768x25519"]` (item 336). A no-op that checks
+        /// it; it was 1.6.0's rewrite to `["short-seal"]`.
         fn requiring_short_seal(file0: &[u8]) -> Vec<u8> {
             let text = String::from_utf8_lossy(format::without_nul_padding(file0)).to_string();
-            assert!(text.contains("\nrequires = []\n"), "{text}");
+            assert!(
+                text.contains("\nrequires = [\"mlkem768x25519\"]\n"),
+                "{text}"
+            );
             file0.to_vec()
         }
 
@@ -12013,9 +12016,10 @@ mod tests {
             let seal = parsed_seal(&store.files[k as usize + 1]);
             assert_eq!(seal.ended_after, Some(u64::from(k)));
             assert_eq!(seal.file_count as u32, k + 2);
-            assert!(
-                seal.requires.is_empty(),
-                "D1: a Layout 3 seal states no feature"
+            assert_eq!(
+                seal.requires,
+                ["mlkem768x25519"],
+                "item 336: a 2.2.0 seal states the post-quantum fence"
             );
             assert_eq!(
                 seal.ending(u64::from(m) + 1),
@@ -12656,7 +12660,7 @@ mod tests {
                 "short-seal" => requiring_short_seal(&thunk),
                 "nothing" => {
                     let text = String::from_utf8_lossy(format::without_nul_padding(&thunk));
-                    assert!(text.contains("\nrequires = []\n"));
+                    assert!(text.contains("\nrequires = [\"mlkem768x25519\"]\n"));
                     text.into_owned().into_bytes()
                 }
                 other => panic!("{other}"),
@@ -12766,7 +12770,11 @@ mod tests {
             let mut store = short_sealed_cartridge(CONTACT_LABEL, CONTACT_UUID, k, m, "nothing");
             let seal = String::from_utf8(store.files[k as usize + 1].clone())
                 .unwrap()
-                .replacen("requires = []", "requires = [\"unknown-feature\"]", 1);
+                .replacen(
+                    "requires = [\"mlkem768x25519\"]",
+                    "requires = [\"unknown-feature\"]",
+                    1,
+                );
             store.files[k as usize + 1] = seal.into_bytes();
             assert_eq!(
                 check_tape_contact(&mut store, CONTACT_LABEL, CONTACT_UUID, Some(m)),
@@ -13247,7 +13255,8 @@ mod tests {
             let pending = ready(outcome).seal(&mut store).unwrap();
             let seal_text = String::from_utf8(store.files[k as usize + 1].clone()).unwrap();
             assert!(
-                seal_text.contains("\nrequires = []\n") && !seal_text.contains("spanning"),
+                seal_text.contains("\nrequires = [\"mlkem768x25519\"]\n")
+                    && !seal_text.contains("spanning"),
                 "{seal_text}"
             );
             assert_eq!(file0_requires(&store), layout::REQUIRES);

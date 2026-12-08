@@ -603,7 +603,10 @@ fn item_93_two_copies_over_three_tapes_are_range_completed_range() {
         writes_of(c, T93[0]),
         rows(&[(A93, "completed"), (B93, "range"), (C93, "completed")])
     );
-    assert_eq!(requires_line(h.files(T93[0])), "requires = []");
+    assert_eq!(
+        requires_line(h.files(T93[0])),
+        "requires = [\"mlkem768x25519\"]"
+    );
     assert_eq!(
         write::recorded_ranges(c, T93[0]).unwrap(),
         [range(B93, 1, 2)]
@@ -686,7 +689,7 @@ fn item_93_two_copies_over_three_tapes_are_range_completed_range() {
     for (label, holds) in [(T93[0], [1, 2]), (T93[2], [3, 3])] {
         assert_eq!(
             requires_line(h.files(label)),
-            "requires = []",
+            "requires = [\"mlkem768x25519\"]",
             "{label} holds {holds:?}"
         );
     }
@@ -1613,7 +1616,7 @@ fn every_tape_of_the_written_span_lists_every_slice_and_positions_its_own() {
         );
         assert_eq!(
             seal_requires_line(h.files(label)),
-            "requires = []",
+            "requires = [\"mlkem768x25519\"]",
             "{label}"
         );
     }
@@ -1768,8 +1771,8 @@ fn write_completed(conn: &Connection, label: &str) -> String {
 /// that reached the tape, and `c`, planned after the warning and not
 /// written, has no row; `c` is named in `deferred_units` and in the
 /// `write_completed` event as `unwritten_units`, and stays staged. The bytes
-/// state `requires = []` and every block gives every slice a position. The
-/// next write lays `b`'s owed slice first, then `c`, and `b` is whole across
+/// state `requires = ["mlkem768x25519"]` and every block gives every slice a
+/// position. The next write lays `b`'s owed slice first, then `c`, and `b` is whole across
 /// the two tapes.
 #[test]
 fn a_short_seal_leaves_a_range_and_a_set_planned_and_not_written() {
@@ -1855,8 +1858,16 @@ fn a_short_seal_leaves_a_range_and_a_set_planned_and_not_written() {
         assert_eq!(stage_set_status(c, C0), "staged");
         assert_eq!(snapshot_status(c, B0), "staged", "item 128: not yet");
         let files = h.files(label);
-        assert_eq!(requires_line(files), "requires = []", "{label}");
-        assert_eq!(seal_requires_line(files), "requires = []", "{label}");
+        assert_eq!(
+            requires_line(files),
+            "requires = [\"mlkem768x25519\"]",
+            "{label}"
+        );
+        assert_eq!(
+            seal_requires_line(files),
+            "requires = [\"mlkem768x25519\"]",
+            "{label}"
+        );
         let members = operator_envelope(&h, label);
         let text = member(&members, "MANIFEST.toml");
         assert!(!text.contains(concat!("may", "_span")), "{label}: {text}");

@@ -1548,11 +1548,14 @@ fn an_unreadable_file_0_leaves_the_seals_requires_to_refuse_an_unknown_feature()
     fail_read(&h, 0);
     let last = t.files.len() - 1;
     let seal = text_of(t, last);
-    assert!(seal.contains("requires = []"), "{seal}");
+    assert!(seal.contains("requires = [\"mlkem768x25519\"]"), "{seal}");
     h.replace(
         last,
-        seal.replace("requires = []", "requires = [\"future-thing\"]")
-            .as_bytes(),
+        seal.replace(
+            "requires = [\"mlkem768x25519\"]",
+            "requires = [\"future-thing\"]",
+        )
+        .as_bytes(),
     );
     let dest = h.dest("out");
     for args in [
@@ -1586,7 +1589,10 @@ fn an_unreadable_file_0_leaves_the_seals_requires_to_refuse_an_unknown_feature()
     let fc = format!("\nfile_count = {}\n", t.files.len());
     assert!(seal.contains(&fc), "{seal}");
     let broken = seal
-        .replace("requires = []", "requires = [\"future-thing\"]")
+        .replace(
+            "requires = [\"mlkem768x25519\"]",
+            "requires = [\"future-thing\"]",
+        )
         .replacen(&fc, &format!("\nfile_count = {}\n", t.files.len() + 1), 1);
     let unread = Heir::of(t);
     fail_read(&unread, 0);
@@ -2071,7 +2077,10 @@ const SEAL_VOUCHES: &str =
 fn a_refusal_on_file_0s_requires_says_what_the_seal_marker_states() {
     let t = two();
     let last = t.files.len() - 1;
-    let file0 = text_of(t, 0).replace("requires = []", "requires = [\"future-thing\"]");
+    let file0 = text_of(t, 0).replace(
+        "requires = [\"mlkem768x25519\"]",
+        "requires = [\"future-thing\"]",
+    );
     let old_way = "the RESTORE.sh in this tape's own File 2";
 
     let h = Heir::of(t);
@@ -2098,7 +2107,10 @@ fn a_refusal_on_file_0s_requires_says_what_the_seal_marker_states() {
     both.replace(
         last,
         text_of(t, last)
-            .replace("requires = []", "requires = [\"future-thing\"]")
+            .replace(
+                "requires = [\"mlkem768x25519\"]",
+                "requires = [\"future-thing\"]",
+            )
             .as_bytes(),
     );
     let unread = Heir::of(t);
@@ -2546,7 +2558,11 @@ fn a_cartridge_whose_file_0_does_not_read_is_still_fenced_by_its_seal_marker() {
 
     let h = Heir::of_series(&[&t[0], &t[1]]);
     for (cart, from, to) in [
-        ("FEATURE", "requires = []", "requires = [\"future-thing\"]"),
+        (
+            "FEATURE",
+            "requires = [\"mlkem768x25519\"]",
+            "requires = [\"future-thing\"]",
+        ),
         (
             "LAYOUT4",
             "\nlayout_version = 3\n",
@@ -2975,7 +2991,11 @@ fn a_file_0_longer_than_16_mib_is_no_file_0_and_is_not_read_whole() {
 /// The two edits of a seal marker's claims a Layout 3 reader refuses: a
 /// feature it does not know, and another layout.
 const SEAL_CLAIMS: [(&str, &str, &str); 2] = [
-    ("FEATURE", "requires = []", "requires = [\"future-thing\"]"),
+    (
+        "FEATURE",
+        "requires = [\"mlkem768x25519\"]",
+        "requires = [\"future-thing\"]",
+    ),
     (
         "LAYOUT4",
         "\nlayout_version = 3\n",
@@ -3256,7 +3276,13 @@ fn a_cartridge_refused_on_file_0s_word_at_the_prompt_says_what_its_seal_marker_s
     assert_eq!(o.code, 0, "{}", o.all());
 
     let h = Heir::of_series(&[&t[0], &t[1]]);
-    let feature = |s: &str| s.replacen("requires = []", "requires = [\"future-thing\"]", 1);
+    let feature = |s: &str| {
+        s.replacen(
+            "requires = [\"mlkem768x25519\"]",
+            "requires = [\"future-thing\"]",
+            1,
+        )
+    };
     h.copy_cart(second, "LAYOUT4");
     edit_cart_text(&h, "LAYOUT4", 0, |s| {
         s.replacen("\nlayout_version = 3\n", "\nlayout_version = 4\n", 1)

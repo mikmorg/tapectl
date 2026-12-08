@@ -5867,7 +5867,9 @@ mod tests {
                 .filter(|l| !l.starts_with("ended_after = "))
                 .collect();
             let out = kept.join("\n");
-            assert!(!out.contains("ended_after =") && out.contains("requires = []\n"));
+            assert!(
+                !out.contains("ended_after =") && out.contains("requires = [\"mlkem768x25519\"]\n")
+            );
             out.into_bytes()
         }
 

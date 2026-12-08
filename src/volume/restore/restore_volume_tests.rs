@@ -720,8 +720,8 @@ fn restore_volume_refuses_before_the_drive() {
 // rides the contact's one File 0 read, so these tests also pin that nothing
 // but that read touched the tape.
 
-/// How a Layout 3 File 0 states what it requires (D1): nothing.
-const STATED: &str = "\nrequires = []\n";
+/// How a File 0 2.2.0 writes states what it requires (ADR-0012 item 336).
+const STATED: &str = "\nrequires = [\"mlkem768x25519\"]\n";
 const UNKNOWN: &str = "\nrequires = [\"unknown-feature\"]\n";
 
 /// File 0 of `label`'s tape with its first `from` replaced by `to`
@@ -950,17 +950,25 @@ fn a_tape_that_states_no_requires_is_refused() {
     assert!(rows(&h.conn).unwrap().iter().all(|r| r.outcome == "failed"));
 }
 
-/// The positive controls: a File 0 that states `requires = []`, as Layout 3
-/// does, or carries a key nobody requires, restores exactly as before -- on
-/// the unit path and the volume path -- and the slices ARE read, so the
-/// refusals above are the fence and not a tape that cannot be restored at all.
+/// The positive controls: a File 0 that states `requires = ["mlkem768x25519"]`,
+/// as 2.2.0 writes it, or `requires = []`, as 2.0 and 2.1 wrote it, or carries
+/// a key nobody requires, restores exactly as before -- on the unit path and
+/// the volume path -- and the slices ARE read, so the refusals above are the
+/// fence and not a tape that cannot be restored at all.
 #[test]
-fn a_tape_that_requires_nothing_restores_as_before() {
+fn a_tape_that_requires_only_known_features_restores_as_before() {
     for (what, to) in [
-        ("states requires = [], as Layout 3 does", STATED),
+        (
+            "states requires = [\"mlkem768x25519\"], as 2.2.0 does",
+            STATED,
+        ),
+        (
+            "states requires = [], as 2.0 and 2.1 do",
+            "\nrequires = []\n",
+        ),
         (
             "carries a key nobody requires",
-            "\nrequires = []\nfuture_key = \"x\"\n",
+            "\nrequires = [\"mlkem768x25519\"]\nfuture_key = \"x\"\n",
         ),
     ] {
         let mut h = one();
@@ -1023,7 +1031,7 @@ fn an_unreadable_file0_is_not_a_new_refusal() {
 /// File 0 states and this tapectl does not know (the positive control).
 #[test]
 fn a_file0_that_does_not_parse_is_warned_about_and_the_restore_proceeds() {
-    const DAMAGED: &str = "\nrequires = []\n!! damaged !!\n";
+    const DAMAGED: &str = "\nrequires = [\"mlkem768x25519\"]\n!! damaged !!\n";
     let mut h = one();
     rewrite(&mut h, "RQ-1", STATED, DAMAGED);
     let (r, dest, reads) = restore_one(&h, false);

@@ -841,11 +841,14 @@ pub(crate) mod tests {
         let data = b"some plaintext".to_vec();
         let mut store = build_synthetic_tape("RAWFC", &data);
         let f0 = String::from_utf8(store.files[0].clone()).unwrap();
-        // Every Layout 3 File 0 states `requires = []` (D1): the fixture is
-        // checked to say so before it is edited.
-        assert!(f0.contains("requires = []"), "{f0}");
+        // Every File 0 2.2.0 writes states `requires = ["mlkem768x25519"]`
+        // (item 336): the fixture is checked to say so before it is edited.
+        assert!(f0.contains("requires = [\"mlkem768x25519\"]"), "{f0}");
         store.files[0] = f0
-            .replace("requires = []", "requires = [\"unknown-feature\"]")
+            .replace(
+                "requires = [\"mlkem768x25519\"]",
+                "requires = [\"unknown-feature\"]",
+            )
             .into_bytes();
         let tmp = TempDir::new().unwrap();
         let err = restore_raw(&mut store, tmp.path(), None)
@@ -861,7 +864,10 @@ pub(crate) mod tests {
         // Control: an unknown key nobody requires is read past.
         let mut store = build_synthetic_tape("RAWFC", &data);
         store.files[0] = f0
-            .replace("requires = []", "requires = []\nfuture_key = 1")
+            .replace(
+                "requires = [\"mlkem768x25519\"]",
+                "requires = [\"mlkem768x25519\"]\nfuture_key = 1",
+            )
             .into_bytes();
         let tmp = TempDir::new().unwrap();
         restore_raw(&mut store, tmp.path(), None).unwrap();

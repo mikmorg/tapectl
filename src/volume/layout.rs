@@ -69,18 +69,22 @@ pub struct IdThunkV2Params<'a> {
 /// the real `total_files`/`seal_marker` once the layout is built (sheet
 /// §2.3 — resume must not try to preserve init's File 0).
 ///
-/// It states `requires = []` ([`REQUIRES`]), as every Layout 3 tape does
-/// (D1). [`generate_id_thunk_v2_requiring`] states a list, for a later
-/// feature's fence.
+/// It states `requires = ["mlkem768x25519"]` ([`REQUIRES`]), as every tape
+/// tapectl 2.2.0 writes does (`volume-format-v3.md` §1.2, ADR-0012 item 336).
+/// [`generate_id_thunk_v2_requiring`] states any list, for a test's fence.
 pub fn generate_id_thunk_v2(params: &IdThunkV2Params) -> String {
     generate_id_thunk_v2_requiring(params, REQUIRES)
 }
 
-/// `requires` on every Layout 3 tape, in File 0 and in the seal: empty (D1;
-/// ADR-0012 items 258(a), 288; `volume-format-v3.md` §1.2). The short seal
-/// and a unit that continues on another cartridge are part of Layout 3. The
-/// key stays, so that a later feature can fence an older Layout 3 reader.
-pub const REQUIRES: &[&str] = &[];
+/// `requires` on every tape this tapectl writes, in File 0 and in the seal:
+/// `mlkem768x25519` (`volume-format-v3.md` §1.2; ADR-0012 item 336). Every
+/// age file on the tape is sealed to post-quantum recipients only, which an
+/// age older than 1.3 and tapectl 2.0 and 2.1 cannot unwrap: the fence makes
+/// them refuse the tape by name instead of reporting a wrong key. A tape
+/// tapectl 2.0 or 2.1 wrote states the list empty (D1; items 258(a), 288),
+/// and this tapectl reads it. The short seal and a unit that continues on
+/// another cartridge are part of Layout 3, not features of it.
+pub const REQUIRES: &[&str] = &["mlkem768x25519"];
 
 /// The `requires` value as File 0 and the seal spell it (`volume-format-v3.md`
 /// §1.2, normative for a later feature): each feature double-quoted, two
@@ -3338,10 +3342,11 @@ mod tests {
     // ADR-0012 item 111, #420) ----
 
     /// D1 (`volume-format-v3.md` §1.1, §1.2): File 0 states Layout 3's magic
-    /// and `layout_version = 3`, and `requires = []` on the line after it, on
-    /// every tape. This tapectl reads its own File 0.
+    /// and `layout_version = 3`, and `requires = ["mlkem768x25519"]` on the
+    /// line after it (ADR-0012 item 336), on every tape. This tapectl reads
+    /// its own File 0.
     #[test]
-    fn file_0_states_layout_3_and_requires_nothing_after_layout_version() {
+    fn file_0_states_layout_3_and_requires_mlkem768x25519_after_layout_version() {
         let t = generate_id_thunk_v2(&IdThunkV2Params {
             label: "SS01",
             uuid: "u",
@@ -3363,13 +3368,15 @@ mod tests {
             "{t}"
         );
         assert_eq!(
-            t.matches("\nlayout_version = 3\nrequires = []\n").count(),
+            t.matches("\nlayout_version = 3\nrequires = [\"mlkem768x25519\"]\n")
+                .count(),
             1,
             "{t}"
         );
         assert_eq!(t.matches("requires").count(), 1, "{t}");
         let claims = crate::volume::format::parse_id_thunk_claims(&t).unwrap();
-        assert!(claims.requires.is_empty() && claims.requires_stated);
+        assert_eq!(claims.requires, ["mlkem768x25519"]);
+        assert!(claims.requires_stated);
         assert_eq!(
             claims.refusal("File 0"),
             None,
@@ -3401,8 +3408,9 @@ mod tests {
     /// exactly one `requires` line, the line after `layout_version`, spelled
     /// as the spec rules it: each feature quoted, a comma and ONE space
     /// between, no space inside the brackets. Every other byte is the
-    /// generator's with `requires = []`, and this tapectl refuses the tape by
-    /// name: it knows no feature (D1).
+    /// generator's with `requires = ["mlkem768x25519"]`, and this tapectl
+    /// refuses the tape by name: it knows neither feature (it knows
+    /// `mlkem768x25519` only).
     #[test]
     fn a_later_features_requires_line_is_spelled_as_section_1_2_rules() {
         let p = span_thunk_params();
@@ -3411,7 +3419,7 @@ mod tests {
         assert_eq!(
             later,
             generate_id_thunk_v2(&p).replace(
-                "\nrequires = []\n",
+                "\nrequires = [\"mlkem768x25519\"]\n",
                 "\nrequires = [\"one-feature\", \"another\"]\n"
             )
         );
@@ -3424,11 +3432,12 @@ mod tests {
         assert!(claims.refusal("File 0").is_some());
     }
 
-    /// `build` states `requires = []` in File 0 and in the seal's
-    /// placeholder, whether or not a unit's block lists slices on other tapes
-    /// (D1; item 288: no `spanning` feature, no span key).
+    /// `build` states `requires = ["mlkem768x25519"]` in File 0 and in the
+    /// seal's placeholder (item 336), whether or not a unit's block lists
+    /// slices on other tapes (D1; item 288: no `spanning` feature, no span
+    /// key).
     #[test]
-    fn build_states_requires_nothing_in_file_0_and_the_placeholder_span_or_not() {
+    fn build_states_the_post_quantum_fence_in_file_0_and_the_placeholder_span_or_not() {
         use crate::volume::build::{
             build, BuildInputs, BuildSlice, BuildUnit, SpanSlice, TenantInfo, UnitSpan,
         };
@@ -3523,7 +3532,10 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        for (span, line) in [(false, "requires = []"), (true, "requires = []")] {
+        for (span, line) in [
+            (false, "requires = [\"mlkem768x25519\"]"),
+            (true, "requires = [\"mlkem768x25519\"]"),
+        ] {
             let session = tempfile::tempdir().unwrap();
             let built = build(&inputs(span), session.path()).unwrap();
             let file0 = read_zone(&built, |k| matches!(k, ZoneKind::IdThunk));
@@ -3842,9 +3854,10 @@ mod tests {
         assert_eq!(seal.get("layout_version").unwrap().as_integer(), Some(3));
         assert_eq!(seal.get("file_count").unwrap().as_integer(), Some(7));
         assert_eq!(seal.get("ended_after").unwrap().as_integer(), Some(5));
-        assert!(
-            seal.get("requires").unwrap().as_array().unwrap().is_empty(),
-            "D1: a Layout 3 seal states no feature"
+        assert_eq!(
+            seal.get("requires").unwrap().as_array().unwrap(),
+            &vec![toml::Value::from("mlkem768x25519")],
+            "item 336: a 2.2.0 seal states the post-quantum fence"
         );
         assert_eq!(
             seal.get("front_index_sha256").unwrap().as_str(),
@@ -3887,7 +3900,7 @@ mod tests {
             );
             assert_eq!(table[1], "volume = \"ORDER1\"");
             assert_eq!(table[2], "layout_version = 3");
-            assert_eq!(table[3], "requires = []");
+            assert_eq!(table[3], "requires = [\"mlkem768x25519\"]");
             assert_eq!(table[4], format!("file_count = {file_count}"));
             assert_eq!(table[5], format!("ended_after = {ended_after}"));
             assert_eq!(table[7], format!("front_index_sha256 = \"{fi}\""));
@@ -3941,7 +3954,7 @@ verify any entry by hashing the file it describes.
             &planned_seal_copy(m),
         ))
         .expect("a full seal parses");
-        assert!(full.requires.is_empty(), "D1");
+        assert_eq!(full.requires, ["mlkem768x25519"], "item 336");
         assert_eq!(full.file_count, m + 1);
         assert_eq!(full.ended_after, Some((m - 1) as u64));
         assert_eq!(full.front_index_sha256, fi);
@@ -3957,7 +3970,7 @@ verify any entry by hashing the file it describes.
                 &short_seal_copy(m, k),
             ))
             .unwrap_or_else(|e| panic!("the short seal at {} parses: {e}", k + 1));
-            assert!(short.requires.is_empty(), "D1");
+            assert_eq!(short.requires, ["mlkem768x25519"], "item 336");
             assert_eq!(short.file_count, k + 2);
             assert_eq!(short.ended_after, Some(k as u64));
             assert_eq!(short.front_index_sha256, fi, "it binds the same File 3");
@@ -4523,9 +4536,10 @@ verify any entry by hashing the file it describes.
         let good = "tr -d '\\0' > GUIDE.md";
         assert_eq!(rendered.matches(good).count(), 2, "{rendered}");
         // 1.1.0 (ADR-0012 amendment item 15): File 0 states `requires`, one
-        // line after layout_version; Layout 3 states it empty and moves the
-        // magic and the layout version (D1). Undo exactly those too.
-        let requires = "layout_version = 3\nrequires = []\n";
+        // line after layout_version; Layout 3 moves the magic and the layout
+        // version (D1), and 2.2.0 states `mlkem768x25519` (item 336). Undo
+        // exactly those too.
+        let requires = "layout_version = 3\nrequires = [\"mlkem768x25519\"]\n";
         assert_eq!(rendered.matches(requires).count(), 1, "{rendered}");
         let magic = "magic = \"tapectl-volume-v3\"\n";
         assert_eq!(rendered.matches(magic).count(), 1, "{rendered}");

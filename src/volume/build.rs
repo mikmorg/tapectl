@@ -2823,7 +2823,7 @@ mod tests {
 
     /// A tape with no unit that may span builds File 0 and the seal
     /// placeholder exactly as the generators make them, Layout 3's identity
-    /// and `requires = []` (D1).
+    /// and `requires = ["mlkem768x25519"]` (ADR-0012 item 336).
     #[test]
     fn a_tape_with_no_span_builds_file_0_and_the_placeholder_as_the_generators_do() {
         let (inputs, _src) = three_unit_inputs();
@@ -2855,7 +2855,7 @@ mod tests {
         );
         assert_eq!(
             file0
-                .matches("\nlayout_version = 3\nrequires = []\n")
+                .matches("\nlayout_version = 3\nrequires = [\"mlkem768x25519\"]\n")
                 .count(),
             1
         );
@@ -2867,14 +2867,15 @@ mod tests {
         assert_eq!(without_sealed_at(&placeholder), without_sealed_at(&want));
         assert_eq!(
             placeholder
-                .matches("\nlayout_version = 3\nrequires = []\n")
+                .matches("\nlayout_version = 3\nrequires = [\"mlkem768x25519\"]\n")
                 .count(),
             1
         );
     }
 
     /// `volume-format-v3.md` §5 "Length", through `build`: a span tape's
-    /// placeholder states `requires = []` as File 0 does (D1), is exactly the
+    /// placeholder states `requires = ["mlkem768x25519"]` as File 0 does (item 336), is
+    /// exactly the
     /// length of the full seal, and is at least as long as every short seal.
     #[test]
     fn a_span_tapes_placeholder_holds_every_short_seal() {
@@ -2903,7 +2904,7 @@ mod tests {
         let session = tempfile::tempdir().unwrap();
         let layout = build(&inputs, session.path()).unwrap().layout;
         let total_files = layout.entries.len() as i32;
-        let both = "\nrequires = []\n";
+        let both = "\nrequires = [\"mlkem768x25519\"]\n";
         let placeholder = zone_text(&layout, |k| matches!(k, ZoneKind::SealMarker));
         assert_eq!(placeholder.matches(both).count(), 1, "{placeholder}");
         assert_eq!(

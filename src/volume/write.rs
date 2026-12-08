@@ -20978,14 +20978,15 @@ mod tests {
         use crate::tape::fake::{FakeTape, Op};
         use crate::volume::format::rewrite_file0;
 
-        /// How a 1.6.0 File 0 states what it requires (ADR-0012 item 111):
-        /// one feature, which this tapectl knows.
-        const STATED: &str = "\nrequires = []\n";
+        /// How a File 0 states what it requires (ADR-0012 item 336): one
+        /// feature, which this tapectl knows.
+        const STATED: &str = "\nrequires = [\"mlkem768x25519\"]\n";
         const UNKNOWN: &str = "\nrequires = [\"unknown-feature\"]\n";
 
         /// [`loaded_fixture`] with File 0's `requires` line replaced by `to`
         /// (`STATED` leaves the tape as written — the positive control, which
-        /// also proves the fixture states `requires = []`, D1).
+        /// also proves the fixture states `requires = ["mlkem768x25519"]`,
+        /// item 336).
         fn fixture(label: &str, to: &str) -> (Connection, i64, FakeTape) {
             let (conn, volume_id, fake) = loaded_fixture(label);
             let old = fake.state().files[0].clone();
@@ -21184,7 +21185,10 @@ mod tests {
                 (Tier::Navigable, "passed", "ok"),
                 (Tier::Integrity, "failed", "quarantined"),
             ] {
-                let (conn, volume_id, fake) = fixture("RQ-VD", "\nrequires = []\n!! damaged !!\n");
+                let (conn, volume_id, fake) = fixture(
+                    "RQ-VD",
+                    "\nrequires = [\"mlkem768x25519\"]\n!! damaged !!\n",
+                );
                 let mut store = fake_store(&fake);
                 let (report, heard) = crate::progress::heard::during(|| {
                     volume_verify_with_store(
@@ -21225,7 +21229,10 @@ mod tests {
         /// never evidence against the medium).
         #[test]
         fn verify_of_a_damaged_file0_leaves_the_seals_requires_to_decide() {
-            let (conn, volume_id, fake) = fixture("RQ-VDS", "\nrequires = []\n!! damaged !!\n");
+            let (conn, volume_id, fake) = fixture(
+                "RQ-VDS",
+                "\nrequires = [\"mlkem768x25519\"]\n!! damaged !!\n",
+            );
             let seal_position = fake.state().files.len() - 1;
             let old = fake.state().files[seal_position].clone();
             fake.state().files[seal_position] = rewrite_file0(&old, STATED, UNKNOWN);
@@ -21263,7 +21270,7 @@ mod tests {
             Unreadable,
         }
 
-        const DAMAGED_FILE0: &str = "\nrequires = []\n!! damaged !!\n";
+        const DAMAGED_FILE0: &str = "\nrequires = [\"mlkem768x25519\"]\n!! damaged !!\n";
 
         fn fail_file0(fake: &FakeTape, how: File0Fails) {
             match how {
@@ -21491,7 +21498,7 @@ mod tests {
             let (conn, volume_id, fake) = fixture("RQ-VS", STATED);
             let seal_position = fake.state().files.len() - 1;
             let old = fake.state().files[seal_position].clone();
-            // The seal states Layout 3's `requires = []` (D1).
+            // The seal states 2.2.0's `requires = ["mlkem768x25519"]` (item 336).
             let text = String::from_utf8_lossy(&old).to_string();
             let stated = [STATED]
                 .into_iter()
@@ -28928,7 +28935,10 @@ mod tests {
                         pairs(&[("a", "completed"), ("b", "range")]),
                         "c was planned and not written: no row"
                     );
-                    assert_eq!(requires_line(&store.inner.files), "requires = []");
+                    assert_eq!(
+                        requires_line(&store.inner.files),
+                        "requires = [\"mlkem768x25519\"]"
+                    );
                     assert_eq!(
                         snapshot_status(&f, "b"),
                         "staged",
@@ -29138,8 +29148,8 @@ mod tests {
                 /// plans under the fill ceiling and never past it, and when the
                 /// early warning comes in a unit the unit is a range, as for
                 /// any write (there is no `cut` unit), with File 0 stating
-                /// `requires = []`. The rewrite's hold and close are slice by
-                /// slice (`rewrite::holds`).
+                /// `requires = ["mlkem768x25519"]`. The rewrite's hold and close are
+                /// slice by slice (`rewrite::holds`).
                 #[test]
                 fn a_rewrite_scoped_write_leaves_a_range_when_the_warning_comes() {
                     let f = fixture(B3, &["SR-1", "SR-2"]);
@@ -29150,7 +29160,10 @@ mod tests {
                     r.expect("a short seal is a success");
                     assert_eq!(code, 0);
                     assert_eq!(writes_of(&f, "SR-1"), pairs(&[("b", "range")]));
-                    assert_eq!(requires_line(&store.inner.files), "requires = []");
+                    assert_eq!(
+                        requires_line(&store.inner.files),
+                        "requires = [\"mlkem768x25519\"]"
+                    );
                     assert_eq!(
                         recorded_ranges(&f.conn, "SR-1").unwrap(),
                         [range("b", 1, 2)]
@@ -29462,7 +29475,10 @@ mod tests {
                         pairs(&[("a", "completed"), ("b", "range")])
                     );
                     assert_eq!(stage_set_status(&f, "c"), "staged");
-                    assert_eq!(requires_line(&store.inner.files), "requires = []");
+                    assert_eq!(
+                        requires_line(&store.inner.files),
+                        "requires = [\"mlkem768x25519\"]"
+                    );
                     assert_eq!(
                         events(&f, "S0-1", "write_completed"),
                         vec![(

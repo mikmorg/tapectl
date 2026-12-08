@@ -5147,7 +5147,10 @@ mod tests {
                 crate::store::read_small_bytes(&mut t.store, 0, "File 0").unwrap(),
             )
             .unwrap();
-            assert!(file0.contains("requires = []"), "D1: {file0}");
+            assert!(
+                file0.contains("requires = [\"mlkem768x25519\"]"),
+                "D1: {file0}"
+            );
             let fi_raw = crate::store::read_small_bytes(&mut t.store, 3, "File 3").unwrap();
             let fi = format::without_nul_padding(&fi_raw).to_vec();
 

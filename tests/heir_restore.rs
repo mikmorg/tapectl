@@ -483,7 +483,7 @@ fn a_tape_requiring_a_feature_is_refused_by_name_and_a_missing_magic_is_only_war
         0,
         &file_0_with(t, |s| {
             s.replace(
-                "requires = []",
+                "requires = [\"mlkem768x25519\"]",
                 "requires = [\"future-thing\", \"another\"]",
             )
         }),
@@ -516,6 +516,63 @@ fn a_tape_requiring_a_feature_is_refused_by_name_and_a_missing_magic_is_only_war
         "{}",
         o.stderr
     );
+}
+
+/// `volume-format-v3.md` §1.2 (ADR-0012 item 336): this script knows
+/// `mlkem768x25519`, the one feature a tape tapectl 2.2.0 writes states, and
+/// reads an empty list too (a tape tapectl 2.0 or 2.1 wrote). A list that also
+/// names a feature it does not know is refused, naming that feature only.
+#[test]
+fn the_post_quantum_feature_is_known_an_empty_list_reads_and_another_is_refused_alone() {
+    const STATED: &str = "requires = [\"mlkem768x25519\"]";
+    let t = two();
+    let last = t.files.len() - 1;
+    let file0 = String::from_utf8(file_0_with(t, |s| s.to_string())).unwrap();
+    let seal = String::from_utf8_lossy(&t.files[last])
+        .trim_end_matches('\0')
+        .to_string();
+    for (what, text) in [("File 0", &file0), ("the seal marker", &seal)] {
+        assert_eq!(text.matches(STATED).count(), 1, "{what} as written: {text}");
+    }
+
+    // As written: every heir test reads such a tape; here, the restore whole.
+    let h = Heir::of(t);
+    let ka = key(&h, Who::TenantA);
+    let dest = h.dest("pq");
+    let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_A, &dest);
+
+    // An empty list in File 0 and the seal marker, as 2.0 and 2.1 wrote it.
+    let h = Heir::of(t);
+    h.replace(0, file0.replacen(STATED, "requires = []", 1).as_bytes());
+    h.replace(last, seal.replacen(STATED, "requires = []", 1).as_bytes());
+    let ka = key(&h, Who::TenantA);
+    let dest = h.dest("empty");
+    let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_A, &dest);
+
+    // The known feature and an unknown one: only the unknown one is named.
+    let both = "requires = [\"mlkem768x25519\", \"future-thing\"]";
+    for (at, n, text) in [("File 0", 0, &file0), ("the seal marker", last, &seal)] {
+        let h = Heir::of(t);
+        h.replace(n, text.replacen(STATED, both, 1).as_bytes());
+        let o = h.run(&["--info"]);
+        assert_eq!(o.code, 1, "{at}: {}", o.all());
+        assert!(
+            o.stderr.contains(&format!(
+                "{at} requires feature(s) this RESTORE.sh does not know: future-thing."
+            )),
+            "{at}: {}",
+            o.stderr
+        );
+        assert!(
+            !o.stderr.contains("know: mlkem768x25519"),
+            "{at}: {}",
+            o.stderr
+        );
+    }
 }
 
 // ---- --info ----

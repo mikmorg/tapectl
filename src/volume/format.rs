@@ -45,7 +45,8 @@ pub struct ParsedSeal {
     pub sealed_at: String,
     pub front_index_sha256: String,
     /// The features a reader must know to read this tape (ADR-0012
-    /// amendment item 15). Empty when the seal states `requires = []`.
+    /// amendment item 15). Empty when the seal states `requires = []` (a tape
+    /// tapectl 2.0 or 2.1 wrote).
     pub requires: Vec<String>,
     /// Whether the seal states `requires` at all. Every seal this tapectl
     /// writes does; one that does not (every seal before 1.1.0) is refused
@@ -577,13 +578,14 @@ pub const LAYOUT_VERSION: i64 = 3;
 /// (ADR-0012 item 294): their `layout_version` is what moves.
 pub const MAGIC: &str = "tapectl-volume-v3";
 
-/// The features this tapectl knows how to read (`volume-format-v3.md` §1.2).
-/// Empty: on every Layout 3 tape `requires` is empty (D1; ADR-0012 items
-/// 258(a), 288). The short seal and a unit that continues on another
-/// cartridge are part of Layout 3, not features of it. The key stays, so
-/// that a later feature can fence an older Layout 3 reader: a tape whose
-/// File 0 or seal lists any feature is refused by name.
-pub const KNOWN_FEATURES: &[&str] = &[];
+/// The features this tapectl knows how to read (`volume-format-v3.md` §1.2):
+/// `mlkem768x25519`, the fence every tape tapectl 2.2.0 writes states
+/// (ADR-0012 item 336). A tape tapectl 2.0 or 2.1 wrote states `requires`
+/// empty (D1; items 258(a), 288) and reads too. The short seal and a unit
+/// that continues on another cartridge are part of Layout 3, not features of
+/// it. A tape whose File 0 or seal lists any other feature is refused, that
+/// feature named.
+pub const KNOWN_FEATURES: &[&str] = &["mlkem768x25519"];
 
 /// What a tape says about the reader it needs: File 0's `magic`,
 /// `layout_version` and `requires` (the seal marker repeats the last two).
@@ -1398,7 +1400,8 @@ pub fn validate_consistency(entries: &[ParsedIndexEntry]) -> Vec<ConsistencyViol
 /// on-tape length it had. Asserts `from` is there — a rewrite that matched
 /// nothing would make a refusal test pass or fail for the wrong reason, and
 /// doubles as the positive control that the fixture's File 0 says what the
-/// test assumes it says (`"\nrequires = []\n"` for every tape from 1.1.0).
+/// test assumes it says (`"\nrequires = [\"mlkem768x25519\"]\n"` for every
+/// tape from 2.2.0, `"\nrequires = []\n"` for 1.1.0 to 2.1).
 #[cfg(test)]
 pub(crate) fn rewrite_file0(file0: &[u8], from: &str, to: &str) -> Vec<u8> {
     let text = String::from_utf8_lossy(file0)
@@ -1462,7 +1465,7 @@ mod forward_compat_tests {
     }
 
     /// The full seal this tapectl writes over [`seal_files`]: `requires =
-    /// []`, `ended_after = 4`.
+    /// ["mlkem768x25519"]`, `ended_after = 4`.
     fn seal() -> String {
         generate_seal_marker("FC01", 6, "h", &seal_files())
     }
@@ -1534,18 +1537,49 @@ mod forward_compat_tests {
         assert_eq!(without_nul_padding(b""), b"");
     }
 
-    /// D1 (`volume-format-v3.md` §1.2): every seal this tapectl writes states
-    /// `requires = []` and `ended_after`, and this tapectl reads it.
+    /// `volume-format-v3.md` §1.2 (ADR-0012 item 336): every File 0 and seal
+    /// this tapectl writes states `requires = ["mlkem768x25519"]`, in that
+    /// spelling, and `ended_after`, and this tapectl reads it.
     #[test]
-    fn a_new_tape_requires_nothing_and_is_readable() {
+    fn a_new_tape_requires_mlkem768x25519_and_is_readable() {
         let s = parse_seal_marker(&seal()).unwrap();
-        assert!(s.requires.is_empty() && s.requires_stated);
+        assert_eq!(s.requires, ["mlkem768x25519"]);
+        assert!(s.requires_stated);
         assert_eq!(s.ended_after, Some(4));
         assert_eq!(s.refusal(), None);
         assert_eq!(s.check_parse_rules(), Ok(()), "the fixture keeps S4 and S5");
-        assert!(thunk().contains("\nlayout_version = 3\nrequires = []\n"));
+        assert!(seal().contains("\nlayout_version = 3\nrequires = [\"mlkem768x25519\"]\n"));
+        assert!(thunk().contains("\nlayout_version = 3\nrequires = [\"mlkem768x25519\"]\n"));
         check_id_thunk_readable(&thunk()).unwrap();
-        assert!(KNOWN_FEATURES.is_empty());
+        assert_eq!(KNOWN_FEATURES, ["mlkem768x25519"]);
+    }
+
+    /// §1.2's readers: this tapectl reads a tape stating `requires = []` (the
+    /// tapes tapectl 2.0 and 2.1 wrote) and one stating `["mlkem768x25519"]`
+    /// (2.2.0's), in File 0 and in the seal; a list that also names a feature
+    /// it does not know is refused, naming that feature and not the one it
+    /// knows.
+    #[test]
+    fn a_tape_stating_no_feature_or_mlkem768x25519_reads_and_another_feature_is_refused() {
+        for line in ["requires = []", "requires = [\"mlkem768x25519\"]"] {
+            let t = set_requires(&thunk(), line);
+            check_id_thunk_readable(&t).unwrap_or_else(|e| panic!("{line}: {e}"));
+            let s = parse_seal_marker(&set_requires(&seal(), line)).unwrap();
+            assert_eq!(s.refusal(), None, "{line}");
+            assert_eq!(s.requires.is_empty(), line == "requires = []", "{line}");
+        }
+        let line = "requires = [\"mlkem768x25519\", \"something-else\"]";
+        let err = check_id_thunk_readable(&set_requires(&thunk(), line))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("requires \"something-else\" that"), "{err}");
+        assert!(!err.contains("requires \"mlkem768x25519\""), "{err}");
+        let why = parse_seal_marker(&set_requires(&seal(), line))
+            .expect("the seal still parses")
+            .refusal()
+            .expect("refused");
+        assert!(why.contains("requires \"something-else\" that"), "{why}");
+        assert!(!why.contains("requires \"mlkem768x25519\""), "{why}");
     }
 
     /// Rule S2 (`volume-format-v3.md` §5): every seal states `ended_after`;
@@ -1571,7 +1605,7 @@ mod forward_compat_tests {
         assert!(err.contains("File 0 states no `requires`"), "{err}");
         let claims = parse_id_thunk_claims(&t).expect("the claims still parse");
         assert!(!claims.requires_stated);
-        let old = seal().replace("requires = []\n", "");
+        let old = set_requires(&seal(), "requires = []").replace("requires = []\n", "");
         assert!(!old.contains("requires"));
         let s = parse_seal_marker(&old).expect("parses, to be refused by name");
         let why = s.refusal().expect("refused");
@@ -1579,7 +1613,7 @@ mod forward_compat_tests {
             why.contains("the seal marker states no `requires`"),
             "{why}"
         );
-        // The positive control: `requires = []` is stated, and read.
+        // The positive control: `requires` is stated, and read.
         check_id_thunk_readable(&thunk()).unwrap();
         assert_eq!(parse_seal_marker(&seal()).unwrap().refusal(), None);
     }
@@ -2509,9 +2543,10 @@ mod tests {
     fn a_seal_this_tapectl_must_not_read_is_refused_by_name_whatever_its_file_list() {
         let files = sample_files();
         let seal = generate_seal_marker("RT01", files.len() as i32, "deadbeef", &files);
-        assert_eq!(seal.matches("requires = []").count(), 1, "{seal}");
+        let stated = "requires = [\"mlkem768x25519\"]";
+        assert_eq!(seal.matches(stated).count(), 1, "{seal}");
         let required = seal
-            .replacen("requires = []", "requires = [\"future-feature\"]", 1)
+            .replacen(stated, "requires = [\"future-feature\"]", 1)
             .replacen("size_bytes = 1000\n", "size_bytes = -1\n", 1);
         let parsed = parse_seal_marker(&required).expect("returned uninterpreted");
         let why = parsed.refusal().expect("refused by name");

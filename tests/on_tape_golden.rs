@@ -471,7 +471,7 @@ magic = "tapectl-volume-v3"
 label = "L8-0001"
 uuid = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 layout_version = 3
-requires = []
+requires = ["mlkem768x25519"]
 tapectl_version = "2.0.0"
 media_type = "LTO-8"
 nominal_capacity_bytes = 12000000000000
@@ -967,7 +967,7 @@ verify any entry by hashing the file it describes.
 [seal]
 volume = "L8-0001"
 layout_version = 3
-requires = []
+requires = ["mlkem768x25519"]
 file_count = 11
 ended_after = 9
 sealed_at = "2026-11-21T10:05:00Z"
@@ -1075,7 +1075,7 @@ verify any entry by hashing the file it describes.
 [seal]
 volume = "L8-0001"
 layout_version = 3
-requires = []
+requires = ["mlkem768x25519"]
 file_count = 10
 ended_after = 8
 sealed_at = "2026-11-21T10:05:00Z"
@@ -6037,7 +6037,7 @@ fn layout3_recovery_md_operator_catalog_db_section() {
 /// by its hash, not its text (it is long, and the file in the tree is the text): a change to
 /// it is a change to every tape's heir path, a CTO decision, and proved in the `tapectl-u26`
 /// container as uid 1000 and by the gate's heir legs before this moves.
-const RESTORE_SH_SHA256: &str = "e39b03ecde3adf5933108140c4fab1d1031d522888069807c8d5641f2efcfbd0";
+const RESTORE_SH_SHA256: &str = "6815bd60292a7ef08b7ff9b675647ace744dea1837a0c916a0558704bc78bf56";
 
 #[test]
 fn layout3_restore_sh_sha256() {

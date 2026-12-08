@@ -4637,9 +4637,10 @@ fn a_sound_file0_seal_pointer_is_read_as_it_always_was() {
 fn a_seal_marker_requiring_an_unknown_feature_refuses_the_rebuild() {
     let mut vol = build_sealed_volume(true);
     edit_seal_marker(&mut vol, |text| {
-        // Every Layout 3 seal states `requires = []` (D1); the edit names
+        // Every seal 2.2.0 writes states `requires = ["mlkem768x25519"]` (item
+        // 336); the edit names
         // a feature this tapectl does not know.
-        let anchor = "requires = []";
+        let anchor = "requires = [\"mlkem768x25519\"]";
         assert_eq!(text.matches(anchor).count(), 1, "{text}");
         text.replacen(anchor, "requires = [\"future-feature\"]", 1)
     });
@@ -7532,7 +7533,11 @@ fn a_damaged_file_0_that_states_an_unknown_feature_or_names_nothing_records_noth
         ("\n!! damaged !!\n", "TOML parse failed"),
     ] {
         let mut vol = build_sealed_volume(true);
-        damage_file0(&mut vol, "\nlayout_version = 3\nrequires = []\n", to);
+        damage_file0(
+            &mut vol,
+            "\nlayout_version = 3\nrequires = [\"mlkem768x25519\"]\n",
+            to,
+        );
         let dir = tempfile::tempdir().unwrap();
         let conn = fresh_db(dir.path());
         let scratch = tempfile::tempdir().unwrap();

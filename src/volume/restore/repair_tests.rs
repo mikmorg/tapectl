@@ -1241,7 +1241,7 @@ pub(crate) mod tests {
         let old = h.tapes[B].files[0].clone();
         h.tapes.get_mut(B).unwrap().files[0] = crate::volume::format::rewrite_file0(
             &old,
-            "\nrequires = []\n",
+            "\nrequires = [\"mlkem768x25519\"]\n",
             "\nrequires = [\"unknown-feature\"]\n",
         );
         damage(&mut h, A, 3, 0);
