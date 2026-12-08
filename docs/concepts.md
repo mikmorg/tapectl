@@ -1011,8 +1011,11 @@ The full byte format is in
 
 Every slice is encrypted with [age](https://age-encryption.org) to several
 recipients at once: its tenant's keys, the operator's keys, and the **escrow
-recipient**. The escrow recipient is one permanent identity created by `init`
-and never rotated. Its secret is printed exactly once, for you to copy onto
+recipient**. From 2.2.0 every one of them is post-quantum: age's `mlkem768x25519`,
+ML-KEM-768 and X25519 together (ADR-0012 item 336), so reading a tape takes age 1.3
+or later, and a file has at most 41 recipients (each adds about 1.5 KiB to its age
+header, which tapectl holds to 64 KiB). The escrow recipient is one permanent
+identity created by `init` and never rotated. Its secret is printed exactly once, for you to copy onto
 paper, and is never stored on the machine. Anyone holding any one of those keys
 can decrypt that slice, and nobody else can. The **heir kit**
 ([`key escrow-kit`](cli/key.md#tapectl-key-escrow-kit)) is the printed cover
