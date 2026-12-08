@@ -177,7 +177,9 @@ Examples:
         ///
         /// The kit then holds no age, age-keygen or age-LICENSE, and the
         /// cover sheet says so and names the age release to download, by its
-        /// URL and sha256: the tapes need age 1.3 or later.
+        /// URL and sha256: the tapes need age 1.3 or later. An earlier kit's
+        /// age, age-keygen and age-LICENSE in DIR are removed (only those),
+        /// so the folder holds what its sheet says.
         #[arg(long)]
         without_age: bool,
     },
@@ -623,6 +625,7 @@ fn escrow_kit_json(report: &crate::crypto::escrow_kit::KitReport) -> serde_json:
             "age_keygen": kit_file_json(&c.age_keygen),
             "license": kit_file_json(&c.license),
         })),
+        "age_removed": report.age_removed,
         "age_release": report.age_release.as_ref().map(|r| serde_json::json!({
             "tag": r.tag,
             "tarball_url": r.tarball_url,
@@ -724,6 +727,23 @@ fn escrow_kit_lines(report: &crate::crypto::escrow_kit::KitReport) -> Vec<String
              kit, unpack that tarball and run this again with --age-dir and its age directory, \
              or with that age first on PATH",
             r.tag, r.tarball_url, r.tarball_sha256
+        ));
+    }
+    if !report.age_removed.is_empty() {
+        let names: Vec<String> = report
+            .age_removed
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        lines.push(format!(
+            "note: removed an earlier kit's {} from {}: this kit carries no age, so its folder \
+             holds none",
+            names.join(", "),
+            report.out_dir.display()
         ));
     }
     lines.push(String::new());
@@ -1268,6 +1288,7 @@ mod tests {
             static_url: None,
             age_copy: None,
             age_release: None,
+            age_removed: Vec::new(),
             catalog_bytes: 795_136,
             escrow_public_key: "age1escrow".to_string(),
             sealed_volumes: 1,
@@ -1400,7 +1421,20 @@ mod tests {
             assert!(note.contains(needle), "{needle:?}: {note}");
         }
         assert!(!lines.iter().any(|l| l.trim_start().starts_with("age ")));
+        assert!(!lines.iter().any(|l| l.contains("removed an earlier kit's")));
+        report.age_removed = vec![
+            report.out_dir.join("age"),
+            report.out_dir.join("age-LICENSE"),
+        ];
+        let lines = escrow_kit_lines(&report);
+        assert!(
+            lines.iter().any(|l| l
+                == "note: removed an earlier kit's age, age-LICENSE from /home/op/heir-kit: \
+                    this kit carries no age, so its folder holds none"),
+            "{lines:#?}"
+        );
         let json = escrow_kit_json(&report);
+        assert_eq!(json["age_removed"][1], "/home/op/heir-kit/age-LICENSE");
         assert!(json["age_copy"].is_null());
         assert_eq!(
             json["age_release"]["tarball_sha256"],

@@ -211,6 +211,49 @@ pub struct KitFile {
     pub bytes: u64,
 }
 
+/// The names the kit gives the age it carries, in the kit's folder.
+pub const KIT_AGE_FILES: [&str; 3] = ["age", "age-keygen", "age-LICENSE"];
+
+/// A kit without age (`--without-age`) made into a folder that holds an
+/// earlier kit's age: remove that kit's [`KIT_AGE_FILES`], and only those,
+/// so the folder holds what its sheet says. Returns what was removed. A
+/// directory of one of those names is not a file a kit wrote, and is an
+/// error that names it.
+pub fn remove_earlier(out_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    for name in KIT_AGE_FILES {
+        let p = out_dir.join(name);
+        match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(TapectlError::Other(format!(
+                    "could not look at {} in the kit's folder: {e}",
+                    p.display()
+                )))
+            }
+            Ok(m) if m.is_dir() => {
+                return Err(TapectlError::Other(format!(
+                    "{} is a directory, not the file an earlier kit wrote; this kit carries \
+                     no age (--without-age), and its folder must not hold one under that \
+                     name. Move it away and run this again",
+                    p.display()
+                )))
+            }
+            Ok(_) => {
+                fs::remove_file(&p).map_err(|e| {
+                    TapectlError::Other(format!(
+                        "could not remove an earlier kit's {} (this kit carries no age, \
+                         --without-age, so its folder must not hold one): {e}",
+                        p.display()
+                    ))
+                })?;
+                removed.push(p);
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// The age the kit carries: its two programs and its licence.
 #[derive(Debug, Clone)]
 pub struct AgeCopy {
@@ -227,11 +270,7 @@ pub struct AgeCopy {
 /// pin. On any failure every one of the three is removed, so no file is
 /// left that a sheet could be taken to describe.
 pub fn copy_into(found: &AgeFound, out_dir: &Path, pins: &AgePins) -> Result<AgeCopy> {
-    let dests = [
-        out_dir.join("age"),
-        out_dir.join("age-keygen"),
-        out_dir.join("age-LICENSE"),
-    ];
+    let dests = KIT_AGE_FILES.map(|name| out_dir.join(name));
     let result = (|| {
         let age = copy_one(&found.age, &dests[0], pins.age_sha256)?;
         let age_keygen = copy_one(&found.age_keygen, &dests[1], pins.keygen_sha256)?;

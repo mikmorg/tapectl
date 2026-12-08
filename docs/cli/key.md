@@ -139,7 +139,7 @@ tapectl key escrow-kit [OPTIONS] <DIR>
     The age directory that age v1.3.2's linux-amd64 release tarball unpacks to. Each file's sha256 must be the pinned one; the kit copies both in (mode 0755) with the release's LICENSE as age-LICENSE, and the cover sheet names them. Without this flag the kit takes them from PATH.
 - `--without-age` — Make the kit without age
   
-    The kit then holds no age, age-keygen or age-LICENSE, and the cover sheet says so and names the age release to download, by its URL and sha256: the tapes need age 1.3 or later.
+    The kit then holds no age, age-keygen or age-LICENSE, and the cover sheet says so and names the age release to download, by its URL and sha256: the tapes need age 1.3 or later. An earlier kit's age, age-keygen and age-LICENSE in DIR are removed (only those), so the folder holds what its sheet says.
 
 **Examples**
 

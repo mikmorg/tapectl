@@ -18,7 +18,7 @@
 //! | `RESTORE.sh` | The heir's restore script exactly as this build writes it as File 2 of every tape ([`crate::volume::heir::RESTORE_SH`], never a second copy), mode 0755 (ADR-0012 item 317). It reads every Layout 3 tape written by its own release or an earlier one (`tests/recorded_tape.rs` holds that for an older tape), so when a tape's own File 2 does not read, the heir runs the kit's in its place. The cover sheet and the HTML page name it with its size and sha256. |
 //! | `tapectl-<version>` | A copy of the tapectl program that generated the kit (`std::env::current_exe`), mode 0755, so the heir's one tool for reading around a damaged slice does not depend on a repository still existing (ADR-0012 item 109, #485). The cover sheet and the HTML page name it with its size and sha256. |
 //! | `tapectl-<version>-x86_64-linux-musl` | Only with `--static-binary FILE`: the release's static build of the same version (ADR-0012 items 230, 234; #486), checked to be a static ELF for x86_64 whose `--version` is this tapectl's, mode 0755. The sheets name it first, with its size and sha256, as the one to try on a different Linux. |
-//! | `age`, `age-keygen` | The pinned static age the tapes need (ADR-0012 item 336, [`crate::crypto::heir_age`]): age 1.3.2's `linux-amd64` programs, mode 0755, copied from `--age-dir DIR` or from PATH as `command -v` finds them, and only when each one's sha256 is the pin (refused before anything is written otherwise). Every tape 2.2.0 writes is sealed to post-quantum keys, which only age 1.3 or later reads. The sheets name both with size and sha256 and tell the heir to run the kit's own. Not with `--without-age`: then the sheets say the kit carries no age and name the release tarball by its URL and sha256. |
+//! | `age`, `age-keygen` | The pinned static age the tapes need (ADR-0012 item 336, [`crate::crypto::heir_age`]): age 1.3.2's `linux-amd64` programs, mode 0755, copied from `--age-dir DIR` or from PATH as `command -v` finds them, and only when each one's sha256 is the pin (refused before anything is written otherwise). Every tape 2.2.0 writes is sealed to post-quantum keys, which only age 1.3 or later reads. The sheets name both with size and sha256 and tell the heir to run the kit's own. Not with `--without-age`: then the sheets say the kit carries no age and name the release tarball by its URL and sha256, and an earlier kit's `age`, `age-keygen` and `age-LICENSE` in the folder are removed, so it holds what its sheet says. |
 //! | `age-LICENSE` | With `age`: the release's LICENSE (BSD 3-Clause), mode 0644, whose notice goes with every copy of the programs. |
 //!
 //! **The static binary (#486).** A copy of a dynamically linked tapectl runs
@@ -85,6 +85,9 @@ pub struct KitReport {
     /// The release the sheet names for the heir to fetch, when the kit
     /// carries no age (`--without-age`).
     pub age_release: Option<AgeRelease>,
+    /// An earlier kit's `age`, `age-keygen` and `age-LICENSE` that a kit
+    /// without age removed from its folder (item 336).
+    pub age_removed: Vec<PathBuf>,
     /// Size of the encrypted catalog bundle, so the operator can sanity-check
     /// that something real was written before carrying it to a printer.
     pub catalog_bytes: u64,
@@ -432,6 +435,16 @@ pub fn generate_with_programs(
     // documents, so the directory is not world-readable.
     crate::config::secure_path(out_dir, 0o700);
 
+    // Item 336: a kit without age, made where an earlier kit left its age,
+    // removes that kit's age, age-keygen and age-LICENSE (only those), so
+    // the folder holds what this kit's sheet says. After every check, where
+    // the kit begins to write.
+    let age_removed = if age_found.is_none() {
+        heir_age::remove_earlier(out_dir)?
+    } else {
+        Vec::new()
+    };
+
     let cover_txt = out_dir.join("COVER.txt");
     let html = out_dir.join("escrow-kit.html");
     let catalog_age = out_dir.join("catalog.db.age");
@@ -587,6 +600,7 @@ pub fn generate_with_programs(
         static_url,
         age_copy,
         age_release,
+        age_removed,
         catalog_bytes,
         escrow_public_key: escrow,
         sealed_volumes,
@@ -4186,5 +4200,52 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// Item 336: a kit without age made over an earlier kit that carried
+    /// one removes that kit's age, age-keygen and age-LICENSE, and nothing
+    /// else, so the folder holds what its sheet says. A refused kit removes
+    /// nothing.
+    #[test]
+    fn without_age_over_an_earlier_kit_removes_its_age_files_only() {
+        let conn = conn_with_escrow();
+        let fake = FakeAge::new();
+        let pins = fake.pins();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        kit_with(&conn, &tmp, &out, AgeSource::Dir(fake.dir.path()), &pins).unwrap();
+        fs::write(out.join("age-notes.txt"), b"the operator's own").unwrap();
+
+        // A refused kit (no age on an empty PATH) leaves the earlier kit's
+        // age where it is.
+        let empty = TempDir::new().unwrap();
+        let path = std::env::join_paths([empty.path()]).unwrap();
+        kit_with(&conn, &tmp, &out, AgeSource::Path(Some(&path)), &pins).unwrap_err();
+        assert!(out.join("age").exists() && out.join("age-LICENSE").exists());
+
+        let report = kit_with(&conn, &tmp, &out, AgeSource::Without, &HEIR_AGE).unwrap();
+        assert_eq!(
+            report.age_removed,
+            vec![
+                out.join("age"),
+                out.join("age-keygen"),
+                out.join("age-LICENSE")
+            ]
+        );
+        let running = format!("tapectl-{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            files_in(&out),
+            [
+                "COVER.txt",
+                "RESTORE.sh",
+                "age-notes.txt",
+                "catalog.db.age",
+                "escrow-kit.html",
+                running.as_str()
+            ]
+        );
+        // Again, with nothing left to remove.
+        let report = kit_with(&conn, &tmp, &out, AgeSource::Without, &HEIR_AGE).unwrap();
+        assert!(report.age_removed.is_empty());
     }
 }
