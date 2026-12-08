@@ -99,7 +99,7 @@ magic = "tapectl-volume-v3"
 label = "{label}"
 uuid = "{uuid}"
 layout_version = 3
-requires = []
+requires = ["mlkem768x25519"]
 tapectl_version = "{tapectl_version}"
 media_type = "{media_type}"
 nominal_capacity_bytes = {nominal_capacity}
@@ -150,14 +150,28 @@ File 0's `[volume]` and the seal marker's `[seal]` state, on the line after
 `layout_version`:
 
 ```toml
-requires = []
+requires = ["mlkem768x25519"]
 ```
 
-`requires` lists the features a reader must understand to read this tape correctly. **On
-every Layout 3 tape it is empty** (D1; ADR-0012 items 258(a) and 288). The short seal
-and a unit that continues on another cartridge are part of Layout 3, not features of it.
-The key stays, so that a later feature can fence an older Layout 3 reader. A reader that
-knows Layout 3 knows no feature: its list of known features is empty.
+`requires` lists the features a reader must understand to read this tape correctly. A tape
+tapectl 2.0 or 2.1 wrote states it empty (D1; ADR-0012 items 258(a) and 288). The short
+seal and a unit that continues on another cartridge are part of Layout 3, not features of
+it.
+
+**The one feature, from tapectl 2.2.0: `mlkem768x25519`** (ADR-0012 item 336). Every
+age file on such a tape (each slice, each envelope and its backup) is encrypted to age's
+post-quantum hybrid recipients (`mlkem768x25519`, the C2SP age spec's ML-KEM-768 + X25519
+recipient), and only to them. An age older than 1.3, and tapectl 2.0 and 2.1 (age crate
+0.11), cannot unwrap such a file key: without the fence they would report a wrong key, not
+a reader too old. Every tape tapectl 2.2.0 or later writes states exactly
+`requires = ["mlkem768x25519"]`, in File 0 and in the seal marker. The byte format is
+otherwise Layout 3's, unchanged.
+
+A reader's known features: tapectl 2.0 and 2.1, and the RESTORE.sh they wrote, know none
+and so refuse a 2.2.0 tape by name (rule 1 below). tapectl 2.2.0 and the RESTORE.sh it
+writes know `mlkem768x25519`, and read an empty list too (the tapes 2.0 and 2.1 wrote).
+RESTORE.sh that knows the feature also checks that the `age` it runs is 1.3 or later
+before it reads anything a post-quantum key protects, and names the age it found when not.
 
 **The spelling of a non-empty list is normative**, for a later feature: each feature
 double-quoted, two features separated by a comma and one space, no space after `[` or
@@ -932,7 +946,7 @@ written (`layout-session.md`, "The short ending").
 [seal]
 volume = "{label}"
 layout_version = 3
-requires = []
+requires = ["mlkem768x25519"]
 file_count = {file_count}
 ended_after = {ended_after}
 sealed_at = "{sealed_at}"
@@ -1526,7 +1540,8 @@ From Layout 2, by ADR-0012 items 241, 242, 258, 264, 267, 283 and 288, and D10:
 - **The plain cut** of item 241: a slice is no longer `slice_size` bytes wherever members
   fall; it ends at a member's start (item 283).
 - **`requires` entries**: `short-seal` and `spanning` are not features of Layout 3 (item
-  258(a), item 288); every Layout 3 tape's `requires` is empty.
+  258(a), item 288); a 2.0 or 2.1 tape's `requires` is empty, and a 2.2.0 tape's names
+  `mlkem768x25519` alone (§1.2, item 336).
 - **The `cut` unit** (items 9, 99, 112): no staging is cut and written again whole; a
   staging the early warning divides is a range (item 288).
 - **The opt-in to spanning** (item 82): `allow_spanning`, `writes.may_span` and the block's
