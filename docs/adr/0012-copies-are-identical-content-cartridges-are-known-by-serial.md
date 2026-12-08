@@ -4820,3 +4820,51 @@ second step).
      - **2.2.0 is merged and tagged.** PR #630 carries it. Once its CI passes, the
        coordinator fast-forwards `master` and tags `v2.2.0` on that commit. home2's first
        install is 2.2.0, a fresh start (`docs/handoff.md`), then the drill (#548).
+
+## Amendment, 2026-12-08: the review of 2.2.0
+
+After the whole-project review of 2.2.0 (`docs/audits/2026-12-08-whole-project-review-2.2.0.md`,
+#631), the CTO answered its decisions RV-1 to RV-6: "2.3.0 first", "Amend, refuse" and
+"Ratify as recommended".
+
+339. **2.3.0 comes before home2's fresh start, and carries the review's fixes.** (2026-12-08.)
+     - **RV-2: one more round of the heir's script and texts, as 2.3.0.** It carries:
+       - HEIR-1: a key file age cannot read is a fault in that file, not envelope damage;
+       - HEIR-3: a full destination is named as one;
+       - HEIR-4: "unknown identity type" means an age older than 1.3 *or* a key not typed
+         as the paper shows it;
+       - HEIR-5, HEIR-8, PROOF-2 and PROOF-3.
+
+       They move the RESTORE.sh, File 1 and RECOVERY.md pins. Each fix has its failing test
+       first, and each pin moves in a commit of its own, under item 268's authorization, which
+       is open until the drill passes. The recorded tapes are not re-recorded: the new script
+       reads both (item 317). The on-tape bytes change, so this is a minor version (item 201).
+       home2's fresh start (`docs/handoff.md`) waits for 2.3.0's tag.
+     - **RV-3: amends item 327's reading.** A tapectl erase can begin and not be recorded: it
+       stops part-way, its check is inconclusive, its record fails, or the process dies. Its
+       contact journal still holds it (a `cartridge_contacts` row, operation `cartridge erase`,
+       on that cartridge, opened after the retirement). `volume unretire` and `cartridge
+       unretire` refuse such a volume until an `erased` event answers that contact. The
+       refusal names `cartridge erase` to finish, or `volume verify` to prove the tape whole.
+       Item 327's reading still holds for an erase tapectl never ran. `cartridge unretire`
+       takes each mounted volume's session lock, as retire and mark-erased do, and `cartridge
+       erase` re-reads `is_given_up` after taking its locks (DELTA-2).
+     - **RV-1: the release asset.**
+       - The release workflow builds the C at a baseline x86-64 target.
+       - It proves the asset by opening a catalog on a CPU without AVX.
+       - `key escrow-kit --static-binary` checks a candidate the same way, not by
+         `--version` alone.
+       - Until an asset is shown to run on home2, the handoff does not add `--static-binary`
+         to home2's kit, and `keys-and-recovery.md` does not promise "any Linux on x86_64".
+
+       The older tags' assets stay as they are. 2.3.0's notes say that none of them runs
+       without AVX.
+     - **RV-4:** CI's heir job fetches the pinned age and runs `heir_restore`,
+       `heir_restore_s6` and `recorded_tape_2_2_0` whole under `TAPECTL_REQUIRE_HEIR_TOOLS=1`.
+     - **RV-5:** the review's low-risk simplifications S1 to S4, S5a and S6, and the help's
+       global options printed once. S6's `.ok()` → `?` is a behaviour change, in a commit of its
+       own. S5b, S7 and S8 wait for R8. The `research` feature, `pipeline_trace.rs`, the
+       overlapping reports and the command surface wait for after the drill.
+     - **RV-6:** the review's other (b) findings go into 2.3.0 as ordinary fixes: HEIR-2's kit
+       sheet and mode check, the UX lows, PQ-3, SIMPLIFY-1, PROOF-4 to PROOF-12 and ADR-0019's
+       lock sentence. The (c) lows stay in the record.
