@@ -320,6 +320,10 @@ const SPAWNS: &[(&str, &str)] = &[
     // the first line of each, kept in the drill's row. Output only, stdin
     // not read, no device named.
     ("src/cli/drill.rs", "tool"),
+    // `<age|age-keygen> --version` over the programs `tapectl setup` finds on
+    // PATH (ADR-0012 item 336, plan step 10): both must be 1.3 or later. The
+    // first line only, stdin closed, no device named.
+    ("src/setup.rs", "&path"),
 ];
 
 #[test]
