@@ -89,7 +89,9 @@ aborts rather than writes to a real drive, but do not rely on that.
 
 The gate is the heir path's only test with the real tools: `tests/heir_restore.rs`
 runs `RESTORE.sh` with `mt`, `dd` and `age` faked. A release is not proven on the heir
-path until the gate has run.
+path until the gate has run. From 2.2.0 every tape is sealed to post-quantum keys, so
+the gate's `age` must be 1.3 or later: RESTORE.sh refuses an older one by name before it
+decrypts anything (Ubuntu 26.04's and Debian 13's package is 1.2.1).
 
 ## The lifecycle suite
 
