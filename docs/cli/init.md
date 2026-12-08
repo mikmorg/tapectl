@@ -25,5 +25,5 @@ tapectl init [OPTIONS]
     An age1… literal, or a path to a .pub file. The disaster-recovery form: a rebuilt machine adopts the original recipient from the heir kit's cover sheet so every tape's receipts keep matching.
 - `--operator-key <PATH>` — Adopt this age identity file as the operator's key
   
-    The SECRET, used instead of minting a pair, as `tenant add --adopt-key` does for a tenant: stored byte for byte as keys/<operator>-primary.age.key, mode 0600, and nothing is minted. A path only, never a key on the command line. Refused before anything is created when it is not one X25519 identity, or when it is the secret of --escrow-public-key.
+    The SECRET, used instead of minting a pair, as `tenant add --adopt-key` does for a tenant: stored byte for byte as keys/<operator>-primary.age.key, mode 0600, and nothing is minted. A path only, never a key on the command line. Refused before anything is created when it is not one post-quantum identity (AGE-SECRET-KEY-PQ-1…), or when it is the secret of --escrow-public-key.
 

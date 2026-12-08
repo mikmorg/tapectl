@@ -37,7 +37,7 @@ tapectl tenant add [OPTIONS] <NAME>
 - `-d, --description <DESCRIPTION>` — Description
 - `--adopt-key <PATH>` — Adopt this age identity file as the tenant's primary key
   
-    The SECRET: one AGE-SECRET-KEY-1… line (age-keygen's comment lines are kept), used instead of minting a pair. It is stored byte for byte as keys/<name>-primary.age.key, mode 0600, and is the tenant's only key: nothing is minted. Refused: anything but one X25519 identity, a public key already registered, and the escrow identity's secret.
+    The SECRET: one AGE-SECRET-KEY-PQ-1… line (age-keygen's comment lines are kept), used instead of minting a pair. It is stored byte for byte as keys/<name>-primary.age.key, mode 0600, and is the tenant's only key: nothing is minted. Refused: anything but one post-quantum identity (an X25519 one by name), a public key already registered, and the escrow identity's secret.
 
 ### tapectl tenant list
 

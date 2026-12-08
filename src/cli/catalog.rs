@@ -105,7 +105,7 @@ pub enum CatalogCommands {
         /// Operator or escrow secret key file (an age identity); repeat for several.
         ///
         /// Operator or escrow secret key file (an age identity,
-        /// `AGE-SECRET-KEY-1…`); repeat for several. For this command only:
+        /// `AGE-SECRET-KEY-PQ-1…`); repeat for several. For this command only:
         /// never copied into the home or registered as any key, so an heir
         /// can rebuild with the escrow key alone and then restore with the
         /// same `--key`. A tenant key cannot open the operator envelope and

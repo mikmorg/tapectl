@@ -21,12 +21,12 @@ pub enum TenantCommands {
         description: Option<String>,
         /// Adopt this age identity file as the tenant's primary key
         ///
-        /// The SECRET: one AGE-SECRET-KEY-1… line (age-keygen's comment lines
-        /// are kept), used instead of minting a pair. It is stored
+        /// The SECRET: one AGE-SECRET-KEY-PQ-1… line (age-keygen's comment
+        /// lines are kept), used instead of minting a pair. It is stored
         /// byte for byte as keys/<name>-primary.age.key, mode 0600, and is
         /// the tenant's only key: nothing is minted. Refused: anything but
-        /// one X25519 identity, a public key already registered, and the
-        /// escrow identity's secret.
+        /// one post-quantum identity (an X25519 one by name), a public key
+        /// already registered, and the escrow identity's secret.
         #[arg(long, value_name = "PATH")]
         adopt_key: Option<std::path::PathBuf>,
     },

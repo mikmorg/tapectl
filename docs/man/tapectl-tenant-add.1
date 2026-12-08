@@ -17,7 +17,7 @@ Description
 \fB\-\-adopt\-key\fR \fI<PATH>\fR
 Adopt this age identity file as the tenant\*(Aqs primary key
 
-The SECRET: one AGE\-SECRET\-KEY\-1… line (age\-keygen\*(Aqs comment lines are kept), used instead of minting a pair. It is stored byte for byte as keys/<name>\-primary.age.key, mode 0600, and is the tenant\*(Aqs only key: nothing is minted. Refused: anything but one X25519 identity, a public key already registered, and the escrow identity\*(Aqs secret.
+The SECRET: one AGE\-SECRET\-KEY\-PQ\-1… line (age\-keygen\*(Aqs comment lines are kept), used instead of minting a pair. It is stored byte for byte as keys/<name>\-primary.age.key, mode 0600, and is the tenant\*(Aqs only key: nothing is minted. Refused: anything but one post\-quantum identity (an X25519 one by name), a public key already registered, and the escrow identity\*(Aqs secret.
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)

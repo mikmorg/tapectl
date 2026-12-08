@@ -101,7 +101,7 @@ pub enum RestoreCommands {
         no_file_check: bool,
         /// An age identity file (a secret key) to decrypt with, in this command only.
         ///
-        /// An age identity file (the SECRET, `AGE-SECRET-KEY-1…`) to decrypt
+        /// An age identity file (the SECRET, `AGE-SECRET-KEY-PQ-1…`) to decrypt
         /// with in this command only; repeat for several. It is added to
         /// the home's own keys and nothing more: never copied into the
         /// home, registered as any key, or logged. Lets an heir who holds
@@ -185,7 +185,7 @@ pub enum RestoreCommands {
         fail_fast: bool,
         /// An age identity file (a secret key) to decrypt with, in this command only.
         ///
-        /// An age identity file (the SECRET, `AGE-SECRET-KEY-1…`) to decrypt
+        /// An age identity file (the SECRET, `AGE-SECRET-KEY-PQ-1…`) to decrypt
         /// with in this command only; repeat for several. It is added to
         /// the home's own keys and nothing more: never copied into the
         /// home, registered as any key, or logged. Lets an heir who holds
@@ -270,7 +270,7 @@ pub enum RestoreCommands {
         no_file_check: bool,
         /// An age identity file (a secret key) to decrypt with, in this command only.
         ///
-        /// An age identity file (the SECRET, `AGE-SECRET-KEY-1…`) to decrypt
+        /// An age identity file (the SECRET, `AGE-SECRET-KEY-PQ-1…`) to decrypt
         /// with in this command only; repeat for several. It is added to
         /// the home's own keys and nothing more: never copied into the
         /// home, registered as any key, or logged. Lets an heir who holds

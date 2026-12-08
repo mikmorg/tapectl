@@ -58,7 +58,7 @@ tapectl restore unit [OPTIONS] --to <TO> <UNIT|--unit <UNIT>>
     Every member is still hashed against the file table as it is handed to tar. The check on disk is a second read of what was restored: it is what proves tar made each file whole, since tar's exit status is never the verdict
 - `--key <FILE>` — An age identity file (a secret key) to decrypt with, in this command only.
   
-    An age identity file (the SECRET, `AGE-SECRET-KEY-1…`) to decrypt with in this command only; repeat for several. It is added to the home's own keys and nothing more: never copied into the home, registered as any key, or logged. Lets an heir who holds only the escrow key restore through tapectl after `catalog rebuild --from-volume --key`. A file that is not an identity is refused, naming it, before the drive is opened
+    An age identity file (the SECRET, `AGE-SECRET-KEY-PQ-1…`) to decrypt with in this command only; repeat for several. It is added to the home's own keys and nothing more: never copied into the home, registered as any key, or logged. Lets an heir who holds only the escrow key restore through tapectl after `catalog rebuild --from-volume --key`. A file that is not an identity is refused, naming it, before the drive is opened
 - `-n, --dry-run` — Show what would be restored without restoring
 
 **Examples**
@@ -118,7 +118,7 @@ tapectl restore volume [OPTIONS] --to <DIR> [LABEL]
     Without it every unit is tried
 - `--key <FILE>` — An age identity file (a secret key) to decrypt with, in this command only.
   
-    An age identity file (the SECRET, `AGE-SECRET-KEY-1…`) to decrypt with in this command only; repeat for several. It is added to the home's own keys and nothing more: never copied into the home, registered as any key, or logged. Lets an heir who holds only the escrow key restore through tapectl after `catalog rebuild --from-volume --key`. A file that is not an identity is refused, naming it, before the drive is opened
+    An age identity file (the SECRET, `AGE-SECRET-KEY-PQ-1…`) to decrypt with in this command only; repeat for several. It is added to the home's own keys and nothing more: never copied into the home, registered as any key, or logged. Lets an heir who holds only the escrow key restore through tapectl after `catalog rebuild --from-volume --key`. A file that is not an identity is refused, naming it, before the drive is opened
 - `-n, --dry-run` — Show what would be restored, unit by unit in tape order, without opening the drive
 
 ### tapectl restore file
@@ -168,7 +168,7 @@ tapectl restore file [OPTIONS] --to <TO> <UNIT|--unit <UNIT>> <PATH|--file <PATH
     The member is still hashed against the file table as it is handed to tar. The check on disk is a second read of what was restored
 - `--key <FILE>` — An age identity file (a secret key) to decrypt with, in this command only.
   
-    An age identity file (the SECRET, `AGE-SECRET-KEY-1…`) to decrypt with in this command only; repeat for several. It is added to the home's own keys and nothing more: never copied into the home, registered as any key, or logged. Lets an heir who holds only the escrow key restore through tapectl after `catalog rebuild --from-volume --key`. A file that is not an identity is refused, naming it, before the drive is opened
+    An age identity file (the SECRET, `AGE-SECRET-KEY-PQ-1…`) to decrypt with in this command only; repeat for several. It is added to the home's own keys and nothing more: never copied into the home, registered as any key, or logged. Lets an heir who holds only the escrow key restore through tapectl after `catalog rebuild --from-volume --key`. A file that is not an identity is refused, naming it, before the drive is opened
 
 **Examples**
 

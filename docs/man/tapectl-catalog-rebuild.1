@@ -30,7 +30,7 @@ There is still no `/dev/nst0` fallback (ADR\-0010): `/dev/nstN` numbering is not
 \fB\-\-key\fR \fI<FILE>\fR
 Operator or escrow secret key file (an age identity); repeat for several.
 
-Operator or escrow secret key file (an age identity, `AGE\-SECRET\-KEY\-1…`); repeat for several. For this command only: never copied into the home or registered as any key, so an heir can rebuild with the escrow key alone and then restore with the same `\-\-key`. A tenant key cannot open the operator envelope and is refused with a pointer at RESTORE.sh; a file that is not an identity is refused, naming it, before the drive is opened
+Operator or escrow secret key file (an age identity, `AGE\-SECRET\-KEY\-PQ\-1…`); repeat for several. For this command only: never copied into the home or registered as any key, so an heir can rebuild with the escrow key alone and then restore with the same `\-\-key`. A tenant key cannot open the operator envelope and is refused with a pointer at RESTORE.sh; a file that is not an identity is refused, naming it, before the drive is opened
 .TP
 \fB\-\-label\fR \fI<LABEL>\fR
 Refuse unless the tape\*(Aqs own label matches (a wrong\-tape guard).
