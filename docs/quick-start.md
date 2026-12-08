@@ -257,18 +257,22 @@ and what losing each one costs.
 
 Setup never runs `sudo`. It prints only the lines that apply to your machine. The
 account above was already in the drive's group and had every tool, so it got one
-line; a fresh machine gets up to three:
+line; a fresh machine gets up to four:
 
 ```text
     sudo usermod -aG tape alice
-    sudo apt install sg3-utils age mt-st
+    sudo apt install sg3-utils mt-st
+    curl -fsSLO https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-linux-amd64.tar.gz && echo 'cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  age-v1.3.2-linux-amd64.tar.gz' | sha256sum -c - && tar -xzf age-v1.3.2-linux-amd64.tar.gz && sudo install -m 0755 age/age age/age-keygen /usr/local/bin/
     sudo loginctl enable-linger alice
 ```
 
 `usermod` puts your account in the drive's group (log out and back in after it);
 `apt install` names the Debian/Ubuntu packages of the missing tools (another distro
-has its own names; the `age` package is too old for 2.2.0's keys, see above); `enable-linger` keeps the timers running while you are logged
-out. Run them, then turn the timers on with the `systemctl --user` line from step 7.
+has its own names); the age line appears when `age` or `age-keygen` is missing or older
+than 1.3: it fetches the release `key escrow-kit` carries, age v1.3.2, checks the
+tarball's sha256 and installs both programs into `/usr/local/bin` (the distribution's
+`age` package, 1.2.1 on Debian 13 and Ubuntu 26.04, is too old for 2.2.0's keys);
+`enable-linger` keeps the timers running while you are logged out. Run them, then turn the timers on with the `systemctl --user` line from step 7.
 
 ## 5. The first two copies
 

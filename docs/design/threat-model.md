@@ -196,7 +196,9 @@ tapectl handed to `key escrow-kit --static-binary`, ADR-0012 item 234; and, from
 listed files written to a pipe, `--version`, and the floor probe's one-file archive in a
 scratch directory, with standard input null and no device; and `tar --version` and
 `age --version` over `drill record` (#548, D18), whose first lines the drill's row keeps,
-with standard input null and no device) — and the exact LOG SENSE argument list, the
+with standard input null and no device; and, from 2.2.0, `age --version` and
+`age-keygen --version` over `setup`'s tool check, found on PATH, with standard input null
+and no device, ADR-0012 item 336) — and the exact LOG SENSE argument list, the
 `sg_logs` decode's, the two page argument lists and the READ POSITION argument list: a new
 SG tool, a new program, a LOG SELECT, a saving or other-page flag on the page tools, or any
 other CDB or flag on `sg_raw` fails it.

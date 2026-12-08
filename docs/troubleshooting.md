@@ -950,7 +950,8 @@ at all.
 ```text
 error: no escrow recipient is registered — staged slices would be unrecoverable with the escrow key and volume
 write would refuse them (ADR-0005). Register one first: `tapectl key generate --escrow`, or adopt an existing
-public key with `tapectl key import --escrow <age1...>`
+public key with `tapectl key import --escrow escrow.pub`, where escrow.pub is what `age-keygen -y escrow.key >
+escrow.pub` writes from its secret (age 1.3 or later)
 ```
 
 This home was created with `init --no-escrow`. `stage create` refuses before
