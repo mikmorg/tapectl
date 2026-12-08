@@ -955,9 +955,23 @@ drive_post_warning() {
 }
 skip_if() { [ "$FROM" -gt "$STEP" ] && { note "skipped (--from $FROM)"; return 0; }; return 1; }
 vercmp_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
-# tar_path_prefix: "DIR:" when --tar names a tar outside PATH's first hit, so the
-# step-4 suite (whose fixtures run plain `tar`) tests the tar production uses.
-tar_path_prefix() { [ -n "$TAR_BIN" ] && printf '%s:' "$(dirname "$TAR_BIN")"; return 0; }
+# tar_path_prefix: "DIR:", a directory of links to the tar production uses (--tar /
+# TAR_BIN) and to the age and age-keygen PATH finds now (step 2 checked them: 1.3 or
+# later, ADR-0012 item 336), put first on PATH so the step-4 suite (whose fixtures run
+# plain `tar`) and the step-12 rehearsal (whose RESTORE.sh runs plain `age`) test the
+# tools production uses. Before 2.2.0 it was tar's own directory, which also put that
+# directory's age first: with TAR_BIN=/usr/bin/tar, Ubuntu's /usr/bin/age 1.2.1
+# shadowed the 1.3.2 step 2 installs in /usr/local/bin, and RESTORE.sh refused it.
+tar_path_prefix() {
+  local d="$WORK_DIR/tapectl-tools" t p
+  mkdir -p "$d" || return 0
+  for t in tar age age-keygen; do
+    rm -f "$d/$t"
+    if [ "$t" = tar ]; then p="$TAR_BIN"; else p="$(command -v "$t" 2>/dev/null || true)"; fi
+    [ -n "$p" ] && ln -s "$(readlink -f "$p")" "$d/$t"
+  done
+  printf '%s:' "$d"
+}
 # rustup's env is loaded here, not only in step 1, so --from 3 never falls
 # through to a distro cargo that cannot parse edition 2021.
 # shellcheck disable=SC1091
