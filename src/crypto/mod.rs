@@ -2,6 +2,7 @@
 mod cctv_tests;
 pub mod chunks;
 pub mod escrow_kit;
+pub mod heir_age;
 pub mod identity;
 pub mod keys;
 pub mod recipient;

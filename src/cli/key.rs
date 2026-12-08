@@ -110,13 +110,23 @@ pub enum KeyCommands {
     /// Write the Heir Kit: the cover sheet, its catalog and this tapectl
     ///
     /// The printed Heir Kit and the encrypted catalog bundle (ADR-0005,
-    /// ADR-0009). Writes four files: COVER.txt (the plain-text cover sheet — the
-    /// artifact with the decades-scale claim), escrow-kit.html (the same
-    /// content with an inline QR, for printing), catalog.db.age (the
-    /// whole catalog encrypted to the escrow recipient), and tapectl-VERSION
-    /// (a copy of this tapectl program, mode 0755, whose size and sha256 the
-    /// cover sheet names, so the kit does not depend on a repository
-    /// surviving).
+    /// ADR-0009). Writes eight files: COVER.txt (the plain-text cover sheet —
+    /// the artifact with the decades-scale claim), escrow-kit.html (the same
+    /// content with an inline QR, for printing), catalog.db.age (the whole
+    /// catalog encrypted to the escrow recipient), RESTORE.sh (the restore
+    /// script this tapectl writes to every tape), tapectl-VERSION (a copy of
+    /// this tapectl program, mode 0755, whose size and sha256 the cover sheet
+    /// names, so the kit does not depend on a repository surviving), and
+    /// age, age-keygen and age-LICENSE (the pinned age v1.3.2 the tapes need,
+    /// static, with its licence).
+    ///
+    /// The tapes are sealed to post-quantum keys, which only age 1.3 or
+    /// later reads, so the kit carries the age v1.3.2 release's own static
+    /// age and age-keygen, and refuses any other build: it copies the pair
+    /// from --age-dir, or else as `command -v` finds them on PATH, only when
+    /// each file's sha256 is the pinned one. --without-age makes the kit
+    /// without them (five files), and the cover sheet then names the release
+    /// to download.
     ///
     /// A tapectl that is not static runs only where its C library does. With
     /// --static-binary, the release's static build goes in beside it as
@@ -136,7 +146,11 @@ Examples:
   # Under the service user
   tapectl-op key escrow-kit /srv/archive_meta/heir-kit
   # With the release's static build, downloaded and checked against SHA256SUMS
-  tapectl key escrow-kit /mnt/usb/heir-kit --static-binary ./tapectl-VERSION-x86_64-linux-musl")]
+  tapectl key escrow-kit /mnt/usb/heir-kit --static-binary ./tapectl-VERSION-x86_64-linux-musl
+  # With age v1.3.2 from its unpacked release tarball (the age directory in it)
+  tapectl key escrow-kit /mnt/usb/heir-kit --age-dir ./age
+  # Without age: the cover sheet names the release to download
+  tapectl key escrow-kit /mnt/usb/heir-kit --without-age")]
     EscrowKit {
         /// Directory to write the kit into (created if absent, mode 0700)
         #[arg(value_name = "DIR")]
@@ -150,6 +164,22 @@ Examples:
         /// sha256. Not copied when this tapectl is itself static.
         #[arg(long, value_name = "FILE")]
         static_binary: Option<std::path::PathBuf>,
+        /// The directory holding the pinned age and age-keygen to carry
+        ///
+        /// The age directory that age v1.3.2's linux-amd64 release tarball
+        /// unpacks to. Each file's sha256 must be the pinned one; the kit
+        /// copies both in (mode 0755) with the release's LICENSE as
+        /// age-LICENSE, and the cover sheet names them. Without this flag
+        /// the kit takes them from PATH.
+        #[arg(long, value_name = "DIR", conflicts_with = "without_age")]
+        age_dir: Option<std::path::PathBuf>,
+        /// Make the kit without age
+        ///
+        /// The kit then holds no age, age-keygen or age-LICENSE, and the
+        /// cover sheet says so and names the age release to download, by its
+        /// URL and sha256: the tapes need age 1.3 or later.
+        #[arg(long)]
+        without_age: bool,
     },
 }
 
@@ -525,6 +555,8 @@ pub fn run(
         KeyCommands::EscrowKit {
             dir: out,
             static_binary,
+            age_dir,
+            without_age,
         } => {
             // Issue #241: building a real preview would mean reading and
             // summarising the whole catalog (the same work `generate`
@@ -537,11 +569,20 @@ pub fn run(
                      most of the command's own work.",
                 ));
             }
+            // Item 336: the pinned age, from --age-dir, or as `command -v`
+            // finds it on this process's PATH, or none.
+            let path_var = std::env::var_os("PATH");
+            let age = match (age_dir, without_age) {
+                (_, true) => crate::crypto::heir_age::AgeSource::Without,
+                (Some(dir), false) => crate::crypto::heir_age::AgeSource::Dir(dir),
+                (None, false) => crate::crypto::heir_age::AgeSource::Path(path_var.as_deref()),
+            };
             let report = crate::crypto::escrow_kit::generate(
                 conn,
                 paths,
                 std::path::Path::new(out),
                 static_binary.as_deref(),
+                age,
             )?;
             if json_output {
                 crate::render::print_json(&escrow_kit_json(&report));
@@ -576,9 +617,28 @@ fn escrow_kit_json(report: &crate::crypto::escrow_kit::KitReport) -> serde_json:
             "bytes": c.bytes,
         })),
         "static_url": report.static_url,
+        "age_copy": report.age_copy.as_ref().map(|c| serde_json::json!({
+            "tag": c.tag,
+            "age": kit_file_json(&c.age),
+            "age_keygen": kit_file_json(&c.age_keygen),
+            "license": kit_file_json(&c.license),
+        })),
+        "age_release": report.age_release.as_ref().map(|r| serde_json::json!({
+            "tag": r.tag,
+            "tarball_url": r.tarball_url,
+            "tarball_sha256": r.tarball_sha256,
+        })),
         "catalog_bytes": report.catalog_bytes,
         "sealed_volumes": report.sealed_volumes,
         "escrow_public_key": report.escrow_public_key,
+    })
+}
+
+fn kit_file_json(f: &crate::crypto::heir_age::KitFile) -> serde_json::Value {
+    serde_json::json!({
+        "path": f.path,
+        "sha256": f.sha256,
+        "bytes": f.bytes,
     })
 }
 
@@ -630,11 +690,40 @@ fn escrow_kit_lines(report: &crate::crypto::escrow_kit::KitReport) -> Vec<String
             std::env::consts::ARCH
         ));
     }
+    // Item 336: the pinned age the tapes need, or where the sheet says to
+    // get it.
+    if let Some(c) = &report.age_copy {
+        lines.push(format!(
+            "  age              age {}, static, for the heir, {}, sha256 {} (named on the sheet)",
+            c.tag,
+            crate::progress::format_bytes(c.age.bytes),
+            c.age.sha256
+        ));
+        lines.push(format!(
+            "  age-keygen       age-keygen {}, static, {}, sha256 {} (named on the sheet)",
+            c.tag,
+            crate::progress::format_bytes(c.age_keygen.bytes),
+            c.age_keygen.sha256
+        ));
+        lines.push(
+            "  age-LICENSE      age's licence (BSD 3-Clause), which goes with every copy"
+                .to_string(),
+        );
+    }
     if let Some(url) = &report.static_url {
         lines.push(format!(
             "note: this tapectl is not static; the sheet names the release's static build, {url}. \
              To put it in the kit, download it, check it against that release's SHA256SUMS, \
              and run this again with --static-binary FILE"
+        ));
+    }
+    if let Some(r) = &report.age_release {
+        lines.push(format!(
+            "note: this kit carries no age (--without-age), and the tapes need age 1.3 or later; \
+             the sheet names the release to download, age {}: {} (sha256 {}). To put it in the \
+             kit, unpack that tarball and run this again with --age-dir and its age directory, \
+             or with that age first on PATH",
+            r.tag, r.tarball_url, r.tarball_sha256
         ));
     }
     lines.push(String::new());
@@ -1177,6 +1266,8 @@ mod tests {
             program_is_static: false,
             static_copy: None,
             static_url: None,
+            age_copy: None,
+            age_release: None,
             catalog_bytes: 795_136,
             escrow_public_key: "age1escrow".to_string(),
             sealed_volumes: 1,
@@ -1215,6 +1306,106 @@ mod tests {
         assert_eq!(json["restore_sh_bytes"], 123_456);
         // The copy of the program keeps its keys.
         assert_eq!(json["tapectl_bytes"], 93_847_552);
+    }
+
+    /// Item 336: `--age-dir` and `--without-age` cannot be given together;
+    /// each alone parses.
+    #[test]
+    fn age_dir_and_without_age_conflict() {
+        use clap::Parser;
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["tapectl", "key", "escrow-kit", "/tmp/kit"];
+            argv.extend_from_slice(extra);
+            crate::cli::Cli::try_parse_from(argv)
+        };
+        let err = parse(&["--age-dir", "./age", "--without-age"])
+            .err()
+            .expect("refused by clap");
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{err}"
+        );
+        assert!(parse(&["--age-dir", "./age"]).is_ok());
+        assert!(parse(&["--without-age"]).is_ok());
+        assert!(parse(&[]).is_ok());
+    }
+
+    /// Item 336: the listing names the age the kit carries, with size and
+    /// sha256, and `--json` carries each of the three files; a kit without
+    /// age gets a `note:` naming the release's tarball URL and sha256.
+    #[test]
+    fn the_kit_listing_names_the_age_it_carries_or_the_release() {
+        use crate::crypto::heir_age::{AgeCopy, KitFile, HEIR_AGE};
+        let mut report = kit_report();
+        let file = |name: &str, sha: &str, bytes: u64| KitFile {
+            path: report.out_dir.join(name),
+            sha256: sha.to_string(),
+            bytes,
+        };
+        report.age_copy = Some(AgeCopy {
+            tag: "v1.3.2".into(),
+            age: file("age", HEIR_AGE.age_sha256, HEIR_AGE.age_bytes),
+            age_keygen: file("age-keygen", HEIR_AGE.keygen_sha256, HEIR_AGE.keygen_bytes),
+            license: file("age-LICENSE", HEIR_AGE.license_sha256, 2975),
+        });
+        let lines = escrow_kit_lines(&report);
+        let find = |name: &str| {
+            lines
+                .iter()
+                .find(|l| l.trim_start().starts_with(&format!("{name} ")))
+                .unwrap_or_else(|| panic!("{name} is listed: {lines:#?}"))
+                .clone()
+        };
+        let age = find("age");
+        assert!(
+            age.contains(HEIR_AGE.age_sha256) && age.contains("6.7 MiB"),
+            "{age}"
+        );
+        assert!(find("age-keygen").contains(HEIR_AGE.keygen_sha256));
+        assert!(find("age-LICENSE").contains("BSD 3-Clause"));
+        assert!(
+            !lines.iter().any(|l| l.contains("carries no age")),
+            "{lines:#?}"
+        );
+        let json = escrow_kit_json(&report);
+        assert_eq!(json["age_copy"]["age"]["sha256"], HEIR_AGE.age_sha256);
+        assert_eq!(
+            json["age_copy"]["age_keygen"]["bytes"],
+            HEIR_AGE.keygen_bytes
+        );
+        assert_eq!(
+            json["age_copy"]["license"]["path"],
+            "/home/op/heir-kit/age-LICENSE"
+        );
+        assert!(json["age_release"].is_null());
+
+        report.age_copy = None;
+        report.age_release = Some(crate::crypto::escrow_kit::AgeRelease {
+            tag: "v1.3.2".into(),
+            tarball_url: HEIR_AGE.tarball_url.into(),
+            tarball_sha256: HEIR_AGE.tarball_sha256.into(),
+        });
+        let lines = escrow_kit_lines(&report);
+        let note = lines
+            .iter()
+            .find(|l| l.starts_with("note: this kit carries no age"))
+            .unwrap_or_else(|| panic!("a note: {lines:#?}"));
+        for needle in [
+            "the tapes need age 1.3 or later",
+            HEIR_AGE.tarball_url,
+            HEIR_AGE.tarball_sha256,
+            "--age-dir",
+        ] {
+            assert!(note.contains(needle), "{needle:?}: {note}");
+        }
+        assert!(!lines.iter().any(|l| l.trim_start().starts_with("age ")));
+        let json = escrow_kit_json(&report);
+        assert!(json["age_copy"].is_null());
+        assert_eq!(
+            json["age_release"]["tarball_sha256"],
+            HEIR_AGE.tarball_sha256
+        );
     }
 
     /// `KeyRow`'s own `Serialize` shape (issue: C2 row-listing drift). Not

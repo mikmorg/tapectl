@@ -7,7 +7,8 @@
 //! deferred on the belief that the whole of it needed a person; that covered
 //! only the second half.
 //!
-//! Five artifacts land in the output directory:
+//! Eight files land in the output directory: five with `--without-age`, and
+//! one more with `--static-binary`.
 //!
 //! | file | what it is |
 //! |---|---|
@@ -17,6 +18,8 @@
 //! | `RESTORE.sh` | The heir's restore script exactly as this build writes it as File 2 of every tape ([`crate::volume::heir::RESTORE_SH`], never a second copy), mode 0755 (ADR-0012 item 317). It reads every Layout 3 tape written by its own release or an earlier one (`tests/recorded_tape.rs` holds that for an older tape), so when a tape's own File 2 does not read, the heir runs the kit's in its place. The cover sheet and the HTML page name it with its size and sha256. |
 //! | `tapectl-<version>` | A copy of the tapectl program that generated the kit (`std::env::current_exe`), mode 0755, so the heir's one tool for reading around a damaged slice does not depend on a repository still existing (ADR-0012 item 109, #485). The cover sheet and the HTML page name it with its size and sha256. |
 //! | `tapectl-<version>-x86_64-linux-musl` | Only with `--static-binary FILE`: the release's static build of the same version (ADR-0012 items 230, 234; #486), checked to be a static ELF for x86_64 whose `--version` is this tapectl's, mode 0755. The sheets name it first, with its size and sha256, as the one to try on a different Linux. |
+//! | `age`, `age-keygen` | The pinned static age the tapes need (ADR-0012 item 336, [`crate::crypto::heir_age`]): age 1.3.2's `linux-amd64` programs, mode 0755, copied from `--age-dir DIR` or from PATH as `command -v` finds them, and only when each one's sha256 is the pin (refused before anything is written otherwise). Every tape 2.2.0 writes is sealed to post-quantum keys, which only age 1.3 or later reads. The sheets name both with size and sha256 and tell the heir to run the kit's own. Not with `--without-age`: then the sheets say the kit carries no age and name the release tarball by its URL and sha256. |
+//! | `age-LICENSE` | With `age`: the release's LICENSE (BSD 3-Clause), mode 0644, whose notice goes with every copy of the programs. |
 //!
 //! **The static binary (#486).** A copy of a dynamically linked tapectl runs
 //! only where its C library does. When the running program is itself static
@@ -42,6 +45,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 
 use crate::config::TapectlPaths;
+use crate::crypto::heir_age::{self, AgeCopy, AgePins, AgeSource, HEIR_AGE};
 use crate::db::{events, queries};
 use crate::error::{Result, TapectlError};
 use crate::media::Generation;
@@ -75,6 +79,12 @@ pub struct KitReport {
     /// Where the release's static binary is, when the kit holds none: the
     /// running program is not static and no `--static-binary` was given.
     pub static_url: Option<String>,
+    /// The age the kit carries (item 336): `age`, `age-keygen` and
+    /// `age-LICENSE`. `None` with `--without-age`.
+    pub age_copy: Option<AgeCopy>,
+    /// The release the sheet names for the heir to fetch, when the kit
+    /// carries no age (`--without-age`).
+    pub age_release: Option<AgeRelease>,
     /// Size of the encrypted catalog bundle, so the operator can sanity-check
     /// that something real was written before carrying it to a printer.
     pub catalog_bytes: u64,
@@ -82,6 +92,31 @@ pub struct KitReport {
     /// Volumes sealed at generation time. Recorded on the event so the
     /// staleness check has a baseline to compare against.
     pub sealed_volumes: i64,
+}
+
+/// The age release a kit without age names (item 336): where to get it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgeRelease {
+    /// The release's tag (`v1.3.2`).
+    pub tag: String,
+    pub tarball_url: String,
+    pub tarball_sha256: String,
+}
+
+/// The age a kit carries: where to look for it and the pins it is held to
+/// (item 336). Production holds it to [`HEIR_AGE`]; tests to their own.
+#[derive(Debug, Clone, Copy)]
+pub struct KitAge<'a> {
+    pub source: AgeSource<'a>,
+    pub pins: &'a AgePins<'a>,
+}
+
+impl KitAge<'static> {
+    /// `--without-age`, the release named on the sheet being [`HEIR_AGE`].
+    pub const WITHOUT: KitAge<'static> = KitAge {
+        source: AgeSource::Without,
+        pins: &HEIR_AGE,
+    };
 }
 
 /// The static binary `--static-binary` put in the kit (#486).
@@ -300,11 +335,15 @@ fn check_static_binary(file: &Path, version_of: &dyn Fn(&Path) -> Result<String>
 /// `static_binary` is `--static-binary FILE` (#486): the release's static
 /// build, copied in beside the running program's copy when that is not
 /// static, after [`check_static_binary`] runs it with `--version`.
+///
+/// `age` is where the pinned age is looked for (`--age-dir`, PATH, or
+/// `--without-age`; item 336), held to [`HEIR_AGE`].
 pub fn generate(
     conn: &Connection,
     paths: &TapectlPaths,
     out_dir: &Path,
     static_binary: Option<&Path>,
+    age: AgeSource,
 ) -> Result<KitReport> {
     let exe = std::env::current_exe().map_err(|e| {
         TapectlError::Other(format!(
@@ -319,24 +358,39 @@ pub fn generate(
         &exe,
         static_binary,
         &version_by_running,
+        &KitAge {
+            source: age,
+            pins: &HEIR_AGE,
+        },
     )
 }
 
 /// [`generate`] with the program to copy named: the running binary in
 /// production, a small file in the tests (a copy of a debug test binary is
-/// hundreds of megabytes, once for each test). No `--static-binary`.
+/// hundreds of megabytes, once for each test). No `--static-binary`, and
+/// `--without-age` (item 336: the tests that copy an age name their own).
 pub fn generate_with_program(
     conn: &Connection,
     paths: &TapectlPaths,
     out_dir: &Path,
     program: &Path,
 ) -> Result<KitReport> {
-    generate_with_programs(conn, paths, out_dir, program, None, &version_by_running)
+    generate_with_programs(
+        conn,
+        paths,
+        out_dir,
+        program,
+        None,
+        &version_by_running,
+        &KitAge::WITHOUT,
+    )
 }
 
 /// [`generate`] with everything it runs named: the program to copy, the
-/// `--static-binary` file, and how a program's version is read (`--version`
-/// in production; the tests' stand-in ELF headers do not run).
+/// `--static-binary` file, how a program's version is read (`--version`
+/// in production; the tests' stand-in ELF headers do not run), and the age
+/// the kit carries with the pins it is held to (item 336; the tests' are
+/// small stand-ins with their own hashes).
 pub fn generate_with_programs(
     conn: &Connection,
     paths: &TapectlPaths,
@@ -344,6 +398,7 @@ pub fn generate_with_programs(
     program: &Path,
     static_binary: Option<&Path>,
     version_of: &dyn Fn(&Path) -> Result<String>,
+    age: &KitAge,
 ) -> Result<KitReport> {
     let escrow = queries::escrow_public_key(conn)?.ok_or_else(|| {
         TapectlError::Other(
@@ -367,6 +422,9 @@ pub fn generate_with_programs(
     if let Some(file) = static_binary {
         check_static_binary(file, version_of)?;
     }
+    // Item 336: the pinned age the kit carries, found and held to its pins
+    // before anything is written (`None` with `--without-age`).
+    let age_found = heir_age::check(age.source, age.pins)?;
 
     fs::create_dir_all(out_dir)?;
     // The directory holds an encrypted bundle and a cover sheet naming where
@@ -409,6 +467,25 @@ pub fn generate_with_programs(
         _ => None,
     };
     let static_url = (!program_is_static && static_copy.is_none()).then(static_asset_url);
+    // Item 336: the pinned age beside RESTORE.sh, read back against its
+    // pins. A failure removes the programs copied before it, as a failed
+    // static copy does: no file is left that a sheet could be taken to name.
+    let age_copy: Option<AgeCopy> = match &age_found {
+        Some(found) => Some(
+            heir_age::copy_into(found, out_dir, age.pins).inspect_err(|_| {
+                let _ = fs::remove_file(&tapectl_copy);
+                if let Some(c) = &static_copy {
+                    let _ = fs::remove_file(&c.path);
+                }
+            })?,
+        ),
+        None => None,
+    };
+    let age_release = age_copy.is_none().then(|| AgeRelease {
+        tag: age.pins.tag.to_string(),
+        tarball_url: age.pins.tarball_url.to_string(),
+        tarball_sha256: age.pins.tarball_sha256.to_string(),
+    });
 
     let sealed_volumes: i64 = conn.query_row(
         &format!(
@@ -457,6 +534,20 @@ pub fn generate_with_programs(
                 url: static_asset_url(),
             },
         }),
+        age: Some(match &age_copy {
+            Some(c) => AgeFact::InKit {
+                version: age.pins.version().to_string(),
+                arch: age.pins.arch.to_string(),
+                age: (c.age.sha256.clone(), c.age.bytes),
+                age_keygen: (c.age_keygen.sha256.clone(), c.age_keygen.bytes),
+            },
+            None => AgeFact::AtRelease {
+                version: age.pins.version().to_string(),
+                url: age.pins.tarball_url.to_string(),
+                tarball_name: heir_age::tarball_name(age.pins),
+                sha256: age.pins.tarball_sha256.to_string(),
+            },
+        }),
     };
     fs::write(&cover_txt, render_cover_text(&facts))?;
     fs::write(&html, render_cover_html(&facts)?)?;
@@ -494,6 +585,8 @@ pub fn generate_with_programs(
         program_is_static,
         static_copy,
         static_url,
+        age_copy,
+        age_release,
         catalog_bytes,
         escrow_public_key: escrow,
         sealed_volumes,
@@ -647,6 +740,33 @@ struct KitFacts<'a> {
     /// The static binary (#486): the program's copy is it, a second file is,
     /// or the release has it. Rendered only beside a `program`.
     static_binary: Option<StaticFact>,
+    /// The age the tapes need (item 336): in the kit, or named at its
+    /// release. `None` renders the sheet's general text alone (the unit
+    /// tests of the other paragraphs).
+    age: Option<AgeFact>,
+}
+
+/// The age the sheet tells the heir to use (item 336).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgeFact {
+    /// The kit carries `age`, `age-keygen` and `age-LICENSE`.
+    InKit {
+        /// `1.3.2`.
+        version: String,
+        /// The machine type the programs are built for.
+        arch: String,
+        /// sha256 and size of `age` and of `age-keygen` in the kit, read
+        /// back from the disk.
+        age: (String, u64),
+        age_keygen: (String, u64),
+    },
+    /// `--without-age`: the release the heir downloads.
+    AtRelease {
+        version: String,
+        url: String,
+        tarball_name: String,
+        sha256: String,
+    },
 }
 
 /// Where the heir finds a static tapectl (#486).
@@ -1091,14 +1211,7 @@ encrypted to it, and so is catalog.db.age in this envelope.
 
 {places}HOW TO CHECK THE PAIR
 ---------------------
-Type the secret, alone, on one line of a file (say escrow.key)
-and run these two commands, with age 1.3 or newer (an older
-age-keygen cannot read this kind of secret; `age --version`
-says which you have):
-
-    age-keygen -y escrow.key > escrow.pub
-    sha256sum escrow.pub
-
+{pair_check}
 The first writes the public key that belongs to the secret to
 escrow.pub, the line the identity above was printed from. The
 second prints 64 hexadecimal digits and the file's name: the
@@ -1107,8 +1220,7 @@ digits must be the FINGERPRINT printed above, in the same order
 character was miscopied (age-keygen refuses a wrong one with
 \"invalid checksum\") or this is the secret of a different
 archive. The same escrow.key is what every recovery tool takes
-as its key:
-
+{as_its_key}
     ./RESTORE.sh --list --key escrow.key
     ./RESTORE.sh --restore --key escrow.key --all --to ./out
     age -d -i escrow.key -o catalog.db catalog.db.age
@@ -1186,7 +1298,7 @@ WHAT ELSE IS IN THIS ENVELOPE
                    location. {bytes} bytes. Decrypt it with the
                    SECRET from the box above (see HOW TO CHECK
                    THE PAIR for the command).
-{restore_entry}{program_entry}
+{restore_entry}{age_entry}{program_entry}
 WHAT TO DO FIRST
 ----------------
 1. Do NOT bulk-erase, degauss, or reformat the cartridges.
@@ -1216,7 +1328,7 @@ WHAT TO DO FIRST
      age    age-encryption.org, version 1.3 or newer. The files
             are in the age v1 format, encrypted to post-quantum
             keys, which an older age cannot read.
-     gzip, xz, zstd
+{age_tool_note}     gzip, xz, zstd
             only for a unit that was stored compressed (its
             guide and RECOVERY.md say which one): the one it
             names, packages gzip, xz-utils and zstd.
@@ -1245,7 +1357,7 @@ WHAT TO DO FIRST
    PAIR) and give init that file:
 
        export TAPECTL_HOME=/recovery/home
-       age-keygen -y escrow.key > escrow.pub
+       {keygen} -y escrow.key > escrow.pub
        tapectl init --operator ANY_NAME \\
            --escrow-public-key escrow.pub
 
@@ -1295,7 +1407,153 @@ GENERATED
         restore_entry = restore_entry(f.restore_sh.as_ref()),
         program_entry = program_entry(f.program.as_ref(), f.static_binary.as_ref()),
         program_hint = program_hint(f.program.as_ref(), f.static_binary.as_ref()),
+        pair_check = pair_check(f.age.as_ref()),
+        as_its_key = as_its_key(f.age.as_ref()),
+        age_tool_note = age_tool_note(f.age.as_ref()),
+        age_entry = age_entry(f.age.as_ref()),
+        keygen = match f.age {
+            Some(AgeFact::InKit { .. }) => "./age-keygen",
+            _ => "age-keygen",
+        },
     )
+}
+
+/// HOW TO CHECK THE PAIR's commands (item 336). With age in the kit, the
+/// check runs the kit's own age-keygen, and says why the `./`; otherwise
+/// any age 1.3 or newer.
+fn pair_check(age: Option<&AgeFact>) -> String {
+    match age {
+        Some(AgeFact::InKit { version, .. }) => format!(
+            "\
+Type the secret, alone, on one line of a file (say escrow.key)
+in this kit's folder, and run these two commands there:
+
+    ./age-keygen -y escrow.key > escrow.pub
+    sha256sum escrow.pub
+
+The ./ runs the age-keygen in this kit (age {version}), not one
+the machine may have: an age-keygen older than 1.3 cannot read
+this kind of secret.
+"
+        ),
+        _ => "\
+Type the secret, alone, on one line of a file (say escrow.key)
+and run these two commands, with age 1.3 or newer (an older
+age-keygen cannot read this kind of secret; `age --version`
+says which you have):
+
+    age-keygen -y escrow.key > escrow.pub
+    sha256sum escrow.pub
+"
+        .to_string(),
+    }
+}
+
+/// The lead into the recovery commands (item 336): with age in the kit,
+/// the kit's folder goes first on PATH, so RESTORE.sh, which runs `age`
+/// from PATH, and the `age -d` line run the kit's age.
+fn as_its_key(age: Option<&AgeFact>) -> String {
+    match age {
+        Some(AgeFact::InKit { .. }) => "\
+as its key. First, in this kit's folder, put the kit's age first
+on PATH, so that RESTORE.sh and the age command below run it and
+not an older age the machine may have:
+
+    export PATH=\"$PWD:$PATH\""
+            .to_string(),
+        _ => "as its key:\n".to_string(),
+    }
+}
+
+/// What step 3's tool list adds to its `age` line (item 336).
+fn age_tool_note(age: Option<&AgeFact>) -> String {
+    match age {
+        Some(AgeFact::InKit { version, .. }) => format!(
+            "            \
+This kit's folder holds age {version}: HOW TO CHECK
+            THE PAIR says how to run it.
+"
+        ),
+        Some(AgeFact::AtRelease { .. }) => "            \
+THIS KIT HOLDS NO age: WHAT ELSE IS IN THIS
+            ENVELOPE says where to get it.
+"
+        .to_string(),
+        None => String::new(),
+    }
+}
+
+/// The list entries for the age in the kit's folder (item 336), with the
+/// sha256 and size an heir checks each program against; or, for a kit
+/// without age, the release to download and its tarball's sha256.
+fn age_entry(age: Option<&AgeFact>) -> String {
+    match age {
+        None => String::new(),
+        Some(AgeFact::InKit {
+            version,
+            arch,
+            age,
+            age_keygen,
+        }) => format!(
+            "
+  age              age {version} (age-encryption.org), the program
+                   that decrypts the tapes and catalog.db.age,
+                   for Linux on {arch} machines: a file in the
+                   same folder as catalog.db.age (it is not on
+                   paper). It is static: it needs no library
+                   from the machine and no installation. An age
+                   older than 1.3 cannot read these tapes' keys,
+                   so run this one (HOW TO CHECK THE PAIR says
+                   how). Check the copy against this sheet:
+
+    sha256sum age
+
+      sha256  {age_sha}
+      size    {age_bytes} bytes
+
+  age-keygen       From the same release of age, static too: the
+                   program HOW TO CHECK THE PAIR runs. Check the
+                   copy against this sheet:
+
+    sha256sum age-keygen
+
+      sha256  {keygen_sha}
+      size    {keygen_bytes} bytes
+
+  age-LICENSE      The licence age is distributed under (BSD
+                   3-Clause), which goes with every copy of it.
+",
+            age_sha = age.0,
+            age_bytes = age.1,
+            keygen_sha = age_keygen.0,
+            keygen_bytes = age_keygen.1,
+        ),
+        Some(AgeFact::AtRelease {
+            version,
+            url,
+            tarball_name,
+            sha256,
+        }) => format!(
+            "
+  age              NOT IN THIS KIT. The tapes and catalog.db.age
+                   need age 1.3 or later (age-encryption.org):
+                   they are encrypted to post-quantum keys,
+                   which an older age cannot read. Its Linux
+                   build is static and needs no installation.
+                   Download age {version} from
+
+    {url}
+
+                   and check it against this sheet before
+                   unpacking it with tar -xzf, which makes a
+                   folder age that holds age and age-keygen:
+
+    sha256sum {tarball_name}
+
+      sha256  {sha256}
+"
+        ),
+    }
 }
 
 /// The characters of one line of the escrow public key on the sheet: with
@@ -1617,11 +1875,16 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("kit");
         let program = fake_program();
-        let err =
-            generate_with_programs(&conn, &home_in(&tmp), &out, program.path(), None, &|_| {
-                Ok(String::new())
-            })
-            .unwrap_err();
+        let err = generate_with_programs(
+            &conn,
+            &home_in(&tmp),
+            &out,
+            program.path(),
+            None,
+            &|_| Ok(String::new()),
+            &KitAge::WITHOUT,
+        )
+        .unwrap_err();
         assert!(
             matches!(err, TapectlError::X25519Recipient { .. }),
             "{err:?}"
@@ -2023,6 +2286,7 @@ mod tests {
             program.path(),
             Some(st.path()),
             &this_version,
+            &KitAge::WITHOUT,
         )
         .expect("kit generation");
 
@@ -2075,7 +2339,11 @@ mod tests {
             let first = text.find(&format!("sha256sum {name}")).unwrap();
             let second = text.find(&format!("sha256sum {running}\n")).unwrap();
             assert!(first < second, "{what} names the static build first");
-            assert!(!flat.contains("releases/download"), "{what}: no URL");
+            // (A kit without age names age's release; never tapectl's.)
+            assert!(
+                !flat.contains("mikmorg/tapectl/releases/download"),
+                "{what}: no URL"
+            );
         }
     }
 
@@ -2100,6 +2368,7 @@ mod tests {
                 fake_program().path(),
                 Some(file),
                 &this_version,
+                &KitAge::WITHOUT,
             )
             .expect_err("refused");
             let msg = err.to_string();
@@ -2124,6 +2393,7 @@ mod tests {
             fake_program().path(),
             Some(st.path()),
             &|_: &Path| Ok("1.0.0".to_string()),
+            &KitAge::WITHOUT,
         )
         .expect_err("refused");
         let msg = err.to_string();
@@ -2167,11 +2437,20 @@ mod tests {
             flat.contains("download the static build named above"),
             "{text}"
         );
+        // The third is the pinned age release's tarball, which this kit
+        // (`--without-age`) does not hold: its sha256 is a pin, known
+        // without the file (item 336), unlike a release's static build.
         assert_eq!(
             text.matches("sha256  ").count(),
-            2,
+            3,
             "a sha256 for each file the kit holds (RESTORE.sh, item 317, and the \
-             program's copy), none for the download: {text}"
+             program's copy) and age's pinned tarball, none for the download: {text}"
+        );
+        assert_eq!(
+            text.matches(&format!("sha256  {}", HEIR_AGE.tarball_sha256))
+                .count(),
+            1,
+            "{text}"
         );
         assert!(fs::read_to_string(&report.html).unwrap().contains(&url));
     }
@@ -2194,6 +2473,7 @@ mod tests {
                 running.path(),
                 given,
                 &this_version,
+                &KitAge::WITHOUT,
             )
             .unwrap();
             assert!(report.program_is_static);
@@ -2219,7 +2499,10 @@ mod tests {
                 )),
                 "{flat}"
             );
-            assert!(!flat.contains("releases/download"), "{flat}");
+            assert!(
+                !flat.contains("mikmorg/tapectl/releases/download"),
+                "{flat}"
+            );
             assert!(!flat.contains("try first"), "{flat}");
         }
     }
@@ -2264,7 +2547,8 @@ mod tests {
         let conn = conn_with_escrow();
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("kit");
-        let report = generate(&conn, &home_in(&tmp), &out, None).expect("kit generation");
+        let report = generate(&conn, &home_in(&tmp), &out, None, AgeSource::Without)
+            .expect("kit generation");
         let exe = std::env::current_exe().unwrap();
         assert_eq!(report.tapectl_sha256, sha256_of(&exe));
         assert_eq!(report.tapectl_bytes, fs::metadata(&exe).unwrap().len());
@@ -2323,6 +2607,7 @@ mod tests {
             restore_sh: None,
             program: None,
             static_binary: None,
+            age: None,
         };
         let txt = render_cover_text(&f);
         assert_eq!(
@@ -2367,6 +2652,7 @@ mod tests {
             restore_sh: None,
             program: None,
             static_binary: None,
+            age: None,
         };
         let txt = render_cover_text(&f);
         for forbidden in [
@@ -2422,6 +2708,7 @@ mod tests {
             restore_sh: None,
             program: None,
             static_binary: None,
+            age: None,
         };
         let txt = render_cover_text(&f);
         let start = txt
@@ -2636,6 +2923,7 @@ mod tests {
             restore_sh: None,
             program: None,
             static_binary: None,
+            age: None,
         };
         let txt = render_cover_text(&f);
         assert!(
@@ -2663,6 +2951,7 @@ mod tests {
             restore_sh: None,
             program: None,
             static_binary: None,
+            age: None,
         };
         let txt = render_cover_text(&f);
         assert!(
@@ -2691,6 +2980,7 @@ mod tests {
             restore_sh: None,
             program: None,
             static_binary: None,
+            age: None,
         };
         let txt = render_cover_text(&f);
         let start = txt
@@ -2754,6 +3044,7 @@ mod tests {
             restore_sh: None,
             program: None,
             static_binary: None,
+            age: None,
         }
     }
 
@@ -3271,6 +3562,7 @@ mod tests {
             restore_sh: None,
             program: None,
             static_binary: None,
+            age: None,
         };
         let html = render_cover_html(&f).unwrap();
         assert!(html.contains("<svg"), "the QR must be inlined as SVG");
@@ -3345,5 +3637,447 @@ mod tests {
             mm <= 170.0,
             "{mm} mm does not fit an A4 or Letter page's printable width"
         );
+    }
+
+    // ---- Item 336, step 7b: the kit carries the pinned static age ----
+
+    /// Small stand-ins for age 1.3.2's `age` and `age-keygen`, and pins
+    /// made from their own hashes: the tests never need the real programs
+    /// (CI has no age). `dir` holds them, mode 0755.
+    struct FakeAge {
+        dir: TempDir,
+        age_sha256: String,
+        keygen_sha256: String,
+    }
+
+    impl FakeAge {
+        fn new() -> FakeAge {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = TempDir::new().unwrap();
+            for (name, body) in [
+                ("age", "#!/bin/sh\necho v1.3.2 stand-in age\n"),
+                ("age-keygen", "#!/bin/sh\necho v1.3.2 stand-in age-keygen\n"),
+            ] {
+                let p = dir.path().join(name);
+                fs::write(&p, body).unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            FakeAge {
+                age_sha256: sha256_of(&dir.path().join("age")),
+                keygen_sha256: sha256_of(&dir.path().join("age-keygen")),
+                dir,
+            }
+        }
+
+        fn pins(&self) -> AgePins<'_> {
+            AgePins {
+                age_sha256: &self.age_sha256,
+                age_bytes: fs::metadata(self.dir.path().join("age")).unwrap().len(),
+                keygen_sha256: &self.keygen_sha256,
+                keygen_bytes: fs::metadata(self.dir.path().join("age-keygen"))
+                    .unwrap()
+                    .len(),
+                ..HEIR_AGE
+            }
+        }
+    }
+
+    fn kit_with(
+        conn: &Connection,
+        tmp: &TempDir,
+        out: &Path,
+        source: AgeSource,
+        pins: &AgePins,
+    ) -> Result<KitReport> {
+        generate_with_programs(
+            conn,
+            &home_in(tmp),
+            out,
+            fake_program().path(),
+            None,
+            &this_version,
+            &KitAge { source, pins },
+        )
+    }
+
+    /// The three age files are in the kit, byte for byte, at their modes,
+    /// the report's hashes read back from the disk, and both pages name
+    /// them and tell the heir to run the kit's own.
+    fn assert_kit_carries_age(out: &Path, report: &KitReport, fake: &FakeAge) {
+        use std::os::unix::fs::PermissionsExt;
+        let running = format!("tapectl-{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            files_in(out),
+            [
+                "COVER.txt",
+                "RESTORE.sh",
+                "age",
+                "age-LICENSE",
+                "age-keygen",
+                "catalog.db.age",
+                "escrow-kit.html",
+                running.as_str(),
+            ]
+        );
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let copy = report.age_copy.as_ref().expect("the kit carries age");
+        assert_eq!(copy.tag, "v1.3.2");
+        for (name, kf, want_sha, want_mode) in [
+            ("age", &copy.age, &fake.age_sha256, 0o755),
+            ("age-keygen", &copy.age_keygen, &fake.keygen_sha256, 0o755),
+            (
+                "age-LICENSE",
+                &copy.license,
+                &HEIR_AGE.license_sha256.to_string(),
+                0o644,
+            ),
+        ] {
+            let p = out.join(name);
+            assert_eq!(kf.path, p);
+            assert_eq!(mode(&p), want_mode, "{name}");
+            assert_eq!(&sha256_of(&p), want_sha, "{name} read back");
+            assert_eq!(&kf.sha256, want_sha, "{name}");
+            assert_eq!(kf.bytes, fs::metadata(&p).unwrap().len(), "{name}");
+        }
+        assert_eq!(
+            fs::read(out.join("age")).unwrap(),
+            fs::read(fake.dir.path().join("age")).unwrap()
+        );
+        assert_eq!(fs::read(out.join("age-LICENSE")).unwrap(), HEIR_AGE.license);
+        assert!(report.age_release.is_none());
+        let html = fs::read_to_string(&report.html)
+            .unwrap()
+            .replace("&gt;", ">")
+            .replace("&lt;", "<")
+            .replace("&amp;", "&");
+        for (what, text) in [
+            ("COVER.txt", fs::read_to_string(&report.cover_txt).unwrap()),
+            ("escrow-kit.html", html),
+        ] {
+            for (check, sha, bytes) in [
+                ("sha256sum age\n", &copy.age.sha256, copy.age.bytes),
+                (
+                    "sha256sum age-keygen\n",
+                    &copy.age_keygen.sha256,
+                    copy.age_keygen.bytes,
+                ),
+            ] {
+                let at = text
+                    .find(check)
+                    .unwrap_or_else(|| panic!("{what} lacks {check:?}:\n{text}"));
+                let entry: String = text[at..].lines().take(4).collect::<Vec<_>>().join("\n");
+                assert!(entry.contains(sha.as_str()), "{what}: {entry}");
+                assert!(
+                    entry.contains(&format!("size    {bytes} bytes")),
+                    "{what}: {entry}"
+                );
+            }
+            assert!(
+                text.contains("    ./age-keygen -y escrow.key > escrow.pub\n"),
+                "{what}: the pair check runs the kit's age-keygen:\n{text}"
+            );
+            assert!(
+                text.contains("    export PATH=\"$PWD:$PATH\"\n    ./RESTORE.sh --list"),
+                "{what}: the kit's age goes first on PATH before RESTORE.sh:\n{text}"
+            );
+            let flat = flat(&text);
+            for needle in [
+                "age 1.3.2 (age-encryption.org), the program that decrypts the tapes",
+                "It is static: it needs no library from the machine and no installation.",
+                "The ./ runs the age-keygen in this kit (age 1.3.2)",
+                "age-LICENSE The licence age is distributed under (BSD 3-Clause)",
+                "This kit's folder holds age 1.3.2",
+            ] {
+                assert!(flat.contains(needle), "{what} lacks {needle:?}:\n{text}");
+            }
+            assert!(!flat.contains("NOT IN THIS KIT"), "{what}");
+        }
+    }
+
+    /// Item 336: `age` and `age-keygen` found on PATH as `command -v` finds
+    /// them (the first executable of each name; a symlink followed, its
+    /// target hashed and copied) and matching their pins are carried.
+    #[test]
+    fn age_found_on_path_is_carried_and_named_on_both_pages() {
+        let conn = conn_with_escrow();
+        let fake = FakeAge::new();
+        let pins = fake.pins();
+        // An earlier PATH entry with no age at all, then one whose age and
+        // age-keygen are symlinks to the stand-ins.
+        let links = TempDir::new().unwrap();
+        let empty = TempDir::new().unwrap();
+        for name in ["age", "age-keygen"] {
+            std::os::unix::fs::symlink(fake.dir.path().join(name), links.path().join(name))
+                .unwrap();
+        }
+        let path = std::env::join_paths([empty.path(), links.path()]).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let report = kit_with(&conn, &tmp, &out, AgeSource::Path(Some(&path)), &pins)
+            .expect("kit generation");
+        assert_kit_carries_age(&out, &report, &fake);
+        assert!(
+            !fs::symlink_metadata(out.join("age"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the kit holds the program, not a link to it"
+        );
+    }
+
+    /// Item 336: `--age-dir DIR` (the unpacked release's `age` directory).
+    #[test]
+    fn age_from_age_dir_is_carried_and_named_on_both_pages() {
+        let conn = conn_with_escrow();
+        let fake = FakeAge::new();
+        let pins = fake.pins();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let report = kit_with(&conn, &tmp, &out, AgeSource::Dir(fake.dir.path()), &pins)
+            .expect("kit generation");
+        assert_kit_carries_age(&out, &report, &fake);
+    }
+
+    /// Item 336: a pair whose sha256 is not the pin is refused before
+    /// anything is written (an absent kit directory stays absent; an empty
+    /// one stays empty), naming the path, the sha256 found and the pin.
+    #[test]
+    fn an_age_that_is_not_the_pin_is_refused_before_anything_is_written() {
+        let conn = conn_with_escrow();
+        for bad in ["age", "age-keygen"] {
+            let fake = FakeAge::new();
+            let pins = fake.pins();
+            // One byte changed.
+            let p = fake.dir.path().join(bad);
+            let mut bytes = fs::read(&p).unwrap();
+            let last = bytes.len() - 2;
+            bytes[last] ^= 1;
+            fs::write(&p, &bytes).unwrap();
+            let found = sha256_of(&p);
+            let pin = if bad == "age" {
+                fake.age_sha256.clone()
+            } else {
+                fake.keygen_sha256.clone()
+            };
+            for existed in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let out = tmp.path().join("kit");
+                if existed {
+                    fs::create_dir(&out).unwrap();
+                }
+                let msg = kit_with(&conn, &tmp, &out, AgeSource::Dir(fake.dir.path()), &pins)
+                    .expect_err("refused")
+                    .to_string();
+                assert!(
+                    msg.contains(&format!(
+                        "{} has sha256 {found}, not the pin {pin}",
+                        p.display()
+                    )),
+                    "{bad}: {msg}"
+                );
+                assert!(msg.contains(&format!("in --age-dir {}", fake.dir.path().display())));
+                assert!(msg.contains("--without-age"), "{msg}");
+                assert!(msg.contains(HEIR_AGE.tarball_url), "{msg}");
+                assert!(msg.contains(HEIR_AGE.tarball_sha256), "{msg}");
+                if existed {
+                    assert!(
+                        files_in(&out).is_empty(),
+                        "nothing written: {:?}",
+                        files_in(&out)
+                    );
+                } else {
+                    assert!(!out.exists(), "nothing written");
+                }
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM events WHERE action = 'escrow_kit_generated'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap(),
+                    0,
+                    "no kit, no event"
+                );
+            }
+        }
+    }
+
+    /// Item 336: no age on PATH is refused, naming "not found" for each and
+    /// the remedy (the release tarball, `--age-dir`, PATH, `--without-age`).
+    #[test]
+    fn no_age_on_path_is_refused_naming_not_found_and_the_remedy() {
+        let conn = conn_with_escrow();
+        let fake = FakeAge::new();
+        let pins = fake.pins();
+        let empty = TempDir::new().unwrap();
+        let path = std::env::join_paths([empty.path()]).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let msg = kit_with(&conn, &tmp, &out, AgeSource::Path(Some(&path)), &pins)
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            msg.contains(&format!(
+                "age         not found on PATH; the pin is sha256 {}",
+                fake.age_sha256
+            )),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&format!(
+                "age-keygen  not found on PATH; the pin is sha256 {}",
+                fake.keygen_sha256
+            )),
+            "{msg}"
+        );
+        for needle in [
+            "the Heir Kit carries age v1.3.2",
+            HEIR_AGE.tarball_url,
+            HEIR_AGE.tarball_sha256,
+            "give --age-dir the age directory it unpacks to",
+            "put that directory first on PATH",
+            "give --without-age to make a kit without age",
+        ] {
+            assert!(msg.contains(needle), "lacks {needle:?}: {msg}");
+        }
+        assert!(!out.exists(), "nothing written");
+    }
+
+    /// Item 336: `--without-age` makes the kit without the three files; both
+    /// pages say plainly that it carries no age, that the tapes need 1.3 or
+    /// later, and name the release tarball by URL and sha256.
+    #[test]
+    fn without_age_the_kit_holds_none_and_names_the_release() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let report = kit_with(&conn, &tmp, &out, AgeSource::Without, &HEIR_AGE).unwrap();
+        let running = format!("tapectl-{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            files_in(&out),
+            [
+                "COVER.txt",
+                "RESTORE.sh",
+                "catalog.db.age",
+                "escrow-kit.html",
+                running.as_str()
+            ]
+        );
+        assert!(report.age_copy.is_none());
+        assert_eq!(
+            report.age_release,
+            Some(AgeRelease {
+                tag: "v1.3.2".into(),
+                tarball_url: HEIR_AGE.tarball_url.into(),
+                tarball_sha256: HEIR_AGE.tarball_sha256.into(),
+            })
+        );
+        for (what, text) in [
+            ("COVER.txt", fs::read_to_string(&report.cover_txt).unwrap()),
+            ("escrow-kit.html", fs::read_to_string(&report.html).unwrap()),
+        ] {
+            assert!(
+                text.lines().any(|l| l.trim() == HEIR_AGE.tarball_url),
+                "{what}: the URL is one unbroken line:\n{text}"
+            );
+            let at = text
+                .find("sha256sum age-v1.3.2-linux-amd64.tar.gz\n")
+                .unwrap_or_else(|| panic!("{what}:\n{text}"));
+            assert!(
+                text[at..]
+                    .lines()
+                    .take(3)
+                    .any(|l| l.trim() == format!("sha256  {}", HEIR_AGE.tarball_sha256)),
+                "{what}"
+            );
+            let flat = flat(&text);
+            for needle in [
+                "age NOT IN THIS KIT.",
+                "need age 1.3 or later (age-encryption.org)",
+                "Download age 1.3.2 from",
+                "THIS KIT HOLDS NO age",
+                // The general check, any age 1.3 or newer.
+                "with age 1.3 or newer",
+            ] {
+                assert!(flat.contains(needle), "{what} lacks {needle:?}:\n{text}");
+            }
+            assert!(!text.contains("./age-keygen"), "{what}");
+            assert!(!text.contains("export PATH"), "{what}");
+            assert!(!text.contains("sha256sum age\n"), "{what}");
+        }
+    }
+
+    /// Item 336: `copy_into` held to the pins on read-back. A pair that does
+    /// not match (here `age-keygen`) leaves none of the three files behind,
+    /// the `age` already copied included.
+    #[test]
+    fn a_failed_age_copy_leaves_none_of_the_three_files() {
+        let fake = FakeAge::new();
+        let mut pins = fake.pins();
+        let wrong = "0".repeat(64);
+        pins.keygen_sha256 = &wrong;
+        let out = TempDir::new().unwrap();
+        let found = heir_age::AgeFound {
+            age: fake.dir.path().join("age"),
+            age_keygen: fake.dir.path().join("age-keygen"),
+        };
+        let msg = heir_age::copy_into(&found, out.path(), &pins)
+            .expect_err("held to the pin")
+            .to_string();
+        assert!(msg.contains(&format!("not the pin {wrong}")), "{msg}");
+        assert!(
+            files_in(out.path()).is_empty(),
+            "{:?}",
+            files_in(out.path())
+        );
+    }
+
+    /// Item 336: a pair already in the kit's folder (`--age-dir` naming the
+    /// kit itself) is kept, not truncated by a copy onto itself.
+    #[test]
+    fn an_age_dir_that_is_the_kit_itself_keeps_its_programs() {
+        let conn = conn_with_escrow();
+        let fake = FakeAge::new();
+        let pins = fake.pins();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        kit_with(&conn, &tmp, &out, AgeSource::Dir(fake.dir.path()), &pins).unwrap();
+        let report = kit_with(&conn, &tmp, &out, AgeSource::Dir(&out), &pins).unwrap();
+        assert_kit_carries_age(&out, &report, &fake);
+    }
+
+    /// Item 336: both age sheets keep to the sheet's 64 columns, but for
+    /// the lines that hold a sha256 or a URL whole (each one unbroken line,
+    /// so it can be searched for, as the program entries' are).
+    #[test]
+    fn the_age_passages_fit_the_sheets_64_columns() {
+        let in_kit = AgeFact::InKit {
+            version: "1.3.2".into(),
+            arch: "x86_64".into(),
+            age: (HEIR_AGE.age_sha256.into(), HEIR_AGE.age_bytes),
+            age_keygen: (HEIR_AGE.keygen_sha256.into(), HEIR_AGE.keygen_bytes),
+        };
+        let at_release = AgeFact::AtRelease {
+            version: "1.3.2".into(),
+            url: HEIR_AGE.tarball_url.into(),
+            tarball_name: heir_age::tarball_name(&HEIR_AGE),
+            sha256: HEIR_AGE.tarball_sha256.into(),
+        };
+        for age in [in_kit, at_release] {
+            let mut f = facts_for(&[], &[]);
+            f.age = Some(age.clone());
+            let txt = render_cover_text(&f);
+            let wide: Vec<&str> = txt
+                .lines()
+                .filter(|l| l.chars().count() > 64)
+                .filter(|l| {
+                    !l.contains("https://")
+                        && !l
+                            .split_whitespace()
+                            .any(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit()))
+                })
+                .collect();
+            assert!(wide.is_empty(), "{age:?}: wider than 64: {wide:#?}");
+        }
     }
 }

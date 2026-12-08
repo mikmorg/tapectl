@@ -113,7 +113,9 @@ tapectl key import [OPTIONS] <PATH>
 
 Write the Heir Kit: the cover sheet, its catalog and this tapectl
 
-The printed Heir Kit and the encrypted catalog bundle (ADR-0005, ADR-0009). Writes four files: COVER.txt (the plain-text cover sheet — the artifact with the decades-scale claim), escrow-kit.html (the same content with an inline QR, for printing), catalog.db.age (the whole catalog encrypted to the escrow recipient), and tapectl-VERSION (a copy of this tapectl program, mode 0755, whose size and sha256 the cover sheet names, so the kit does not depend on a repository surviving).
+The printed Heir Kit and the encrypted catalog bundle (ADR-0005, ADR-0009). Writes eight files: COVER.txt (the plain-text cover sheet — the artifact with the decades-scale claim), escrow-kit.html (the same content with an inline QR, for printing), catalog.db.age (the whole catalog encrypted to the escrow recipient), RESTORE.sh (the restore script this tapectl writes to every tape), tapectl-VERSION (a copy of this tapectl program, mode 0755, whose size and sha256 the cover sheet names, so the kit does not depend on a repository surviving), and age, age-keygen and age-LICENSE (the pinned age v1.3.2 the tapes need, static, with its licence).
+
+The tapes are sealed to post-quantum keys, which only age 1.3 or later reads, so the kit carries the age v1.3.2 release's own static age and age-keygen, and refuses any other build: it copies the pair from --age-dir, or else as `command -v` finds them on PATH, only when each file's sha256 is the pinned one. --without-age makes the kit without them (five files), and the cover sheet then names the release to download.
 
 A tapectl that is not static runs only where its C library does. With --static-binary, the release's static build goes in beside it as tapectl-VERSION-x86_64-linux-musl and the sheet names it first. Without it, the sheet names that release asset's URL. When this tapectl is itself static, its copy is the static binary.
 
@@ -132,6 +134,12 @@ tapectl key escrow-kit [OPTIONS] <DIR>
 - `--static-binary <FILE>` — The release's static tapectl, to put in the kit beside this one
   
     The tapectl-VERSION-x86_64-linux-musl asset of this version's GitHub release. It must be a static x86_64 program whose --version is this tapectl's; the kit copies it in under that name (mode 0755) and the cover sheet names it first, with its size and sha256. Not copied when this tapectl is itself static.
+- `--age-dir <DIR>` — The directory holding the pinned age and age-keygen to carry
+  
+    The age directory that age v1.3.2's linux-amd64 release tarball unpacks to. Each file's sha256 must be the pinned one; the kit copies both in (mode 0755) with the release's LICENSE as age-LICENSE, and the cover sheet names them. Without this flag the kit takes them from PATH.
+- `--without-age` — Make the kit without age
+  
+    The kit then holds no age, age-keygen or age-LICENSE, and the cover sheet says so and names the age release to download, by its URL and sha256: the tapes need age 1.3 or later.
 
 **Examples**
 
@@ -142,5 +150,9 @@ tapectl key escrow-kit /mnt/usb/heir-kit
 tapectl-op key escrow-kit /srv/archive_meta/heir-kit
 # With the release's static build, downloaded and checked against SHA256SUMS
 tapectl key escrow-kit /mnt/usb/heir-kit --static-binary ./tapectl-VERSION-x86_64-linux-musl
+# With age v1.3.2 from its unpacked release tarball (the age directory in it)
+tapectl key escrow-kit /mnt/usb/heir-kit --age-dir ./age
+# Without age: the cover sheet names the release to download
+tapectl key escrow-kit /mnt/usb/heir-kit --without-age
 ```
 
