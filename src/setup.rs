@@ -40,8 +40,18 @@ pub const UNIT_FILES: [&str; 4] = [
 
 /// The tools tapectl and the tapes' RESTORE.sh run, each with its
 /// Debian/Ubuntu package. `tar` is not here: the writer's floor ([`tar_floor`])
-/// checks it, before anything is made.
-const TOOLS: &[(&str, &str)] = &[("sg_logs", "sg3-utils"), ("age", "age"), ("mt", "mt-st")];
+/// checks it, before anything is made. Nor is `age`: no package of the
+/// distributions setup names is new enough ([`age_line`]).
+const TOOLS: &[(&str, &str)] = &[("sg_logs", "sg3-utils"), ("mt", "mt-st")];
+
+/// The age programs setup checks, both at [`AGE_FLOOR`] or later: RESTORE.sh
+/// runs `age`, and the Heir Kit's cover sheet checks the escrow secret with
+/// `age-keygen -y` (as `scripts/first-run.sh` step 2 checks them).
+const AGE_PROGRAMS: [&str; 2] = ["age", "age-keygen"];
+
+/// The oldest age that reads a post-quantum (`mlkem768x25519`) key, which
+/// every key tapectl 2.2.0 makes is (ADR-0012 item 336): 1.3.
+const AGE_FLOOR: (u64, u64) = (1, 3);
 
 /// Where the Quick start page is read.
 pub const QUICK_START_URL: &str =
@@ -618,8 +628,130 @@ fn label_prefix(generation: &str) -> String {
 /// One line of the root block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootLine {
+    /// The word the line's reason is given under (`usermod`, `apt`, `age`).
+    pub topic: String,
     pub command: String,
     pub why: String,
+}
+
+/// The major and minor version in the first word of an `age --version` or
+/// `age-keygen --version` line, read as `scripts/first-run.sh` and the
+/// tapes' RESTORE.sh read it: `v1.3.2` and `1.3.2` are 1.3; `(devel)`, an
+/// empty line or anything else without a number, a dot and a number at its
+/// start is `None`.
+fn age_version(line: &str) -> Option<(u64, u64)> {
+    let word = line.split_whitespace().next()?;
+    let word = word.strip_prefix('v').unwrap_or(word);
+    let (major, rest) = word.split_once('.')?;
+    let minor: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// What is wrong with `program` as `path_var` finds it, against
+/// [`AGE_FLOOR`]: `None` when it is there and new enough. It runs the
+/// program found with `--version`, stdin closed, and reads the first line.
+fn age_problem(program: &str, path_var: &std::ffi::OsStr) -> Option<String> {
+    let (major, minor) = AGE_FLOOR;
+    let Some(path) = crate::policy::depth_check::resolve_on_path(program, path_var) else {
+        return Some(format!("{program} is not on PATH"));
+    };
+    let shown = path.display();
+    // A program written a moment ago can still be open for writing in a
+    // child another thread forked (ETXTBSY): a test's stand-in, mostly.
+    let mut tries = 0;
+    let output = loop {
+        match std::process::Command::new(&path)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Err(e) if e.raw_os_error() == Some(nix::libc::ETXTBSY) && tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => break other,
+        }
+    };
+    let output = match output {
+        Ok(output) => output,
+        Err(e) => return Some(format!("{program} at {shown} could not be run ({e})")),
+    };
+    let text = if output.stdout.is_empty() {
+        output.stderr
+    } else {
+        output.stdout
+    };
+    let line: String = String::from_utf8_lossy(&text)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    match age_version(&line) {
+        Some(found) if found >= AGE_FLOOR => None,
+        Some(_) => Some(format!(
+            "{program} {line} at {shown}, older than {major}.{minor}"
+        )),
+        None => Some(format!(
+            "{program} at {shown} gives a version setup cannot read ('{line}'), which \
+             setup counts as older than {major}.{minor}"
+        )),
+    }
+}
+
+/// The root block's line for age: `None` when `age` and `age-keygen` are
+/// both on `path_var` at [`AGE_FLOOR`] or later. Otherwise the commands that
+/// fetch the release `key escrow-kit` carries ([`HEIR_AGE`]), check its
+/// sha256 and install both programs into /usr/local/bin, as
+/// `scripts/first-run.sh` step 2 does. Never `apt install age`: the age
+/// Debian 13 and Ubuntu 26.04 install, 1.2.1, cannot read a post-quantum
+/// key. A version setup cannot read counts as too old: setup is the
+/// operator's tool, and the operator can install a known one; only the
+/// heir's RESTORE.sh goes on past a version it cannot read.
+///
+/// [`HEIR_AGE`]: crate::crypto::heir_age::HEIR_AGE
+fn age_line(path_var: &std::ffi::OsStr) -> Option<RootLine> {
+    use crate::crypto::heir_age::{tarball_name, HEIR_AGE};
+    let problems: Vec<String> = AGE_PROGRAMS
+        .iter()
+        .filter_map(|program| age_problem(program, path_var))
+        .collect();
+    if problems.is_empty() {
+        return None;
+    }
+    let (major, minor) = AGE_FLOOR;
+    let tarball = tarball_name(&HEIR_AGE);
+    Some(RootLine {
+        topic: "age".to_string(),
+        command: format!(
+            "curl -fsSLO {url} && echo '{sha}  {tarball}' | sha256sum -c - && tar -xzf \
+             {tarball} && sudo install -m 0755 age/age age/age-keygen /usr/local/bin/",
+            url = HEIR_AGE.tarball_url,
+            sha = HEIR_AGE.tarball_sha256,
+        ),
+        why: format!(
+            "found: {found}. Every key tapectl makes is post-quantum (mlkem768x25519), which \
+             only age and age-keygen {major}.{minor} or later read (ADR-0012 item 336): the \
+             tapes' RESTORE.sh runs age, and `tapectl key escrow-kit` carries age {tag} \
+             and no other. Not `apt install age`: Debian 13 and Ubuntu 26.04 install 1.2.1, \
+             which refuses the key file (\"unknown identity type\"). The line fetches age \
+             {tag}'s release ({url}, an {arch} build), checks the tarball's sha256 \
+             ({sha}) and installs age and age-keygen into /usr/local/bin, as \
+             scripts/first-run.sh step 2 does; an older copy earlier on PATH still answers \
+             first. A version setup cannot read counts as too old: setup is the operator's \
+             tool, and only the heir's RESTORE.sh goes on past one",
+            found = problems.join("; "),
+            tag = HEIR_AGE.tag,
+            url = HEIR_AGE.tarball_url,
+            arch = HEIR_AGE.arch,
+            sha = HEIR_AGE.tarball_sha256,
+        ),
+    })
 }
 
 /// What needs root, only the lines that apply (ADR-0012 items 227, 229).
@@ -636,6 +768,7 @@ pub fn root_lines(
     // first-run.sh step 6 excludes it the same way (#599 9-3).
     if drive_group != "root" && !groups.iter().any(|g| g == drive_group) {
         lines.push(RootLine {
+            topic: "usermod".to_string(),
             command: format!("sudo usermod -aG {drive_group} {user}"),
             why: format!("the drive's group; then log out and back in (`id` lists {drive_group})"),
         });
@@ -648,14 +781,17 @@ pub fn root_lines(
     missing.dedup();
     if !missing.is_empty() {
         lines.push(RootLine {
+            topic: "apt".to_string(),
             command: format!("sudo apt install {}", missing.join(" ")),
             why: "the tools tapectl and the tapes' RESTORE.sh run (Debian/Ubuntu package \
                   names; or your distro's)"
                 .to_string(),
         });
     }
+    lines.extend(age_line(path_var));
     if timers && !linger {
         lines.push(RootLine {
+            topic: "loginctl".to_string(),
             command: format!("sudo loginctl enable-linger {user}"),
             why: "so the timers run while you are logged out".to_string(),
         });
@@ -1668,8 +1804,7 @@ impl Setup<'_> {
         }
         println!();
         for line in &lines {
-            let word = line.command.split_whitespace().nth(1).unwrap_or("");
-            println!("  {word}: {}", line.why);
+            println!("  {}: {}", line.topic, line.why);
         }
         Ok(())
     }
@@ -1814,10 +1949,10 @@ mod tests {
         let empty = tempfile::TempDir::new().unwrap();
         let bin = tempfile::TempDir::new().unwrap();
         for (tool, _) in TOOLS {
-            let p = bin.path().join(tool);
-            std::fs::write(&p, "#!/bin/sh\n").unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            stand_in(bin.path(), tool, "");
+        }
+        for program in AGE_PROGRAMS {
+            stand_in(bin.path(), program, "echo v1.3.2");
         }
         let groups = vec!["alice".to_string(), "tape".to_string()];
         let all = root_lines("alice", "tape", &groups, bin.path().as_os_str(), true, true);
@@ -1836,7 +1971,8 @@ mod tests {
             commands,
             [
                 "sudo usermod -aG tape alice",
-                "sudo apt install sg3-utils age mt-st",
+                "sudo apt install sg3-utils mt-st",
+                age_command().as_str(),
                 "sudo loginctl enable-linger alice",
             ]
         );
@@ -1849,6 +1985,179 @@ mod tests {
             false,
         );
         assert!(no_timers.iter().all(|l| !l.command.contains("linger")));
+    }
+
+    /// An executable `name` in `dir` that runs `body` (a shell script).
+    fn stand_in(dir: &Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The age line's command, built here from the pins by hand.
+    fn age_command() -> String {
+        let pins = crate::crypto::heir_age::HEIR_AGE;
+        let tarball = "age-v1.3.2-linux-amd64.tar.gz";
+        assert!(pins.tarball_url.ends_with(tarball), "{}", pins.tarball_url);
+        format!(
+            "curl -fsSLO {} && echo '{}  {tarball}' | sha256sum -c - && tar -xzf {tarball} && \
+             sudo install -m 0755 age/age age/age-keygen /usr/local/bin/",
+            pins.tarball_url, pins.tarball_sha256
+        )
+    }
+
+    /// A PATH holding the other tools, and `age` and `age-keygen` as given:
+    /// `None` leaves the program out, `Some(body)` is its script.
+    fn age_path(age: Option<&str>, keygen: Option<&str>) -> tempfile::TempDir {
+        let bin = tempfile::TempDir::new().unwrap();
+        for (tool, _) in TOOLS {
+            stand_in(bin.path(), tool, "");
+        }
+        for (program, body) in [("age", age), ("age-keygen", keygen)] {
+            if let Some(body) = body {
+                stand_in(bin.path(), program, body);
+            }
+        }
+        bin
+    }
+
+    /// Item 336, plan step 10: the root block's age line for that PATH.
+    fn age_root_line(bin: &tempfile::TempDir) -> Option<RootLine> {
+        let groups = vec!["alice".to_string(), "tape".to_string()];
+        let lines = root_lines(
+            "alice",
+            "tape",
+            &groups,
+            bin.path().as_os_str(),
+            false,
+            true,
+        );
+        assert!(
+            lines.iter().all(|l| l.topic == "age"),
+            "only the age line can apply: {lines:?}"
+        );
+        lines.into_iter().next()
+    }
+
+    #[test]
+    fn age_versions_are_read_as_first_run_and_restore_read_them() {
+        assert_eq!(age_version("v1.3.2"), Some((1, 3)));
+        assert_eq!(age_version("1.3.2"), Some((1, 3)));
+        assert_eq!(age_version("v1.2.1"), Some((1, 2)));
+        assert_eq!(age_version("v1.3.0-rc.1 extra"), Some((1, 3)));
+        assert_eq!(age_version("v10.0.0"), Some((10, 0)));
+        assert_eq!(age_version("(devel)"), None);
+        assert_eq!(age_version(""), None);
+        assert_eq!(age_version("age"), None);
+        assert_eq!(age_version("v1"), None);
+        assert_eq!(age_version("v.3"), None);
+    }
+
+    /// Both programs at 1.3 or later, `v`-prefixed or not: no age line.
+    #[test]
+    fn age_and_age_keygen_at_1_3_or_later_need_nothing() {
+        let bin = age_path(Some("echo v1.3.2"), Some("echo 1.4.0"));
+        assert_eq!(age_root_line(&bin), None);
+    }
+
+    /// Debian 13's and Ubuntu 26.04's age, 1.2.1: refused, naming the
+    /// version and the path found, with the pinned release's URL and sha256
+    /// and never `apt install age`.
+    #[test]
+    fn age_1_2_1_is_refused_naming_its_version_and_path() {
+        let bin = age_path(Some("echo v1.2.1"), Some("echo v1.3.2"));
+        let line = age_root_line(&bin).expect("an age line");
+        assert_eq!(line.command, age_command());
+        let age = bin.path().join("age");
+        assert!(
+            line.why.starts_with(&format!(
+                "found: age v1.2.1 at {}, older than 1.3.",
+                age.display()
+            )),
+            "{}",
+            line.why
+        );
+        let pins = crate::crypto::heir_age::HEIR_AGE;
+        for needle in [
+            pins.tarball_url,
+            pins.tarball_sha256,
+            "scripts/first-run.sh step 2",
+            "/usr/local/bin",
+            "Not `apt install age`",
+        ] {
+            assert!(line.why.contains(needle), "{needle}: {}", line.why);
+        }
+        assert!(!line.command.contains("apt"), "{}", line.command);
+        assert!(!line.why.contains("age-keygen v1.3.2"), "{}", line.why);
+    }
+
+    /// No `age` at all: refused.
+    #[test]
+    fn an_absent_age_is_refused() {
+        let bin = age_path(None, Some("echo v1.3.2"));
+        let line = age_root_line(&bin).expect("an age line");
+        assert!(
+            line.why.starts_with("found: age is not on PATH."),
+            "{}",
+            line.why
+        );
+    }
+
+    /// `age` new enough but no `age-keygen`: refused, naming age-keygen.
+    #[test]
+    fn an_absent_age_keygen_is_refused() {
+        let bin = age_path(Some("echo v1.3.2"), None);
+        let line = age_root_line(&bin).expect("an age line");
+        assert!(
+            line.why.starts_with("found: age-keygen is not on PATH."),
+            "{}",
+            line.why
+        );
+    }
+
+    /// A version setup cannot read (a build from source says `(devel)`):
+    /// refused, and the text says it counts as too old.
+    #[test]
+    fn an_unreadable_age_version_is_refused() {
+        let bin = age_path(Some("echo '(devel)'"), Some("echo v1.3.2"));
+        let line = age_root_line(&bin).expect("an age line");
+        let age = bin.path().join("age");
+        assert!(
+            line.why.starts_with(&format!(
+                "found: age at {} gives a version setup cannot read ('(devel)'), which setup \
+                 counts as older than 1.3.",
+                age.display()
+            )),
+            "{}",
+            line.why
+        );
+        assert!(
+            line.why
+                .contains("A version setup cannot read counts as too old"),
+            "{}",
+            line.why
+        );
+        // Silent too: an age that prints nothing.
+        let bin = age_path(Some("exit 0"), Some("echo v1.3.2"));
+        let line = age_root_line(&bin).expect("an age line");
+        assert!(line.why.contains("cannot read ('')"), "{}", line.why);
+    }
+
+    /// Both wrong: both named, age first.
+    #[test]
+    fn both_programs_wrong_are_both_named() {
+        let bin = age_path(Some("echo v1.2.1"), Some("echo v1.2.1"));
+        let line = age_root_line(&bin).expect("an age line");
+        let found = line.why.split(". ").next().unwrap();
+        assert_eq!(
+            found,
+            format!(
+                "found: age v1.2.1 at {}, older than 1.3; age-keygen v1.2.1 at {}, older than 1.3",
+                bin.path().join("age").display(),
+                bin.path().join("age-keygen").display()
+            )
+        );
     }
 
     /// The unit files run this tapectl, the backup into the directory given,
