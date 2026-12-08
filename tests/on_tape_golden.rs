@@ -1432,8 +1432,9 @@ escrow key (a tenant's key has no route around it).
   tape this is: its `label`, `uuid`, `media_type` (the LTO generation),
   `cartridge_serial` and `tapectl_version`, where the front index and the
   seal marker are (`front_index`, `seal_marker`) and `requires` (a list of
-  features a reader must understand; it is empty on every tape of this
-  layout). It also prints the commands that read the next file, this guide:
+  features a reader must understand: empty on a tape tapectl 2.0 or 2.1
+  wrote, and `["mlkem768x25519"]` on one tapectl 2.2.0 or later wrote, which
+  needs age 1.3 or later). It also prints the commands that read the next file, this guide:
   "File 0's commands" in this guide means those.
 - **Unit**: one archived folder tree, the thing you restore by name (for
   example `photos/2019`). A unit can be stored in several versions, one
@@ -1915,7 +1916,10 @@ restore, as `--find-envelope` and `--list` print them ("bytes of stream":
 the size of the unit's files as stored, with a little tar framing; this is
 the size the restored files take, whether or not the unit was compressed);
 and, for the slice RESTORE.sh is working on, twice the largest slice of the
-unit, in its work directory. Doing it by hand ("Manual Recovery Steps") is
+unit, in its work directory. A file system also takes whole blocks for each
+file, so a unit of many small files takes much more room than its bytes:
+add at least 4 KiB for each file (`--list` prints the unit's paths; count
+them). Doing it by hand ("Manual Recovery Steps") is
 the same, more: the decrypted slices (the unit's stream size) rest on the
 disk beside the restored files (the unit's size again); delete a unit's
 slices once it is restored.
@@ -1938,9 +1942,10 @@ decrypted envelopes, the file tables among them: a unit of millions of
 files has a table of hundreds of MiB. `/tmp` is a small RAM disk on many
 systems (`df -h /tmp` says); if `/tmp` is small, set `TMPDIR` to a directory
 on a real disk with some GiB free (`TMPDIR=/big/disk/tmp ./RESTORE.sh ...`).
-RESTORE.sh checks the space before it reads a slice and names a full disk
-when it happens ("Nothing on the tape is wrong"); `--no-space-check` skips
-the check, and `--overwrite` finishes a restore once you have made room.
+RESTORE.sh checks the space before it reads a slice (by the files' bytes, so
+the allowance for small files is yours to make) and names a full disk when
+it happens ("Nothing on the tape is wrong"), with the command that goes on
+once you have made room; `--no-space-check` skips the check.
 
 For a whole box, the destination needs the sum of the sizes of the units
 you restore, whichever tapes they come from; the extra room for slices is
@@ -1949,8 +1954,8 @@ needed for one unit at a time.
 **Compressed units.** A unit that was stored compressed says so
 ("Compressed units"), and its slices on the tape are smaller than its
 files. The restored size is the unit's "bytes of stream", which
-`--find-envelope` and `--list` print, so there is nothing to guess: that is
-the room to have.
+`--find-envelope` and `--list` print, so compression is nothing to guess:
+that, with the allowance for small files above, is the room to have.
 
 ## Which device?
 
@@ -3187,9 +3192,10 @@ the tape was written, and the operator and escrow keys open every one.
 
 3. Try `age -d -i YOUR_KEY.age.key candidate.stripped > candidate.dec`.
    "no identity matched" means the file is not sealed to your key: try the
-   next one. "unknown identity type" means your age is older than 1.3 and
-   cannot read the key (`age --version`): use age 1.3 or later, and read
-   nothing into the failure. Any other error: real ciphertext can end in a zero byte, so
+   next one. "unknown identity type" means an age older than 1.3, or a key
+   line not typed as the paper shows it (in capitals, starting
+   `AGE-SECRET-KEY-PQ-1`): check `age --version` (1.3 or later), then the
+   key file. The candidate is not at fault. Any other error: real ciphertext can end in a zero byte, so
    re-append a single zero byte and retry, up to four times:
    `printf '\0' >> candidate.stripped`, then the `age -d` line again. The
    retries add up, they do not start over: after the first failure one zero
