@@ -9614,6 +9614,46 @@ mod tests {
             );
         }
 
+        /// ADR-0012 item 339 (RV-3): `cartridge unretire` refuses a volume
+        /// whose cartridge a `cartridge erase` began on after the volume's
+        /// retirement and never recorded, as `volume unretire` does, and
+        /// changes nothing. An erase that refused before it wrote does not
+        /// block it (the positive control).
+        #[test]
+        fn an_erase_that_began_after_the_retirement_and_was_not_recorded_refuses_it() {
+            use super::volume_unretire_inverse::{erase_contact, ERASE_BEGAN};
+            let (conn, cart_id, vol_id) = setup_retired();
+            erase_contact(&conn, cart_id, "+0 seconds", true, true);
+            let events_before: i64 = conn
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .unwrap();
+            for dry_run in [true, false] {
+                let err = cartridge_unretire(&conn, "BC-RET", dry_run, false)
+                    .expect_err("the tape may be partly erased");
+                let text = err.to_string();
+                assert!(
+                    text.contains(ERASE_BEGAN)
+                        && text.contains("volume \"L6-CART\"")
+                        && text.contains("Nothing was changed"),
+                    "{text}"
+                );
+            }
+            assert_eq!(status_of(&conn, "cartridges", cart_id), "retired_permanent");
+            assert_eq!(status_of(&conn, "volumes", vol_id), "retired");
+            let events_after: i64 = conn
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(events_after, events_before, "no audit row");
+
+            // Positive control: the same, the erase having refused before it
+            // wrote.
+            let (conn, cart_id, vol_id) = setup_retired();
+            erase_contact(&conn, cart_id, "+0 seconds", true, false);
+            cartridge_unretire(&conn, "BC-RET", false, false).expect("nothing was written");
+            assert_eq!(status_of(&conn, "cartridges", cart_id), "in_use");
+            assert_eq!(status_of(&conn, "volumes", vol_id), "active");
+        }
+
         #[test]
         fn dry_run_mutates_nothing() {
             let (conn, cart_id, vol_id) = setup_retired();
@@ -10854,6 +10894,169 @@ mod tests {
             let conn = crate::db::open_memory().unwrap();
             let err = volume_unretire(&conn, "NOPE", false, false).unwrap_err();
             assert!(matches!(err, TapectlError::VolumeNotFound(_)), "{err}");
+        }
+
+        /// What the refusal of an erase tapectl began and did not record
+        /// says (ADR-0012 item 339, RV-3).
+        pub(super) const ERASE_BEGAN: &str = "began after the retirement and was not recorded";
+
+        /// A `cartridge erase` contact on cartridge `c`, as
+        /// `volume::erase::erase_with_showing` leaves one: opened at
+        /// `datetime('now', opened)`; closed with outcome `failed` when
+        /// `closed` (a process that died leaves it open); and, when
+        /// `reached_the_erase`, with the chip re-read journalled that the
+        /// erase takes just before it writes (`cartridge_erase_recheck`).
+        /// Returns the contact's id.
+        pub(super) fn erase_contact(
+            conn: &Connection,
+            c: i64,
+            opened: &str,
+            closed: bool,
+            reached_the_erase: bool,
+        ) -> i64 {
+            conn.execute(
+                "INSERT INTO cartridge_contacts
+                     (cartridge_id, operation, device, opened_at, closed_at, outcome, detail)
+                 VALUES (?1, 'cartridge erase', '/dev/nst-test', datetime('now', ?2),
+                         CASE WHEN ?3 THEN datetime('now', ?2) END,
+                         CASE WHEN ?3 THEN 'failed' END,
+                         CASE WHEN ?3 THEN 'the erase failed part-way' END)",
+                params![c, opened, closed],
+            )
+            .unwrap();
+            let contact = conn.last_insert_rowid();
+            if reached_the_erase {
+                conn.execute(
+                    "INSERT INTO mam_journal
+                         (contact_id, device_sg, trigger, hook, ok, tool_argv, tapectl_version)
+                     VALUES (?1, '/dev/sg-test', 'cartridge erase', 'cartridge_erase_recheck',
+                             1, '[]', 'test')",
+                    [contact],
+                )
+                .unwrap();
+            }
+            contact
+        }
+
+        /// ADR-0012 item 339 (RV-3), amending item 327's reading: an erase
+        /// tapectl began after the retirement and never recorded (it stopped
+        /// part-way, its read-back was inconclusive, its record failed) may
+        /// have left the tape partly or wholly blank, so the volume does not
+        /// come back as a counted copy. The refusal names the two ways on.
+        #[test]
+        fn an_erase_that_began_after_the_retirement_and_was_not_recorded_is_refused() {
+            let (conn, v, c) = setup("sealed");
+            retire(&conn);
+            erase_contact(&conn, c, "+0 seconds", true, true);
+            refused(&conn, ERASE_BEGAN);
+            let err = volume_unretire(&conn, LABEL, false, false).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!(
+                    "load cartridge {BARCODE} and run `tapectl cartridge erase`"
+                )) && text.contains(&format!("`tapectl volume verify {LABEL}`"))
+                    && text.contains("partly or wholly erased"),
+                "{text}"
+            );
+            let (code, payload, _) =
+                as_main_reports_it(&["tapectl", "--json", "volume", "unretire", LABEL], err);
+            assert_eq!(code, 2, "an ordinary refusal, as its siblings");
+            assert_eq!(payload, None, "a plain error, as its siblings");
+            // A dry run reads the same facts and refuses the same.
+            let dry = volume_unretire(&conn, LABEL, true, false).unwrap_err();
+            assert!(dry.to_string().contains(ERASE_BEGAN), "{dry}");
+            assert_eq!(status_of(&conn, "volumes", v), "retired");
+            assert_eq!(status_of(&conn, "cartridges", c), "pending_erase");
+        }
+
+        /// A process that died with its erase contact open proves nothing
+        /// either way: refused, as an erase that reached the tape is.
+        #[test]
+        fn an_erase_contact_left_open_is_refused() {
+            let (conn, _, c) = setup("sealed");
+            retire(&conn);
+            erase_contact(&conn, c, "+0 seconds", false, false);
+            refused(&conn, ERASE_BEGAN);
+        }
+
+        /// The erase was then recorded: the existing rule refuses, with its
+        /// own words.
+        #[test]
+        fn an_erase_recorded_after_the_contact_is_refused_by_the_erased_rule() {
+            let (conn, _, c) = setup("sealed");
+            retire(&conn);
+            erase_contact(&conn, c, "+0 seconds", true, true);
+            crate::db::events::log_event(
+                &conn,
+                "cartridge",
+                c,
+                Some(BARCODE),
+                "erased",
+                Some("status"),
+                Some("pending_erase"),
+                Some("available"),
+                None,
+                None,
+            )
+            .unwrap();
+            refused(&conn, "was erased or marked erased since the retirement");
+        }
+
+        /// An erase that refused before the chip re-read it takes just
+        /// before it writes (a wrong label, the catalog cross-check, a dry
+        /// run) wrote nothing, and its contact closed: the volume returns.
+        #[test]
+        fn an_erase_that_refused_before_the_tape_was_written_does_not_block() {
+            let (conn, _, c) = setup("sealed");
+            retire(&conn);
+            erase_contact(&conn, c, "+0 seconds", true, false);
+            volume_unretire(&conn, LABEL, false, false).expect("nothing was written");
+            assert_eq!(status_of(&conn, "cartridges", c), "in_use");
+        }
+
+        /// An erase contact before the retirement is not this retirement's:
+        /// item 327's reading holds for it.
+        #[test]
+        fn an_erase_contact_before_the_retirement_does_not_block() {
+            let (conn, _, c) = setup("sealed");
+            erase_contact(&conn, c, "-1 hour", true, true);
+            retire(&conn);
+            volume_unretire(&conn, LABEL, false, false).expect("an older contact");
+        }
+
+        /// A full verify of the volume that passed, started after the erase
+        /// contact closed, proves the tape whole: the volume returns. A
+        /// quick one, a failed one, or one started before the erase proves
+        /// no such thing.
+        #[test]
+        fn a_full_verify_that_passed_after_the_erase_lets_it_return() {
+            let (conn, v, c) = setup("sealed");
+            retire(&conn);
+            erase_contact(&conn, c, "+0 seconds", true, true);
+            for (started, verify_type, outcome) in [
+                ("+0 seconds", "quick", "passed"),
+                ("+0 seconds", "full", "failed"),
+                ("-1 hour", "full", "passed"),
+            ] {
+                conn.execute(
+                    "INSERT INTO verification_sessions
+                         (volume_id, started_at, verify_type, outcome, completed_at)
+                     VALUES (?1, datetime('now', ?2), ?3, ?4, datetime('now'))",
+                    params![v, started, verify_type, outcome],
+                )
+                .unwrap();
+                refused(&conn, ERASE_BEGAN);
+            }
+
+            conn.execute(
+                "INSERT INTO verification_sessions
+                     (volume_id, verify_type, outcome, completed_at)
+                 VALUES (?1, 'full', 'passed', datetime('now'))",
+                [v],
+            )
+            .unwrap();
+            volume_unretire(&conn, LABEL, false, false).expect("proved whole");
+            assert_eq!(status_of(&conn, "volumes", v), "sealed");
         }
     }
 

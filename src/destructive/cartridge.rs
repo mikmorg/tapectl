@@ -760,6 +760,21 @@ pub(crate) fn plan_unretire(conn: &Connection, barcode: &str) -> Result<Cartridg
             continue;
         }
         let plan = plan_volume_unretire(conn, *vol_id)?;
+        // ADR-0012 item 339 (RV-3): a volume this returns to service (a
+        // status recovered, other than `retired` itself) is refused when an
+        // erase tapectl began on the cartridge after its retirement was not
+        // recorded. Its retirement is the event the status is recovered
+        // from.
+        if let (Some(restore), Some(retired_at)) = (&plan.restore_status, &plan.retired_at) {
+            if restore != "retired" {
+                super::volume::refuse_an_unrecorded_erase(
+                    conn,
+                    (*vol_id, label),
+                    (id, barcode),
+                    retired_at,
+                )?;
+            }
+        }
         restorable.push((*vol_id, label.clone(), plan));
     }
     let volumes_restored: Vec<(String, String)> = restorable
@@ -917,6 +932,10 @@ struct VolumeUnretirePlan {
     /// losing this would return a volume the operator once proved bad to
     /// full service.
     recovered_quarantine: bool,
+    /// The timestamp of the retirement event the status is recovered from,
+    /// when there is one: what an erase contact is "after" (ADR-0012 item
+    /// 339, [`super::volume::refuse_an_unrecorded_erase`]).
+    retired_at: Option<String>,
 }
 
 /// Reads the most recent `action = 'retired', field = 'status'` event for
@@ -951,21 +970,26 @@ struct VolumeUnretirePlan {
 ///   left alone (`restore_status: None`), exactly as a missing event
 ///   always has been. A garbage value is not assumed to mean quarantine.
 fn plan_volume_unretire(conn: &Connection, vol_id: i64) -> Result<VolumeUnretirePlan> {
-    let raw_prior: Option<String> = conn
+    let retirement: Option<(String, String)> = conn
         .query_row(
-            "SELECT old_value FROM events
+            "SELECT old_value, timestamp FROM events
              WHERE entity_type = 'volume' AND entity_id = ?1
                AND action = 'retired' AND field = 'status'
              ORDER BY id DESC LIMIT 1",
             params![vol_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
+    let (raw_prior, retired_at) = match retirement {
+        Some((prior, at)) => (Some(prior), Some(at)),
+        None => (None, None),
+    };
 
     match raw_prior.as_deref() {
         Some(v) if LEGAL_VOLUME_STATUSES.contains(&v) => Ok(VolumeUnretirePlan {
             restore_status: raw_prior,
             recovered_quarantine: false,
+            retired_at,
         }),
         Some("quarantined") => {
             // Built from `LEGAL_VOLUME_STATUSES` rather than a second
@@ -992,11 +1016,13 @@ fn plan_volume_unretire(conn: &Connection, vol_id: i64) -> Result<VolumeUnretire
             Ok(VolumeUnretirePlan {
                 restore_status,
                 recovered_quarantine: true,
+                retired_at,
             })
         }
         _ => Ok(VolumeUnretirePlan {
             restore_status: None,
             recovered_quarantine: false,
+            retired_at,
         }),
     }
 }

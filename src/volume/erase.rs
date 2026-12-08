@@ -2446,6 +2446,59 @@ mod tests {
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM cartridges"), 0);
     }
 
+    /// ADR-0012 item 339 (RV-3), through the erase itself: `volume retire`
+    /// gives up L6-0001, then this command's erase of its cartridge either
+    /// fails part-way (it reached the tape, and nothing was recorded) or
+    /// refuses at the typed label (it wrote nothing). `volume unretire`
+    /// refuses the first, which may have left the tape partly blank, and
+    /// returns the second. What tells them apart is what the erase itself
+    /// leaves in the catalog, so it is read here from the real command.
+    #[test]
+    fn volume_unretire_refuses_after_an_erase_that_reached_the_tape_and_was_not_recorded() {
+        use crate::cli::operations::{volume_retire, volume_unretire};
+        for (fails_part_way, confirm) in [(true, "L6-0001"), (false, "L6-0002")] {
+            let conn = crate::db::open_memory().unwrap();
+            let c = add_cartridge(&conn, "L6-0001", SERIAL, "in_use");
+            let v = add_volume(&conn, "L6-0001", UUID, "sealed");
+            mount(&conn, c, v);
+            volume_retire(&conn, &Config::default(), "L6-0001", true, false, false).unwrap();
+            assert_eq!(status_of(&conn, "cartridges", c), "pending_erase");
+
+            let fake = sealed_tape("L6-0001");
+            fake.state().erase_fails = fails_part_way;
+            let err = run(
+                &conn,
+                &fake,
+                opts(EraseMode::Long, Some(confirm), false),
+                &[Some(SERIAL)],
+            )
+            .unwrap_err();
+            assert_eq!(
+                contact(&conn),
+                ("cartridge erase".into(), Some("failed".into()), Some(c))
+            );
+            let unretired = volume_unretire(&conn, "L6-0001", false, false);
+            if fails_part_way {
+                assert!(err.to_string().contains("part-way"), "{err}");
+                let refusal = unretired.expect_err("the tape may be partly erased");
+                assert!(
+                    refusal
+                        .to_string()
+                        .contains("began after the retirement and was not recorded"),
+                    "{refusal}"
+                );
+                assert_eq!(status_of(&conn, "volumes", v), "retired");
+                assert_eq!(status_of(&conn, "cartridges", c), "pending_erase");
+            } else {
+                assert!(err.to_string().contains("does not match"), "{err}");
+                assert!(writes(&fake).is_empty(), "nothing was written");
+                unretired.expect("an erase that wrote nothing does not block");
+                assert_eq!(status_of(&conn, "volumes", v), "sealed");
+                assert_eq!(status_of(&conn, "cartridges", c), "in_use");
+            }
+        }
+    }
+
     /// #388: the short erase's filemark refused with Logical Block
     /// Protection armed (`TapectlError::LbpRefusal`, ADR-0012 item 174) is
     /// reported as any failed erase is — exit 4, part-way, nothing recorded
