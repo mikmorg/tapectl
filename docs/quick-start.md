@@ -42,6 +42,13 @@ tar first and, if it is below the floor, stops before it makes a home, a key or 
 It checks `sg3-utils`, `age` and `mt-st` later and prints the install line for what is
 missing.
 
+`age` must be 1.3 or later: every key tapectl 2.2.0 makes is post-quantum, and an older
+age cannot read one. Setup checks only that an `age` is there, not its version, and the
+`age` package of Debian 13 and Ubuntu 26.04 is 1.2.1, too old. Take age v1.3.2 from its
+release (<https://github.com/FiloSottile/age/releases>; a static `age` and `age-keygen`
+that need no installation) and put them first on PATH, in `/usr/local/bin` say; the Heir
+Kit in step 3 copies that build and no other.
+
 ### Get a tar that meets the floor
 
 On Debian 12 or Ubuntu 22.04 (or any host whose `tar --version` says 1.34 or older), build
@@ -143,11 +150,11 @@ verify it with: tapectl config check
   …
   SECRET -- transcribe this line:
 
-    AGE-SECRET-KEY-1…
+    AGE-SECRET-KEY-PQ-1…
   …
 ================================================================================
 
-  escrow:   age1r6mm0yx9…
+  escrow:   age1pq1r6mm0yx9…
             (the SECRET was printed above, once: copy it onto paper now, and keep it in two places; ADR-0005)
 
 5. Locations: the places cartridges are kept
@@ -210,8 +217,9 @@ Every question has a flag (`tapectl setup --help` lists them). `--yes` takes eve
 default and refuses only a question that has none, naming its flag; `--dry-run` says
 what each step would do and changes nothing. The escrow identity is permanent, so
 `--yes` never mints one unasked: pass `--mint-escrow` to mint it, or
-`--escrow-public-key` to adopt the public key of one you already hold (without either,
-setup refuses at step 4 and mints nothing):
+`--escrow-public-key` to adopt the public key of one you already hold, a post-quantum
+`age1pq1…` key or a `.pub` file holding one (without either, setup refuses at step 4
+and mints nothing; an X25519 key, `age1…` without `pq1`, is refused by name):
 
 ```bash
 tapectl setup --yes --staging /srv/staging --collection-root /media/photos --mint-escrow
@@ -223,7 +231,8 @@ finished by the next one, and a run on a finished home changes nothing and says 
 ## 3. The escrow secret
 
 The escrow secret is the one key that reads every tape if this machine, its catalog
-and your own keys are all lost. Setup mints it as `tapectl init` does: it prints the
+and your own keys are all lost. Setup mints it as `tapectl init` does, post-quantum
+like every key tapectl 2.2.0 makes (`AGE-SECRET-KEY-PQ-1…`, 77 characters): it prints the
 secret **once**, in the box above (on the terminal's error stream, under `--yes --mint-escrow`
 too), and stores it nowhere, not in the catalog and not in any file. Copy it onto
 paper before you go on, check the copy character by character, and keep the paper in
@@ -233,7 +242,9 @@ has been written yet, so start over: remove the new home (`~/.tapectl`) and run
 `tapectl setup` again.
 
 Then write the Heir Kit, the papers that let someone else find and read your tapes,
-and keep it with the secret:
+and keep it with the secret. It carries age v1.3.2, which the tapes need: the kit
+copies it from your PATH and refuses any other build, so have that release's `age`
+and `age-keygen` first on PATH, or pass `--age-dir DIR` (or `--without-age`):
 
 ```bash
 tapectl key escrow-kit ~/heir-kit
@@ -256,7 +267,7 @@ line; a fresh machine gets up to three:
 
 `usermod` puts your account in the drive's group (log out and back in after it);
 `apt install` names the Debian/Ubuntu packages of the missing tools (another distro
-has its own names); `enable-linger` keeps the timers running while you are logged
+has its own names; the `age` package is too old for 2.2.0's keys, see above); `enable-linger` keeps the timers running while you are logged
 out. Run them, then turn the timers on with the `systemctl --user` line from step 7.
 
 ## 5. The first two copies
