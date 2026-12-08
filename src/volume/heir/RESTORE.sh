@@ -2165,11 +2165,29 @@ recheck_drive() { # <slice asked for>
 
 swap_for() { # <slice>: 0 when the cartridge in the drive now holds it
   [ "$GAVE_UP" = 0 ] || return 1
-  local reply
+  local reply part rc
   while :; do
     ask_cartridge "$1"
-    reply="done"
-    IFS= read -r reply || reply="done"
+    # The answer is read a second at a time. bash 5.3 runs a trap whose
+    # signal came between the prompt and the read only when the read
+    # returns: one long read would hold Ctrl-C until the next ENTER (#627).
+    # What a second's read took of a line typed slowly is kept, and the end
+    # of the input is "done", as it always was.
+    reply=""
+    while :; do
+      part=""
+      rc=0
+      IFS= read -r -t 1 part || rc=$?
+      if [ "$rc" = 0 ]; then
+        reply=$reply$part
+        break
+      fi
+      if [ "$rc" -le 128 ]; then
+        reply="done"
+        break
+      fi
+      reply=$reply$part
+    done
     case $reply in
     done | Done | DONE)
       GAVE_UP=1

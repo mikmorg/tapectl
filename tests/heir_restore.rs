@@ -5796,34 +5796,22 @@ fn shipped_functions(names: &[&str]) -> String {
     out
 }
 
-/// #627: a trapped INT, HUP or TERM that lands between the cartridge prompt's
-/// last line and the `read` that waits for the answer must be taken at once,
-/// not at the heir's next ENTER (bash 5.3 runs a pending trap only when `read`
-/// returns). The shipped `eject_first`, `ask_cartridge` and `swap_for`, and the
-/// script's own three trap lines, run in a small driver whose input is a pipe
-/// nobody writes. Each attempt sends the signal a little after the prompt's
-/// last line arrives, the delay swept from 0 to 198 microseconds in steps of
-/// two (twice), because the window is some tens of microseconds wide and where
-/// it falls depends on the machine. An attempt that has not ended 5 s after
-/// its signal is a hang; it is then given one newline, and that it ends then,
-/// with the trap's status, names the cause.
-#[test]
-#[ignore = "#627: fails on the current RESTORE.sh (a signal at the prompt waits for input); un-ignored by its fix"]
-fn a_signal_between_the_cartridge_prompt_and_its_read_is_taken_at_once() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Child, Command, ExitStatus, Stdio};
-    use std::time::{Duration, Instant};
-    const ATTEMPTS: usize = 200;
+/// The cartridge prompt's last line (`ask_cartridge`).
+const PROMPT_LAST: &str = "Type quit and ENTER to stop the restore.";
+
+/// A driver for #627's tests: the shipped `eject_first`, `ask_cartridge` and
+/// `swap_for`, and the script's own three trap lines, asking for slice 2 of 2
+/// with every other callee a stub (no cartridge is ever taken). It exits 7
+/// when `swap_for` returns 1 (done, quit or the end of the input).
+fn prompt_driver(dir: &Path) -> std::path::PathBuf {
     let traps = "\ntrap 'exit 130' INT\ntrap 'exit 129' HUP\ntrap 'exit 143' TERM\n";
     assert!(
         tapectl::volume::heir::RESTORE_SH.contains(traps),
         "the script's own trap lines"
     );
-    let last = "Type quit and ENTER to stop the restore.";
     let functions = shipped_functions(&["eject_first", "ask_cartridge", "swap_for"]);
-    assert!(functions.contains(last), "the prompt's last line");
-    let dir = tempfile::tempdir().unwrap();
-    let driver = dir.path().join("prompt.sh");
+    assert!(functions.contains(PROMPT_LAST), "the prompt's last line");
+    let driver = dir.join("prompt.sh");
     std::fs::write(
         &driver,
         format!(
@@ -5835,10 +5823,32 @@ fn a_signal_between_the_cartridge_prompt_and_its_read_is_taken_at_once() {
              {functions}\
              DEVICE=/dev/null U_NAME=unit U_VER=1 NSL=2 GAVE_UP=0 WORK=/nonexistent U_POS=0\n\
              SL_ENC=(0 10 20)\nSL_SHAE=(- aa bb)\n\
-             swap_for 2\nexit 7\n"
+             swap_for 2 || exit 7\nexit 0\n"
         ),
     )
     .unwrap();
+    driver
+}
+
+/// #627: a trapped INT, HUP or TERM that lands between the cartridge prompt's
+/// last line and the `read` that waits for the answer must be taken at once,
+/// not at the heir's next ENTER (bash 5.3 runs a pending trap only when `read`
+/// returns). [`prompt_driver`]'s input is a pipe nobody writes. Each attempt
+/// sends the signal a little after the prompt's last line arrives, the delay
+/// swept from 0 to 198 microseconds in steps of two (twice), because the
+/// window is some tens of microseconds wide and where it falls depends on the
+/// machine. An attempt that has not ended 5 s after its signal is a hang; it
+/// is then given one newline, and that it ends then, with the trap's status,
+/// names the cause. (Before the fix: 24 and 17 of 200 hung.)
+#[test]
+fn a_signal_between_the_cartridge_prompt_and_its_read_is_taken_at_once() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
+    const ATTEMPTS: usize = 200;
+    let last = PROMPT_LAST;
+    let dir = tempfile::tempdir().unwrap();
+    let driver = prompt_driver(dir.path());
     fn ended_within(child: &mut Child, bound: Duration) -> Option<ExitStatus> {
         let start = Instant::now();
         loop {
@@ -5908,6 +5918,72 @@ fn a_signal_between_the_cartridge_prompt_and_its_read_is_taken_at_once() {
         "#627: {} of {ATTEMPTS} signals waited at the prompt for input: {hung:#?}",
         hung.len()
     );
+}
+
+/// #627's fix reads the answer a second at a time: an answer typed slowly,
+/// across several of those seconds, is kept whole ("do", a pause, "ne"
+/// reads as done; "qu", a pause, "it" as quit), and the end of the input is
+/// "done", with or without a partial line before it, as it always was.
+#[test]
+fn the_cartridge_prompt_keeps_an_answer_typed_slowly_and_takes_the_end_of_input_as_done() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let driver = prompt_driver(dir.path());
+    let done = "NOTE: going on without it";
+    let quit = "NOTE: stopping the restore at your request.";
+    // (the pieces written, 2.5 s apart; whether the input is then closed;
+    // the NOTE wanted)
+    let cases: [(&[&str], bool, &str); 5] = [
+        (&["do", "ne\n"], false, done),
+        (&["qu", "i", "t\n"], false, quit),
+        (&["done\n"], false, done),
+        (&["xyz"], true, done),
+        (&[], true, done),
+    ];
+    for (pieces, close, want) in cases {
+        let what = format!("{pieces:?}, closed {close}");
+        // Under `timeout`: a driver that lost the answer asks again, and
+        // would wait for ever on an input held open.
+        let mut child = Command::new("timeout")
+            .arg("30")
+            .arg("bash")
+            .arg(&driver)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut err = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        while !line.contains(PROMPT_LAST) {
+            line.clear();
+            assert!(err.read_line(&mut line).unwrap() > 0, "{what}: no prompt");
+        }
+        let mut stdin = child.stdin.take().unwrap();
+        for (i, piece) in pieces.iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(2500));
+            }
+            stdin.write_all(piece.as_bytes()).unwrap();
+            stdin.flush().unwrap();
+        }
+        // The input is closed now, or held open until the driver has ended.
+        let held = if close {
+            drop(stdin);
+            None
+        } else {
+            Some(stdin)
+        };
+        let mut rest = String::new();
+        err.read_to_string(&mut rest).unwrap();
+        let status = child.wait().unwrap();
+        drop(held);
+        assert_eq!(status.code(), Some(7), "{what}: {rest}");
+        assert!(rest.contains(want), "{what}: {rest}");
+        assert!(!rest.contains(PROMPT_LAST), "{what}: asked again: {rest}");
+    }
 }
 
 /// #596 C-1: `prepare_slice` sets the slice being fed to k+1 as soon as slice
