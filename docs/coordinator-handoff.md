@@ -10,7 +10,7 @@ This page is the entry. Everything it names holds the detail, and is not repeate
 
 ## Where things stand
 
-*This section was brought up to date on 2026-12-07. The rest of the page is as written on
+*This section was brought up to date on 2026-12-08. The rest of the page is as written on
 2026-11-17, and its "On the go" order is how the build ran.*
 
 - **The build is done through Stage 6.** `master` writes Layout 3 and is the 2.0.0 candidate.
@@ -42,7 +42,11 @@ This page is the entry. Everything it names holds the detail, and is not repeate
   tapectl writes to be post-quantum: age's `mlkem768x25519` recipient (`age` 0.13), every
   key post-quantum, the escrow minted again, Layout 3 with a `requires` fence, and the Heir
   Kit carrying a static age >= 1.3. 2.2.0 starts afresh: it reads an X25519 home and refuses
-  to write from it. The work is on branch `pq`, step by step.
+  to write from it. Its chain is green (`docs/runs/2026-12-08-2.2.0-chain-be6ebfd4.md`, with
+  the first-run fix `5f34d10e`): the real age v1.3.2 decrypted tapectl's files in the gate and
+  in the Ubuntu 26.04 container, as item 336 asks. A second recorded tape,
+  `tests/fixtures/recorded-2.2.0`, sits beside 2.0.0's under the same rule. The coordinator
+  lands `pq` on `master` and tags `v2.2.0`; `docs/handoff.md` is the operator's fresh start.
 - **What is left of Stage 7** is the operator's and the CTO's: the fresh start on the
   production host with `v2.2.0`, and the drill (#548, #554, #559).
 - **A review of the candidate** is `docs/audits/2026-11-26-pragmatic-design-and-defect-review.md`.
