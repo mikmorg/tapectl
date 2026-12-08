@@ -56,7 +56,7 @@ cartridge is FUJIFILM LTO-6, medium serial `EW7VWMVKF6`; it is never a productio
       `docs/lto6-session-journal-2026-09-10.md`.)
 - [ ] Compression as found: `sg_logs`/mode page 0x0f `DCE`. tapectl disables it per
       write; the record shows `DCE 1→0` verified.
-- [ ] GNU `tar` and `age` present (RESTORE.sh and the rehearsals need them; `tar` must be GNU tar 1.35 or later with ACL support on the host that writes).
+- [ ] GNU `tar` and `age` 1.3 or later present (RESTORE.sh and the rehearsals need them; a 2.2.0 tape's keys are post-quantum, which no older age reads; `tar` must be GNU tar 1.35 or later with ACL support on the host that writes).
 - [ ] The mhvtl gate is GREEN on this checkout (`TAPECTL_GATE_TAPE="$(readlink -f
       /dev/tape/by-id/scsi-XYZZY_A2-nst)" TAPECTL_GATE_TAPE_TD6="$(readlink -f
       /dev/tape/by-id/scsi-XYZZY_A3-nst)" TAPECTL_MHVTL=1 bash scripts/mhvtl-verify-gate.sh`;
@@ -348,7 +348,7 @@ slice in its work directory (item 267): at the prompt it holds only the unpacked
       root's, so make it first: `sudo install -d -o mikmorg -g ultimate -m 750
       /srv/acache/tapectl-span-$(date +%Y%m%d)` (the script refuses a `--work` it cannot create).
       `~/.cache` (/srv/home) has about 80 GB and is refused.
-- [ ] GNU `tar` and `age` on `PATH` (the script names any other tool it needs and refuses without it).
+- [ ] GNU `tar` and `age` 1.3 or later on `PATH` (RESTORE.sh refuses an older age on a 2.2.0 tape) (the script names any other tool it needs and refuses without it).
 - [ ] EW7VWMVKF6 loaded; `sudo systemctl stop tapectl-drive-poll.timer`; nothing else uses the
       drive; the host is quiet while the tape moves (`docs/operator-guide.md`, "A quiet host while
       the tape runs"). Start it inside tmux.
