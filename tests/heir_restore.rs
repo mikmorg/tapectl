@@ -378,6 +378,14 @@ fn each_mode_checks_the_tools_it_runs_and_no_others() {
             "{args:?}: {}",
             o.stderr
         );
+        // HEIR-5: which age, and where one is.
+        for needle in ["age must be 1.3 or later", "the Heir Kit carries one"] {
+            assert!(
+                o.stderr.contains(needle),
+                "{args:?}: {needle}\n{}",
+                o.stderr
+            );
+        }
     }
     assert!(
         h.ops().is_empty(),
@@ -603,7 +611,7 @@ fn assert_age_refused(h: &Heir, o: &heir::Out, version: &str) {
         "this tape's files are sealed to post-quantum keys (File 0 requires mlkem768x25519), \
          which only age 1.3 or later can read"
             .to_string(),
-        "the `age` in the Heir Kit, beside this RESTORE.sh".to_string(),
+        "the `age` in the Heir Kit, beside the Heir Kit's RESTORE.sh".to_string(),
         "https://github.com/FiloSottile/age/releases".to_string(),
         "a release of 1.3.0 or later".to_string(),
         "Nothing of this tape's envelopes or slices has been read.".to_string(),
@@ -712,7 +720,9 @@ fn the_age_version_parse_refuses_only_a_parsed_version_below_1_3() {
         if warned {
             for needle in [
                 format!("('{version}')"),
-                "it cannot read the files: it refuses a post-quantum key file (\"unknown identity type\")"
+                "it cannot read the files: it refuses a post-quantum key file as \"unknown identity type\", \
+                 as any age does a key line not typed as the paper shows it (in capitals, starting \
+                 AGE-SECRET-KEY-PQ-1)"
                     .to_string(),
                 "https://github.com/FiloSottile/age/releases".to_string(),
             ] {

@@ -412,7 +412,11 @@ require_tools() {
   for tool in $(tools_of_mode "$MODE"); do
     command -v "$tool" >/dev/null 2>&1 || missing="${missing:+$missing, }$tool"
   done
-  [ -z "$missing" ] || die "missing required tool(s): $missing"
+  [ -n "$missing" ] || return 0
+  case ", $missing," in
+  *", age,"*) missing="$missing. age must be 1.3 or later (it reads the post-quantum keys of a tape tapectl 2.2.0 or later wrote): the Heir Kit carries one beside its RESTORE.sh; otherwise a release of 1.3.0 or later from https://github.com/FiloSottile/age/releases" ;;
+  esac
+  die "missing required tool(s): $missing"
 }
 require_tools
 
@@ -1180,9 +1184,9 @@ check_age() {
   else
     why="the key file '$(safe_str "$PQ_KEYFILE")' holds a post-quantum key (AGE-SECRET-KEY-PQ-1...), which only age 1.3 or later can read"
   fi
-  get="age 1.3 or later: if you have the Heir Kit, the \`age\` in the Heir Kit, beside this RESTORE.sh; otherwise a release of 1.3.0 or later from https://github.com/FiloSottile/age/releases (its Linux build needs no installation). The age that Ubuntu 26.04 and Debian 13 (trixie) install, 1.2.1, is too old. Put the directory that holds the newer age first on PATH (PATH=/that/directory:\$PATH) and run the same command again."
+  get="age 1.3 or later: if you have the Heir Kit, the \`age\` in the Heir Kit, beside the Heir Kit's RESTORE.sh; otherwise a release of 1.3.0 or later from https://github.com/FiloSottile/age/releases (its Linux build needs no installation). The age that Ubuntu 26.04 and Debian 13 (trixie) install, 1.2.1, is too old. Put the directory that holds the newer age first on PATH (PATH=/that/directory:\$PATH) and run the same command again."
   if [ "$major" = "$word" ] || ! is_uint "$major" || ! is_uint "$minor" || [ "${#major}" -gt 9 ] || [ "${#minor}" -gt 9 ]; then
-    warn "the age this script runs ($(safe_str "${path:-age}")) gives a version this script cannot read ('$shown'), and $why. Going on: if this age is older than 1.3 it cannot read the files: it refuses a post-quantum key file (\"unknown identity type\"), and this script may then call an envelope damaged that is not. If it does, use $get"
+    warn "the age this script runs ($(safe_str "${path:-age}")) gives a version this script cannot read ('$shown'), and $why. Going on: if this age is older than 1.3 it cannot read the files: it refuses a post-quantum key file as \"unknown identity type\", as any age does a key line not typed as the paper shows it (in capitals, starting AGE-SECRET-KEY-PQ-1), and this script then stops, naming the key file. If it does, check the key line, and use $get"
     return 0
   fi
   if [ $((10#$major)) -lt 1 ] || { [ $((10#$major)) -eq 1 ] && [ $((10#$minor)) -lt 3 ]; }; then
