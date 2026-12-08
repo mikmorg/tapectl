@@ -3201,10 +3201,11 @@ pub fn generate_recovery_md_at(
          Name only key files that exist:\n\
          one unreadable `-i` path fails the whole command.\n\
          If every key fails with `no identity matched any of the recipients`, the\n\
-         slice was sealed to a key you have not supplied — the data is not corrupt —\n\
-         or your `age` is older than 1.3: every file on this tape is sealed to\n\
-         post-quantum keys (`AGE-SECRET-KEY-PQ-1...`), which only age 1.3 or later\n\
-         reads, and an older one says that of every file (`age --version`).\n\
+         slice was sealed to a key you have not supplied — the data is not corrupt.\n\
+         Every file on this tape is sealed to post-quantum keys\n\
+         (`AGE-SECRET-KEY-PQ-1...`), which only age 1.3 or later reads: an older\n\
+         `age` opens no file of this tape, and refuses such a key file as\n\
+         `unknown identity type` (`age --version` says which you have).\n\
          `age-keygen -y YOUR_KEY.age.key` (age 1.3 or later) shows whether a file is\n\
          a key at all (it prints that one key's public `age1pq1...` line, or an\n\
          error), and the guide on this tape (File 1, \"Which file is your key\")\n\
@@ -3337,9 +3338,11 @@ pub fn generate_recovery_md_at(
            against the file table names what is missing; tar's exit status never does.\n\
          - **sha256 mismatch** — re-read the slice from tape; a short read or the wrong\n\
            block mode (must be 512KB fixed) is the usual cause.\n\
+         - **age: \"unknown identity type\"** (reading a key file) — your `age` is\n\
+           older than 1.3 and cannot read a post-quantum key (`age --version`); use\n\
+           age 1.3 or later. The key and the slice are not at fault.\n\
          - **age: \"no identity matched any of the recipients\"** — none of the keys\n\
-           you passed is the one this slice was sealed to, or your `age` is older than\n\
-           1.3 and reads no file of this tape (`age --version`). It may be an older key from\n\
+           you passed is the one this slice was sealed to. It may be an older key from\n\
            before a rotation (see \"Which key\"), or the operator key, which can read\n\
            every unit; or the tape may be another installation's. Pass them all with\n\
            repeated `-i`.\n",

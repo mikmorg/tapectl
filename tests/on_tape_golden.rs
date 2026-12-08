@@ -5209,10 +5209,11 @@ age -d -i OLD.age.key -i NEW.age.key slice.1.age > slice.1.tar
 Name only key files that exist:
 one unreadable `-i` path fails the whole command.
 If every key fails with `no identity matched any of the recipients`, the
-slice was sealed to a key you have not supplied — the data is not corrupt —
-or your `age` is older than 1.3: every file on this tape is sealed to
-post-quantum keys (`AGE-SECRET-KEY-PQ-1...`), which only age 1.3 or later
-reads, and an older one says that of every file (`age --version`).
+slice was sealed to a key you have not supplied — the data is not corrupt.
+Every file on this tape is sealed to post-quantum keys
+(`AGE-SECRET-KEY-PQ-1...`), which only age 1.3 or later reads: an older
+`age` opens no file of this tape, and refuses such a key file as
+`unknown identity type` (`age --version` says which you have).
 `age-keygen -y YOUR_KEY.age.key` (age 1.3 or later) shows whether a file is
 a key at all (it prints that one key's public `age1pq1...` line, or an
 error), and the guide on this tape (File 1, "Which file is your key")
@@ -5635,9 +5636,11 @@ missing, left out, or the first begins in the middle of a file. The check
 against the file table names what is missing; tar's exit status never does.
 - **sha256 mismatch** — re-read the slice from tape; a short read or the wrong
 block mode (must be 512KB fixed) is the usual cause.
+- **age: "unknown identity type"** (reading a key file) — your `age` is
+older than 1.3 and cannot read a post-quantum key (`age --version`); use
+age 1.3 or later. The key and the slice are not at fault.
 - **age: "no identity matched any of the recipients"** — none of the keys
-you passed is the one this slice was sealed to, or your `age` is older than
-1.3 and reads no file of this tape (`age --version`). It may be an older key from
+you passed is the one this slice was sealed to. It may be an older key from
 before a rotation (see "Which key"), or the operator key, which can read
 every unit; or the tape may be another installation's. Pass them all with
 repeated `-i`.
@@ -5752,10 +5755,11 @@ age -d -i OLD.age.key -i NEW.age.key slice.1.age > slice.1.tar
 Name only key files that exist:
 one unreadable `-i` path fails the whole command.
 If every key fails with `no identity matched any of the recipients`, the
-slice was sealed to a key you have not supplied — the data is not corrupt —
-or your `age` is older than 1.3: every file on this tape is sealed to
-post-quantum keys (`AGE-SECRET-KEY-PQ-1...`), which only age 1.3 or later
-reads, and an older one says that of every file (`age --version`).
+slice was sealed to a key you have not supplied — the data is not corrupt.
+Every file on this tape is sealed to post-quantum keys
+(`AGE-SECRET-KEY-PQ-1...`), which only age 1.3 or later reads: an older
+`age` opens no file of this tape, and refuses such a key file as
+`unknown identity type` (`age --version` says which you have).
 `age-keygen -y YOUR_KEY.age.key` (age 1.3 or later) shows whether a file is
 a key at all (it prints that one key's public `age1pq1...` line, or an
 error), and the guide on this tape (File 1, "Which file is your key")
@@ -6008,9 +6012,11 @@ missing, left out, or the first begins in the middle of a file. The check
 against the file table names what is missing; tar's exit status never does.
 - **sha256 mismatch** — re-read the slice from tape; a short read or the wrong
 block mode (must be 512KB fixed) is the usual cause.
+- **age: "unknown identity type"** (reading a key file) — your `age` is
+older than 1.3 and cannot read a post-quantum key (`age --version`); use
+age 1.3 or later. The key and the slice are not at fault.
 - **age: "no identity matched any of the recipients"** — none of the keys
-you passed is the one this slice was sealed to, or your `age` is older than
-1.3 and reads no file of this tape (`age --version`). It may be an older key from
+you passed is the one this slice was sealed to. It may be an older key from
 before a rotation (see "Which key"), or the operator key, which can read
 every unit; or the tape may be another installation's. Pass them all with
 repeated `-i`.

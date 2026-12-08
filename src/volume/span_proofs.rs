@@ -733,10 +733,16 @@ const T94: [&str; 3] = ["SPN94-T1", "SPN94-T2", "SPN94-T3"];
 /// `S`'s full 128K slices to 34 blocks, so slice 16 ends at 2,789,376 bytes.
 /// The figure moved by 110,592 bytes (27 blocks) to 2,801,664: three blocks
 /// into slice 17 at nominal, and at 1% sooner (2,773,648) 3.8 blocks before
-/// slice 16 ends, the placement the proofs had. 2,592,768 bytes is the rest of
-/// the figure: a change to any other file before `S`'s slice 1 still moves it
-/// by hand, as above.
-const CAP94: u64 = 2_592_768 + RESTORE_SH_BLOCKS * BS as u64;
+/// slice 16 ends, the placement the proofs had. Item 336's step 7a added to
+/// RECOVERY.md an entry for an age older than 1.3 ("unknown identity type"),
+/// and each of the four envelopes before `S`'s slice 1 grew by a block:
+/// measured, the files before slice 1 grew from 708,608 to 724,992 bytes and
+/// slice 16 now ends at 2,809,856, so the figure moved by the same 16,384
+/// bytes: three blocks into slice 17 at nominal and 3.9 blocks before slice 16
+/// ends at 1% sooner, as before. 2,609,152 bytes is the rest of the figure: a
+/// change to any other file before `S`'s slice 1 still moves it by hand, as
+/// above.
+const CAP94: u64 = 2_609_152 + RESTORE_SH_BLOCKS * BS as u64;
 /// File 2's size in blocks: RESTORE.sh, padded to the block.
 const RESTORE_SH_BLOCKS: u64 = (crate::volume::heir::RESTORE_SH.len() as u64).div_ceil(BS as u64);
 
