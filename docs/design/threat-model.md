@@ -17,11 +17,24 @@ tapectl protects an individual's personal archive against **loss, decay and
 inheritance**: a disk dies, a cartridge rots, a house burns, the operator dies
 and an heir has to read the tapes. It is not built against a state adversary
 or against someone who holds a cartridge and wants to rewrite it undetectably.
-ADR-0012 (amendment 2026-10-06, item 8) accepts this explicitly when it keeps
+ADR-0012 (amendment 2026-10-06, item 8) accepted this explicitly when it kept
 encryption X25519-only: "the media are in the operator's physical custody,
 the data is personal, and the threat model is loss and inheritance". The same
-item names when to revisit it: if a cartridge's custody ever leaves the
+item named when to revisit it: if a cartridge's custody ever leaves the
 operator's control.
+
+**From 2.2.0 every key is post-quantum** (item 336, 2026-12-07, superseding item
+8's X25519-only): each file's key is wrapped for age's `mlkem768x25519`
+recipients, the hybrid of ML-KEM-768 and X25519 (age ≥ 1.3, the age crate
+0.13). The reason is the archive's lifetime, not a new adversary: a tape is
+meant to be read for decades, and a ciphertext recorded today can be kept until
+a quantum computer can break X25519 ("harvest now, decrypt later"). The hybrid
+keeps X25519's classical strength as its floor, so it is no weaker than item 8's
+choice if ML-KEM falls. The implementation (the age crate's `pq` module and its
+dependencies) has had no independent audit; item 336 records that and its
+proofs (the C2SP CCTV vectors through tapectl's own decrypt paths, and the real
+Go age ≥ 1.3 decrypting tapectl's files). Tapes 2.0 and 2.1 wrote stay X25519,
+and 2.2.0 still reads them; a 2.x home is not carried forward (item 337).
 
 | Party | Has | tapectl's stance |
 |---|---|---|
