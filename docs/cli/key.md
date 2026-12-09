@@ -93,12 +93,14 @@ tapectl key import [OPTIONS] <PATH>
 
 **Arguments**
 
-- `<PATH>` — Path to the public key file (with --escrow, or an age1… key)
+- `<PATH>` — Path to the public key file (with --escrow, or an age1pq1… key)
 
 **Options**
 
 - `--tenant <TENANT>` — Tenant name (required unless --escrow)
 - `--alias <ALIAS>` — Key alias (required unless --escrow or --reactivate)
+  
+    Stored as `<tenant>-<alias>`: `--tenant family --alias alice` is the key `family-alice`.
 - `--key-type <KEY_TYPE>` *(default: `primary`)* — Key type (not with --escrow or --reactivate)
   
     --escrow and --reactivate have none to set: a reactivated key keeps the type it was registered with.

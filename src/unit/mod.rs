@@ -244,6 +244,16 @@ pub fn plan_new_unit(
         return Err(TapectlError::UnitPathNotFound(abs_str));
     }
 
+    // UX-9 (ADR-0012 item 339): a folder that IS a unit is said to be that
+    // unit, not "nested" inside itself at the same path.
+    if let Some(unit) = queries::get_unit_by_path(conn, &abs_str)? {
+        let owner = tenant_name_of(conn, unit.tenant_id)?;
+        return Err(TapectlError::UnitAlreadyExists(format!(
+            "{abs_str} is already unit \"{}\" (tenant \"{owner}\")",
+            unit.name
+        )));
+    }
+
     // Check for nesting conflicts
     nesting::check_nesting(conn, &abs_str)?;
 
@@ -1269,6 +1279,28 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM units", [], |r| r.get(0))
             .unwrap();
         assert_eq!(units, 1);
+    }
+
+    /// UX-9 (item 339): `unit init` on a folder that IS a unit says which
+    /// unit it is, not that it is nested inside itself at the same path. A
+    /// folder inside a unit is still refused as nested.
+    #[test]
+    fn unit_init_on_a_unit_names_the_unit_it_already_is() {
+        let (conn, tmp, paths) = harness();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(src.join("inner")).unwrap();
+        let p = src.to_str().unwrap();
+        init_unit(&conn, &paths, p, "alice", Some("photos"), &[], None).unwrap();
+        let err = init_unit(&conn, &paths, p, "alice", None, &[], None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is already unit \"photos\" (tenant \"alice\")"), "{err}");
+        assert!(!err.contains("nested"), "{err}");
+        let inner = src.join("inner");
+        let err = init_unit(&conn, &paths, inner.to_str().unwrap(), "alice", None, &[], None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nested"), "{err}");
     }
 
     #[test]

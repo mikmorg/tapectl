@@ -78,13 +78,16 @@ pub enum KeyCommands {
         #[arg(long, required_unless_present = "escrow", conflicts_with = "escrow")]
         tenant: Option<String>,
         /// Key alias (required unless --escrow or --reactivate)
+        ///
+        /// Stored as `<tenant>-<alias>`: `--tenant family --alias alice` is
+        /// the key `family-alice`.
         #[arg(
             long,
             required_unless_present_any = ["escrow", "reactivate"],
             conflicts_with = "escrow"
         )]
         alias: Option<String>,
-        /// Path to the public key file (with --escrow, or an age1… key)
+        /// Path to the public key file (with --escrow, or an age1pq1… key)
         path: String,
         /// Key type (not with --escrow or --reactivate)
         ///
@@ -905,7 +908,7 @@ fn generate_escrow_key(
 
 /// Adopt an existing public key as the permanent escrow recipient (ADR-0005),
 /// under the same refuse-if-exists rule as `key generate --escrow`. `value`
-/// may be a literal `age1...` string or a path to a file containing one
+/// may be a literal `age1pq1...` string or a path to a file containing one
 /// (`crypto::keys::read_or_parse_public_key`). Returns the public key it
 /// registered. Shared by `key import --escrow` and `tapectl init
 /// --escrow-public-key` (issue #139) so the two adoption paths cannot drift
@@ -964,7 +967,7 @@ pub fn adopt_escrow_recipient(
 
 /// `key import --escrow <pubkey>`: adopt an existing public key as the
 /// permanent escrow recipient, under the same refuse-if-exists rule as
-/// `key generate --escrow`. `value` may be a literal `age1...` string or a
+/// `key generate --escrow`. `value` may be a literal `age1pq1...` string or a
 /// path to a file containing one (`crypto::keys::read_or_parse_public_key`).
 fn import_escrow_key(
     conn: &Connection,
@@ -1186,8 +1189,8 @@ fn require_tenant_and_alias<'a>(
 fn escrow_already_registered_error() -> TapectlError {
     TapectlError::Other(
         "an escrow recipient is already registered — ADR-0005 permits exactly one \
-         permanent escrow identity for the life of the archive; replacing it is a \
-         deliberate, separate act, not automated by this command"
+         permanent escrow identity for the life of the archive, and no command replaces \
+         an escrow identity (ADR-0005)"
             .into(),
     )
 }
@@ -1522,6 +1525,18 @@ mod tests {
             json["age_release"]["tarball_sha256"],
             HEIR_AGE.tarball_sha256
         );
+    }
+
+    /// UX-8 (item 339): the refusal says what is so, that no command
+    /// replaces it, not that replacing it is "a deliberate, separate act".
+    #[test]
+    fn the_escrow_refusal_says_no_command_replaces_it() {
+        let msg = escrow_already_registered_error().to_string();
+        assert!(
+            msg.contains("no command replaces an escrow identity (ADR-0005)"),
+            "{msg}"
+        );
+        assert!(!msg.contains("deliberate"), "{msg}");
     }
 
     /// UX-7 (item 339): the minted secret is grouped as the kit's box, the

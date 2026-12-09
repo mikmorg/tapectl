@@ -295,7 +295,7 @@ pub enum Commands {
         no_escrow: bool,
         /// Adopt this escrow public key instead of minting one
         ///
-        /// An age1… literal, or a path to a .pub file. The disaster-recovery
+        /// An age1pq1… literal, or a path to a .pub file. The disaster-recovery
         /// form: a rebuilt machine adopts the original recipient from the heir
         /// kit's cover sheet so every tape's receipts keep matching.
         #[arg(long, value_name = "KEY_OR_FILE", conflicts_with = "no_escrow")]

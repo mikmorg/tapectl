@@ -57,7 +57,7 @@ pub struct SetupArgs {
 
     /// Adopt this escrow public key instead of minting a new escrow identity
     ///
-    /// An age1… literal, or a path to a .pub file, as for `init
+    /// An age1pq1… literal, or a path to a .pub file, as for `init
     /// --escrow-public-key`. Left out, setup asks whether to mint one; under
     /// --yes it mints one only with --mint-escrow, and refuses otherwise.
     #[arg(long, value_name = "KEY_OR_FILE")]

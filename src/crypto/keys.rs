@@ -75,7 +75,9 @@ pub fn read_or_parse_public_key(value: &str) -> Result<String> {
     if trimmed.starts_with("AGE-SECRET-KEY-") {
         // Never echo it: it is a secret.
         return Err(TapectlError::Encryption(
-            "that is a secret key, not a public key (a recipient starts age1)".into(),
+            "that is a secret key, not a public key (a recipient starts age1pq1); its \
+             public half is what `age-keygen -y` writes from it"
+                .into(),
         ));
     }
     if trimmed.starts_with("age1") {
@@ -97,6 +99,17 @@ fn parse_recipient(key: &str, what: &str) -> Result<String> {
 /// Read a public key from a file.
 pub fn read_public_key(path: &Path) -> Result<String> {
     let content = fs::read_to_string(path)?;
+    // UX-10 (ADR-0012 item 339): a secret key file (as `age-keygen` writes
+    // one: comments, then the AGE-SECRET-KEY- line) is named as one, with
+    // the command that writes its public half. Never echoed.
+    if secret_key_line(&content).is_some() || content.trim().starts_with("AGE-SECRET-KEY-") {
+        return Err(TapectlError::Encryption(format!(
+            "{p} is a secret key (it holds a line starting AGE-SECRET-KEY-), not a public \
+             key: import its public half, which `age-keygen -y {p} > {p}.pub` writes (age 1.3 \
+             or later), and give {p}.pub",
+            p = path.display()
+        )));
+    }
     let key = content.trim().to_string();
     if !key.starts_with("age1") {
         return Err(TapectlError::Encryption(format!(
@@ -681,6 +694,47 @@ mod tests {
         assert_eq!(id.kind(), IdentityKind::MlKem768X25519);
         assert_eq!(id.to_public(), kp.public_key);
         crate::crypto::recipient::parse_write_recipient(&kp.public_key, "k").unwrap();
+    }
+
+    /// UX-10 (item 339): a secret key file given where a public key is
+    /// asked for is named as a secret key, with the command that writes its
+    /// public half, and the secret is never echoed: a bare secret line, and
+    /// a file as `age-keygen` writes it (comments first).
+    #[test]
+    fn a_secret_key_file_given_as_a_public_key_names_age_keygen_y() {
+        let tmp = TempDir::new().unwrap();
+        let kp = generate_keypair();
+        for (name, text) in [
+            ("bare.key", format!("{}\n", kp.secret_key)),
+            (
+                "keygen.key",
+                format!(
+                    "# created: 2026-12-08T00:00:00Z\n# public key: {}\n{}\n",
+                    kp.public_key, kp.secret_key
+                ),
+            ),
+        ] {
+            let f = tmp.path().join(name);
+            fs::write(&f, text).unwrap();
+            for err in [
+                read_public_key(&f).unwrap_err().to_string(),
+                read_or_parse_public_key(f.to_str().unwrap())
+                    .unwrap_err()
+                    .to_string(),
+            ] {
+                assert!(err.contains("is a secret key"), "{err}");
+                assert!(
+                    err.contains(&format!("age-keygen -y {0} > {0}.pub", f.display())),
+                    "{err}"
+                );
+                assert!(!err.contains(&kp.secret_key), "never echoed");
+            }
+        }
+        let err = read_or_parse_public_key(&kp.secret_key)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("age-keygen -y"), "{err}");
+        assert!(!err.contains(&kp.secret_key), "never echoed");
     }
 
     #[test]
