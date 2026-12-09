@@ -1561,7 +1561,8 @@ The first writes the public half that goes with that one key to
 escrow.pub; the second prints its sha256, 64 hexadecimal digits, which
 must equal the fingerprint in the record you have for THAT key (the cover
 sheet's FINGERPRINT is the escrow key's alone). A character miscopied is
-refused with "invalid checksum".
+refused: with "invalid character data part" for a B, I or O (letters that
+never occur there), with "invalid checksum" for any other.
 
 If the key file was itself encrypted with a passphrase (it starts with
 `age-encryption.org/v1`, or `-----BEGIN AGE ENCRYPTED FILE-----`), age
