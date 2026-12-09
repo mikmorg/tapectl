@@ -88,6 +88,10 @@ pub struct KitReport {
     /// An earlier kit's `age`, `age-keygen` and `age-LICENSE` that a kit
     /// without age removed from its folder (item 336).
     pub age_removed: Vec<PathBuf>,
+    /// The programs the kit wrote (RESTORE.sh, `age`, `age-keygen`,
+    /// `tapectl-*`) whose mode, read back, lacks the execute bits it was
+    /// given (HEIR-2, ADR-0012 item 339): a FAT or exFAT medium keeps none.
+    pub not_executable: Vec<PathBuf>,
     /// Size of the encrypted catalog bundle, so the operator can sanity-check
     /// that something real was written before carrying it to a printer.
     pub catalog_bytes: u64,
@@ -570,6 +574,19 @@ pub fn generate_with_programs(
         ),
         None => None,
     };
+    // HEIR-2 (item 339): each program's mode read back. A FAT or exFAT
+    // stick (udisks2 mounts one `showexec`) drops the 0755 it was given
+    // without an error; the operator is told, and the sheet tells the heir
+    // to copy the kit to a disk and chmod it there.
+    let mut programs = vec![restore_sh.clone(), tapectl_copy.clone()];
+    if let Some(c) = &static_copy {
+        programs.push(c.path.clone());
+    }
+    if let Some(c) = &age_copy {
+        programs.push(c.age.path.clone());
+        programs.push(c.age_keygen.path.clone());
+    }
+    let not_executable = not_executable(&programs)?;
     let age_release = age_copy.is_none().then(|| AgeRelease {
         tag: age.pins.tag.to_string(),
         tarball_url: age.pins.tarball_url.to_string(),
@@ -677,6 +694,7 @@ pub fn generate_with_programs(
         age_copy,
         age_release,
         age_removed,
+        not_executable,
         catalog_bytes,
         escrow_public_key: escrow,
         sealed_volumes,
@@ -686,6 +704,35 @@ pub fn generate_with_programs(
 /// The kit's copy of the program is named for the release that made it.
 fn program_file_name() -> String {
     format!("tapectl-{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Whether a file of `mode` runs as a program for anyone (HEIR-2): its
+/// three execute bits are set, as the 0755 the kit gives its programs sets
+/// them.
+fn runs_as_a_program(mode: u32) -> bool {
+    mode & 0o111 == 0o111
+}
+
+/// The `files` whose mode, read back from the medium, does not run as a
+/// program (HEIR-2): what a FAT or exFAT stick leaves of a 0755.
+fn not_executable(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = Vec::new();
+    for f in files {
+        let mode = fs::metadata(f)
+            .map_err(|e| {
+                TapectlError::Other(format!(
+                    "could not read back the mode of {} in the kit: {e}",
+                    f.display()
+                ))
+            })?
+            .permissions()
+            .mode();
+        if !runs_as_a_program(mode) {
+            out.push(f.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// Copy `program` to `dest` as an executable (mode 0755, and failing if that
@@ -1299,7 +1346,7 @@ letters B, I and O and the digit 1 never occur.
 WITHOUT THE SECRET THIS SHEET OPENS NOTHING. The tapes are
 encrypted to it, and so is catalog.db.age in this envelope.
 
-{places}HOW TO CHECK THE PAIR
+{places}{copy_first}HOW TO CHECK THE PAIR
 ---------------------
 {pair_check}
 The first writes the public key that belongs to the secret to
@@ -1494,6 +1541,7 @@ GENERATED
         restore_entry = restore_entry(f.restore_sh.as_ref()),
         program_entry = program_entry(f.program.as_ref(), f.static_binary.as_ref()),
         program_hint = program_hint(f.program.as_ref(), f.static_binary.as_ref()),
+        copy_first = copy_first(f.age.as_ref()),
         pair_check = pair_check(f.age.as_ref()),
         recovery_lines = recovery_lines(f.age.as_ref()),
         restore_cmd = match f.age {
@@ -1502,6 +1550,46 @@ GENERATED
         },
         age_tool_note = age_tool_note(f.age.as_ref()),
         age_entry = age_entry(f.age.as_ref()),
+    )
+}
+
+/// Before the sheet's first command (HEIR-2, ADR-0012 item 339): copy the
+/// kit's folder to the machine's own disk and make its programs runnable
+/// there. A FAT or exFAT stick, as a desktop mounts it, keeps no execute
+/// bit, so the kit's programs do not run from it ("Permission denied").
+fn copy_first(age: Option<&AgeFact>) -> String {
+    let (programs, from) = match age {
+        Some(AgeFact::InKit { .. }) => (
+            "    chmod 755 ~/kit/RESTORE.sh ~/kit/age ~/kit/age-keygen \\\n        ~/kit/tapectl-*",
+            "The commands below run that copy, in ~/kit, by its path.",
+        ),
+        _ => (
+            "    chmod 755 ~/kit/RESTORE.sh ~/kit/tapectl-*\n    cd ~/kit",
+            "The commands below run that copy, from ~/kit.",
+        ),
+    };
+    format!(
+        "\
+FIRST, COPY THIS KIT TO THE MACHINE'S OWN DISK
+----------------------------------------------
+Before you run anything from this kit, copy its folder from the
+stick or disc it came on to the computer's own disk, make its
+programs runnable there, and run them from that copy. A USB
+stick formatted FAT or exFAT does not keep the mark that lets a
+program run, so a program run from the stick is refused with
+\"Permission denied\". With the kit's folder at
+/media/usb/tapectl-heir-kit (only an example: yours is where
+the stick is mounted):
+
+    cp -r /media/usb/tapectl-heir-kit ~/kit
+{programs}
+
+{from}
+Where a program still will not run for want of that mark, bash
+runs the script all the same: bash ~/kit/RESTORE.sh, with the
+same options.
+
+"
     )
 }
 
@@ -1515,15 +1603,14 @@ fn pair_check(age: Option<&AgeFact>) -> String {
     match age {
         Some(AgeFact::InKit { version, .. }) => format!(
             "\
-Work in a folder of your own on this machine's disk, NOT on the
-kit's medium: the secret must never be left beside the kit. Put
-this kit's folder first on PATH, so that the age and age-keygen
-in it (age {version}) run, not an older age the machine may
-have, which cannot read this kind of secret. Give the folder's
-real path, where the kit's medium is mounted
-(/media/usb/heir-kit below is only an example):
+Work in a folder of your own on this machine's disk, NOT in the
+kit's folder or on its medium: the secret must never be left
+beside the kit. Put the kit's folder (the copy in ~/kit, as
+above) first on PATH, so that the age and age-keygen in it (age
+{version}) run, not an older age the machine may have, which
+cannot read this kind of secret:
 
-    KIT=/media/usb/heir-kit
+    KIT=\"$HOME/kit\"
     export PATH=\"$KIT:$PATH\"
     command -v age-keygen
 
@@ -4045,7 +4132,7 @@ mod tests {
             assert!(!text.contains("./age-keygen"), "{what}:\n{text}");
             assert!(!text.contains("./RESTORE.sh"), "{what}:\n{text}");
             let kit_path = text
-                .find("    KIT=/media/usb/heir-kit\n    export PATH=\"$KIT:$PATH\"\n")
+                .find("    KIT=\"$HOME/kit\"\n    export PATH=\"$KIT:$PATH\"\n")
                 .unwrap_or_else(|| panic!("{what}: the kit's folder goes first on PATH:\n{text}"));
             let check = text
                 .find(&file1_pair_check())
@@ -4064,8 +4151,8 @@ mod tests {
                 "age 1.3.2 (age-encryption.org), the program that decrypts the tapes",
                 "It is static: it needs no library from the machine and no installation.",
                 "so that the age and age-keygen in it (age 1.3.2) run",
-                "Work in a folder of your own on this machine's disk, NOT on the kit's medium",
-                "Give the folder's real path, where the kit's medium is mounted",
+                "Work in a folder of your own on this machine's disk, NOT in the kit's folder or on its medium",
+                "Put the kit's folder (the copy in ~/kit, as above) first on PATH",
                 "type the secret, alone, on one line of a file in your own folder",
                 "age-LICENSE The licence age is distributed under (BSD 3-Clause)",
                 "This kit's folder holds age 1.3.2",
@@ -4432,6 +4519,99 @@ mod tests {
             assert!(
                 txt[step5..].contains("       age-keygen -y escrow.key > escrow.pub\n"),
                 "{what}"
+            );
+        }
+    }
+
+    /// HEIR-2 (item 339): a program runs for anyone only with all three
+    /// execute bits, as the kit's 0755 sets them. A medium that cannot keep
+    /// a mode cannot be made here (set_permissions succeeds on every disk a
+    /// test has), so the judge is tested on modes, and the read-back on
+    /// files whose modes the test sets, with the kit's own on a disk that
+    /// keeps them as the positive control.
+    #[test]
+    fn a_program_whose_execute_bits_did_not_stick_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(runs_as_a_program(0o100755));
+        assert!(runs_as_a_program(0o100777), "a umask=000 mount runs it");
+        for mode in [0o100644, 0o100600, 0o100700, 0o100744] {
+            assert!(!runs_as_a_program(mode), "{mode:o}");
+        }
+        let tmp = TempDir::new().unwrap();
+        let kept = tmp.path().join("kept");
+        let lost = tmp.path().join("lost");
+        for (f, mode) in [(&kept, 0o755), (&lost, 0o644)] {
+            fs::write(f, b"x").unwrap();
+            fs::set_permissions(f, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert_eq!(
+            not_executable(&[kept.clone(), lost.clone()]).unwrap(),
+            [lost.clone()]
+        );
+        assert!(not_executable(&[tmp.path().join("gone")]).is_err());
+
+        // The positive control: a kit on this disk keeps every 0755.
+        let conn = conn_with_escrow();
+        let out = tmp.path().join("kit");
+        let report = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
+            .expect("kit generation");
+        assert!(report.not_executable.is_empty(), "{report:?}");
+    }
+
+    /// HEIR-2 (item 339): before its first command the sheet tells the
+    /// heir to copy the kit's folder to the machine's own disk, chmod its
+    /// programs there (age and age-keygen too when the kit holds them), and
+    /// that `bash RESTORE.sh` runs where the execute bit is missing. The
+    /// pair check then puts that copy first on PATH.
+    #[test]
+    fn the_sheet_says_copy_the_kit_to_a_disk_and_chmod_it_first() {
+        let in_kit = AgeFact::InKit {
+            version: "1.3.2".into(),
+            arch: "x86_64".into(),
+            age: (HEIR_AGE.age_sha256.into(), HEIR_AGE.age_bytes),
+            age_keygen: (HEIR_AGE.keygen_sha256.into(), HEIR_AGE.keygen_bytes),
+        };
+        for (age, chmod) in [
+            (
+                Some(in_kit),
+                "    chmod 755 ~/kit/RESTORE.sh ~/kit/age ~/kit/age-keygen \\\n        ~/kit/tapectl-*\n",
+            ),
+            (
+                None,
+                "    chmod 755 ~/kit/RESTORE.sh ~/kit/tapectl-*\n    cd ~/kit\n",
+            ),
+        ] {
+            let mut f = facts_for(&[], &[]);
+            f.age = age;
+            let txt = render_cover_text(&f);
+            let first = txt
+                .find("FIRST, COPY THIS KIT TO THE MACHINE'S OWN DISK")
+                .expect("the section");
+            let copy = txt
+                .find("    cp -r /media/usb/tapectl-heir-kit ~/kit\n")
+                .expect("the copy");
+            let at = txt.find(chmod).unwrap_or_else(|| panic!("{chmod:?}:\n{txt}"));
+            let pair = txt.find("HOW TO CHECK THE PAIR\n---").unwrap();
+            assert!(first < copy && copy < at && at < pair, "{txt}");
+            // Before every other command on the sheet.
+            for later in [
+                "    age-keygen -y",
+                "RESTORE.sh --list",
+                "RESTORE.sh\" --list",
+                "    tapectl catalog rebuild",
+                "    mt -f",
+                "    KIT=",
+            ] {
+                if let Some(n) = txt.find(later) {
+                    assert!(copy < n, "{later:?} comes after the copy:\n{txt}");
+                }
+            }
+            let flat = flat(&txt);
+            assert!(flat.contains("FAT or exFAT"), "{txt}");
+            assert!(flat.contains("\"Permission denied\""), "{txt}");
+            assert!(
+                flat.contains("bash runs the script all the same: bash ~/kit/RESTORE.sh,"),
+                "{txt}"
             );
         }
     }

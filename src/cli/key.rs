@@ -626,6 +626,7 @@ fn escrow_kit_json(report: &crate::crypto::escrow_kit::KitReport) -> serde_json:
             "license": kit_file_json(&c.license),
         })),
         "age_removed": report.age_removed,
+        "not_executable": report.not_executable,
         "age_release": report.age_release.as_ref().map(|r| serde_json::json!({
             "tag": r.tag,
             "tarball_url": r.tarball_url,
@@ -643,6 +644,18 @@ fn kit_file_json(f: &crate::crypto::heir_age::KitFile) -> serde_json::Value {
         "sha256": f.sha256,
         "bytes": f.bytes,
     })
+}
+
+/// The file names of `paths`, for a line that lists them.
+fn file_names(paths: &[std::path::PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// `key escrow-kit`'s listing: each file the kit holds, then what only the
@@ -730,19 +743,23 @@ fn escrow_kit_lines(report: &crate::crypto::escrow_kit::KitReport) -> Vec<String
         ));
     }
     if !report.age_removed.is_empty() {
-        let names: Vec<String> = report
-            .age_removed
-            .iter()
-            .map(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            })
-            .collect();
+        let names = file_names(&report.age_removed);
         lines.push(format!(
             "note: removed an earlier kit's {} from {}: this kit carries no age, so its folder \
              holds none",
             names.join(", "),
+            report.out_dir.display()
+        ));
+    }
+    // HEIR-2 (item 339): the medium kept no execute bit. Once, naming
+    // every program it dropped.
+    if !report.not_executable.is_empty() {
+        lines.push(format!(
+            "warning: {} in {} will not run as a program: the medium did not keep the 0755 \
+             it was given, as a FAT or exFAT stick does not keep the execute bit. The sheet \
+             tells the heir to copy the kit's folder to a disk and chmod 755 its programs \
+             there, or to run `bash RESTORE.sh`",
+            file_names(&report.not_executable).join(", "),
             report.out_dir.display()
         ));
     }
@@ -1289,6 +1306,7 @@ mod tests {
             age_copy: None,
             age_release: None,
             age_removed: Vec::new(),
+            not_executable: Vec::new(),
             catalog_bytes: 795_136,
             escrow_public_key: "age1escrow".to_string(),
             sealed_volumes: 1,
@@ -1439,6 +1457,36 @@ mod tests {
         assert_eq!(
             json["age_release"]["tarball_sha256"],
             HEIR_AGE.tarball_sha256
+        );
+    }
+
+    /// HEIR-2 (item 339): programs whose execute bits the medium dropped
+    /// are named once, with what the sheet tells the heir; none, no line.
+    #[test]
+    fn the_listing_warns_once_when_the_medium_keeps_no_execute_bit() {
+        let mut report = kit_report();
+        assert!(!escrow_kit_lines(&report)
+            .iter()
+            .any(|l| l.starts_with("warning:")));
+        report.not_executable = vec![
+            report.out_dir.join("RESTORE.sh"),
+            report.out_dir.join("tapectl-2.1.0"),
+        ];
+        let lines = escrow_kit_lines(&report);
+        let warnings: Vec<&String> = lines.iter().filter(|l| l.starts_with("warning:")).collect();
+        assert_eq!(warnings.len(), 1, "{lines:#?}");
+        for needle in [
+            "RESTORE.sh, tapectl-2.1.0 in /home/op/heir-kit",
+            "did not keep the 0755",
+            "FAT or exFAT",
+            "chmod 755",
+            "bash RESTORE.sh",
+        ] {
+            assert!(warnings[0].contains(needle), "{needle:?}: {}", warnings[0]);
+        }
+        assert_eq!(
+            escrow_kit_json(&report)["not_executable"][0],
+            "/home/op/heir-kit/RESTORE.sh"
         );
     }
 
