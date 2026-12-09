@@ -3143,7 +3143,9 @@ mod tests {
     /// the numbers are read off a secret the generator `init` uses makes,
     /// and pinned (age-keygen 1.3.2 `-pq` makes the same 77; it refuses a
     /// one-character-altered copy with "invalid checksum" and a lowercased one
-    /// as "unknown identity type"). A box with the wrong cell count would have
+    /// as "unknown identity type": that refusal means an age older than 1.3,
+    /// or a key line not typed as the paper shows it, in capitals, starting
+    /// AGE-SECRET-KEY-PQ-1; HEIR-4, item 339). A box with the wrong cell count would have
     /// the writer run out of room or leave a gap, and either invites the
     /// transcription error the checksum then catches only at recovery time.
     /// The secret itself is never printed by this test.

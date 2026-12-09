@@ -758,7 +758,9 @@ fn age_line(path_var: &std::ffi::OsStr) -> Option<RootLine> {
              only age and age-keygen {major}.{minor} or later read (ADR-0012 item 336): the \
              tapes' RESTORE.sh runs age, and `tapectl key escrow-kit` carries age {tag} \
              and no other. Not `apt install age`: Debian 13 and Ubuntu 26.04 install 1.2.1, \
-             which refuses the key file (\"unknown identity type\"). The line fetches age \
+             which refuses the key file (\"unknown identity type\", which age 1.3 says too of \
+             a key line not typed as the paper shows it: in capitals, starting \
+             AGE-SECRET-KEY-PQ-1). The line fetches age \
              {tag}'s release ({url}, an {arch} build), checks the tarball's sha256 \
              ({sha}) and installs age and age-keygen into /usr/local/bin, as \
              scripts/first-run.sh step 2 does; an older copy earlier on PATH still answers \
