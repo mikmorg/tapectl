@@ -156,10 +156,22 @@ pub const HELP_GROUPS: &[(&str, &[&str])] = &[
 pub fn command() -> clap::Command {
     use clap::CommandFactory;
     let mut cmd = Cli::command();
-    // Built first, so clap's own `help` command is there to be listed.
+    // Built first, so clap's own `help` command is there to be listed, and
+    // the global options are propagated to every subcommand.
     cmd.build();
     let template = grouped_help_template(&cmd);
     cmd.help_template(template)
+        .mut_subcommands(hide_global_options)
+}
+
+/// The global options are listed once, in `tapectl --help` (UX-16, ADR-0012
+/// item 339): below the top they are hidden from the help, and parse as
+/// before. The man pages and the CLI reference are generated from [`Cli`]
+/// itself, so neither changes: each man page keeps its GLOBAL OPTIONS
+/// section, and the reference lists them once.
+fn hide_global_options(cmd: clap::Command) -> clap::Command {
+    cmd.mut_args(|a| if a.is_global_set() { a.hide(true) } else { a })
+        .mut_subcommands(hide_global_options)
 }
 
 /// Parse `args` (argv, the program name first) as the binary does, with

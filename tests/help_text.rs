@@ -437,6 +437,72 @@ fn the_top_level_help_lists_every_visible_command_once_in_its_group() {
     }
 }
 
+/// UX-16 (ADR-0012 item 339): the global options are listed once, in the
+/// top-level help. A subcommand's help, short and long, has no global
+/// options heading and lists none of them, and the subcommand still parses
+/// each one where it stands.
+#[test]
+fn the_global_options_are_listed_in_the_top_level_help_only() {
+    let globals = [
+        "--json",
+        "--dry-run",
+        "--verbose",
+        "--quiet",
+        "--yes",
+        "--config",
+        "--home",
+    ];
+    let mut top = tapectl::cli::command();
+    for help in [
+        top.render_help().to_string(),
+        top.render_long_help().to_string(),
+    ] {
+        assert!(help.contains(tapectl::cli::GLOBAL_OPTIONS), "{help}");
+        for g in globals {
+            assert!(help.contains(g), "the top-level help lists {g}:\n{help}");
+        }
+    }
+    let mut leaves = 0;
+    for (path, mut cmd) in visible_commands()
+        .into_iter()
+        .filter(|(p, _)| p != "tapectl")
+    {
+        for help in [
+            cmd.render_help().to_string(),
+            cmd.render_long_help().to_string(),
+        ] {
+            assert!(
+                !help.contains(tapectl::cli::GLOBAL_OPTIONS),
+                "{path} lists the global options:\n{help}"
+            );
+            // An option line, not a mention in a command's own text.
+            for line in help.lines().map(str::trim_start) {
+                let option = line.split_once(", ").map_or(line, |(_, long)| long);
+                for g in ["--json", "--verbose", "--quiet", "--home"] {
+                    assert!(
+                        !(line.starts_with('-') && option.starts_with(g)),
+                        "{path} lists {g}:\n{help}"
+                    );
+                }
+            }
+        }
+        leaves += 1;
+    }
+    assert!(
+        leaves > 100,
+        "positive control: {leaves} subcommands walked"
+    );
+    let argv: Vec<std::ffi::OsString> = [
+        "tapectl", "volume", "verify", "L1", "--json", "-n", "-v", "-q", "-y", "--home", "/h",
+    ]
+    .iter()
+    .map(Into::into)
+    .collect();
+    let cli = tapectl::cli::try_parse_from(&argv).expect("a global option parses below the top");
+    assert!(cli.json && cli.dry_run && cli.verbose && cli.quiet && cli.yes);
+    assert_eq!(cli.home.as_deref(), Some("/h"));
+}
+
 #[path = "../examples/cli_md/render.rs"]
 #[allow(dead_code)]
 mod cli_md;
