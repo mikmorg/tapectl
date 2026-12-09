@@ -3200,7 +3200,7 @@ unit_open() { # <chosen row>
   U_REFUSED_AWK=0
   bad=$(awk -F'\t' "$AWK_INDEX_COMMON $AWK_TABLE_PATHS" "$U_TABLE" 2>"$WORK/awk.err") || rc=$?
   if [ "$rc" != 0 ]; then
-    U_REFUSED="awk could not check the paths of the file table of unit $(safe_str "$U_NAME") (it ended with status $rc: $(safe_str "$(head -n 1 "$WORK/awk.err" 2>/dev/null || true)")), so they are not known to stay inside the destination. Nothing of this unit was written. This is the awk of this computer, not the tape: put another awk (gawk, mawk or BusyBox awk) first on PATH and run the same command again."
+    U_REFUSED="awk could not check the paths of the file table of unit $(safe_str "$U_NAME") (it ended with status $rc: $(safe_str "$(head -n 1 "$WORK/awk.err" 2>/dev/null || true)")), so they are not known to stay inside the destination. Nothing of this unit was written. This is the awk of this computer, not the tape: put another awk (gawk, mawk or BusyBox awk) first on PATH and restore the unit again (--unit NAME --to DIR)."
     U_REFUSED_AWK=1
     return 0
   fi
@@ -4192,7 +4192,7 @@ do_restore() {
     say "RESTORE INCOMPLETE: the file table of unit(s) $TABLE_REFUSED holds a path that would leave the destination or is not written as a path is written, so nothing of it was restored: restore it from another copy of this tape."
   fi
   if [ -n "$AWK_REFUSED" ]; then
-    say "RESTORE INCOMPLETE: awk could not check the paths of the file table of unit(s) $AWK_REFUSED, so nothing of them was restored (see the WARNING): put another awk first on PATH and run the same command again."
+    say "RESTORE INCOMPLETE: awk could not check the paths of the file table of unit(s) $AWK_REFUSED, so nothing of them was restored (see the WARNING): put another awk first on PATH and restore each again, --unit NAME --to DIR."
   fi
   if [ -n "$NAME_REFUSED" ]; then
     say "RESTORE INCOMPLETE: unit(s) $NAME_REFUSED have a name that is not one tapectl gives a unit, so nothing of them was restored under --to (see the WARNING): restore each alone, --unit NAME --to DIR."
@@ -4223,13 +4223,21 @@ do_restore() {
 # paths again with --overwrite, and for several units the one that filled with
 # the units not begun after it.
 say_dest_full() {
-  local unit units="" n
+  local unit units="" n listed=0
+  # A continuation goes by the list, and only a run with the file check
+  # writes every file it did not restore on it: under --no-file-check, or
+  # with no list, the unit is restored again over what is there.
+  if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$DEST_FULL/.tapectl-damaged-files.txt" ]; then listed=1; fi
   say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong: the files not restored are not damaged on the tape, they found no room."
   say "Free space there: a unit of many small files takes more room than its bytes (allow at least 4 KiB more for each file). Then:"
   if [ ${#PATHS[@]} -gt 0 ]; then
     say "  run the same command again with --overwrite: the named paths are restored again."
-  elif [ -n "$PATHS_FROM" ] || [ "$RUN_UNITS" -le 1 ]; then
+  elif [ -n "$PATHS_FROM" ]; then
+    say "  run the same command again: the repair restores again what the list names."
+  elif [ "$RUN_UNITS" -le 1 ] && [ "$listed" = 1 ]; then
     say "  run the same command again: it continues from the damaged-file list in $(safe_str "$DEST_FULL"), and restores only what that list names."
+  elif [ "$RUN_UNITS" -le 1 ]; then
+    say "  run the same command again with --overwrite: the unit is restored again over what is there (no damaged-file list names every file not restored)."
   else
     unit=${DEST_FULL#"$TO"/}
     units="--unit $(safe_str "$unit")"
@@ -4237,8 +4245,15 @@ say_dest_full() {
       [ -n "$n" ] || continue
       units="$units --unit $(safe_str "$n")"
     done <<<"$NOT_BEGUN"
-    say "  $0 --restore --key KEY $units --to $(safe_str "$TO")"
-    if [ -n "$NOT_BEGUN" ]; then
+    if [ "$listed" = 0 ]; then
+      say "  $0 --restore --key KEY $units --to $(safe_str "$TO") --overwrite"
+      say "  It restores unit $(safe_str "$unit") again over what is there (no damaged-file list names every file not restored)${NOT_BEGUN:+, and the unit(s) after it, which this run did not begin}."
+    else
+      say "  $0 --restore --key KEY $units --to $(safe_str "$TO")"
+    fi
+    if [ "$listed" = 0 ]; then
+      :
+    elif [ -n "$NOT_BEGUN" ]; then
       say "  It continues unit $(safe_str "$unit") from the damaged-file list in its directory, and restores the unit(s) after it, which this run did not begin."
     else
       say "  It continues unit $(safe_str "$unit") from the damaged-file list in its directory."

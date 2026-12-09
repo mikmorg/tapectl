@@ -2110,6 +2110,55 @@ fn a_full_destination_is_named_as_one_and_the_same_command_continues() {
     assert_eq!(o.code, 0, "{}", o.all());
 }
 
+/// HEIR-3 under --no-file-check: nothing lists every file a full destination
+/// did not take, so the run does not promise a continuation from a list; it
+/// names the same command with --overwrite, which finishes the unit.
+#[test]
+fn a_full_destination_under_no_file_check_names_overwrite_not_a_continuation() {
+    let t = two();
+    let h = Heir::of(t);
+    let real = heir::host_tool("tar").unwrap();
+    let dest = h.dest("out");
+    let ka = key(&h, Who::TenantA);
+    h.put_tool("tar", &full_tar(&real, &dest));
+    let args = [
+        "--restore",
+        "--key",
+        &ka,
+        "--to",
+        dest.to_str().unwrap(),
+        "--no-file-check",
+    ];
+    let o = h.run(&args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stdout.contains(&format!(
+            "RESTORE INCOMPLETE: the destination {} is full",
+            dest.display()
+        )),
+        "{}",
+        o.all()
+    );
+    assert!(
+        !o.stdout.contains("continues from the damaged-file list"),
+        "{}",
+        o.stdout
+    );
+    assert!(
+        o.stdout
+            .contains("run the same command again with --overwrite"),
+        "{}",
+        o.stdout
+    );
+    assert!(!o.all().contains("another copy"), "{}", o.all());
+    h.link_tool("tar", &real);
+    let mut again = args.to_vec();
+    again.push("--overwrite");
+    let o = h.run(&again);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_A, &dest);
+}
+
 /// HEIR-3, a restore of several units: the run stops at the unit whose
 /// destination filled, and names the one command that continues it and
 /// restores the units after it, which it did not begin; that command, run once
@@ -2233,6 +2282,7 @@ fn an_awk_that_fails_on_the_table_path_guard_refuses_the_unit() {
             format!("awk could not check the paths of the file table of unit {UNIT_A}"),
             "status 2".to_string(),
             "awk: out of memory".to_string(),
+            "put another awk".to_string(),
             "Nothing of this unit was written".to_string(),
         ] {
             assert!(
