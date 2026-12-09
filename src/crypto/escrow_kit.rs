@@ -479,6 +479,7 @@ pub fn generate_with_program(
 /// proved to open a catalog ([`opens_a_catalog`] in production), and the age
 /// the kit carries with the pins it is held to (item 336; the tests' are
 /// small stand-ins with their own hashes).
+#[allow(clippy::too_many_arguments)]
 pub fn generate_with_programs(
     conn: &Connection,
     paths: &TapectlPaths,
@@ -4726,10 +4727,7 @@ mod tests {
             fs::write(f, b"x").unwrap();
             fs::set_permissions(f, fs::Permissions::from_mode(mode)).unwrap();
         }
-        assert_eq!(
-            not_executable(&[kept.clone(), lost.clone()]).unwrap(),
-            [lost.clone()]
-        );
+        assert_eq!(not_executable(&[kept, lost.clone()]).unwrap(), [lost]);
         assert!(not_executable(&[tmp.path().join("gone")]).is_err());
 
         // The positive control: a kit on this disk keeps every 0755.
