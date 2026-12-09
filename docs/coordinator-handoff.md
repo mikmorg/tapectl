@@ -22,7 +22,7 @@ This page is the entry. Everything it names holds the detail, and is not repeate
   - the real drive (`2026-11-24-2.0.0-real-drive.md`, and `2026-11-29-heir2-c2-load.md`);
   - the heir's script's speed (`2026-11-25-restore-sh-speed.md`, and
     `2026-11-29-split-check-home2.md` for its final check on home2).
-- **The design is ruled**: ADR-0012 items 235 to 338, gathered for the format in ADR-0014.
+- **The design is ruled**: ADR-0012 items 235 to 340, gathered for the format in ADR-0014.
 - **`v2.0.0` is tagged** on `07b0b240` (2026-11-30, ADR-0012 item 322). The production run
   waits for 2.1.0 (item 324), which carries RESTORE.sh's fixes and the review's (items 323 to
   327): **`v2.1.0` is tagged** on `6f0a9851` (2026-12-01, item 328), and each release carries
@@ -47,9 +47,12 @@ This page is the entry. Everything it names holds the detail, and is not repeate
   in the Ubuntu 26.04 container, as item 336 asks. A second recorded tape,
   `tests/fixtures/recorded-2.2.0`, sits beside 2.0.0's under the same rule. The CTO ruled
   the fence's pins inside item 336 (item 338): `pq` lands on `master` (PR #630) and is tagged
-  `v2.2.0`; `docs/handoff.md` is the operator's fresh start.
+  `v2.2.0`. The review of 2.2.0 (#631) put its fixes ahead of home2 (item 339): 2.3.0
+  carries them, its chain is green (`docs/runs/2026-12-09-2.3.0-chain-02474db5.md`), and
+  `r230` lands on `master` (PR #632) tagged `v2.3.0` (item 340); `docs/handoff.md` is the
+  operator's fresh start.
 - **What is left of Stage 7** is the operator's and the CTO's: the fresh start on the
-  production host with `v2.2.0`, and the drill (#548, #554, #559).
+  production host with `v2.3.0`, and the drill (#548, #554, #559).
 - **A review of the candidate** is `docs/audits/2026-11-26-pragmatic-design-and-defect-review.md`.
   The CTO ruled its nine decisions on 2026-11-26 (items 313 to 321). Item 313, RESTORE.sh's
   fixes, landed on 2026-11-29. The rest went into 2.1.0 (#613, items 323 and 324), and the

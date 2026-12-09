@@ -4868,3 +4868,29 @@ After the whole-project review of 2.2.0 (`docs/audits/2026-12-08-whole-project-r
      - **RV-6:** the review's other (b) findings go into 2.3.0 as ordinary fixes: HEIR-2's kit
        sheet and mode check, the UX lows, PQ-3, SIMPLIFY-1, PROOF-4 to PROOF-12 and ADR-0019's
        lock sentence. The (c) lows stay in the record.
+
+## Amendment, 2026-12-09: 2.3.0's chain, the merge and the tag
+
+340. **2.3.0's chain is green, and 2.3.0 is merged and tagged under item 339.** (2026-12-09.)
+     - **The chain.** It ran whole on `02474db5`, every leg green
+       (`docs/runs/2026-12-09-2.3.0-chain-02474db5.md`). That includes the Ubuntu 26.04
+       container as uid 1000 with the real age v1.3.2 for the heir suites, the gate's 85 legs,
+       and the upgrade from `v2.2.0`. One gate leg waited out its lock behind another
+       project's job and was run again, judged by name.
+     - **After the chain, two changes, each proven where it runs.**
+       - `d29e10e5`: `setup`'s old-age text named the secret key's prefix, which its tests
+         forbid. CI's main job, which has no age, found it. Proven with only age 1.2.1 on
+         PATH: red, then green.
+       - `d87b9e1e`: PROOF-10, which item 339's RV-6 put into 2.3.0 and no worker carried.
+         `check-docs.py` reads flags from the help's option lines only. Its self-test is red
+         on the old parser and green on the new; the docs show 0 findings.
+     - **The pins** that moved are the ones item 339 names: `FILE_1_LTO8`, `FILE_1_LTO6`,
+       `RECOVERY_TENANT`, `RECOVERY_OPERATOR` and `RESTORE_SH_SHA256` (twice), each in a
+       commit of its own. `CAP94` did not move. File 0, the seal, MANIFEST, the front index and
+       the tables are byte-identical to 2.2.0's.
+     - **The merge and the tag** are item 339's ("2.3.0 first", ratified with the whole chain,
+       the pull request, the merge and the tag). `r230` lands on `master` (PR #632) and is
+       tagged `v2.3.0`. The release workflow proves the static asset on a CPU without AVX
+       before it attaches it.
+     - **home2's fresh start** is the operator's, with `v2.3.0` (`docs/handoff.md`). The static
+       build goes into home2's kit only once it has opened a catalog on home2.
