@@ -4894,3 +4894,36 @@ After the whole-project review of 2.2.0 (`docs/audits/2026-12-08-whole-project-r
        before it attaches it.
      - **home2's fresh start** is the operator's, with `v2.3.0` (`docs/handoff.md`). The static
        build goes into home2's kit only once it has opened a catalog on home2.
+
+## Amendment, 2026-12-09 (night): the review of 2.3.0
+
+The whole-project review of 2.3.0 (`docs/audits/2026-12-09-whole-project-review-2.3.0.md`,
+#633) asked RX-1 to RX-7. The CTO answered each as recommended.
+
+341. **2.4.0 comes before home2's fresh start, and carries the review's fixes.** (2026-12-09.)
+     - **RX-1: one more release before home2, as 2.4.0.** It carries every finding of the
+       review's §3: OPS-1 (step 13 routes `volume init`'s other-layout refusal to `cartridge
+       erase`, as the handoff says), HEIR-9, HEIR-10, HEIR-11, PROOF-A, KIT-1 to KIT-3, OPS-2,
+       RV3-1, KEY-1, SETUP-1, OPS-3, RAW-1 and PROOF-B. The on-tape bytes change, so it is a minor
+       version (item 201). home2's fresh start (`docs/handoff.md`) waits for 2.4.0's tag, and
+       takes 2.4.0.
+     - **RX-2: File 1's key sentence is corrected** to name both of age's messages for a
+       miscopied key ("invalid character data part" and "invalid checksum"). `FILE_1_LTO8` and
+       `FILE_1_LTO6` move, each in a commit of its own, under item 268's authorization.
+     - **RX-3: RESTORE.sh names a full destination when the work directory is on it (HEIR-9)
+       and judges a FAT-like destination and the links it cannot hold (HEIR-10).**
+       `RESTORE_SH_SHA256` moves in a commit of its own; each fix has its failing test first,
+       one of them on a real small filesystem, and is proven in the `tapectl-u26` container as
+       uid 1000 and in CI. The recorded tapes are not re-recorded.
+     - **RX-5: amends item 339's RV-3.** `cartridge erase` writes nothing unless its contact
+       row and its recheck journal row were recorded, so the guard RV-3 built rests on rows
+       that exist. The guard also finds an erase of a cartridge whose row had no serial when
+       the erase began (RV3-1).
+     - **RX-4:** item 258(d) stands for now: `catalog rebuild --from-volume` keeps refusing a
+       File 0 that does not read. Reopened after the drill if the operator envelope's
+       `catalog.db` carries what a lenient rebuild needs.
+     - **RX-6:** the `encrypt` setting and `report`'s unused `Summary` are decided after the
+       drill.
+     - **RX-7:** the simplifications I-1 to I-3 (dead catalog structs and functions, one shared
+       test helper for the CLI suites, closing SIMPLIFY-3) go into 2.4.0; I-4 and I-5 after the
+       drill.
