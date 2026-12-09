@@ -5175,8 +5175,11 @@ mod tests {
                 }
             }
         }
+        // write.rs's recovery reads (read-slices, compact-read) share one
+        // call since S2 (ADR-0012 item 339): with verify's and restore's,
+        // three.
         assert!(
-            calls >= 4,
+            calls >= 3,
             "positive control: the scan found the restore and write.rs readers ({calls})"
         );
         assert!(
