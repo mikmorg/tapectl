@@ -8745,8 +8745,18 @@ fn compact_read_contacted(
 
     refuse_runs_that_do_not_join(conn, config, label, &live_slices)?;
 
-    let staging_dir = &config.staging.directory;
-    let compact_dir = std::path::Path::new(staging_dir).join(format!("compact-{label}"));
+    let staging_dir = Path::new(&config.staging.directory);
+    let compact_dir = staging_dir.join(format!("compact-{label}"));
+    fs::create_dir_all(staging_dir)?;
+    // SIMPLIFY-1 (ADR-0012 item 339): before the first slice is read, as
+    // `read-slices` checks (#474), so a full staging directory costs no tape
+    // time. `volume compact`'s step 1 is this same read.
+    check_recovery_read_space(
+        staging_dir,
+        &compact_dir,
+        &live_slices,
+        &format!("the live slices of \"{label}\""),
+    )?;
     fs::create_dir_all(&compact_dir)?;
 
     // Issue #474: as for `read-slices`, a read that does not finish takes
@@ -15570,6 +15580,59 @@ mod tests {
             site(Operation::VolumeReadSlices),
         )
         .unwrap();
+    }
+
+    /// SIMPLIFY-1 (ADR-0012 item 339, RV-6): `volume compact-read`, and
+    /// `volume compact`'s step 1 through the same function, check the
+    /// staging directory before the first slice is read, with the check
+    /// `read-slices` makes (#474): a refusal naming both figures, the tape
+    /// not read and nothing staged.
+    #[test]
+    fn compact_read_refuses_before_reading_when_staging_cannot_hold_the_slices() {
+        let conn = crate::db::open_memory().unwrap();
+        let data = b"a live slice staging has no room for. ".repeat(10);
+        let slice_id =
+            seed_one_slice_fixture(&conn, "CRFULL", "cr-full", 4, &data, "completed", "current");
+        conn.execute("UPDATE stage_sets SET status = 'cleaned'", [])
+            .unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = staging_config(tmp.path());
+        let mut store = mem_store_with_slice_at(4, &data);
+        let _free = staging::FreeSpaceOverride::set(data.len() as u64 - 1);
+
+        let err = compact_read(
+            &conn,
+            &config,
+            "CRFULL",
+            &mut store,
+            site(Operation::VolumeCompactRead),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            err.contains("refusing to read the live slices of \"CRFULL\" into staging"),
+            "{err}"
+        );
+        assert!(err.contains("free") && err.contains("need"), "{err}");
+        assert_eq!(slice_staging_path(&conn, slice_id), None);
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "no directory was made for a read that never started"
+        );
+        // Room for exactly the bytes: reads.
+        drop(_free);
+        let _free = staging::FreeSpaceOverride::set(data.len() as u64);
+        let report = compact_read(
+            &conn,
+            &config,
+            "CRFULL",
+            &mut store,
+            site(Operation::VolumeCompactRead),
+        )
+        .unwrap();
+        assert_eq!(report.slices_read, 1);
     }
 
     /// Issue #474 item 3: a `read-slices` that fails partway leaves nothing
