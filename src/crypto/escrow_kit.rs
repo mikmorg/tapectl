@@ -5283,7 +5283,15 @@ mod tests {
         let out = tmp.path().join("kit");
         let st = elf_stand_in(false, X86_64);
         let program = fake_program();
-        let first = kit_of(&conn, &tmp, &out, program.path(), Some(st.path()), &opens_ok).unwrap();
+        let first = kit_of(
+            &conn,
+            &tmp,
+            &out,
+            program.path(),
+            Some(st.path()),
+            &opens_ok,
+        )
+        .unwrap();
         let before = first.static_copy.expect("a static copy");
 
         let checked = std::cell::RefCell::new(Vec::new());
@@ -5340,8 +5348,15 @@ mod tests {
         let st = elf_stand_in(false, X86_64);
         let given = out.join("tapectl-static");
         let bytes = place(st.path(), &given);
-        let report = kit_of(&conn, &tmp, &out, fake_program().path(), Some(&given), &opens_ok)
-            .expect("kit generation");
+        let report = kit_of(
+            &conn,
+            &tmp,
+            &out,
+            fake_program().path(),
+            Some(&given),
+            &opens_ok,
+        )
+        .expect("kit generation");
         assert_eq!(fs::read(&given).unwrap(), bytes, "the input survives");
         let copy = report.static_copy.as_ref().expect("copied in");
         assert_eq!(copy.path, out.join(static_asset_name()));
@@ -5361,8 +5376,15 @@ mod tests {
         let st = elf_stand_in(false, X86_64);
         let given = out.join(static_asset_name());
         let bytes = place(st.path(), &given);
-        let report = kit_of(&conn, &tmp, &out, fake_program().path(), Some(&given), &opens_ok)
-            .expect("kit generation");
+        let report = kit_of(
+            &conn,
+            &tmp,
+            &out,
+            fake_program().path(),
+            Some(&given),
+            &opens_ok,
+        )
+        .expect("kit generation");
         assert_eq!(fs::read(&given).unwrap(), bytes, "not truncated");
         let copy = report.static_copy.as_ref().expect("named");
         assert_eq!(copy.path, given);
@@ -5382,8 +5404,8 @@ mod tests {
         let out = tmp.path().join("kit");
         let program = out.join(program_file_name());
         let bytes = place(fake_program().path(), &program);
-        let report = generate_with_program(&conn, &home_in(&tmp), &out, &program)
-            .expect("kit generation");
+        let report =
+            generate_with_program(&conn, &home_in(&tmp), &out, &program).expect("kit generation");
         assert_eq!(fs::read(&program).unwrap(), bytes, "not truncated");
         assert_eq!(report.tapectl_copy, program);
         assert_eq!(report.tapectl_bytes, bytes.len() as u64);
@@ -5402,10 +5424,13 @@ mod tests {
         let out = tmp.path().join("kit");
         let program = out.join(static_asset_name());
         let bytes = place(elf_stand_in(false, X86_64).path(), &program);
-        let report =
-            kit_of(&conn, &tmp, &out, &program, None, &opens_ok).expect("kit generation");
+        let report = kit_of(&conn, &tmp, &out, &program, None, &opens_ok).expect("kit generation");
         assert!(report.program_is_static);
-        assert_eq!(fs::read(&program).unwrap(), bytes, "the running program survives");
+        assert_eq!(
+            fs::read(&program).unwrap(),
+            bytes,
+            "the running program survives"
+        );
         assert_eq!(fs::read(&report.tapectl_copy).unwrap(), bytes);
         assert!(report.programs_removed.is_empty(), "{report:?}");
         assert!(report.static_dropped.is_none(), "{report:?}");
@@ -5422,10 +5447,20 @@ mod tests {
         let out = tmp.path().join("kit");
         let given = out.join(program_file_name());
         let bytes = place(elf_stand_in(false, X86_64).path(), &given);
-        let msg = kit_of(&conn, &tmp, &out, fake_program().path(), Some(&given), &opens_ok)
-            .expect_err("refused")
-            .to_string();
-        assert!(msg.contains(&static_asset_name()), "names the right name: {msg}");
+        let msg = kit_of(
+            &conn,
+            &tmp,
+            &out,
+            fake_program().path(),
+            Some(&given),
+            &opens_ok,
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(
+            msg.contains(&static_asset_name()),
+            "names the right name: {msg}"
+        );
         assert_eq!(fs::read(&given).unwrap(), bytes);
         assert_eq!(files_in(&out), [program_file_name()], "nothing written");
     }
@@ -5475,16 +5510,19 @@ mod tests {
         let conn = conn_with_escrow();
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("kit");
-        let first = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
-            .unwrap();
+        let first =
+            generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path()).unwrap();
         assert_eq!(first.folder_mode_was, None, "a new folder");
         fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
-        let again = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
-            .unwrap();
+        let again =
+            generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path()).unwrap();
         assert_eq!(again.folder_mode_was, Some(0o755));
-        assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o700);
-        let third = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
-            .unwrap();
+        assert_eq!(
+            fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let third =
+            generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path()).unwrap();
         assert_eq!(third.folder_mode_was, None, "already 0700");
     }
 
