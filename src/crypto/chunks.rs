@@ -357,15 +357,6 @@ impl<R: Read> ChunkReader<R> {
     pub fn index(&self) -> u64 {
         self.index
     }
-
-    /// The plaintext length of the chunks from `index` on — what a source
-    /// that failed outright leaves unread.
-    pub fn plain_len_from(&self, index: u64) -> u64 {
-        if index >= self.chunks {
-            return 0;
-        }
-        self.plain_len() - index * CHUNK as u64
-    }
 }
 
 #[cfg(test)]

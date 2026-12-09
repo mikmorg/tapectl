@@ -77,19 +77,6 @@ impl FileKind {
     pub fn is_dir(self) -> bool {
         self == FileKind::Dir
     }
-
-    /// What an on-tape `catalog.db` of generation 1 or 2 records
-    /// (`is_directory` only) can say: a directory or not. Not-a-directory is
-    /// read as `Regular` (#381): those generations carry no other type.
-    /// Generation 3 (1.1.0, ADR-0012 2026-10-12 item 48) records the kind
-    /// itself (`volume-format-v3.md` §1.4).
-    pub fn from_is_directory(is_directory: bool) -> Self {
-        if is_directory {
-            FileKind::Dir
-        } else {
-            FileKind::Regular
-        }
-    }
 }
 
 impl ToSql for FileKind {

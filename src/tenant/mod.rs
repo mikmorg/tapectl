@@ -222,13 +222,6 @@ pub fn require_tenant(conn: &Connection, name: &str) -> Result<crate::db::models
         .ok_or_else(|| TapectlError::TenantNotFound(name.to_string()))
 }
 
-/// Get tenant info by id, returning an error if not found.
-#[allow(dead_code)]
-pub fn require_tenant_by_id(conn: &Connection, id: i64) -> Result<crate::db::models::Tenant> {
-    queries::get_tenant_by_id(conn, id)?
-        .ok_or_else(|| TapectlError::TenantNotFound(format!("id={id}")))
-}
-
 /// Delete a tenant (soft delete — marks as 'deleted').
 /// Fails while the tenant has any unit `audit` judges (active, tape-only or
 /// missing: LC-3, #613), whose data its keys may still open.

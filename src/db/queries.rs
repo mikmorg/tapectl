@@ -713,17 +713,6 @@ pub fn get_tags_for_unit(conn: &Connection, unit_id: i64) -> Result<Vec<String>>
     Ok(tags)
 }
 
-// ── Unit count for tenant (used by tenant delete guard) ──
-
-pub fn count_active_units_for_tenant(conn: &Connection, tenant_id: i64) -> Result<i64> {
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM units WHERE tenant_id = ?1 AND status = 'active'",
-        params![tenant_id],
-        |row| row.get(0),
-    )?;
-    Ok(count)
-}
-
 /// The tenant's units whose data may still exist anywhere: every status
 /// `audit` judges ([`crate::cli::audit::ACTIVE_TAPE_ONLY_MISSING`]), a
 /// tape-only or a missing unit as much as an active one, since tape copies
@@ -1056,18 +1045,6 @@ mod tests {
         remove_tag_from_unit(&conn, uid, "media").unwrap();
         let tags = get_tags_for_unit(&conn, uid).unwrap();
         assert_eq!(tags, vec!["photos".to_string()]);
-    }
-
-    #[test]
-    fn count_active_units_for_tenant_counts_only_active() {
-        let conn = fresh_conn();
-        let tid = insert_tenant(&conn, "op", None, true).unwrap();
-        insert_unit(&conn, "u1", "u1", tid, None, "/a", "mtime_size", true).unwrap();
-        insert_unit(&conn, "u2", "u2", tid, None, "/b", "mtime_size", true).unwrap();
-        // Mark one missing (any status but 'active')
-        conn.execute("UPDATE units SET status='missing' WHERE name='u2'", [])
-            .unwrap();
-        assert_eq!(count_active_units_for_tenant(&conn, tid).unwrap(), 1);
     }
 
     /// LC-3 (#613): every unit `audit` judges counts against `tenant

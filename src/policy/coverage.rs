@@ -2707,37 +2707,6 @@ pub fn sole_slices(conn: &Connection, volume_id: i64) -> crate::error::Result<Ve
     Ok(rows)
 }
 
-/// A SQL boolean expression: every slice of stage set `stage_set_expr` is
-/// held, in a write that was FULLY READ BACK, by an [`eligible`] volume: a
-/// `completed` write with `write_verified = 1` holds all of them, a `range`
-/// write with `write_verified = 1` the slices it has `written` (ADR-0012
-/// items 121, 127 and 288). `write_verified` is set only by an Integrity
-/// confirm or a passing full `volume verify` (ADR-0012 2026-10-06 item 24).
-/// It is the fact that lifts a pending rewrite's hold on a staged set: item
-/// 106 releases the staged slices only after the new volume has passed a
-/// full readback, and asking for the fact rather than the command that
-/// produced it makes the release independent of which command ran the
-/// readback. Slice by slice, because the early warning may end the
-/// destination inside a set (item 288): the rest of its slices are then
-/// held until an ordinary write with a full readback has taken them.
-///
-/// Embeds `writes`/`volumes`/`stage_slices` under the aliases `hw`/`hv`/`hs`
-/// and `write_positions` as `hp`; `stage_set_expr` is the caller's own
-/// column or placeholder.
-pub fn fully_read_back_copy(stage_set_expr: &str) -> String {
-    format!(
-        "(EXISTS (SELECT 1 FROM writes hw JOIN volumes hv ON hv.id = hw.volume_id
-                  WHERE hw.stage_set_id = {stage_set_expr} AND hw.status = 'completed'
-                    AND hw.write_verified = 1 AND {eligible})
-          OR (EXISTS (SELECT 1 FROM stage_slices hs WHERE hs.stage_set_id = {stage_set_expr})
-              AND NOT EXISTS (
-                  SELECT 1 FROM stage_slices hs WHERE hs.stage_set_id = {stage_set_expr}
-                    AND NOT {holder})))",
-        eligible = eligible("hv"),
-        holder = slice_read_back_holder("hs")
-    )
-}
-
 /// A SQL boolean expression: every slice of stage set `stage_set_expr` that
 /// is STILL STAGED (`released_at IS NULL`) is held, in a write that was fully
 /// read back, by an [`eligible`] volume ([`slice_read_back_holder`]).
