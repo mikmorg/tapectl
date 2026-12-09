@@ -513,6 +513,58 @@ pub struct HomeScreen {
     /// The newest `db backup` the catalog recorded: (UTC time, file, check
     /// `ok`/`failed`, whole days old). ADR-0012 item 250.
     pub last_backup: Option<(String, String, String, i64)>,
+    /// The first thing `setup` makes that this home lacks, when it lacks
+    /// one (UX-5, ADR-0012 item 339): its command comes before the ladder.
+    pub setup_gap: Option<SetupGap>,
+}
+
+/// What a home lacks before the write ladder can mean anything (UX-5): the
+/// rungs in `setup`'s order, the first one missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupGap {
+    /// No operator tenant: nothing of `setup` has run.
+    NoOperator,
+    /// An operator, but no escrow identity: setup stopped at its keys.
+    NoEscrow,
+    /// No `[[backends.lto]]` drive in the config.
+    NoDrive,
+    /// No location for a copy to be moved to.
+    NoLocation,
+    /// No unit of any status, and no collection with a folder to register.
+    NoUnit,
+}
+
+impl SetupGap {
+    /// The key `status --json` names it by (`setup_gap`).
+    pub fn key(self) -> &'static str {
+        match self {
+            SetupGap::NoOperator => "no_operator",
+            SetupGap::NoEscrow => "no_escrow",
+            SetupGap::NoDrive => "no_drive",
+            SetupGap::NoLocation => "no_location",
+            SetupGap::NoUnit => "no_unit",
+        }
+    }
+
+    /// The command that fills it.
+    pub fn command(self) -> &'static str {
+        match self {
+            SetupGap::NoOperator => "tapectl setup",
+            SetupGap::NoEscrow => {
+                "tapectl key generate --escrow  (or adopt one you hold: tapectl key import \
+                 --escrow FILE.pub; `tapectl setup` asks which)"
+            }
+            SetupGap::NoDrive => {
+                "tapectl drive add --name <NAME> --device-tape /dev/tape/by-id/<DRIVE>-nst  \
+                 (or tapectl setup)"
+            }
+            SetupGap::NoLocation => "tapectl location add <LOCATION>",
+            SetupGap::NoUnit => {
+                "tapectl collection add <NAME> <ROOT> --tenant <TENANT>  (or one folder: \
+                 tapectl unit init <PATH> --tenant <TENANT>)"
+            }
+        }
+    }
 }
 
 impl HomeScreen {
@@ -522,10 +574,14 @@ impl HomeScreen {
         self.never_archived.len() + self.dirty.len() + self.unstaged.len()
     }
 
-    /// At most three next commands, in OQ9's order: an interrupted session,
-    /// pending units, staged or under-copied units, volumes due a verify.
+    /// At most three next commands: first what setup has not made (UX-5),
+    /// then OQ9's order: an interrupted session, pending units, staged or
+    /// under-copied units, volumes due a verify.
     pub fn next_commands(&self) -> Vec<String> {
         let mut next = Vec::new();
+        if let Some(gap) = self.setup_gap {
+            next.push(gap.command().to_string());
+        }
         if let Some((first, rest)) = self.interrupted.split_first() {
             let more = if rest.is_empty() {
                 String::new()
@@ -543,7 +599,7 @@ impl HomeScreen {
             next.push(match self.pending_collections.first() {
                 Some((_, collection)) => {
                     format!(
-                        "tapectl collection run {collection} --label <NEW-LABEL> --init --full-confirm --move-to <a short location>"
+                        "tapectl collection run {collection} --label <NEW-LABEL> --init --full-confirm --move-to <LOCATION>"
                     )
                 }
                 // One pending unit is named; several are one flag (item 225).
@@ -568,7 +624,7 @@ impl HomeScreen {
         }
         if !self.staged.is_empty() {
             next.push(
-                "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <a short location>"
+                "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <LOCATION>"
                     .to_string(),
             );
         } else if let (false, Some(remedy)) =
@@ -666,7 +722,34 @@ pub fn gather(conn: &Connection, config: &Config) -> Result<HomeScreen> {
     screen.due_verify = due_verify(conn, config.defaults.verify_interval_days)?;
     screen.interrupted = interrupted_write_targets(conn)?;
     screen.last_backup = crate::db::events::last_backup(conn)?;
+    screen.setup_gap = setup_gap(conn, config, &screen)?;
     Ok(screen)
+}
+
+/// The first rung of `setup` this home lacks (UX-5): an operator, the
+/// escrow identity, a drive, a location, a unit (or a collection folder for
+/// `collection sync` to register).
+fn setup_gap(conn: &Connection, config: &Config, screen: &HomeScreen) -> Result<Option<SetupGap>> {
+    if crate::db::queries::get_operator_tenant(conn)?.is_none() {
+        return Ok(Some(SetupGap::NoOperator));
+    }
+    if !crate::db::queries::escrow_key_exists(conn)? {
+        return Ok(Some(SetupGap::NoEscrow));
+    }
+    if config.backends.lto.is_empty() {
+        return Ok(Some(SetupGap::NoDrive));
+    }
+    let locations: i64 = conn.query_row("SELECT COUNT(*) FROM locations", [], |r| r.get(0))?;
+    if locations == 0 {
+        return Ok(Some(SetupGap::NoLocation));
+    }
+    // Any unit at all, of any status: a home whose units are all tape-only
+    // has units, and its ladder says what they need.
+    let units: i64 = conn.query_row("SELECT COUNT(*) FROM units", [], |r| r.get(0))?;
+    if units == 0 && screen.unsynced.is_empty() {
+        return Ok(Some(SetupGap::NoUnit));
+    }
+    Ok(None)
 }
 
 /// The configured collection each of `pending` lies under (by path, as
@@ -928,6 +1011,7 @@ pub fn overview_json(
         "interrupted": null,
         "next": null,
         "last_backup": null,
+        "setup_gap": null,
     });
     match overview {
         Overview::Read(s) => {
@@ -965,6 +1049,7 @@ pub fn overview_json(
                 None => serde_json::Value::Null,
             };
             doc["next"] = serde_json::json!(s.next_commands());
+            doc["setup_gap"] = serde_json::json!(s.setup_gap.map(SetupGap::key));
         }
         Overview::NeedsServiceUser => doc["note"] = serde_json::json!(NEEDS_SERVICE_USER),
         // The JSON error every command prints under `--json` (ADR-0012 item
@@ -1414,6 +1499,49 @@ mod tests {
             self.conn.last_insert_rowid()
         }
 
+        /// What `setup` makes, rung by rung up to `upto` (UX-5): an
+        /// operator, the escrow identity, a drive in `config`, a location.
+        fn set_up_to(&self, config: &mut Config, upto: usize) {
+            if upto >= 1 {
+                self.conn
+                    .execute(
+                        "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
+                        [],
+                    )
+                    .unwrap();
+            }
+            if upto >= 2 {
+                let op = self.conn.last_insert_rowid();
+                self.conn
+                    .execute(
+                        "INSERT INTO encryption_keys (tenant_id, alias, fingerprint, public_key, is_escrow)
+                         VALUES (?1, 'escrow', 'fp-escrow', 'age1pq1escrow', 1)",
+                        params![op],
+                    )
+                    .unwrap();
+            }
+            if upto >= 3 {
+                config.backends.lto.push(
+                    toml::from_str(
+                        "name = 'lto0'\ndevice_tape = '/dev/nst0'\ngeneration = 'LTO-6'",
+                    )
+                    .unwrap(),
+                );
+            }
+            if upto >= 4 {
+                self.conn
+                    .execute("INSERT INTO locations (name) VALUES ('shelf')", [])
+                    .unwrap();
+            }
+        }
+
+        /// Every rung of `setup` made; the config with its drive.
+        fn set_up(&self) -> Config {
+            let mut config = Config::default();
+            self.set_up_to(&mut config, 4);
+            config
+        }
+
         /// A write of `set` to `volume` in `status`.
         fn write(&self, set: i64, volume: i64, status: &str) {
             self.conn
@@ -1470,7 +1598,7 @@ mod tests {
         let open = c.volume("L-INT", "initialized");
         c.write(set, open, "interrupted");
 
-        let screen = gather(&c.conn, &Config::default()).unwrap();
+        let screen = gather(&c.conn, &c.set_up()).unwrap();
         assert_eq!(screen.active, 3);
         assert_eq!(screen.never_archived, ["fresh"]);
         assert!(screen.dirty.is_empty(), "{screen:?}");
@@ -1498,7 +1626,7 @@ mod tests {
             [
                 "tapectl volume resume L-INT",
                 "tapectl snapshot create fresh",
-                "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <a short location>",
+                "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <LOCATION>",
             ],
             "OQ9's order, at most three"
         );
@@ -1561,7 +1689,7 @@ mod tests {
                 s.never_archived = vec!["movies/x".into()];
                 s.pending_collections = vec![("movies/x".into(), "movies".into())];
             }),
-            ["tapectl collection run movies --label <NEW-LABEL> --init --full-confirm --move-to <a short location>"]
+            ["tapectl collection run movies --label <NEW-LABEL> --init --full-confirm --move-to <LOCATION>"]
         );
         // Several interrupted sessions: the first, and the others named.
         assert_eq!(
@@ -1663,7 +1791,7 @@ mod tests {
         std::fs::write(c.dir.path().join("moved-on").join("f.txt"), "a longer edit").unwrap();
         crate::staging::snapshot_create(&c.conn, "moved-on", &config).unwrap();
 
-        let screen = gather(&c.conn, &config).unwrap();
+        let screen = gather(&c.conn, &c.set_up()).unwrap();
         assert_eq!(screen.unstaged, ["moved-on"], "{screen:?}");
         assert_eq!(screen.pending(), 1);
         assert_eq!(screen.next_commands()[0], "tapectl stage create moved-on");
@@ -1698,7 +1826,7 @@ mod tests {
         // Its only copy is on a volume that is no longer in service.
         let lost = c.volume("L-LOST", "retired");
         c.write(set, lost, "completed");
-        let screen = gather(&c.conn, &Config::default()).unwrap();
+        let screen = gather(&c.conn, &c.set_up()).unwrap();
         assert_eq!(screen.under_copied, ["gone"], "{screen:?}");
         let remedy = screen.under_copied_remedy.clone().expect("a remedy");
         assert!(
@@ -1715,7 +1843,7 @@ mod tests {
         let c = Catalog::new();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("fresh-folder")).unwrap();
-        let mut config = Config::default();
+        let mut config = c.set_up();
         config.collections.push(crate::config::CollectionConfig {
             name: "keepsake".into(),
             root: root.path().to_string_lossy().to_string(),
@@ -1732,5 +1860,85 @@ mod tests {
         assert_eq!(screen.next_commands(), ["tapectl collection sync keepsake"]);
         let text = render_overview(&Overview::Read(Box::new(screen)));
         assert!(text.contains("1 folder under collections"), "{text}");
+    }
+
+    /// UX-5 (ADR-0012 item 339): before the ladder, `status` names the first
+    /// rung of `setup` the home lacks, in setup's order: an operator, the
+    /// escrow identity, a drive, a location, a unit. A home with all of them
+    /// and nothing to do says so; `--json` names the gap beside `next`.
+    #[test]
+    fn the_next_command_first_finishes_setup_rung_by_rung() {
+        let rungs = [
+            (SetupGap::NoOperator, "tapectl setup"),
+            (SetupGap::NoEscrow, "tapectl key generate --escrow"),
+            (SetupGap::NoDrive, "tapectl drive add --name <NAME>"),
+            (SetupGap::NoLocation, "tapectl location add <LOCATION>"),
+            (SetupGap::NoUnit, "tapectl collection add <NAME> <ROOT>"),
+        ];
+        for (made, (gap, command)) in rungs.iter().enumerate() {
+            let c = Catalog::new();
+            let mut config = Config::default();
+            c.set_up_to(&mut config, made);
+            let screen = gather(&c.conn, &config).unwrap();
+            assert_eq!(screen.setup_gap, Some(*gap), "{made} rungs made");
+            let next = screen.next_commands();
+            assert!(next[0].starts_with(command), "{gap:?}: {next:?}");
+            let text = render_overview(&Overview::Read(Box::new(screen.clone())));
+            assert!(!text.contains("nothing to do"), "{gap:?}: {text}");
+            let startup = startup_at(c.dir.path());
+            let json = overview_json(&startup, &[], &Overview::Read(Box::new(screen)));
+            assert_eq!(json["setup_gap"], gap.key(), "{json}");
+            assert_eq!(json["next"][0], next[0].as_str(), "{json}");
+        }
+        assert!(SetupGap::NoUnit.command().contains("tapectl unit init <PATH>"));
+        assert!(SetupGap::NoEscrow.command().contains("tapectl key import --escrow"));
+
+        // Every rung made and a unit: the ladder alone.
+        let c = Catalog::new();
+        let config = c.set_up();
+        c.unit("u", false);
+        let screen = gather(&c.conn, &config).unwrap();
+        assert_eq!(screen.setup_gap, None, "{screen:?}");
+        let startup = startup_at(c.dir.path());
+        let json = overview_json(&startup, &[], &Overview::Read(Box::new(screen.clone())));
+        assert!(json["setup_gap"].is_null(), "{json}");
+        let next = screen.next_commands();
+        assert!(!next.is_empty(), "{screen:?}");
+        for (_, command) in rungs {
+            assert!(!next.iter().any(|n| n.starts_with(command)), "{next:?}");
+        }
+
+        // A unit that is tape-only is a unit: no `collection add` for it.
+        let c = Catalog::new();
+        let config = c.set_up();
+        let gone = c.unit("gone", false);
+        c.conn
+            .execute(
+                "UPDATE units SET status = 'tape_only' WHERE id = ?1",
+                params![gone],
+            )
+            .unwrap();
+        let screen = gather(&c.conn, &config).unwrap();
+        assert_eq!(screen.setup_gap, None, "{screen:?}");
+    }
+
+    /// UX-5: a home that lacks a location but holds a staged unit names
+    /// `location add` first, then the write, whose placeholder is
+    /// `<LOCATION>`.
+    #[test]
+    fn a_missing_location_comes_before_the_write_it_would_move_to() {
+        let c = Catalog::new();
+        let mut config = Config::default();
+        c.set_up_to(&mut config, 3);
+        let held = c.unit("held", false);
+        c.staged(c.snapshot(held));
+        let screen = gather(&c.conn, &config).unwrap();
+        assert_eq!(
+            screen.next_commands(),
+            [
+                "tapectl location add <LOCATION>",
+                "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <LOCATION>",
+            ]
+        );
     }
 }

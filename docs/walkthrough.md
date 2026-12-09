@@ -291,7 +291,7 @@ units: 4 active
   under-copied   0, below their copy floor
 volumes due a verify: none
 next:
-  tapectl collection run photos --label <NEW-LABEL> --init --full-confirm --move-to <a short location>
+  tapectl collection run photos --label <NEW-LABEL> --init --full-confirm --move-to <LOCATION>
 ```
 
 `collection run` would snapshot, stage and write the collection's pending units in
@@ -590,7 +590,7 @@ units: 4 active
   under-copied   4, below their copy floor
 volumes due a verify: none
 next:
-  tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <a short location>
+  tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <LOCATION>
 ```
 
 The violations go once the second copy is written, and so does the staging: that write

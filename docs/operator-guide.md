@@ -354,7 +354,7 @@ units: 4 active
   under-copied   4, below their copy floor
 volumes due a verify: none
 next:
-  tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <a short location>
+  tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <LOCATION>
 ```
 
 From the top:
