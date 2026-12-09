@@ -90,3 +90,51 @@ fn the_recorded_tapes_own_restore_sh_restores_every_unit() {
 fn the_trees_restore_sh_restores_every_unit_of_the_recorded_tape() {
     recorded::the_trees_restore_sh_restores_every_unit_of_the_recorded_tape(&TAPE);
 }
+
+/// The tree's RESTORE.sh on the recorded 2.0.0 tape, which requires nothing, with its X25519
+/// keys and an `age` that says 1.2.1: no age check runs and the unit is restored, with no word
+/// about age (a tape tapectl 2.0 or 2.1 wrote reads with any age that reads its keys). The
+/// post-quantum key check (HEIR-1, ADR-0012 item 339) does not fire on an X25519 key.
+#[test]
+fn the_trees_restore_sh_reads_the_recorded_tape_with_an_age_saying_1_2_1() {
+    let files = recorded::tape_files(&TAPE);
+    let want = recorded::expected(&TAPE);
+    let u = &want.unit[0];
+    let keys = recorded::recorded_keys(&TAPE);
+    let key_refs: Vec<(&'static str, &std::path::Path)> =
+        keys.iter().map(|(n, p)| (*n, p.as_path())).collect();
+    let h = heir::Heir::recorded(
+        &files,
+        tapectl::volume::heir::RESTORE_SH.as_bytes(),
+        &want.tape.label,
+        &key_refs,
+    );
+    let real = heir::heir_age_binary();
+    h.put_tool(
+        "age",
+        &format!(
+            "#!/bin/bash\nif [ \"${{1:-}}\" = --version ]; then echo 1.2.1; exit 0; fi\nexec {} \"$@\"\n",
+            real.display()
+        ),
+    );
+    let key = h.keys[recorded::key_name_of(&TAPE, &u.tenant)]
+        .to_string_lossy()
+        .into_owned();
+    let dest = h.dest("out");
+    let out = h.run(&[
+        "--restore",
+        "--key",
+        &key,
+        "--to",
+        dest.to_str().unwrap(),
+        "--unit",
+        &u.name,
+    ]);
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert!(
+        !out.stderr.contains("post-quantum") && !out.stderr.contains("age 1.3"),
+        "{}",
+        out.stderr
+    );
+    recorded::assert_unit_restored(&TAPE, u, &dest, "the tree's RESTORE.sh, age saying 1.2.1");
+}

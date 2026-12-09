@@ -14,6 +14,16 @@
 //! post-quantum (`AGE-SECRET-KEY-PQ-1…`, mlkem768x25519) and X25519
 //! (`AGE-SECRET-KEY-1…`), each line by its prefix (ADR-0012 item 336).
 //!
+//! A key file it cannot read is refused as Go `age` 1.3.2 refuses one, in the
+//! same frame, before any input is read: `reading "F": failed to read "F":
+//! error at line N: unknown identity type` for a line that is neither prefix
+//! (in capitals), `apparent recipient found in identities file` for a public
+//! key (`age1…`), `no identities found` for a file with no key line, and
+//! `malformed secret key: …` (the crate's own words after it, where Go says
+//! `invalid checksum` or `mixed case`) for a key line whose data does not
+//! parse. Like Go `age`, it skips empty lines and `#` comments, takes a line
+//! ending in CR as the line before it, and trims nothing else.
+//!
 //! `heir_age --version` prints `v1.3.2`, as Go `age` 1.3.2 does: RESTORE.sh
 //! asks it before it reads a tape that requires `mlkem768x25519`, and refuses
 //! an age older than 1.3. A test that wants another answer puts a wrapper in
@@ -22,7 +32,7 @@
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
-use tapectl::crypto::identity::{AnyIdentity, PQ_IDENTITY_PREFIX};
+use tapectl::crypto::identity::{AnyIdentity, PQ_IDENTITY_PREFIX, X25519_IDENTITY_PREFIX};
 
 fn main() -> ExitCode {
     let mut identity_files: Vec<String> = Vec::new();
@@ -51,26 +61,40 @@ fn main() -> ExitCode {
     }
     let mut identities: Vec<AnyIdentity> = Vec::new();
     for file in &identity_files {
+        // Go age's own frame for a key file it cannot read (%q of the name).
+        let frame = format!("reading {file:?}: failed to read {file:?}");
         let text = match std::fs::read_to_string(file) {
             Ok(t) => t,
-            Err(e) => return fail(&format!("failed to read identity file {file}: {e}")),
+            Err(e) => return fail(&format!("{frame}: {e}")),
         };
-        for line in text.lines() {
-            let line = line.trim();
+        let before = identities.len();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            // A post-quantum line by its prefix; every other line is parsed
-            // as X25519, as it always was, so its refusal keeps age's words.
-            let parsed: Result<AnyIdentity, &str> = if line.starts_with(PQ_IDENTITY_PREFIX) {
-                line.parse::<age::pq::Identity>().map(Into::into)
+            let at = format!("{frame}: error at line {}", n + 1);
+            // Each line by its prefix, as Go age 1.3 reads it.
+            let parsed: Result<AnyIdentity, String> = if line.starts_with(PQ_IDENTITY_PREFIX) {
+                line.parse::<age::pq::Identity>()
+                    .map(Into::into)
+                    .map_err(|e| format!("malformed secret key: {e}"))
+            } else if line.starts_with(X25519_IDENTITY_PREFIX) {
+                line.parse::<age::x25519::Identity>()
+                    .map(Into::into)
+                    .map_err(|e| format!("malformed secret key: {e}"))
+            } else if line.starts_with("age1") {
+                Err("apparent recipient found in identities file".to_string())
             } else {
-                line.parse::<age::x25519::Identity>().map(Into::into)
+                Err("unknown identity type".to_string())
             };
             match parsed {
                 Ok(i) => identities.push(i),
-                Err(e) => return fail(&format!("bad identity in {file}: {e}")),
+                Err(e) => return fail(&format!("{at}: {e}")),
             }
+        }
+        if identities.len() == before {
+            return fail(&format!("{frame}: no identities found"));
         }
     }
     let reader: Box<dyn Read> = match input.as_deref() {

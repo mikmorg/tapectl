@@ -16,6 +16,8 @@ Tenant name (required unless \-\-escrow)
 .TP
 \fB\-\-alias\fR \fI<ALIAS>\fR
 Key alias (required unless \-\-escrow or \-\-reactivate)
+
+Stored as `<tenant>\-<alias>`: `\-\-tenant family \-\-alias alice` is the key `family\-alice`.
 .TP
 \fB\-\-key\-type\fR \fI<KEY_TYPE>\fR [default: primary]
 Key type (not with \-\-escrow or \-\-reactivate)
@@ -36,7 +38,7 @@ When the catalog already has it for this tenant, deactivated (as `key rotate` le
 Print help (see a summary with \*(Aq\-h\*(Aq)
 .TP
 <\fIPATH\fR>
-Path to the public key file (with \-\-escrow, or an age1… key)
+Path to the public key file (with \-\-escrow, or an age1pq1… key)
 .SH "GLOBAL OPTIONS"
 .TP
 \fB\-\-json\fR

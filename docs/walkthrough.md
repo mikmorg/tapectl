@@ -88,13 +88,22 @@ tapectl init --operator alice
   least two independent physical locations. Verify the transcription
   character-by-character before doing anything else.
 
-  SECRET -- transcribe this line:
+  SECRET -- transcribe it, one character a cell, as the Heir Kit's box has it:
 
-    AGE-SECRET-KEY-PQ-1…(redacted)
+    AGE-SECRET-KEY-PQ-1 X X X X X X X X X X X X X X X X X X X X
+                        X X X X X X X X X X X X X X X X X X X X
+                        X X X X X X X X X X X X X X X X X X
 
-  Public key (already saved to disk and the database -- safe to keep there):
+  FINGERPRINT of its public key (the Heir Kit prints the same):
 
-    age1pq1tr9fyrxtcst048g5zkhe…(1,959 characters, on one line)
+    <64 hexadecimal digits>
+
+  Check the paper copy: type it, without the spaces, on one line of a file
+  escrow.key in a folder of your own, then run (age 1.3 or later)
+
+    age-keygen -y escrow.key | sha256sum
+
+  It must print this FINGERPRINT. Then delete escrow.key.
 
 ================================================================================
 
@@ -103,7 +112,8 @@ tapectl initialized at ~/.tapectl
   database: ~/.tapectl/tapectl.db
   config:   ~/.tapectl/config.toml
   escrow:   age1pq1tr9fyrxtcst048g5zkhe…(the whole key)
-            (the SECRET was printed above — transcribe it now onto paper; ADR-0005)
+            FINGERPRINT <64 hexadecimal digits>
+            (the SECRET was printed above — transcribe it now onto paper and check it with `age-keygen -y escrow.key | sha256sum`; ADR-0005)
   tar:      tar (GNU tar) 1.35 (found at /usr/bin/tar)
 
 next steps:
@@ -291,7 +301,7 @@ units: 4 active
   under-copied   0, below their copy floor
 volumes due a verify: none
 next:
-  tapectl collection run photos --label <NEW-LABEL> --init --full-confirm --move-to <a short location>
+  tapectl collection run photos --label <NEW-LABEL> --init --full-confirm --move-to <LOCATION>
 ```
 
 `collection run` would snapshot, stage and write the collection's pending units in
@@ -590,7 +600,7 @@ units: 4 active
   under-copied   4, below their copy floor
 volumes due a verify: none
 next:
-  tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <a short location>
+  tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <LOCATION>
 ```
 
 The violations go once the second copy is written, and so does the staging: that write

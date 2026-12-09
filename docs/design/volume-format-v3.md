@@ -618,7 +618,8 @@ absent. It permits `sha256_encrypted` and on-tape sizes. The needles are never w
 and withholds a third:
 
 1. **Data.** Every unit it holds is restorable by its tenant with that tenant's key and
-   standard tools (`mt`, `dd`, `age`, `tar`, `sha256sum` and a few coreutils, plus the
+   standard tools (`mt`, `dd`, `age` 1.3 or later for a tape that requires
+   `mlkem768x25519` (§1.2), `tar`, `sha256sum` and a few coreutils, plus the
    compression tool a compressed staging names, §7) with no tapectl and no database
    (RESTORE.sh, File 2). "Every unit it holds" is every unit whose every slice is at or
    before the seal's `ended_after`. A tape that holds a range of a unit gives, read alone,
@@ -805,7 +806,9 @@ The front index's `size_bytes` for a data slice is the tape file's (`encrypted_b
 
 **The bound the early warning's rules are held to.** A compressed slice can be larger on
 tape than its cut (§3.5). In W8's terms (§5.2): a slice on tape, which is at most
-`slice_size` plus the staging's algorithm's worst growth plus age's overhead, plus the
+`slice_size` plus the staging's algorithm's worst growth plus age's overhead (its header,
+at most 64 KiB, `MAX_AGE_HEADER_BYTES`, since a file is sealed to at most 41 post-quantum
+recipients, ADR-0012 items 336 and 338, and 16 bytes per 64 KiB chunk), plus the
 seal, must fit in half the smallest post-warning room among the configured drives. A slice whose on-tape size would pass that bound refuses the staging by
 name; it is not stored uncompressed in place, because a staging has one algorithm.
 
@@ -1388,8 +1391,10 @@ where it is and rewinds only for a file behind it. Besides those five tools the 
    a plain-text map can cost a try and never a wrong answer. The one that decrypts is
    yours: `MANIFEST.toml`, `RECOVERY.md`, `tables/` (each staging's file table and id map,
    §1.6) and `index/`. age's "no identity matched"
-   means the key is not a recipient; any other failure after a key matched means the
-   envelope is damaged, and its backup (§1.3, the `*_backup` entry with the same
+   means the key is not a recipient. A failure to read the key file itself (age names the
+   file: an age older than 1.3 given a post-quantum key, or a key line not typed as written)
+   is the key's or the age's fault, never the envelope's (ADR-0012 item 339). Any other failure
+   after a key matched means the envelope is damaged, and its backup (§1.3, the `*_backup` entry with the same
    `sha256_encrypted`) is read instead.
 5. For a unit, from its block in `MANIFEST.toml`: the slices with a `tape_position` at or
    before `ended_after` are on this tape (§5.3). For each such slice, in order: `dd bs=512k`

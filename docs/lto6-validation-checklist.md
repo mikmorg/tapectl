@@ -381,7 +381,7 @@ at ~108 MiB/s, as 1.6.0's run measured them):
 | 2 restore 1 | RESTORE.sh off tape 1, `--restore --unit spn-span`: tape 1's range restored in one tar run, then one prompt, "Load the cartridge that holds slice K1+1"; its work directory holds the unpacked envelope and no slice file; alive, with its input on the FIFO and no tape device open | ~15 min |
 | 3 rebuild | `catalog rebuild --from-volume` into a second home: `range_units` 1 to K1 of N; `spans_in_progress` names slices K1+1 to N missing, with no holder (a tape never names a later one); `spn-span` `staged`; `short_seal_filler compare` agrees | ~5 min |
 | 4a re-init | `volume retire SPN-0001` refused ("Finish the span first"); `cartridge erase --dry-run` refused, naming `volume retire`; the filler released; one filemark at BOT; `volume init SPN-0002 --force` warns that `SPN-0001` is now marked erased, and it is | ~5 min |
-| 4b write | `SPN-0002` seals full: `spn-span` `completed` with slices 1 to N, the version `current`; File 0 states `requires = []` | ~15 min |
+| 4b write | `SPN-0002` seals full: `spn-span` `completed` with slices 1 to N, the version `current`; File 0 states `requires = ["mlkem768x25519"]` (2.2.0 on; `[]` on a 2.0 or 2.1 build) | ~15 min |
 | 5 answer | ENTER on the FIFO: RESTORE.sh takes `SPN-0002` ("It gives slice(s) K1+1 to N", by the hashes its seal covers), "RESTORE COMPLETE", exit 0, its scratch removed; the restored tree equals the source's manifest | ~1 h |
 | 6 close | `RESULT.txt` and the cleanup commands; nothing is erased | — |
 

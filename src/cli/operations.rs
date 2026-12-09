@@ -669,19 +669,21 @@ fn freed_cartridge_hint(barcode: &str) -> String {
     )
 }
 
-fn print_retire_impact(
-    label: &str,
-    status: &str,
-    condition: &str,
-    impacts: &[RetireImpact],
-    at_risk: &[String],
-) {
-    println!("Retiring volume \"{label}\"");
-    println!("  Current status: {status}");
-    // Issue #242: a quarantined volume can read status "sealed" -- shown
-    // before this destructive command runs, not just after.
-    println!("  Current condition: {condition}");
+/// The "Affected units" block every destructive command's impact prints:
+/// each unit with its other copies, and `(none)` for no unit when
+/// `say_none`. ADR-0008 Tier 3 (issues #147, #289): each version the
+/// target holds the LAST eligible copy of is named, `last_copy` saying what
+/// that refuses. In `--dry-run` this is the whole point -- a dry run that
+/// stayed silent about an absolute refusal the real run is about to hit
+/// would be worse than no dry run. ADR-0004 Tier 1: evidence age is
+/// displayed wherever a destructive operation consumes copy coverage --
+/// never gate, never a flag. Zero-copy units have no evidence to describe
+/// (they keep only the ZERO-copies line).
+fn print_affected_units(impacts: &[RetireImpact], say_none: bool, last_copy: &str) {
     println!("  Affected units:");
+    if say_none && impacts.is_empty() {
+        println!("    (none)");
+    }
     let now = chrono::Utc::now().naive_utc();
     for impact in impacts {
         let warning = if impact.other_copies == 0 {
@@ -695,21 +697,12 @@ fn print_retire_impact(
             impact.unit_status,
             crate::render::plural(impact.other_copies, "other copy", "other copies")
         );
-        // ADR-0008 Tier 3 (issue #147): name the versions this volume is
-        // the LAST eligible copy of. In `--dry-run` this is the whole
-        // point -- a dry run that stayed silent about an absolute refusal
-        // the real run is about to hit would be worse than no dry run.
         for version in impact.at_stake.iter().filter(|v| v.copies_after == 0) {
             println!(
-                "      *** v{} — this volume is its LAST eligible copy; retirement is \
-                 REFUSED (ADR-0008 Tier 3) ***",
+                "      *** v{} — {last_copy} (ADR-0008 Tier 3) ***",
                 version.version
             );
         }
-        // ADR-0004 Tier 1: display evidence age wherever a destructive
-        // operation consumes copy coverage -- never gate, never a flag.
-        // Zero-copy units have no evidence to describe (they keep only the
-        // ZERO-copies line above).
         if impact.other_copies != 0 {
             if let Some(line) =
                 crate::policy::evidence::describe(&impact.unit_name, &impact.evidence, now)
@@ -718,6 +711,25 @@ fn print_retire_impact(
             }
         }
     }
+}
+
+fn print_retire_impact(
+    label: &str,
+    status: &str,
+    condition: &str,
+    impacts: &[RetireImpact],
+    at_risk: &[String],
+) {
+    println!("Retiring volume \"{label}\"");
+    println!("  Current status: {status}");
+    // Issue #242: a quarantined volume can read status "sealed" -- shown
+    // before this destructive command runs, not just after.
+    println!("  Current condition: {condition}");
+    print_affected_units(
+        impacts,
+        false,
+        "this volume is its LAST eligible copy; retirement is REFUSED",
+    );
     if !at_risk.is_empty() {
         println!(
             "\n  WARNING: {} will have ZERO copies after retirement!",
@@ -951,42 +963,11 @@ fn print_cartridge_retire_impact(
     } else {
         println!("  Volumes on it:  {}", volumes.join(", "));
     }
-    println!("  Affected units:");
-    if impacts.is_empty() {
-        println!("    (none)");
-    }
-    let now = chrono::Utc::now().naive_utc();
-    for impact in impacts {
-        let warning = if impact.other_copies == 0 {
-            " *** ZERO copies remaining! ***"
-        } else {
-            ""
-        };
-        println!(
-            "    {} [{}]: {}{warning}",
-            impact.unit_name,
-            impact.unit_status,
-            crate::render::plural(impact.other_copies, "other copy", "other copies")
-        );
-        // ADR-0008 Tier 3 (issue #147): name the versions this cartridge
-        // carries the last eligible copy of, same as `volume retire`.
-        for version in impact.at_stake.iter().filter(|v| v.copies_after == 0) {
-            println!(
-                "      *** v{} — this cartridge holds its LAST eligible copy; retirement \
-                 is REFUSED (ADR-0008 Tier 3) ***",
-                version.version
-            );
-        }
-        // ADR-0004 Tier 1: evidence age is displayed wherever a destructive
-        // operation consumes coverage, and never gates.
-        if impact.other_copies != 0 {
-            if let Some(line) =
-                crate::policy::evidence::describe(&impact.unit_name, &impact.evidence, now)
-            {
-                println!("      {line}");
-            }
-        }
-    }
+    print_affected_units(
+        impacts,
+        true,
+        "this cartridge holds its LAST eligible copy; retirement is REFUSED",
+    );
     if !at_risk.is_empty() {
         println!(
             "\n  WARNING: {} will have ZERO copies after this retirement!",
@@ -1035,43 +1016,11 @@ fn print_mark_erased_impact(
     } else {
         println!("  Volumes on it:  {}", volumes.join(", "));
     }
-    println!("  Affected units:");
-    if impacts.is_empty() {
-        println!("    (none)");
-    }
-    let now = chrono::Utc::now().naive_utc();
-    for impact in impacts {
-        let warning = if impact.other_copies == 0 {
-            " *** ZERO copies remaining! ***"
-        } else {
-            ""
-        };
-        println!(
-            "    {} [{}]: {}{warning}",
-            impact.unit_name,
-            impact.unit_status,
-            crate::render::plural(impact.other_copies, "other copy", "other copies")
-        );
-        // ADR-0008 Tier 3 (issue #147, #289): name the versions this
-        // cartridge holds the last eligible copy of, same as
-        // `print_cartridge_retire_impact`.
-        for version in impact.at_stake.iter().filter(|v| v.copies_after == 0) {
-            println!(
-                "      *** v{} — this cartridge holds its LAST eligible copy; marking it \
-                 erased is REFUSED (ADR-0008 Tier 3) ***",
-                version.version
-            );
-        }
-        // ADR-0004 Tier 1: evidence age is displayed wherever a destructive
-        // operation consumes coverage, and never gates.
-        if impact.other_copies != 0 {
-            if let Some(line) =
-                crate::policy::evidence::describe(&impact.unit_name, &impact.evidence, now)
-            {
-                println!("      {line}");
-            }
-        }
-    }
+    print_affected_units(
+        impacts,
+        true,
+        "this cartridge holds its LAST eligible copy; marking it erased is REFUSED",
+    );
     if !at_risk.is_empty() {
         println!(
             "\n  WARNING: {} will have ZERO copies after this!",
@@ -1323,7 +1272,7 @@ pub fn cartridge_unretire(
     dry_run: bool,
     json_output: bool,
 ) -> Result<()> {
-    let unretire = crate::destructive::cartridge::plan_unretire(conn, barcode)?;
+    let unretire = crate::destructive::cartridge::plan_unretire(conn, barcode, dry_run)?;
     let (status, restored_cartridge_status, cartridge_event_found) = (
         &unretire.status,
         &unretire.restored_cartridge_status,
@@ -3120,13 +3069,7 @@ pub fn volume_import(
     // dry run and the real path... so a dropped `--dry-run` behaves
     // identically"), so a dry run cannot claim a label would import when the
     // real run would refuse it.
-    let taken: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let taken: Option<i64> = queries::volume_id(conn, label)?;
     if taken.is_some() {
         return Err(TapectlError::Other(format!(
             "volume \"{label}\" already exists; choose a different label"
@@ -8580,12 +8523,38 @@ mod tests {
                 .unwrap();
                 (conn, db_file, a, cart, tmp)
             };
-            // The cartridge's own row: another `cartridge unretire` ran.
+            // Another `cartridge unretire` at the same time: since ADR-0012
+            // item 339 (DELTA-2) each takes the session lock of every volume
+            // mounted on the cartridge and holds it through its commit, so
+            // the other is refused, exit 75, and this one commits.
+            let (conn, db_file, a, cart, _tmp) = retired();
+            before_the_commit_on_another_connection(&db_file, |other| {
+                let busy = cartridge_unretire(other, "BC-RET", false, false)
+                    .expect_err("the other unretire waits for the lock");
+                assert!(
+                    matches!(busy, TapectlError::VolumeBusy { .. }),
+                    "the volume's lock refuses it: {busy}"
+                );
+            });
+            let run = cartridge_unretire(&conn, "BC-RET", false, false);
+            take_the_hook();
+            run.expect("this one holds the locks and commits");
+            assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
+            assert_eq!(status_of(&conn, "volumes", a), "sealed");
+            assert_eq!(
+                events_by_action(&conn, "unretired"),
+                2,
+                "this one's two rows (cartridge, volume) only"
+            );
+
+            // The cartridge's own row, changed by a writer that takes no
+            // volume lock.
             let (conn, db_file, a, cart, _tmp) = retired();
             let events_before = events(&conn);
-            before_the_commit_on_another_connection(&db_file, |other| {
-                cartridge_unretire(other, "BC-RET", false, false).expect("the other unretire");
-            });
+            before_the_commit_run(
+                &db_file,
+                "UPDATE cartridges SET status = 'in_use' WHERE barcode = 'BC-RET'",
+            );
             let run = cartridge_unretire(&conn, "BC-RET", false, false);
             take_the_hook();
             let err = run.expect_err("BC-RET changed: the write matches nothing");
@@ -8601,13 +8570,8 @@ mod tests {
                 "in_use",
                 "the other's"
             );
-            assert_eq!(status_of(&conn, "volumes", a), "sealed", "the other's");
-            assert_eq!(
-                events_by_action(&conn, "unretired"),
-                2,
-                "the other's two rows (cartridge, volume) only"
-            );
-            assert_eq!(events(&conn), events_before + 2);
+            assert_eq!(status_of(&conn, "volumes", a), "retired", "untouched");
+            assert_eq!(events(&conn), events_before, "no audit row");
             assert_eq!(
                 exit_code_of(
                     &["tapectl", "--json", "cartridge", "unretire", "BC-RET"],
@@ -9612,6 +9576,46 @@ mod tests {
                 "retired",
                 "left alone: no recoverable event means no guessed status"
             );
+        }
+
+        /// ADR-0012 item 339 (RV-3): `cartridge unretire` refuses a volume
+        /// whose cartridge a `cartridge erase` began on after the volume's
+        /// retirement and never recorded, as `volume unretire` does, and
+        /// changes nothing. An erase that refused before it wrote does not
+        /// block it (the positive control).
+        #[test]
+        fn an_erase_that_began_after_the_retirement_and_was_not_recorded_refuses_it() {
+            use super::volume_unretire_inverse::{erase_contact, ERASE_BEGAN};
+            let (conn, cart_id, vol_id) = setup_retired();
+            erase_contact(&conn, cart_id, "+0 seconds", true, true);
+            let events_before: i64 = conn
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .unwrap();
+            for dry_run in [true, false] {
+                let err = cartridge_unretire(&conn, "BC-RET", dry_run, false)
+                    .expect_err("the tape may be partly erased");
+                let text = err.to_string();
+                assert!(
+                    text.contains(ERASE_BEGAN)
+                        && text.contains("volume \"L6-CART\"")
+                        && text.contains("Nothing was changed"),
+                    "{text}"
+                );
+            }
+            assert_eq!(status_of(&conn, "cartridges", cart_id), "retired_permanent");
+            assert_eq!(status_of(&conn, "volumes", vol_id), "retired");
+            let events_after: i64 = conn
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(events_after, events_before, "no audit row");
+
+            // Positive control: the same, the erase having refused before it
+            // wrote.
+            let (conn, cart_id, vol_id) = setup_retired();
+            erase_contact(&conn, cart_id, "+0 seconds", true, false);
+            cartridge_unretire(&conn, "BC-RET", false, false).expect("nothing was written");
+            assert_eq!(status_of(&conn, "cartridges", cart_id), "in_use");
+            assert_eq!(status_of(&conn, "volumes", vol_id), "active");
         }
 
         #[test]
@@ -10854,6 +10858,169 @@ mod tests {
             let conn = crate::db::open_memory().unwrap();
             let err = volume_unretire(&conn, "NOPE", false, false).unwrap_err();
             assert!(matches!(err, TapectlError::VolumeNotFound(_)), "{err}");
+        }
+
+        /// What the refusal of an erase tapectl began and did not record
+        /// says (ADR-0012 item 339, RV-3).
+        pub(super) const ERASE_BEGAN: &str = "began after the retirement and was not recorded";
+
+        /// A `cartridge erase` contact on cartridge `c`, as
+        /// `volume::erase::erase_with_showing` leaves one: opened at
+        /// `datetime('now', opened)`; closed with outcome `failed` when
+        /// `closed` (a process that died leaves it open); and, when
+        /// `reached_the_erase`, with the chip re-read journalled that the
+        /// erase takes just before it writes (`cartridge_erase_recheck`).
+        /// Returns the contact's id.
+        pub(super) fn erase_contact(
+            conn: &Connection,
+            c: i64,
+            opened: &str,
+            closed: bool,
+            reached_the_erase: bool,
+        ) -> i64 {
+            conn.execute(
+                "INSERT INTO cartridge_contacts
+                     (cartridge_id, operation, device, opened_at, closed_at, outcome, detail)
+                 VALUES (?1, 'cartridge erase', '/dev/nst-test', datetime('now', ?2),
+                         CASE WHEN ?3 THEN datetime('now', ?2) END,
+                         CASE WHEN ?3 THEN 'failed' END,
+                         CASE WHEN ?3 THEN 'the erase failed part-way' END)",
+                params![c, opened, closed],
+            )
+            .unwrap();
+            let contact = conn.last_insert_rowid();
+            if reached_the_erase {
+                conn.execute(
+                    "INSERT INTO mam_journal
+                         (contact_id, device_sg, trigger, hook, ok, tool_argv, tapectl_version)
+                     VALUES (?1, '/dev/sg-test', 'cartridge erase', 'cartridge_erase_recheck',
+                             1, '[]', 'test')",
+                    [contact],
+                )
+                .unwrap();
+            }
+            contact
+        }
+
+        /// ADR-0012 item 339 (RV-3), amending item 327's reading: an erase
+        /// tapectl began after the retirement and never recorded (it stopped
+        /// part-way, its read-back was inconclusive, its record failed) may
+        /// have left the tape partly or wholly blank, so the volume does not
+        /// come back as a counted copy. The refusal names the two ways on.
+        #[test]
+        fn an_erase_that_began_after_the_retirement_and_was_not_recorded_is_refused() {
+            let (conn, v, c) = setup("sealed");
+            retire(&conn);
+            erase_contact(&conn, c, "+0 seconds", true, true);
+            refused(&conn, ERASE_BEGAN);
+            let err = volume_unretire(&conn, LABEL, false, false).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!(
+                    "load cartridge {BARCODE} and run `tapectl cartridge erase`"
+                )) && text.contains(&format!("`tapectl volume verify {LABEL}`"))
+                    && text.contains("partly or wholly erased"),
+                "{text}"
+            );
+            let (code, payload, _) =
+                as_main_reports_it(&["tapectl", "--json", "volume", "unretire", LABEL], err);
+            assert_eq!(code, 2, "an ordinary refusal, as its siblings");
+            assert_eq!(payload, None, "a plain error, as its siblings");
+            // A dry run reads the same facts and refuses the same.
+            let dry = volume_unretire(&conn, LABEL, true, false).unwrap_err();
+            assert!(dry.to_string().contains(ERASE_BEGAN), "{dry}");
+            assert_eq!(status_of(&conn, "volumes", v), "retired");
+            assert_eq!(status_of(&conn, "cartridges", c), "pending_erase");
+        }
+
+        /// A process that died with its erase contact open proves nothing
+        /// either way: refused, as an erase that reached the tape is.
+        #[test]
+        fn an_erase_contact_left_open_is_refused() {
+            let (conn, _, c) = setup("sealed");
+            retire(&conn);
+            erase_contact(&conn, c, "+0 seconds", false, false);
+            refused(&conn, ERASE_BEGAN);
+        }
+
+        /// The erase was then recorded: the existing rule refuses, with its
+        /// own words.
+        #[test]
+        fn an_erase_recorded_after_the_contact_is_refused_by_the_erased_rule() {
+            let (conn, _, c) = setup("sealed");
+            retire(&conn);
+            erase_contact(&conn, c, "+0 seconds", true, true);
+            crate::db::events::log_event(
+                &conn,
+                "cartridge",
+                c,
+                Some(BARCODE),
+                "erased",
+                Some("status"),
+                Some("pending_erase"),
+                Some("available"),
+                None,
+                None,
+            )
+            .unwrap();
+            refused(&conn, "was erased or marked erased since the retirement");
+        }
+
+        /// An erase that refused before the chip re-read it takes just
+        /// before it writes (a wrong label, the catalog cross-check, a dry
+        /// run) wrote nothing, and its contact closed: the volume returns.
+        #[test]
+        fn an_erase_that_refused_before_the_tape_was_written_does_not_block() {
+            let (conn, _, c) = setup("sealed");
+            retire(&conn);
+            erase_contact(&conn, c, "+0 seconds", true, false);
+            volume_unretire(&conn, LABEL, false, false).expect("nothing was written");
+            assert_eq!(status_of(&conn, "cartridges", c), "in_use");
+        }
+
+        /// An erase contact before the retirement is not this retirement's:
+        /// item 327's reading holds for it.
+        #[test]
+        fn an_erase_contact_before_the_retirement_does_not_block() {
+            let (conn, _, c) = setup("sealed");
+            erase_contact(&conn, c, "-1 hour", true, true);
+            retire(&conn);
+            volume_unretire(&conn, LABEL, false, false).expect("an older contact");
+        }
+
+        /// A full verify of the volume that passed, started after the erase
+        /// contact closed, proves the tape whole: the volume returns. A
+        /// quick one, a failed one, or one started before the erase proves
+        /// no such thing.
+        #[test]
+        fn a_full_verify_that_passed_after_the_erase_lets_it_return() {
+            let (conn, v, c) = setup("sealed");
+            retire(&conn);
+            erase_contact(&conn, c, "+0 seconds", true, true);
+            for (started, verify_type, outcome) in [
+                ("+0 seconds", "quick", "passed"),
+                ("+0 seconds", "full", "failed"),
+                ("-1 hour", "full", "passed"),
+            ] {
+                conn.execute(
+                    "INSERT INTO verification_sessions
+                         (volume_id, started_at, verify_type, outcome, completed_at)
+                     VALUES (?1, datetime('now', ?2), ?3, ?4, datetime('now'))",
+                    params![v, started, verify_type, outcome],
+                )
+                .unwrap();
+                refused(&conn, ERASE_BEGAN);
+            }
+
+            conn.execute(
+                "INSERT INTO verification_sessions
+                     (volume_id, verify_type, outcome, completed_at)
+                 VALUES (?1, 'full', 'passed', datetime('now'))",
+                [v],
+            )
+            .unwrap();
+            volume_unretire(&conn, LABEL, false, false).expect("proved whole");
+            assert_eq!(status_of(&conn, "volumes", v), "sealed");
         }
     }
 

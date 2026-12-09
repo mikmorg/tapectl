@@ -251,7 +251,7 @@ impl RewriteSteps for MemSteps<'_> {
 
 /// [`Home::write`] with the full readback (`volume write --full-confirm`),
 /// the fact that makes a write a copy a rewrite may lean on
-/// ([`crate::policy::coverage::fully_read_back_copy`]).
+/// ([`crate::policy::coverage::staged_slices_fully_read_back`]).
 fn write_full(h: &mut Home, label: &str, warn: Warn) {
     try_write_full(h, label, warn).unwrap_or_else(|e| panic!("volume write {label}: {e}"));
     crate::cli::volume::release_staging_after_write(&h.conn, &h.config, label, false);

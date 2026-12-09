@@ -17,7 +17,7 @@
 //! | `catalog.db.age` | The **full** `tapectl.db`, age-encrypted to the escrow recipient. |
 //! | `RESTORE.sh` | The heir's restore script exactly as this build writes it as File 2 of every tape ([`crate::volume::heir::RESTORE_SH`], never a second copy), mode 0755 (ADR-0012 item 317). It reads every Layout 3 tape written by its own release or an earlier one (`tests/recorded_tape.rs` holds that for an older tape), so when a tape's own File 2 does not read, the heir runs the kit's in its place. The cover sheet and the HTML page name it with its size and sha256. |
 //! | `tapectl-<version>` | A copy of the tapectl program that generated the kit (`std::env::current_exe`), mode 0755, so the heir's one tool for reading around a damaged slice does not depend on a repository still existing (ADR-0012 item 109, #485). The cover sheet and the HTML page name it with its size and sha256. |
-//! | `tapectl-<version>-x86_64-linux-musl` | Only with `--static-binary FILE`: the release's static build of the same version (ADR-0012 items 230, 234; #486), checked to be a static ELF for x86_64 whose `--version` is this tapectl's, mode 0755. The sheets name it first, with its size and sha256, as the one to try on a different Linux. |
+//! | `tapectl-<version>-x86_64-linux-musl` | Only with `--static-binary FILE`: the release's static build of the same version (ADR-0012 items 230, 234; #486), checked to be a static ELF for x86_64 whose `--version` is this tapectl's and that opens a catalog on the machine making the kit (`init` in a throwaway home; ADR-0012 item 339), mode 0755. The sheets name it first, with its size and sha256, as the one to try on a different Linux. |
 //! | `age`, `age-keygen` | The pinned static age the tapes need (ADR-0012 item 336, [`crate::crypto::heir_age`]): age 1.3.2's `linux-amd64` programs, mode 0755, copied from `--age-dir DIR` or from PATH as `command -v` finds them, and only when each one's sha256 is the pin (refused before anything is written otherwise). Every tape 2.2.0 writes is sealed to post-quantum keys, which only age 1.3 or later reads. The sheets name both with size and sha256 and tell the heir to run the kit's own. Not with `--without-age`: then the sheets say the kit carries no age and name the release tarball by its URL and sha256, and an earlier kit's `age`, `age-keygen` and `age-LICENSE` in the folder are removed, so it holds what its sheet says. |
 //! | `age-LICENSE` | With `age`: the release's LICENSE (BSD 3-Clause), mode 0644, whose notice goes with every copy of the programs. |
 //!
@@ -88,6 +88,18 @@ pub struct KitReport {
     /// An earlier kit's `age`, `age-keygen` and `age-LICENSE` that a kit
     /// without age removed from its folder (item 336).
     pub age_removed: Vec<PathBuf>,
+    /// `tapectl-*` files in the folder that this kit did not write (an
+    /// earlier kit's `tapectl-<version>`, or its static build when this one
+    /// carries none), removed so the folder holds what its sheet says
+    /// (UX-4, ADR-0012 item 339).
+    pub programs_removed: Vec<PathBuf>,
+    /// Anything else in the folder that is not a file the kit writes: named
+    /// for the operator and left as it is (UX-4).
+    pub other_files: Vec<PathBuf>,
+    /// The programs the kit wrote (RESTORE.sh, `age`, `age-keygen`,
+    /// `tapectl-*`) whose mode, read back, lacks the execute bits it was
+    /// given (HEIR-2, ADR-0012 item 339): a FAT or exFAT medium keeps none.
+    pub not_executable: Vec<PathBuf>,
     /// Size of the encrypted catalog bundle, so the operator can sanity-check
     /// that something real was written before carrying it to a printer.
     pub catalog_bytes: u64,
@@ -282,8 +294,14 @@ pub fn version_by_running(program: &Path) -> Result<String> {
 
 /// Check that `file` is this release's static build: a static ELF for
 /// x86_64 whose `--version` (as `version_of` reads it) is this tapectl's
-/// (#486). Called before anything is written, so a refusal leaves no kit.
-fn check_static_binary(file: &Path, version_of: &dyn Fn(&Path) -> Result<String>) -> Result<()> {
+/// (#486), and that opens a catalog on this machine (as `opens_catalog`
+/// proves it; ADR-0012 item 339, RV-1). Called before anything is written,
+/// so a refusal leaves no kit.
+fn check_static_binary(
+    file: &Path,
+    version_of: &dyn Fn(&Path) -> Result<String>,
+    opens_catalog: &dyn Fn(&Path) -> Result<()>,
+) -> Result<()> {
     let want = env!("CARGO_PKG_VERSION");
     let facts = elf_facts(file).map_err(|e| {
         TapectlError::Other(format!(
@@ -326,7 +344,70 @@ fn check_static_binary(file: &Path, version_of: &dyn Fn(&Path) -> Result<String>
             static_asset_url()
         )));
     }
-    Ok(())
+    opens_catalog(file)
+}
+
+/// The signal a CPU sends a program that runs an instruction it lacks.
+const SIGILL: i32 = 4;
+
+/// Prove that `program` opens a catalog on this machine (ADR-0012 item 339,
+/// RV-1): run it as `<program> --home <work>/h init --operator probe
+/// --no-escrow`, with `HOME` in the same throwaway work directory of the
+/// home ([`crate::staging::home_work_dir`]) and `TAPECTL_HOME_POINTER` at a
+/// path that does not exist, so it touches no home but its own. It must
+/// exit 0 and leave `<work>/h/tapectl.db`. `--version` alone proves little:
+/// the release builds up to 2.2.0 print it, then die of SIGILL at their
+/// first catalog on a CPU without AVX. The work directory, and the probe's
+/// throwaway keys in it, are removed on return.
+pub fn opens_a_catalog(program: &Path, paths: &TapectlPaths) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    let work = crate::staging::home_work_dir(paths, ".static-probe-")?;
+    let home = work.path().join("h");
+    let out = std::process::Command::new(program)
+        .arg("--home")
+        .arg(&home)
+        .args(["init", "--operator", "probe", "--no-escrow"])
+        .env("HOME", work.path())
+        .env("TAPECTL_HOME_POINTER", "/nonexistent")
+        .env_remove("TAPECTL_HOME")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            TapectlError::Other(format!(
+                "could not run --static-binary {} to prove it opens a catalog: {e}",
+                program.display()
+            ))
+        })?;
+    let made_db = home.join("tapectl.db").is_file();
+    if out.status.success() && made_db {
+        return Ok(());
+    }
+    let status = out.status;
+    let ill = status.signal() == Some(SIGILL) || status.code() == Some(128 + SIGILL);
+    let what = if !status.success() {
+        format!("it exited {status}")
+    } else {
+        "it exited 0 but left no tapectl.db".to_string()
+    };
+    let why = if ill {
+        " (SIGILL: the program uses an instruction this CPU lacks; the release \
+         builds up to 2.2.0 need AVX)"
+            .to_string()
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        match err.lines().find(|l| !l.trim().is_empty()) {
+            Some(l) => format!(" (it said {:?})", l.trim()),
+            None => String::new(),
+        }
+    };
+    Err(TapectlError::Other(format!(
+        "--static-binary {} does not open a catalog on this machine: `init` in a \
+         throwaway home {what}{why}. A kit names the static build as the one that runs \
+         on a different Linux, so it carries none that does not run here. Nothing was \
+         written. The release's static build is {}",
+        program.display(),
+        static_asset_url()
+    )))
 }
 
 /// Generate the Heir Kit into `out_dir`.
@@ -337,7 +418,8 @@ fn check_static_binary(file: &Path, version_of: &dyn Fn(&Path) -> Result<String>
 ///
 /// `static_binary` is `--static-binary FILE` (#486): the release's static
 /// build, copied in beside the running program's copy when that is not
-/// static, after [`check_static_binary`] runs it with `--version`.
+/// static, after [`check_static_binary`] runs it with `--version` and proves
+/// it opens a catalog here ([`opens_a_catalog`], item 339).
 ///
 /// `age` is where the pinned age is looked for (`--age-dir`, PATH, or
 /// `--without-age`; item 336), held to [`HEIR_AGE`].
@@ -361,6 +443,7 @@ pub fn generate(
         &exe,
         static_binary,
         &version_by_running,
+        &|file: &Path| opens_a_catalog(file, paths),
         &KitAge {
             source: age,
             pins: &HEIR_AGE,
@@ -385,15 +468,18 @@ pub fn generate_with_program(
         program,
         None,
         &version_by_running,
+        &|_: &Path| Ok(()),
         &KitAge::WITHOUT,
     )
 }
 
 /// [`generate`] with everything it runs named: the program to copy, the
 /// `--static-binary` file, how a program's version is read (`--version`
-/// in production; the tests' stand-in ELF headers do not run), and the age
+/// in production; the tests' stand-in ELF headers do not run), how it is
+/// proved to open a catalog ([`opens_a_catalog`] in production), and the age
 /// the kit carries with the pins it is held to (item 336; the tests' are
 /// small stand-ins with their own hashes).
+#[allow(clippy::too_many_arguments)]
 pub fn generate_with_programs(
     conn: &Connection,
     paths: &TapectlPaths,
@@ -401,6 +487,7 @@ pub fn generate_with_programs(
     program: &Path,
     static_binary: Option<&Path>,
     version_of: &dyn Fn(&Path) -> Result<String>,
+    opens_catalog: &dyn Fn(&Path) -> Result<()>,
     age: &KitAge,
 ) -> Result<KitReport> {
     let escrow = queries::escrow_public_key(conn)?.ok_or_else(|| {
@@ -425,7 +512,7 @@ pub fn generate_with_programs(
         .flatten()
         .is_some_and(|f| f.is_static);
     if let Some(file) = static_binary {
-        check_static_binary(file, version_of)?;
+        check_static_binary(file, version_of, opens_catalog)?;
     }
     // Item 336: the pinned age the kit carries, found and held to its pins
     // before anything is written (`None` with `--without-age`).
@@ -446,6 +533,15 @@ pub fn generate_with_programs(
     } else {
         Vec::new()
     };
+
+    // UX-4 (item 339): the same for an earlier kit's tapectl programs. A
+    // `tapectl-*` file this kit does not write now is removed; anything else
+    // that is not one of the kit's files is named and left.
+    let mut writes = vec![program_file_name()];
+    if static_binary.is_some() && !program_is_static {
+        writes.push(static_asset_name());
+    }
+    let (programs_removed, other_files) = tidy_folder(out_dir, &writes)?;
 
     let cover_txt = out_dir.join("COVER.txt");
     let html = out_dir.join("escrow-kit.html");
@@ -496,6 +592,19 @@ pub fn generate_with_programs(
         ),
         None => None,
     };
+    // HEIR-2 (item 339): each program's mode read back. A FAT or exFAT
+    // stick (udisks2 mounts one `showexec`) drops the 0755 it was given
+    // without an error; the operator is told, and the sheet tells the heir
+    // to copy the kit to a disk and chmod it there.
+    let mut programs = vec![restore_sh.clone(), tapectl_copy.clone()];
+    if let Some(c) = &static_copy {
+        programs.push(c.path.clone());
+    }
+    if let Some(c) = &age_copy {
+        programs.push(c.age.path.clone());
+        programs.push(c.age_keygen.path.clone());
+    }
+    let not_executable = not_executable(&programs)?;
     let age_release = age_copy.is_none().then(|| AgeRelease {
         tag: age.pins.tag.to_string(),
         tarball_url: age.pins.tarball_url.to_string(),
@@ -603,6 +712,9 @@ pub fn generate_with_programs(
         age_copy,
         age_release,
         age_removed,
+        programs_removed,
+        other_files,
+        not_executable,
         catalog_bytes,
         escrow_public_key: escrow,
         sealed_volumes,
@@ -612,6 +724,92 @@ pub fn generate_with_programs(
 /// The kit's copy of the program is named for the release that made it.
 fn program_file_name() -> String {
     format!("tapectl-{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The files a kit writes under fixed names; with its `tapectl-*`
+/// programs, all a kit's folder holds.
+const KIT_FILES: [&str; 4] = [
+    "COVER.txt",
+    "escrow-kit.html",
+    "catalog.db.age",
+    "RESTORE.sh",
+];
+
+/// Make `out_dir` hold no `tapectl-*` file but the ones in `writes`, the
+/// programs this kit writes (UX-4, ADR-0012 item 339): an earlier kit's
+/// `tapectl-<version>` or static build is removed, as `--without-age`
+/// removes an earlier age, so the folder holds what its sheet says. Returns
+/// what was removed, and what else is there that a kit does not write
+/// (`RECOVERY-old.txt`, a directory named `tapectl-*`), which is left.
+fn tidy_folder(out_dir: &Path, writes: &[String]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let look = |e: std::io::Error| {
+        TapectlError::Other(format!(
+            "could not list the kit's folder {}: {e}",
+            out_dir.display()
+        ))
+    };
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(out_dir).map_err(look)? {
+        let entry = entry.map_err(look)?;
+        entries.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+        ));
+    }
+    entries.sort();
+    let mut removed = Vec::new();
+    let mut others = Vec::new();
+    for (name, path) in entries {
+        if writes.contains(&name)
+            || KIT_FILES.contains(&name.as_str())
+            || heir_age::KIT_AGE_FILES.contains(&name.as_str())
+        {
+            continue;
+        }
+        let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+        if name.starts_with("tapectl-") && !is_dir {
+            fs::remove_file(&path).map_err(|e| {
+                TapectlError::Other(format!(
+                    "could not remove {}, a tapectl program this kit does not carry and its \
+                     sheet does not name: {e}",
+                    path.display()
+                ))
+            })?;
+            removed.push(path);
+        } else {
+            others.push(path);
+        }
+    }
+    Ok((removed, others))
+}
+
+/// Whether a file of `mode` runs as a program for anyone (HEIR-2): its
+/// three execute bits are set, as the 0755 the kit gives its programs sets
+/// them.
+fn runs_as_a_program(mode: u32) -> bool {
+    mode & 0o111 == 0o111
+}
+
+/// The `files` whose mode, read back from the medium, does not run as a
+/// program (HEIR-2): what a FAT or exFAT stick leaves of a 0755.
+fn not_executable(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = Vec::new();
+    for f in files {
+        let mode = fs::metadata(f)
+            .map_err(|e| {
+                TapectlError::Other(format!(
+                    "could not read back the mode of {} in the kit: {e}",
+                    f.display()
+                ))
+            })?
+            .permissions()
+            .mode();
+        if !runs_as_a_program(mode) {
+            out.push(f.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// Copy `program` to `dest` as an executable (mode 0755, and failing if that
@@ -1225,7 +1423,7 @@ letters B, I and O and the digit 1 never occur.
 WITHOUT THE SECRET THIS SHEET OPENS NOTHING. The tapes are
 encrypted to it, and so is catalog.db.age in this envelope.
 
-{places}HOW TO CHECK THE PAIR
+{places}{copy_first}HOW TO CHECK THE PAIR
 ---------------------
 {pair_check}
 The first writes the public key that belongs to the secret to
@@ -1240,9 +1438,10 @@ archive. The same escrow.key is what every recovery tool takes
     tapectl catalog rebuild --from-volume --device /dev/nst0 \\
         --key escrow.key
 
-(/dev/nst0 is only an example: list the drives on the machine
-you are using with `ls -l /dev/tape/by-id/` and use yours
-everywhere.)
+(TAPE_DEVICE names the tape drive RESTORE.sh reads, as
+--device names tapectl's. /dev/nst0 is only the example: list
+the drives on the machine you are using with
+`ls -l /dev/tape/by-id/` and use yours everywhere.)
 
 One key can open only PART of a tape: a tenant's key opens that
 tenant's envelope alone. The escrow key opens every envelope, so
@@ -1276,7 +1475,7 @@ it, or quit to stop. The files left out are restored from
 another copy of the same unit (another cartridge that holds it),
 with that list:
 
-    {restore_cmd} --restore \\
+    TAPE_DEVICE=/dev/nst0 {restore_cmd} --restore \\
         --paths-from ./out/UNIT/.tapectl-damaged-files.txt \\
         --key escrow.key --to ./out/UNIT
 
@@ -1420,6 +1619,7 @@ GENERATED
         restore_entry = restore_entry(f.restore_sh.as_ref()),
         program_entry = program_entry(f.program.as_ref(), f.static_binary.as_ref()),
         program_hint = program_hint(f.program.as_ref(), f.static_binary.as_ref()),
+        copy_first = copy_first(f.age.as_ref()),
         pair_check = pair_check(f.age.as_ref()),
         recovery_lines = recovery_lines(f.age.as_ref()),
         restore_cmd = match f.age {
@@ -1428,6 +1628,46 @@ GENERATED
         },
         age_tool_note = age_tool_note(f.age.as_ref()),
         age_entry = age_entry(f.age.as_ref()),
+    )
+}
+
+/// Before the sheet's first command (HEIR-2, ADR-0012 item 339): copy the
+/// kit's folder to the machine's own disk and make its programs runnable
+/// there. A FAT or exFAT stick, as a desktop mounts it, keeps no execute
+/// bit, so the kit's programs do not run from it ("Permission denied").
+fn copy_first(age: Option<&AgeFact>) -> String {
+    let (programs, from) = match age {
+        Some(AgeFact::InKit { .. }) => (
+            "    chmod 755 ~/kit/RESTORE.sh ~/kit/age ~/kit/age-keygen \\\n        ~/kit/tapectl-*",
+            "The commands below run that copy, in ~/kit, by its path.",
+        ),
+        _ => (
+            "    chmod 755 ~/kit/RESTORE.sh ~/kit/tapectl-*\n    cd ~/kit",
+            "The commands below run that copy, from ~/kit.",
+        ),
+    };
+    format!(
+        "\
+FIRST, COPY THIS KIT TO THE MACHINE'S OWN DISK
+----------------------------------------------
+Before you run anything from this kit, copy its folder from the
+stick or disc it came on to the computer's own disk, make its
+programs runnable there, and run them from that copy. A USB
+stick formatted FAT or exFAT does not keep the mark that lets a
+program run, so a program run from the stick is refused with
+\"Permission denied\". With the kit's folder at
+/media/usb/tapectl-heir-kit (only an example: yours is where
+the stick is mounted):
+
+    cp -r /media/usb/tapectl-heir-kit ~/kit
+{programs}
+
+{from}
+Where a program still will not run for want of that mark, bash
+runs the script all the same: bash ~/kit/RESTORE.sh, with the
+same options.
+
+"
     )
 }
 
@@ -1441,15 +1681,14 @@ fn pair_check(age: Option<&AgeFact>) -> String {
     match age {
         Some(AgeFact::InKit { version, .. }) => format!(
             "\
-Work in a folder of your own on this machine's disk, NOT on the
-kit's medium: the secret must never be left beside the kit. Put
-this kit's folder first on PATH, so that the age and age-keygen
-in it (age {version}) run, not an older age the machine may
-have, which cannot read this kind of secret. Give the folder's
-real path, where the kit's medium is mounted
-(/media/usb/heir-kit below is only an example):
+Work in a folder of your own on this machine's disk, NOT in the
+kit's folder or on its medium: the secret must never be left
+beside the kit. Put the kit's folder (the copy in ~/kit, as
+above) first on PATH, so that the age and age-keygen in it (age
+{version}) run, not an older age the machine may have, which
+cannot read this kind of secret:
 
-    KIT=/media/usb/heir-kit
+    KIT=\"$HOME/kit\"
     export PATH=\"$KIT:$PATH\"
     command -v age-keygen
 
@@ -1488,16 +1727,18 @@ folder first on PATH as above (in a new shell, set KIT and PATH
 again): the kit's RESTORE.sh and catalog.db.age are named by
 their path.
 
-    \"$KIT/RESTORE.sh\" --list --key escrow.key
-    \"$KIT/RESTORE.sh\" --restore --key escrow.key \\
-        --all --to ./out
+    TAPE_DEVICE=/dev/nst0 \"$KIT/RESTORE.sh\" --list \\
+        --key escrow.key
+    TAPE_DEVICE=/dev/nst0 \"$KIT/RESTORE.sh\" --restore \\
+        --key escrow.key --all --to ./out
     age -d -i escrow.key -o catalog.db \"$KIT/catalog.db.age\""
             .to_string(),
         _ => "\
 as its key:
 
-    ./RESTORE.sh --list --key escrow.key
-    ./RESTORE.sh --restore --key escrow.key --all --to ./out
+    TAPE_DEVICE=/dev/nst0 ./RESTORE.sh --list --key escrow.key
+    TAPE_DEVICE=/dev/nst0 ./RESTORE.sh --restore \\
+        --key escrow.key --all --to ./out
     age -d -i escrow.key -o catalog.db catalog.db.age"
             .to_string(),
     }
@@ -1610,17 +1851,73 @@ fn key_lines(key: &str) -> String {
         .join("\n")
 }
 
+/// The escrow identity's FINGERPRINT (item 336) as one line of lowercase
+/// hex: the sha256 of the line `age-keygen -y` writes for `key`, the key and
+/// one newline, which is what `sha256sum escrow.pub` prints and what the
+/// sheet prints in groups ([`fingerprint_lines`]).
+pub fn fingerprint(key: &str) -> String {
+    let line = format!("{key}\n");
+    let mut hashing = crate::util::HashingReader::new(line.as_bytes());
+    std::io::copy(&mut hashing, &mut std::io::sink()).expect("reading a string cannot fail");
+    hashing.finalize_hex()
+}
+
+/// The cells of each row of the sheet's box for the escrow secret, after
+/// its printed prefix `AGE-SECRET-KEY-PQ-1`: 58 characters, as the box in
+/// [`render_cover_text`] draws them.
+pub const SECRET_BOX_ROWS: [usize; 3] = [20, 20, 18];
+
+/// The escrow secret as the sheet's box groups it (UX-7, ADR-0012 item
+/// 339): its prefix and first row on one line, then the other rows under
+/// the first, one character a cell, a space between, so the screen reads as
+/// the box is written. A secret of another shape is one line, whole.
+pub fn secret_rows(secret: &str) -> Vec<String> {
+    const PREFIX: &str = "AGE-SECRET-KEY-PQ-1";
+    let rest = match secret.strip_prefix(PREFIX) {
+        Some(rest) if rest.len() == SECRET_BOX_ROWS.iter().sum::<usize>() && rest.is_ascii() => {
+            rest
+        }
+        _ => return vec![secret.to_string()],
+    };
+    let mut rows = Vec::new();
+    let mut at = 0;
+    for (i, n) in SECRET_BOX_ROWS.iter().enumerate() {
+        let cells: Vec<String> = rest[at..at + n].chars().map(String::from).collect();
+        let lead = if i == 0 {
+            PREFIX.to_string()
+        } else {
+            " ".repeat(PREFIX.len())
+        };
+        rows.push(format!("{lead} {}", cells.join(" ")));
+        at += n;
+    }
+    rows
+}
+
+/// The characters of a key [`key_for_display`] shows before its `…`.
+const DISPLAY_KEY_CHARS: usize = 20;
+
+/// A public key as a line of output shows it (PQ-3, UX-7): a short key
+/// whole, a long one (a post-quantum key is 1,959 characters) as its first
+/// [`DISPLAY_KEY_CHARS`] characters, `…`, its length and its FINGERPRINT,
+/// the sheet's way of telling one key from another.
+pub fn key_for_display(key: &str) -> String {
+    let n = key.chars().count();
+    if n <= 2 * DISPLAY_KEY_CHARS {
+        return key.to_string();
+    }
+    let head: String = key.chars().take(DISPLAY_KEY_CHARS).collect();
+    format!("{head}… ({n} characters, FINGERPRINT {})", fingerprint(key))
+}
+
 /// The escrow identity's FINGERPRINT (item 336): the sha256 of the line
 /// `age-keygen -y` writes for it, the key and one newline (1,960 bytes,
 /// measured with age 1.3.2), in lowercase hex as `sha256sum escrow.pub`
 /// prints it, as two lines of eight groups of four digits, indented eight.
 /// Each line is one half of what `sha256sum` prints.
 fn fingerprint_lines(key: &str) -> String {
-    let line = format!("{key}\n");
-    let mut hashing = crate::util::HashingReader::new(line.as_bytes());
-    std::io::copy(&mut hashing, &mut std::io::sink()).expect("reading a string cannot fail");
-    let hex = hashing.finalize_hex();
-    hex.as_bytes()
+    fingerprint(key)
+        .as_bytes()
         .chunks(32)
         .map(|half| {
             let groups: Vec<&str> = half
@@ -1920,6 +2217,7 @@ mod tests {
             program.path(),
             None,
             &|_| Ok(String::new()),
+            &opens_ok,
             &KitAge::WITHOUT,
         )
         .unwrap_err();
@@ -2278,6 +2576,11 @@ mod tests {
         Ok(env!("CARGO_PKG_VERSION").to_string())
     }
 
+    /// The tests' stand-in ELF headers do not run: they open a catalog.
+    fn opens_ok(_: &Path) -> Result<()> {
+        Ok(())
+    }
+
     fn files_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()
@@ -2332,6 +2635,7 @@ mod tests {
             program.path(),
             Some(st.path()),
             &this_version,
+            &opens_ok,
             &KitAge::WITHOUT,
         )
         .expect("kit generation");
@@ -2414,6 +2718,7 @@ mod tests {
                 fake_program().path(),
                 Some(file),
                 &this_version,
+                &opens_ok,
                 &KitAge::WITHOUT,
             )
             .expect_err("refused");
@@ -2439,6 +2744,7 @@ mod tests {
             fake_program().path(),
             Some(st.path()),
             &|_: &Path| Ok("1.0.0".to_string()),
+            &opens_ok,
             &KitAge::WITHOUT,
         )
         .expect_err("refused");
@@ -2519,6 +2825,7 @@ mod tests {
                 running.path(),
                 given,
                 &this_version,
+                &opens_ok,
                 &KitAge::WITHOUT,
             )
             .unwrap();
@@ -2583,6 +2890,118 @@ mod tests {
         );
         let err = run("echo 'something else'").unwrap_err().to_string();
         assert!(err.contains("did not name a tapectl version"), "{err}");
+    }
+
+    /// A candidate script for [`opens_a_catalog`]: `--version` names this
+    /// release, and `init` runs `body` (with `$2` the `--home` it was given).
+    fn candidate(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'tapectl {v} (v{v})'; exit 0; fi\n{body}\n",
+                v = env!("CARGO_PKG_VERSION")
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    /// `f(program)`, tried again while exec says the script is busy (ETXTBSY:
+    /// another test thread forked while it was being written).
+    fn retry_busy<T>(f: impl Fn() -> Result<T>) -> Result<T> {
+        let mut last = None;
+        for _ in 0..20 {
+            match f() {
+                Err(e) if e.to_string().contains("Text file busy") => {
+                    last = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                r => return r,
+            }
+        }
+        Err(last.unwrap())
+    }
+
+    /// Item 339, RV-1: a candidate whose `--version` is right but whose
+    /// `init` dies of SIGILL (exit 132, as a shell reports it) is refused,
+    /// naming the status and the missing instruction; one that exits 0
+    /// without a catalog is refused too; one that makes `tapectl.db` in the
+    /// home it was given, with HOME and the pointer away from the real ones,
+    /// passes, and its throwaway home is gone after.
+    #[test]
+    fn a_static_candidate_must_open_a_catalog() {
+        let tmp = TempDir::new().unwrap();
+        let paths = home_in(&tmp);
+        let ill = candidate(tmp.path(), "ill", "exit 132");
+        let err = retry_busy(|| opens_a_catalog(&ill, &paths))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not open a catalog"), "{err}");
+        assert!(err.contains("132"), "names the status: {err}");
+        assert!(err.contains("SIGILL"), "{err}");
+        assert!(err.contains("instruction this CPU lacks"), "{err}");
+        assert!(err.contains("need AVX"), "{err}");
+
+        let empty = candidate(tmp.path(), "empty", "exit 0");
+        let err = retry_busy(|| opens_a_catalog(&empty, &paths))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("left no tapectl.db"), "{err}");
+        assert!(!err.contains("SIGILL"), "{err}");
+
+        let seen = tmp.path().join("seen");
+        let good = candidate(
+            tmp.path(),
+            "good",
+            &format!(
+                "[ \"$1\" = --home ] && [ \"$3 $4 $5 $6\" = 'init --operator probe --no-escrow' ] || exit 9\n\
+                 echo \"$HOME $TAPECTL_HOME_POINTER\" > {seen}\n\
+                 mkdir -p \"$2\" && : > \"$2/tapectl.db\"",
+                seen = seen.display()
+            ),
+        );
+        retry_busy(|| opens_a_catalog(&good, &paths)).expect("a candidate that opens a catalog");
+        let env = fs::read_to_string(&seen).unwrap();
+        let (home, pointer) = env.trim().split_once(' ').unwrap();
+        assert_eq!(pointer, "/nonexistent");
+        assert!(
+            Path::new(home).starts_with(paths.home.join("tmp")),
+            "HOME is the throwaway work directory: {home}"
+        );
+        assert!(!Path::new(home).exists(), "the probe's home is removed");
+    }
+
+    /// Item 339, RV-1: `generate` refuses such a candidate before anything
+    /// is written: the probe runs after the ELF and version checks pass.
+    #[test]
+    fn a_static_binary_that_cannot_open_a_catalog_is_refused_before_the_kit() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let paths = home_in(&tmp);
+        let st = elf_stand_in(false, X86_64);
+        let ill = candidate(tmp.path(), "ill", "exit 132");
+        let err = retry_busy(|| {
+            generate_with_programs(
+                &conn,
+                &paths,
+                &out,
+                fake_program().path(),
+                Some(st.path()),
+                &this_version,
+                // The stand-in ELF does not run; the script stands in for it.
+                &|_: &Path| opens_a_catalog(&ill, &paths),
+                &KitAge::WITHOUT,
+            )
+        })
+        .expect_err("refused");
+        let msg = err.to_string();
+        assert!(msg.contains("does not open a catalog"), "{msg}");
+        assert!(msg.contains("SIGILL"), "{msg}");
+        assert!(!out.exists(), "nothing written");
     }
 
     /// The copy is the RUNNING program: `generate` takes no program argument.
@@ -2725,7 +3144,9 @@ mod tests {
     /// the numbers are read off a secret the generator `init` uses makes,
     /// and pinned (age-keygen 1.3.2 `-pq` makes the same 77; it refuses a
     /// one-character-altered copy with "invalid checksum" and a lowercased one
-    /// as "unknown identity type"). A box with the wrong cell count would have
+    /// as "unknown identity type": that refusal means an age older than 1.3,
+    /// or a key line not typed as the paper shows it, in capitals, starting
+    /// AGE-SECRET-KEY-PQ-1; HEIR-4, item 339). A box with the wrong cell count would have
     /// the writer run out of room or leave a gap, and either invites the
     /// transcription error the checksum then catches only at recovery time.
     /// The secret itself is never printed by this test.
@@ -3106,11 +3527,11 @@ mod tests {
             .find("./RESTORE.sh --list --key escrow.key")
             .expect("the example lists the tape first");
         let all = txt
-            .find("./RESTORE.sh --restore --key escrow.key --all --to ./out")
+            .find("./RESTORE.sh --restore \\\n        --key escrow.key --all --to ./out")
             .expect("the example restores everything with --all");
         assert!(list < all, "--list comes before the restore");
         assert!(
-            !txt.contains("--restore --key escrow.key --to ./out"),
+            !txt.contains("--key escrow.key --to ./out\n"),
             "the bare restore example (no --all) is the defect"
         );
         let prose = flat(&txt);
@@ -3120,6 +3541,78 @@ mod tests {
             "--all with the escrow key is the way to get everything",
         ] {
             assert!(prose.contains(required), "missing {required:?}");
+        }
+    }
+
+    /// UX-7 (item 339): the secret on the screen is grouped as the box
+    /// groups it: the prefix and the first row on one line, the next rows
+    /// under it, the same cells per row as the box draws, each cell one
+    /// character at the column its `_` is in. Nothing is lost or added.
+    #[test]
+    fn the_secret_on_the_screen_is_grouped_as_the_box_is() {
+        let secret = crate::crypto::keys::generate_keypair().secret_key;
+        let rows = secret_rows(&secret);
+        assert_eq!(rows.len(), 3, "{rows:#?}");
+        let joined: String = rows.concat().chars().filter(|c| *c != ' ').collect();
+        assert_eq!(joined, secret);
+        let txt = render_cover_text(&facts_for(&[], &[]));
+        let boxed: Vec<&str> = txt.lines().filter(|l| l.contains("_ _")).collect();
+        assert_eq!(boxed.len(), 3, "{boxed:#?}");
+        for (row, (line, n)) in boxed.iter().zip(SECRET_BOX_ROWS).enumerate() {
+            assert_eq!(line.matches('_').count(), n, "row {row}");
+            // The box line is `|  ` then the row: the cells sit where the
+            // screen's characters sit.
+            let cells = line.trim_start_matches('|').trim_end_matches('|');
+            let cells = &cells[2..];
+            let screen = &rows[row];
+            for (i, c) in cells.char_indices() {
+                if c == '_' {
+                    let s = screen.as_bytes()[i] as char;
+                    assert!(s.is_ascii_alphanumeric(), "row {row} col {i}: {s:?}");
+                }
+            }
+        }
+        assert!(rows[0].starts_with("AGE-SECRET-KEY-PQ-1 "));
+        assert_eq!(secret_rows("AGE-SECRET-KEY-1ABC"), ["AGE-SECRET-KEY-1ABC"]);
+    }
+
+    /// UX-6 (item 339): every RESTORE.sh command line on the sheet names
+    /// the drive, as RESTORE.sh reads it (TAPE_DEVICE, /dev/nst0 when it is
+    /// not set), and one sentence says what TAPE_DEVICE is and that
+    /// /dev/nst0 is only the example. With age in the kit and without.
+    #[test]
+    fn every_restore_sh_line_on_the_sheet_names_tape_device() {
+        let in_kit = AgeFact::InKit {
+            version: "1.3.2".into(),
+            arch: "x86_64".into(),
+            age: (HEIR_AGE.age_sha256.into(), HEIR_AGE.age_bytes),
+            age_keygen: (HEIR_AGE.keygen_sha256.into(), HEIR_AGE.keygen_bytes),
+        };
+        assert!(
+            crate::volume::heir::RESTORE_SH.contains("DEVICE=\"${TAPE_DEVICE:-/dev/nst0}\""),
+            "the variable the sheet names is the script's"
+        );
+        for age in [None, Some(in_kit)] {
+            let mut f = facts_for(&[], &[]);
+            f.age = age;
+            let txt = render_cover_text(&f);
+            let runs: Vec<&str> = txt
+                .lines()
+                .filter(|l| l.contains("RESTORE.sh --") || l.contains("RESTORE.sh\" --"))
+                .collect();
+            assert!(runs.len() >= 3, "{runs:#?}");
+            for l in &runs {
+                assert!(
+                    l.trim_start().starts_with("TAPE_DEVICE=/dev/nst0 "),
+                    "{l:?}"
+                );
+            }
+            let flat = flat(&txt);
+            assert!(
+                flat.contains("TAPE_DEVICE names the tape drive RESTORE.sh reads")
+                    && flat.contains("/dev/nst0 is only the example"),
+                "{txt}"
+            );
         }
     }
 
@@ -3742,6 +4235,7 @@ mod tests {
             fake_program().path(),
             None,
             &this_version,
+            &opens_ok,
             &KitAge { source, pins },
         )
     }
@@ -3821,17 +4315,17 @@ mod tests {
             assert!(!text.contains("./age-keygen"), "{what}:\n{text}");
             assert!(!text.contains("./RESTORE.sh"), "{what}:\n{text}");
             let kit_path = text
-                .find("    KIT=/media/usb/heir-kit\n    export PATH=\"$KIT:$PATH\"\n")
+                .find("    KIT=\"$HOME/kit\"\n    export PATH=\"$KIT:$PATH\"\n")
                 .unwrap_or_else(|| panic!("{what}: the kit's folder goes first on PATH:\n{text}"));
             let check = text
                 .find(&file1_pair_check())
                 .unwrap_or_else(|| panic!("{what}: File 1's check:\n{text}"));
             assert!(kit_path < check, "{what}: PATH is set before the check");
             for line in [
-                "    \"$KIT/RESTORE.sh\" --list --key escrow.key\n",
-                "    \"$KIT/RESTORE.sh\" --restore --key escrow.key \\\n        --all --to ./out\n",
+                "    TAPE_DEVICE=/dev/nst0 \"$KIT/RESTORE.sh\" --list \\\n        --key escrow.key\n",
+                "    TAPE_DEVICE=/dev/nst0 \"$KIT/RESTORE.sh\" --restore \\\n        --key escrow.key --all --to ./out\n",
                 "    age -d -i escrow.key -o catalog.db \"$KIT/catalog.db.age\"\n",
-                "    \"$KIT/RESTORE.sh\" --restore \\\n        --paths-from",
+                "    TAPE_DEVICE=/dev/nst0 \"$KIT/RESTORE.sh\" --restore \\\n        --paths-from",
             ] {
                 assert!(text.contains(line), "{what} lacks {line:?}:\n{text}");
             }
@@ -3840,8 +4334,8 @@ mod tests {
                 "age 1.3.2 (age-encryption.org), the program that decrypts the tapes",
                 "It is static: it needs no library from the machine and no installation.",
                 "so that the age and age-keygen in it (age 1.3.2) run",
-                "Work in a folder of your own on this machine's disk, NOT on the kit's medium",
-                "Give the folder's real path, where the kit's medium is mounted",
+                "Work in a folder of your own on this machine's disk, NOT in the kit's folder or on its medium",
+                "Put the kit's folder (the copy in ~/kit, as above) first on PATH",
                 "type the secret, alone, on one line of a file in your own folder",
                 "age-LICENSE The licence age is distributed under (BSD 3-Clause)",
                 "This kit's folder holds age 1.3.2",
@@ -4210,6 +4704,186 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// HEIR-2 (item 339): a program runs for anyone only with all three
+    /// execute bits, as the kit's 0755 sets them. A medium that cannot keep
+    /// a mode cannot be made here (set_permissions succeeds on every disk a
+    /// test has), so the judge is tested on modes, and the read-back on
+    /// files whose modes the test sets, with the kit's own on a disk that
+    /// keeps them as the positive control.
+    #[test]
+    fn a_program_whose_execute_bits_did_not_stick_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(runs_as_a_program(0o100755));
+        assert!(runs_as_a_program(0o100777), "a umask=000 mount runs it");
+        for mode in [0o100644, 0o100600, 0o100700, 0o100744] {
+            assert!(!runs_as_a_program(mode), "{mode:o}");
+        }
+        let tmp = TempDir::new().unwrap();
+        let kept = tmp.path().join("kept");
+        let lost = tmp.path().join("lost");
+        for (f, mode) in [(&kept, 0o755), (&lost, 0o644)] {
+            fs::write(f, b"x").unwrap();
+            fs::set_permissions(f, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert_eq!(not_executable(&[kept, lost.clone()]).unwrap(), [lost]);
+        assert!(not_executable(&[tmp.path().join("gone")]).is_err());
+
+        // The positive control: a kit on this disk keeps every 0755.
+        let conn = conn_with_escrow();
+        let out = tmp.path().join("kit");
+        let report = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
+            .expect("kit generation");
+        assert!(report.not_executable.is_empty(), "{report:?}");
+    }
+
+    /// HEIR-2 (item 339): before its first command the sheet tells the
+    /// heir to copy the kit's folder to the machine's own disk, chmod its
+    /// programs there (age and age-keygen too when the kit holds them), and
+    /// that `bash RESTORE.sh` runs where the execute bit is missing. The
+    /// pair check then puts that copy first on PATH.
+    #[test]
+    fn the_sheet_says_copy_the_kit_to_a_disk_and_chmod_it_first() {
+        let in_kit = AgeFact::InKit {
+            version: "1.3.2".into(),
+            arch: "x86_64".into(),
+            age: (HEIR_AGE.age_sha256.into(), HEIR_AGE.age_bytes),
+            age_keygen: (HEIR_AGE.keygen_sha256.into(), HEIR_AGE.keygen_bytes),
+        };
+        for (age, chmod) in [
+            (
+                Some(in_kit),
+                "    chmod 755 ~/kit/RESTORE.sh ~/kit/age ~/kit/age-keygen \\\n        ~/kit/tapectl-*\n",
+            ),
+            (
+                None,
+                "    chmod 755 ~/kit/RESTORE.sh ~/kit/tapectl-*\n    cd ~/kit\n",
+            ),
+        ] {
+            let mut f = facts_for(&[], &[]);
+            f.age = age;
+            let txt = render_cover_text(&f);
+            let first = txt
+                .find("FIRST, COPY THIS KIT TO THE MACHINE'S OWN DISK")
+                .expect("the section");
+            let copy = txt
+                .find("    cp -r /media/usb/tapectl-heir-kit ~/kit\n")
+                .expect("the copy");
+            let at = txt.find(chmod).unwrap_or_else(|| panic!("{chmod:?}:\n{txt}"));
+            let pair = txt.find("HOW TO CHECK THE PAIR\n---").unwrap();
+            assert!(first < copy && copy < at && at < pair, "{txt}");
+            // Before every other command on the sheet.
+            for later in [
+                "    age-keygen -y",
+                "RESTORE.sh --list",
+                "RESTORE.sh\" --list",
+                "    tapectl catalog rebuild",
+                "    mt -f",
+                "    KIT=",
+            ] {
+                if let Some(n) = txt.find(later) {
+                    assert!(copy < n, "{later:?} comes after the copy:\n{txt}");
+                }
+            }
+            let flat = flat(&txt);
+            assert!(flat.contains("FAT or exFAT"), "{txt}");
+            assert!(flat.contains("\"Permission denied\""), "{txt}");
+            assert!(
+                flat.contains("bash runs the script all the same: bash ~/kit/RESTORE.sh,"),
+                "{txt}"
+            );
+        }
+    }
+
+    /// UX-4 (item 339): a kit made over an earlier kit of another release
+    /// removes that kit's `tapectl-<version>` and static build, which its
+    /// sheet does not name; another file (`RECOVERY-old.txt`) and a
+    /// directory named `tapectl-*` are named and left as they are.
+    #[test]
+    fn a_kit_over_an_older_release_removes_its_programs_and_names_the_rest() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        fs::create_dir_all(out.join("tapectl-notes")).unwrap();
+        for name in [
+            "tapectl-1.9.2",
+            "tapectl-1.9.2-x86_64-linux-musl",
+            "RECOVERY-old.txt",
+            "COVER.txt",
+        ] {
+            fs::write(out.join(name), name).unwrap();
+        }
+        let report = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
+            .expect("kit generation");
+        let running = format!("tapectl-{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            files_in(&out),
+            [
+                "COVER.txt",
+                "RECOVERY-old.txt",
+                "RESTORE.sh",
+                "catalog.db.age",
+                "escrow-kit.html",
+                running.as_str(),
+                "tapectl-notes",
+            ]
+        );
+        assert_eq!(
+            report.programs_removed,
+            [
+                out.join("tapectl-1.9.2"),
+                out.join("tapectl-1.9.2-x86_64-linux-musl")
+            ]
+        );
+        assert_eq!(
+            report.other_files,
+            [out.join("RECOVERY-old.txt"), out.join("tapectl-notes")]
+        );
+        assert_eq!(
+            fs::read(out.join("RECOVERY-old.txt")).unwrap(),
+            b"RECOVERY-old.txt"
+        );
+    }
+
+    /// UX-4 (item 339): regenerated without `--static-binary`, a kit removes
+    /// the static build of its own release that the earlier kit carried:
+    /// its sheet now says the kit holds none. With `--static-binary`, it is
+    /// written again and nothing is removed.
+    #[test]
+    fn a_kit_without_a_static_binary_removes_the_one_an_earlier_kit_carried() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let st = elf_stand_in(false, X86_64);
+        let program = fake_program();
+        let with_static = || {
+            generate_with_programs(
+                &conn,
+                &home_in(&tmp),
+                &out,
+                program.path(),
+                Some(st.path()),
+                &this_version,
+                &opens_ok,
+                &KitAge::WITHOUT,
+            )
+            .expect("kit generation")
+        };
+        let first = with_static();
+        assert!(first.programs_removed.is_empty(), "{first:?}");
+        let again = with_static();
+        assert!(again.programs_removed.is_empty(), "{again:?}");
+        assert!(again.other_files.is_empty(), "{again:?}");
+        assert!(out.join(static_asset_name()).exists());
+
+        let report = generate_with_program(&conn, &home_in(&tmp), &out, program.path())
+            .expect("kit generation");
+        assert_eq!(report.programs_removed, [out.join(static_asset_name())]);
+        assert!(!out.join(static_asset_name()).exists());
+        assert!(report.other_files.is_empty(), "{report:?}");
+        let txt = fs::read_to_string(&report.cover_txt).unwrap();
+        assert!(flat(&txt).contains("It is not in this kit"), "{txt}");
     }
 
     /// Item 336: a kit without age made over an earlier kit that carried

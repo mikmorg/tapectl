@@ -1,21 +1,23 @@
-# Handoff: tapectl 2.2.0 on home2, and what only you can do
+# Handoff: tapectl 2.3.0 on home2, and what only you can do
 
-> **Wait for the tag.** These steps are for `v2.2.0`. Until the coordinator tags it and says
+> **Wait for the tag.** These steps are for `v2.3.0`. Until the coordinator tags it and says
 > so, do not run them on home2. On 2026-12-07 the CTO required everything tapectl writes to
-> be post-quantum (ADR-0012 items 336 and 337): that is 2.2.0, and home2's first install is
-> 2.2.0, a fresh start with a NEW post-quantum escrow paper. `v2.1.1` is tagged as a tested
-> release that no host installs.
+> be post-quantum (ADR-0012 items 336 and 337): that is 2.2.0. On 2026-12-08 the CTO put the
+> fixes of the review of 2.2.0 ahead of home2 (item 339): home2's first install is 2.3.0, a
+> fresh start with a NEW post-quantum escrow paper. `v2.1.1` and `v2.2.0` are tagged as tested
+> releases that no host installs.
 
-Rewritten for tapectl 2.0.0 (Layout Version 3), brought to 2.1.1, and then to 2.2.0, the
-release the production run is done with (ADR-0012 items 324, 333, 336 and 337). The earlier versions, which carried the
+Rewritten for tapectl 2.0.0 (Layout Version 3), brought to 2.1.1, 2.2.0 and then 2.3.0, the
+release the production run is done with (ADR-0012 items 324, 333, 336, 337 and 339). The earlier versions, which carried the
 1.x installs and upgrades of home2 (the fresh start on 1.1.0, the in-place upgrades to 1.5.0
 and 1.8.0, and the fresh start on 1.8.1), are in git history (`git log -- docs/handoff.md`),
 and what each run did is in `docs/runs/`. The file answers one question: **which remaining
 work needs a person, and which does not?** What 2.0.0 changes is in
 [releases/2.0.0.md](releases/2.0.0.md), what 2.1.0 changes after it in
 [releases/2.1.0.md](releases/2.1.0.md), what 2.1.1 changes after that in
-[releases/2.1.1.md](releases/2.1.1.md), and what 2.2.0 changes last (post-quantum keys) in
-[releases/2.2.0.md](releases/2.2.0.md); what each step creates on the host is in
+[releases/2.1.1.md](releases/2.1.1.md), what 2.2.0 changes after that (post-quantum keys) in
+[releases/2.2.0.md](releases/2.2.0.md), and what 2.3.0 changes last (the review's fixes) in
+[releases/2.3.0.md](releases/2.3.0.md); what each step creates on the host is in
 [install.md](install.md).
 
 ## History: the 1.x steps
@@ -38,12 +40,12 @@ ADR-0014 gathers the rulings). Production is **home2**
 run below passes, **the cartridges L6-0001 and L6-0002 and home2's catalog are test articles**
 (items 235 to 238): they hold Layout 2 volumes of `keepsake` written by 1.9.2, and home2 runs
 1.9.2. **There is no upgrade from 1.x** (item 258): 2.x reaches home2 by a fresh start (item
-244), with 2.2.0 (items 336 and 337), and the order of the acceptance run is item 268. Production is
+244), with 2.3.0 (items 336, 337 and 339), and the order of the acceptance run is item 268. Production is
 gated on the whole of the build, the drill and the reads (items 248 and 262); the real-drive
 runs are the operator's, and `docs/design/v3-implementation-plan.md` (Stage 7) is the plan
 this file carries out on home2.
 
-## The release: 2.2.0
+## The release: 2.3.0
 
 On 2026-11-30 the CTO held the production run for 2.1.0 (ADR-0012 item 324): 2.1.0 carries
 RESTORE.sh's last fixes, so that the production cartridges carry the fixed script. `v2.1.0` was
@@ -54,14 +56,17 @@ the commit, staging about twice as fast, and the tape lock in `/run/tapectl`
 writes to be post-quantum (item 336): 2.1.1 was tagged and is installed nowhere, and 2.2.0
 carries 2.1.1 with every key post-quantum (age's `mlkem768x25519`), the tapes fenced against
 older readers, and the Heir Kit carrying age 1.3.2 ([releases/2.2.0.md](releases/2.2.0.md)).
-A 2.x home is never carried forward (item 337). Steps 2 to 4 are done with `v2.2.0`.
-`v2.0.0`, `v2.1.0` and `v2.1.1` stay tagged and released; home2 installs none of them.
+A 2.x home is never carried forward (item 337). On 2026-12-08 the CTO put the fixes of the
+review of 2.2.0 ahead of home2 (item 339): 2.3.0 carries 2.2.0 with the heir's texts and
+RESTORE.sh's fixes, a static build that runs without AVX, and the kit's and the operator's
+fixes ([releases/2.3.0.md](releases/2.3.0.md)). Steps 2 to 4 are done with `v2.3.0`.
+`v2.0.0`, `v2.1.0`, `v2.1.1` and `v2.2.0` stay tagged and released; home2 installs none of them.
 
 ## Who does what
 
 | | Step | Who |
 |---|---|---|
-| 1 | Tag `v2.2.0`, once the pull request from `pq` is merged and its whole chain has passed; CI builds the static binary. (`v2.1.1` was tagged on 2026-12-07 and is never installed, item 336; `v2.1.0` on 2026-12-01, item 328; `v2.0.0` on 2026-11-30, item 322) | the coordinator |
+| 1 | Tag `v2.3.0`, once the pull request from `r230` is merged and its whole chain has passed; CI builds the static binary and proves it runs without AVX. (`v2.2.0` was tagged on 2026-12-08 and is never installed, item 339; `v2.1.1` was tagged on 2026-12-07 and is never installed, item 336; `v2.1.0` on 2026-12-01, item 328; `v2.0.0` on 2026-11-30, item 322) | the coordinator |
 | 2 | The fresh start on home2: the host's tar, the old state aside, `first-run.sh` | **you** (sudo, the escrow paper, the cartridges) |
 | 3 | Erase L6-0001 and L6-0002 with the typed label, and write both at real scale | **you** |
 | 4 | The drill: a whole-tape restore at real scale with the Heir Kit's keys, and File 1's steps on a real cartridge; record it | **you** |
@@ -69,14 +74,14 @@ A 2.x home is never carried forward (item 337). Steps 2 to 4 are done with `v2.2
 
 ## Before you start
 
-- **Work inside tmux, on home2, with `v2.2.0` checked out.** `git fetch --tags && git checkout
-  v2.2.0`; `git describe --tags` must read `v2.2.0`.
+- **Work inside tmux, on home2, with `v2.3.0` checked out.** `git fetch --tags && git checkout
+  v2.3.0`; `git describe --tags` must read `v2.3.0`.
 - **A new escrow paper.** The old escrow identity is X25519, and 2.2.0 writes to none (item
   336): step 7 mints a NEW post-quantum escrow. Take the old key out of the local profile
   first, or step 7 refuses it by name:
 
   ```bash
-  grep -n ESCROW_PUBLIC_KEY ~/.config/tapectl/home2.local.profile   # an age1… line is the old one
+  grep -n ESCROW_PUBLIC_KEY ~/.config/tapectl/home2.local.profile   # a key not starting age1pq1 is the old one
   ```
 
   Delete or comment that line, and pass `--mint-escrow` (below). Have the paper ready: step 7
@@ -84,7 +89,9 @@ A 2.x home is never carried forward (item 337). Steps 2 to 4 are done with `v2.2
   keeps it. Write it by hand, check it with the cover sheet's FINGERPRINT once step 9 has made
   the kit (`age-keygen -y escrow.key > escrow.pub`, then `sha256sum escrow.pub`, with the kit's
   `age-keygen`: [Keys and recovery](keys-and-recovery.md) says how), and seal it in two failure
-  domains. No command replaces an escrow identity later (ADR-0005). The old paper and kits
+  domains. Then clear tmux's scrollback (`tmux clear-history`), which still holds the secret.
+  Before step 9, move the 1.9.2 kit aside, so the new kit is made in an empty folder and the old
+  one stays whole until the tidy: `mv ~/tapectl-heir-kit ~/tapectl-heir-kit-1.9.2`. No command replaces an escrow identity later (ADR-0005). The old paper and kits
   stay until the old tapes are erased, and are destroyed at the tidy.
 - **age 1.3.** Every key 2.2.0 makes is post-quantum, which only age 1.3 or later reads.
   `first-run.sh` step 2 requires `age` and `age-keygen` 1.3 or later and installs the pinned
@@ -142,7 +149,7 @@ escrow identity, its secret prints there once.
    sudo find "$D" -name .tapectl-unit.toml -delete
    ```
 
-5. **Install 2.2.0 and build the new home:**
+5. **Install 2.3.0 and build the new home:**
 
    ```bash
    scripts/first-run.sh --profile contrib/hosts/home2.profile --mint-escrow --to 12
@@ -150,14 +157,14 @@ escrow identity, its secret prints there once.
 
    - **step 2** checks the tar against the floor and refuses an older one, and requires age
      1.3 (installing the pinned v1.3.2, as above);
-   - **step 3** builds the release binary from the `v2.2.0` checkout and installs it;
-     `tapectl --version` reads `tapectl 2.2.0 (v2.2.0, <date>)`;
+   - **step 3** builds the release binary from the `v2.3.0` checkout and installs it;
+     `tapectl --version` reads `tapectl 2.3.0 (v2.3.0, <date>)`;
    - **step 5** creates the service user's home, **step 7** mints the new post-quantum escrow
      (write its secret on the paper now; never run this step under `script` or `tee`) and the
      new operator key, writes `[tar] binary`, and with `OPS_GROUP` writes `[ops] group` again;
    - **step 8** registers the drive with `post_warning_bytes = 99008M` from the profile;
-   - **step 9** generates the Heir Kit in `~/tapectl-heir-kit` (answer yes if it finds the
-     old one: its `catalog.db.age` is the old catalog), with this release's static binary and
+   - **step 9** generates the Heir Kit in `~/tapectl-heir-kit` (empty, once the 1.9.2 kit is
+     moved aside as above), with a copy of the installed tapectl and
      the pinned `age` and `age-keygen` v1.3.2 (and `age-LICENSE`), which it finds on the
      service user's PATH in `/usr/local/bin`. If it refuses the age it finds, its message says
      why: install the pinned one there, or run the kit by hand with `--age-dir`;
@@ -238,18 +245,21 @@ tape as soon as the first one reads back.
    ```
 
    Copy 2's step 13 regenerated the Heir Kit with both tapes in its catalog. It holds a copy
-   of the installed binary, `tapectl-2.2.0`, which needs this host's C library, and the
-   static `age` and `age-keygen` v1.3.2 the tapes need; the release's
-   static build goes in beside it with `key escrow-kit … --static-binary FILE`, and
-   `first-run.sh`'s step 9 does not pass that flag
-   ([Keys and recovery](keys-and-recovery.md#the-heir-kit) says how). Print the new
+   of the installed binary, `tapectl-2.3.0`, which needs this host's C library, and the
+   static `age` and `age-keygen` v1.3.2 the tapes need. Add the release's static build
+   (`key escrow-kit … --static-binary FILE`; step 9 does not pass that flag) only once it has
+   opened a catalog on home2: `./tapectl-2.3.0-x86_64-linux-musl --home "$(mktemp -d)" init
+   --operator probe --no-escrow` must succeed there (the kit makes the same check and refuses a
+   build that fails it). The release builds up to 2.2.0 die on a CPU without AVX, home2's
+   Westmere included; 2.3.0's is built and proven to run without it (ADR-0012 item 339;
+   [Keys and recovery](keys-and-recovery.md#the-heir-kit) says how to add it). Print the new
    `COVER.txt` and replace the one in each envelope, with the new `catalog.db.age`, the
    kit's `RESTORE.sh`, `age`, `age-keygen` and the binaries on the media; the handwritten
-   secret stays. For the next rebuild, keep the new escrow's public half: in a folder of your
-   own, `age-keygen -y escrow.key > escrow.pub` with the kit's `age-keygen`, check
-   `sha256sum escrow.pub` against the sheet's FINGERPRINT, and point the local profile's
-   `ESCROW_PUBLIC_KEY` at that file (`ESCROW_PUBLIC_KEY=/path/to/escrow.pub`). Delete
-   `escrow.key` afterwards: the secret lives on paper only.
+   secret stays. For the next rebuild, keep the new escrow's public half, which needs no
+   secret typed again: `tapectl-op key export OPERATOR-escrow > escrow.pub` (OPERATOR is the
+   profile's operator name; `tapectl-op key list` shows the alias), check `sha256sum
+   escrow.pub` against the sheet's FINGERPRINT, and point the local profile's
+   `ESCROW_PUBLIC_KEY` at that file (`ESCROW_PUBLIC_KEY=/path/to/escrow.pub`).
 
 ## The drill (step 4 of the plan; #548)
 
@@ -298,7 +308,7 @@ Send the coordinator the session's output (step 7's excepted) for the run record
   (the standard is not lowered to home2's toolchain: home2 gets a tar that meets the floor),
   281 (the design is not sized to `keepsake`), 288 and 289 (every unit continues at the
   early warning, and the queue is filled to it), and 336 and 337 (everything written is
-  post-quantum, and 2.2.0 is a fresh start).
+  post-quantum, and 2.2.0 is a fresh start), and 339 (the review's fixes come first: 2.3.0).
 - The process rules: `.claude/skills/unattended-run/SKILL.md` and the autopilot policy block.
 
 ## Records
@@ -308,7 +318,8 @@ Send the coordinator the session's output (step 7's excepted) for the run record
 | What 2.0.0 changes, for an operator | [releases/2.0.0.md](releases/2.0.0.md) |
 | What 2.1.0 changes after it | [releases/2.1.0.md](releases/2.1.0.md) |
 | What 2.1.1 changes after that | [releases/2.1.1.md](releases/2.1.1.md) |
-| What 2.2.0 changes last (post-quantum keys; the production release) | [releases/2.2.0.md](releases/2.2.0.md) |
+| What 2.2.0 changes after that (post-quantum keys) | [releases/2.2.0.md](releases/2.2.0.md) |
+| What 2.3.0 changes last (the review's fixes; the production release) | [releases/2.3.0.md](releases/2.3.0.md) |
 | The format, byte by byte | `docs/design/volume-format-v3.md` |
 | The build, task by task, and the acceptance run | `docs/design/v3-implementation-plan.md` (Stage 7) |
 | The coordinator's own entry | `docs/coordinator-handoff.md` |

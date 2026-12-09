@@ -22,7 +22,7 @@ tapectl init [OPTIONS]
     By default `init` generates it (ADR-0005) and prints its secret once. Use this only when you will adopt an existing escrow identity with `key import --escrow` instead, or in tests and tooling that register escrow separately.
 - `--escrow-public-key <KEY_OR_FILE>` — Adopt this escrow public key instead of minting one
   
-    An age1… literal, or a path to a .pub file. The disaster-recovery form: a rebuilt machine adopts the original recipient from the heir kit's cover sheet so every tape's receipts keep matching.
+    An age1pq1… literal, or a path to a .pub file. The disaster-recovery form: a rebuilt machine adopts the original recipient from the heir kit's cover sheet so every tape's receipts keep matching.
 - `--operator-key <PATH>` — Adopt this age identity file as the operator's key
   
     The SECRET, used instead of minting a pair, as `tenant add --adopt-key` does for a tenant: stored byte for byte as keys/<operator>-primary.age.key, mode 0600, and nothing is minted. A path only, never a key on the command line. Refused before anything is created when it is not one post-quantum identity (AGE-SECRET-KEY-PQ-1…), or when it is the secret of --escrow-public-key.

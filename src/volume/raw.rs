@@ -745,12 +745,7 @@ pub(crate) mod tests {
     }
 
     impl Store for FailsPartWay {
-        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-            self.inner.capacity()
-        }
-        fn execute(&mut self, src: &mut dyn std::io::Read, len: u64, sync: bool) -> Result<u64> {
-            self.inner.execute(src, len, sync)
-        }
+        crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
         fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
             if position != self.at {
                 return self.inner.read_file(position, sink);
@@ -761,9 +756,6 @@ pub(crate) mod tests {
             Err(TapectlError::TapeIo(
                 "read: Input/output error (os error 5)".to_string(),
             ))
-        }
-        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-            self.inner.reposition_for_resume(file_index)
         }
     }
 
@@ -1031,17 +1023,7 @@ pub(crate) mod tests {
         }
 
         impl Store for FaultAt {
-            fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                self.inner.capacity()
-            }
-            fn execute(
-                &mut self,
-                src: &mut dyn std::io::Read,
-                len: u64,
-                sync: bool,
-            ) -> Result<u64> {
-                self.inner.execute(src, len, sync)
-            }
+            crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
             fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
                 if position == self.at {
                     return Err(TapectlError::TapeIo(
@@ -1049,9 +1031,6 @@ pub(crate) mod tests {
                     ));
                 }
                 self.inner.read_file(position, sink)
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.inner.reposition_for_resume(file_index)
             }
         }
 

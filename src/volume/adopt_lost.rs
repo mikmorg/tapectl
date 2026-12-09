@@ -738,23 +738,7 @@ fn record_adoption(
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let mut promoted: Vec<(i64, String, String, i64)> = Vec::new();
-    for snapshot_id in snapshots {
-        let before: (String, String, i64) = tx.query_row(
-            "SELECT s.status, u.name, u.tenant_id
-             FROM snapshots s JOIN units u ON u.id = s.unit_id WHERE s.id = ?1",
-            params![snapshot_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        if tx.execute(
-            "UPDATE snapshots SET status = 'current'
-             WHERE id = ?1 AND status IN ('created', 'staged')",
-            params![snapshot_id],
-        )? > 0
-        {
-            promoted.push((snapshot_id, before.0, before.1, before.2));
-        }
-    }
+    let promoted = crate::volume::session::promote_sealed_snapshots(&tx, &snapshots)?;
     crate::volume::write::record_write_bookkeeping(&tx, volume_id, &layout, block_size)?;
     let adopted = format!(
         "adopted by `volume resume`: a write this catalog lost (restored from a backup taken \
@@ -804,26 +788,7 @@ fn record_adoption(
     )?;
     tx.commit()?;
 
-    for (snapshot_id, old_status, unit_name, tenant_id) in promoted {
-        if let Err(e) = events::log_field_change(
-            conn,
-            "snapshot",
-            snapshot_id,
-            &unit_name,
-            "sealed_current",
-            "status",
-            Some(&old_status),
-            "current",
-            Some(tenant_id),
-        ) {
-            tracing::warn!(
-                snapshot_id,
-                unit = %unit_name,
-                error = %e,
-                "adopted, but the snapshot-promotion audit row could not be written"
-            );
-        }
-    }
+    crate::volume::session::log_sealed_promotions(conn, promoted, "adopted");
     Ok(())
 }
 

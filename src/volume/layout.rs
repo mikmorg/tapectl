@@ -816,8 +816,9 @@ escrow key (a tenant's key has no route around it).
   tape this is: its `label`, `uuid`, `media_type` (the LTO generation),
   `cartridge_serial` and `tapectl_version`, where the front index and the
   seal marker are (`front_index`, `seal_marker`) and `requires` (a list of
-  features a reader must understand; it is empty on every tape of this
-  layout). It also prints the commands that read the next file, this guide:
+  features a reader must understand: empty on a tape tapectl 2.0 or 2.1
+  wrote, and `["mlkem768x25519"]` on one tapectl 2.2.0 or later wrote, which
+  needs age 1.3 or later). It also prints the commands that read the next file, this guide:
   "File 0's commands" in this guide means those.
 - **Unit**: one archived folder tree, the thing you restore by name (for
   example `photos/2019`). A unit can be stored in several versions, one
@@ -1118,7 +1119,10 @@ restore, as `--find-envelope` and `--list` print them ("bytes of stream":
 the size of the unit's files as stored, with a little tar framing; this is
 the size the restored files take, whether or not the unit was compressed);
 and, for the slice RESTORE.sh is working on, twice the largest slice of the
-unit, in its work directory. Doing it by hand ("Manual Recovery Steps") is
+unit, in its work directory. A file system also takes whole blocks for each
+file, so a unit of many small files takes much more room than its bytes:
+add at least 4 KiB for each file (`--list` prints the unit's paths; count
+them). Doing it by hand ("Manual Recovery Steps") is
 the same, more: the decrypted slices (the unit's stream size) rest on the
 disk beside the restored files (the unit's size again); delete a unit's
 slices once it is restored.
@@ -1136,9 +1140,10 @@ decrypted envelopes, the file tables among them: a unit of millions of
 files has a table of hundreds of MiB. `/tmp` is a small RAM disk on many
 systems (`df -h /tmp` says); if `/tmp` is small, set `TMPDIR` to a directory
 on a real disk with some GiB free (`TMPDIR=/big/disk/tmp ./RESTORE.sh ...`).
-RESTORE.sh checks the space before it reads a slice and names a full disk
-when it happens ("Nothing on the tape is wrong"); `--no-space-check` skips
-the check, and `--overwrite` finishes a restore once you have made room.
+RESTORE.sh checks the space before it reads a slice (by the files' bytes, so
+the allowance for small files is yours to make) and names a full disk when
+it happens ("Nothing on the tape is wrong"), with the command that goes on
+once you have made room; `--no-space-check` skips the check.
 
 For a whole box, the destination needs the sum of the sizes of the units
 you restore, whichever tapes they come from; the extra room for slices is
@@ -1147,8 +1152,8 @@ needed for one unit at a time.
 **Compressed units.** A unit that was stored compressed says so
 ("Compressed units"), and its slices on the tape are smaller than its
 files. The restored size is the unit's "bytes of stream", which
-`--find-envelope` and `--list` print, so there is nothing to guess: that is
-the room to have.
+`--find-envelope` and `--list` print, so compression is nothing to guess:
+that, with the allowance for small files above, is the room to have.
 
 ## Which device?
 
@@ -2385,9 +2390,10 @@ the tape was written, and the operator and escrow keys open every one.
 
 3. Try `age -d -i YOUR_KEY.age.key candidate.stripped > candidate.dec`.
    "no identity matched" means the file is not sealed to your key: try the
-   next one. "unknown identity type" means your age is older than 1.3 and
-   cannot read the key (`age --version`): use age 1.3 or later, and read
-   nothing into the failure. Any other error: real ciphertext can end in a zero byte, so
+   next one. "unknown identity type" means an age older than 1.3, or a key
+   line not typed as the paper shows it (in capitals, starting
+   `AGE-SECRET-KEY-PQ-1`): check `age --version` (1.3 or later), then the
+   key file. The candidate is not at fault. Any other error: real ciphertext can end in a zero byte, so
    re-append a single zero byte and retry, up to four times:
    `printf '\0' >> candidate.stripped`, then the `age -d` line again. The
    retries add up, they do not start over: after the first failure one zero
@@ -3205,7 +3211,9 @@ pub fn generate_recovery_md_at(
          Every file on this tape is sealed to post-quantum keys\n\
          (`AGE-SECRET-KEY-PQ-1...`), which only age 1.3 or later reads: an older\n\
          `age` opens no file of this tape, and refuses such a key file as\n\
-         `unknown identity type` (`age --version` says which you have).\n\
+         `unknown identity type` (`age --version` says which you have), as any\n\
+         age does a key line not typed as the paper shows it (in capitals,\n\
+         starting `AGE-SECRET-KEY-PQ-1`).\n\
          `age-keygen -y YOUR_KEY.age.key` (age 1.3 or later) shows whether a file is\n\
          a key at all (it prints that one key's public `age1pq1...` line, or an\n\
          error), and the guide on this tape (File 1, \"Which file is your key\")\n\
@@ -3323,7 +3331,7 @@ pub fn generate_recovery_md_at(
     s.push_str(RECOVERY_DAMAGE_SECTION);
     s.push_str(
         "## Troubleshooting\n\n\
-         - **age: \"failed to decrypt and authenticate payload chunk\"** (age 1.1.1) — the\n\
+         - **age: \"failed to decrypt and authenticate payload chunk\"** (age 1.3.2) — the\n\
            file still has 512KB block padding, or a part of it is damaged. Re-run\n\
            `truncate -s <bytes>` to the exact `encrypted_bytes` shown above (a slice's\n\
            `size_bytes` in MANIFEST.toml is its PLAIN length: never trim to that); if the\n\
@@ -3338,9 +3346,10 @@ pub fn generate_recovery_md_at(
            against the file table names what is missing; tar's exit status never does.\n\
          - **sha256 mismatch** — re-read the slice from tape; a short read or the wrong\n\
            block mode (must be 512KB fixed) is the usual cause.\n\
-         - **age: \"unknown identity type\"** (reading a key file) — your `age` is\n\
-           older than 1.3 and cannot read a post-quantum key (`age --version`); use\n\
-           age 1.3 or later. The key and the slice are not at fault.\n\
+         - **age: \"unknown identity type\"** (reading a key file) — an `age` older\n\
+           than 1.3, which cannot read a post-quantum key, or a key line not typed as\n\
+           the paper shows it (in capitals, starting `AGE-SECRET-KEY-PQ-1`). Check\n\
+           `age --version` (1.3 or later), then the key file. The slice is not at fault.\n\
          - **age: \"no identity matched any of the recipients\"** — none of the keys\n\
            you passed is the one this slice was sealed to. It may be an older key from\n\
            before a rotation (see \"Which key\"), or the operator key, which can read\n\
@@ -5935,7 +5944,45 @@ verify any entry by hashing the file it describes.
         );
     }
 
-    /// #526: only messages `age` itself prints (age 1.1.1), and a slice's
+    /// ADR-0012 item 339 (HEIR-3, HEIR-4, PROOF-2, PROOF-3): "unknown identity
+    /// type" is an age older than 1.3 OR a key line not typed as the paper
+    /// shows it; `requires` is empty only on a tape 2.0 or 2.1 wrote; the
+    /// payload-chunk error is credited to the age that reads these tapes; and
+    /// the room for a restore allows for many small files.
+    #[test]
+    fn the_texts_name_a_miscopied_key_the_requires_list_and_small_files_honestly() {
+        let g = flat_text(&generate_system_guide_v2_for_media("RV2", 20, "LTO-6"));
+        let md = flat_text(&generate_recovery_md("L", "t", &[], &[]));
+        for (what, text) in [("File 1", &g), ("RECOVERY.md", &md)] {
+            assert!(
+                text.contains("not typed as the paper shows it"),
+                "{what}: {text}"
+            );
+            assert!(text.contains("starting `AGE-SECRET-KEY-PQ-1`"), "{what}");
+            assert!(
+                !text.contains("The key and the slice are not at fault"),
+                "{what}"
+            );
+            assert!(!text.contains("read nothing into the failure"), "{what}");
+            assert!(!text.contains("age 1.1.1"), "{what}");
+        }
+        assert!(md.contains("(age 1.3.2)"), "{md}");
+        assert!(
+            !g.contains("it is empty on every tape of this layout"),
+            "{g}"
+        );
+        assert!(
+            g.contains("empty on a tape tapectl 2.0 or 2.1 wrote, and `[\"mlkem768x25519\"]`"),
+            "{g}"
+        );
+        assert!(g.contains("at least 4 KiB for each file"), "{g}");
+        assert!(
+            !g.contains("nothing to guess: that is the room to have"),
+            "{g}"
+        );
+    }
+
+    /// #526: only messages `age` itself prints (age 1.3.2), and a slice's
     /// size on tape is `encrypted_bytes`, never the manifest's plain
     /// `size_bytes`.
     #[test]

@@ -940,13 +940,7 @@ fn rebuild_contacted(
     // binding the catalog already holds, which is the one thing a rebuild
     // can contradict: a row saying this volume lives on cartridge A while
     // the drive reports B.
-    let claim_volume_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            rusqlite::params![&ident.label],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let claim_volume_id: Option<i64> = crate::db::queries::volume_id(conn, &ident.label)?;
     // Issue #221: this can itself teach a bound cartridge row its serial
     // (`record_medium_serial`, committed straight to `conn` — there is no
     // `tx` yet) and print the "learnt" note to stderr. `report` does not

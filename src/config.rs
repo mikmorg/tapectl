@@ -2690,16 +2690,6 @@ impl TapectlPaths {
         }
     }
 
-    /// Paths under [`default_home`].
-    ///
-    /// Prefer [`crate::startup::resolve`] for anything on the startup path:
-    /// it honours `--home`/`TAPECTL_HOME`/`--config` and refuses an unset
-    /// `HOME` instead of inheriting this function's `/root` last resort
-    /// (issue #228).
-    pub fn default_paths() -> Self {
-        Self::new(default_home())
-    }
-
     /// Create all directories if they don't exist, and tighten every one
     /// (freshly created or pre-existing) to 0700.
     ///

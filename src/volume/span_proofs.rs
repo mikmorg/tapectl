@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection};
@@ -28,7 +28,7 @@ use crate::cli::cartridge::CartridgeCommands;
 use crate::cli::volume::StagingRelease;
 use crate::config::{Config, LtoBackendConfig, TapectlPaths};
 use crate::error::Result;
-use crate::store::{CapacityReport, EarlyWarning, MemStore, Store};
+use crate::store::{MemStore, Store};
 use crate::tape::contact::{ContactSite, ContactSlot, Medium, Operation};
 use crate::volume::format::ParsedIndexEntry;
 use crate::volume::restore::repair_tests::tests::{Reply, TestBay};
@@ -125,9 +125,7 @@ impl<'c> Drive<'c> {
 }
 
 impl Store for Drive<'_> {
-    fn capacity(&mut self) -> Result<CapacityReport> {
-        self.medium.capacity()
-    }
+    crate::delegate_store!(medium: capacity, early_warning, read_file, reposition_for_resume, reposition_at_most, blank_at_bot, eod_at_or_before, files_on_medium);
     fn execute(&mut self, src: &mut dyn Read, len: u64, sync: bool) -> Result<u64> {
         if let Warn::InSlice(unit, n) = self.warn {
             let at = planned_position(self.conn, &self.label, unit, n);
@@ -144,27 +142,6 @@ impl Store for Drive<'_> {
             }
         }
         self.medium.execute(src, len, sync)
-    }
-    fn early_warning(&self) -> Option<EarlyWarning> {
-        self.medium.early_warning()
-    }
-    fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-        self.medium.read_file(position, sink)
-    }
-    fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-        self.medium.reposition_for_resume(file_index)
-    }
-    fn reposition_at_most(&mut self, file_index: u32) -> Result<u32> {
-        self.medium.reposition_at_most(file_index)
-    }
-    fn blank_at_bot(&mut self) -> Result<bool> {
-        self.medium.blank_at_bot()
-    }
-    fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-        self.medium.eod_at_or_before(position)
-    }
-    fn files_on_medium(&mut self) -> Result<Option<u32>> {
-        self.medium.files_on_medium()
     }
 }
 

@@ -21,7 +21,8 @@
 //! reads with one that says v1.3.2. When a real `age` 1.3 or later is on `PATH`, it opens an
 //! envelope and a slice of the tape to the bytes tapectl's own reader gives; when none is, the
 //! test says SKIPPED and passes, unless `TAPECTL_REQUIRE_HEIR_TOOLS=1` (the Ubuntu 26.04
-//! container sets it), where a missing or older `age` fails it.
+//! container sets it, and so does CI's heir job, which installs the pinned age v1.3.2; ADR-0012
+//! item 339), where a missing or older `age` fails it.
 //!
 //! THE RULE. This fixture is never re-recorded to make a test pass. A later build that
 //! cannot read it has broken the format, and that is the CTO's decision, as a change to a

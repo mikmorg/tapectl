@@ -22,6 +22,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   TARGET: x86_64-unknown-linux-musl
+  # The C the crates build (SQLite, zstd, xz, ring) at the baseline x86-64, with no AVX
+  # (ADR-0012 item 339, REL-1): the assets up to 2.2.0 died with SIGILL on a CPU without AVX,
+  # home2's Westmere among them. The step "Prove it runs without AVX" holds this.
+  CFLAGS_x86_64_unknown_linux_musl: "-march=x86-64 -mtune=generic"
 
 jobs:
   static-binary:
@@ -47,7 +51,7 @@ jobs:
         # musl-gcc: rusqlite's bundled SQLite is C, built for the musl target.
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools file
+          sudo apt-get install -y musl-tools file qemu-user
 
       - name: Build (release, static)
         run: cargo build --release --locked --target "$TARGET"
@@ -97,6 +101,21 @@ jobs:
           (cd dist && sha256sum "$name" > SHA256SUMS && cat SHA256SUMS)
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Prove it runs without AVX
+        # ADR-0012 item 339 (REL-1): the asset must open a catalog on an emulated Westmere,
+        # and the v2.2.0 asset, which dies there, is the control that the emulator refuses AVX.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NAME: ${{ steps.asset.outputs.name }}
+        run: |
+          set -euo pipefail
+          mkdir -p control
+          gh release download v2.2.0 --pattern 'tapectl-2.2.0-x86_64-linux-musl' --dir control
+          echo "b7a29992961cbd174ee1092ab578e6f6eb880b2cf2e29020f66282f56db6bdec  control/tapectl-2.2.0-x86_64-linux-musl" | sha256sum -c -
+          chmod 0755 control/tapectl-2.2.0-x86_64-linux-musl
+          scripts/prove-static-asset.sh --expect-sigill control/tapectl-2.2.0-x86_64-linux-musl
+          scripts/prove-static-asset.sh "dist/$NAME"
 
       - name: Attach to the release
         env:

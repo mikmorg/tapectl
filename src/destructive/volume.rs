@@ -172,13 +172,8 @@ pub(crate) struct Unretire {
 /// taken before anything is read; a dry run takes none), and
 /// [`plan_volume_return`]. Writes nothing; a refusal is an `Err`.
 pub(crate) fn plan_unretire(conn: &Connection, label: &str, dry_run: bool) -> Result<Unretire> {
-    let vol_id: i64 = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+    let vol_id: i64 = crate::db::queries::volume_id(conn, label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(label.to_string()))?;
     let _volume_lock = if dry_run {
         None
     } else {
@@ -271,6 +266,10 @@ pub(crate) struct VolumeReturn {
     pub(crate) cartridge_back: Option<(i64, String)>,
 }
 
+/// The event that moved a volume into `retired`: its id, action, old value,
+/// details and timestamp ([`plan_volume_return`]).
+type Retirement = (i64, String, Option<String>, Option<String>, String);
+
 /// Read what `volume retire` recorded of `vol_id`'s retirement and decide
 /// whether [`crate::cli::operations::volume_unretire`] may undo it, or refuse, naming why. Read
 /// again inside the transaction that writes the change.
@@ -301,18 +300,18 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
     // retirement of a volume already retired (`volume retire` accepts any
     // status; `cartridge retire` logs every volume on its cartridge), which
     // records no status to return to.
-    let retirement: Option<(i64, String, Option<String>, Option<String>)> = conn
+    let retirement: Option<Retirement> = conn
         .query_row(
-            "SELECT id, action, old_value, details FROM events
+            "SELECT id, action, old_value, details, timestamp FROM events
              WHERE entity_type = 'volume' AND entity_id = ?1
                AND field = 'status' AND new_value = 'retired'
                AND (old_value IS NULL OR old_value <> 'retired')
              ORDER BY id DESC LIMIT 1",
             params![vol_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((event_id, action, before, details)) = retirement else {
+    let Some((event_id, action, before, details, retired_at)) = retirement else {
         return Err(TapectlError::Other(format!(
             "volume \"{label}\" is retired, but the catalog has no record of how: no event \
              moved it to retired (a catalog rebuilt from tape keeps no history). `volume \
@@ -406,6 +405,9 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
                  back. Nothing was changed."
             )));
         }
+        // ADR-0012 item 339 (RV-3): an erase tapectl began after the
+        // retirement and never recorded.
+        refuse_an_unrecorded_erase(conn, (vol_id, label), (*cartridge_id, barcode), &retired_at)?;
         // The retirement freed the cartridge (it was the last live volume on
         // it): the cartridge's own status change, at or after the
         // retirement's, is undone with it. A volume in service is never on a
@@ -428,4 +430,88 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
         status_before,
         cartridge_back,
     })
+}
+
+/// **An erase tapectl began and did not record keeps a volume out of
+/// service** (ADR-0012 item 339, RV-3, amending item 327's reading). Both
+/// unretires call it for each volume they would return: `volume unretire`
+/// ([`plan_volume_return`]) and `cartridge unretire`
+/// (`super::cartridge::plan_unretire`).
+///
+/// A `cartridge erase` can begin and not be recorded: it stops part-way, its
+/// read-back is inconclusive, its record fails, or its process dies. Its
+/// contact journal still holds it: a `cartridge_contacts` row of operation
+/// `cartridge erase` on the cartridge (the chip serial names it at the
+/// contact's open, `tape::contact`). One opened at or after the volume's
+/// retirement (`retired_at`, its event's timestamp) refuses the return
+/// unless something answers it:
+/// - an `erased` event on the cartridge at or after the contact's open (the
+///   erase, or `cartridge mark-erased`, recorded it; `volume unretire`'s
+///   older rule refuses that state first, in its own words);
+/// - a full verify of this volume that passed, started at or after the
+///   contact closed (or opened, for one that never closed): the tape read
+///   whole after the erase. `started_at` and not `completed_at`, because a
+///   continued readback is dated from its oldest checkpoint (`db::stats`),
+///   so one that leaned on reads from before the erase does not count.
+///
+/// A contact that **closed without reaching the erase** is no such erase
+/// and does not refuse. The erase journals a chip re-read
+/// (`mam_journal.hook` `cartridge_erase_recheck`) after the label is typed
+/// and File 0 is read again, and immediately before it writes
+/// (`volume::erase::erase_in_contact`, step 4); every refusal before that
+/// point (a dry run, a tape with nothing to erase, the catalog's
+/// cross-check, a wrong label) wrote nothing. A contact left open (its
+/// process died) proves nothing either way and refuses.
+///
+/// Event, contact and verify times are three tables' `datetime('now')`, to
+/// the second, on one clock: there is no shared sequence to order them by.
+/// They are compared by `julianday`, and a tie counts as "after", so a
+/// same-second ambiguity refuses rather than returns.
+pub(super) fn refuse_an_unrecorded_erase(
+    conn: &Connection,
+    (vol_id, label): (i64, &str),
+    (cartridge_id, barcode): (i64, &str),
+    retired_at: &str,
+) -> Result<()> {
+    let began: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT cc.id, cc.opened_at FROM cartridge_contacts cc
+             WHERE cc.cartridge_id = ?1 AND cc.operation = ?2
+               AND julianday(cc.opened_at) >= julianday(?3)
+               AND (cc.closed_at IS NULL
+                    OR EXISTS (SELECT 1 FROM mam_journal mj
+                                WHERE mj.contact_id = cc.id AND mj.hook = ?4))
+               AND NOT EXISTS (SELECT 1 FROM events e
+                                WHERE e.entity_type = 'cartridge'
+                                  AND e.entity_id = cc.cartridge_id
+                                  AND e.action = 'erased'
+                                  AND julianday(e.timestamp) >= julianday(cc.opened_at))
+               AND NOT EXISTS (SELECT 1 FROM verification_sessions vs
+                                WHERE vs.volume_id = ?5 AND vs.verify_type = 'full'
+                                  AND vs.outcome = 'passed'
+                                  AND julianday(vs.started_at)
+                                      >= julianday(COALESCE(cc.closed_at, cc.opened_at)))
+             ORDER BY cc.id DESC LIMIT 1",
+            params![
+                cartridge_id,
+                crate::tape::contact::Operation::CartridgeErase.as_str(),
+                retired_at,
+                crate::tape::mam_journal::Hook::CartridgeEraseRecheck.as_str(),
+                vol_id,
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match began {
+        None => Ok(()),
+        Some((contact, opened_at)) => Err(TapectlError::Other(format!(
+            "volume \"{label}\" does not return to service: a `cartridge erase` of cartridge \
+             {barcode} began after the retirement and was not recorded (contact {contact}, \
+             opened {opened_at} UTC). It stopped part-way, its read-back was inconclusive, its \
+             record failed, or its process ended, so the tape may be partly or wholly erased. \
+             To finish the erase, load cartridge {barcode} and run `tapectl cartridge erase`. \
+             To prove the tape whole first, run `tapectl volume verify {label}`: a full verify \
+             that passes, started after the erase, lets the volume return. Nothing was changed."
+        ))),
+    }
 }

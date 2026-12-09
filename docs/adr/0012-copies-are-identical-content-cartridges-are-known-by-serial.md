@@ -4820,3 +4820,77 @@ second step).
      - **2.2.0 is merged and tagged.** PR #630 carries it. Once its CI passes, the
        coordinator fast-forwards `master` and tags `v2.2.0` on that commit. home2's first
        install is 2.2.0, a fresh start (`docs/handoff.md`), then the drill (#548).
+
+## Amendment, 2026-12-08: the review of 2.2.0
+
+After the whole-project review of 2.2.0 (`docs/audits/2026-12-08-whole-project-review-2.2.0.md`,
+#631), the CTO answered its decisions RV-1 to RV-6: "2.3.0 first", "Amend, refuse" and
+"Ratify as recommended".
+
+339. **2.3.0 comes before home2's fresh start, and carries the review's fixes.** (2026-12-08.)
+     - **RV-2: one more round of the heir's script and texts, as 2.3.0.** It carries:
+       - HEIR-1: a key file age cannot read is a fault in that file, not envelope damage;
+       - HEIR-3: a full destination is named as one;
+       - HEIR-4: "unknown identity type" means an age older than 1.3 *or* a key not typed
+         as the paper shows it;
+       - HEIR-5, HEIR-8, PROOF-2 and PROOF-3.
+
+       They move the RESTORE.sh, File 1 and RECOVERY.md pins. Each fix has its failing test
+       first, and each pin moves in a commit of its own, under item 268's authorization, which
+       is open until the drill passes. The recorded tapes are not re-recorded: the new script
+       reads both (item 317). The on-tape bytes change, so this is a minor version (item 201).
+       home2's fresh start (`docs/handoff.md`) waits for 2.3.0's tag.
+     - **RV-3: amends item 327's reading.** A tapectl erase can begin and not be recorded: it
+       stops part-way, its check is inconclusive, its record fails, or the process dies. Its
+       contact journal still holds it (a `cartridge_contacts` row, operation `cartridge erase`,
+       on that cartridge, opened after the retirement). `volume unretire` and `cartridge
+       unretire` refuse such a volume until an `erased` event answers that contact. The
+       refusal names `cartridge erase` to finish, or `volume verify` to prove the tape whole.
+       Item 327's reading still holds for an erase tapectl never ran. `cartridge unretire`
+       takes each mounted volume's session lock, as retire and mark-erased do, and `cartridge
+       erase` re-reads `is_given_up` after taking its locks (DELTA-2).
+     - **RV-1: the release asset.**
+       - The release workflow builds the C at a baseline x86-64 target.
+       - It proves the asset by opening a catalog on a CPU without AVX.
+       - `key escrow-kit --static-binary` checks a candidate the same way, not by
+         `--version` alone.
+       - Until an asset is shown to run on home2, the handoff does not add `--static-binary`
+         to home2's kit, and `keys-and-recovery.md` does not promise "any Linux on x86_64".
+
+       The older tags' assets stay as they are. 2.3.0's notes say that none of them runs
+       without AVX.
+     - **RV-4:** CI's heir job fetches the pinned age and runs `heir_restore`,
+       `heir_restore_s6` and `recorded_tape_2_2_0` whole under `TAPECTL_REQUIRE_HEIR_TOOLS=1`.
+     - **RV-5:** the review's low-risk simplifications S1 to S4, S5a and S6, and the help's
+       global options printed once. S6's `.ok()` → `?` is a behaviour change, in a commit of its
+       own. S5b, S7 and S8 wait for R8. The `research` feature, `pipeline_trace.rs`, the
+       overlapping reports and the command surface wait for after the drill.
+     - **RV-6:** the review's other (b) findings go into 2.3.0 as ordinary fixes: HEIR-2's kit
+       sheet and mode check, the UX lows, PQ-3, SIMPLIFY-1, PROOF-4 to PROOF-12 and ADR-0019's
+       lock sentence. The (c) lows stay in the record.
+
+## Amendment, 2026-12-09: 2.3.0's chain, the merge and the tag
+
+340. **2.3.0's chain is green, and 2.3.0 is merged and tagged under item 339.** (2026-12-09.)
+     - **The chain.** It ran whole on `02474db5`, every leg green
+       (`docs/runs/2026-12-09-2.3.0-chain-02474db5.md`). That includes the Ubuntu 26.04
+       container as uid 1000 with the real age v1.3.2 for the heir suites, the gate's 85 legs,
+       and the upgrade from `v2.2.0`. One gate leg waited out its lock behind another
+       project's job and was run again, judged by name.
+     - **After the chain, two changes, each proven where it runs.**
+       - `d29e10e5`: `setup`'s old-age text named the secret key's prefix, which its tests
+         forbid. CI's main job, which has no age, found it. Proven with only age 1.2.1 on
+         PATH: red, then green.
+       - `d87b9e1e`: PROOF-10, which item 339's RV-6 put into 2.3.0 and no worker carried.
+         `check-docs.py` reads flags from the help's option lines only. Its self-test is red
+         on the old parser and green on the new; the docs show 0 findings.
+     - **The pins** that moved are the ones item 339 names: `FILE_1_LTO8`, `FILE_1_LTO6`,
+       `RECOVERY_TENANT`, `RECOVERY_OPERATOR` and `RESTORE_SH_SHA256` (twice), each in a
+       commit of its own. `CAP94` did not move. File 0, the seal, MANIFEST, the front index and
+       the tables are byte-identical to 2.2.0's.
+     - **The merge and the tag** are item 339's ("2.3.0 first", ratified with the whole chain,
+       the pull request, the merge and the tag). `r230` lands on `master` (PR #632) and is
+       tagged `v2.3.0`. The release workflow proves the static asset on a CPU without AVX
+       before it attaches it.
+     - **home2's fresh start** is the operator's, with `v2.3.0` (`docs/handoff.md`). The static
+       build goes into home2's kit only once it has opened a catalog on home2.

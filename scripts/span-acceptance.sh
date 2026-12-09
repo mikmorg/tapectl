@@ -9,7 +9,8 @@
 #     with --keep-staging and ended by the drive's REAL early warning inside that unit. Its
 #     write row is `range`, every written position at or before ended_after; what was written
 #     past the warning reads back (item 114); File 0 and the short seal state
-#     `requires = []` (Layout 3: neither is a feature a reader must know, item 258(a)).
+#     `requires = ["mlkem768x25519"]` (2.2.0 on, item 336; spanning is not a feature a reader
+#     must know, item 258(a)).
 #   2 RESTORE.sh, read off tape 1, restores tape 1's range (each slice read, checked, decrypted
 #     and handed to tar as it is read; Layout 3 keeps no slice in its --work directory, item
 #     267) and stops at its prompt for the next cartridge. The script HOLDS that run: its
@@ -803,8 +804,10 @@ begin_step 1a setup "a throwaway home, the unit's copy and the filler staged, th
 run init 0 tctl init --operator "$OPERATOR" --no-escrow
 run escrow 0 tctl key generate --escrow
 # Post-quantum (ADR-0012 item 336): the secret is AGE-SECRET-KEY-PQ-1 and 58
-# more, the public key age1pq1 and 1,952 more.
-ESCROW_SECRET="$(grep -oE 'AGE-SECRET-KEY-PQ-1[A-Z0-9]{58}' "$STEP_DIR/escrow.out" "$STEP_DIR/escrow.err" | sed -n 1p | sed 's/^[^:]*://')"
+# more, the public key age1pq1 and 1,952 more. The secret is printed in rows
+# of spaced cells, as the Heir Kit's box has them (item 339, UX-7): the
+# spaces and line ends go before the match.
+ESCROW_SECRET="$(cat "$STEP_DIR/escrow.out" "$STEP_DIR/escrow.err" | tr -d ' \n' | grep -oE 'AGE-SECRET-KEY-PQ-1[A-Z0-9]{58}' | sed -n 1p)"
 [ -n "$ESCROW_SECRET" ] || fail "key generate --escrow printed no secret"
 ESCROW_PUB="$(grep -ohE 'age1pq1[a-z0-9]+' "$STEP_DIR/escrow.out" "$STEP_DIR/escrow.err" | sed -n 1p)"
 [ -n "$ESCROW_PUB" ] || fail "key generate --escrow printed no public key"

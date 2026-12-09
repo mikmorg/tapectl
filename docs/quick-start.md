@@ -43,8 +43,8 @@ It checks `sg3-utils`, `age` and `mt-st` later and prints the install line for w
 missing.
 
 `age` must be 1.3 or later: every key tapectl 2.2.0 makes is post-quantum, and an older
-age cannot read one. Setup checks only that an `age` is there, not its version, and the
-`age` package of Debian 13 and Ubuntu 26.04 is 1.2.1, too old. Take age v1.3.2 from its
+age cannot read one. Setup checks the version and names an older age, and the `age`
+package of Debian 13 and Ubuntu 26.04 is 1.2.1, too old. Take age v1.3.2 from its
 release (<https://github.com/FiloSottile/age/releases>; a static `age` and `age-keygen`
 that need no installation) and put them first on PATH, in `/usr/local/bin` say; the Heir
 Kit in step 3 copies that build and no other.
@@ -155,7 +155,8 @@ verify it with: tapectl config check
 ================================================================================
 
   escrow:   age1pq1r6mm0yx9…
-            (the SECRET was printed above, once: copy it onto paper now, and keep it in two places; ADR-0005)
+            FINGERPRINT <64 hexadecimal digits>
+            (the SECRET was printed above, once: copy it onto paper now, check it with `age-keygen -y escrow.key | sha256sum`, and keep it in two places; ADR-0005)
 
 5. Locations: the places cartridges are kept
   two places, so one copy survives what happens to the other (a fire, a flood, a burglary)

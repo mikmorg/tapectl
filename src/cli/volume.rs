@@ -2925,15 +2925,12 @@ pub fn run(
             // after this verify's own row is recorded, since that row may be
             // the very evidence that makes an aborted session adoptable. The
             // one derivation `volume resume` itself uses (#96).
-            let volume_resume_would_reconfirm: bool = conn
-                .query_row(
-                    "SELECT id FROM volumes WHERE label = ?1",
-                    [label.as_str()],
-                    |r| r.get::<_, i64>(0),
-                )
-                .ok()
-                .and_then(|id| crate::volume::session::resume_would_reconfirm(conn, id).ok())
-                .unwrap_or(false);
+            let volume_resume_would_reconfirm: bool =
+                crate::db::queries::volume_id(conn, label.as_str())
+                    .ok()
+                    .flatten()
+                    .and_then(|id| crate::volume::session::resume_would_reconfirm(conn, id).ok())
+                    .unwrap_or(false);
             // #582 (item 302): a clean full verify leaves the quarantine of a
             // row a rebuild recorded from an unreadable seal; said, not silent.
             let seal_unreadable_kept = report.failed == 0
@@ -2942,12 +2939,10 @@ pub fn run(
                 && tier == Tier::Integrity
                 && crate::volume::rebuild::seal_unreadable_pending(
                     conn,
-                    conn.query_row(
-                        "SELECT id FROM volumes WHERE label = ?1",
-                        [label.as_str()],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .unwrap_or(0),
+                    crate::db::queries::volume_id(conn, label.as_str())
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0),
                 )
                 .unwrap_or(false);
             if json_output {
@@ -3201,12 +3196,7 @@ pub fn run(
             let _volume_lock = if dry_run {
                 None
             } else {
-                use rusqlite::OptionalExtension;
-                let id: Option<i64> = conn
-                    .query_row("SELECT id FROM volumes WHERE label = ?1", [label], |r| {
-                        r.get(0)
-                    })
-                    .optional()?;
+                let id: Option<i64> = crate::db::queries::volume_id(conn, label)?;
                 match id {
                     Some(id) => Some(crate::staging::lock::acquire_volume_to_change(
                         conn,

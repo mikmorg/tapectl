@@ -217,14 +217,20 @@ fn yes_with_the_needed_flags_finishes_a_working_home() {
         stderr.contains("ESCROW IDENTITY GENERATED -- THIS SECRET IS SHOWN EXACTLY ONCE"),
         "{stderr}"
     );
-    let secret_lines: Vec<&str> = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("AGE-SECRET-KEY-"))
+    // UX-7 (item 339): grouped as the Heir Kit's box, its first row after
+    // the prefix and two more under it.
+    let lines: Vec<&str> = stderr.lines().map(str::trim).collect();
+    let firsts: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].starts_with("AGE-SECRET-KEY-"))
         .collect();
-    assert_eq!(secret_lines.len(), 1, "{stderr}");
-    let escrow_secret = secret_lines[0];
-    assert!(escrow_secret.len() > 20, "{escrow_secret}");
+    assert_eq!(firsts.len(), 1, "{stderr}");
+    let escrow_secret: String = lines[firsts[0]..firsts[0] + 3]
+        .concat()
+        .chars()
+        .filter(|c| *c != ' ')
+        .collect();
+    assert_eq!(escrow_secret.len(), 77, "{escrow_secret}");
+    let escrow_secret = escrow_secret.as_str();
     assert!(
         !stdout.contains("AGE-SECRET-KEY-"),
         "a secret key is in stdout"
@@ -459,6 +465,62 @@ fn an_escrow_public_key_file_as_age_keygen_writes_it_is_adopted() {
         "{stdout}"
     );
     assert_eq!(escrow_rows(&w.home()), 1);
+}
+
+/// PQ-3 (ADR-0012 item 339): an X25519 or malformed `--escrow-public-key`
+/// is refused before step 1, in the dry run and the real run alike: no
+/// home, no drive, no operator key is made first.
+#[test]
+fn a_bad_escrow_public_key_is_refused_before_anything_is_made() {
+    const X25519: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+    for key in [X25519, "age1pq1notakey"] {
+        for dry in [true, false] {
+            let w = World::new();
+            let before = w.tree();
+            let mut args = setup_args_without_mint(&w, &["--escrow-public-key", key]);
+            if dry {
+                args.retain(|a| a != "--yes");
+                args.push("--dry-run".into());
+            }
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = w.tapectl(&args);
+            let (stdout, stderr) = text(&out);
+            assert!(
+                !out.status.success(),
+                "{key} dry={dry}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(stderr.contains("invalid --escrow-public-key"), "{stderr}");
+            assert!(
+                !stdout.contains("1. Home"),
+                "refused before step 1: {stdout}"
+            );
+            assert!(!w.home().exists(), "{key} dry={dry}: a home was made");
+            assert_eq!(before, w.tree(), "{key} dry={dry}");
+        }
+    }
+}
+
+/// PQ-3: the dry run shows a post-quantum key short, with its
+/// FINGERPRINT as the Heir Kit prints it, never the 1,959 characters.
+#[test]
+fn a_dry_run_shows_the_escrow_key_short_with_its_fingerprint() {
+    let w = World::new();
+    let kp = tapectl::crypto::keys::generate_keypair();
+    let mut args = setup_args_without_mint(&w, &["--escrow-public-key", &kp.public_key]);
+    args.retain(|a| a != "--yes");
+    args.push("--dry-run".into());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (stdout, _) = assert_ok(&w.tapectl(&args), "setup --dry-run --escrow-public-key");
+    assert!(!stdout.contains(&kp.public_key), "the whole key: {stdout}");
+    let fingerprint = tapectl::crypto::escrow_kit::fingerprint(&kp.public_key);
+    assert!(
+        stdout.contains(&format!(
+            "would adopt the escrow public key {}… (1959 characters, FINGERPRINT {fingerprint})",
+            &kp.public_key[..20]
+        )),
+        "{stdout}"
+    );
+    assert!(!w.home().exists());
 }
 
 /// A world whose home has a `config.toml` with a drive in it (made by

@@ -27,7 +27,7 @@ use super::{
 };
 use crate::cli::restore::{run, units_report_lines, RestoreCommands};
 use crate::error::Result;
-use crate::store::{CapacityReport, MemStore, Store};
+use crate::store::{MemStore, Store};
 use crate::tape::contact::{ContactSite, Medium, Operation};
 use crate::volume::restore_record::rows;
 
@@ -45,27 +45,10 @@ struct Spy {
 }
 
 impl Store for Spy {
-    fn capacity(&mut self) -> Result<CapacityReport> {
-        self.inner.capacity()
-    }
-    fn execute(&mut self, src: &mut dyn std::io::Read, len: u64, sync: bool) -> Result<u64> {
-        self.inner.execute(src, len, sync)
-    }
+    crate::delegate_store!(inner: capacity, execute, reposition_for_resume, blank_at_bot, eod_at_or_before, files_on_medium);
     fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
         self.reads.borrow_mut().push(position);
         self.inner.read_file(position, sink)
-    }
-    fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-        self.inner.reposition_for_resume(file_index)
-    }
-    fn blank_at_bot(&mut self) -> Result<bool> {
-        self.inner.blank_at_bot()
-    }
-    fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-        self.inner.eod_at_or_before(position)
-    }
-    fn files_on_medium(&mut self) -> Result<Option<u32>> {
-        self.inner.files_on_medium()
     }
 }
 

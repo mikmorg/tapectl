@@ -1346,8 +1346,10 @@ capture_escrow_secret() {
     fi
     local log="$RUN/log-$1.txt" secret pub
     [ -f "$log" ] || return 0
-    # Post-quantum (ADR-0012 item 336): 77 and 1,959 characters.
-    secret="$(grep -oE 'AGE-SECRET-KEY-PQ-1[A-Z0-9]{58}' "$log" | head -1)"
+    # Post-quantum (ADR-0012 item 336): 77 and 1,959 characters. The secret
+    # is printed in rows of spaced cells, as the Heir Kit's box has them
+    # (item 339, UX-7): the spaces and line ends go before the match.
+    secret="$(tr -d ' \n' <"$log" | grep -oE 'AGE-SECRET-KEY-PQ-1[A-Z0-9]{58}' | head -1)"
     pub="$(grep -oE 'age1pq1[a-z0-9]+' "$log" | head -1)"
     if [ -n "$secret" ]; then
         printf '%s\n' "$secret" >"$ESCROW_KEY_PATH"

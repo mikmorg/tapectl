@@ -847,6 +847,123 @@ pub trait Store {
     }
 }
 
+/// Test support (S3, ADR-0012 item 339): the [`Store`] methods a test
+/// wrapper hands, unchanged, to the store it wraps, named once instead of
+/// written out. `delegate_store!(inner: capacity, execute, read_file)` in an
+/// `impl Store for …` block forwards each named method to `self.inner`. A
+/// method not named keeps the trait's default, exactly as when the wrapper
+/// wrote its delegations by hand, so a wrapper names what it delegated
+/// before and writes only its hooks.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! delegate_store {
+    ($field:tt: $($method:ident),+ $(,)?) => {
+        $( $crate::delegate_store!(@one $field $method); )+
+    };
+    (@one $f:tt capacity) => {
+        fn capacity(&mut self) -> $crate::error::Result<$crate::store::CapacityReport> {
+            self.$f.capacity()
+        }
+    };
+    (@one $f:tt execute) => {
+        fn execute(
+            &mut self,
+            src: &mut dyn ::std::io::Read,
+            len: u64,
+            sync: bool,
+        ) -> $crate::error::Result<u64> {
+            self.$f.execute(src, len, sync)
+        }
+    };
+    (@one $f:tt early_warning) => {
+        fn early_warning(&self) -> ::std::option::Option<$crate::store::EarlyWarning> {
+            self.$f.early_warning()
+        }
+    };
+    (@one $f:tt protection) => {
+        fn protection(&self) -> $crate::store::Protection {
+            self.$f.protection()
+        }
+    };
+    (@one $f:tt logical_position) => {
+        fn logical_position(&mut self) -> $crate::error::Result<::std::option::Option<u64>> {
+            self.$f.logical_position()
+        }
+    };
+    (@one $f:tt arm_read_check) => {
+        fn arm_read_check(&mut self) -> $crate::error::Result<bool> {
+            self.$f.arm_read_check()
+        }
+    };
+    (@one $f:tt confirm) => {
+        fn confirm(
+            &mut self,
+            layout: &$crate::volume::layout_model::Layout,
+            tier: $crate::store::Tier,
+        ) -> $crate::error::Result<$crate::store::Evidence> {
+            self.$f.confirm(layout, tier)
+        }
+    };
+    (@one $f:tt confirm_with) => {
+        fn confirm_with(
+            &mut self,
+            layout: &$crate::volume::layout_model::Layout,
+            plan: $crate::store::ConfirmPlan<'_>,
+        ) -> $crate::error::Result<$crate::store::Evidence> {
+            self.$f.confirm_with(layout, plan)
+        }
+    };
+    (@one $f:tt read_file) => {
+        fn read_file(
+            &mut self,
+            position: u32,
+            sink: &mut dyn ::std::io::Write,
+        ) -> $crate::error::Result<u64> {
+            self.$f.read_file(position, sink)
+        }
+    };
+    (@one $f:tt read_file_head) => {
+        fn read_file_head(
+            &mut self,
+            position: u32,
+            max_bytes: u64,
+            sink: &mut dyn ::std::io::Write,
+        ) -> $crate::error::Result<u64> {
+            self.$f.read_file_head(position, max_bytes, sink)
+        }
+    };
+    (@one $f:tt reposition_for_resume) => {
+        fn reposition_for_resume(&mut self, file_index: u32) -> $crate::error::Result<()> {
+            self.$f.reposition_for_resume(file_index)
+        }
+    };
+    (@one $f:tt reposition_at_most) => {
+        fn reposition_at_most(&mut self, file_index: u32) -> $crate::error::Result<u32> {
+            self.$f.reposition_at_most(file_index)
+        }
+    };
+    (@one $f:tt blank_at_bot) => {
+        fn blank_at_bot(&mut self) -> $crate::error::Result<bool> {
+            self.$f.blank_at_bot()
+        }
+    };
+    (@one $f:tt eod_at_or_before) => {
+        fn eod_at_or_before(&mut self, position: u32) -> $crate::error::Result<bool> {
+            self.$f.eod_at_or_before(position)
+        }
+    };
+    (@one $f:tt files_on_medium) => {
+        fn files_on_medium(&mut self) -> $crate::error::Result<::std::option::Option<u32>> {
+            self.$f.files_on_medium()
+        }
+    };
+    (@one $f:tt erase) => {
+        fn erase(&mut self, mode: $crate::store::EraseMode) -> $crate::error::Result<()> {
+            self.$f.erase(mode)
+        }
+    };
+}
+
 /// How [`Store::erase`] erases (ADR-0012 2026-10-12 item 52).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EraseMode {
@@ -3275,18 +3392,7 @@ mod tests {
         // The default (a store that cannot tell) is "no evidence".
         struct Plain(MemStore);
         impl Store for Plain {
-            fn capacity(&mut self) -> Result<CapacityReport> {
-                self.0.capacity()
-            }
-            fn execute(&mut self, src: &mut dyn Read, len: u64, sync: bool) -> Result<u64> {
-                self.0.execute(src, len, sync)
-            }
-            fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-                self.0.read_file(position, sink)
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.0.reposition_for_resume(file_index)
-            }
+            crate::delegate_store!(0: capacity, execute, read_file, reposition_for_resume);
         }
         assert!(!Plain(MemStore::new(4096)).eod_at_or_before(5).unwrap());
     }
@@ -3296,18 +3402,7 @@ mod tests {
     fn the_default_store_erase_refuses_a_long_erase() {
         struct Plain(MemStore);
         impl Store for Plain {
-            fn capacity(&mut self) -> Result<CapacityReport> {
-                self.0.capacity()
-            }
-            fn execute(&mut self, src: &mut dyn Read, len: u64, sync: bool) -> Result<u64> {
-                self.0.execute(src, len, sync)
-            }
-            fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-                self.0.read_file(position, sink)
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.0.reposition_for_resume(file_index)
-            }
+            crate::delegate_store!(0: capacity, execute, read_file, reposition_for_resume);
         }
         let mut plain = Plain(MemStore::new(4096));
         plain
@@ -3729,18 +3824,7 @@ mod tests {
     fn the_default_store_has_no_early_warning_and_cannot_count_its_files() {
         struct Plain(MemStore);
         impl Store for Plain {
-            fn capacity(&mut self) -> Result<CapacityReport> {
-                self.0.capacity()
-            }
-            fn execute(&mut self, src: &mut dyn Read, len: u64, sync: bool) -> Result<u64> {
-                self.0.execute(src, len, sync)
-            }
-            fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-                self.0.read_file(position, sink)
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.0.reposition_for_resume(file_index)
-            }
+            crate::delegate_store!(0: capacity, execute, read_file, reposition_for_resume);
         }
         let mut plain = Plain(MemStore::new(4096).with_early_warning_after(0));
         put(&mut plain, &blocks(1, 2)).unwrap();
@@ -3889,21 +3973,7 @@ mod tests {
     fn locate_seal_without_a_count_is_unreadable() {
         struct NoCount(MemStore);
         impl Store for NoCount {
-            fn capacity(&mut self) -> Result<CapacityReport> {
-                self.0.capacity()
-            }
-            fn execute(&mut self, src: &mut dyn Read, len: u64, sync: bool) -> Result<u64> {
-                self.0.execute(src, len, sync)
-            }
-            fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-                self.0.read_file(position, sink)
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.0.reposition_for_resume(file_index)
-            }
-            fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-                self.0.eod_at_or_before(position)
-            }
+            crate::delegate_store!(0: capacity, execute, read_file, reposition_for_resume, eod_at_or_before);
         }
         let got = locate_seal(&mut NoCount(mem_holding(4)), 9);
         assert!(
@@ -4498,12 +4568,7 @@ mod tests {
     }
 
     impl Store for ReadFaultStore {
-        fn capacity(&mut self) -> Result<CapacityReport> {
-            self.inner.capacity()
-        }
-        fn execute(&mut self, src: &mut dyn Read, len: u64, sync: bool) -> Result<u64> {
-            self.inner.execute(src, len, sync)
-        }
+        crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
         fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
             if position == self.fault_at {
                 // The shape `TapeDevice::read_file_streaming` produces from
@@ -4513,9 +4578,6 @@ mod tests {
                 ));
             }
             self.inner.read_file(position, sink)
-        }
-        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-            self.inner.reposition_for_resume(file_index)
         }
     }
 
@@ -4531,12 +4593,7 @@ mod tests {
     }
 
     impl Store for HugeFileStore {
-        fn capacity(&mut self) -> Result<CapacityReport> {
-            self.inner.capacity()
-        }
-        fn execute(&mut self, src: &mut dyn Read, len: u64, sync: bool) -> Result<u64> {
-            self.inner.execute(src, len, sync)
-        }
+        crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
         fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
             if position != self.at {
                 return self.inner.read_file(position, sink);
@@ -4548,9 +4605,6 @@ mod tests {
                 self.accepted += chunk.len() as u64;
             }
             Ok(self.accepted)
-        }
-        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-            self.inner.reposition_for_resume(file_index)
         }
     }
 
@@ -5880,18 +5934,10 @@ mod tests {
         }
 
         impl Store for Recording {
-            fn capacity(&mut self) -> Result<CapacityReport> {
-                self.inner.capacity()
-            }
-            fn execute(&mut self, src: &mut dyn Read, len: u64, sync: bool) -> Result<u64> {
-                self.inner.execute(src, len, sync)
-            }
+            crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
             fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
                 self.reads.push(position);
                 self.inner.read_file(position, sink)
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.inner.reposition_for_resume(file_index)
             }
         }
 

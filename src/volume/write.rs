@@ -329,13 +329,7 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
     // the only one.
     crate::naming::validate_volume_label(label)?;
 
-    let existing: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .ok();
+    let existing: Option<i64> = queries::volume_id(conn, label)?;
     if existing.is_some() {
         return Err(TapectlError::Other(format!(
             "volume \"{label}\" already exists"
@@ -3755,13 +3749,8 @@ fn adopt_lost_in_contact(
 /// ADR-0008 Tier-3 fact, so `--yes` does not reach it. The abort then holds
 /// the lock itself, so no session can start on the volume under it.
 pub fn volume_abort(conn: &Connection, label: &str, assume_yes: bool) -> Result<AbortSeal> {
-    let volume_id: i64 = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+    let volume_id: i64 = queries::volume_id(conn, label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(label.to_string()))?;
     let _volume_lock = crate::staging::lock::acquire_volume(conn, volume_id, label)?;
 
     let rows: Vec<(i64, String)> = conn
@@ -7160,13 +7149,8 @@ pub fn volume_verify(
     block_size: usize,
     tier: Tier,
 ) -> Result<VerifyReport> {
-    let volume_id: i64 = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+    let volume_id: i64 = queries::volume_id(conn, label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(label.to_string()))?;
 
     // Issue #376: the verify is a session on this volume too — held for the
     // whole readback, so no abort, resume or second verify acts on the
@@ -8002,13 +7986,7 @@ fn corroborate_identified_by_label(
     let Some(label) = file0.label.clone() else {
         return Ok(None);
     };
-    let volume_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let volume_id: Option<i64> = queries::volume_id(conn, &label)?;
     let Some(volume_id) = volume_id else {
         return Ok(None);
     };
@@ -8366,13 +8344,7 @@ pub fn read_slices(
     // by the time this seam runs, the caller has already opened the device
     // and read the MAM, so a tape was in a drive whether or not the label
     // resolves — which is exactly why `volume_id` is nullable.
-    let from_vol_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![from_label],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let from_vol_id: Option<i64> = queries::volume_id(conn, from_label)?;
     let phase = progress::phase("contact-open", None);
     let guard = site.open(conn, from_vol_id);
     phase.done();
@@ -8401,6 +8373,45 @@ pub fn read_slices(
     r
 }
 
+/// The source volume of a recovery read, corroborated at contact before a
+/// single slice is read (ADR-0012, issue #193): slices read off the wrong
+/// tape would fail their sha256 one at a time with no word about WHY; this
+/// says it once, up front. A tape this tapectl cannot read is refused from
+/// the same File 0 (#476).
+fn recovery_source(
+    conn: &Connection,
+    label: &str,
+    store: &mut dyn Store,
+    medium_serial: Option<&str>,
+) -> Result<i64> {
+    let volume_id = queries::volume_id(conn, label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(label.to_string()))?;
+    let medium = binding::MediumFacts::new(
+        medium_serial.map(str::to_string),
+        binding::read_file0_facts(store).readable()?,
+    );
+    binding::corroborate_volume(conn, volume_id, label, &medium)?;
+    Ok(volume_id)
+}
+
+/// `dir` under the staging directory, made once the staging directory is
+/// shown to hold `slices` ([`check_recovery_read_space`], issue #474 and
+/// SIMPLIFY-1): before the first slice is read, not after the staging
+/// directory has filled.
+fn recovery_dir(
+    config: &Config,
+    dir: &str,
+    slices: &[RecoverySlice],
+    what: &str,
+) -> Result<PathBuf> {
+    let staging_dir = Path::new(&config.staging.directory);
+    let dir = staging_dir.join(dir);
+    fs::create_dir_all(staging_dir)?;
+    check_recovery_read_space(staging_dir, &dir, slices, what)?;
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 /// [`read_slices`] minus the contact bookkeeping.
 fn read_slices_contacted(
     conn: &Connection,
@@ -8411,24 +8422,7 @@ fn read_slices_contacted(
     store: &mut dyn Store,
     medium_serial: Option<&str>,
 ) -> Result<ReadSlicesReport> {
-    // Look up source volume
-    let from_vol_id: i64 = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![from_label],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(from_label.to_string()))?;
-
-    // Corroborate at contact, before a single slice is read (ADR-0012,
-    // issue #193). Slices read off the wrong tape would fail their sha256
-    // one at a time with no word about WHY; this says it once, up front.
-    // And refuse a tape this tapectl cannot read (#476) from the same File 0.
-    let medium = binding::MediumFacts::new(
-        medium_serial.map(str::to_string),
-        binding::read_file0_facts(store).readable()?,
-    );
-    binding::corroborate_volume(conn, from_vol_id, from_label, &medium)?;
+    let from_vol_id = recovery_source(conn, from_label, store, medium_serial)?;
 
     // Look up unit
     let unit = queries::get_unit_by_name(conn, unit_name)?
@@ -8497,31 +8491,26 @@ fn read_slices_contacted(
         "reading slices from {from_label}"
     );
 
-    // Read encrypted slices from source tape to staging
-    let staging_dir = Path::new(&config.staging.directory);
     // Named by the unit's uuid: a unit name is plaintext metadata, and the
     // staging device holds none (ADR-0012 2026-10-06 item 4).
-    let clone_dir = staging_dir.join(format!("clone-{from_label}-{}", unit.uuid));
-    fs::create_dir_all(staging_dir)?;
-    // Issue #474: before the first slice is read, not after the staging
-    // directory has filled.
-    check_recovery_read_space(
-        staging_dir,
-        &clone_dir,
+    let clone_dir = recovery_dir(
+        config,
+        &format!("clone-{from_label}-{}", unit.uuid),
         &source_slices,
         &format!("unit \"{unit_name}\" from volume \"{from_label}\""),
     )?;
-    fs::create_dir_all(&clone_dir)?;
 
     // Issue #474: the slices this run writes are undone, and nothing is
     // promoted, unless the whole read completes.
     let mut run = StagedRun::default();
-    let outcome = read_slices_into(
+    let outcome = read_recovery_slices(
         conn,
         store,
         from_label,
-        unit_name,
-        version,
+        OnMismatch::Stop {
+            unit_name,
+            version,
+        },
         &source_slices,
         &clone_dir,
         &mut run,
@@ -8531,7 +8520,7 @@ fn read_slices_contacted(
         // Guard: only promote sets that were previously successfully staged.
         // One transaction: all of the sets or none of them.
         let tx = conn.unchecked_transaction()?;
-        for ss_id in &tally.stage_sets {
+        for ss_id in tally.read_per_set.keys() {
             tx.execute(
                 "UPDATE stage_sets SET status = 'staged' WHERE id = ?1 AND status IN ('staged', 'cleaned')",
                 params![ss_id],
@@ -8563,72 +8552,103 @@ fn read_slices_contacted(
     })
 }
 
-/// What [`read_slices_into`] read.
-struct ReadSlicesTally {
+/// What a recovery read does with a slice that does not match its hash.
+#[derive(Clone, Copy)]
+enum OnMismatch<'a> {
+    /// `volume read-slices`: the read stops there, an `Err`, and the caller
+    /// takes back what it read. Names the unit (and `--version`) the read
+    /// was asked for, for its progress and its stop.
+    Stop {
+        unit_name: &'a str,
+        version: Option<i64>,
+    },
+    /// `volume compact-read` (and `volume compact`'s step 1, and `volume
+    /// rewrite`'s read): the slice is skipped and counted, and the caller
+    /// judges each set by what was read of it.
+    SkipAndJudge,
+}
+
+/// What [`read_recovery_slices`] read.
+struct RecoveryTally {
     slices_read: i64,
     bytes_read: i64,
-    stage_sets: std::collections::BTreeSet<i64>,
+    slices_skipped: i64,
+    /// Slices verified this run, per stage set.
+    read_per_set: std::collections::BTreeMap<i64, i64>,
+    /// Stage sets one of whose slices did not match its hash.
+    skipped_sets: std::collections::BTreeSet<i64>,
+    /// The snapshot versions of the slices read.
     versions: std::collections::BTreeSet<i64>,
 }
 
-/// The slice loop of [`read_slices_contacted`]: each slice off the tape into
-/// `clone_dir`, hashed as it streams, its path recorded in `run`. Promotes
+/// The slice loop of a recovery read: each slice off the tape into `dir`,
+/// hashed as it streams, its path recorded in `run`. A slice that does not
+/// match its hash is handled as `on_mismatch` says; everything else that
+/// goes wrong (a tape error, a signal, the catalog) is an `Err`. Promotes
 /// nothing — the caller does that once this returns, and undoes `run` when
 /// it does not.
 #[allow(clippy::too_many_arguments)]
-fn read_slices_into(
+fn read_recovery_slices(
     conn: &Connection,
     store: &mut dyn Store,
-    from_label: &str,
-    unit_name: &str,
-    version: Option<i64>,
-    source_slices: &[RecoverySlice],
-    clone_dir: &Path,
+    label: &str,
+    on_mismatch: OnMismatch<'_>,
+    slices: &[RecoverySlice],
+    dir: &Path,
     run: &mut StagedRun,
-) -> Result<ReadSlicesTally> {
-    let mut tally = ReadSlicesTally {
+) -> Result<RecoveryTally> {
+    let mut tally = RecoveryTally {
         slices_read: 0,
         bytes_read: 0,
-        stage_sets: Default::default(),
+        slices_skipped: 0,
+        read_per_set: Default::default(),
+        skipped_sets: Default::default(),
         versions: Default::default(),
     };
     let phase = progress::phase(
         "read",
-        Some(
-            source_slices
-                .iter()
-                .map(|s| s.encrypted_bytes.max(0) as u64)
-                .sum(),
-        ),
+        Some(slices.iter().map(|s| s.encrypted_bytes.max(0) as u64).sum()),
     );
-    let slice_count = source_slices.len();
-    for slice in source_slices {
+    let slice_count = slices.len();
+    for slice in slices {
         let pos: u32 = slice.position.parse().unwrap_or(0);
-        phase.item(format!(
-            "{unit_name} slice {} of {slice_count} (file {pos})",
-            tally.slices_read + 1
-        ));
-        // Issue #404: between slices. Nothing is promoted until every slice
-        // is read, so a stop leaves the stage set as it was — and, since
-        // issue #474, takes back the slices already read.
-        crate::signal::check(|| {
-            let again = match version {
-                Some(v) => format!(
-                    "tapectl volume read-slices {unit_name} --from {from_label} \
-                     --version {v}"
-                ),
-                None => {
-                    format!("tapectl volume read-slices {unit_name} --from {from_label}")
-                }
-            };
-            format!(
-                "volume read-slices stopped after {} of {slice_count} slices of \
-                 \"{unit_name}\"; nothing was promoted for writing and the slices already \
-                 read were removed from staging. Run `{again}` again.",
-                tally.slices_read
-            )
+        let done = tally.slices_read + tally.slices_skipped;
+        phase.item(match on_mismatch {
+            OnMismatch::Stop { unit_name, .. } => {
+                format!(
+                    "{unit_name} slice {} of {slice_count} (file {pos})",
+                    done + 1
+                )
+            }
+            OnMismatch::SkipAndJudge => format!("slice {} of {slice_count} (file {pos})", done + 1),
+        });
+        // Issue #404: between slices. Nothing is promoted until the read
+        // ends, so a stop leaves each stage set as it was — and, since issue
+        // #474, takes back the slices already read.
+        crate::signal::check(|| match on_mismatch {
+            OnMismatch::Stop { unit_name, version } => {
+                let again = match version {
+                    Some(v) => format!(
+                        "tapectl volume read-slices {unit_name} --from {label} \
+                         --version {v}"
+                    ),
+                    None => {
+                        format!("tapectl volume read-slices {unit_name} --from {label}")
+                    }
+                };
+                format!(
+                    "volume read-slices stopped after {done} of {slice_count} slices of \
+                     \"{unit_name}\"; nothing was promoted for writing and the slices already \
+                     read were removed from staging. Run `{again}` again."
+                )
+            }
+            OnMismatch::SkipAndJudge => format!(
+                "volume compact-read stopped after {done} of {slice_count} slices of \"{label}\"; \
+                 nothing was promoted for writing and the slices already read were removed \
+                 from staging. Run `tapectl volume compact-read {label}` again."
+            ),
         })?;
-        let slice_path = clone_dir.join(format!("slice_{}.dat", slice.slice_id));
+        let slice_path = dir.join(format!("slice_{}.dat", slice.slice_id));
 
         match stream_verify_slice_to_staging(
             store,
@@ -8638,27 +8658,47 @@ fn read_slices_into(
             &slice_path,
         )? {
             SliceStreamOutcome::Verified => {}
-            SliceStreamOutcome::ChecksumMismatch { actual } => {
-                return Err(TapectlError::Other(format!(
-                    "checksum mismatch reading slice at position {pos} from {from_label}: \
-                     got {actual}, expected {} (or {})",
-                    slice.sha_on_volume, slice.sha_encrypted
-                )));
-            }
+            SliceStreamOutcome::ChecksumMismatch { actual } => match on_mismatch {
+                OnMismatch::Stop { .. } => {
+                    return Err(TapectlError::Other(format!(
+                        "checksum mismatch reading slice at position {pos} from {label}: \
+                         got {actual}, expected {} (or {})",
+                        slice.sha_on_volume, slice.sha_encrypted
+                    )));
+                }
+                OnMismatch::SkipAndJudge => {
+                    warn!(
+                        position = pos,
+                        slice_id = slice.slice_id,
+                        actual = %actual,
+                        expected_a = %slice.sha_on_volume,
+                        expected_b = %slice.sha_encrypted,
+                        "checksum mismatch — skipping slice"
+                    );
+                    tally.slices_skipped += 1;
+                    tally.skipped_sets.insert(slice.stage_set_id);
+                    continue;
+                }
+            },
         }
 
         // Update staging_path so volume_write can find this slice
         run.record(conn, slice.slice_id, slice.stage_set_id, &slice_path)?;
 
-        tally.stage_sets.insert(slice.stage_set_id);
+        *tally.read_per_set.entry(slice.stage_set_id).or_insert(0) += 1;
         tally.versions.insert(slice.version);
         tally.bytes_read += slice.encrypted_bytes;
         tally.slices_read += 1;
-        info!(
-            position = pos,
-            slice_id = slice.slice_id,
-            "read slice from source"
-        );
+        match on_mismatch {
+            OnMismatch::Stop { .. } => info!(
+                position = pos,
+                slice_id = slice.slice_id,
+                "read slice from source"
+            ),
+            OnMismatch::SkipAndJudge => {
+                info!(position = pos, slice_id = slice.slice_id, "read live slice")
+            }
+        }
     }
     phase.done();
     Ok(tally)
@@ -8717,13 +8757,7 @@ pub fn compact_read(
     // separate contact through `volume_write` for step 2 — which is
     // physically what happens, because the read-only store must close before
     // the same device can be opened for writing.
-    let volume_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let volume_id: Option<i64> = queries::volume_id(conn, label)?;
     let phase = progress::phase("contact-open", None);
     let guard = site.open(conn, volume_id);
     phase.done();
@@ -8760,23 +8794,10 @@ fn compact_read_contacted(
     store: &mut dyn Store,
     medium_serial: Option<&str>,
 ) -> Result<CompactReadReport> {
-    let volume_id: i64 = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
-
-    // Corroborate at contact (ADR-0012, issue #193). `compact-read` is a
-    // contact issue #193 did not name — it reads slices off a tape by
-    // position exactly as `read-slices` does, and is wired with it. Like it,
-    // it refuses a tape this tapectl cannot read (#476).
-    let medium = binding::MediumFacts::new(
-        medium_serial.map(str::to_string),
-        binding::read_file0_facts(store).readable()?,
-    );
-    binding::corroborate_volume(conn, volume_id, label, &medium)?;
+    // `compact-read` is a contact issue #193 did not name — it reads slices
+    // off a tape by position exactly as `read-slices` does, and is wired
+    // with it.
+    let volume_id = recovery_source(conn, label, store, medium_serial)?;
 
     // Find live slices (snapshots not reclaimable/purged)
     let live_slices = live_recovery_slices(conn, volume_id)?;
@@ -8789,14 +8810,26 @@ fn compact_read_contacted(
 
     refuse_runs_that_do_not_join(conn, config, label, &live_slices)?;
 
-    let staging_dir = &config.staging.directory;
-    let compact_dir = std::path::Path::new(staging_dir).join(format!("compact-{label}"));
-    fs::create_dir_all(&compact_dir)?;
+    // `volume compact`'s step 1 is this same read (SIMPLIFY-1).
+    let compact_dir = recovery_dir(
+        config,
+        &format!("compact-{label}"),
+        &live_slices,
+        &format!("the live slices of \"{label}\""),
+    )?;
 
     // Issue #474: as for `read-slices`, a read that does not finish takes
     // back the slices it wrote.
     let mut run = StagedRun::default();
-    let tally = match compact_read_into(conn, store, label, &live_slices, &compact_dir, &mut run) {
+    let tally = match read_recovery_slices(
+        conn,
+        store,
+        label,
+        OnMismatch::SkipAndJudge,
+        &live_slices,
+        &compact_dir,
+        &mut run,
+    ) {
         Ok(tally) => tally,
         Err(e) => {
             run.undo(conn, None);
@@ -8997,97 +9030,6 @@ fn refuse_runs_that_do_not_join(
         )));
     }
     Ok(())
-}
-
-/// What [`compact_read_into`] read.
-struct CompactReadTally {
-    slices_read: i64,
-    bytes_read: i64,
-    slices_skipped: i64,
-    /// Slices verified this run, per stage set.
-    read_per_set: std::collections::BTreeMap<i64, i64>,
-    /// Stage sets one of whose slices did not match its hash.
-    skipped_sets: std::collections::BTreeSet<i64>,
-}
-
-/// The slice loop of [`compact_read_contacted`]. A slice that does not match
-/// its hash is skipped and counted; everything else that goes wrong (a tape
-/// error, a signal, the catalog) is an `Err` and the caller undoes `run`.
-fn compact_read_into(
-    conn: &Connection,
-    store: &mut dyn Store,
-    label: &str,
-    live_slices: &[RecoverySlice],
-    compact_dir: &Path,
-    run: &mut StagedRun,
-) -> Result<CompactReadTally> {
-    let mut tally = CompactReadTally {
-        slices_read: 0,
-        bytes_read: 0,
-        slices_skipped: 0,
-        read_per_set: Default::default(),
-        skipped_sets: Default::default(),
-    };
-    let phase = progress::phase(
-        "read",
-        Some(
-            live_slices
-                .iter()
-                .map(|s| s.encrypted_bytes.max(0) as u64)
-                .sum(),
-        ),
-    );
-    let slice_count = live_slices.len();
-    for slice in live_slices {
-        let pos: u32 = slice.position.parse().unwrap_or(0);
-        phase.item(format!(
-            "slice {} of {slice_count} (file {pos})",
-            tally.slices_read + tally.slices_skipped + 1
-        ));
-        // Issue #404: between slices, before any set is promoted.
-        crate::signal::check(|| {
-            format!(
-                "volume compact-read stopped after {} of {slice_count} slices of \"{label}\"; \
-                 nothing was promoted for writing and the slices already read were removed \
-                 from staging. Run `tapectl volume compact-read {label}` again.",
-                tally.slices_read + tally.slices_skipped
-            )
-        })?;
-        let slice_path = compact_dir.join(format!("slice_{}.dat", slice.slice_id));
-
-        match stream_verify_slice_to_staging(
-            store,
-            pos,
-            slice.encrypted_bytes as u64,
-            &slice.expected_hashes(),
-            &slice_path,
-        )? {
-            SliceStreamOutcome::Verified => {}
-            SliceStreamOutcome::ChecksumMismatch { actual } => {
-                warn!(
-                    position = pos,
-                    slice_id = slice.slice_id,
-                    actual = %actual,
-                    expected_a = %slice.sha_on_volume,
-                    expected_b = %slice.sha_encrypted,
-                    "checksum mismatch — skipping slice"
-                );
-                tally.slices_skipped += 1;
-                tally.skipped_sets.insert(slice.stage_set_id);
-                continue;
-            }
-        }
-
-        // Update staging_path so compact-write can find slices
-        run.record(conn, slice.slice_id, slice.stage_set_id, &slice_path)?;
-
-        *tally.read_per_set.entry(slice.stage_set_id).or_insert(0) += 1;
-        tally.bytes_read += slice.encrypted_bytes;
-        tally.slices_read += 1;
-        info!(position = pos, slice_id = slice.slice_id, "read live slice");
-    }
-    phase.done();
-    Ok(tally)
 }
 
 /// One line of `compact-read`'s account of a set it did not stage: the unit
@@ -9988,13 +9930,7 @@ fn carrying_sources(conn: &Connection, rows: &[SpanRow]) -> Result<Vec<(i64, Str
     }
     let mut out = Vec::new();
     for label in labels {
-        let id: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM volumes WHERE label = ?1",
-                params![label],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let id: Option<i64> = queries::volume_id(conn, &label)?;
         if let Some(id) = id {
             out.push((id, label));
         }
@@ -11928,12 +11864,7 @@ mod tests {
     }
 
     impl Store for SignalOnFrontIndex {
-        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-            self.inner.capacity()
-        }
-        fn execute(&mut self, src: &mut dyn std::io::Read, len: u64, sync: bool) -> Result<u64> {
-            self.inner.execute(src, len, sync)
-        }
+        crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
         fn read_file(&mut self, position: u32, sink: &mut dyn std::io::Write) -> Result<u64> {
             let r = self.inner.read_file(position, sink);
             if position == 3 {
@@ -11943,9 +11874,6 @@ mod tests {
                 }
             }
             r
-        }
-        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-            self.inner.reposition_for_resume(file_index)
         }
     }
 
@@ -14660,12 +14588,7 @@ mod tests {
     }
 
     impl Store for ReadFaultStore {
-        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-            self.inner.capacity()
-        }
-        fn execute(&mut self, src: &mut dyn std::io::Read, len: u64, sync: bool) -> Result<u64> {
-            self.inner.execute(src, len, sync)
-        }
+        crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
         fn read_file(&mut self, position: u32, sink: &mut dyn std::io::Write) -> Result<u64> {
             if position == self.fault_at {
                 // The shape `TapeDevice::read_file_streaming` produces from a
@@ -14675,9 +14598,6 @@ mod tests {
                 ));
             }
             self.inner.read_file(position, sink)
-        }
-        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-            self.inner.reposition_for_resume(file_index)
         }
     }
 
@@ -15620,6 +15540,59 @@ mod tests {
             site(Operation::VolumeReadSlices),
         )
         .unwrap();
+    }
+
+    /// SIMPLIFY-1 (ADR-0012 item 339, RV-6): `volume compact-read`, and
+    /// `volume compact`'s step 1 through the same function, check the
+    /// staging directory before the first slice is read, with the check
+    /// `read-slices` makes (#474): a refusal naming both figures, the tape
+    /// not read and nothing staged.
+    #[test]
+    fn compact_read_refuses_before_reading_when_staging_cannot_hold_the_slices() {
+        let conn = crate::db::open_memory().unwrap();
+        let data = b"a live slice staging has no room for. ".repeat(10);
+        let slice_id =
+            seed_one_slice_fixture(&conn, "CRFULL", "cr-full", 4, &data, "completed", "current");
+        conn.execute("UPDATE stage_sets SET status = 'cleaned'", [])
+            .unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = staging_config(tmp.path());
+        let mut store = mem_store_with_slice_at(4, &data);
+        let _free = staging::FreeSpaceOverride::set(data.len() as u64 - 1);
+
+        let err = compact_read(
+            &conn,
+            &config,
+            "CRFULL",
+            &mut store,
+            site(Operation::VolumeCompactRead),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            err.contains("refusing to read the live slices of \"CRFULL\" into staging"),
+            "{err}"
+        );
+        assert!(err.contains("free") && err.contains("need"), "{err}");
+        assert_eq!(slice_staging_path(&conn, slice_id), None);
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "no directory was made for a read that never started"
+        );
+        // Room for exactly the bytes: reads.
+        drop(_free);
+        let _free = staging::FreeSpaceOverride::set(data.len() as u64);
+        let report = compact_read(
+            &conn,
+            &config,
+            "CRFULL",
+            &mut store,
+            site(Operation::VolumeCompactRead),
+        )
+        .unwrap();
+        assert_eq!(report.slices_read, 1);
     }
 
     /// Issue #474 item 3: a `read-slices` that fails partway leaves nothing
@@ -18202,6 +18175,23 @@ mod tests {
         );
         volume_abort(&conn, "L6-LIVE", true).expect("released, the abort proceeds");
         assert_eq!(write_status(&conn, volume_id), "aborted");
+    }
+
+    /// SIMPLIFY-2 (ADR-0012 item 339): a volume lookup that fails is that
+    /// failure, not "volume not found". Before, `volume abort` (and verify,
+    /// read-slices, compact-read, unretire, volume move, a by-volume
+    /// restore) turned any SQLite error into `VolumeNotFound`.
+    #[test]
+    fn a_failing_volume_lookup_is_not_reported_as_volume_not_found() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch("ALTER TABLE volumes RENAME COLUMN label TO label_gone")
+            .unwrap();
+        let err = volume_abort(&conn, "L6-ANY", true).unwrap_err();
+        assert!(
+            !matches!(err, TapectlError::VolumeNotFound(_)),
+            "a broken catalog is not an absent volume: {err:?}"
+        );
+        assert!(err.to_string().contains("label"), "{err}");
     }
 
     /// Issue #376 (d): `volume resume` against a live session is refused by
@@ -24675,9 +24665,9 @@ mod tests {
         }
 
         impl Store for ReadLog {
-            fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                self.inner.capacity()
-            }
+            // A fresh write's contact asks whether an unreadable File 0 is
+            // a blank tape (issue #400); the answer is the inner store's.
+            crate::delegate_store!(inner: capacity, reposition_for_resume, blank_at_bot);
             fn execute(
                 &mut self,
                 src: &mut dyn std::io::Read,
@@ -24690,14 +24680,6 @@ mod tests {
             fn read_file(&mut self, position: u32, sink: &mut dyn std::io::Write) -> Result<u64> {
                 self.reads.push(position);
                 self.inner.read_file(position, sink)
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.inner.reposition_for_resume(file_index)
-            }
-            // A fresh write's contact asks whether an unreadable File 0 is
-            // a blank tape (issue #400); the answer is the inner store's.
-            fn blank_at_bot(&mut self) -> Result<bool> {
-                self.inner.blank_at_bot()
             }
         }
 
@@ -24808,31 +24790,15 @@ mod tests {
         }
 
         impl Store for StopAfterFour {
-            fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                self.inner.capacity()
-            }
-            fn execute(
-                &mut self,
-                src: &mut dyn std::io::Read,
-                len: u64,
-                sync: bool,
-            ) -> Result<u64> {
-                self.inner.execute(src, len, sync)
-            }
+            // A fresh write's contact asks whether an unreadable File 0 is
+            // a blank tape (issue #400); the answer is the inner store's.
+            crate::delegate_store!(inner: capacity, execute, reposition_for_resume, blank_at_bot);
             fn read_file(&mut self, position: u32, sink: &mut dyn std::io::Write) -> Result<u64> {
                 let r = self.inner.read_file(position, sink);
                 if position == 4 && self.inner.files.len() > 5 {
                     crate::signal::interrupt_this_thread(true);
                 }
                 r
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.inner.reposition_for_resume(file_index)
-            }
-            // A fresh write's contact asks whether an unreadable File 0 is
-            // a blank tape (issue #400); the answer is the inner store's.
-            fn blank_at_bot(&mut self) -> Result<bool> {
-                self.inner.blank_at_bot()
             }
         }
 
@@ -25151,9 +25117,7 @@ mod tests {
         }
 
         impl Store for Faulty {
-            fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                self.inner.capacity()
-            }
+            crate::delegate_store!(inner: capacity, reposition_for_resume, blank_at_bot);
             fn execute(
                 &mut self,
                 src: &mut dyn std::io::Read,
@@ -25198,12 +25162,6 @@ mod tests {
                     }
                     _ => self.inner.read_file(position, sink),
                 }
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.inner.reposition_for_resume(file_index)
-            }
-            fn blank_at_bot(&mut self) -> Result<bool> {
-                self.inner.blank_at_bot()
             }
         }
 
@@ -26864,9 +26822,7 @@ mod tests {
                     seen_at_first_write: Option<Vec<WriteIntent>>,
                 }
                 impl Store for IntentFirst {
-                    fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                        self.inner.capacity()
-                    }
+                    crate::delegate_store!(inner: capacity, read_file, reposition_for_resume, blank_at_bot);
                     fn execute(
                         &mut self,
                         src: &mut dyn std::io::Read,
@@ -26883,19 +26839,6 @@ mod tests {
                             self.seen_at_first_write = Some(seen);
                         }
                         self.inner.execute(src, len, sync)
-                    }
-                    fn read_file(
-                        &mut self,
-                        position: u32,
-                        sink: &mut dyn std::io::Write,
-                    ) -> Result<u64> {
-                        self.inner.read_file(position, sink)
-                    }
-                    fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                        self.inner.reposition_for_resume(file_index)
-                    }
-                    fn blank_at_bot(&mut self) -> Result<bool> {
-                        self.inner.blank_at_bot()
                     }
                 }
                 let tmp = tempfile::TempDir::new().unwrap();
@@ -27043,9 +26986,7 @@ mod tests {
                 // reports it, and the same end at the seal).
                 struct SameEnd<'m>(&'m mut MemStore);
                 impl Store for SameEnd<'_> {
-                    fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                        self.0.capacity()
-                    }
+                    crate::delegate_store!(0: capacity, read_file, reposition_for_resume, blank_at_bot, eod_at_or_before, files_on_medium);
                     fn execute(
                         &mut self,
                         src: &mut dyn std::io::Read,
@@ -27058,25 +26999,6 @@ mod tests {
                             ));
                         }
                         self.0.execute(src, len, sync)
-                    }
-                    fn read_file(
-                        &mut self,
-                        position: u32,
-                        sink: &mut dyn std::io::Write,
-                    ) -> Result<u64> {
-                        self.0.read_file(position, sink)
-                    }
-                    fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                        self.0.reposition_for_resume(file_index)
-                    }
-                    fn blank_at_bot(&mut self) -> Result<bool> {
-                        self.0.blank_at_bot()
-                    }
-                    fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-                        self.0.eod_at_or_before(position)
-                    }
-                    fn files_on_medium(&mut self) -> Result<Option<u32>> {
-                        self.0.files_on_medium()
                     }
                 }
                 let mut slot = ContactSlot::empty();
@@ -27193,17 +27115,7 @@ mod tests {
                     // the seal read whole.
                     struct ShortContent(MemStore);
                     impl Store for ShortContent {
-                        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                            self.0.capacity()
-                        }
-                        fn execute(
-                            &mut self,
-                            src: &mut dyn std::io::Read,
-                            len: u64,
-                            sync: bool,
-                        ) -> Result<u64> {
-                            self.0.execute(src, len, sync)
-                        }
+                        crate::delegate_store!(0: capacity, execute, reposition_for_resume, blank_at_bot);
                         fn read_file(
                             &mut self,
                             position: u32,
@@ -27219,12 +27131,6 @@ mod tests {
                                 return Ok(bytes.len() as u64);
                             }
                             self.0.read_file(position, sink)
-                        }
-                        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                            self.0.reposition_for_resume(file_index)
-                        }
-                        fn blank_at_bot(&mut self) -> Result<bool> {
-                            self.0.blank_at_bot()
                         }
                     }
                     let mut store = ShortContent(MemStore::new(512 * 1024));
@@ -27307,17 +27213,7 @@ mod tests {
             }
 
             impl Store for ChangedUnderConfirm<'_> {
-                fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                    self.inner.capacity()
-                }
-                fn execute(
-                    &mut self,
-                    src: &mut dyn std::io::Read,
-                    len: u64,
-                    sync: bool,
-                ) -> Result<u64> {
-                    self.inner.execute(src, len, sync)
-                }
+                crate::delegate_store!(inner: capacity, execute, reposition_for_resume, blank_at_bot);
                 fn read_file(
                     &mut self,
                     position: u32,
@@ -27328,12 +27224,6 @@ mod tests {
                         self.conn.execute_batch(&self.sql).unwrap();
                     }
                     self.inner.read_file(position, sink)
-                }
-                fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                    self.inner.reposition_for_resume(file_index)
-                }
-                fn blank_at_bot(&mut self) -> Result<bool> {
-                    self.inner.blank_at_bot()
                 }
             }
 
@@ -27625,9 +27515,7 @@ mod tests {
             }
 
             impl Store for ArmedAt {
-                fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                    self.inner.capacity()
-                }
+                crate::delegate_store!(inner: capacity, early_warning, read_file, reposition_for_resume, reposition_at_most, blank_at_bot, eod_at_or_before, files_on_medium);
                 fn execute(
                     &mut self,
                     src: &mut dyn std::io::Read,
@@ -27647,31 +27535,6 @@ mod tests {
                         crate::signal::interrupt_this_thread(true);
                     }
                     written
-                }
-                fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-                    self.inner.early_warning()
-                }
-                fn read_file(
-                    &mut self,
-                    position: u32,
-                    sink: &mut dyn std::io::Write,
-                ) -> Result<u64> {
-                    self.inner.read_file(position, sink)
-                }
-                fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                    self.inner.reposition_for_resume(file_index)
-                }
-                fn reposition_at_most(&mut self, file_index: u32) -> Result<u32> {
-                    self.inner.reposition_at_most(file_index)
-                }
-                fn blank_at_bot(&mut self) -> Result<bool> {
-                    self.inner.blank_at_bot()
-                }
-                fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-                    self.inner.eod_at_or_before(position)
-                }
-                fn files_on_medium(&mut self) -> Result<Option<u32>> {
-                    self.inner.files_on_medium()
                 }
             }
 

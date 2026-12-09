@@ -137,6 +137,9 @@ GAVE_UP=0        # 1 once the heir said "I do not have it" for this unit
 QUIT=0           # 1 once the heir typed quit
 TO_HELD_LIST=0   # 1 when --to held an earlier run's damaged-file list
 TAR_FAILED=0     # 1 once tar ended non-zero under --no-file-check: no check judges it, so the run is incomplete (item 301)
+DEST_FULL=""     # the destination tar said is full, once it has (HEIR-3)
+DEST_FULL_TEXT="" # tar's words for it
+NOT_BEGUN=""     # the units of a restore of several not begun after DEST_FULL
 DRIVE_HOLDS=""   # the slice the last "done" probe found the cartridge in the drive does hold
 ABSENT_HOW=fresh # which restore says what to do about slices not in the drive: fresh, continue, path or repair
 ABSENT_DEST=""
@@ -409,7 +412,11 @@ require_tools() {
   for tool in $(tools_of_mode "$MODE"); do
     command -v "$tool" >/dev/null 2>&1 || missing="${missing:+$missing, }$tool"
   done
-  [ -z "$missing" ] || die "missing required tool(s): $missing"
+  [ -n "$missing" ] || return 0
+  case ", $missing," in
+  *", age,"*) missing="$missing. age must be 1.3 or later (it reads the post-quantum keys of a tape tapectl 2.2.0 or later wrote): the Heir Kit carries one beside its RESTORE.sh; otherwise a release of 1.3.0 or later from https://github.com/FiloSottile/age/releases" ;;
+  esac
+  die "missing required tool(s): $missing"
 }
 require_tools
 
@@ -451,6 +458,28 @@ die_io() { # <what failed> <text the tool printed> <directory written to>
   exit 1
 }
 
+# The same, for the destination: the restored files and the damaged-file list
+# are written there, never in the work directory (HEIR-3).
+die_dest_io() { # <what failed> <text the tool printed> <destination>
+  echo "FATAL: $1: $(printf '%s' "${2:-}" | head -n 1)" >&2
+  echo "       The destination $(safe_str "$3") cannot take it: it is full, or not writable." >&2
+  echo "       Nothing on the tape is wrong. Free space there (or make it writable) and run the same command again;" >&2
+  echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+  : >"$WORK/fatal.flag" 2>/dev/null || true
+  exit 1
+}
+
+# tar's words for a destination that has no room: only these. tar's "Cannot
+# change mode" or "Cannot create symlink" ("Operation not permitted") on a file
+# system that keeps no Unix permissions is no full disk: the per-file check
+# judges the files, and the restore goes on.
+is_space_text() {
+  case $(printf '%s' "$1" | tr 'A-Z' 'a-z') in
+  *"no space left"* | *"disk quota"* | *"read-only file system"*) return 0 ;;
+  esac
+  return 1
+}
+
 is_full_text() {
   case $(printf '%s' "$1" | tr 'A-Z' 'a-z') in
   *"no space left"* | *"disk quota"* | *"read-only file system"* | *"permission denied"* | *"not permitted"* | *"cannot create"*) return 0 ;;
@@ -464,6 +493,50 @@ is_full_text() {
 # is damage (#578).
 not_a_recipient() { # <age's words>
   printf '%s' "$1" | grep -i -e 'no identity matched' -e 'no matching keys found' >/dev/null 2>&1
+}
+
+# age reads every key file it is given before the file it decrypts, and stops
+# at the first it cannot read. Go age (1.2 and 1.3) then says 'reading "KEY":
+# failed to read "KEY": ...': "unknown identity type" (an age older than 1.3
+# on a post-quantum key, or a key line not typed as the paper shows it),
+# "malformed secret key: invalid checksum" or "mixed case" (a character
+# miscopied), "no identities found" (no key line). That is a fault in the key
+# file, never in the tape (HEIR-1): one stop, naming the file and age's words,
+# and no envelope or slice is called damaged. Returns 0, with the words of the
+# stop in REPLY, when age's words are about a key file.
+key_file_fault() { # <age's words>
+  local rest reason k named=""
+  case $1 in
+  *'failed to read "'* | *'error: reading "'*) ;;
+  *) return 1 ;;
+  esac
+  for k in ${KEYS[@]+"${KEYS[@]}"}; do
+    case $1 in
+    *"reading \"$k\": "*)
+      named=$k
+      break
+      ;;
+    esac
+  done
+  case $1 in
+  *'failed to read "'*) rest=${1#*'failed to read "'} ;;
+  *) rest=${1#*'error: reading "'} ;;
+  esac
+  rest=${rest%%$'\n'*}
+  reason=${rest#*'": '}
+  if [ -n "$named" ]; then
+    named="the key file '$(safe_str "$named")'"
+  else
+    named="one of the key files given"
+  fi
+  REPLY="age cannot read $named. age says: $(safe_str "$reason")
+       This is about the key file, not the tape: nothing on the tape has been called damaged.
+       Check two things, then run the same command again:
+       - \`age --version\` must say 1.3 or later: an older age cannot read a post-quantum key file, and says \"unknown identity type\";
+       - the key line in that file must be typed exactly as the paper shows it, in capitals, starting AGE-SECRET-KEY-PQ-1
+         (AGE-SECRET-KEY-1 for a key made before tapectl 2.2.0), with nothing else on its line.
+       age stops at the first key file it cannot read: give only files that are keys."
+  return 0
 }
 
 free_kb() { # <directory>: free KiB, or nothing when df cannot say
@@ -1039,10 +1112,31 @@ unknown_features() {
 }
 
 # 1 once File 0 or a seal marker of this run requires mlkem768x25519
-# (check_requires); PQ_WHAT names the first that did.
+# (check_requires; PQ_WHAT names the first that did), or a key file given
+# holds a post-quantum key (PQ_KEYFILE, below).
 PQ_TAPE=0
 PQ_WHAT=""
 AGE_CHECKED=0
+
+# A key file that holds a post-quantum key line (AGE-SECRET-KEY-PQ-1) asks the
+# age its version too, whatever the tape states: where neither File 0 nor the
+# seal marker reads, nothing else would, and an age older than 1.3 cannot read
+# such a key file (HEIR-1). PQ_KEYFILE names the first.
+PQ_KEYFILE=""
+key_holds_pq() { # <key file>
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in AGE-SECRET-KEY-PQ-1*) return 0 ;; esac
+  done <"$1" 2>/dev/null
+  return 1
+}
+for k in ${KEYS[@]+"${KEYS[@]}"}; do
+  if key_holds_pq "$k"; then
+    PQ_KEYFILE=$k
+    PQ_TAPE=1
+    break
+  fi
+done
 
 # A feature this script does not know is refused by name. One it knows is
 # noted: mlkem768x25519 is what check_age asks the age for.
@@ -1051,7 +1145,7 @@ check_requires() { # <what> <file>
   all=$(requires_of "$2")
   case " $all " in
   *" mlkem768x25519 "*)
-    [ "$PQ_TAPE" = 1 ] || PQ_WHAT=$1
+    [ -n "$PQ_WHAT" ] || PQ_WHAT=$1
     PQ_TAPE=1
     ;;
   esac
@@ -1085,10 +1179,14 @@ check_age() {
   major=${word%%.*}
   rest=${word#*.}
   minor=${rest%%[!0-9]*}
-  why="this tape's files are sealed to post-quantum keys ($PQ_WHAT requires mlkem768x25519), which only age 1.3 or later can read"
-  get="age 1.3 or later: if you have the Heir Kit, the \`age\` in the Heir Kit, beside this RESTORE.sh; otherwise a release of 1.3.0 or later from https://github.com/FiloSottile/age/releases (its Linux build needs no installation). The age that Ubuntu 26.04 and Debian 13 (trixie) install, 1.2.1, is too old. Put the directory that holds the newer age first on PATH (PATH=/that/directory:\$PATH) and run the same command again."
+  if [ -n "$PQ_WHAT" ]; then
+    why="this tape's files are sealed to post-quantum keys ($PQ_WHAT requires mlkem768x25519), which only age 1.3 or later can read"
+  else
+    why="the key file '$(safe_str "$PQ_KEYFILE")' holds a post-quantum key (AGE-SECRET-KEY-PQ-1...), which only age 1.3 or later can read"
+  fi
+  get="age 1.3 or later: if you have the Heir Kit, the \`age\` in the Heir Kit, beside the Heir Kit's RESTORE.sh; otherwise a release of 1.3.0 or later from https://github.com/FiloSottile/age/releases (its Linux build needs no installation). The age that Ubuntu 26.04 and Debian 13 (trixie) install, 1.2.1, is too old. Put the directory that holds the newer age first on PATH (PATH=/that/directory:\$PATH) and run the same command again."
   if [ "$major" = "$word" ] || ! is_uint "$major" || ! is_uint "$minor" || [ "${#major}" -gt 9 ] || [ "${#minor}" -gt 9 ]; then
-    warn "the age this script runs ($(safe_str "${path:-age}")) gives a version this script cannot read ('$shown'), and $why. Going on: if this age is older than 1.3 it cannot read the files: it refuses a post-quantum key file (\"unknown identity type\"), and this script may then call an envelope damaged that is not. If it does, use $get"
+    warn "the age this script runs ($(safe_str "${path:-age}")) gives a version this script cannot read ('$shown'), and $why. Going on: if this age is older than 1.3 it cannot read the files: it refuses a post-quantum key file as \"unknown identity type\", as any age does a key line not typed as the paper shows it (in capitals, starting AGE-SECRET-KEY-PQ-1), and this script then stops, naming the key file. If it does, check the key line, and use $get"
     return 0
   fi
   if [ $((10#$major)) -lt 1 ] || { [ $((10#$major)) -eq 1 ] && [ $((10#$minor)) -lt 3 ]; }; then
@@ -1630,6 +1728,10 @@ try_envelope_at() { # <position of this copy> <primary position> <true bytes> <h
   arc=$(cat "$WORK/age.rc" 2>/dev/null || echo 1)
   trc=$(cat "$WORK/tar.rc" 2>/dev/null || echo 1)
   text="$(cat "$WORK/age.err" "$WORK/tar.err" 2>/dev/null || true)"
+  if [ "$arc" != 0 ] && key_file_fault "$(cat "$WORK/age.err" 2>/dev/null || true)"; then
+    rm -rf "$dir"
+    die "$REPLY"
+  fi
   if [ "$arc" != 0 ] && not_a_recipient "$text"; then
     rm -rf "$dir"
     return 2
@@ -2482,6 +2584,10 @@ prepare_slice() { # <slice number>
   text="$(cat "$WORK/age.err" "$WORK/decomp.err" 2>/dev/null || true)"
   [ -z "$msg" ] || text="${text:+$text
 }$msg"
+  if [ "$arc" != 0 ] && key_file_fault "$(cat "$WORK/age.err" 2>/dev/null || true)"; then
+    rm -f "$WORK/slice.plain"
+    feeder_fatal "$REPLY"
+  fi
   if is_full_text "$text"; then
     feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. Nothing on the tape is wrong: free space there or give --work DIR on a larger disk."
   fi
@@ -2628,6 +2734,17 @@ unesc() {
 
 # What tar's non-zero status means to the heir: the per-file check decides what
 # was restored, and under --no-file-check no check runs, so nothing does.
+# A tar that ended non-zero, saying the destination has no room: the run
+# stops after this unit's check and list (HEIR-3).
+dest_full_check() { # <destination>
+  local text
+  text=$(cat "$WORK/tar.err" 2>/dev/null || true)
+  is_space_text "$text" || return 0
+  DEST_FULL=$1
+  DEST_FULL_TEXT=$(printf '%s
+' "$text" | awk '{ l = tolower($0) } l ~ /no space left|disk quota|read-only file system/ { print; exit }' || true)
+}
+
 tar_status_note() { # <status>
   if [ "$NO_FILE_CHECK" = 1 ]; then
     TAR_FAILED=1
@@ -3066,7 +3183,9 @@ function refused(p,    d, t, nd, np) {
 # are read, and the decompressor its staging needs is found.
 U_POS="" U_IDX="" U_NAME="" U_VER="" U_UUID="" U_COMP="" U_SB="" U_FT="" U_IDM="" U_NS="" U_TABLE=""
 U_REFUSED=""     # the words that refuse the unit open's file table, or nothing
+U_REFUSED_AWK=0  # 1 when awk failed on the table's paths: the table was not judged
 TABLE_REFUSED="" # the units a whole restore refused by their tables
+AWK_REFUSED=""   # the units a whole restore refused because awk failed on their tables (HEIR-8)
 unit_open() { # <chosen row>
   IFS='|' read -r U_POS U_IDX U_NAME U_VER _ U_UUID U_COMP U_SB U_FT U_IDM U_NS <<<"$1"
   U_TABLE=$(unit_table_path "$U_POS" "$U_FT")
@@ -3074,9 +3193,17 @@ unit_open() { # <chosen row>
   # A table with a path that would leave the destination (or is not written
   # as 1.5 writes one) is refused before anything is removed, made or linked
   # (#606 C-2): the caller says so and writes nothing of the unit.
-  local bad
+  # An awk that fails here has judged nothing: the unit is refused, never
+  # written unchecked (HEIR-8).
+  local bad rc=0
   U_REFUSED=""
-  bad=$(awk -F'\t' "$AWK_INDEX_COMMON $AWK_TABLE_PATHS" "$U_TABLE") || bad=""
+  U_REFUSED_AWK=0
+  bad=$(awk -F'\t' "$AWK_INDEX_COMMON $AWK_TABLE_PATHS" "$U_TABLE" 2>"$WORK/awk.err") || rc=$?
+  if [ "$rc" != 0 ]; then
+    U_REFUSED="awk could not check the paths of the file table of unit $(safe_str "$U_NAME") (it ended with status $rc: $(safe_str "$(head -n 1 "$WORK/awk.err" 2>/dev/null || true)")), so they are not known to stay inside the destination. Nothing of this unit was written. This is the awk of this computer, not the tape: put another awk (gawk, mawk or BusyBox awk) first on PATH and restore the unit again (--unit NAME --to DIR)."
+    U_REFUSED_AWK=1
+    return 0
+  fi
   if [ -n "$bad" ]; then
     U_REFUSED="the file table of unit $(safe_str "$U_NAME") holds a path this script will not write: $(visible_text "${bad#*$'\t'}") (${bad%%$'\t'*}). The envelope is damaged; try another copy of this tape. Nothing of this unit was written."
     return 0
@@ -3111,11 +3238,15 @@ write_damaged_list() { # <destination> <name> <uuid> <version> <file of paths>
   {
     printf '#tapectl-damaged-files\t1\tunit=%s\tuuid=%s\tversion=%s\n' "$2" "$3" "$4"
     cat "$5"
-  } >"$list" || die_io "cannot write the damaged-file list" "" "$1"
+  } 2>"$WORK/list.err" >"$list" || die_dest_io "cannot write the damaged-file list $(safe_str "$list")" "$(cat "$WORK/list.err" 2>/dev/null || true)" "$1"
 }
 
 print_damaged() { # <file of paths> <count> <list path>
-  say "DAMAGED: $2 path(s) were left out or failed the check. They are listed in $3:"
+  if [ -n "$DEST_FULL" ]; then
+    say "NOT RESTORED: $2 path(s) were not written whole, the destination being full, or failed the check. They are listed in $3:"
+  else
+    say "DAMAGED: $2 path(s) were left out or failed the check. They are listed in $3:"
+  fi
   awk "$AWK_INDEX_COMMON"' NR <= 41 { print "  " vis($0) }' "$1"
   if [ "$2" -gt 40 ]; then say "  ... and $(($2 - 40)) more, in the list."; fi
 }
@@ -3265,7 +3396,11 @@ restore_one() { # <chosen row> <destination>
   unit_open "$1"
   if [ -n "$U_REFUSED" ]; then
     warn "$U_REFUSED"
-    TABLE_REFUSED="${TABLE_REFUSED:+$TABLE_REFUSED, }$(safe_str "$U_NAME")"
+    if [ "$U_REFUSED_AWK" = 1 ]; then
+      AWK_REFUSED="${AWK_REFUSED:+$AWK_REFUSED, }$(safe_str "$U_NAME")"
+    else
+      TABLE_REFUSED="${TABLE_REFUSED:+$TABLE_REFUSED, }$(safe_str "$U_NAME")"
+    fi
     return 0
   fi
   table=$U_TABLE pos=$U_POS name=$U_NAME ver=$U_VER uuid=$U_UUID idm=$U_IDM ns=$U_NS sb=$U_SB
@@ -3307,6 +3442,7 @@ restore_one() { # <chosen row> <destination>
     tarrc=$(cat "$WORK/tar.rc" 2>/dev/null || echo "?")
     if [ "$tarrc" != 0 ]; then
       tar_status_note "$tarrc"
+      dest_full_check "$dest"
     fi
     case $state in
     done) break ;;
@@ -3324,11 +3460,12 @@ restore_one() { # <chosen row> <destination>
       set -- $state
       if [ "$tarrc" = 0 ] && [ "${2:-}" = "$NSL" ]; then break; fi
       warn "tar stopped reading at slice ${2:-?} (tar: $(head -n 2 "$WORK/tar.err" 2>/dev/null | tr '\n' ' ')); the slices from there on were not given to it."
-      for ((k = ${2:-1}; k <= NSL; k++)); do mark_bad "$k" "tar stopped reading before it"; done
+      for ((k = ${2:-1}; k <= NSL; k++)); do mark_bad "$k" "tar stopped reading before it${DEST_FULL:+: the destination is full}"; done
       break
       ;;
     *) break ;;
     esac
+    [ -z "$DEST_FULL" ] || break
   done
   # What was left out, and why.
   local nbad
@@ -3367,6 +3504,7 @@ restore_one() { # <chosen row> <destination>
     report_absent "$WORK/damaged.paths"
   else
     rm -f -- "$list"
+    if [ "$NO_FILE_CHECK" = 0 ]; then DEST_FULL=""; fi
   fi
   print_id_map "$pos" "$idm"
   UNITS_DONE=$((UNITS_DONE + 1))
@@ -3765,6 +3903,7 @@ restore_paths() { # <destination> <how>
     tarrc=$(cat "$WORK/tar.rc" 2>/dev/null || echo "?")
     if [ "$tarrc" != 0 ]; then
       tar_status_note "$tarrc"
+      dest_full_check "$dest"
     fi
     case $state in
     done) break ;;
@@ -3784,6 +3923,7 @@ restore_paths() { # <destination> <how>
       break
       ;;
     esac
+    [ -z "$DEST_FULL" ] || break
   done
   if [ -s "$WORK/absent.slices" ] && [ ! -s "$WORK/absent.paths" ]; then
     note "$(wc -l <"$WORK/left.out" | tr -d ' ') of the paths lie in slices this tape does not hold whole (a unit across cartridges, or a tape that ended early): they were not read and stay on the list."
@@ -3847,6 +3987,7 @@ restore_paths() { # <destination> <how>
     report_absent "$WORK/damaged.paths"
   fi
   DAMAGED_TOTAL=$((DAMAGED_TOTAL + counted))
+  if [ "$ndam" -eq 0 ] && [ "$NO_FILE_CHECK" = 0 ]; then DEST_FULL=""; fi
   if [ "$NO_FILE_CHECK" = 1 ] && [ "$how" != path ] && [ "$merged" = 0 ] && [ "$LIST_LEFT" -gt 0 ]; then
     if [ "$LIST_EXISTED" = 1 ]; then
       say "The damaged-file list in $dest is kept with $LIST_LEFT path(s): --no-file-check judges nothing, so no path leaves it. The same run without --no-file-check (or the repair, --paths-from, on a tape that holds them) removes each path that passes."
@@ -4021,9 +4162,12 @@ do_restore() {
       done <"$WORK/chosen.txt"
     fi
     # fd 3, so that nothing a unit's restore runs can read the list from stdin.
+    local begun=0
     while IFS= read -r row <&3; do
       IFS='|' read -r _ _ name _ <<<"$row"
       [ "$QUIT" = 0 ] || break
+      [ -z "$DEST_FULL" ] || break
+      begun=$((begun + 1))
       if [ "$n" -eq 1 ]; then
         dest=$TO
       elif unit_name_refused "$name"; then
@@ -4035,6 +4179,9 @@ do_restore() {
       fi
       restore_one "$row" "$dest"
     done 3<"$WORK/chosen.txt"
+    if [ -n "$DEST_FULL" ]; then
+      NOT_BEGUN=$(awk -F'|' -v n="$begun" 'NR > n { print $3 }' "$WORK/chosen.txt")
+    fi
   fi
   say "The tar used: ${TAR_NAME:-unknown}. What it does not restore: $TAR_LOSES."
   if [ "$QUIT" = 1 ]; then
@@ -4044,8 +4191,15 @@ do_restore() {
   if [ -n "$TABLE_REFUSED" ]; then
     say "RESTORE INCOMPLETE: the file table of unit(s) $TABLE_REFUSED holds a path that would leave the destination or is not written as a path is written, so nothing of it was restored: restore it from another copy of this tape."
   fi
+  if [ -n "$AWK_REFUSED" ]; then
+    say "RESTORE INCOMPLETE: awk could not check the paths of the file table of unit(s) $AWK_REFUSED, so nothing of them was restored (see the WARNING): put another awk first on PATH and restore each again, --unit NAME --to DIR."
+  fi
   if [ -n "$NAME_REFUSED" ]; then
     say "RESTORE INCOMPLETE: unit(s) $NAME_REFUSED have a name that is not one tapectl gives a unit, so nothing of them was restored under --to (see the WARNING): restore each alone, --unit NAME --to DIR."
+  fi
+  if [ -n "$DEST_FULL" ]; then
+    say_dest_full
+    return 1
   fi
   if [ "$DAMAGED_TOTAL" -gt 0 ]; then
     say "RESTORE INCOMPLETE: $DAMAGED_TOTAL path(s) are damaged or left out; restore them from another copy (the list is the one repair: give it to --paths-from on a tape that holds the same version)."
@@ -4055,11 +4209,55 @@ do_restore() {
     say "RESTORE INCOMPLETE: tar ended with a status other than 0, and --no-file-check runs no check to say what it restored. Run again without --no-file-check to learn which files are whole."
     return 1
   fi
-  [ -z "$TABLE_REFUSED" ] && [ -z "$NAME_REFUSED" ] || return 1
+  [ -z "$TABLE_REFUSED" ] && [ -z "$NAME_REFUSED" ] && [ -z "$AWK_REFUSED" ] || return 1
   if [ ${#PATHS[@]} -gt 0 ] || [ -n "$PATHS_FROM" ]; then
     say "RESTORE COMPLETE: the named path(s) of unit $(safe_str "$U_NAME") are restored into $TO."
   else
     say "RESTORE COMPLETE: $UNITS_DONE unit(s) restored into $TO."
+  fi
+}
+
+# The end of a run whose destination filled (HEIR-3): nothing on the tape is
+# wrong, and the way on is the command that continues from the damaged-file
+# list this run left: the same command for one unit or a repair, the named
+# paths again with --overwrite, and for several units the one that filled with
+# the units not begun after it.
+say_dest_full() {
+  local unit units="" n listed=0
+  # A continuation goes by the list, and only a run with the file check
+  # writes every file it did not restore on it: under --no-file-check, or
+  # with no list, the unit is restored again over what is there.
+  if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$DEST_FULL/.tapectl-damaged-files.txt" ]; then listed=1; fi
+  say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong: the files not restored are not damaged on the tape, they found no room."
+  say "Free space there: a unit of many small files takes more room than its bytes (allow at least 4 KiB more for each file). Then:"
+  if [ ${#PATHS[@]} -gt 0 ]; then
+    say "  run the same command again with --overwrite: the named paths are restored again."
+  elif [ -n "$PATHS_FROM" ]; then
+    say "  run the same command again: the repair restores again what the list names."
+  elif [ "$RUN_UNITS" -le 1 ] && [ "$listed" = 1 ]; then
+    say "  run the same command again: it continues from the damaged-file list in $(safe_str "$DEST_FULL"), and restores only what that list names."
+  elif [ "$RUN_UNITS" -le 1 ]; then
+    say "  run the same command again with --overwrite: the unit is restored again over what is there (no damaged-file list names every file not restored)."
+  else
+    unit=${DEST_FULL#"$TO"/}
+    units="--unit $(safe_str "$unit")"
+    while IFS= read -r n; do
+      [ -n "$n" ] || continue
+      units="$units --unit $(safe_str "$n")"
+    done <<<"$NOT_BEGUN"
+    if [ "$listed" = 0 ]; then
+      say "  $0 --restore --key KEY $units --to $(safe_str "$TO") --overwrite"
+      say "  It restores unit $(safe_str "$unit") again over what is there (no damaged-file list names every file not restored)${NOT_BEGUN:+, and the unit(s) after it, which this run did not begin}."
+    else
+      say "  $0 --restore --key KEY $units --to $(safe_str "$TO")"
+    fi
+    if [ "$listed" = 0 ]; then
+      :
+    elif [ -n "$NOT_BEGUN" ]; then
+      say "  It continues unit $(safe_str "$unit") from the damaged-file list in its directory, and restores the unit(s) after it, which this run did not begin."
+    else
+      say "  It continues unit $(safe_str "$unit") from the damaged-file list in its directory."
+    fi
   fi
 }
 

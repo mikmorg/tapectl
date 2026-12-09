@@ -78,13 +78,16 @@ pub enum KeyCommands {
         #[arg(long, required_unless_present = "escrow", conflicts_with = "escrow")]
         tenant: Option<String>,
         /// Key alias (required unless --escrow or --reactivate)
+        ///
+        /// Stored as `<tenant>-<alias>`: `--tenant family --alias alice` is
+        /// the key `family-alice`.
         #[arg(
             long,
             required_unless_present_any = ["escrow", "reactivate"],
             conflicts_with = "escrow"
         )]
         alias: Option<String>,
-        /// Path to the public key file (with --escrow, or an age1… key)
+        /// Path to the public key file (with --escrow, or an age1pq1… key)
         path: String,
         /// Key type (not with --escrow or --reactivate)
         ///
@@ -626,6 +629,9 @@ fn escrow_kit_json(report: &crate::crypto::escrow_kit::KitReport) -> serde_json:
             "license": kit_file_json(&c.license),
         })),
         "age_removed": report.age_removed,
+        "programs_removed": report.programs_removed,
+        "other_files": report.other_files,
+        "not_executable": report.not_executable,
         "age_release": report.age_release.as_ref().map(|r| serde_json::json!({
             "tag": r.tag,
             "tarball_url": r.tarball_url,
@@ -643,6 +649,18 @@ fn kit_file_json(f: &crate::crypto::heir_age::KitFile) -> serde_json::Value {
         "sha256": f.sha256,
         "bytes": f.bytes,
     })
+}
+
+/// The file names of `paths`, for a line that lists them.
+fn file_names(paths: &[std::path::PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// `key escrow-kit`'s listing: each file the kit holds, then what only the
@@ -730,19 +748,40 @@ fn escrow_kit_lines(report: &crate::crypto::escrow_kit::KitReport) -> Vec<String
         ));
     }
     if !report.age_removed.is_empty() {
-        let names: Vec<String> = report
-            .age_removed
-            .iter()
-            .map(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            })
-            .collect();
+        let names = file_names(&report.age_removed);
         lines.push(format!(
             "note: removed an earlier kit's {} from {}: this kit carries no age, so its folder \
              holds none",
             names.join(", "),
+            report.out_dir.display()
+        ));
+    }
+    // UX-4 (item 339): what the kit removed, and what it left.
+    if !report.programs_removed.is_empty() {
+        lines.push(format!(
+            "note: removed {} from {}: tapectl programs an earlier kit left, which this \
+             kit's sheet does not name",
+            file_names(&report.programs_removed).join(", "),
+            report.out_dir.display()
+        ));
+    }
+    if !report.other_files.is_empty() {
+        lines.push(format!(
+            "note: {} also holds {}, which this kit did not write and its sheet does not \
+             name; left as they are",
+            report.out_dir.display(),
+            file_names(&report.other_files).join(", ")
+        ));
+    }
+    // HEIR-2 (item 339): the medium kept no execute bit. Once, naming
+    // every program it dropped.
+    if !report.not_executable.is_empty() {
+        lines.push(format!(
+            "warning: {} in {} will not run as a program: the medium did not keep the 0755 \
+             it was given, as a FAT or exFAT stick does not keep the execute bit. The sheet \
+             tells the heir to copy the kit's folder to a disk and chmod 755 its programs \
+             there, or to run `bash RESTORE.sh`",
+            file_names(&report.not_executable).join(", "),
             report.out_dir.display()
         ));
     }
@@ -853,13 +892,23 @@ fn generate_escrow_key(
             "escrow": true,
             "public_key": created.keypair.public_key,
         }));
+    } else {
+        // UX-7: the public key once, here, not in the warning on stderr.
+        println!(
+            "escrow key \"{}\" created: {}",
+            created.alias, created.keypair.public_key
+        );
+        println!(
+            "  FINGERPRINT {}",
+            crate::crypto::escrow_kit::fingerprint(&created.keypair.public_key)
+        );
     }
     Ok(())
 }
 
 /// Adopt an existing public key as the permanent escrow recipient (ADR-0005),
 /// under the same refuse-if-exists rule as `key generate --escrow`. `value`
-/// may be a literal `age1...` string or a path to a file containing one
+/// may be a literal `age1pq1...` string or a path to a file containing one
 /// (`crypto::keys::read_or_parse_public_key`). Returns the public key it
 /// registered. Shared by `key import --escrow` and `tapectl init
 /// --escrow-public-key` (issue #139) so the two adoption paths cannot drift
@@ -918,7 +967,7 @@ pub fn adopt_escrow_recipient(
 
 /// `key import --escrow <pubkey>`: adopt an existing public key as the
 /// permanent escrow recipient, under the same refuse-if-exists rule as
-/// `key generate --escrow`. `value` may be a literal `age1...` string or a
+/// `key generate --escrow`. `value` may be a literal `age1pq1...` string or a
 /// path to a file containing one (`crypto::keys::read_or_parse_public_key`).
 fn import_escrow_key(
     conn: &Connection,
@@ -1140,8 +1189,8 @@ fn require_tenant_and_alias<'a>(
 fn escrow_already_registered_error() -> TapectlError {
     TapectlError::Other(
         "an escrow recipient is already registered — ADR-0005 permits exactly one \
-         permanent escrow identity for the life of the archive; replacing it is a \
-         deliberate, separate act, not automated by this command"
+         permanent escrow identity for the life of the archive, and no command replaces \
+         an escrow identity (ADR-0005)"
             .into(),
     )
 }
@@ -1155,30 +1204,59 @@ fn escrow_already_registered_error() -> TapectlError {
 /// callers (`key generate --escrow --json`, `tapectl init --json`) keep a
 /// clean, parseable stdout.
 pub fn print_escrow_secret_warning(public_key: &str, secret_key: &str) {
-    eprintln!();
-    eprintln!("================================================================================");
-    eprintln!("  ESCROW IDENTITY GENERATED -- THIS SECRET IS SHOWN EXACTLY ONCE, RIGHT NOW");
-    eprintln!("================================================================================");
-    eprintln!();
-    eprintln!("  tapectl does NOT store this secret anywhere: not in the database, not in");
-    eprintln!("  a config file, not in any file on this machine. Close this terminal without");
-    eprintln!("  transcribing it and it is gone forever -- the escrow recipient becomes");
-    eprintln!("  useless for every future encryption it was meant to protect.");
-    eprintln!();
-    eprintln!("  Per ADR-0005: copy the secret below onto paper NOW. Store that paper in at");
-    eprintln!("  least two independent physical locations. Verify the transcription");
-    eprintln!("  character-by-character before doing anything else.");
-    eprintln!();
-    eprintln!("  SECRET -- transcribe this line:");
-    eprintln!();
-    eprintln!("    {secret_key}");
-    eprintln!();
-    eprintln!("  Public key (already saved to disk and the database -- safe to keep there):");
-    eprintln!();
-    eprintln!("    {public_key}");
-    eprintln!();
-    eprintln!("================================================================================");
-    eprintln!();
+    for line in escrow_secret_warning_lines(public_key, secret_key) {
+        eprintln!("{line}");
+    }
+}
+
+/// The lines of [`print_escrow_secret_warning`] (UX-7, ADR-0012 item 339):
+/// the secret grouped as the Heir Kit's box groups it
+/// ([`crate::crypto::escrow_kit::secret_rows`]), and in place of the
+/// public key, which the command prints once on stdout, its FINGERPRINT as
+/// the sheet prints it, with the command that checks a paper copy against
+/// it.
+pub fn escrow_secret_warning_lines(public_key: &str, secret_key: &str) -> Vec<String> {
+    let rule = "=".repeat(80);
+    let mut lines = vec![
+        String::new(),
+        rule.clone(),
+        "  ESCROW IDENTITY GENERATED -- THIS SECRET IS SHOWN EXACTLY ONCE, RIGHT NOW".into(),
+        rule.clone(),
+        String::new(),
+        "  tapectl does NOT store this secret anywhere: not in the database, not in".into(),
+        "  a config file, not in any file on this machine. Close this terminal without".into(),
+        "  transcribing it and it is gone forever -- the escrow recipient becomes".into(),
+        "  useless for every future encryption it was meant to protect.".into(),
+        String::new(),
+        "  Per ADR-0005: copy the secret below onto paper NOW. Store that paper in at".into(),
+        "  least two independent physical locations. Verify the transcription".into(),
+        "  character-by-character before doing anything else.".into(),
+        String::new(),
+        "  SECRET -- transcribe it, one character a cell, as the Heir Kit's box has it:".into(),
+        String::new(),
+    ];
+    lines.extend(
+        crate::crypto::escrow_kit::secret_rows(secret_key)
+            .into_iter()
+            .map(|r| format!("    {r}")),
+    );
+    lines.extend([
+        String::new(),
+        "  FINGERPRINT of its public key (the Heir Kit prints the same):".into(),
+        String::new(),
+        format!("    {}", crate::crypto::escrow_kit::fingerprint(public_key)),
+        String::new(),
+        "  Check the paper copy: type it, without the spaces, on one line of a file".into(),
+        "  escrow.key in a folder of your own, then run (age 1.3 or later)".into(),
+        String::new(),
+        "    age-keygen -y escrow.key | sha256sum".into(),
+        String::new(),
+        "  It must print this FINGERPRINT. Then delete escrow.key.".into(),
+        String::new(),
+        rule,
+        String::new(),
+    ]);
+    lines
 }
 
 /// The Type `key list` shows for a key (issue #350): `escrow` for the
@@ -1289,6 +1367,9 @@ mod tests {
             age_copy: None,
             age_release: None,
             age_removed: Vec::new(),
+            programs_removed: Vec::new(),
+            other_files: Vec::new(),
+            not_executable: Vec::new(),
             catalog_bytes: 795_136,
             escrow_public_key: "age1escrow".to_string(),
             sealed_volumes: 1,
@@ -1439,6 +1520,114 @@ mod tests {
         assert_eq!(
             json["age_release"]["tarball_sha256"],
             HEIR_AGE.tarball_sha256
+        );
+    }
+
+    /// UX-8 (item 339): the refusal says what is so, that no command
+    /// replaces it, not that replacing it is "a deliberate, separate act".
+    #[test]
+    fn the_escrow_refusal_says_no_command_replaces_it() {
+        let msg = escrow_already_registered_error().to_string();
+        assert!(
+            msg.contains("no command replaces an escrow identity (ADR-0005)"),
+            "{msg}"
+        );
+        assert!(!msg.contains("deliberate"), "{msg}");
+    }
+
+    /// UX-7 (item 339): the minted secret is grouped as the kit's box, the
+    /// public key is not in the warning (the command prints it once on
+    /// stdout), and its FINGERPRINT and the check that matches a paper copy
+    /// to it are.
+    #[test]
+    fn the_escrow_warning_groups_the_secret_and_names_the_check() {
+        let kp = crate::crypto::keys::generate_keypair();
+        let lines = escrow_secret_warning_lines(&kp.public_key, &kp.secret_key);
+        let text = lines.join("\n");
+        assert!(!text.contains(&kp.public_key), "the key is on stdout only");
+        assert!(!text.contains(&kp.secret_key), "grouped, never whole");
+        let at = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("AGE-SECRET-KEY-PQ-1 "))
+            .expect("the first row");
+        let rows: String = lines[at..at + 3]
+            .concat()
+            .chars()
+            .filter(|c| *c != ' ')
+            .collect();
+        assert_eq!(rows, kp.secret_key);
+        assert!(
+            text.contains(&crate::crypto::escrow_kit::fingerprint(&kp.public_key)),
+            "{text}"
+        );
+        assert!(
+            text.contains("age-keygen -y escrow.key | sha256sum"),
+            "{text}"
+        );
+    }
+
+    /// UX-4 (item 339): the programs an earlier kit left that this one
+    /// removed are printed by name, and any other file is named and left.
+    #[test]
+    fn the_listing_names_what_the_kit_removed_and_what_it_left() {
+        let mut report = kit_report();
+        let quiet = escrow_kit_lines(&report);
+        assert!(!quiet.iter().any(|l| l.contains("earlier kit left")));
+        assert!(!quiet.iter().any(|l| l.contains("also holds")));
+        report.programs_removed = vec![
+            report.out_dir.join("tapectl-1.9.2"),
+            report.out_dir.join("tapectl-1.9.2-x86_64-linux-musl"),
+        ];
+        report.other_files = vec![report.out_dir.join("RECOVERY-old.txt")];
+        let lines = escrow_kit_lines(&report);
+        assert!(
+            lines.iter().any(|l| l
+                == "note: removed tapectl-1.9.2, tapectl-1.9.2-x86_64-linux-musl from \
+                    /home/op/heir-kit: tapectl programs an earlier kit left, which this kit's \
+                    sheet does not name"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l
+                == "note: /home/op/heir-kit also holds RECOVERY-old.txt, which this kit did \
+                    not write and its sheet does not name; left as they are"),
+            "{lines:#?}"
+        );
+        let json = escrow_kit_json(&report);
+        assert_eq!(
+            json["programs_removed"][0],
+            "/home/op/heir-kit/tapectl-1.9.2"
+        );
+        assert_eq!(json["other_files"][0], "/home/op/heir-kit/RECOVERY-old.txt");
+    }
+
+    /// HEIR-2 (item 339): programs whose execute bits the medium dropped
+    /// are named once, with what the sheet tells the heir; none, no line.
+    #[test]
+    fn the_listing_warns_once_when_the_medium_keeps_no_execute_bit() {
+        let mut report = kit_report();
+        assert!(!escrow_kit_lines(&report)
+            .iter()
+            .any(|l| l.starts_with("warning:")));
+        report.not_executable = vec![
+            report.out_dir.join("RESTORE.sh"),
+            report.out_dir.join("tapectl-2.1.0"),
+        ];
+        let lines = escrow_kit_lines(&report);
+        let warnings: Vec<&String> = lines.iter().filter(|l| l.starts_with("warning:")).collect();
+        assert_eq!(warnings.len(), 1, "{lines:#?}");
+        for needle in [
+            "RESTORE.sh, tapectl-2.1.0 in /home/op/heir-kit",
+            "did not keep the 0755",
+            "FAT or exFAT",
+            "chmod 755",
+            "bash RESTORE.sh",
+        ] {
+            assert!(warnings[0].contains(needle), "{needle:?}: {}", warnings[0]);
+        }
+        assert_eq!(
+            escrow_kit_json(&report)["not_executable"][0],
+            "/home/op/heir-kit/RESTORE.sh"
         );
     }
 

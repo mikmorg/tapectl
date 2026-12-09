@@ -87,8 +87,22 @@ class Help:
         return subs
 
     def flags(self, path):
+        """The long flags the command takes: read from its option lines (an
+        indented line that starts with `-x, --flag` or `--flag`) and their
+        `[aliases: ...]`, never from prose. A `--word` named in a sentence of
+        the help is not a flag (review 2026-12-08 PROOF-10, ADR-0012 item 339)."""
         rc, out = self.get(path)
-        return set(re.findall(r"(--[a-z0-9][a-z0-9-]*)", out)) if rc == 0 else set()
+        if rc != 0:
+            return set()
+        found = set()
+        for line in out.splitlines():
+            m = re.match(r"^\s+(?:-[A-Za-z0-9], )?(--[a-z0-9][a-z0-9-]*)", line)
+            if not m:
+                continue
+            found.add(m.group(1))
+            for al in re.findall(r"\[(?:visible )?alias(?:es)?: ([^\]]*)\]", line):
+                found.update(re.findall(r"(--[a-z0-9][a-z0-9-]*)", al))
+        return found
 
     def value_flags(self, path):
         """(flags that take a value, flags whose value is optional) — long and
@@ -301,6 +315,9 @@ def self_test(binary):
         "tapectl frobnicate": "unknown command",
         "tapectl catalog search IMG 101": "positional",
         "tapectl volume info L6-0001 L6-0002 --json": "positional",
+        # Flags clap refuses that a help names in prose (PROOF-10).
+        "tapectl volume info L6-0001 --force": "no flag --force",
+        "tapectl volume verify L6-0001 --full-confirm": "no flag --full-confirm",
     }
     good = ["tapectl volume write L6-0001 --device /dev/tape/by-id/x-nst --yes",
             "tapectl --home /tmp/h audit --json", "tapectl catalog search '*.jpg'",
