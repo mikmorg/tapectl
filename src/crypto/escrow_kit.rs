@@ -1432,9 +1432,10 @@ archive. The same escrow.key is what every recovery tool takes
     tapectl catalog rebuild --from-volume --device /dev/nst0 \\
         --key escrow.key
 
-(/dev/nst0 is only an example: list the drives on the machine
-you are using with `ls -l /dev/tape/by-id/` and use yours
-everywhere.)
+(TAPE_DEVICE names the tape drive RESTORE.sh reads, as
+--device names tapectl's. /dev/nst0 is only the example: list
+the drives on the machine you are using with
+`ls -l /dev/tape/by-id/` and use yours everywhere.)
 
 One key can open only PART of a tape: a tenant's key opens that
 tenant's envelope alone. The escrow key opens every envelope, so
@@ -1468,7 +1469,7 @@ it, or quit to stop. The files left out are restored from
 another copy of the same unit (another cartridge that holds it),
 with that list:
 
-    {restore_cmd} --restore \\
+    TAPE_DEVICE=/dev/nst0 {restore_cmd} --restore \\
         --paths-from ./out/UNIT/.tapectl-damaged-files.txt \\
         --key escrow.key --to ./out/UNIT
 
@@ -1720,16 +1721,18 @@ folder first on PATH as above (in a new shell, set KIT and PATH
 again): the kit's RESTORE.sh and catalog.db.age are named by
 their path.
 
-    \"$KIT/RESTORE.sh\" --list --key escrow.key
-    \"$KIT/RESTORE.sh\" --restore --key escrow.key \\
-        --all --to ./out
+    TAPE_DEVICE=/dev/nst0 \"$KIT/RESTORE.sh\" --list \\
+        --key escrow.key
+    TAPE_DEVICE=/dev/nst0 \"$KIT/RESTORE.sh\" --restore \\
+        --key escrow.key --all --to ./out
     age -d -i escrow.key -o catalog.db \"$KIT/catalog.db.age\""
             .to_string(),
         _ => "\
 as its key:
 
-    ./RESTORE.sh --list --key escrow.key
-    ./RESTORE.sh --restore --key escrow.key --all --to ./out
+    TAPE_DEVICE=/dev/nst0 ./RESTORE.sh --list --key escrow.key
+    TAPE_DEVICE=/dev/nst0 ./RESTORE.sh --restore \\
+        --key escrow.key --all --to ./out
     age -d -i escrow.key -o catalog.db catalog.db.age"
             .to_string(),
     }
@@ -3487,11 +3490,11 @@ mod tests {
             .find("./RESTORE.sh --list --key escrow.key")
             .expect("the example lists the tape first");
         let all = txt
-            .find("./RESTORE.sh --restore --key escrow.key --all --to ./out")
+            .find("./RESTORE.sh --restore \\\n        --key escrow.key --all --to ./out")
             .expect("the example restores everything with --all");
         assert!(list < all, "--list comes before the restore");
         assert!(
-            !txt.contains("--restore --key escrow.key --to ./out"),
+            !txt.contains("--key escrow.key --to ./out\n"),
             "the bare restore example (no --all) is the defect"
         );
         let prose = flat(&txt);
@@ -3501,6 +3504,48 @@ mod tests {
             "--all with the escrow key is the way to get everything",
         ] {
             assert!(prose.contains(required), "missing {required:?}");
+        }
+    }
+
+    /// UX-6 (item 339): every RESTORE.sh command line on the sheet names
+    /// the drive, as RESTORE.sh reads it (TAPE_DEVICE, /dev/nst0 when it is
+    /// not set), and one sentence says what TAPE_DEVICE is and that
+    /// /dev/nst0 is only the example. With age in the kit and without.
+    #[test]
+    fn every_restore_sh_line_on_the_sheet_names_tape_device() {
+        let in_kit = AgeFact::InKit {
+            version: "1.3.2".into(),
+            arch: "x86_64".into(),
+            age: (HEIR_AGE.age_sha256.into(), HEIR_AGE.age_bytes),
+            age_keygen: (HEIR_AGE.keygen_sha256.into(), HEIR_AGE.keygen_bytes),
+        };
+        assert!(
+            crate::volume::heir::RESTORE_SH.contains("DEVICE=\"${TAPE_DEVICE:-/dev/nst0}\""),
+            "the variable the sheet names is the script's"
+        );
+        for age in [None, Some(in_kit)] {
+            let mut f = facts_for(&[], &[]);
+            f.age = age;
+            let txt = render_cover_text(&f);
+            let runs: Vec<&str> = txt
+                .lines()
+                .filter(|l| {
+                    l.contains("RESTORE.sh --") || l.contains("RESTORE.sh\" --")
+                })
+                .collect();
+            assert!(runs.len() >= 3, "{runs:#?}");
+            for l in &runs {
+                assert!(
+                    l.trim_start().starts_with("TAPE_DEVICE=/dev/nst0 "),
+                    "{l:?}"
+                );
+            }
+            let flat = flat(&txt);
+            assert!(
+                flat.contains("TAPE_DEVICE names the tape drive RESTORE.sh reads")
+                    && flat.contains("/dev/nst0 is only the example"),
+                "{txt}"
+            );
         }
     }
 
@@ -4210,10 +4255,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("{what}: File 1's check:\n{text}"));
             assert!(kit_path < check, "{what}: PATH is set before the check");
             for line in [
-                "    \"$KIT/RESTORE.sh\" --list --key escrow.key\n",
-                "    \"$KIT/RESTORE.sh\" --restore --key escrow.key \\\n        --all --to ./out\n",
+                "    TAPE_DEVICE=/dev/nst0 \"$KIT/RESTORE.sh\" --list \\\n        --key escrow.key\n",
+                "    TAPE_DEVICE=/dev/nst0 \"$KIT/RESTORE.sh\" --restore \\\n        --key escrow.key --all --to ./out\n",
                 "    age -d -i escrow.key -o catalog.db \"$KIT/catalog.db.age\"\n",
-                "    \"$KIT/RESTORE.sh\" --restore \\\n        --paths-from",
+                "    TAPE_DEVICE=/dev/nst0 \"$KIT/RESTORE.sh\" --restore \\\n        --paths-from",
             ] {
                 assert!(text.contains(line), "{what} lacks {line:?}:\n{text}");
             }
