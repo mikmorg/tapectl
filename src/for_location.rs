@@ -1247,10 +1247,8 @@ fn shared_place_warnings(
     if sets.is_empty() {
         return Ok(Vec::new());
     }
-    let volume_id: i64 =
-        conn.query_row("SELECT id FROM volumes WHERE label = ?1", [label], |r| {
-            r.get(0)
-        })?;
+    let volume_id: i64 = crate::db::queries::volume_id(conn, label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(label.to_string()))?;
     let elsewhere = crate::volume::write::moved_elsewhere(conn, volume_id, Some(location))?;
     let distinct =
         crate::policy::coverage::copy_distinctness_at(conn, volume_id, elsewhere, &sets)?;

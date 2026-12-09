@@ -1449,13 +1449,8 @@ fn corroborate_at_contact(
     store: &mut dyn Store,
     medium_serial: Option<&str>,
 ) -> Result<()> {
-    let volume_id: i64 = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            rusqlite::params![volume_label],
-            |r| r.get(0),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(volume_label.to_string()))?;
+    let volume_id: i64 = queries::volume_id(conn, volume_label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(volume_label.to_string()))?;
     let phase = progress::phase("identify", None);
     let file0 = crate::volume::binding::read_file0_facts(store).readable()?;
     let medium = crate::volume::binding::MediumFacts::new(medium_serial.map(str::to_string), file0);

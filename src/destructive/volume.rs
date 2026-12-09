@@ -172,13 +172,8 @@ pub(crate) struct Unretire {
 /// taken before anything is read; a dry run takes none), and
 /// [`plan_volume_return`]. Writes nothing; a refusal is an `Err`.
 pub(crate) fn plan_unretire(conn: &Connection, label: &str, dry_run: bool) -> Result<Unretire> {
-    let vol_id: i64 = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+    let vol_id: i64 = crate::db::queries::volume_id(conn, label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(label.to_string()))?;
     let _volume_lock = if dry_run {
         None
     } else {

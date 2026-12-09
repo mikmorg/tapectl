@@ -1032,13 +1032,8 @@ pub fn move_volume(
     location_name: &str,
     dry_run: bool,
 ) -> Result<MoveOutcome> {
-    let vol_id: i64 = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![volume_label],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(volume_label.to_string()))?;
+    let vol_id: i64 = crate::db::queries::volume_id(conn, volume_label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(volume_label.to_string()))?;
 
     let bound: Option<(i64, String)> = conn
         .query_row(

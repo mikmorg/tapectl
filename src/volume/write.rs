@@ -329,13 +329,7 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
     // the only one.
     crate::naming::validate_volume_label(label)?;
 
-    let existing: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .ok();
+    let existing: Option<i64> = queries::volume_id(conn, label)?;
     if existing.is_some() {
         return Err(TapectlError::Other(format!(
             "volume \"{label}\" already exists"
@@ -3755,13 +3749,8 @@ fn adopt_lost_in_contact(
 /// ADR-0008 Tier-3 fact, so `--yes` does not reach it. The abort then holds
 /// the lock itself, so no session can start on the volume under it.
 pub fn volume_abort(conn: &Connection, label: &str, assume_yes: bool) -> Result<AbortSeal> {
-    let volume_id: i64 = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+    let volume_id: i64 = queries::volume_id(conn, label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(label.to_string()))?;
     let _volume_lock = crate::staging::lock::acquire_volume(conn, volume_id, label)?;
 
     let rows: Vec<(i64, String)> = conn
@@ -7160,13 +7149,8 @@ pub fn volume_verify(
     block_size: usize,
     tier: Tier,
 ) -> Result<VerifyReport> {
-    let volume_id: i64 = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+    let volume_id: i64 = queries::volume_id(conn, label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(label.to_string()))?;
 
     // Issue #376: the verify is a session on this volume too — held for the
     // whole readback, so no abort, resume or second verify acts on the
@@ -8400,13 +8384,8 @@ fn read_slices_contacted(
     medium_serial: Option<&str>,
 ) -> Result<ReadSlicesReport> {
     // Look up source volume
-    let from_vol_id: i64 = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![from_label],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(from_label.to_string()))?;
+    let from_vol_id: i64 = queries::volume_id(conn, from_label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(from_label.to_string()))?;
 
     // Corroborate at contact, before a single slice is read (ADR-0012,
     // issue #193). Slices read off the wrong tape would fail their sha256
@@ -8742,13 +8721,8 @@ fn compact_read_contacted(
     store: &mut dyn Store,
     medium_serial: Option<&str>,
 ) -> Result<CompactReadReport> {
-    let volume_id: i64 = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+    let volume_id: i64 = queries::volume_id(conn, label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(label.to_string()))?;
 
     // Corroborate at contact (ADR-0012, issue #193). `compact-read` is a
     // contact issue #193 did not name — it reads slices off a tape by
