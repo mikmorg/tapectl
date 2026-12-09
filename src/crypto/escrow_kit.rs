@@ -2647,7 +2647,7 @@ mod tests {
                 "its source is at https://github.com/mikmorg/tapectl",
                 &format!("tag v{}", env!("CARGO_PKG_VERSION")),
                 &format!("sha256sum {name}"),
-                &format!("run it as ./{name} in place of `tapectl` above"),
+                &format!("from ~/kit, run it as ./{name} wherever a command on this sheet says `tapectl`"),
             ] {
                 assert!(flat.contains(needle), "{what} lacks {needle:?}:\n{text}");
             }
@@ -2875,7 +2875,9 @@ mod tests {
             assert!(flat.contains("The tapectl program to try first"), "{what}");
             assert!(flat.contains("runs on a different Linux"), "{what}");
             assert!(
-                flat.contains(&format!("run it as ./{name} in place of `tapectl` above")),
+                flat.contains(&format!(
+                    "from ~/kit, run it as ./{name} wherever a command on this sheet says `tapectl`"
+                )),
                 "{what}: {text}"
             );
             let first = text.find(&format!("sha256sum {name}")).unwrap();
@@ -3327,6 +3329,102 @@ mod tests {
             txt.contains("opens nothing by itself"),
             "the sheet must say plainly that the printed identity decrypts nothing"
         );
+    }
+
+    /// HEIR-11 (item 341): with age in the kit, the sheet puts the heir in a
+    /// folder of their own, with `KIT` set to the kit's copy; a
+    /// `./tapectl-<v>` there names nothing (rc 127). Each way the sheet
+    /// names a kit's tapectl is then `"$KIT/<name>"`, as RESTORE.sh is. A
+    /// kit without age has the heir `cd ~/kit`, where `./<name>` is right.
+    /// The HTML page carries the same text.
+    #[test]
+    fn every_kit_program_the_sheet_names_runs_from_where_it_puts_the_heir() {
+        let program = ProgramFact {
+            file_name: program_file_name(),
+            version: env!("CARGO_PKG_VERSION"),
+            arch: std::env::consts::ARCH,
+            sha256: "a".repeat(64),
+            bytes: 1,
+        };
+        let st = ProgramFact {
+            file_name: static_asset_name(),
+            arch: "x86_64",
+            ..program.clone()
+        };
+        let in_kit = AgeFact::InKit {
+            version: "1.3.2".into(),
+            arch: "amd64".into(),
+            age: ("b".repeat(64), 1),
+            age_keygen: ("c".repeat(64), 1),
+        };
+        let at_release = AgeFact::AtRelease {
+            version: "1.3.2".into(),
+            url: "https://example.invalid/age.tar.gz".into(),
+            tarball_name: "age.tar.gz".into(),
+            sha256: "d".repeat(64),
+        };
+        for statics in [
+            StaticFact::InKit(st.clone()),
+            StaticFact::AtRelease {
+                url: static_asset_url(),
+            },
+            StaticFact::RunningIs,
+        ] {
+            for age in [&in_kit, &at_release] {
+                let mut f = facts_for(&[], &[]);
+                f.program = Some(program.clone());
+                f.static_binary = Some(statics.clone());
+                f.age = Some(age.clone());
+                let txt = render_cover_text(&f);
+                let html = render_cover_html(&f).unwrap();
+                let mut names = vec![program.file_name.clone()];
+                if matches!(statics, StaticFact::InKit(_)) {
+                    names.push(st.file_name.clone());
+                }
+                for (what, text) in [("COVER.txt", &txt), ("escrow-kit.html", &html)] {
+                    let flat = flat(text);
+                    for name in &names {
+                        if matches!(age, AgeFact::InKit { .. }) {
+                            assert!(
+                                !text.contains("./tapectl-"),
+                                "{what} ({statics:?}): no ./tapectl- where the heir is not \
+                                 in the kit's folder:\n{text}"
+                            );
+                            assert!(
+                                flat.contains(&format!("\"$KIT/{name}\"")),
+                                "{what} ({statics:?}) names \"$KIT/{name}\":\n{text}"
+                            );
+                            assert!(
+                                text.find("KIT=\"$HOME/kit\"").unwrap()
+                                    < text.find(&format!("\"$KIT/{name}\"")).unwrap(),
+                                "{what}: KIT is set before it is used"
+                            );
+                        } else {
+                            assert!(
+                                flat.contains(&format!("./{name}")),
+                                "{what} ({statics:?}) names ./{name}:\n{text}"
+                            );
+                            assert!(
+                                text.find("cd ~/kit").unwrap()
+                                    < text.find(&format!("./{name}")).unwrap(),
+                                "{what}: the heir is in ~/kit before ./{name}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// PROOF-A (item 341): age 1.3.2 refuses a miscopied secret character
+    /// two ways: B, I and O (what 8, 1 and 0 are miscopied as) with
+    /// "invalid character data part", any other with "invalid checksum"
+    /// (measured with `age-keygen -y` on a `-pq` key). The sheet names both.
+    #[test]
+    fn the_sheet_names_both_of_ages_refusals_of_a_miscopied_secret() {
+        let flat = flat(&render_cover_text(&facts_for(&[], &[])));
+        assert!(flat.contains("\"invalid checksum\""), "{flat}");
+        assert!(flat.contains("\"invalid character data part\""), "{flat}");
     }
 
     /// The hand-fill box must hold exactly one age post-quantum secret
