@@ -1623,9 +1623,11 @@ escrow.pub, the line the identity above was printed from. The
 second prints 64 hexadecimal digits and the file's name: the
 digits must be the FINGERPRINT printed above, in the same order
 (the sheet groups them in fours). If they are not, either a
-character was miscopied (age-keygen refuses a wrong one with
-\"invalid checksum\") or this is the secret of a different
-archive. The same escrow.key is what every recovery tool takes
+character was miscopied or this is the secret of a different
+archive. age-keygen refuses a miscopied character: a B, I or O
+(an 8, 1 or 0 misread) with \"invalid character data part\",
+any other with \"invalid checksum\". The same escrow.key is
+what every recovery tool takes
 {recovery_lines}
     tapectl catalog rebuild --from-volume --device /dev/nst0 \\
         --key escrow.key
@@ -1810,7 +1812,7 @@ GENERATED
         places = places_text(f.places),
         restore_entry = restore_entry(f.restore_sh.as_ref()),
         program_entry = program_entry(f.program.as_ref(), f.static_binary.as_ref()),
-        program_hint = program_hint(f.program.as_ref(), f.static_binary.as_ref()),
+        program_hint = program_hint(f.program.as_ref(), f.static_binary.as_ref(), f.age.as_ref()),
         copy_first = copy_first(f.age.as_ref()),
         pair_check = pair_check(f.age.as_ref()),
         recovery_lines = recovery_lines(f.age.as_ref()),
@@ -2231,43 +2233,99 @@ fn program_entry(p: Option<&ProgramFact>, s: Option<&StaticFact>) -> String {
 }
 
 /// What step 5 of WHAT TO DO FIRST adds when the kit carries tapectl.
-fn program_hint(p: Option<&ProgramFact>, s: Option<&StaticFact>) -> String {
+///
+/// HEIR-11 (ADR-0012 item 341): the kit's tapectl is named as it runs from
+/// where the sheet puts the heir. With age in the kit, that is a folder of
+/// their own with `KIT` set to the kit's copy (HOW TO CHECK THE PAIR), so
+/// `"$KIT/<name>"`, as `"$KIT/RESTORE.sh"`; a `./<name>` there names
+/// nothing. Without age, the sheet has them `cd ~/kit`, so `./<name>`.
+fn program_hint(p: Option<&ProgramFact>, s: Option<&StaticFact>, age: Option<&AgeFact>) -> String {
     let Some(p) = p else {
         return String::new();
     };
-    if let Some(StaticFact::InKit(st)) = s {
-        return format!(
-            "
-   A copy of tapectl is in this kit's folder: run it as ./{first}
-   in place of `tapectl` above. If it will not run on your machine,
-   try ./{name}; if neither does, the source link above builds it
-   (File 1 on every tape, in \"tapectl itself\", says how).
-",
-            first = st.file_name,
-            name = p.file_name,
-        );
+    let in_kit = matches!(age, Some(AgeFact::InKit { .. }));
+    let run = |name: &str| {
+        if in_kit {
+            format!("\"$KIT/{name}\"")
+        } else {
+            format!("./{name}")
+        }
+    };
+    let (first, otherwise) = match s {
+        Some(StaticFact::InKit(st)) => (
+            st.file_name.as_str(),
+            format!(
+                "try {}; if neither does, the source link above builds it",
+                run(&p.file_name)
+            ),
+        ),
+        Some(StaticFact::AtRelease { .. }) => (
+            p.file_name.as_str(),
+            "download the static build named above; failing that, the source link above \
+             builds it"
+                .to_string(),
+        ),
+        _ => (
+            p.file_name.as_str(),
+            "the source link above builds it".to_string(),
+        ),
+    };
+    let tail = format!(
+        "If it will not run on your machine, {otherwise} (File 1 on every tape, in \
+         \"tapectl itself\", says how)."
+    );
+    if in_kit {
+        format!(
+            "\n{}\n\n       {} \\\n           volume identify --device /dev/nst0\n\n{}\n",
+            wrap_prose(
+                "A copy of tapectl is in this kit's folder. From your own folder, with KIT \
+                 set as in HOW TO CHECK THE PAIR, run it by its path wherever a command on \
+                 this sheet says `tapectl`, as in:",
+                3,
+                SHEET_WIDTH
+            ),
+            run(first),
+            wrap_prose(&tail, 3, SHEET_WIDTH),
+        )
+    } else {
+        format!(
+            "\n{}\n",
+            wrap_prose(
+                &format!(
+                    "A copy of tapectl is in this kit's folder: from ~/kit, run it as {} \
+                     wherever a command on this sheet says `tapectl`. {tail}",
+                    run(first)
+                ),
+                3,
+                SHEET_WIDTH
+            )
+        )
     }
-    if let Some(StaticFact::AtRelease { .. }) = s {
-        return format!(
-            "
-   A copy of tapectl is in this kit's folder: run it as ./{name}
-   in place of `tapectl` above. If it will not run on your machine,
-   download the static build named above; failing that, the source
-   link above builds it (File 1 on every tape, in \"tapectl itself\",
-   says how).
-",
-            name = p.file_name,
-        );
+}
+
+/// The cover sheet's width in columns.
+const SHEET_WIDTH: usize = 64;
+
+/// `text` as lines of at most `width` columns, each indented `indent`; a
+/// word longer than a line has one of its own.
+fn wrap_prose(text: &str, indent: usize, width: usize) -> String {
+    let pad = " ".repeat(indent);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && indent + line.len() + 1 + word.len() > width {
+            lines.push(format!("{pad}{line}"));
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
     }
-    format!(
-        "
-   A copy of tapectl is in this kit's folder: run it as ./{name}
-   in place of `tapectl` above. If it will not run on your machine,
-   the source link above builds it (File 1 on every tape, in \"tapectl
-   itself\", says how).
-",
-        name = p.file_name,
-    )
+    if !line.is_empty() {
+        lines.push(format!("{pad}{line}"));
+    }
+    lines.join("\n")
 }
 
 /// The same cover sheet as a self-contained printable page.
