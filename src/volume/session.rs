@@ -4065,7 +4065,7 @@ impl SealedPending {
                     // Only a set this tape holds whole, or a range that makes its
                     // set whole on sealed volumes, promotes its snapshot: a set
                     // not written has no copy yet (#420).
-                    let promoted = promote_sealed_snapshots(&tx, &whole_snapshots, true)?;
+                    let promoted = promote_sealed_snapshots(&tx, &whole_snapshots)?;
                     // Issue #461: the same guard `adopt_lost` puts on this
                     // UPDATE. A write session's volume is `initialized` from
                     // `volume init` to this line (`is_write_target`), and a
@@ -5175,36 +5175,28 @@ pub(crate) type SealedPromotion = (i64, String, String, i64);
 /// the seal's transaction `tx` (a confirm's seal, or `volume resume`'s
 /// adoption of a lost write). The pre-flip status is read BEFORE the update
 /// so the audit row records a real old->new transition rather than
-/// guessing, and so nothing is logged when the guard matches no row.
-/// `lenient_status_read`: a failed read of that status skips the snapshot's
-/// audit row instead of failing.
+/// guessing, and so nothing is logged when the guard matches no row. A
+/// failed read of that status fails the seal's transaction, as any other
+/// statement in it does.
 pub(crate) fn promote_sealed_snapshots(
     tx: &Connection,
     snapshots: &[i64],
-    lenient_status_read: bool,
 ) -> Result<Vec<SealedPromotion>> {
     let mut promoted = Vec::new();
     for &snapshot_id in snapshots {
-        let before = tx.query_row(
+        let (old_status, unit_name, tenant_id): (String, String, i64) = tx.query_row(
             "SELECT s.status, u.name, u.tenant_id
              FROM snapshots s JOIN units u ON u.id = s.unit_id WHERE s.id = ?1",
             params![snapshot_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        );
-        let before: Option<(String, String, i64)> = if lenient_status_read {
-            before.ok()
-        } else {
-            Some(before?)
-        };
+        )?;
         let changed = tx.execute(
             "UPDATE snapshots SET status = 'current'
              WHERE id = ?1 AND status IN ('created', 'staged')",
             params![snapshot_id],
         )?;
         if changed > 0 {
-            if let Some((old_status, unit_name, tenant_id)) = before {
-                promoted.push((snapshot_id, old_status, unit_name, tenant_id));
-            }
+            promoted.push((snapshot_id, old_status, unit_name, tenant_id));
         }
     }
     Ok(promoted)
@@ -5249,6 +5241,40 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
     use tempfile::TempDir;
+
+    /// S6 (ADR-0012 item 339): a snapshot whose pre-flip status cannot be
+    /// read fails the seal's promotion, as any other statement in its
+    /// transaction does. Before, a confirm read it with `.ok()`, promoted
+    /// the snapshot and silently wrote no audit row for it.
+    #[test]
+    fn a_promotion_whose_status_cannot_be_read_fails() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
+            [],
+        )
+        .unwrap();
+        let tenant_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO units (uuid, name, tenant_id, current_path, status)
+             VALUES ('u-uuid', 'u', ?1, '/u', 'active')",
+            params![tenant_id],
+        )
+        .unwrap();
+        let unit_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO snapshots (unit_id, version, status, source_path, file_count, total_size)
+             VALUES (?1, 1, 'staged', '/u', 0, 0)",
+            params![unit_id],
+        )
+        .unwrap();
+        let snapshot_id = conn.last_insert_rowid();
+        conn.execute_batch("ALTER TABLE units RENAME COLUMN name TO name_gone")
+            .unwrap();
+
+        let err = promote_sealed_snapshots(&conn, &[snapshot_id]).unwrap_err();
+        assert!(err.to_string().contains("name"), "{err}");
+    }
 
     const BS: u64 = 512 * 1024;
 

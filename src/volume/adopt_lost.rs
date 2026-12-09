@@ -738,7 +738,7 @@ fn record_adoption(
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let promoted = crate::volume::session::promote_sealed_snapshots(&tx, &snapshots, false)?;
+    let promoted = crate::volume::session::promote_sealed_snapshots(&tx, &snapshots)?;
     crate::volume::write::record_write_bookkeeping(&tx, volume_id, &layout, block_size)?;
     let adopted = format!(
         "adopted by `volume resume`: a write this catalog lost (restored from a backup taken \
