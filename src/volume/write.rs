@@ -18217,6 +18217,23 @@ mod tests {
         assert_eq!(write_status(&conn, volume_id), "aborted");
     }
 
+    /// SIMPLIFY-2 (ADR-0012 item 339): a volume lookup that fails is that
+    /// failure, not "volume not found". Before, `volume abort` (and verify,
+    /// read-slices, compact-read, unretire, volume move, a by-volume
+    /// restore) turned any SQLite error into `VolumeNotFound`.
+    #[test]
+    fn a_failing_volume_lookup_is_not_reported_as_volume_not_found() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch("ALTER TABLE volumes RENAME COLUMN label TO label_gone")
+            .unwrap();
+        let err = volume_abort(&conn, "L6-ANY", true).unwrap_err();
+        assert!(
+            !matches!(err, TapectlError::VolumeNotFound(_)),
+            "a broken catalog is not an absent volume: {err:?}"
+        );
+        assert!(err.to_string().contains("label"), "{err}");
+    }
+
     /// Issue #376 (d): `volume resume` against a live session is refused by
     /// tapectl's own rule, before any device is touched (the device path
     /// here does not exist, so reaching it would be a different error).
