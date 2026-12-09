@@ -784,6 +784,20 @@ pub fn check_nesting_conflict_excluding(
     Ok(None)
 }
 
+// ── Volumes ──
+
+/// The id of the volume labelled `label`, or `None` when the catalog has no
+/// such volume. A failing query is an error, never a "not found".
+pub fn volume_id(conn: &Connection, label: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM volumes WHERE label = ?1",
+            params![label],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 // ── Cartridges ──
 
 /// A registered cartridge, as a `<CARTRIDGE>` argument named it.

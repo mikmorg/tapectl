@@ -8002,13 +8002,7 @@ fn corroborate_identified_by_label(
     let Some(label) = file0.label.clone() else {
         return Ok(None);
     };
-    let volume_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let volume_id: Option<i64> = queries::volume_id(conn, &label)?;
     let Some(volume_id) = volume_id else {
         return Ok(None);
     };
@@ -8366,13 +8360,7 @@ pub fn read_slices(
     // by the time this seam runs, the caller has already opened the device
     // and read the MAM, so a tape was in a drive whether or not the label
     // resolves — which is exactly why `volume_id` is nullable.
-    let from_vol_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![from_label],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let from_vol_id: Option<i64> = queries::volume_id(conn, from_label)?;
     let phase = progress::phase("contact-open", None);
     let guard = site.open(conn, from_vol_id);
     phase.done();
@@ -8717,13 +8705,7 @@ pub fn compact_read(
     // separate contact through `volume_write` for step 2 — which is
     // physically what happens, because the read-only store must close before
     // the same device can be opened for writing.
-    let volume_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let volume_id: Option<i64> = queries::volume_id(conn, label)?;
     let phase = progress::phase("contact-open", None);
     let guard = site.open(conn, volume_id);
     phase.done();
@@ -9988,13 +9970,7 @@ fn carrying_sources(conn: &Connection, rows: &[SpanRow]) -> Result<Vec<(i64, Str
     }
     let mut out = Vec::new();
     for label in labels {
-        let id: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM volumes WHERE label = ?1",
-                params![label],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let id: Option<i64> = queries::volume_id(conn, &label)?;
         if let Some(id) = id {
             out.push((id, label));
         }

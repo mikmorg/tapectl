@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use tracing::{info, warn};
 
 use crate::config::{Config, TapectlPaths};
@@ -1235,13 +1235,7 @@ pub(crate) fn restore_unit_from_bay(
     // reference it. An absent row is not an absent contact: the tape in the
     // drive was still read (File 0, below), which is exactly the situation a
     // `volume_id` this command cannot resolve describes.
-    let volume_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            rusqlite::params![volume_label],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let volume_id: Option<i64> = queries::volume_id(conn, volume_label)?;
     let started_at = restore_record::now_sqlite();
     let phase = progress::phase("contact-open", None);
     let guard = site.open(conn, volume_id);
@@ -2602,13 +2596,7 @@ fn restore_units_from_bay(
     bay: &mut dyn Bay,
     site: ContactSite<'_>,
 ) -> Result<UnitsReport> {
-    let volume_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            rusqlite::params![volume_label],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let volume_id: Option<i64> = queries::volume_id(conn, volume_label)?;
     let phase = progress::phase("contact-open", None);
     let guard = site.open(conn, volume_id);
     phase.done();
@@ -3146,13 +3134,7 @@ fn select(
 /// exactly as with `restore unit`. Refused when the catalog has no such
 /// volume or nothing on it, so an empty set never reaches the drive.
 pub fn units_on_volume(conn: &Connection, volume_label: &str) -> Result<Vec<String>> {
-    let known: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![volume_label],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let known: Option<i64> = queries::volume_id(conn, volume_label)?;
     if known.is_none() {
         return Err(TapectlError::Other(format!(
             "no volume \"{volume_label}\" in the catalog. Nothing was read from tape."

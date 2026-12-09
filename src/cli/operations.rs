@@ -3120,13 +3120,7 @@ pub fn volume_import(
     // dry run and the real path... so a dropped `--dry-run` behaves
     // identically"), so a dry run cannot claim a label would import when the
     // real run would refuse it.
-    let taken: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM volumes WHERE label = ?1",
-            params![label],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let taken: Option<i64> = queries::volume_id(conn, label)?;
     if taken.is_some() {
         return Err(TapectlError::Other(format!(
             "volume \"{label}\" already exists; choose a different label"
