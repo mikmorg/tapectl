@@ -631,6 +631,11 @@ fn escrow_kit_json(report: &crate::crypto::escrow_kit::KitReport) -> serde_json:
         "age_removed": report.age_removed,
         "programs_removed": report.programs_removed,
         "other_files": report.other_files,
+        "static_dropped": report.static_dropped.as_ref().map(|d| serde_json::json!({
+            "path": d.path,
+            "reason": d.reason,
+        })),
+        "folder_mode_was": report.folder_mode_was.map(|m| format!("{m:04o}")),
         "not_executable": report.not_executable,
         "age_release": report.age_release.as_ref().map(|r| serde_json::json!({
             "tag": r.tag,
@@ -762,6 +767,24 @@ fn escrow_kit_lines(report: &crate::crypto::escrow_kit::KitReport) -> Vec<String
             "note: removed {} from {}: tapectl programs an earlier kit left, which this \
              kit's sheet does not name",
             file_names(&report.programs_removed).join(", "),
+            report.out_dir.display()
+        ));
+    }
+    // KIT-3 (item 341): an earlier kit's static build that failed its check.
+    if let Some(d) = &report.static_dropped {
+        lines.push(format!(
+            "note: removed {} from {}: an earlier kit's static build, which failed the check \
+             a --static-binary is held to: {}",
+            file_names(std::slice::from_ref(&d.path)).join(""),
+            report.out_dir.display(),
+            d.reason
+        ));
+    }
+    // KIT-1 (item 341): an existing folder made 0700.
+    if let Some(was) = report.folder_mode_was {
+        lines.push(format!(
+            "note: {} was mode {was:04o}; the kit made it 0700, as it makes every kit's \
+             folder: it holds custody documents",
             report.out_dir.display()
         ));
     }
@@ -1369,6 +1392,8 @@ mod tests {
             age_removed: Vec::new(),
             programs_removed: Vec::new(),
             other_files: Vec::new(),
+            static_dropped: None,
+            folder_mode_was: None,
             not_executable: Vec::new(),
             catalog_bytes: 795_136,
             escrow_public_key: "age1escrow".to_string(),
@@ -1599,6 +1624,42 @@ mod tests {
             "/home/op/heir-kit/tapectl-1.9.2"
         );
         assert_eq!(json["other_files"][0], "/home/op/heir-kit/RECOVERY-old.txt");
+    }
+
+    /// KIT-3 and KIT-1 (item 341): a static build dropped for failing its
+    /// check is named with the check's words, and an existing folder made
+    /// 0700 is named with its mode before; neither, no line.
+    #[test]
+    fn the_listing_names_a_dropped_static_build_and_a_folder_mode_change() {
+        let mut report = kit_report();
+        let quiet = escrow_kit_lines(&report);
+        assert!(!quiet.iter().any(|l| l.contains("failed the check")));
+        assert!(!quiet.iter().any(|l| l.contains("made it 0700")));
+        report.static_dropped = Some(crate::crypto::escrow_kit::StaticDropped {
+            path: report.out_dir.join("tapectl-2.1.0-x86_64-linux-musl"),
+            reason: "it does not open a catalog (SIGILL)".into(),
+        });
+        report.folder_mode_was = Some(0o755);
+        let lines = escrow_kit_lines(&report);
+        assert!(
+            lines.iter().any(|l| l
+                == "note: removed tapectl-2.1.0-x86_64-linux-musl from /home/op/heir-kit: an \
+                    earlier kit's static build, which failed the check a --static-binary is \
+                    held to: it does not open a catalog (SIGILL)"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l
+                == "note: /home/op/heir-kit was mode 0755; the kit made it 0700, as it makes \
+                    every kit's folder: it holds custody documents"),
+            "{lines:#?}"
+        );
+        let json = escrow_kit_json(&report);
+        assert_eq!(
+            json["static_dropped"]["path"],
+            "/home/op/heir-kit/tapectl-2.1.0-x86_64-linux-musl"
+        );
+        assert_eq!(json["folder_mode_was"], "0755");
     }
 
     /// HEIR-2 (item 339): programs whose execute bits the medium dropped

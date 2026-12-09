@@ -96,6 +96,15 @@ pub struct KitReport {
     /// Anything else in the folder that is not a file the kit writes: named
     /// for the operator and left as it is (UX-4).
     pub other_files: Vec<PathBuf>,
+    /// The static build of this release that an earlier kit left in the
+    /// folder, removed because it failed the check a `--static-binary` is
+    /// held to, with that check's words (KIT-3, ADR-0012 item 341). One that
+    /// passes is kept and named, as [`KitReport::static_copy`].
+    pub static_dropped: Option<StaticDropped>,
+    /// The mode an existing folder had before the kit made it 0700, when
+    /// that changed it (KIT-1, item 341); `None` for a folder the kit made,
+    /// or one already 0700.
+    pub folder_mode_was: Option<u32>,
     /// The programs the kit wrote (RESTORE.sh, `age`, `age-keygen`,
     /// `tapectl-*`) whose mode, read back, lacks the execute bits it was
     /// given (HEIR-2, ADR-0012 item 339): a FAT or exFAT medium keeps none.
@@ -143,6 +152,14 @@ pub struct StaticCopy {
     pub sha256: String,
     /// Its size in bytes.
     pub bytes: u64,
+}
+
+/// A static build the kit found in its folder and removed (KIT-3, ADR-0012
+/// item 341): where it was, and why it failed the check.
+#[derive(Debug, Clone)]
+pub struct StaticDropped {
+    pub path: PathBuf,
+    pub reason: String,
 }
 
 /// The release asset's name for this version's static build, as
@@ -514,15 +531,91 @@ pub fn generate_with_programs(
     if let Some(file) = static_binary {
         check_static_binary(file, version_of, opens_catalog)?;
     }
+    // KIT-1 and KIT-2 (ADR-0012 item 341): the files the kit is made from,
+    // by identity (device and inode, through any symlink). The folder's
+    // tidy never removes one, no copy is made over one, and a cleanup never
+    // removes one; a source already at the name the kit gives it is used
+    // in place.
+    let sources: Vec<FileId> = std::iter::once(program)
+        .chain(static_binary)
+        .filter_map(file_id)
+        .collect();
+    let tapectl_copy = out_dir.join(program_file_name());
+    let static_dest = out_dir.join(static_asset_name());
+    if !program_is_static {
+        // A source at the name the kit writes the OTHER program to would
+        // be overwritten by that copy.
+        if let Some(file) = static_binary {
+            if same_file(file, &tapectl_copy) {
+                return Err(TapectlError::Other(format!(
+                    "--static-binary {} is the file the kit writes its copy of the running \
+                     program to ({}), so that copy would overwrite it. Move it out of the \
+                     kit's folder, or name it {}, the kit's name for the static build. \
+                     Nothing was written.",
+                    file.display(),
+                    program_file_name(),
+                    static_asset_name()
+                )));
+            }
+            if same_file(program, &static_dest) {
+                return Err(TapectlError::Other(format!(
+                    "the running tapectl {} is not static, but lies at {}, the kit's name \
+                     for the static build, which --static-binary would overwrite. Run a \
+                     tapectl from outside the kit's folder. Nothing was written.",
+                    program.display(),
+                    static_asset_name()
+                )));
+            }
+        }
+    }
+    // KIT-3 (item 341): without --static-binary, a static build of this
+    // release already in the folder (the one an earlier kit was given) is
+    // held to the same check as --static-binary: kept and named when it
+    // passes, removed with the check's words when it does not.
+    let mut static_dropped = None;
+    let kept_static = if static_binary.is_none()
+        && !program_is_static
+        && fs::symlink_metadata(&static_dest).is_ok_and(|m| m.is_file())
+    {
+        match check_static_binary(&static_dest, version_of, opens_catalog) {
+            Ok(()) => Some(static_dest.clone()),
+            Err(e) => {
+                if !is_source(&static_dest, &sources) {
+                    static_dropped = Some(StaticDropped {
+                        path: static_dest.clone(),
+                        reason: e.to_string(),
+                    });
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     // Item 336: the pinned age the kit carries, found and held to its pins
     // before anything is written (`None` with `--without-age`).
     let age_found = heir_age::check(age.source, age.pins)?;
 
+    let mode_before = folder_mode(out_dir);
     fs::create_dir_all(out_dir)?;
     // The directory holds an encrypted bundle and a cover sheet naming where
     // the tapes live. Neither is secret material, but both are custody
-    // documents, so the directory is not world-readable.
+    // documents, so the directory is not world-readable. An existing
+    // folder whose mode this changes is named (KIT-1, item 341).
     crate::config::secure_path(out_dir, 0o700);
+    let folder_mode_was = match (mode_before, folder_mode(out_dir)) {
+        (Some(was), Some(now)) if was != now => Some(was),
+        _ => None,
+    };
+    if let Some(d) = &static_dropped {
+        fs::remove_file(&d.path).map_err(|e| {
+            TapectlError::Other(format!(
+                "could not remove {}, a static build that failed its check ({}): {e}",
+                d.path.display(),
+                d.reason
+            ))
+        })?;
+    }
 
     // Item 336: a kit without age, made where an earlier kit left its age,
     // removes that kit's age, age-keygen and age-LICENSE (only those), so
@@ -538,10 +631,10 @@ pub fn generate_with_programs(
     // `tapectl-*` file this kit does not write now is removed; anything else
     // that is not one of the kit's files is named and left.
     let mut writes = vec![program_file_name()];
-    if static_binary.is_some() && !program_is_static {
+    if (static_binary.is_some() || kept_static.is_some()) && !program_is_static {
         writes.push(static_asset_name());
     }
-    let (programs_removed, other_files) = tidy_folder(out_dir, &writes)?;
+    let (programs_removed, other_files) = tidy_folder(out_dir, &writes, &sources)?;
 
     let cover_txt = out_dir.join("COVER.txt");
     let html = out_dir.join("escrow-kit.html");
@@ -558,25 +651,36 @@ pub fn generate_with_programs(
     // The program that made the kit, beside the sheet that names it (#485).
     // Copied before the sheet is rendered: the sheet carries the sha256 and
     // size of the file as it now lies in the kit, read back from the disk.
-    let tapectl_copy = out_dir.join(program_file_name());
-    let (tapectl_sha256, tapectl_bytes) = copy_program(program, &tapectl_copy)?;
+    // KIT-2: the kit's own copy, run on its folder, is used in place.
+    let placed = place_program(program, &tapectl_copy)?;
+    let (tapectl_sha256, tapectl_bytes) = (placed.sha256.clone(), placed.bytes);
+    // A cleanup removes only what this run wrote (KIT-2, item 341).
+    let remove_if_written = |p: &Placed, path: &Path| {
+        if p.written {
+            let _ = fs::remove_file(path);
+        }
+    };
 
     // #486: the release's static build beside it, named first on the sheet;
     // not when the program copied is itself static (it IS the static binary).
-    let static_copy = match static_binary {
-        Some(file) if !program_is_static => {
-            let path = out_dir.join(static_asset_name());
-            let (sha256, bytes) = copy_program(file, &path).inspect_err(|_| {
-                let _ = fs::remove_file(&tapectl_copy);
-            })?;
-            Some(StaticCopy {
-                path,
-                sha256,
-                bytes,
-            })
-        }
+    // KIT-3: a present one that passed its check is hashed where it lies.
+    let static_from = match (static_binary, &kept_static) {
+        (Some(file), _) => Some(file),
+        (None, Some(kept)) => Some(kept.as_path()),
+        (None, None) => None,
+    };
+    let static_placed = match static_from {
+        Some(file) if !program_is_static => Some(
+            place_program(file, &static_dest)
+                .inspect_err(|_| remove_if_written(&placed, &tapectl_copy))?,
+        ),
         _ => None,
     };
+    let static_copy = static_placed.as_ref().map(|p| StaticCopy {
+        path: static_dest.clone(),
+        sha256: p.sha256.clone(),
+        bytes: p.bytes,
+    });
     let static_url = (!program_is_static && static_copy.is_none()).then(static_asset_url);
     // Item 336: the pinned age beside RESTORE.sh, read back against its
     // pins. A failure removes the programs copied before it, as a failed
@@ -584,9 +688,9 @@ pub fn generate_with_programs(
     let age_copy: Option<AgeCopy> = match &age_found {
         Some(found) => Some(
             heir_age::copy_into(found, out_dir, age.pins).inspect_err(|_| {
-                let _ = fs::remove_file(&tapectl_copy);
-                if let Some(c) = &static_copy {
-                    let _ = fs::remove_file(&c.path);
+                remove_if_written(&placed, &tapectl_copy);
+                if let Some(p) = &static_placed {
+                    remove_if_written(p, &static_dest);
                 }
             })?,
         ),
@@ -714,6 +818,8 @@ pub fn generate_with_programs(
         age_removed,
         programs_removed,
         other_files,
+        static_dropped,
+        folder_mode_was,
         not_executable,
         catalog_bytes,
         escrow_public_key: escrow,
@@ -741,7 +847,17 @@ const KIT_FILES: [&str; 4] = [
 /// removes an earlier age, so the folder holds what its sheet says. Returns
 /// what was removed, and what else is there that a kit does not write
 /// (`RECOVERY-old.txt`, a directory named `tapectl-*`), which is left.
-fn tidy_folder(out_dir: &Path, writes: &[String]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+///
+/// Only a name a kit writes is removed (`tapectl-<X.Y.Z>` and
+/// `tapectl-<X.Y.Z>-x86_64-linux-musl`, [`kit_program_name`]), never one of
+/// the `sources` the kit is made from (KIT-1, ADR-0012 item 341): an
+/// operator's `tapectl-notes`, or a `--static-binary` downloaded into the
+/// folder, is named and left.
+fn tidy_folder(
+    out_dir: &Path,
+    writes: &[String],
+    sources: &[FileId],
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let look = |e: std::io::Error| {
         TapectlError::Other(format!(
             "could not list the kit's folder {}: {e}",
@@ -767,7 +883,7 @@ fn tidy_folder(out_dir: &Path, writes: &[String]) -> Result<(Vec<PathBuf>, Vec<P
             continue;
         }
         let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-        if name.starts_with("tapectl-") && !is_dir {
+        if kit_program_name(&name) && !is_dir && !is_source(&path, sources) {
             fs::remove_file(&path).map_err(|e| {
                 TapectlError::Other(format!(
                     "could not remove {}, a tapectl program this kit does not carry and its \
@@ -812,28 +928,104 @@ fn not_executable(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Copy `program` to `dest` as an executable (mode 0755, and failing if that
-/// cannot be set: an heir who gets a file that will not run learns nothing
-/// from a best-effort chmod), and return the sha256 and size of the file as
-/// it now lies in the kit. A half-written copy is removed.
-fn copy_program(program: &Path, dest: &Path) -> Result<(String, u64)> {
-    copy_and_hash(program, dest).map_err(|e| {
-        let _ = fs::remove_file(dest);
+/// Whether `name` is one a kit writes its tapectl programs under:
+/// `tapectl-<X.Y.Z>` or `tapectl-<X.Y.Z>-x86_64-linux-musl`, the version
+/// three dot-separated numbers (KIT-1, ADR-0012 item 341).
+fn kit_program_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("tapectl-") else {
+        return false;
+    };
+    let version = rest.strip_suffix("-x86_64-linux-musl").unwrap_or(rest);
+    let parts: Vec<&str> = version.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A file's identity: its device and inode, through any symlink.
+type FileId = (u64, u64);
+
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Whether `a` and `b` are the same file (both exist, one identity).
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((file_id(a), file_id(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Whether `path` is one of the files the kit is made from.
+fn is_source(path: &Path, sources: &[FileId]) -> bool {
+    file_id(path).is_some_and(|id| sources.contains(&id))
+}
+
+/// The permission bits of an existing directory, or `None`.
+fn folder_mode(dir: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(dir)
+        .ok()
+        .filter(|m| m.is_dir())
+        .map(|m| m.permissions().mode() & 0o7777)
+}
+
+/// A program as it lies in the kit: its sha256 and size read back from the
+/// disk, and whether this run wrote it (a cleanup removes nothing else).
+struct Placed {
+    sha256: String,
+    bytes: u64,
+    written: bool,
+}
+
+/// Put `program` in the kit as `dest`, an executable (mode 0755, and failing
+/// if that cannot be set: an heir who gets a file that will not run learns
+/// nothing from a best-effort chmod), and return the sha256 and size of the
+/// file as it now lies in the kit.
+///
+/// KIT-2 (ADR-0012 item 341): a `program` that already IS `dest` (the kit's
+/// own `tapectl-<v>` run on its folder, or a `--static-binary` at the
+/// kit's name for it) is used in place: hashed, never copied onto itself,
+/// which truncates it, or fails "Text file busy" for a running program.
+/// Otherwise the copy is written beside `dest` and renamed over it, so a
+/// failure leaves only that partial file to remove, never `dest` nor the
+/// program, and a running program at `dest` is replaced, not written into.
+fn place_program(program: &Path, dest: &Path) -> Result<Placed> {
+    use std::os::unix::fs::PermissionsExt;
+    let fail = |e: std::io::Error| {
         TapectlError::Other(format!(
             "could not copy the tapectl program {} into the kit as {}: {e}",
             program.display(),
             dest.display()
         ))
+    };
+    let in_place =
+        fs::symlink_metadata(dest).is_ok_and(|m| m.is_file()) && same_file(program, dest);
+    if !in_place {
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let partial = dest.with_file_name(format!(".{name}.partial"));
+        let copied = (|| {
+            fs::copy(program, &partial)?;
+            fs::set_permissions(&partial, fs::Permissions::from_mode(0o755))?;
+            fs::rename(&partial, dest)
+        })();
+        if let Err(e) = copied {
+            let _ = fs::remove_file(&partial);
+            return Err(fail(e));
+        }
+    } else {
+        fs::set_permissions(dest, fs::Permissions::from_mode(0o755)).map_err(fail)?;
+    }
+    let mut hashing = crate::util::HashingReader::new(fs::File::open(dest).map_err(fail)?);
+    let bytes = std::io::copy(&mut hashing, &mut std::io::sink()).map_err(fail)?;
+    Ok(Placed {
+        sha256: hashing.finalize_hex(),
+        bytes,
+        written: !in_place,
     })
-}
-
-fn copy_and_hash(program: &Path, dest: &Path) -> std::io::Result<(String, u64)> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::copy(program, dest)?;
-    fs::set_permissions(dest, fs::Permissions::from_mode(0o755))?;
-    let mut hashing = crate::util::HashingReader::new(fs::File::open(dest)?);
-    let bytes = std::io::copy(&mut hashing, &mut std::io::sink())?;
-    Ok((hashing.finalize_hex(), bytes))
 }
 
 /// Write this build's RESTORE.sh ([`crate::volume::heir::RESTORE_SH`], the
@@ -4846,12 +5038,15 @@ mod tests {
         );
     }
 
-    /// UX-4 (item 339): regenerated without `--static-binary`, a kit removes
-    /// the static build of its own release that the earlier kit carried:
-    /// its sheet now says the kit holds none. With `--static-binary`, it is
-    /// written again and nothing is removed.
+    /// UX-4 (item 339), as KIT-3 (item 341) amends it: regenerated without
+    /// `--static-binary`, a kit drops the static build of its own release
+    /// that the earlier kit carried when it fails the check a
+    /// `--static-binary` is held to (here: the stand-in ELF does not run, so
+    /// `--version` names no version), and says why; its sheet then says the
+    /// kit holds none. With `--static-binary`, it is written again and
+    /// nothing is removed.
     #[test]
-    fn a_kit_without_a_static_binary_removes_the_one_an_earlier_kit_carried() {
+    fn a_kit_without_a_static_binary_drops_one_that_fails_the_check() {
         let conn = conn_with_escrow();
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("kit");
@@ -4879,11 +5074,262 @@ mod tests {
 
         let report = generate_with_program(&conn, &home_in(&tmp), &out, program.path())
             .expect("kit generation");
-        assert_eq!(report.programs_removed, [out.join(static_asset_name())]);
+        assert!(report.programs_removed.is_empty(), "{report:?}");
+        let dropped = report.static_dropped.as_ref().expect("dropped, with why");
+        assert_eq!(dropped.path, out.join(static_asset_name()));
+        assert!(dropped.reason.contains("--version"), "{dropped:?}");
         assert!(!out.join(static_asset_name()).exists());
+        assert!(report.static_copy.is_none());
+        assert_eq!(report.static_url, Some(static_asset_url()));
         assert!(report.other_files.is_empty(), "{report:?}");
         let txt = fs::read_to_string(&report.cover_txt).unwrap();
         assert!(flat(&txt).contains("It is not in this kit"), "{txt}");
+    }
+
+    /// The kit's programs, made with the stand-in version reader and the
+    /// catalog check named (KIT-1 to KIT-3, item 341).
+    fn kit_of(
+        conn: &Connection,
+        tmp: &TempDir,
+        out: &Path,
+        program: &Path,
+        static_binary: Option<&Path>,
+        opens_catalog: &dyn Fn(&Path) -> Result<()>,
+    ) -> Result<KitReport> {
+        generate_with_programs(
+            conn,
+            &home_in(tmp),
+            out,
+            program,
+            static_binary,
+            &this_version,
+            opens_catalog,
+            &KitAge::WITHOUT,
+        )
+    }
+
+    /// `file` copied to `dest` with its mode, for a program that lives in
+    /// the kit's folder.
+    fn place(file: &Path, dest: &Path) -> Vec<u8> {
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(file, dest).unwrap();
+        fs::read(dest).unwrap()
+    }
+
+    /// KIT-3 (item 341): regenerated without `--static-binary` (as step 13
+    /// and audit's action do), a kit keeps the static build of its own
+    /// release already in its folder when it passes the check a
+    /// `--static-binary` is held to, and the sheet names it as before.
+    #[test]
+    fn a_kit_without_a_static_binary_keeps_a_present_one_that_passes_the_check() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let st = elf_stand_in(false, X86_64);
+        let program = fake_program();
+        let first = kit_of(&conn, &tmp, &out, program.path(), Some(st.path()), &opens_ok).unwrap();
+        let before = first.static_copy.expect("a static copy");
+
+        let checked = std::cell::RefCell::new(Vec::new());
+        let opens = |f: &Path| {
+            checked.borrow_mut().push(f.to_path_buf());
+            Ok(())
+        };
+        let report = kit_of(&conn, &tmp, &out, program.path(), None, &opens).unwrap();
+        assert_eq!(checked.borrow().as_slice(), [out.join(static_asset_name())]);
+        assert!(report.programs_removed.is_empty(), "{report:?}");
+        assert!(report.static_dropped.is_none(), "{report:?}");
+        let copy = report.static_copy.as_ref().expect("kept and named");
+        assert_eq!(copy.path, out.join(static_asset_name()));
+        assert_eq!(copy.sha256, before.sha256);
+        assert_eq!(copy.sha256, sha256_of(&copy.path));
+        assert_eq!(fs::read(&copy.path).unwrap(), fs::read(st.path()).unwrap());
+        assert_eq!(report.static_url, None);
+        let txt = fs::read_to_string(&report.cover_txt).unwrap();
+        assert!(
+            flat(&txt).contains(&format!("sha256sum {}", static_asset_name())),
+            "{txt}"
+        );
+        assert!(flat(&txt).contains(&copy.sha256), "{txt}");
+        assert!(!flat(&txt).contains("It is not in this kit"), "{txt}");
+    }
+
+    /// KIT-3 (item 341): one that fails the check because it does not open
+    /// a catalog here is dropped, and the reason is the check's own words.
+    #[test]
+    fn a_present_static_build_that_opens_no_catalog_is_dropped_with_why() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let st = elf_stand_in(false, X86_64);
+        place(st.path(), &out.join(static_asset_name()));
+        let refuse = |_: &Path| Err(TapectlError::Other("it exited 132 (SIGILL)".into()));
+        let report = kit_of(&conn, &tmp, &out, fake_program().path(), None, &refuse).unwrap();
+        let dropped = report.static_dropped.as_ref().expect("dropped");
+        assert_eq!(dropped.path, out.join(static_asset_name()));
+        assert!(dropped.reason.contains("SIGILL"), "{dropped:?}");
+        assert!(!out.join(static_asset_name()).exists());
+        assert!(report.static_copy.is_none());
+    }
+
+    /// KIT-1 (item 341): a `--static-binary` that lies in the kit's folder
+    /// under a name of its own (the download folder used as the kit's) is
+    /// copied in as the kit's static build and left where it is; the
+    /// folder's tidy never removes a program the kit is made from.
+    #[test]
+    fn a_static_binary_in_the_kits_folder_survives_the_kit() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let st = elf_stand_in(false, X86_64);
+        let given = out.join("tapectl-static");
+        let bytes = place(st.path(), &given);
+        let report = kit_of(&conn, &tmp, &out, fake_program().path(), Some(&given), &opens_ok)
+            .expect("kit generation");
+        assert_eq!(fs::read(&given).unwrap(), bytes, "the input survives");
+        let copy = report.static_copy.as_ref().expect("copied in");
+        assert_eq!(copy.path, out.join(static_asset_name()));
+        assert_eq!(fs::read(&copy.path).unwrap(), bytes);
+        assert!(report.programs_removed.is_empty(), "{report:?}");
+        assert_eq!(report.other_files, [given]);
+    }
+
+    /// KIT-2 (item 341): a `--static-binary` that IS the kit's static build
+    /// (`KIT/tapectl-<v>-x86_64-linux-musl`) is used in place: hashed where
+    /// it lies, never copied onto itself (which truncates it).
+    #[test]
+    fn a_static_binary_that_is_the_kits_own_is_used_in_place() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let st = elf_stand_in(false, X86_64);
+        let given = out.join(static_asset_name());
+        let bytes = place(st.path(), &given);
+        let report = kit_of(&conn, &tmp, &out, fake_program().path(), Some(&given), &opens_ok)
+            .expect("kit generation");
+        assert_eq!(fs::read(&given).unwrap(), bytes, "not truncated");
+        let copy = report.static_copy.as_ref().expect("named");
+        assert_eq!(copy.path, given);
+        assert_eq!(copy.bytes, bytes.len() as u64);
+        assert_eq!(copy.sha256, sha256_of(&given));
+        assert!(report.programs_removed.is_empty() && report.other_files.is_empty());
+    }
+
+    /// KIT-2 (item 341): the kit's own `tapectl-<v>`, run on its folder, is
+    /// used in place: not copied onto itself (ETXTBSY for a running
+    /// program, truncation otherwise), not removed, and the sheet names its
+    /// bytes.
+    #[test]
+    fn the_kits_own_program_run_on_its_folder_is_used_in_place() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let program = out.join(program_file_name());
+        let bytes = place(fake_program().path(), &program);
+        let report = generate_with_program(&conn, &home_in(&tmp), &out, &program)
+            .expect("kit generation");
+        assert_eq!(fs::read(&program).unwrap(), bytes, "not truncated");
+        assert_eq!(report.tapectl_copy, program);
+        assert_eq!(report.tapectl_bytes, bytes.len() as u64);
+        assert_eq!(report.tapectl_sha256, sha256_of(&program));
+        let txt = fs::read_to_string(&report.cover_txt).unwrap();
+        assert!(txt.contains(&report.tapectl_sha256), "{txt}");
+    }
+
+    /// KIT-1 (item 341): a static tapectl run from inside its kit's folder,
+    /// under the release asset's name, does not delete itself: it is copied
+    /// in as `tapectl-<v>` and left where it is.
+    #[test]
+    fn a_static_program_run_from_the_kits_folder_does_not_delete_itself() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let program = out.join(static_asset_name());
+        let bytes = place(elf_stand_in(false, X86_64).path(), &program);
+        let report =
+            kit_of(&conn, &tmp, &out, &program, None, &opens_ok).expect("kit generation");
+        assert!(report.program_is_static);
+        assert_eq!(fs::read(&program).unwrap(), bytes, "the running program survives");
+        assert_eq!(fs::read(&report.tapectl_copy).unwrap(), bytes);
+        assert!(report.programs_removed.is_empty(), "{report:?}");
+        assert!(report.static_dropped.is_none(), "{report:?}");
+        assert_eq!(report.other_files, [program]);
+    }
+
+    /// KIT-2 (item 341): a `--static-binary` at the name the kit gives the
+    /// running program's copy would be overwritten by that copy; refused
+    /// before anything is written, and left as it is.
+    #[test]
+    fn a_static_binary_at_the_running_programs_kit_name_is_refused() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let given = out.join(program_file_name());
+        let bytes = place(elf_stand_in(false, X86_64).path(), &given);
+        let msg = kit_of(&conn, &tmp, &out, fake_program().path(), Some(&given), &opens_ok)
+            .expect_err("refused")
+            .to_string();
+        assert!(msg.contains(&static_asset_name()), "names the right name: {msg}");
+        assert_eq!(fs::read(&given).unwrap(), bytes);
+        assert_eq!(files_in(&out), [program_file_name()], "nothing written");
+    }
+
+    /// KIT-1 (item 341): the tidy removes only names a kit writes
+    /// (`tapectl-<semver>`, `tapectl-<semver>-x86_64-linux-musl`): an
+    /// operator's own `tapectl-notes` file is named and left.
+    #[test]
+    fn an_operators_own_tapectl_file_survives_the_tidy() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("tapectl-notes"), b"mine").unwrap();
+        fs::write(out.join("tapectl-1.9.2"), b"old").unwrap();
+        let report = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
+            .expect("kit generation");
+        assert_eq!(fs::read(out.join("tapectl-notes")).unwrap(), b"mine");
+        assert_eq!(report.programs_removed, [out.join("tapectl-1.9.2")]);
+        assert_eq!(report.other_files, [out.join("tapectl-notes")]);
+    }
+
+    /// KIT-2 (item 341): a step that fails after the running program was
+    /// used in place (here the static copy, which cannot be written) does
+    /// not remove it: a cleanup removes only what this run wrote.
+    #[test]
+    fn a_failed_later_step_keeps_a_program_used_in_place() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let program = out.join(program_file_name());
+        let bytes = place(fake_program().path(), &program);
+        // A directory at the static build's name: the copy cannot be made.
+        fs::create_dir_all(out.join(static_asset_name())).unwrap();
+        let st = elf_stand_in(false, X86_64);
+        kit_of(&conn, &tmp, &out, &program, Some(st.path()), &opens_ok)
+            .expect_err("the static copy fails");
+        assert_eq!(fs::read(&program).unwrap(), bytes, "kept");
+    }
+
+    /// An existing folder the kit makes 0700 is a change the operator is
+    /// told of (KIT-1, item 341); a folder the kit creates, or one already
+    /// 0700, is not.
+    #[test]
+    fn an_existing_folders_mode_change_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let first = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
+            .unwrap();
+        assert_eq!(first.folder_mode_was, None, "a new folder");
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
+        let again = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
+            .unwrap();
+        assert_eq!(again.folder_mode_was, Some(0o755));
+        assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o700);
+        let third = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
+            .unwrap();
+        assert_eq!(third.folder_mode_was, None, "already 0700");
     }
 
     /// Item 336: a kit without age made over an earlier kit that carried
