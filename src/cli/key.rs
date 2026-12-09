@@ -1232,8 +1232,7 @@ pub fn escrow_secret_warning_lines(public_key: &str, secret_key: &str) -> Vec<St
         "  least two independent physical locations. Verify the transcription".into(),
         "  character-by-character before doing anything else.".into(),
         String::new(),
-        "  SECRET -- transcribe it, one character a cell, as the Heir Kit's box has it:"
-            .into(),
+        "  SECRET -- transcribe it, one character a cell, as the Heir Kit's box has it:".into(),
         String::new(),
     ];
     lines.extend(
@@ -1245,10 +1244,7 @@ pub fn escrow_secret_warning_lines(public_key: &str, secret_key: &str) -> Vec<St
         String::new(),
         "  FINGERPRINT of its public key (the Heir Kit prints the same):".into(),
         String::new(),
-        format!(
-            "    {}",
-            crate::crypto::escrow_kit::fingerprint(public_key)
-        ),
+        format!("    {}", crate::crypto::escrow_kit::fingerprint(public_key)),
         String::new(),
         "  Check the paper copy: type it, without the spaces, on one line of a file".into(),
         "  escrow.key in a folder of your own, then run (age 1.3 or later)".into(),
@@ -1564,7 +1560,10 @@ mod tests {
             text.contains(&crate::crypto::escrow_kit::fingerprint(&kp.public_key)),
             "{text}"
         );
-        assert!(text.contains("age-keygen -y escrow.key | sha256sum"), "{text}");
+        assert!(
+            text.contains("age-keygen -y escrow.key | sha256sum"),
+            "{text}"
+        );
     }
 
     /// UX-4 (item 339): the programs an earlier kit left that this one
@@ -1595,7 +1594,10 @@ mod tests {
             "{lines:#?}"
         );
         let json = escrow_kit_json(&report);
-        assert_eq!(json["programs_removed"][0], "/home/op/heir-kit/tapectl-1.9.2");
+        assert_eq!(
+            json["programs_removed"][0],
+            "/home/op/heir-kit/tapectl-1.9.2"
+        );
         assert_eq!(json["other_files"][0], "/home/op/heir-kit/RECOVERY-old.txt");
     }
 

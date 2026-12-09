@@ -1294,12 +1294,23 @@ mod tests {
         let err = init_unit(&conn, &paths, p, "alice", None, &[], None)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("is already unit \"photos\" (tenant \"alice\")"), "{err}");
+        assert!(
+            err.contains("is already unit \"photos\" (tenant \"alice\")"),
+            "{err}"
+        );
         assert!(!err.contains("nested"), "{err}");
         let inner = src.join("inner");
-        let err = init_unit(&conn, &paths, inner.to_str().unwrap(), "alice", None, &[], None)
-            .unwrap_err()
-            .to_string();
+        let err = init_unit(
+            &conn,
+            &paths,
+            inner.to_str().unwrap(),
+            "alice",
+            None,
+            &[],
+            None,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("nested"), "{err}");
     }
 

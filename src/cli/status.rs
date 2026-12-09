@@ -1890,8 +1890,12 @@ mod tests {
             assert_eq!(json["setup_gap"], gap.key(), "{json}");
             assert_eq!(json["next"][0], next[0].as_str(), "{json}");
         }
-        assert!(SetupGap::NoUnit.command().contains("tapectl unit init <PATH>"));
-        assert!(SetupGap::NoEscrow.command().contains("tapectl key import --escrow"));
+        assert!(SetupGap::NoUnit
+            .command()
+            .contains("tapectl unit init <PATH>"));
+        assert!(SetupGap::NoEscrow
+            .command()
+            .contains("tapectl key import --escrow"));
 
         // Every rung made and a unit: the ladder alone.
         let c = Catalog::new();

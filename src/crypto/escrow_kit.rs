@@ -727,7 +727,12 @@ fn program_file_name() -> String {
 
 /// The files a kit writes under fixed names; with its `tapectl-*`
 /// programs, all a kit's folder holds.
-const KIT_FILES: [&str; 4] = ["COVER.txt", "escrow-kit.html", "catalog.db.age", "RESTORE.sh"];
+const KIT_FILES: [&str; 4] = [
+    "COVER.txt",
+    "escrow-kit.html",
+    "catalog.db.age",
+    "RESTORE.sh",
+];
 
 /// Make `out_dir` hold no `tapectl-*` file but the ones in `writes`, the
 /// programs this kit writes (UX-4, ADR-0012 item 339): an earlier kit's
@@ -1901,10 +1906,7 @@ pub fn key_for_display(key: &str) -> String {
         return key.to_string();
     }
     let head: String = key.chars().take(DISPLAY_KEY_CHARS).collect();
-    format!(
-        "{head}… ({n} characters, FINGERPRINT {})",
-        fingerprint(key)
-    )
+    format!("{head}… ({n} characters, FINGERPRINT {})", fingerprint(key))
 }
 
 /// The escrow identity's FINGERPRINT (item 336): the sha256 of the line
@@ -3551,10 +3553,7 @@ mod tests {
         let joined: String = rows.concat().chars().filter(|c| *c != ' ').collect();
         assert_eq!(joined, secret);
         let txt = render_cover_text(&facts_for(&[], &[]));
-        let boxed: Vec<&str> = txt
-            .lines()
-            .filter(|l| l.contains("_ _"))
-            .collect();
+        let boxed: Vec<&str> = txt.lines().filter(|l| l.contains("_ _")).collect();
         assert_eq!(boxed.len(), 3, "{boxed:#?}");
         for (row, (line, n)) in boxed.iter().zip(SECRET_BOX_ROWS).enumerate() {
             assert_eq!(line.matches('_').count(), n, "row {row}");
@@ -3596,9 +3595,7 @@ mod tests {
             let txt = render_cover_text(&f);
             let runs: Vec<&str> = txt
                 .lines()
-                .filter(|l| {
-                    l.contains("RESTORE.sh --") || l.contains("RESTORE.sh\" --")
-                })
+                .filter(|l| l.contains("RESTORE.sh --") || l.contains("RESTORE.sh\" --"))
                 .collect();
             assert!(runs.len() >= 3, "{runs:#?}");
             for l in &runs {
