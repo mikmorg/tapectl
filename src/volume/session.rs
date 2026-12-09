@@ -4061,37 +4061,11 @@ impl SealedPending {
                         }
                     }
                     // Snapshot promotions, plus what each one needs for its audit
-                    // row (issue #58). The pre-flip status is read BEFORE the
-                    // update so the event records a real old->new transition
-                    // rather than guessing, and so nothing is logged when the
-                    // guard matches no row.
+                    // row (issue #58; `promote_sealed_snapshots`).
                     // Only a set this tape holds whole, or a range that makes its
                     // set whole on sealed volumes, promotes its snapshot: a set
                     // not written has no copy yet (#420).
-                    let mut promoted: Vec<(i64, String, String, i64)> = Vec::new();
-                    for snapshot_id in &whole_snapshots {
-                        let before: Option<(String, String, i64)> = tx
-                            .query_row(
-                                "SELECT s.status, u.name, u.tenant_id
-                             FROM snapshots s JOIN units u ON u.id = s.unit_id
-                             WHERE s.id = ?1",
-                                params![snapshot_id],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                            )
-                            .ok();
-
-                        let changed = tx.execute(
-                            "UPDATE snapshots SET status = 'current'
-                         WHERE id = ?1 AND status IN ('created', 'staged')",
-                            params![snapshot_id],
-                        )?;
-
-                        if changed > 0 {
-                            if let Some((old_status, unit_name, tenant_id)) = before {
-                                promoted.push((*snapshot_id, old_status, unit_name, tenant_id));
-                            }
-                        }
-                    }
+                    let promoted = promote_sealed_snapshots(&tx, &whole_snapshots, true)?;
                     // Issue #461: the same guard `adopt_lost` puts on this
                     // UPDATE. A write session's volume is `initialized` from
                     // `volume init` to this line (`is_write_target`), and a
@@ -4145,26 +4119,7 @@ impl SealedPending {
             // advisory row. The audit trail is advisory; the seal record is
             // not. Losing an event is strictly the cheaper failure, so the
             // ordering is chosen rather than incidental.
-            for (snapshot_id, old_status, unit_name, tenant_id) in promoted {
-                if let Err(e) = crate::db::events::log_field_change(
-                    conn,
-                    "snapshot",
-                    snapshot_id,
-                    &unit_name,
-                    "sealed_current",
-                    "status",
-                    Some(&old_status),
-                    "current",
-                    Some(tenant_id),
-                ) {
-                    tracing::warn!(
-                        snapshot_id,
-                        unit = %unit_name,
-                        error = %e,
-                        "sealed successfully, but the snapshot-promotion audit row could not be written"
-                    );
-                }
-            }
+            log_sealed_promotions(conn, promoted, "sealed successfully");
             let sealed = SealedSession {
                 volume_id: self.volume_id,
                 label: self.built.layout.label.clone(),
@@ -5210,6 +5165,76 @@ fn count_written_slices(conn: &Connection, write_ids: &[(i64, i64)]) -> Result<u
         total += n;
     }
     Ok(total as usize)
+}
+
+/// A snapshot the seal promoted to `current`: its id, the status it had,
+/// and the unit name and tenant its audit row names (issue #58).
+pub(crate) type SealedPromotion = (i64, String, String, i64);
+
+/// Promote each of `snapshots` from `created` or `staged` to `current`, in
+/// the seal's transaction `tx` (a confirm's seal, or `volume resume`'s
+/// adoption of a lost write). The pre-flip status is read BEFORE the update
+/// so the audit row records a real old->new transition rather than
+/// guessing, and so nothing is logged when the guard matches no row.
+/// `lenient_status_read`: a failed read of that status skips the snapshot's
+/// audit row instead of failing.
+pub(crate) fn promote_sealed_snapshots(
+    tx: &Connection,
+    snapshots: &[i64],
+    lenient_status_read: bool,
+) -> Result<Vec<SealedPromotion>> {
+    let mut promoted = Vec::new();
+    for &snapshot_id in snapshots {
+        let before = tx.query_row(
+            "SELECT s.status, u.name, u.tenant_id
+             FROM snapshots s JOIN units u ON u.id = s.unit_id WHERE s.id = ?1",
+            params![snapshot_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        );
+        let before: Option<(String, String, i64)> = if lenient_status_read {
+            before.ok()
+        } else {
+            Some(before?)
+        };
+        let changed = tx.execute(
+            "UPDATE snapshots SET status = 'current'
+             WHERE id = ?1 AND status IN ('created', 'staged')",
+            params![snapshot_id],
+        )?;
+        if changed > 0 {
+            if let Some((old_status, unit_name, tenant_id)) = before {
+                promoted.push((snapshot_id, old_status, unit_name, tenant_id));
+            }
+        }
+    }
+    Ok(promoted)
+}
+
+/// The audit rows of [`promote_sealed_snapshots`], written AFTER the seal's
+/// commit, and a failure warned about rather than propagated (issue #58):
+/// the audit trail is advisory, the seal record is not. `done` opens the
+/// warning ("sealed successfully", "adopted").
+pub(crate) fn log_sealed_promotions(conn: &Connection, promoted: Vec<SealedPromotion>, done: &str) {
+    for (snapshot_id, old_status, unit_name, tenant_id) in promoted {
+        if let Err(e) = crate::db::events::log_field_change(
+            conn,
+            "snapshot",
+            snapshot_id,
+            &unit_name,
+            "sealed_current",
+            "status",
+            Some(&old_status),
+            "current",
+            Some(tenant_id),
+        ) {
+            tracing::warn!(
+                snapshot_id,
+                unit = %unit_name,
+                error = %e,
+                "{done}, but the snapshot-promotion audit row could not be written"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
