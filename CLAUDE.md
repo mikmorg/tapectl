@@ -202,11 +202,12 @@ sha256, MANIFEST, the front index, the seal, RECOVERY.md, the file table and id 
 (rebuild, restores, verify, and each tape's own RESTORE.sh under the heir harness).
 
 **The heir path's only test with real tools is the mhvtl gate** (ADR-0012 item 70,
-#457). `tests/heir_restore.rs` (with `heir_restore_s6.rs`) runs RESTORE.sh with `mt`, `dd` and `age` faked (CI
-has no age CLI); only the gate's RESTORE.sh legs (`heir_*`) and home2's real-drive
+#457). `tests/heir_restore.rs` (with `heir_restore_s6.rs`) runs RESTORE.sh with `mt`, `dd` and `age` faked (CI's
+main job has no age CLI); only the gate's RESTORE.sh legs (`heir_*`) and home2's real-drive
 proof run it with the real `age`, `mt`, `tar` and decompressors. (`tests/recorded_tape_2_2_0.rs`
 also decrypts that tape's envelopes and a slice with a real age ≥ 1.3 when one is on PATH; it
-skips loudly without one, and fails instead under `TAPECTL_REQUIRE_HEIR_TOOLS=1`.) A release is not proven on
+skips loudly without one, and fails instead under `TAPECTL_REQUIRE_HEIR_TOOLS=1`; CI's heir job installs the pinned
+age v1.3.2 and runs it that way, with `heir_restore` and `heir_restore_s6`, item 339.) A release is not proven on
 the heir path until the gate has run; each run record names the age version it used
 (`age --version`). The gate has one heir leg per RESTORE.sh mode (`heir_*`), each
 compression included (`heir_gzip_*`, `heir_xz_*`, `heir_zstd_*`). The gate's Rust legs pass only when every test they name ran and
