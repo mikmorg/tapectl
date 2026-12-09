@@ -970,7 +970,12 @@ fn cmd_init(
             Some(pk) => {
                 println!("  escrow:   {pk}");
                 println!(
-                    "            (the SECRET was printed above — transcribe it now onto paper; ADR-0005)"
+                    "            FINGERPRINT {}",
+                    tapectl::crypto::escrow_kit::fingerprint(pk)
+                );
+                println!(
+                    "            (the SECRET was printed above — transcribe it now onto paper and \
+                     check it with `age-keygen -y escrow.key | sha256sum`; ADR-0005)"
                 );
             }
             None => println!(

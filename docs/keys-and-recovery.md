@@ -193,13 +193,22 @@ $ tapectl init --operator alice
   least two independent physical locations. Verify the transcription
   character-by-character before doing anything else.
 
-  SECRET -- transcribe this line:
+  SECRET -- transcribe it, one character a cell, as the Heir Kit's box has it:
 
-    AGE-SECRET-KEY-PQ-1…(redacted)
+    AGE-SECRET-KEY-PQ-1 X X X X X X X X X X X X X X X X X X X X
+                        X X X X X X X X X X X X X X X X X X X X
+                        X X X X X X X X X X X X X X X X X X
 
-  Public key (already saved to disk and the database -- safe to keep there):
+  FINGERPRINT of its public key (the Heir Kit prints the same):
 
-    age1pq1tr9fyrxtcst048g5zkhe…(1,959 characters, on one line)
+    <64 hexadecimal digits>
+
+  Check the paper copy: type it, without the spaces, on one line of a file
+  escrow.key in a folder of your own, then run (age 1.3 or later)
+
+    age-keygen -y escrow.key | sha256sum
+
+  It must print this FINGERPRINT. Then delete escrow.key.
 
 ================================================================================
 ```

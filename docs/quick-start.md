@@ -155,7 +155,8 @@ verify it with: tapectl config check
 ================================================================================
 
   escrow:   age1pq1r6mm0yx9…
-            (the SECRET was printed above, once: copy it onto paper now, and keep it in two places; ADR-0005)
+            FINGERPRINT <64 hexadecimal digits>
+            (the SECRET was printed above, once: copy it onto paper now, check it with `age-keygen -y escrow.key | sha256sum`, and keep it in two places; ADR-0005)
 
 5. Locations: the places cartridges are kept
   two places, so one copy survives what happens to the other (a fire, a flood, a burglary)

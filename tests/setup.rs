@@ -217,14 +217,20 @@ fn yes_with_the_needed_flags_finishes_a_working_home() {
         stderr.contains("ESCROW IDENTITY GENERATED -- THIS SECRET IS SHOWN EXACTLY ONCE"),
         "{stderr}"
     );
-    let secret_lines: Vec<&str> = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("AGE-SECRET-KEY-"))
+    // UX-7 (item 339): grouped as the Heir Kit's box, its first row after
+    // the prefix and two more under it.
+    let lines: Vec<&str> = stderr.lines().map(str::trim).collect();
+    let firsts: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].starts_with("AGE-SECRET-KEY-"))
         .collect();
-    assert_eq!(secret_lines.len(), 1, "{stderr}");
-    let escrow_secret = secret_lines[0];
-    assert!(escrow_secret.len() > 20, "{escrow_secret}");
+    assert_eq!(firsts.len(), 1, "{stderr}");
+    let escrow_secret: String = lines[firsts[0]..firsts[0] + 3]
+        .concat()
+        .chars()
+        .filter(|c| *c != ' ')
+        .collect();
+    assert_eq!(escrow_secret.len(), 77, "{escrow_secret}");
+    let escrow_secret = escrow_secret.as_str();
     assert!(
         !stdout.contains("AGE-SECRET-KEY-"),
         "a secret key is in stdout"

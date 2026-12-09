@@ -1408,8 +1408,13 @@ impl Setup<'_> {
                 );
                 println!("  escrow:   {}", created.keypair.public_key);
                 println!(
+                    "            FINGERPRINT {}",
+                    crate::crypto::escrow_kit::fingerprint(&created.keypair.public_key)
+                );
+                println!(
                     "            (the SECRET was printed above, once: copy it onto paper now, \
-                     and keep it in two places; ADR-0005)"
+                     check it with `age-keygen -y escrow.key | sha256sum`, and keep it in two \
+                     places; ADR-0005)"
                 );
             }
         }

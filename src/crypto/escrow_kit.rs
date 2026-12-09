@@ -1856,6 +1856,38 @@ pub fn fingerprint(key: &str) -> String {
     hashing.finalize_hex()
 }
 
+/// The cells of each row of the sheet's box for the escrow secret, after
+/// its printed prefix `AGE-SECRET-KEY-PQ-1`: 58 characters, as the box in
+/// [`render_cover_text`] draws them.
+pub const SECRET_BOX_ROWS: [usize; 3] = [20, 20, 18];
+
+/// The escrow secret as the sheet's box groups it (UX-7, ADR-0012 item
+/// 339): its prefix and first row on one line, then the other rows under
+/// the first, one character a cell, a space between, so the screen reads as
+/// the box is written. A secret of another shape is one line, whole.
+pub fn secret_rows(secret: &str) -> Vec<String> {
+    const PREFIX: &str = "AGE-SECRET-KEY-PQ-1";
+    let rest = match secret.strip_prefix(PREFIX) {
+        Some(rest) if rest.len() == SECRET_BOX_ROWS.iter().sum::<usize>() && rest.is_ascii() => {
+            rest
+        }
+        _ => return vec![secret.to_string()],
+    };
+    let mut rows = Vec::new();
+    let mut at = 0;
+    for (i, n) in SECRET_BOX_ROWS.iter().enumerate() {
+        let cells: Vec<String> = rest[at..at + n].chars().map(String::from).collect();
+        let lead = if i == 0 {
+            PREFIX.to_string()
+        } else {
+            " ".repeat(PREFIX.len())
+        };
+        rows.push(format!("{lead} {}", cells.join(" ")));
+        at += n;
+    }
+    rows
+}
+
 /// The characters of a key [`key_for_display`] shows before its `…`.
 const DISPLAY_KEY_CHARS: usize = 20;
 
@@ -3505,6 +3537,41 @@ mod tests {
         ] {
             assert!(prose.contains(required), "missing {required:?}");
         }
+    }
+
+    /// UX-7 (item 339): the secret on the screen is grouped as the box
+    /// groups it: the prefix and the first row on one line, the next rows
+    /// under it, the same cells per row as the box draws, each cell one
+    /// character at the column its `_` is in. Nothing is lost or added.
+    #[test]
+    fn the_secret_on_the_screen_is_grouped_as_the_box_is() {
+        let secret = crate::crypto::keys::generate_keypair().secret_key;
+        let rows = secret_rows(&secret);
+        assert_eq!(rows.len(), 3, "{rows:#?}");
+        let joined: String = rows.concat().chars().filter(|c| *c != ' ').collect();
+        assert_eq!(joined, secret);
+        let txt = render_cover_text(&facts_for(&[], &[]));
+        let boxed: Vec<&str> = txt
+            .lines()
+            .filter(|l| l.contains("_ _"))
+            .collect();
+        assert_eq!(boxed.len(), 3, "{boxed:#?}");
+        for (row, (line, n)) in boxed.iter().zip(SECRET_BOX_ROWS).enumerate() {
+            assert_eq!(line.matches('_').count(), n, "row {row}");
+            // The box line is `|  ` then the row: the cells sit where the
+            // screen's characters sit.
+            let cells = line.trim_start_matches('|').trim_end_matches('|');
+            let cells = &cells[2..];
+            let screen = &rows[row];
+            for (i, c) in cells.char_indices() {
+                if c == '_' {
+                    let s = screen.as_bytes()[i] as char;
+                    assert!(s.is_ascii_alphanumeric(), "row {row} col {i}: {s:?}");
+                }
+            }
+        }
+        assert!(rows[0].starts_with("AGE-SECRET-KEY-PQ-1 "));
+        assert_eq!(secret_rows("AGE-SECRET-KEY-1ABC"), ["AGE-SECRET-KEY-1ABC"]);
     }
 
     /// UX-6 (item 339): every RESTORE.sh command line on the sheet names

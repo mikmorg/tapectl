@@ -889,6 +889,16 @@ fn generate_escrow_key(
             "escrow": true,
             "public_key": created.keypair.public_key,
         }));
+    } else {
+        // UX-7: the public key once, here, not in the warning on stderr.
+        println!(
+            "escrow key \"{}\" created: {}",
+            created.alias, created.keypair.public_key
+        );
+        println!(
+            "  FINGERPRINT {}",
+            crate::crypto::escrow_kit::fingerprint(&created.keypair.public_key)
+        );
     }
     Ok(())
 }
@@ -1191,30 +1201,63 @@ fn escrow_already_registered_error() -> TapectlError {
 /// callers (`key generate --escrow --json`, `tapectl init --json`) keep a
 /// clean, parseable stdout.
 pub fn print_escrow_secret_warning(public_key: &str, secret_key: &str) {
-    eprintln!();
-    eprintln!("================================================================================");
-    eprintln!("  ESCROW IDENTITY GENERATED -- THIS SECRET IS SHOWN EXACTLY ONCE, RIGHT NOW");
-    eprintln!("================================================================================");
-    eprintln!();
-    eprintln!("  tapectl does NOT store this secret anywhere: not in the database, not in");
-    eprintln!("  a config file, not in any file on this machine. Close this terminal without");
-    eprintln!("  transcribing it and it is gone forever -- the escrow recipient becomes");
-    eprintln!("  useless for every future encryption it was meant to protect.");
-    eprintln!();
-    eprintln!("  Per ADR-0005: copy the secret below onto paper NOW. Store that paper in at");
-    eprintln!("  least two independent physical locations. Verify the transcription");
-    eprintln!("  character-by-character before doing anything else.");
-    eprintln!();
-    eprintln!("  SECRET -- transcribe this line:");
-    eprintln!();
-    eprintln!("    {secret_key}");
-    eprintln!();
-    eprintln!("  Public key (already saved to disk and the database -- safe to keep there):");
-    eprintln!();
-    eprintln!("    {public_key}");
-    eprintln!();
-    eprintln!("================================================================================");
-    eprintln!();
+    for line in escrow_secret_warning_lines(public_key, secret_key) {
+        eprintln!("{line}");
+    }
+}
+
+/// The lines of [`print_escrow_secret_warning`] (UX-7, ADR-0012 item 339):
+/// the secret grouped as the Heir Kit's box groups it
+/// ([`crate::crypto::escrow_kit::secret_rows`]), and in place of the
+/// public key, which the command prints once on stdout, its FINGERPRINT as
+/// the sheet prints it, with the command that checks a paper copy against
+/// it.
+pub fn escrow_secret_warning_lines(public_key: &str, secret_key: &str) -> Vec<String> {
+    let rule = "=".repeat(80);
+    let mut lines = vec![
+        String::new(),
+        rule.clone(),
+        "  ESCROW IDENTITY GENERATED -- THIS SECRET IS SHOWN EXACTLY ONCE, RIGHT NOW".into(),
+        rule.clone(),
+        String::new(),
+        "  tapectl does NOT store this secret anywhere: not in the database, not in".into(),
+        "  a config file, not in any file on this machine. Close this terminal without".into(),
+        "  transcribing it and it is gone forever -- the escrow recipient becomes".into(),
+        "  useless for every future encryption it was meant to protect.".into(),
+        String::new(),
+        "  Per ADR-0005: copy the secret below onto paper NOW. Store that paper in at".into(),
+        "  least two independent physical locations. Verify the transcription".into(),
+        "  character-by-character before doing anything else.".into(),
+        String::new(),
+        "  SECRET -- transcribe it, one character a cell, as the Heir Kit's box has it:"
+            .into(),
+        String::new(),
+    ];
+    lines.extend(
+        crate::crypto::escrow_kit::secret_rows(secret_key)
+            .into_iter()
+            .map(|r| format!("    {r}")),
+    );
+    lines.extend([
+        String::new(),
+        "  FINGERPRINT of its public key (the Heir Kit prints the same):".into(),
+        String::new(),
+        format!(
+            "    {}",
+            crate::crypto::escrow_kit::fingerprint(public_key)
+        ),
+        String::new(),
+        "  Check the paper copy: type it, without the spaces, on one line of a file".into(),
+        "  escrow.key in a folder of your own, then run (age 1.3 or later)".into(),
+        String::new(),
+        "    age-keygen -y escrow.key | sha256sum".into(),
+        String::new(),
+        "  It must print this FINGERPRINT. Then delete escrow.key.".into(),
+        String::new(),
+        rule,
+        String::new(),
+    ]);
+    lines
 }
 
 /// The Type `key list` shows for a key (issue #350): `escrow` for the
@@ -1479,6 +1522,34 @@ mod tests {
             json["age_release"]["tarball_sha256"],
             HEIR_AGE.tarball_sha256
         );
+    }
+
+    /// UX-7 (item 339): the minted secret is grouped as the kit's box, the
+    /// public key is not in the warning (the command prints it once on
+    /// stdout), and its FINGERPRINT and the check that matches a paper copy
+    /// to it are.
+    #[test]
+    fn the_escrow_warning_groups_the_secret_and_names_the_check() {
+        let kp = crate::crypto::keys::generate_keypair();
+        let lines = escrow_secret_warning_lines(&kp.public_key, &kp.secret_key);
+        let text = lines.join("\n");
+        assert!(!text.contains(&kp.public_key), "the key is on stdout only");
+        assert!(!text.contains(&kp.secret_key), "grouped, never whole");
+        let at = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("AGE-SECRET-KEY-PQ-1 "))
+            .expect("the first row");
+        let rows: String = lines[at..at + 3]
+            .concat()
+            .chars()
+            .filter(|c| *c != ' ')
+            .collect();
+        assert_eq!(rows, kp.secret_key);
+        assert!(
+            text.contains(&crate::crypto::escrow_kit::fingerprint(&kp.public_key)),
+            "{text}"
+        );
+        assert!(text.contains("age-keygen -y escrow.key | sha256sum"), "{text}");
     }
 
     /// UX-4 (item 339): the programs an earlier kit left that this one
