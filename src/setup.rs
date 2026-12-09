@@ -317,7 +317,24 @@ pub fn run(
     // 274): a host whose tar is below it learns that now, not after a home,
     // a key and a config exist.
     tar_floor(&startup.paths)?;
+    // PQ-3 (ADR-0012 item 339): the escrow key to adopt is parsed before
+    // step 1, in the dry run too, as `init` parses it (#139): an X25519 or
+    // malformed key is refused before a home, a drive or a key exists.
+    let escrow_key = args
+        .escrow_public_key
+        .as_deref()
+        .map(|v| {
+            crate::crypto::keys::read_or_parse_public_key(v).map_err(|e| {
+                TapectlError::Other(format!(
+                    "invalid --escrow-public-key: {e}. Nothing was made; run setup again \
+                     with the escrow's post-quantum public key (age1pq1…, or the file \
+                     `age-keygen -y escrow.key` writes)"
+                ))
+            })
+        })
+        .transpose()?;
     let mut setup = Setup {
+        escrow_key,
         startup,
         paths: &startup.paths,
         args,
@@ -480,6 +497,8 @@ struct Setup<'a> {
     facts: &'a Facts,
     ask: Ask<'a>,
     conn: Option<Connection>,
+    /// `--escrow-public-key`, parsed before step 1 (PQ-3).
+    escrow_key: Option<String>,
     /// Whether any step changed anything.
     changed: bool,
     check_failed: bool,
@@ -1312,7 +1331,7 @@ impl Setup<'_> {
             println!("  already done: the escrow identity is registered");
             return Ok(());
         }
-        let adopt = match &self.args.escrow_public_key {
+        let adopt = match &self.escrow_key {
             Some(k) => Some(k.clone()),
             None if self.args.mint_escrow => None,
             // Item 320 (amending 188): unattended, the permanent identity is
@@ -1336,17 +1355,23 @@ impl Setup<'_> {
                 if self.ask.confirm("Mint a new escrow identity?", true)? {
                     None
                 } else {
-                    self.ask.text(
-                        "The escrow public key to adopt (age1…, or a .pub file)",
-                        None,
-                        "--escrow-public-key KEY_OR_FILE",
-                    )?
+                    self.ask
+                        .text(
+                            "The escrow public key to adopt (age1pq1…, or a .pub file)",
+                            None,
+                            "--escrow-public-key KEY_OR_FILE",
+                        )?
+                        .map(|v| crate::crypto::keys::read_or_parse_public_key(&v))
+                        .transpose()?
                 }
             }
         };
         if self.dry() {
             match adopt {
-                Some(k) => println!("  would adopt the escrow public key {k}"),
+                Some(k) => println!(
+                    "  would adopt the escrow public key {}",
+                    crate::crypto::escrow_kit::key_for_display(&k)
+                ),
                 None => {
                     println!(
                         "  would mint the escrow identity for \"{operator}\" and show its \

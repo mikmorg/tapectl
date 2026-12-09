@@ -1684,17 +1684,44 @@ fn key_lines(key: &str) -> String {
         .join("\n")
 }
 
+/// The escrow identity's FINGERPRINT (item 336) as one line of lowercase
+/// hex: the sha256 of the line `age-keygen -y` writes for `key`, the key and
+/// one newline, which is what `sha256sum escrow.pub` prints and what the
+/// sheet prints in groups ([`fingerprint_lines`]).
+pub fn fingerprint(key: &str) -> String {
+    let line = format!("{key}\n");
+    let mut hashing = crate::util::HashingReader::new(line.as_bytes());
+    std::io::copy(&mut hashing, &mut std::io::sink()).expect("reading a string cannot fail");
+    hashing.finalize_hex()
+}
+
+/// The characters of a key [`key_for_display`] shows before its `…`.
+const DISPLAY_KEY_CHARS: usize = 20;
+
+/// A public key as a line of output shows it (PQ-3, UX-7): a short key
+/// whole, a long one (a post-quantum key is 1,959 characters) as its first
+/// [`DISPLAY_KEY_CHARS`] characters, `…`, its length and its FINGERPRINT,
+/// the sheet's way of telling one key from another.
+pub fn key_for_display(key: &str) -> String {
+    let n = key.chars().count();
+    if n <= 2 * DISPLAY_KEY_CHARS {
+        return key.to_string();
+    }
+    let head: String = key.chars().take(DISPLAY_KEY_CHARS).collect();
+    format!(
+        "{head}… ({n} characters, FINGERPRINT {})",
+        fingerprint(key)
+    )
+}
+
 /// The escrow identity's FINGERPRINT (item 336): the sha256 of the line
 /// `age-keygen -y` writes for it, the key and one newline (1,960 bytes,
 /// measured with age 1.3.2), in lowercase hex as `sha256sum escrow.pub`
 /// prints it, as two lines of eight groups of four digits, indented eight.
 /// Each line is one half of what `sha256sum` prints.
 fn fingerprint_lines(key: &str) -> String {
-    let line = format!("{key}\n");
-    let mut hashing = crate::util::HashingReader::new(line.as_bytes());
-    std::io::copy(&mut hashing, &mut std::io::sink()).expect("reading a string cannot fail");
-    let hex = hashing.finalize_hex();
-    hex.as_bytes()
+    fingerprint(key)
+        .as_bytes()
         .chunks(32)
         .map(|half| {
             let groups: Vec<&str> = half
