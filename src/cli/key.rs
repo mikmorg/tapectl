@@ -1585,10 +1585,25 @@ mod tests {
             text.contains(&crate::crypto::escrow_kit::fingerprint(&kp.public_key)),
             "{text}"
         );
-        assert!(
-            text.contains("age-keygen -y escrow.key | sha256sum"),
-            "{text}"
-        );
+        // KEY-1 (item 341): the check reads the secret typed on stdin; the
+        // box never asks for it in a file.
+        assert!(text.contains("    age-keygen -y | sha256sum\n"), "{text}");
+        assert!(text.contains("press Enter, then\n  Ctrl-D"), "{text}");
+        assert!(!text.contains("escrow.key"), "{text}");
+        assert!(!text.contains("a file"), "{text}");
+        // The harnesses take the secret with `tr -d ' \n' | grep -oE
+        // 'AGE-SECRET-KEY-PQ-1[A-Z0-9]{58}'`: exactly one match, the secret.
+        let squeezed: String = text.chars().filter(|c| *c != ' ' && *c != '\n').collect();
+        let found: Vec<&str> = squeezed
+            .match_indices("AGE-SECRET-KEY-PQ-1")
+            .filter_map(|(i, p)| {
+                let tail = squeezed.get(i + p.len()..i + p.len() + 58)?;
+                tail.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    .then(|| &squeezed[i..i + p.len() + 58])
+            })
+            .collect();
+        assert_eq!(found, [kp.secret_key.as_str()]);
     }
 
     /// UX-4 (item 339): the programs an earlier kit left that this one
