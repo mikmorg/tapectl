@@ -669,19 +669,21 @@ fn freed_cartridge_hint(barcode: &str) -> String {
     )
 }
 
-fn print_retire_impact(
-    label: &str,
-    status: &str,
-    condition: &str,
-    impacts: &[RetireImpact],
-    at_risk: &[String],
-) {
-    println!("Retiring volume \"{label}\"");
-    println!("  Current status: {status}");
-    // Issue #242: a quarantined volume can read status "sealed" -- shown
-    // before this destructive command runs, not just after.
-    println!("  Current condition: {condition}");
+/// The "Affected units" block every destructive command's impact prints:
+/// each unit with its other copies, and `(none)` for no unit when
+/// `say_none`. ADR-0008 Tier 3 (issues #147, #289): each version the
+/// target holds the LAST eligible copy of is named, `last_copy` saying what
+/// that refuses. In `--dry-run` this is the whole point -- a dry run that
+/// stayed silent about an absolute refusal the real run is about to hit
+/// would be worse than no dry run. ADR-0004 Tier 1: evidence age is
+/// displayed wherever a destructive operation consumes copy coverage --
+/// never gate, never a flag. Zero-copy units have no evidence to describe
+/// (they keep only the ZERO-copies line).
+fn print_affected_units(impacts: &[RetireImpact], say_none: bool, last_copy: &str) {
     println!("  Affected units:");
+    if say_none && impacts.is_empty() {
+        println!("    (none)");
+    }
     let now = chrono::Utc::now().naive_utc();
     for impact in impacts {
         let warning = if impact.other_copies == 0 {
@@ -695,21 +697,12 @@ fn print_retire_impact(
             impact.unit_status,
             crate::render::plural(impact.other_copies, "other copy", "other copies")
         );
-        // ADR-0008 Tier 3 (issue #147): name the versions this volume is
-        // the LAST eligible copy of. In `--dry-run` this is the whole
-        // point -- a dry run that stayed silent about an absolute refusal
-        // the real run is about to hit would be worse than no dry run.
         for version in impact.at_stake.iter().filter(|v| v.copies_after == 0) {
             println!(
-                "      *** v{} — this volume is its LAST eligible copy; retirement is \
-                 REFUSED (ADR-0008 Tier 3) ***",
+                "      *** v{} — {last_copy} (ADR-0008 Tier 3) ***",
                 version.version
             );
         }
-        // ADR-0004 Tier 1: display evidence age wherever a destructive
-        // operation consumes copy coverage -- never gate, never a flag.
-        // Zero-copy units have no evidence to describe (they keep only the
-        // ZERO-copies line above).
         if impact.other_copies != 0 {
             if let Some(line) =
                 crate::policy::evidence::describe(&impact.unit_name, &impact.evidence, now)
@@ -718,6 +711,25 @@ fn print_retire_impact(
             }
         }
     }
+}
+
+fn print_retire_impact(
+    label: &str,
+    status: &str,
+    condition: &str,
+    impacts: &[RetireImpact],
+    at_risk: &[String],
+) {
+    println!("Retiring volume \"{label}\"");
+    println!("  Current status: {status}");
+    // Issue #242: a quarantined volume can read status "sealed" -- shown
+    // before this destructive command runs, not just after.
+    println!("  Current condition: {condition}");
+    print_affected_units(
+        impacts,
+        false,
+        "this volume is its LAST eligible copy; retirement is REFUSED",
+    );
     if !at_risk.is_empty() {
         println!(
             "\n  WARNING: {} will have ZERO copies after retirement!",
@@ -951,42 +963,11 @@ fn print_cartridge_retire_impact(
     } else {
         println!("  Volumes on it:  {}", volumes.join(", "));
     }
-    println!("  Affected units:");
-    if impacts.is_empty() {
-        println!("    (none)");
-    }
-    let now = chrono::Utc::now().naive_utc();
-    for impact in impacts {
-        let warning = if impact.other_copies == 0 {
-            " *** ZERO copies remaining! ***"
-        } else {
-            ""
-        };
-        println!(
-            "    {} [{}]: {}{warning}",
-            impact.unit_name,
-            impact.unit_status,
-            crate::render::plural(impact.other_copies, "other copy", "other copies")
-        );
-        // ADR-0008 Tier 3 (issue #147): name the versions this cartridge
-        // carries the last eligible copy of, same as `volume retire`.
-        for version in impact.at_stake.iter().filter(|v| v.copies_after == 0) {
-            println!(
-                "      *** v{} — this cartridge holds its LAST eligible copy; retirement \
-                 is REFUSED (ADR-0008 Tier 3) ***",
-                version.version
-            );
-        }
-        // ADR-0004 Tier 1: evidence age is displayed wherever a destructive
-        // operation consumes coverage, and never gates.
-        if impact.other_copies != 0 {
-            if let Some(line) =
-                crate::policy::evidence::describe(&impact.unit_name, &impact.evidence, now)
-            {
-                println!("      {line}");
-            }
-        }
-    }
+    print_affected_units(
+        impacts,
+        true,
+        "this cartridge holds its LAST eligible copy; retirement is REFUSED",
+    );
     if !at_risk.is_empty() {
         println!(
             "\n  WARNING: {} will have ZERO copies after this retirement!",
@@ -1035,43 +1016,11 @@ fn print_mark_erased_impact(
     } else {
         println!("  Volumes on it:  {}", volumes.join(", "));
     }
-    println!("  Affected units:");
-    if impacts.is_empty() {
-        println!("    (none)");
-    }
-    let now = chrono::Utc::now().naive_utc();
-    for impact in impacts {
-        let warning = if impact.other_copies == 0 {
-            " *** ZERO copies remaining! ***"
-        } else {
-            ""
-        };
-        println!(
-            "    {} [{}]: {}{warning}",
-            impact.unit_name,
-            impact.unit_status,
-            crate::render::plural(impact.other_copies, "other copy", "other copies")
-        );
-        // ADR-0008 Tier 3 (issue #147, #289): name the versions this
-        // cartridge holds the last eligible copy of, same as
-        // `print_cartridge_retire_impact`.
-        for version in impact.at_stake.iter().filter(|v| v.copies_after == 0) {
-            println!(
-                "      *** v{} — this cartridge holds its LAST eligible copy; marking it \
-                 erased is REFUSED (ADR-0008 Tier 3) ***",
-                version.version
-            );
-        }
-        // ADR-0004 Tier 1: evidence age is displayed wherever a destructive
-        // operation consumes coverage, and never gates.
-        if impact.other_copies != 0 {
-            if let Some(line) =
-                crate::policy::evidence::describe(&impact.unit_name, &impact.evidence, now)
-            {
-                println!("      {line}");
-            }
-        }
-    }
+    print_affected_units(
+        impacts,
+        true,
+        "this cartridge holds its LAST eligible copy; marking it erased is REFUSED",
+    );
     if !at_risk.is_empty() {
         println!(
             "\n  WARNING: {} will have ZERO copies after this!",
