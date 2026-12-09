@@ -98,12 +98,12 @@ tapectl init --operator alice
 
     <64 hexadecimal digits>
 
-  Check the paper copy: type it, without the spaces, on one line of a file
-  escrow.key in a folder of your own, then run (age 1.3 or later)
+  Check the paper copy without putting it in a file: run (age 1.3 or later)
 
-    age-keygen -y escrow.key | sha256sum
+    age-keygen -y | sha256sum
 
-  It must print this FINGERPRINT. Then delete escrow.key.
+  type the secret from the paper, without the spaces, press Enter, then
+  Ctrl-D. It must print this FINGERPRINT.
 
 ================================================================================
 

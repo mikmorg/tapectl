@@ -203,12 +203,12 @@ $ tapectl init --operator alice
 
     <64 hexadecimal digits>
 
-  Check the paper copy: type it, without the spaces, on one line of a file
-  escrow.key in a folder of your own, then run (age 1.3 or later)
+  Check the paper copy without putting it in a file: run (age 1.3 or later)
 
-    age-keygen -y escrow.key | sha256sum
+    age-keygen -y | sha256sum
 
-  It must print this FINGERPRINT. Then delete escrow.key.
+  type the secret from the paper, without the spaces, press Enter, then
+  Ctrl-D. It must print this FINGERPRINT.
 
 ================================================================================
 ```
@@ -511,9 +511,9 @@ same directory is the routine refresh: it writes the kit's files over the old on
 | `escrow-kit.html` | The same words, with the identity also as a QR code (byte mode, version 37, printed 110 mm wide: it holds the key's exact lowercase text). Self-contained; print it from any browser |
 | `catalog.db.age` | The **whole** `tapectl.db`, encrypted to the escrow recipient: units, versions, which volume is on which cartridge, and which location it is in. It holds no private keys |
 | `RESTORE.sh` | From 2.1.0: the heir's restore script, the same bytes this tapectl writes as File 2 of every tape (mode 0755). The sheet prints its size and sha256 (check it with `sha256sum`). It reads every Layout 3 tape written by this release or an earlier one, so when a tape's own RESTORE.sh does not read that tape, run the kit's in its place, with the same options |
-| `tapectl-<version>` | A copy of the tapectl program that made the kit (mode 0755), for Linux on the machine type the cover sheet names. The sheet prints its size and sha256 (check it with `sha256sum`). It is the heir's tool for reading around a damaged slice (`restore unit --key escrow.key`), so that does not depend on the repository surviving. A kit made before 1.5.0 has none. The kit copies whichever binary runs `key escrow-kit`, so run the installed production build. Regenerating a kit after an upgrade leaves the older `tapectl-<oldversion>` beside the new one: delete it |
+| `tapectl-<version>` | A copy of the tapectl program that made the kit (mode 0755), for Linux on the machine type the cover sheet names. The sheet prints its size and sha256 (check it with `sha256sum`). It is the heir's tool for reading around a damaged slice (`restore unit --key escrow.key`), so that does not depend on the repository surviving. A kit made before 1.5.0 has none. The kit copies whichever binary runs `key escrow-kit`, so run the installed production build. Regenerating a kit after an upgrade removes the older `tapectl-<oldversion>` and says so; it removes only the names a kit writes (`tapectl-X.Y.Z`, `tapectl-X.Y.Z-x86_64-linux-musl`), never the program running nor a `--static-binary`, and names any other file it finds (an own `tapectl-notes` stays). Run on its own folder, the kit's `tapectl-<version>` is used where it lies, not copied onto itself |
 | `age`, `age-keygen`, `age-LICENSE` | From 2.2.0: the pinned static age v1.3.2 (linux-amd64) and its licence (BSD 3-Clause). The tapes are sealed to post-quantum keys, which only age 1.3 or later reads, and the age many distributions install (1.2.1 on Ubuntu 26.04 and Debian 13) cannot. The sheet prints each program's size and sha256. The kit takes them from `--age-dir DIR` (the unpacked release tarball's `age` directory) or as `command -v` finds them on PATH, and refuses, before it writes anything, any build whose sha256 is not the pinned one. `--without-age` makes the kit without them: the sheet then says it holds no age and names the release tarball by URL and sha256, and an earlier kit's three age files in the folder are removed |
-| `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version (mode 0755). It needs no library from the machine, so it runs on any Linux on x86_64 machines whose CPU has AVX, where the copy above runs only where its C library does. The release builds up to 2.2.0 die on a CPU without AVX, at the first command that opens a catalog (ADR-0012 item 339): prove one with `--home "$(mktemp -d)" init --operator probe --no-escrow` on the machine at hand before you rely on it. The kit refuses a file that is not a static x86_64 program, or whose `--version` is not the running tapectl's. The sheet names it first, with its size and sha256 |
+| `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version (mode 0755). It needs no library from the machine, so it runs on any Linux on x86_64 machines whose CPU has AVX, where the copy above runs only where its C library does. The release builds up to 2.2.0 die on a CPU without AVX, at the first command that opens a catalog (ADR-0012 item 339): prove one with `--home "$(mktemp -d)" init --operator probe --no-escrow` on the machine at hand before you rely on it. The kit refuses a file that is not a static x86_64 program, whose `--version` is not the running tapectl's, or that does not open a catalog on this machine. A later regeneration without `--static-binary` (the routine one) keeps the one already in the folder when it passes the same check, and removes it, saying why, when it does not. The sheet names it first, with its size and sha256 |
 
 **The static binary (1.9.1).** Each release from 1.9.1 carries a static build of
 tapectl, `tapectl-<version>-x86_64-linux-musl`, beside a `SHA256SUMS` file. When the
@@ -542,8 +542,9 @@ The command stops at the files. The rest of the ceremony is yours:
    kit's medium, with an `age-keygen` of 1.3 or later (the kit's, its folder first on
    PATH, as the sheet's HOW TO CHECK THE PAIR says). Type the secret alone on one line
    of a file and derive its public key; `sha256sum` of that must print the sheet's
-   FINGERPRINT. A miscopied character is refused with `invalid checksum`. Then delete
-   the files:
+   FINGERPRINT. A miscopied character is refused (age 1.3.2) with `invalid character
+   data part` when it is a B, I or O (what an 8, 1 or 0 is miscopied as, and never part
+   of a secret), and with `invalid checksum` otherwise. Then delete the files:
    ```bash
    age-keygen -y escrow.key > escrow.pub
    sha256sum escrow.pub          # the 64 digits must be the sheet's FINGERPRINT
@@ -831,9 +832,11 @@ is the same procedure for a service-user host.
 *whole* live database, so anything rebuilt before it is lost.
 
 1. **Install tapectl** ([install.md](install.md)). If you hold a Heir Kit made by
-   1.5.0 or later, its `tapectl-<version>` file is the first place to look: check
-   its sha256 against the cover sheet and run it as `./tapectl-<version>`; build
-   from source only if it will not run.
+   1.5.0 or later, its `tapectl-<version>` file is the first place to look: copy the
+   kit's folder to the machine's disk as the cover sheet says (say to `~/kit`), check
+   the file's sha256 against the sheet and run it by its path,
+   `"$KIT/tapectl-<version>"` with `KIT="$HOME/kit"`, wherever a command here says
+   `tapectl`; build from source only if it will not run.
 
 2. **Make the key file.** For the escrow secret, type it from the cover sheet
    alone on one line of `escrow.key`, then derive its public key and check it
