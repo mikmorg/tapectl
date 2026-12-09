@@ -50,7 +50,9 @@
 #                                              tape carries, as of its writing)
 #   Also: [--key K2 ...] repeats a key; --work DIR puts the work directory
 #   there (the default is inside --to); --no-space-check; --overwrite (--to
-#   need not be empty); --no-file-check.
+#   need not be empty); --no-file-check; --any-filesystem (restore onto FAT,
+#   exFAT or NTFS, which is refused without it: such a disk holds no
+#   symbolic link, no Unix permission and, FAT, no file of 4 GiB).
 #   The tape is TAPE_DEVICE in the environment, /dev/nst0 when it is not set.
 #
 # A unit may continue on another cartridge. A restore reads its slices in
@@ -119,6 +121,7 @@ WORK_ARG=""
 NO_SPACE_CHECK=0
 OVERWRITE=0
 NO_FILE_CHECK=0
+ANY_FS=0
 
 WORK=""
 WORK_MADE_IN=""
@@ -139,6 +142,9 @@ TO_HELD_LIST=0   # 1 when --to held an earlier run's damaged-file list
 TAR_FAILED=0     # 1 once tar ended non-zero under --no-file-check: no check judges it, so the run is incomplete (item 301)
 DEST_FULL=""     # the destination tar said is full, once it has (HEIR-3)
 DEST_FULL_TEXT="" # tar's words for it
+NOT_MADE_N=0     # of them, the unit's being restored
+NOT_MADE_TOTAL=0 # folders, links and special files read whole and not in the destination (HEIR-10)
+WORK_ON_DEST=0   # 1 when the work directory is on the destination's disk (always, without --work): a full work directory is a full destination (HEIR-9)
 NOT_BEGUN=""     # the units of a restore of several not begun after DEST_FULL
 DRIVE_HOLDS=""   # the slice the last "done" probe found the cartridge in the drive does hold
 ABSENT_HOW=fresh # which restore says what to do about slices not in the drive: fresh, continue, path or repair
@@ -330,6 +336,7 @@ while [ $# -gt 0 ]; do
   --no-space-check) NO_SPACE_CHECK=1 ;;
   --overwrite) OVERWRITE=1 ;;
   --no-file-check) NO_FILE_CHECK=1 ;;
+  --any-filesystem) ANY_FS=1 ;;
   --slices-from | --swap-tapes | --fill-from | --stream-tapes)
     removed_option "$1"
     ;;
@@ -452,8 +459,17 @@ die_io() { # <what failed> <text the tool printed> <directory written to>
   local what=$1 text=${2:-} dir=${3:-$WORK}
   echo "FATAL: $what: $(printf '%s' "$text" | head -n 1)" >&2
   echo "       The work directory $dir cannot take it: it is full, or not writable." >&2
-  echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on a larger disk" >&2
-  echo "       (a directory on a file system that holds files and directories), and run the same command again." >&2
+  if work_on_dest; then
+    # The work directory is on the destination's disk (inside --to unless
+    # --work puts it elsewhere): what it cannot take, the destination cannot
+    # take either, and the heir is told so (HEIR-9).
+    echo "       It is on the destination's disk: the destination $(safe_str "$TO") is full, or not writable." >&2
+    echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, and run the same command again;" >&2
+    echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+  else
+    echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on a larger disk" >&2
+    echo "       (a directory on a file system that holds files and directories), and run the same command again." >&2
+  fi
   : >"$WORK/fatal.flag" 2>/dev/null || true
   exit 1
 }
@@ -467,17 +483,6 @@ die_dest_io() { # <what failed> <text the tool printed> <destination>
   echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
   : >"$WORK/fatal.flag" 2>/dev/null || true
   exit 1
-}
-
-# tar's words for a destination that has no room: only these. tar's "Cannot
-# change mode" or "Cannot create symlink" ("Operation not permitted") on a file
-# system that keeps no Unix permissions is no full disk: the per-file check
-# judges the files, and the restore goes on.
-is_space_text() {
-  case $(printf '%s' "$1" | tr 'A-Z' 'a-z') in
-  *"no space left"* | *"disk quota"* | *"read-only file system"*) return 0 ;;
-  esac
-  return 1
 }
 
 is_full_text() {
@@ -499,7 +504,8 @@ not_a_recipient() { # <age's words>
 # at the first it cannot read. Go age (1.2 and 1.3) then says 'reading "KEY":
 # failed to read "KEY": ...': "unknown identity type" (an age older than 1.3
 # on a post-quantum key, or a key line not typed as the paper shows it),
-# "malformed secret key: invalid checksum" or "mixed case" (a character
+# "malformed secret key: invalid character data part" (a B, I or O
+# miscopied), "invalid checksum" or "mixed case" (another character
 # miscopied), "no identities found" (no key line). That is a fault in the key
 # file, never in the tape (HEIR-1): one stop, naming the file and age's words,
 # and no envelope or slice is called damaged. Returns 0, with the words of the
@@ -537,6 +543,19 @@ key_file_fault() { # <age's words>
          (AGE-SECRET-KEY-1 for a key made before tapectl 2.2.0), with nothing else on its line.
        age stops at the first key file it cannot read: give only files that are keys."
   return 0
+}
+
+# Is the work directory on the destination's disk? Without --work it is
+# inside --to, so always; with --work, when df names the same file system
+# and the same mount point for both (two tmpfs share a name, never a mount
+# point). Set once the work directory is made (make_work_for_restore).
+work_on_dest() {
+  [ "$MODE" = restore ] || return 1
+  [ -z "$WORK_ARG" ] || [ "$WORK_ON_DEST" = 1 ]
+}
+
+disk_id() { # <directory>: df's file system and mount point, or nothing
+  { df -Pk -- "$1" 2>/dev/null | awk 'NR == 2 { $2 = $3 = $4 = $5 = ""; print }'; } || true
 }
 
 free_kb() { # <directory>: free KiB, or nothing when df cannot say
@@ -2406,6 +2425,39 @@ check_destination() {
   fi
 }
 
+# The destination's file system (HEIR-10): FAT, exFAT and NTFS hold no
+# symbolic link and no Unix permission, FAT no file of 4 GiB or more; tar
+# cannot make what they do not hold, and a restore there loses links. Such a
+# disk is refused, unless --any-filesystem. The kind is stat's number for it
+# (%t): its name differs between GNU, uutils and BusyBox stat (BusyBox names
+# no exFAT), the number does not. FUSE's number is every FUSE file system's
+# (sshfs too): one is refused only when the kernel's table of mounts says
+# fuseblk, ntfs-3g's and exfat-fuse's kind. A stat that cannot say (or no
+# stat) refuses nothing.
+check_dest_fs() {
+  [ "$ANY_FS" = 0 ] || return 0
+  command -v stat >/dev/null 2>&1 || return 0
+  local d=$TO hex name="" mp
+  while [ ! -e "$d" ]; do d=$(dirname -- "$d"); done
+  hex=$(stat -f -c %t -- "$d" 2>/dev/null) || return 0
+  case $hex in
+  4d44) name="FAT (msdos/vfat)" ;;
+  2011bab0) name="exFAT" ;;
+  5346544e | 7366746e) name="NTFS" ;;
+  65735546)
+    mp=$({ df -P -- "$d" 2>/dev/null | awk 'NR == 2 { s = $6; for (i = 7; i <= NF; i++) s = s " " $i; print s }'; } || true)
+    if [ -n "$mp" ] && [ -r /proc/self/mounts ] &&
+      [ "$(MP="$mp" awk '{ m = $2; gsub(/\\040/, " ", m) } m == ENVIRON["MP"] { t = $3 } END { print t }' /proc/self/mounts 2>/dev/null || true)" = fuseblk ]; then
+      name="a FUSE block file system (fuseblk: NTFS or exFAT, by ntfs-3g or exfat-fuse)"
+    fi
+    ;;
+  esac
+  [ -n "$name" ] || return 0
+  die "--to $(safe_str "$TO") is on $name, which cannot hold what the archive holds: it keeps no symbolic link and no Unix permission or owner (FAT no file of 4 GiB or more), and a restore there loses links without a word.
+       Restore to a Linux file system (ext4 or xfs), and copy the result to that disk afterwards if you must.
+       To restore there anyway, knowing what it loses, give --any-filesystem: the links and files it cannot make are then named as not made."
+}
+
 # One slice per entry, 1-based: the manifest's claims for the unit chosen.
 SL_POS=() SL_SIZE=() SL_ENC=() SL_SHAP=() SL_SHAE=() SL_CONT=() SL_OFF=()
 NSL=0
@@ -2589,6 +2641,9 @@ prepare_slice() { # <slice number>
     feeder_fatal "$REPLY"
   fi
   if is_full_text "$text"; then
+    if work_on_dest; then
+      feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. It is on the destination's disk: the destination $(safe_str "$TO") is full, or not writable. Nothing on the tape is wrong: free space there, or give --work DIR on another disk, and run the same command again; if that run says the directory holds no damaged-file list of this unit, give --overwrite as well."
+    fi
     feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. Nothing on the tape is wrong: free space there or give --work DIR on a larger disk."
   fi
   # age ended 0, and tee or sha256sum said something that is not a full disk (a
@@ -2736,21 +2791,41 @@ unesc() {
 # was restored, and under --no-file-check no check runs, so nothing does.
 # A tar that ended non-zero, saying the destination has no room: the run
 # stops after this unit's check and list (HEIR-3).
-dest_full_check() { # <destination>
-  local text
+# tar's words for a destination that has no room: only these. tar's "Cannot
+# change mode" or "Cannot create symlink" ("Operation not permitted") on a file
+# system that keeps no Unix permissions is no full disk: the per-file check
+# judges the files, and the restore goes on.
+# GNU tar says "Wrote only N of M bytes" (no errno) for the write a disk
+# filled part way: a short write, which only the destination's file system
+# makes (full, a quota, or a file larger than it holds), never the stream.
+# tar's status file made and empty is the work directory refusing two bytes:
+# when that directory is on the destination's disk, the destination is full;
+# elsewhere, the work directory is.
+dest_full_check() { # <destination> <tar's status as read>
+  local text line
+  if [ -z "${2-x}" ]; then
+    work_on_dest || die_io "could not write tar's status into the work directory" "it holds an empty tar.rc" "$WORK"
+    DEST_FULL=$1
+    DEST_FULL_TEXT="the work directory in it could not take even the status of tar, two bytes, so the words of tar are lost"
+    rm -f "$WORK/slice.plain"
+    return 0
+  fi
   text=$(cat "$WORK/tar.err" 2>/dev/null || true)
-  is_space_text "$text" || return 0
+  line=$(printf '%s\n' "$text" | awk '{ l = tolower($0) } l ~ /no space left|disk quota|read-only file system|wrote only [0-9]+ of [0-9]+ bytes/ { print; exit }' || true)
+  [ -n "$line" ] || return 0
   DEST_FULL=$1
-  DEST_FULL_TEXT=$(printf '%s
-' "$text" | awk '{ l = tolower($0) } l ~ /no space left|disk quota|read-only file system/ { print; exit }' || true)
+  DEST_FULL_TEXT=$line
+  # Nothing more is fed: the cut no longer needed gives its room back.
+  rm -f "$WORK/slice.plain"
 }
 
 tar_status_note() { # <status>
+  local st=${1:-"not known (its status file in the work directory is empty)"}
   if [ "$NO_FILE_CHECK" = 1 ]; then
     TAR_FAILED=1
-    note "tar ended with status $1: $(head -n 3 "$WORK/tar.err" 2>/dev/null | tr '\n' ' '). --no-file-check: no check runs, so nothing says what was restored, and the run is incomplete."
+    note "tar ended with status $st: $(head -n 3 "$WORK/tar.err" 2>/dev/null | tr '\n' ' '). --no-file-check: no check runs, so nothing says what was restored, and the run is incomplete."
   else
-    note "tar ended with status $1: $(head -n 3 "$WORK/tar.err" 2>/dev/null | tr '\n' ' '). The per-file check below decides what was restored."
+    note "tar ended with status $st: $(head -n 3 "$WORK/tar.err" 2>/dev/null | tr '\n' ' '). The per-file check below decides what was restored."
   fi
 }
 
@@ -3021,11 +3096,35 @@ file_check() { # <table> <destination> <out: escaped paths that fail>
 # Extract one tar run's stream from our standard input. It runs as a process
 # substitution (tar_open), so a signal for it is answered with an rc file the
 # waiting shell can read.
+# tar's words and status are held in memory while it runs, never written
+# beside it: the work directory is on the destination's disk unless --work
+# moves it, and a file written there while tar fills that disk loses the very
+# words that say so ("No space left on device", HEIR-9). Once tar has ended,
+# the room tar_open kept (tar.room) is given back and they are written. Only
+# the first 40 lines are kept, and the first later line that names a disk
+# without room: a file system that keeps no ACL makes one line a file.
+AWK_TAR_WORDS='
+match($0, /@tar-status [0-9]+$/) { st = substr($0, RSTART + 12); $0 = substr($0, 1, RSTART - 1); if ($0 == "") next }
+n < 40 { print; n++; next }
+!f { l = tolower($0); if (l ~ /no space left|disk quota|read-only file system|wrote only/) { print; f = 1 } }
+END { print "@tar-status " st }
+'
 tar_extract() { # <destination>
-  local rc=0
+  local rc=0 out=""
   trap 'echo 143 >"$WORK/tar.rc"; exit 143' TERM HUP INT
-  tar -x -f - -C "$1" ${TAR_FLAGS[@]+"${TAR_FLAGS[@]}"} 2>"$WORK/tar.err" || rc=$?
-  echo "$rc" >"$WORK/tar.rc"
+  out=$({
+    tar -x -f - -C "$1" ${TAR_FLAGS[@]+"${TAR_FLAGS[@]}"} 2>&1 >/dev/null || rc=$?
+    echo "@tar-status $rc"
+  } | awk "$AWK_TAR_WORDS") || true
+  rc=${out##*@tar-status }
+  is_uint "$rc" || rc="?"
+  case $out in
+  *$'\n'*) out=${out%$'\n'*} ;;
+  *) out="" ;;
+  esac
+  rm -f "$WORK/tar.room"
+  if [ -n "$out" ]; then { printf '%s\n' "$out" >"$WORK/tar.err"; } 2>/dev/null || true; fi
+  { echo "$rc" >"$WORK/tar.rc"; } 2>/dev/null || true
 }
 
 # One tar run takes its input on fd 4, written by this shell: the prompt for a
@@ -3047,6 +3146,10 @@ wait_tar() { # [tenths of a second to wait]
 
 tar_open() { # <destination>
   rm -f "$WORK/tar.rc" "$WORK/tar.err"
+  # 64 KiB kept for tar's words and status, given back when tar ends
+  # (tar_extract): bash's own printf, so no tool's failure stops the run. A
+  # disk that cannot take it now is no reason to stop: it is left out.
+  { printf '%65536s' '' >"$WORK/tar.room"; } 2>/dev/null || rm -f "$WORK/tar.room"
   exec 4> >(tar_extract "$1")
   TAR_OPEN=1
 }
@@ -3244,6 +3347,8 @@ write_damaged_list() { # <destination> <name> <uuid> <version> <file of paths>
 print_damaged() { # <file of paths> <count> <list path>
   if [ -n "$DEST_FULL" ]; then
     say "NOT RESTORED: $2 path(s) were not written whole, the destination being full, or failed the check. They are listed in $3:"
+  elif [ "$NOT_MADE_N" -ge "$2" ]; then
+    say "NOT RESTORED: $2 path(s) were not made in the destination (NOT MADE, above). They are listed in $3:"
   else
     say "DAMAGED: $2 path(s) were left out or failed the check. They are listed in $3:"
   fi
@@ -3442,7 +3547,7 @@ restore_one() { # <chosen row> <destination>
     tarrc=$(cat "$WORK/tar.rc" 2>/dev/null || echo "?")
     if [ "$tarrc" != 0 ]; then
       tar_status_note "$tarrc"
-      dest_full_check "$dest"
+      dest_full_check "$dest" "$tarrc"
     fi
     case $state in
     done) break ;;
@@ -3479,6 +3584,7 @@ restore_one() { # <chosen row> <destination>
   cut -d'|' -f1 "$WORK/bad.slices" >"$WORK/bad.numbers" || die_io "could not write the numbers of the slices left out" "$WORK/bad.numbers"
   write_held "$WORK/left.out" "the list of the paths in the slices left out" members_in_slices "$table"
   : >"$WORK/failed.paths"
+  NOT_MADE_N=0
   if [ "$NO_FILE_CHECK" = 0 ]; then
     file_check "$table" "$dest" "$WORK/failed.paths"
     if [ "$CHECK_ROWS" -eq 0 ]; then
@@ -3488,6 +3594,8 @@ restore_one() { # <chosen row> <destination>
     else
       say "File check: $CHECK_FAILED of $CHECK_ROWS regular file(s) are missing or differ from the file table."
     fi
+    others_missing "$table" "$dest" "$WORK/other.missing"
+    not_made "$WORK/other.missing" "$WORK/left.out" "$WORK/failed.paths" "$dest"
   else
     note "--no-file-check: the restored files were not checked against the file table."
   fi
@@ -3510,6 +3618,50 @@ restore_one() { # <chosen row> <destination>
   UNITS_DONE=$((UNITS_DONE + 1))
 }
 
+# The folders, links and special files of table $1 that are not in $2, as
+# their escaped paths, to $3. The per-file check hashes regular files alone;
+# these are judged by being there (HEIR-10: a file system that holds no
+# symbolic link drops one without a word from the check).
+others_missing() { # <table> <destination> <out> [named: the rows are the named paths']
+  local esc
+  if [ "${4:-}" = named ]; then
+    write_held "$WORK/other.rows" "the list of the folders, links and special files named" \
+      awk -F'\t' '$1 ~ /^[dls]$/ { print $7 }' "$1"
+  else
+    write_held "$WORK/other.rows" "the list of the unit's folders, links and special files" \
+      awk -F'\t' '!/^#/ && $1 != "f" && $1 != "h" { print $7 }' "$1"
+  fi
+  fresh_list "$3"
+  : >"$3" || die_io "could not write the list of the folders, links and special files not made" "$3"
+  while IFS= read -r esc; do
+    unesc "$esc"
+    if [ ! -e "$2/$REPLY" ] && [ ! -L "$2/$REPLY" ]; then
+      printf '%s\n' "$esc" >>"$3" || die_io "could not write the list of the folders, links and special files not made" "$3"
+    fi
+  done <"$WORK/other.rows"
+}
+
+# Of the paths in $1 (others_missing's), those not in $2 (the paths of slices
+# left out, or not on this tape) were read whole and tar did not make them:
+# said as NOT MADE, never as damage on the tape, and added to $3 (the paths
+# that fail the check). With the destination full they are its doing, and
+# said as that.
+not_made() { # <others missing> <paths not read> <failed paths> <destination>
+  local n
+  fresh_list "$WORK/notmade.paths"
+  write_held "$WORK/notmade.paths" "the list of the folders, links and special files not made" \
+    awk 'FILENAME == ARGV[1] { left[$0 ""] = 1; next } !(($0 "") in left)' "$2" "$1"
+  cat "$1" >>"$3" || die_io "the per-file check could not write its list of the files that fail it" "$3"
+  [ -z "$DEST_FULL" ] || return 0
+  n=$(wc -l <"$WORK/notmade.paths" | tr -d ' ')
+  [ "$n" -gt 0 ] || return 0
+  NOT_MADE_N=$n
+  NOT_MADE_TOTAL=$((NOT_MADE_TOTAL + n))
+  say "NOT MADE: $n folder(s), link(s) or special file(s) were read whole from the tape, but tar did not make them in $(safe_str "$4") (see tar's words above: a file system that holds no symbolic link, or a device file, which only root can make):"
+  awk "$AWK_INDEX_COMMON"' NR <= 10 { print "  " vis($0) }' "$WORK/notmade.paths"
+  if [ "$n" -gt 10 ]; then say "  ... and $((n - 10)) more, in the damaged-file list."; fi
+}
+
 # A destination that holds the damaged-file list of this unit and version is an
 # earlier run's: this run adds to it. Only the rows this tape holds whole that
 # do not already pass their sha256 are restored (the members are fed one by
@@ -3523,6 +3675,7 @@ continue_unit() { # <destination>
     note "$(safe_str "$dest") holds the damaged-file list of an earlier run of unit $(safe_str "$U_NAME") version $U_VER: this run adds to it. Only the files that do not already pass the table's sha256 are restored (the cartridge a file needs is asked for, as the repair asks); a file that passes is left alone."
   fi
   : >"$WORK/failed.paths"
+  NOT_MADE_N=0
   if [ "$NO_FILE_CHECK" = 0 ]; then
     file_check "$U_TABLE" "$dest" "$WORK/failed.paths"
   else
@@ -3532,14 +3685,7 @@ continue_unit() { # <destination>
     write_held "$WORK/failed.paths" "the list of the paths the damaged-file list names" listed_lines "$dest/.tapectl-damaged-files.txt"
   fi
   # A folder, a link or a special file is wanted when it is not there.
-  write_held "$WORK/other.rows" "the list of the unit's folders, links and special files" \
-    awk -F'\t' '!/^#/ && $1 != "f" && $1 != "h" { print $7 }' "$U_TABLE"
-  : >"$WORK/other.missing"
-  local esc
-  while IFS= read -r esc; do
-    unesc "$esc"
-    if [ ! -e "$dest/$REPLY" ] && [ ! -L "$dest/$REPLY" ]; then printf '%s\n' "$esc" >>"$WORK/other.missing"; fi
-  done <"$WORK/other.rows"
+  others_missing "$U_TABLE" "$dest" "$WORK/other.missing"
   sort -u "$WORK/failed.paths" "$WORK/other.missing" >"$WORK/want.paths"
   # With the check on, every listed path that passes it (or is present, for a
   # folder or link) is whole whether or not this run fed it: it leaves the list.
@@ -3903,7 +4049,7 @@ restore_paths() { # <destination> <how>
     tarrc=$(cat "$WORK/tar.rc" 2>/dev/null || echo "?")
     if [ "$tarrc" != 0 ]; then
       tar_status_note "$tarrc"
-      dest_full_check "$dest"
+      dest_full_check "$dest" "$tarrc"
     fi
     case $state in
     done) break ;;
@@ -3936,6 +4082,7 @@ restore_paths() { # <destination> <how>
   fi
   make_links "$dest"
   : >"$WORK/failed.paths"
+  NOT_MADE_N=0
   if [ "$NO_FILE_CHECK" = 0 ]; then
     file_check "$WORK/wanted.rows" "$dest" "$WORK/failed.paths"
     if [ "$CHECK_ROWS" -eq 0 ]; then
@@ -3945,6 +4092,9 @@ restore_paths() { # <destination> <how>
     else
       say "File check: $CHECK_FAILED of $CHECK_ROWS regular file(s) named are missing or differ from the file table."
     fi
+    sort -u "$WORK/left.out" "$WORK/absent.paths" >"$WORK/notread.early"
+    others_missing "$WORK/wanted.rows" "$dest" "$WORK/other.missing" named
+    not_made "$WORK/other.missing" "$WORK/notread.early" "$WORK/failed.paths" "$dest"
   else
     note "--no-file-check: the restored files were not checked against the file table."
     # A hard-linked name whose first name is not here is neither made nor
@@ -4125,6 +4275,7 @@ unit_name_refused() { # <name>
 
 do_restore() {
   tar_init
+  check_dest_fs
   if [ ${#PATHS[@]} -gt 0 ] || [ -n "$PATHS_FROM" ]; then
     # A named path or a repair goes into a directory a restore made.
     if [ -e "$TO" ] && [ ! -d "$TO" ]; then die "--to $(safe_str "$TO") exists and is not a directory"; fi
@@ -4201,8 +4352,14 @@ do_restore() {
     say_dest_full
     return 1
   fi
+  if [ "$DAMAGED_TOTAL" -gt 0 ] && [ "$NOT_MADE_TOTAL" -ge "$DAMAGED_TOTAL" ]; then
+    say "RESTORE INCOMPLETE: $DAMAGED_TOTAL path(s) were read whole from the tape but could not be made in the destination (NOT MADE, above). Nothing on the tape is wrong, and another copy will not help: restore to a Linux file system (ext4 or xfs), as root for a device file; the damaged-file list names them."
+    return 1
+  fi
   if [ "$DAMAGED_TOTAL" -gt 0 ]; then
-    say "RESTORE INCOMPLETE: $DAMAGED_TOTAL path(s) are damaged or left out; restore them from another copy (the list is the one repair: give it to --paths-from on a tape that holds the same version)."
+    local made_too=""
+    if [ "$NOT_MADE_TOTAL" -gt 0 ]; then made_too=" $NOT_MADE_TOTAL of them were read whole but could not be made in the destination (NOT MADE, above): another copy will not help those."; fi
+    say "RESTORE INCOMPLETE: $DAMAGED_TOTAL path(s) are damaged or left out; restore them from another copy (the list is the one repair: give it to --paths-from on a tape that holds the same version).$made_too"
     return 1
   fi
   if [ "$TAR_FAILED" = 1 ]; then
@@ -4264,6 +4421,14 @@ say_dest_full() {
 make_work_for_restore() {
   mkdir -p -- "$TO" 2>/dev/null || die "cannot create --to $(safe_str "$TO")"
   make_work
+  local a b
+  if [ -z "$WORK_ARG" ]; then
+    WORK_ON_DEST=1
+  else
+    a=$(disk_id "$WORK")
+    b=$(disk_id "$TO")
+    if [ -n "$a" ] && [ "$a" = "$b" ]; then WORK_ON_DEST=1; fi
+  fi
 }
 
 # ---- the cross-volume index (--where, --find; volume-format-v3.md 1.5) ----

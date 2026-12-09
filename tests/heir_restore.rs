@@ -2385,7 +2385,7 @@ fn a_lost_tar_status_on_the_destinations_disk_names_the_destination_as_full() {
             "RESTORE INCOMPLETE: the destination {} is full",
             dest.display()
         ),
-        "could not take even tar's status".to_string(),
+        "could not take even the status of tar".to_string(),
         "Nothing on the tape is wrong".to_string(),
     ] {
         assert!(o.stdout.contains(&needle), "{needle:?}\n{}", o.all());
@@ -2457,6 +2457,12 @@ fn a_tar_that_fails_for_another_reason_on_a_disk_with_room_is_still_damage() {
     let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(o.stdout.contains("DAMAGED: "), "{}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE INCOMPLETE: ")
+            && o.stdout.contains("restore them from another copy"),
+        "{}",
+        o.all()
+    );
     assert!(
         o.stderr
             .contains("tar ended with status 2: tar: ./big.bin: Cannot open: Input/output error"),
