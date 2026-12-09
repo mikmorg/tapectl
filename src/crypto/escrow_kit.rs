@@ -88,6 +88,14 @@ pub struct KitReport {
     /// An earlier kit's `age`, `age-keygen` and `age-LICENSE` that a kit
     /// without age removed from its folder (item 336).
     pub age_removed: Vec<PathBuf>,
+    /// `tapectl-*` files in the folder that this kit did not write (an
+    /// earlier kit's `tapectl-<version>`, or its static build when this one
+    /// carries none), removed so the folder holds what its sheet says
+    /// (UX-4, ADR-0012 item 339).
+    pub programs_removed: Vec<PathBuf>,
+    /// Anything else in the folder that is not a file the kit writes: named
+    /// for the operator and left as it is (UX-4).
+    pub other_files: Vec<PathBuf>,
     /// The programs the kit wrote (RESTORE.sh, `age`, `age-keygen`,
     /// `tapectl-*`) whose mode, read back, lacks the execute bits it was
     /// given (HEIR-2, ADR-0012 item 339): a FAT or exFAT medium keeps none.
@@ -525,6 +533,15 @@ pub fn generate_with_programs(
         Vec::new()
     };
 
+    // UX-4 (item 339): the same for an earlier kit's tapectl programs. A
+    // `tapectl-*` file this kit does not write now is removed; anything else
+    // that is not one of the kit's files is named and left.
+    let mut writes = vec![program_file_name()];
+    if static_binary.is_some() && !program_is_static {
+        writes.push(static_asset_name());
+    }
+    let (programs_removed, other_files) = tidy_folder(out_dir, &writes)?;
+
     let cover_txt = out_dir.join("COVER.txt");
     let html = out_dir.join("escrow-kit.html");
     let catalog_age = out_dir.join("catalog.db.age");
@@ -694,6 +711,8 @@ pub fn generate_with_programs(
         age_copy,
         age_release,
         age_removed,
+        programs_removed,
+        other_files,
         not_executable,
         catalog_bytes,
         escrow_public_key: escrow,
@@ -704,6 +723,58 @@ pub fn generate_with_programs(
 /// The kit's copy of the program is named for the release that made it.
 fn program_file_name() -> String {
     format!("tapectl-{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The files a kit writes under fixed names; with its `tapectl-*`
+/// programs, all a kit's folder holds.
+const KIT_FILES: [&str; 4] = ["COVER.txt", "escrow-kit.html", "catalog.db.age", "RESTORE.sh"];
+
+/// Make `out_dir` hold no `tapectl-*` file but the ones in `writes`, the
+/// programs this kit writes (UX-4, ADR-0012 item 339): an earlier kit's
+/// `tapectl-<version>` or static build is removed, as `--without-age`
+/// removes an earlier age, so the folder holds what its sheet says. Returns
+/// what was removed, and what else is there that a kit does not write
+/// (`RECOVERY-old.txt`, a directory named `tapectl-*`), which is left.
+fn tidy_folder(out_dir: &Path, writes: &[String]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let look = |e: std::io::Error| {
+        TapectlError::Other(format!(
+            "could not list the kit's folder {}: {e}",
+            out_dir.display()
+        ))
+    };
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(out_dir).map_err(look)? {
+        let entry = entry.map_err(look)?;
+        entries.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+        ));
+    }
+    entries.sort();
+    let mut removed = Vec::new();
+    let mut others = Vec::new();
+    for (name, path) in entries {
+        if writes.contains(&name)
+            || KIT_FILES.contains(&name.as_str())
+            || heir_age::KIT_AGE_FILES.contains(&name.as_str())
+        {
+            continue;
+        }
+        let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+        if name.starts_with("tapectl-") && !is_dir {
+            fs::remove_file(&path).map_err(|e| {
+                TapectlError::Other(format!(
+                    "could not remove {}, a tapectl program this kit does not carry and its \
+                     sheet does not name: {e}",
+                    path.display()
+                ))
+            })?;
+            removed.push(path);
+        } else {
+            others.push(path);
+        }
+    }
+    Ok((removed, others))
 }
 
 /// Whether a file of `mode` runs as a program for anyone (HEIR-2): its
@@ -4614,6 +4685,96 @@ mod tests {
                 "{txt}"
             );
         }
+    }
+
+    /// UX-4 (item 339): a kit made over an earlier kit of another release
+    /// removes that kit's `tapectl-<version>` and static build, which its
+    /// sheet does not name; another file (`RECOVERY-old.txt`) and a
+    /// directory named `tapectl-*` are named and left as they are.
+    #[test]
+    fn a_kit_over_an_older_release_removes_its_programs_and_names_the_rest() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        fs::create_dir_all(out.join("tapectl-notes")).unwrap();
+        for name in [
+            "tapectl-1.9.2",
+            "tapectl-1.9.2-x86_64-linux-musl",
+            "RECOVERY-old.txt",
+            "COVER.txt",
+        ] {
+            fs::write(out.join(name), name).unwrap();
+        }
+        let report = generate_with_program(&conn, &home_in(&tmp), &out, fake_program().path())
+            .expect("kit generation");
+        let running = format!("tapectl-{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            files_in(&out),
+            [
+                "COVER.txt",
+                "RECOVERY-old.txt",
+                "RESTORE.sh",
+                "catalog.db.age",
+                "escrow-kit.html",
+                running.as_str(),
+                "tapectl-notes",
+            ]
+        );
+        assert_eq!(
+            report.programs_removed,
+            [
+                out.join("tapectl-1.9.2"),
+                out.join("tapectl-1.9.2-x86_64-linux-musl")
+            ]
+        );
+        assert_eq!(
+            report.other_files,
+            [out.join("RECOVERY-old.txt"), out.join("tapectl-notes")]
+        );
+        assert_eq!(
+            fs::read(out.join("RECOVERY-old.txt")).unwrap(),
+            b"RECOVERY-old.txt"
+        );
+    }
+
+    /// UX-4 (item 339): regenerated without `--static-binary`, a kit removes
+    /// the static build of its own release that the earlier kit carried:
+    /// its sheet now says the kit holds none. With `--static-binary`, it is
+    /// written again and nothing is removed.
+    #[test]
+    fn a_kit_without_a_static_binary_removes_the_one_an_earlier_kit_carried() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let st = elf_stand_in(false, X86_64);
+        let program = fake_program();
+        let with_static = || {
+            generate_with_programs(
+                &conn,
+                &home_in(&tmp),
+                &out,
+                program.path(),
+                Some(st.path()),
+                &this_version,
+                &opens_ok,
+                &KitAge::WITHOUT,
+            )
+            .expect("kit generation")
+        };
+        let first = with_static();
+        assert!(first.programs_removed.is_empty(), "{first:?}");
+        let again = with_static();
+        assert!(again.programs_removed.is_empty(), "{again:?}");
+        assert!(again.other_files.is_empty(), "{again:?}");
+        assert!(out.join(static_asset_name()).exists());
+
+        let report = generate_with_program(&conn, &home_in(&tmp), &out, program.path())
+            .expect("kit generation");
+        assert_eq!(report.programs_removed, [out.join(static_asset_name())]);
+        assert!(!out.join(static_asset_name()).exists());
+        assert!(report.other_files.is_empty(), "{report:?}");
+        let txt = fs::read_to_string(&report.cover_txt).unwrap();
+        assert!(flat(&txt).contains("It is not in this kit"), "{txt}");
     }
 
     /// Item 336: a kit without age made over an earlier kit that carried

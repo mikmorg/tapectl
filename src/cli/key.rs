@@ -626,6 +626,8 @@ fn escrow_kit_json(report: &crate::crypto::escrow_kit::KitReport) -> serde_json:
             "license": kit_file_json(&c.license),
         })),
         "age_removed": report.age_removed,
+        "programs_removed": report.programs_removed,
+        "other_files": report.other_files,
         "not_executable": report.not_executable,
         "age_release": report.age_release.as_ref().map(|r| serde_json::json!({
             "tag": r.tag,
@@ -749,6 +751,23 @@ fn escrow_kit_lines(report: &crate::crypto::escrow_kit::KitReport) -> Vec<String
              holds none",
             names.join(", "),
             report.out_dir.display()
+        ));
+    }
+    // UX-4 (item 339): what the kit removed, and what it left.
+    if !report.programs_removed.is_empty() {
+        lines.push(format!(
+            "note: removed {} from {}: tapectl programs an earlier kit left, which this \
+             kit's sheet does not name",
+            file_names(&report.programs_removed).join(", "),
+            report.out_dir.display()
+        ));
+    }
+    if !report.other_files.is_empty() {
+        lines.push(format!(
+            "note: {} also holds {}, which this kit did not write and its sheet does not \
+             name; left as they are",
+            report.out_dir.display(),
+            file_names(&report.other_files).join(", ")
         ));
     }
     // HEIR-2 (item 339): the medium kept no execute bit. Once, naming
@@ -1306,6 +1325,8 @@ mod tests {
             age_copy: None,
             age_release: None,
             age_removed: Vec::new(),
+            programs_removed: Vec::new(),
+            other_files: Vec::new(),
             not_executable: Vec::new(),
             catalog_bytes: 795_136,
             escrow_public_key: "age1escrow".to_string(),
@@ -1458,6 +1479,38 @@ mod tests {
             json["age_release"]["tarball_sha256"],
             HEIR_AGE.tarball_sha256
         );
+    }
+
+    /// UX-4 (item 339): the programs an earlier kit left that this one
+    /// removed are printed by name, and any other file is named and left.
+    #[test]
+    fn the_listing_names_what_the_kit_removed_and_what_it_left() {
+        let mut report = kit_report();
+        let quiet = escrow_kit_lines(&report);
+        assert!(!quiet.iter().any(|l| l.contains("earlier kit left")));
+        assert!(!quiet.iter().any(|l| l.contains("also holds")));
+        report.programs_removed = vec![
+            report.out_dir.join("tapectl-1.9.2"),
+            report.out_dir.join("tapectl-1.9.2-x86_64-linux-musl"),
+        ];
+        report.other_files = vec![report.out_dir.join("RECOVERY-old.txt")];
+        let lines = escrow_kit_lines(&report);
+        assert!(
+            lines.iter().any(|l| l
+                == "note: removed tapectl-1.9.2, tapectl-1.9.2-x86_64-linux-musl from \
+                    /home/op/heir-kit: tapectl programs an earlier kit left, which this kit's \
+                    sheet does not name"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l
+                == "note: /home/op/heir-kit also holds RECOVERY-old.txt, which this kit did \
+                    not write and its sheet does not name; left as they are"),
+            "{lines:#?}"
+        );
+        let json = escrow_kit_json(&report);
+        assert_eq!(json["programs_removed"][0], "/home/op/heir-kit/tapectl-1.9.2");
+        assert_eq!(json["other_files"][0], "/home/op/heir-kit/RECOVERY-old.txt");
     }
 
     /// HEIR-2 (item 339): programs whose execute bits the medium dropped
