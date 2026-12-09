@@ -45,7 +45,8 @@ with its kind, size and sha256 and the root's mode; `volume verify` passes; the 
 fence, the keys and every header above; that the tape's own `RESTORE.sh` refuses an `age`
 reporting 1.2.1 and reads with one reporting v1.3.2; and, when a real `age` 1.3 or later is on
 `PATH`, that it opens an envelope and a slice to the bytes tapectl's own reader gives (a missing
-or older `age` is a loud skip, or a failure under `TAPECTL_REQUIRE_HEIR_TOOLS=1`).
+or older `age` is a loud skip, or a failure under `TAPECTL_REQUIRE_HEIR_TOOLS=1`, which CI's
+heir job sets with the pinned age v1.3.2 installed, ADR-0012 item 339).
 
 ## Lines that name recorded-2.0.0
 
