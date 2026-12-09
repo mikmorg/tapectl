@@ -1269,12 +1269,15 @@ pub fn escrow_secret_warning_lines(public_key: &str, secret_key: &str) -> Vec<St
         String::new(),
         format!("    {}", crate::crypto::escrow_kit::fingerprint(public_key)),
         String::new(),
-        "  Check the paper copy: type it, without the spaces, on one line of a file".into(),
-        "  escrow.key in a folder of your own, then run (age 1.3 or later)".into(),
+        // KEY-1 (item 341): age-keygen reads the secret on stdin, so the
+        // check never puts it in a file (`rm` does not scrub, and a backup
+        // may take it first).
+        "  Check the paper copy without putting it in a file: run (age 1.3 or later)".into(),
         String::new(),
-        "    age-keygen -y escrow.key | sha256sum".into(),
+        "    age-keygen -y | sha256sum".into(),
         String::new(),
-        "  It must print this FINGERPRINT. Then delete escrow.key.".into(),
+        "  type the secret from the paper, without the spaces, press Enter, then".into(),
+        "  Ctrl-D. It must print this FINGERPRINT.".into(),
         String::new(),
         rule,
         String::new(),
@@ -1590,7 +1593,8 @@ mod tests {
         assert!(text.contains("    age-keygen -y | sha256sum\n"), "{text}");
         assert!(text.contains("press Enter, then\n  Ctrl-D"), "{text}");
         assert!(!text.contains("escrow.key"), "{text}");
-        assert!(!text.contains("a file"), "{text}");
+        assert!(!text.contains("line of a file"), "{text}");
+        assert!(text.contains("without putting it in a file"), "{text}");
         // The harnesses take the secret with `tr -d ' \n' | grep -oE
         // 'AGE-SECRET-KEY-PQ-1[A-Z0-9]{58}'`: exactly one match, the secret.
         let squeezed: String = text.chars().filter(|c| *c != ' ' && *c != '\n').collect();
