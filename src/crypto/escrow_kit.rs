@@ -17,7 +17,7 @@
 //! | `catalog.db.age` | The **full** `tapectl.db`, age-encrypted to the escrow recipient. |
 //! | `RESTORE.sh` | The heir's restore script exactly as this build writes it as File 2 of every tape ([`crate::volume::heir::RESTORE_SH`], never a second copy), mode 0755 (ADR-0012 item 317). It reads every Layout 3 tape written by its own release or an earlier one (`tests/recorded_tape.rs` holds that for an older tape), so when a tape's own File 2 does not read, the heir runs the kit's in its place. The cover sheet and the HTML page name it with its size and sha256. |
 //! | `tapectl-<version>` | A copy of the tapectl program that generated the kit (`std::env::current_exe`), mode 0755, so the heir's one tool for reading around a damaged slice does not depend on a repository still existing (ADR-0012 item 109, #485). The cover sheet and the HTML page name it with its size and sha256. |
-//! | `tapectl-<version>-x86_64-linux-musl` | Only with `--static-binary FILE`: the release's static build of the same version (ADR-0012 items 230, 234; #486), checked to be a static ELF for x86_64 whose `--version` is this tapectl's, mode 0755. The sheets name it first, with its size and sha256, as the one to try on a different Linux. |
+//! | `tapectl-<version>-x86_64-linux-musl` | Only with `--static-binary FILE`: the release's static build of the same version (ADR-0012 items 230, 234; #486), checked to be a static ELF for x86_64 whose `--version` is this tapectl's and that opens a catalog on the machine making the kit (`init` in a throwaway home; ADR-0012 item 339), mode 0755. The sheets name it first, with its size and sha256, as the one to try on a different Linux. |
 //! | `age`, `age-keygen` | The pinned static age the tapes need (ADR-0012 item 336, [`crate::crypto::heir_age`]): age 1.3.2's `linux-amd64` programs, mode 0755, copied from `--age-dir DIR` or from PATH as `command -v` finds them, and only when each one's sha256 is the pin (refused before anything is written otherwise). Every tape 2.2.0 writes is sealed to post-quantum keys, which only age 1.3 or later reads. The sheets name both with size and sha256 and tell the heir to run the kit's own. Not with `--without-age`: then the sheets say the kit carries no age and name the release tarball by its URL and sha256, and an earlier kit's `age`, `age-keygen` and `age-LICENSE` in the folder are removed, so it holds what its sheet says. |
 //! | `age-LICENSE` | With `age`: the release's LICENSE (BSD 3-Clause), mode 0644, whose notice goes with every copy of the programs. |
 //!
@@ -282,8 +282,14 @@ pub fn version_by_running(program: &Path) -> Result<String> {
 
 /// Check that `file` is this release's static build: a static ELF for
 /// x86_64 whose `--version` (as `version_of` reads it) is this tapectl's
-/// (#486). Called before anything is written, so a refusal leaves no kit.
-fn check_static_binary(file: &Path, version_of: &dyn Fn(&Path) -> Result<String>) -> Result<()> {
+/// (#486), and that opens a catalog on this machine (as `opens_catalog`
+/// proves it; ADR-0012 item 339, RV-1). Called before anything is written,
+/// so a refusal leaves no kit.
+fn check_static_binary(
+    file: &Path,
+    version_of: &dyn Fn(&Path) -> Result<String>,
+    opens_catalog: &dyn Fn(&Path) -> Result<()>,
+) -> Result<()> {
     let want = env!("CARGO_PKG_VERSION");
     let facts = elf_facts(file).map_err(|e| {
         TapectlError::Other(format!(
@@ -326,7 +332,70 @@ fn check_static_binary(file: &Path, version_of: &dyn Fn(&Path) -> Result<String>
             static_asset_url()
         )));
     }
-    Ok(())
+    opens_catalog(file)
+}
+
+/// The signal a CPU sends a program that runs an instruction it lacks.
+const SIGILL: i32 = 4;
+
+/// Prove that `program` opens a catalog on this machine (ADR-0012 item 339,
+/// RV-1): run it as `<program> --home <work>/h init --operator probe
+/// --no-escrow`, with `HOME` in the same throwaway work directory of the
+/// home ([`crate::staging::home_work_dir`]) and `TAPECTL_HOME_POINTER` at a
+/// path that does not exist, so it touches no home but its own. It must
+/// exit 0 and leave `<work>/h/tapectl.db`. `--version` alone proves little:
+/// the release builds up to 2.2.0 print it, then die of SIGILL at their
+/// first catalog on a CPU without AVX. The work directory, and the probe's
+/// throwaway keys in it, are removed on return.
+pub fn opens_a_catalog(program: &Path, paths: &TapectlPaths) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    let work = crate::staging::home_work_dir(paths, ".static-probe-")?;
+    let home = work.path().join("h");
+    let out = std::process::Command::new(program)
+        .arg("--home")
+        .arg(&home)
+        .args(["init", "--operator", "probe", "--no-escrow"])
+        .env("HOME", work.path())
+        .env("TAPECTL_HOME_POINTER", "/nonexistent")
+        .env_remove("TAPECTL_HOME")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            TapectlError::Other(format!(
+                "could not run --static-binary {} to prove it opens a catalog: {e}",
+                program.display()
+            ))
+        })?;
+    let made_db = home.join("tapectl.db").is_file();
+    if out.status.success() && made_db {
+        return Ok(());
+    }
+    let status = out.status;
+    let ill = status.signal() == Some(SIGILL) || status.code() == Some(128 + SIGILL);
+    let what = if !status.success() {
+        format!("it exited {status}")
+    } else {
+        "it exited 0 but left no tapectl.db".to_string()
+    };
+    let why = if ill {
+        " (SIGILL: the program uses an instruction this CPU lacks; the release \
+         builds up to 2.2.0 need AVX)"
+            .to_string()
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        match err.lines().find(|l| !l.trim().is_empty()) {
+            Some(l) => format!(" (it said {:?})", l.trim()),
+            None => String::new(),
+        }
+    };
+    Err(TapectlError::Other(format!(
+        "--static-binary {} does not open a catalog on this machine: `init` in a \
+         throwaway home {what}{why}. A kit names the static build as the one that runs \
+         on a different Linux, so it carries none that does not run here. Nothing was \
+         written. The release's static build is {}",
+        program.display(),
+        static_asset_url()
+    )))
 }
 
 /// Generate the Heir Kit into `out_dir`.
@@ -337,7 +406,8 @@ fn check_static_binary(file: &Path, version_of: &dyn Fn(&Path) -> Result<String>
 ///
 /// `static_binary` is `--static-binary FILE` (#486): the release's static
 /// build, copied in beside the running program's copy when that is not
-/// static, after [`check_static_binary`] runs it with `--version`.
+/// static, after [`check_static_binary`] runs it with `--version` and proves
+/// it opens a catalog here ([`opens_a_catalog`], item 339).
 ///
 /// `age` is where the pinned age is looked for (`--age-dir`, PATH, or
 /// `--without-age`; item 336), held to [`HEIR_AGE`].
@@ -361,6 +431,7 @@ pub fn generate(
         &exe,
         static_binary,
         &version_by_running,
+        &|file: &Path| opens_a_catalog(file, paths),
         &KitAge {
             source: age,
             pins: &HEIR_AGE,
@@ -385,13 +456,15 @@ pub fn generate_with_program(
         program,
         None,
         &version_by_running,
+        &|_: &Path| Ok(()),
         &KitAge::WITHOUT,
     )
 }
 
 /// [`generate`] with everything it runs named: the program to copy, the
 /// `--static-binary` file, how a program's version is read (`--version`
-/// in production; the tests' stand-in ELF headers do not run), and the age
+/// in production; the tests' stand-in ELF headers do not run), how it is
+/// proved to open a catalog ([`opens_a_catalog`] in production), and the age
 /// the kit carries with the pins it is held to (item 336; the tests' are
 /// small stand-ins with their own hashes).
 pub fn generate_with_programs(
@@ -401,6 +474,7 @@ pub fn generate_with_programs(
     program: &Path,
     static_binary: Option<&Path>,
     version_of: &dyn Fn(&Path) -> Result<String>,
+    opens_catalog: &dyn Fn(&Path) -> Result<()>,
     age: &KitAge,
 ) -> Result<KitReport> {
     let escrow = queries::escrow_public_key(conn)?.ok_or_else(|| {
@@ -425,7 +499,7 @@ pub fn generate_with_programs(
         .flatten()
         .is_some_and(|f| f.is_static);
     if let Some(file) = static_binary {
-        check_static_binary(file, version_of)?;
+        check_static_binary(file, version_of, opens_catalog)?;
     }
     // Item 336: the pinned age the kit carries, found and held to its pins
     // before anything is written (`None` with `--without-age`).
@@ -1920,6 +1994,7 @@ mod tests {
             program.path(),
             None,
             &|_| Ok(String::new()),
+            &opens_ok,
             &KitAge::WITHOUT,
         )
         .unwrap_err();
@@ -2278,6 +2353,11 @@ mod tests {
         Ok(env!("CARGO_PKG_VERSION").to_string())
     }
 
+    /// The tests' stand-in ELF headers do not run: they open a catalog.
+    fn opens_ok(_: &Path) -> Result<()> {
+        Ok(())
+    }
+
     fn files_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()
@@ -2332,6 +2412,7 @@ mod tests {
             program.path(),
             Some(st.path()),
             &this_version,
+            &opens_ok,
             &KitAge::WITHOUT,
         )
         .expect("kit generation");
@@ -2414,6 +2495,7 @@ mod tests {
                 fake_program().path(),
                 Some(file),
                 &this_version,
+                &opens_ok,
                 &KitAge::WITHOUT,
             )
             .expect_err("refused");
@@ -2439,6 +2521,7 @@ mod tests {
             fake_program().path(),
             Some(st.path()),
             &|_: &Path| Ok("1.0.0".to_string()),
+            &opens_ok,
             &KitAge::WITHOUT,
         )
         .expect_err("refused");
@@ -2519,6 +2602,7 @@ mod tests {
                 running.path(),
                 given,
                 &this_version,
+                &opens_ok,
                 &KitAge::WITHOUT,
             )
             .unwrap();
@@ -2583,6 +2667,118 @@ mod tests {
         );
         let err = run("echo 'something else'").unwrap_err().to_string();
         assert!(err.contains("did not name a tapectl version"), "{err}");
+    }
+
+    /// A candidate script for [`opens_a_catalog`]: `--version` names this
+    /// release, and `init` runs `body` (with `$2` the `--home` it was given).
+    fn candidate(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'tapectl {v} (v{v})'; exit 0; fi\n{body}\n",
+                v = env!("CARGO_PKG_VERSION")
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    /// `f(program)`, tried again while exec says the script is busy (ETXTBSY:
+    /// another test thread forked while it was being written).
+    fn retry_busy<T>(f: impl Fn() -> Result<T>) -> Result<T> {
+        let mut last = None;
+        for _ in 0..20 {
+            match f() {
+                Err(e) if e.to_string().contains("Text file busy") => {
+                    last = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                r => return r,
+            }
+        }
+        Err(last.unwrap())
+    }
+
+    /// Item 339, RV-1: a candidate whose `--version` is right but whose
+    /// `init` dies of SIGILL (exit 132, as a shell reports it) is refused,
+    /// naming the status and the missing instruction; one that exits 0
+    /// without a catalog is refused too; one that makes `tapectl.db` in the
+    /// home it was given, with HOME and the pointer away from the real ones,
+    /// passes, and its throwaway home is gone after.
+    #[test]
+    fn a_static_candidate_must_open_a_catalog() {
+        let tmp = TempDir::new().unwrap();
+        let paths = home_in(&tmp);
+        let ill = candidate(tmp.path(), "ill", "exit 132");
+        let err = retry_busy(|| opens_a_catalog(&ill, &paths))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not open a catalog"), "{err}");
+        assert!(err.contains("132"), "names the status: {err}");
+        assert!(err.contains("SIGILL"), "{err}");
+        assert!(err.contains("instruction this CPU lacks"), "{err}");
+        assert!(err.contains("need AVX"), "{err}");
+
+        let empty = candidate(tmp.path(), "empty", "exit 0");
+        let err = retry_busy(|| opens_a_catalog(&empty, &paths))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("left no tapectl.db"), "{err}");
+        assert!(!err.contains("SIGILL"), "{err}");
+
+        let seen = tmp.path().join("seen");
+        let good = candidate(
+            tmp.path(),
+            "good",
+            &format!(
+                "[ \"$1\" = --home ] && [ \"$3 $4 $5 $6\" = 'init --operator probe --no-escrow' ] || exit 9\n\
+                 echo \"$HOME $TAPECTL_HOME_POINTER\" > {seen}\n\
+                 mkdir -p \"$2\" && : > \"$2/tapectl.db\"",
+                seen = seen.display()
+            ),
+        );
+        retry_busy(|| opens_a_catalog(&good, &paths)).expect("a candidate that opens a catalog");
+        let env = fs::read_to_string(&seen).unwrap();
+        let (home, pointer) = env.trim().split_once(' ').unwrap();
+        assert_eq!(pointer, "/nonexistent");
+        assert!(
+            Path::new(home).starts_with(paths.home.join("tmp")),
+            "HOME is the throwaway work directory: {home}"
+        );
+        assert!(!Path::new(home).exists(), "the probe's home is removed");
+    }
+
+    /// Item 339, RV-1: `generate` refuses such a candidate before anything
+    /// is written: the probe runs after the ELF and version checks pass.
+    #[test]
+    fn a_static_binary_that_cannot_open_a_catalog_is_refused_before_the_kit() {
+        let conn = conn_with_escrow();
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("kit");
+        let paths = home_in(&tmp);
+        let st = elf_stand_in(false, X86_64);
+        let ill = candidate(tmp.path(), "ill", "exit 132");
+        let err = retry_busy(|| {
+            generate_with_programs(
+                &conn,
+                &paths,
+                &out,
+                fake_program().path(),
+                Some(st.path()),
+                &this_version,
+                // The stand-in ELF does not run; the script stands in for it.
+                &|_: &Path| opens_a_catalog(&ill, &paths),
+                &KitAge::WITHOUT,
+            )
+        })
+        .expect_err("refused");
+        let msg = err.to_string();
+        assert!(msg.contains("does not open a catalog"), "{msg}");
+        assert!(msg.contains("SIGILL"), "{msg}");
+        assert!(!out.exists(), "nothing written");
     }
 
     /// The copy is the RUNNING program: `generate` takes no program argument.
@@ -3742,6 +3938,7 @@ mod tests {
             fake_program().path(),
             None,
             &this_version,
+            &opens_ok,
             &KitAge { source, pins },
         )
     }
