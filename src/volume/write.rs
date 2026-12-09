@@ -11864,12 +11864,7 @@ mod tests {
     }
 
     impl Store for SignalOnFrontIndex {
-        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-            self.inner.capacity()
-        }
-        fn execute(&mut self, src: &mut dyn std::io::Read, len: u64, sync: bool) -> Result<u64> {
-            self.inner.execute(src, len, sync)
-        }
+        crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
         fn read_file(&mut self, position: u32, sink: &mut dyn std::io::Write) -> Result<u64> {
             let r = self.inner.read_file(position, sink);
             if position == 3 {
@@ -11879,9 +11874,6 @@ mod tests {
                 }
             }
             r
-        }
-        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-            self.inner.reposition_for_resume(file_index)
         }
     }
 
@@ -14596,12 +14588,7 @@ mod tests {
     }
 
     impl Store for ReadFaultStore {
-        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-            self.inner.capacity()
-        }
-        fn execute(&mut self, src: &mut dyn std::io::Read, len: u64, sync: bool) -> Result<u64> {
-            self.inner.execute(src, len, sync)
-        }
+        crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
         fn read_file(&mut self, position: u32, sink: &mut dyn std::io::Write) -> Result<u64> {
             if position == self.fault_at {
                 // The shape `TapeDevice::read_file_streaming` produces from a
@@ -14611,9 +14598,6 @@ mod tests {
                 ));
             }
             self.inner.read_file(position, sink)
-        }
-        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-            self.inner.reposition_for_resume(file_index)
         }
     }
 
@@ -24681,9 +24665,9 @@ mod tests {
         }
 
         impl Store for ReadLog {
-            fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                self.inner.capacity()
-            }
+            // A fresh write's contact asks whether an unreadable File 0 is
+            // a blank tape (issue #400); the answer is the inner store's.
+            crate::delegate_store!(inner: capacity, reposition_for_resume, blank_at_bot);
             fn execute(
                 &mut self,
                 src: &mut dyn std::io::Read,
@@ -24696,14 +24680,6 @@ mod tests {
             fn read_file(&mut self, position: u32, sink: &mut dyn std::io::Write) -> Result<u64> {
                 self.reads.push(position);
                 self.inner.read_file(position, sink)
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.inner.reposition_for_resume(file_index)
-            }
-            // A fresh write's contact asks whether an unreadable File 0 is
-            // a blank tape (issue #400); the answer is the inner store's.
-            fn blank_at_bot(&mut self) -> Result<bool> {
-                self.inner.blank_at_bot()
             }
         }
 
@@ -24814,31 +24790,15 @@ mod tests {
         }
 
         impl Store for StopAfterFour {
-            fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                self.inner.capacity()
-            }
-            fn execute(
-                &mut self,
-                src: &mut dyn std::io::Read,
-                len: u64,
-                sync: bool,
-            ) -> Result<u64> {
-                self.inner.execute(src, len, sync)
-            }
+            // A fresh write's contact asks whether an unreadable File 0 is
+            // a blank tape (issue #400); the answer is the inner store's.
+            crate::delegate_store!(inner: capacity, execute, reposition_for_resume, blank_at_bot);
             fn read_file(&mut self, position: u32, sink: &mut dyn std::io::Write) -> Result<u64> {
                 let r = self.inner.read_file(position, sink);
                 if position == 4 && self.inner.files.len() > 5 {
                     crate::signal::interrupt_this_thread(true);
                 }
                 r
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.inner.reposition_for_resume(file_index)
-            }
-            // A fresh write's contact asks whether an unreadable File 0 is
-            // a blank tape (issue #400); the answer is the inner store's.
-            fn blank_at_bot(&mut self) -> Result<bool> {
-                self.inner.blank_at_bot()
             }
         }
 
@@ -25157,9 +25117,7 @@ mod tests {
         }
 
         impl Store for Faulty {
-            fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                self.inner.capacity()
-            }
+            crate::delegate_store!(inner: capacity, reposition_for_resume, blank_at_bot);
             fn execute(
                 &mut self,
                 src: &mut dyn std::io::Read,
@@ -25204,12 +25162,6 @@ mod tests {
                     }
                     _ => self.inner.read_file(position, sink),
                 }
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.inner.reposition_for_resume(file_index)
-            }
-            fn blank_at_bot(&mut self) -> Result<bool> {
-                self.inner.blank_at_bot()
             }
         }
 
@@ -26870,9 +26822,7 @@ mod tests {
                     seen_at_first_write: Option<Vec<WriteIntent>>,
                 }
                 impl Store for IntentFirst {
-                    fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                        self.inner.capacity()
-                    }
+                    crate::delegate_store!(inner: capacity, read_file, reposition_for_resume, blank_at_bot);
                     fn execute(
                         &mut self,
                         src: &mut dyn std::io::Read,
@@ -26889,19 +26839,6 @@ mod tests {
                             self.seen_at_first_write = Some(seen);
                         }
                         self.inner.execute(src, len, sync)
-                    }
-                    fn read_file(
-                        &mut self,
-                        position: u32,
-                        sink: &mut dyn std::io::Write,
-                    ) -> Result<u64> {
-                        self.inner.read_file(position, sink)
-                    }
-                    fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                        self.inner.reposition_for_resume(file_index)
-                    }
-                    fn blank_at_bot(&mut self) -> Result<bool> {
-                        self.inner.blank_at_bot()
                     }
                 }
                 let tmp = tempfile::TempDir::new().unwrap();
@@ -27049,9 +26986,7 @@ mod tests {
                 // reports it, and the same end at the seal).
                 struct SameEnd<'m>(&'m mut MemStore);
                 impl Store for SameEnd<'_> {
-                    fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                        self.0.capacity()
-                    }
+                    crate::delegate_store!(0: capacity, read_file, reposition_for_resume, blank_at_bot, eod_at_or_before, files_on_medium);
                     fn execute(
                         &mut self,
                         src: &mut dyn std::io::Read,
@@ -27064,25 +26999,6 @@ mod tests {
                             ));
                         }
                         self.0.execute(src, len, sync)
-                    }
-                    fn read_file(
-                        &mut self,
-                        position: u32,
-                        sink: &mut dyn std::io::Write,
-                    ) -> Result<u64> {
-                        self.0.read_file(position, sink)
-                    }
-                    fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                        self.0.reposition_for_resume(file_index)
-                    }
-                    fn blank_at_bot(&mut self) -> Result<bool> {
-                        self.0.blank_at_bot()
-                    }
-                    fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-                        self.0.eod_at_or_before(position)
-                    }
-                    fn files_on_medium(&mut self) -> Result<Option<u32>> {
-                        self.0.files_on_medium()
                     }
                 }
                 let mut slot = ContactSlot::empty();
@@ -27199,17 +27115,7 @@ mod tests {
                     // the seal read whole.
                     struct ShortContent(MemStore);
                     impl Store for ShortContent {
-                        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                            self.0.capacity()
-                        }
-                        fn execute(
-                            &mut self,
-                            src: &mut dyn std::io::Read,
-                            len: u64,
-                            sync: bool,
-                        ) -> Result<u64> {
-                            self.0.execute(src, len, sync)
-                        }
+                        crate::delegate_store!(0: capacity, execute, reposition_for_resume, blank_at_bot);
                         fn read_file(
                             &mut self,
                             position: u32,
@@ -27225,12 +27131,6 @@ mod tests {
                                 return Ok(bytes.len() as u64);
                             }
                             self.0.read_file(position, sink)
-                        }
-                        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                            self.0.reposition_for_resume(file_index)
-                        }
-                        fn blank_at_bot(&mut self) -> Result<bool> {
-                            self.0.blank_at_bot()
                         }
                     }
                     let mut store = ShortContent(MemStore::new(512 * 1024));
@@ -27313,17 +27213,7 @@ mod tests {
             }
 
             impl Store for ChangedUnderConfirm<'_> {
-                fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                    self.inner.capacity()
-                }
-                fn execute(
-                    &mut self,
-                    src: &mut dyn std::io::Read,
-                    len: u64,
-                    sync: bool,
-                ) -> Result<u64> {
-                    self.inner.execute(src, len, sync)
-                }
+                crate::delegate_store!(inner: capacity, execute, reposition_for_resume, blank_at_bot);
                 fn read_file(
                     &mut self,
                     position: u32,
@@ -27334,12 +27224,6 @@ mod tests {
                         self.conn.execute_batch(&self.sql).unwrap();
                     }
                     self.inner.read_file(position, sink)
-                }
-                fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                    self.inner.reposition_for_resume(file_index)
-                }
-                fn blank_at_bot(&mut self) -> Result<bool> {
-                    self.inner.blank_at_bot()
                 }
             }
 
@@ -27631,9 +27515,7 @@ mod tests {
             }
 
             impl Store for ArmedAt {
-                fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                    self.inner.capacity()
-                }
+                crate::delegate_store!(inner: capacity, early_warning, read_file, reposition_for_resume, reposition_at_most, blank_at_bot, eod_at_or_before, files_on_medium);
                 fn execute(
                     &mut self,
                     src: &mut dyn std::io::Read,
@@ -27653,31 +27535,6 @@ mod tests {
                         crate::signal::interrupt_this_thread(true);
                     }
                     written
-                }
-                fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-                    self.inner.early_warning()
-                }
-                fn read_file(
-                    &mut self,
-                    position: u32,
-                    sink: &mut dyn std::io::Write,
-                ) -> Result<u64> {
-                    self.inner.read_file(position, sink)
-                }
-                fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                    self.inner.reposition_for_resume(file_index)
-                }
-                fn reposition_at_most(&mut self, file_index: u32) -> Result<u32> {
-                    self.inner.reposition_at_most(file_index)
-                }
-                fn blank_at_bot(&mut self) -> Result<bool> {
-                    self.inner.blank_at_bot()
-                }
-                fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-                    self.inner.eod_at_or_before(position)
-                }
-                fn files_on_medium(&mut self) -> Result<Option<u32>> {
-                    self.inner.files_on_medium()
                 }
             }
 

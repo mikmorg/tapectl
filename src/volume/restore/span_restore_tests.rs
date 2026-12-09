@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 
 use rusqlite::{params, Connection};
@@ -26,7 +26,7 @@ use super::{
     unit_requests, units_on_volume, RestoreOptions, RestoreTarget, SCRATCH_NAME,
 };
 use crate::error::Result;
-use crate::store::{CapacityReport, EarlyWarning, MemStore, Store, TapeStore};
+use crate::store::{MemStore, Store, TapeStore};
 use crate::tape::contact::ContactSlot;
 use crate::tape::fake::{FakeTape, Op};
 use crate::volume::filetable::{self, Kind, Row};
@@ -62,9 +62,7 @@ struct Drive<'c> {
 }
 
 impl Store for Drive<'_> {
-    fn capacity(&mut self) -> Result<CapacityReport> {
-        self.medium.capacity()
-    }
+    crate::delegate_store!(medium: capacity, early_warning, read_file, reposition_for_resume, reposition_at_most, blank_at_bot, eod_at_or_before, files_on_medium);
     fn execute(&mut self, src: &mut dyn Read, len: u64, sync: bool) -> Result<u64> {
         if let Warn::InSlice(n) = self.warn {
             let at = planned_position(self.conn, &self.label, UNIT, n);
@@ -84,27 +82,6 @@ impl Store for Drive<'_> {
             }
         }
         self.medium.execute(src, len, sync)
-    }
-    fn early_warning(&self) -> Option<EarlyWarning> {
-        self.medium.early_warning()
-    }
-    fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-        self.medium.read_file(position, sink)
-    }
-    fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-        self.medium.reposition_for_resume(file_index)
-    }
-    fn reposition_at_most(&mut self, file_index: u32) -> Result<u32> {
-        self.medium.reposition_at_most(file_index)
-    }
-    fn blank_at_bot(&mut self) -> Result<bool> {
-        self.medium.blank_at_bot()
-    }
-    fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-        self.medium.eod_at_or_before(position)
-    }
-    fn files_on_medium(&mut self) -> Result<Option<u32>> {
-        self.medium.files_on_medium()
     }
 }
 

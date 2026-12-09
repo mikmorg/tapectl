@@ -4070,17 +4070,7 @@ impl LockProbeStore {
 }
 
 impl tapectl::store::Store for LockProbeStore {
-    fn capacity(&mut self) -> tapectl::error::Result<tapectl::store::CapacityReport> {
-        self.inner.capacity()
-    }
-    fn execute(
-        &mut self,
-        src: &mut dyn std::io::Read,
-        len: u64,
-        sync: bool,
-    ) -> tapectl::error::Result<u64> {
-        self.inner.execute(src, len, sync)
-    }
+    tapectl::delegate_store!(inner: capacity, execute, reposition_for_resume);
     fn read_file(
         &mut self,
         position: u32,
@@ -4097,9 +4087,6 @@ impl tapectl::store::Store for LockProbeStore {
     ) -> tapectl::error::Result<u64> {
         self.probe(position);
         self.inner.read_file_head(position, max_bytes, sink)
-    }
-    fn reposition_for_resume(&mut self, file_index: u32) -> tapectl::error::Result<()> {
-        self.inner.reposition_for_resume(file_index)
     }
 }
 
@@ -6969,36 +6956,7 @@ struct FlakyRead<'a> {
 }
 
 impl tapectl::store::Store for FlakyRead<'_> {
-    fn capacity(&mut self) -> tapectl::error::Result<tapectl::store::CapacityReport> {
-        self.inner.capacity()
-    }
-    fn execute(
-        &mut self,
-        src: &mut dyn std::io::Read,
-        len: u64,
-        sync: bool,
-    ) -> tapectl::error::Result<u64> {
-        self.inner.execute(src, len, sync)
-    }
-    fn early_warning(&self) -> Option<tapectl::store::EarlyWarning> {
-        self.inner.early_warning()
-    }
-    fn protection(&self) -> tapectl::tape::lbp::Protection {
-        self.inner.protection()
-    }
-    fn logical_position(&mut self) -> tapectl::error::Result<Option<u64>> {
-        self.inner.logical_position()
-    }
-    fn arm_read_check(&mut self) -> tapectl::error::Result<bool> {
-        self.inner.arm_read_check()
-    }
-    fn read_file(
-        &mut self,
-        position: u32,
-        sink: &mut dyn std::io::Write,
-    ) -> tapectl::error::Result<u64> {
-        self.inner.read_file(position, sink)
-    }
+    tapectl::delegate_store!(inner: capacity, execute, early_warning, protection, logical_position, arm_read_check, read_file, reposition_for_resume, reposition_at_most, blank_at_bot, eod_at_or_before, files_on_medium);
     fn read_file_head(
         &mut self,
         position: u32,
@@ -7011,21 +6969,6 @@ impl tapectl::store::Store for FlakyRead<'_> {
             ));
         }
         self.inner.read_file_head(position, max_bytes, sink)
-    }
-    fn reposition_for_resume(&mut self, file_index: u32) -> tapectl::error::Result<()> {
-        self.inner.reposition_for_resume(file_index)
-    }
-    fn reposition_at_most(&mut self, file_index: u32) -> tapectl::error::Result<u32> {
-        self.inner.reposition_at_most(file_index)
-    }
-    fn blank_at_bot(&mut self) -> tapectl::error::Result<bool> {
-        self.inner.blank_at_bot()
-    }
-    fn eod_at_or_before(&mut self, position: u32) -> tapectl::error::Result<bool> {
-        self.inner.eod_at_or_before(position)
-    }
-    fn files_on_medium(&mut self) -> tapectl::error::Result<Option<u32>> {
-        self.inner.files_on_medium()
     }
 }
 

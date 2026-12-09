@@ -5523,27 +5523,7 @@ mod tests {
     }
 
     impl Store for ChangesDuringConfirm<'_> {
-        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-            self.inner.capacity()
-        }
-        fn execute(&mut self, src: &mut dyn std::io::Read, len: u64, sync: bool) -> Result<u64> {
-            self.inner.execute(src, len, sync)
-        }
-        fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-            self.inner.read_file(position, sink)
-        }
-        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-            self.inner.reposition_for_resume(file_index)
-        }
-        fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-            self.inner.early_warning()
-        }
-        fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-            self.inner.eod_at_or_before(position)
-        }
-        fn files_on_medium(&mut self) -> Result<Option<u32>> {
-            self.inner.files_on_medium()
-        }
+        crate::delegate_store!(inner: capacity, execute, read_file, reposition_for_resume, early_warning, eod_at_or_before, files_on_medium);
         fn confirm_with(
             &mut self,
             layout: &crate::volume::layout_model::Layout,
@@ -5687,9 +5667,7 @@ mod tests {
     }
 
     impl Store for CatalogLockedMidWrite {
-        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-            self.inner.capacity()
-        }
+        crate::delegate_store!(inner: capacity, read_file, reposition_for_resume, early_warning, eod_at_or_before, files_on_medium);
         fn execute(&mut self, src: &mut dyn std::io::Read, len: u64, sync: bool) -> Result<u64> {
             if self.holder.is_none() {
                 let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -5704,21 +5682,6 @@ mod tests {
                 ready_rx.recv().unwrap();
             }
             self.inner.execute(src, len, sync)
-        }
-        fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-            self.inner.read_file(position, sink)
-        }
-        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-            self.inner.reposition_for_resume(file_index)
-        }
-        fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-            self.inner.early_warning()
-        }
-        fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-            self.inner.eod_at_or_before(position)
-        }
-        fn files_on_medium(&mut self) -> Result<Option<u32>> {
-            self.inner.files_on_medium()
         }
     }
 
@@ -8467,32 +8430,18 @@ mod tests {
     struct NoWriteStore(MemStore);
 
     impl Store for NoWriteStore {
-        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-            self.0.capacity()
-        }
+        crate::delegate_store!(0: capacity, read_file, eod_at_or_before, early_warning, files_on_medium);
         fn execute(&mut self, _src: &mut dyn std::io::Read, _len: u64, _sync: bool) -> Result<u64> {
             panic!(
                 "issue #277: resume must never write once `volumes.sealed_at` is recorded — \
                  this would write a second seal marker to a physically sealed cartridge"
             );
         }
-        fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-            self.0.read_file(position, sink)
-        }
         fn reposition_for_resume(&mut self, _file_index: u32) -> Result<()> {
             panic!(
                 "issue #277: resume must never reposition once `volumes.sealed_at` is \
                  recorded — that is a write-path operation against an already-sealed tape"
             );
-        }
-        fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-            self.0.eod_at_or_before(position)
-        }
-        fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-            self.0.early_warning()
-        }
-        fn files_on_medium(&mut self) -> Result<Option<u32>> {
-            self.0.files_on_medium()
         }
     }
 
@@ -8789,9 +8738,7 @@ mod tests {
     }
 
     impl Store for SealReadFails {
-        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-            self.inner.capacity()
-        }
+        crate::delegate_store!(inner: capacity, early_warning, files_on_medium);
         fn execute(&mut self, _src: &mut dyn std::io::Read, _len: u64, _sync: bool) -> Result<u64> {
             panic!("issue #460: a resume that cannot read the seal must not write");
         }
@@ -8805,12 +8752,6 @@ mod tests {
         }
         fn reposition_for_resume(&mut self, _file_index: u32) -> Result<()> {
             panic!("issue #460: a resume that cannot read the seal must not reposition");
-        }
-        fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-            self.inner.early_warning()
-        }
-        fn files_on_medium(&mut self) -> Result<Option<u32>> {
-            self.inner.files_on_medium()
         }
     }
 
@@ -9669,32 +9610,12 @@ mod tests {
     fn unreadable_at(mut store: MemStore, bad: u32) -> impl Store {
         struct Bad(MemStore, u32);
         impl Store for Bad {
-            fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                self.0.capacity()
-            }
-            fn execute(&mut self, s: &mut dyn std::io::Read, l: u64, y: bool) -> Result<u64> {
-                self.0.execute(s, l, y)
-            }
+            crate::delegate_store!(0: capacity, execute, reposition_for_resume, blank_at_bot, eod_at_or_before, early_warning, files_on_medium);
             fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
                 if position == self.1 {
                     return Err(TapectlError::TapeIo("read: Input/output error".to_string()));
                 }
                 self.0.read_file(position, sink)
-            }
-            fn reposition_for_resume(&mut self, n: u32) -> Result<()> {
-                self.0.reposition_for_resume(n)
-            }
-            fn blank_at_bot(&mut self) -> Result<bool> {
-                self.0.blank_at_bot()
-            }
-            fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-                self.0.eod_at_or_before(position)
-            }
-            fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-                self.0.early_warning()
-            }
-            fn files_on_medium(&mut self) -> Result<Option<u32>> {
-                self.0.files_on_medium()
             }
         }
         store.syncs.resize(store.files.len(), false);
@@ -10550,9 +10471,7 @@ mod tests {
     }
 
     impl Store for Recording {
-        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-            self.inner.capacity()
-        }
+        crate::delegate_store!(inner: capacity, read_file, reposition_for_resume, eod_at_or_before, early_warning, files_on_medium);
         fn execute(&mut self, src: &mut dyn std::io::Read, len: u64, sync: bool) -> Result<u64> {
             let result = match self.fail_on {
                 Some((call, take)) if call == self.calls.len() => {
@@ -10571,21 +10490,6 @@ mod tests {
             self.calls
                 .push(result.as_ref().map(|n| *n).map_err(|e| e.to_string()));
             result
-        }
-        fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-            self.inner.read_file(position, sink)
-        }
-        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-            self.inner.reposition_for_resume(file_index)
-        }
-        fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-            self.inner.eod_at_or_before(position)
-        }
-        fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-            self.inner.early_warning()
-        }
-        fn files_on_medium(&mut self) -> Result<Option<u32>> {
-            self.inner.files_on_medium()
         }
     }
 
@@ -10867,30 +10771,13 @@ mod tests {
     }
 
     impl Store for SignalAfter {
-        fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-            self.inner.capacity()
-        }
-        fn execute(&mut self, src: &mut dyn std::io::Read, len: u64, sync: bool) -> Result<u64> {
-            self.inner.execute(src, len, sync)
-        }
+        crate::delegate_store!(inner: capacity, execute, reposition_for_resume, early_warning, eod_at_or_before, files_on_medium);
         fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
             let r = self.inner.read_file(position, sink);
             if position == self.at {
                 crate::signal::interrupt_this_thread(true);
             }
             r
-        }
-        fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-            self.inner.reposition_for_resume(file_index)
-        }
-        fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-            self.inner.early_warning()
-        }
-        fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-            self.inner.eod_at_or_before(position)
-        }
-        fn files_on_medium(&mut self) -> Result<Option<u32>> {
-            self.inner.files_on_medium()
         }
     }
 
@@ -12405,9 +12292,7 @@ mod tests {
         }
 
         impl Store for NoDataWrites {
-            fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                self.inner.capacity()
-            }
+            crate::delegate_store!(inner: capacity, read_file, reposition_for_resume, blank_at_bot, eod_at_or_before, files_on_medium, early_warning);
             fn execute(
                 &mut self,
                 src: &mut dyn std::io::Read,
@@ -12417,27 +12302,9 @@ mod tests {
                 assert!(sync, "a resume past the warning writes only the seal");
                 self.inner.execute(src, len, sync)
             }
-            fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-                self.inner.read_file(position, sink)
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.inner.reposition_for_resume(file_index)
-            }
             fn reposition_at_most(&mut self, file_index: u32) -> Result<u32> {
                 assert!(file_index < self.planned_seal);
                 self.inner.reposition_at_most(file_index)
-            }
-            fn blank_at_bot(&mut self) -> Result<bool> {
-                self.inner.blank_at_bot()
-            }
-            fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-                self.inner.eod_at_or_before(position)
-            }
-            fn files_on_medium(&mut self) -> Result<Option<u32>> {
-                self.inner.files_on_medium()
-            }
-            fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-                self.inner.early_warning()
             }
         }
 
@@ -14374,46 +14241,9 @@ mod tests {
         struct PositionUnknown(MemStore);
 
         impl Store for PositionUnknown {
-            fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                self.0.capacity()
-            }
-            fn execute(
-                &mut self,
-                src: &mut dyn std::io::Read,
-                len: u64,
-                sync: bool,
-            ) -> Result<u64> {
-                self.0.execute(src, len, sync)
-            }
-            fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-                self.0.early_warning()
-            }
-            fn protection(&self) -> Protection {
-                self.0.protection()
-            }
+            crate::delegate_store!(0: capacity, execute, early_warning, protection, arm_read_check, read_file, reposition_for_resume, reposition_at_most, blank_at_bot, eod_at_or_before, files_on_medium);
             fn logical_position(&mut self) -> Result<Option<u64>> {
                 Ok(None)
-            }
-            fn arm_read_check(&mut self) -> Result<bool> {
-                self.0.arm_read_check()
-            }
-            fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-                self.0.read_file(position, sink)
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.0.reposition_for_resume(file_index)
-            }
-            fn reposition_at_most(&mut self, file_index: u32) -> Result<u32> {
-                self.0.reposition_at_most(file_index)
-            }
-            fn blank_at_bot(&mut self) -> Result<bool> {
-                self.0.blank_at_bot()
-            }
-            fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-                self.0.eod_at_or_before(position)
-            }
-            fn files_on_medium(&mut self) -> Result<Option<u32>> {
-                self.0.files_on_medium()
             }
         }
 
@@ -14574,29 +14404,7 @@ mod tests {
         }
 
         impl Store for ReadsNoted {
-            fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                self.inner.capacity()
-            }
-            fn execute(
-                &mut self,
-                src: &mut dyn std::io::Read,
-                len: u64,
-                sync: bool,
-            ) -> Result<u64> {
-                self.inner.execute(src, len, sync)
-            }
-            fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-                self.inner.early_warning()
-            }
-            fn protection(&self) -> Protection {
-                self.inner.protection()
-            }
-            fn logical_position(&mut self) -> Result<Option<u64>> {
-                self.inner.logical_position()
-            }
-            fn arm_read_check(&mut self) -> Result<bool> {
-                self.inner.arm_read_check()
-            }
+            crate::delegate_store!(inner: capacity, execute, early_warning, protection, logical_position, arm_read_check, reposition_for_resume, reposition_at_most, blank_at_bot, eod_at_or_before, files_on_medium);
             fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
                 self.reads.push(position);
                 let r = self.inner.read_file(position, sink);
@@ -14604,21 +14412,6 @@ mod tests {
                     crate::signal::interrupt_this_thread(true);
                 }
                 r
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.inner.reposition_for_resume(file_index)
-            }
-            fn reposition_at_most(&mut self, file_index: u32) -> Result<u32> {
-                self.inner.reposition_at_most(file_index)
-            }
-            fn blank_at_bot(&mut self) -> Result<bool> {
-                self.inner.blank_at_bot()
-            }
-            fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-                self.inner.eod_at_or_before(position)
-            }
-            fn files_on_medium(&mut self) -> Result<Option<u32>> {
-                self.inner.files_on_medium()
             }
         }
 
@@ -14801,50 +14594,13 @@ mod tests {
         const POSITION_ASKED: &str = "the test double: the drive's position was asked";
 
         impl Store for PositionPanics {
-            fn capacity(&mut self) -> Result<crate::store::CapacityReport> {
-                self.inner.capacity()
-            }
-            fn execute(
-                &mut self,
-                src: &mut dyn std::io::Read,
-                len: u64,
-                sync: bool,
-            ) -> Result<u64> {
-                self.inner.execute(src, len, sync)
-            }
-            fn early_warning(&self) -> Option<crate::store::EarlyWarning> {
-                self.inner.early_warning()
-            }
-            fn protection(&self) -> Protection {
-                self.inner.protection()
-            }
+            crate::delegate_store!(inner: capacity, execute, early_warning, protection, arm_read_check, read_file, reposition_for_resume, reposition_at_most, blank_at_bot, eod_at_or_before, files_on_medium);
             fn logical_position(&mut self) -> Result<Option<u64>> {
                 if self.answers == 0 {
                     panic!("{POSITION_ASKED}");
                 }
                 self.answers -= 1;
                 self.inner.logical_position()
-            }
-            fn arm_read_check(&mut self) -> Result<bool> {
-                self.inner.arm_read_check()
-            }
-            fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
-                self.inner.read_file(position, sink)
-            }
-            fn reposition_for_resume(&mut self, file_index: u32) -> Result<()> {
-                self.inner.reposition_for_resume(file_index)
-            }
-            fn reposition_at_most(&mut self, file_index: u32) -> Result<u32> {
-                self.inner.reposition_at_most(file_index)
-            }
-            fn blank_at_bot(&mut self) -> Result<bool> {
-                self.inner.blank_at_bot()
-            }
-            fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
-                self.inner.eod_at_or_before(position)
-            }
-            fn files_on_medium(&mut self) -> Result<Option<u32>> {
-                self.inner.files_on_medium()
             }
         }
 

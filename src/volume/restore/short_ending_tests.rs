@@ -443,17 +443,7 @@ struct Gone<'a> {
 }
 
 impl crate::store::Store for Gone<'_> {
-    fn capacity(&mut self) -> crate::error::Result<crate::store::CapacityReport> {
-        self.inner.capacity()
-    }
-    fn execute(
-        &mut self,
-        src: &mut dyn std::io::Read,
-        len: u64,
-        sync: bool,
-    ) -> crate::error::Result<u64> {
-        self.inner.execute(src, len, sync)
-    }
+    crate::delegate_store!(inner: capacity, execute, reposition_for_resume, blank_at_bot, eod_at_or_before, files_on_medium);
     fn read_file(
         &mut self,
         position: u32,
@@ -465,18 +455,6 @@ impl crate::store::Store for Gone<'_> {
             ));
         }
         self.inner.read_file(position, sink)
-    }
-    fn reposition_for_resume(&mut self, file_index: u32) -> crate::error::Result<()> {
-        self.inner.reposition_for_resume(file_index)
-    }
-    fn blank_at_bot(&mut self) -> crate::error::Result<bool> {
-        self.inner.blank_at_bot()
-    }
-    fn eod_at_or_before(&mut self, position: u32) -> crate::error::Result<bool> {
-        self.inner.eod_at_or_before(position)
-    }
-    fn files_on_medium(&mut self) -> crate::error::Result<Option<u32>> {
-        self.inner.files_on_medium()
     }
 }
 
