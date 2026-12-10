@@ -42,7 +42,11 @@
 //! item 216). A dry run and a tape with nothing to erase return them in the
 //! report instead, for the caller to print with its verdict.
 //!    No erase runs without a chip serial read in step 1: nothing else
-//!    proves afterwards which cartridge was erased, or records it.
+//!    proves afterwards which cartridge was erased, or records it. Nor
+//!    without its contact row, with the one volume File 0's uuid resolved
+//!    named on it, and the chip's re-read in step 4 journalled: they are
+//!    how `volume unretire` and `cartridge unretire` know of an erase that
+//!    was never recorded (ADR-0012 item 341, RX-5).
 //! 4. **Erase.** The drive is reopened read-write; File 0 is read again and
 //!    must be what step 1 read, and the chip read again must report step 1's
 //!    serial (the same tape is still loaded — File 0 alone cannot tell two
