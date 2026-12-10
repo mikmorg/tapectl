@@ -239,8 +239,10 @@ too), and stores it nowhere, not in the catalog and not in any file. Copy it ont
 paper before you go on, check the copy character by character, and keep the paper in
 two places, as [Keys and recovery](keys-and-recovery.md#the-escrow-recipient) says.
 If the box scrolled away before you copied it, nothing can show it again. No tape
-has been written yet, so start over: remove the new home (`~/.tapectl`) and run
-`tapectl setup` again.
+has been written yet, so start over: remove the new home (`~/.tapectl`), delete the
+`.tapectl-unit.toml` file setup's sync wrote in each unit folder of your collection
+(each names the old home's tenant, and `collection sync` refuses a unit whose file names
+a tenant the new home does not have), and run `tapectl setup` again.
 
 Then write the Heir Kit, the papers that let someone else find and read your tapes,
 and keep it with the secret. It carries age v1.3.2, which the tapes need: the kit
