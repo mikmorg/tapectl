@@ -4927,3 +4927,31 @@ The whole-project review of 2.3.0 (`docs/audits/2026-12-09-whole-project-review-
      - **RX-7:** the simplifications I-1 to I-3 (dead catalog structs and functions, one shared
        test helper for the CLI suites, closing SIMPLIFY-3) go into 2.4.0; I-4 and I-5 after the
        drill.
+
+## Amendment, 2026-12-10: 2.4.0's chain, the merge and the tag
+
+342. **2.4.0's chain is green apart from one perf leg, which the host failed and a re-run
+     passed. 2.4.0 is merged and tagged under item 341.** (2026-12-10.)
+     - **The chain.** It ran whole on `17906890` (`docs/runs/2026-12-10-2.4.0-chain-17906890.md`).
+       Every leg is green: the full test (5,299 passed), the Ubuntu 26.04 container as uid 1000
+       with the real age v1.3.2, the gate's 85 legs with no re-run, and the upgrade from
+       `v2.3.0`. The one exception is `perf_a_100k_file_unit_scales_linearly`, whose
+       100,000-file `stage_create` stalled on the host's disk: 45.6 s, against 13.2 s for 2.3.0.
+       Run alone twice on the same build it passed, in 10.9 s and 10.7 s. No 2.4.0 change is on
+       that path, and no test was changed.
+     - **RX-3's proof.** `tests/heir_small_fs.rs` is the test on a real small filesystem. It
+       ran on an 8 MiB tmpfs in the u26 container as uid 1000, and on this host's GNU
+       coreutils. Its first run on the host found three more places where a full disk read as
+       damage: before tar, the envelope unpack, and the slice decrypt. The fix,
+       `full_at_exit` plus checks of the status files, moved `RESTORE_SH_SHA256` a second
+       time, in a commit of its own. That is within RX-3's authorization.
+     - **The pins** that moved are the ones item 341 names: `FILE_1_LTO8`, `FILE_1_LTO6` and
+       `RESTORE_SH_SHA256` (twice), each in a commit of its own. RECOVERY.md, File 0, the seal,
+       MANIFEST, the front index and the tables are byte-identical to 2.3.0's.
+     - **Not changed: File 1's "run it as `./tapectl-X.Y.Z`".** HEIR-11 was the cover sheet
+       sending the heir outside the kit while still saying `./`. File 1 has the heir copy the
+       program to a Linux disk and `chmod +x` it first, so `./` is right there and no pin moves.
+     - **The merge and the tag** are item 341's (RX-1, "2.4.0 first"). `r240` lands on
+       `master` by pull request and is tagged `v2.4.0`. That pull request carries PR #634's
+       commits, the review and item 341, so #634 closes unmerged.
+     - **home2's fresh start** is the operator's, with `v2.4.0` (`docs/handoff.md`).
