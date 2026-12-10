@@ -144,6 +144,8 @@ DEST_FULL=""     # the destination tar said is full, once it has (HEIR-3)
 DEST_FULL_TEXT="" # tar's words for it
 NOT_MADE_N=0     # of them, the unit's being restored
 NOT_MADE_TOTAL=0 # folders, links and special files read whole and not in the destination (HEIR-10)
+FULL_SAID=0      # 1 once a full (or unwritable) work directory or destination has been named
+VERDICT_SAID=0   # 1 once the run said its RESTORE ... verdict
 WORK_ON_DEST=0   # 1 when the work directory is on the destination's disk (always, without --work): a full work directory is a full destination (HEIR-9)
 NOT_BEGUN=""     # the units of a restore of several not begun after DEST_FULL
 DRIVE_HOLDS=""   # the slice the last "done" probe found the cartridge in the drive does hold
@@ -173,7 +175,37 @@ die() {
 }
 warn() { echo "WARNING: $*" >&2; }
 note() { echo "NOTE: $*" >&2; }
-say() { printf '%s\n' "$*"; }
+say() {
+  case $* in "RESTORE "*) VERDICT_SAID=1 ;; esac
+  printf '%s\n' "$*"
+}
+
+# A run that ends with a status other than 0 having said no verdict and named
+# no full disk ended where a write failed: under set -e, a write into the work
+# directory (tr, awk, a redirection) that a disk with no room refused ends the
+# script with only the tool's words ("tr: write error: No space left on
+# device"). Before the work directory is removed, its disk is measured: with
+# less than 256 KiB free it is named as full, the destination when the work
+# directory is on the destination's disk (HEIR-9), never anything on the tape.
+# A signal's end (129, 130, 143) is not judged.
+full_at_exit() { # <exit status>
+  local rc=$1 free dir
+  [ "$rc" != 0 ] && [ "$FULL_SAID" = 0 ] && [ "$VERDICT_SAID" = 0 ] || return 0
+  case $rc in 129 | 130 | 143) return 0 ;; esac
+  [ -n "$WORK" ] && [ -d "$WORK" ] || return 0
+  if work_on_dest; then dir=$TO; else dir=$WORK; fi
+  free=$(free_kb "$dir")
+  is_uint "$free" && [ "$free" -lt 256 ] || return 0
+  echo "FATAL: the run ended at a write that failed (status $rc), and $dir has $free KiB free." >&2
+  if work_on_dest; then
+    echo "       The work directory $WORK is on the destination's disk: the destination $(safe_str "$TO") is full." >&2
+    echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, and run the same command again;" >&2
+    echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+  else
+    echo "       The work directory $WORK is full. Nothing on the tape is wrong. Free space there, or give --work DIR" >&2
+    echo "       on a larger disk, and run the same command again." >&2
+  fi
+}
 
 cleanup() {
   local rc=$?
@@ -183,6 +215,7 @@ cleanup() {
   # Ctrl-C too. What runs already (a read ahead, tar) keeps its own.
   trap '' INT HUP TERM
   trap - EXIT
+  full_at_exit "$rc" || true
   # Order: a read ahead is stopped, tar's input is closed and tar ends, a
   # member it had begun is removed (the member being fed when a signal came),
   # then the work directory.
@@ -457,6 +490,7 @@ fi
 
 die_io() { # <what failed> <text the tool printed> <directory written to>
   local what=$1 text=${2:-} dir=${3:-$WORK}
+  FULL_SAID=1
   echo "FATAL: $what: $(printf '%s' "$text" | head -n 1)" >&2
   echo "       The work directory $dir cannot take it: it is full, or not writable." >&2
   if work_on_dest; then
@@ -477,6 +511,7 @@ die_io() { # <what failed> <text the tool printed> <directory written to>
 # The same, for the destination: the restored files and the damaged-file list
 # are written there, never in the work directory (HEIR-3).
 die_dest_io() { # <what failed> <text the tool printed> <destination>
+  FULL_SAID=1
   echo "FATAL: $1: $(printf '%s' "${2:-}" | head -n 1)" >&2
   echo "       The destination $(safe_str "$3") cannot take it: it is full, or not writable." >&2
   echo "       Nothing on the tape is wrong. Free space there (or make it writable) and run the same command again;" >&2
@@ -556,6 +591,15 @@ work_on_dest() {
 
 disk_id() { # <directory>: df's file system and mount point, or nothing
   { df -Pk -- "$1" 2>/dev/null | awk 'NR == 2 { $2 = $3 = $4 = $5 = ""; print }'; } || true
+}
+
+# Has the work directory's disk no room left (under 256 KiB)? A status or
+# a word a tool wrote there may then be lost, so what they would have said
+# is no verdict on the tape (HEIR-9).
+work_full() {
+  local f
+  f=$(free_kb "$WORK")
+  is_uint "$f" && [ "$f" -lt 256 ]
 }
 
 free_kb() { # <directory>: free KiB, or nothing when df cannot say
@@ -1744,9 +1788,14 @@ try_envelope_at() { # <position of this copy> <primary position> <true bytes> <h
     }
   } || true
   rm -f "$WORK/envelope.enc"
-  arc=$(cat "$WORK/age.rc" 2>/dev/null || echo 1)
-  trc=$(cat "$WORK/tar.rc" 2>/dev/null || echo 1)
+  arc=$(cat "$WORK/age.rc" 2>/dev/null || true)
+  trc=$(cat "$WORK/tar.rc" 2>/dev/null || true)
   text="$(cat "$WORK/age.err" "$WORK/tar.err" 2>/dev/null || true)"
+  # The file passed its hash: a status the work directory did not keep, or a
+  # failure on a work directory with no room, is the work directory's.
+  if [ -z "$arc" ] || [ -z "$trc" ]; then
+    die_io "unpacking the envelope at file $pos into the work directory failed" "the work directory did not keep the status of age or tar${text:+: $text}" "$WORK"
+  fi
   if [ "$arc" != 0 ] && key_file_fault "$(cat "$WORK/age.err" 2>/dev/null || true)"; then
     rm -rf "$dir"
     die "$REPLY"
@@ -1756,8 +1805,8 @@ try_envelope_at() { # <position of this copy> <primary position> <true bytes> <h
     return 2
   fi
   if [ "$arc" = 0 ] && [ "$trc" = 0 ] && [ -f "$dir/MANIFEST.toml" ]; then return 0; fi
-  if is_full_text "$text"; then
-    die_io "unpacking the envelope at file $pos into the work directory failed" "$text" "$WORK"
+  if is_full_text "$text" || work_full; then
+    die_io "unpacking the envelope at file $pos into the work directory failed" "${text:-the work directory has no room left}" "$WORK"
   fi
   warn "a key matched the envelope at file $pos, but the envelope is DAMAGED: $(printf '%s' "$text" | head -n 2 | tr '\n' ' ')"
   rm -rf "$dir"
@@ -2632,7 +2681,10 @@ prepare_slice() { # <slice number>
     } 2>&1) || true
   fi
   rm -f "$WORK/slice.enc"
-  arc=$(cat "$WORK/age.rc" 2>/dev/null || echo 1)
+  arc=$(cat "$WORK/age.rc" 2>/dev/null || true)
+  if [ -z "$arc" ]; then
+    die_io "writing slice $k into the work directory failed" "the work directory did not keep the status of age" "$WORK"
+  fi
   text="$(cat "$WORK/age.err" "$WORK/decomp.err" 2>/dev/null || true)"
   [ -z "$msg" ] || text="${text:+$text
 }$msg"
@@ -2641,6 +2693,7 @@ prepare_slice() { # <slice number>
     feeder_fatal "$REPLY"
   fi
   if is_full_text "$text"; then
+    FULL_SAID=1
     if work_on_dest; then
       feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. It is on the destination's disk: the destination $(safe_str "$TO") is full, or not writable. Nothing on the tape is wrong: free space there, or give --work DIR on another disk, and run the same command again; if that run says the directory holds no damaged-file list of this unit, give --overwrite as well."
     fi
@@ -2653,6 +2706,9 @@ prepare_slice() { # <slice number>
   # for an age the system killed lands in msg too).
   if [ -n "$msg" ] && [ "$arc" = 0 ]; then
     die_io "writing slice $k into the work directory failed" "$msg" "$WORK"
+  fi
+  if [ "$arc" != 0 ] && ! not_a_recipient "$text" && work_full; then
+    die_io "writing slice $k into the work directory failed" "${text:-the work directory has no room left}" "$WORK"
   fi
   if [ "$arc" != 0 ]; then
     if not_a_recipient "$text"; then
@@ -4381,6 +4437,7 @@ do_restore() {
 # the units not begun after it.
 say_dest_full() {
   local unit units="" n listed=0
+  FULL_SAID=1
   # A continuation goes by the list, and only a run with the file check
   # writes every file it did not restore on it: under --no-file-check, or
   # with no list, the unit is restored again over what is there.

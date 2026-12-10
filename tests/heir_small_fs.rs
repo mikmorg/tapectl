@@ -68,6 +68,14 @@ fn a_small_real_file_system_that_fills_is_named_as_the_full_destination() {
         .into_owned();
     let base = small.join(format!("heir-small-fs-{}", std::process::id()));
     fs::create_dir_all(&base).unwrap();
+    // The small file system is left as it was found, a failed run included.
+    struct Gone(std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _gone = Gone(base.clone());
     let filler = base.join("filler");
     let mut filled = Vec::new();
     let mut whole = 0;
@@ -123,7 +131,6 @@ fn a_small_real_file_system_that_fills_is_named_as_the_full_destination() {
         let _ = fs::remove_dir_all(&dest);
         target += 16;
     }
-    let _ = fs::remove_dir_all(&base);
     eprintln!("the runs that filled:\n{}", filled.join("\n"));
     assert!(
         !filled.is_empty(),
