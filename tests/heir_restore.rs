@@ -2508,6 +2508,72 @@ fn a_full_work_directory_inside_the_destination_names_the_destination() {
     assert!(!o.all().contains("another copy"), "{}", o.all());
 }
 
+/// HEIR-9 on a real 8 MiB tmpfs: a write into the work directory that the full
+/// disk refused before tar ever ran (here `tr` making File 0's text) ended the
+/// script under `set -e` with only the tool's words. Every such end is judged
+/// at exit: the disk with no room is named, the destination when the work
+/// directory is on it, the work directory when `--work` is elsewhere; nothing
+/// on the tape is called wrong. The stand-in `df` says 0 KiB free once the
+/// stand-in `tr` has failed.
+#[test]
+fn a_write_the_full_disk_refused_before_tar_names_the_full_disk() {
+    let t = two();
+    let real_tr = heir::host_tool("tr").unwrap();
+    let real_df = heir::host_tool("df").unwrap();
+    for work_elsewhere in [false, true] {
+        let h = Heir::of(t);
+        h.put_tool(
+            "tr",
+            &format!(
+                "#!/bin/bash\ncase \"$1 $2\" in\n  '-d \\0')\n    cat >/dev/null\n    : >\"$FAKE_TAPE/full\"\n    \
+                 echo 'tr: write error: No space left on device' >&2\n    exit 1 ;;\nesac\nexec {} \"$@\"\n",
+                real_tr.display()
+            ),
+        );
+        h.put_tool(
+            "df",
+            &format!(
+                "#!/bin/bash\nif [ -e \"$FAKE_TAPE/full\" ]; then {real} \"$@\" | awk 'NR == 2 {{ $4 = 0 }} {{ print }}'; exit 0; fi\nexec {real} \"$@\"\n",
+                real = real_df.display()
+            ),
+        );
+        let dest = h.dest("out");
+        let work = h.dest("work");
+        let ka = key(&h, Who::TenantA);
+        let mut args = vec!["--restore", "--key", &ka, "--to", dest.to_str().unwrap()];
+        if work_elsewhere {
+            args.extend(["--work", work.to_str().unwrap()]);
+        }
+        let o = h.run(&args);
+        let what = format!("--work elsewhere: {work_elsewhere}");
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        assert!(o.stderr.contains("tr: write error"), "{what}: {}", o.all());
+        assert!(
+            o.stderr.contains("Nothing on the tape is wrong"),
+            "{what}: {}",
+            o.all()
+        );
+        if work_elsewhere {
+            assert!(
+                o.stderr.contains("The work directory "),
+                "{what}: {}",
+                o.all()
+            );
+            assert!(o.stderr.contains(" is full."), "{what}: {}", o.all());
+        } else {
+            assert!(
+                o.stderr
+                    .contains(&format!("the destination {} is full", dest.display())),
+                "{what}: {}",
+                o.all()
+            );
+        }
+        for never in ["another copy", "DAMAGED"] {
+            assert!(!o.all().contains(never), "{what}: {never:?}\n{}", o.all());
+        }
+    }
+}
+
 // ---- a destination that holds no link (HEIR-10, ADR-0012 item 341) ----
 
 /// A `stat` that says the file system of every path is of kind `hex` (what
