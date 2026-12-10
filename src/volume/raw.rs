@@ -1078,4 +1078,155 @@ pub(crate) mod tests {
             assert!(err.contains("Input/output error"), "{err}");
         }
     }
+
+    /// RAW-1 (ADR-0012 item 341): a damaged File 0 or front index stopped
+    /// `restore raw-volume` before it dumped anything, where restore, verify,
+    /// `read-slices` and RESTORE.sh all read on. The dump goes on now, and
+    /// says what it could not read.
+    mod damaged {
+        use super::*;
+
+        /// A store whose reads of the files in `fail` fail as a drive's read
+        /// error does, and which records every position read.
+        struct Failing {
+            inner: MemStore,
+            fail: Vec<u32>,
+            reads: Vec<u32>,
+        }
+
+        impl Store for Failing {
+            crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
+            fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
+                self.reads.push(position);
+                if self.fail.contains(&position) {
+                    return Err(TapectlError::TapeIo(
+                        "read: Input/output error (os error 5)".to_string(),
+                    ));
+                }
+                self.inner.read_file(position, sink)
+            }
+        }
+
+        const DAMAGED_FILE_0: &[u8] = b"[volume]\nlabel = \n!! damaged !!\n";
+        const DAMAGED_FRONT_INDEX: &[u8] = b"!! not a front index !!\n";
+
+        fn names(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        #[test]
+        fn a_damaged_file_0_dumps_by_the_front_index_and_says_so() {
+            let data = b"the slice of a tape whose File 0 is damaged".to_vec();
+            let mut store = build_synthetic_tape("RAWDMG", &data);
+            store.files[0] = DAMAGED_FILE_0.to_vec();
+            let tmp = TempDir::new().unwrap();
+            let report = restore_raw(&mut store, tmp.path(), Some("RAWDMG"))
+                .unwrap_or_else(|e| panic!("a damaged File 0 stopped the dump: {e}"));
+            assert_eq!(report.files_dumped, 6, "{:?}", report.files);
+            assert!(report.all_verified(), "{:?}", report.files);
+            assert_eq!(
+                fs::read(tmp.path().join("0004_data_slice.bin")).unwrap(),
+                data
+            );
+            assert_eq!(report.label, "RAWDMG", "the front index names it");
+            let text = ending_lines(&report).join("\n");
+            assert!(text.contains("File 0 (the ID thunk) is damaged"), "{text}");
+
+            // The wrong-tape guard still holds, by the front index's label.
+            let mut store = build_synthetic_tape("RAWDMG", &data);
+            store.files[0] = DAMAGED_FILE_0.to_vec();
+            let tmp = TempDir::new().unwrap();
+            let err = restore_raw(&mut store, tmp.path(), Some("OTHER"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("wrong tape"), "{err}");
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+            // A File 0 that does not read at all: every other file dumps.
+            let mut store = Failing {
+                inner: build_synthetic_tape("RAWDMG", &data),
+                fail: vec![0],
+                reads: Vec::new(),
+            };
+            let tmp = TempDir::new().unwrap();
+            let report = restore_raw(&mut store, tmp.path(), None)
+                .unwrap_or_else(|e| panic!("an unreadable File 0 stopped the dump: {e}"));
+            assert_eq!(
+                names(tmp.path()),
+                [
+                    "0001_system_guide.bin",
+                    "0002_restore_sh.bin",
+                    "0003_front_index.bin",
+                    "0004_data_slice.bin",
+                    "0005_seal_marker.bin",
+                ]
+            );
+            assert!(report.all_verified(), "{:?}", report.files);
+            let text = ending_lines(&report).join("\n");
+            assert!(text.contains("File 0 (the ID thunk) did not read"), "{text}");
+        }
+
+        #[test]
+        fn a_damaged_front_index_dumps_by_the_seals_copy_and_says_so() {
+            let data = b"the slice of a tape whose front index is damaged".to_vec();
+            let mut store = build_synthetic_tape("RAWFI", &data);
+            store.files[3] = DAMAGED_FRONT_INDEX.to_vec();
+            let tmp = TempDir::new().unwrap();
+            let report = restore_raw(&mut store, tmp.path(), Some("RAWFI"))
+                .unwrap_or_else(|e| panic!("a damaged front index stopped the dump: {e}"));
+            assert_eq!(report.files_dumped, 6, "{:?}", report.files);
+            assert!(report.all_verified(), "{:?}", report.files);
+            assert_eq!(
+                fs::read(tmp.path().join("0004_data_slice.bin")).unwrap(),
+                data
+            );
+            let text = ending_lines(&report).join("\n");
+            assert!(text.contains("the front index (file 3)"), "{text}");
+            assert!(
+                text.contains("the seal marker's own copy of the front index"),
+                "{text}"
+            );
+
+            // `--only restore_sh` needs neither File 3 nor the seal: RESTORE.sh
+            // is file 2 by format. The seal is made unreadable to show it is
+            // never read.
+            let mut damaged = build_synthetic_tape("RAWFI", &data);
+            damaged.files[3] = DAMAGED_FRONT_INDEX.to_vec();
+            let mut store = Failing {
+                inner: damaged,
+                fail: vec![5],
+                reads: Vec::new(),
+            };
+            let tmp = TempDir::new().unwrap();
+            let script = RawSelection {
+                positions: Vec::new(),
+                types: vec!["restore_sh".into()],
+            };
+            let report = restore_raw_selected(&mut store, tmp.path(), None, &script)
+                .unwrap_or_else(|e| panic!("--only restore_sh needed File 3: {e}"));
+            assert_eq!(names(tmp.path()), ["0002_restore_sh.bin"]);
+            assert!(fs::read(tmp.path().join("0002_restore_sh.bin"))
+                .unwrap()
+                .starts_with(b"restore-sh"));
+            assert!(!store.reads.contains(&5), "{:?}", store.reads);
+            assert_eq!(report.files_dumped, 1);
+
+            // File 0 and the front index both damaged: a whole dump has no
+            // list of the files to go by, and says what still dumps.
+            let mut store = build_synthetic_tape("RAWFI", &data);
+            store.files[0] = DAMAGED_FILE_0.to_vec();
+            store.files[3] = DAMAGED_FRONT_INDEX.to_vec();
+            let tmp = TempDir::new().unwrap();
+            let err = restore_raw(&mut store, tmp.path(), None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("--only restore_sh"), "{err}");
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        }
+    }
 }
