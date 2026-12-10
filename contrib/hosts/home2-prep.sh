@@ -166,7 +166,9 @@ if part "Create $BACKUP (tapectl, 0700)?"; then run sudo install -d -o "$SVC" -g
 
 # ------------------------------------------------------------------ 6
 hdr "6  Packages"
-PKGS=(mtx build-essential libacl1-dev libattr1-dev xz-utils acl)
+# gzip, xz-utils and zstd: the decompressors step 4's `cargo test` runs (tests/test_dependencies.rs)
+# and the heir's RESTORE.sh needs for a compressed staging; 1.x never needed zstd (ADR-0012 item 341, OPS-3).
+PKGS=(mtx build-essential libacl1-dev libattr1-dev gzip xz-utils zstd acl)
 MISSING=(); for p in "${PKGS[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep "ok installed" >/dev/null || MISSING+=("$p"); done
 if [ "${#MISSING[@]}" = 0 ]; then ok "all present"
 elif part "apt-get install ${MISSING[*]}?"; then run sudo apt-get install -y "${MISSING[@]}"; fi
@@ -248,7 +250,8 @@ EOF
 
 hdr "Next"
 cat <<EOF
-   cd ~/devel/git/tapectl && git pull
+   cd ~/devel/git/tapectl && git fetch --tags && git checkout v2.4.0
+   git describe --tags        # must read v2.4.0 (a tag checkout is detached: never git pull on it)
    tmux new -s tapectl        # staging, writing and verifying run for days
    scripts/first-run.sh --profile contrib/hosts/home2.profile --to 6
    ... read what steps 1-6 found, then, with paper ready for the escrow secret:

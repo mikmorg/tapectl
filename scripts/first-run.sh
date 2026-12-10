@@ -1560,18 +1560,18 @@ ok "rustc $(rustc --version | awk '{print $2}'), cargo $(cargo --version | awk '
 hdr 2 "Runtime tools"
 skip_if || {
 explain <<'EOF'
-tapectl runs GNU tar for every archive it stages, and holds it to a floor: GNU tar 1.35 built with ACL support (ADR-0012 item 274; below 1.35 `--numeric-owner` does not reach an ACL entry, so a name would be written into the stream, and a 1.35 built without ACL support writes no ACL at all). This step checks the tar it would use and never installs one: Debian 13 and Ubuntu 24.04 and later ship one, and on an older host contrib/hosts/<host>-prep.sh builds it (docs/install.md, "The writer's tar"). It also uses `mt` and the sg3-utils for drive control, health pages, the cartridge's MAM and, from 1.7.2, the drive's Logical Block Protection page (`sg_modes`, `sg_wr_mode`). `age` 1.3.0 or newer is not used by the binary itself — it uses the age crate — but the on-tape RESTORE.sh, the heir path, needs it to read post-quantum keys, and so does the rehearsal in step 12. `setfacl` (package acl) grants the service user read on your data in step 11. `lsscsi` and `python3` are for step 6 and the lifecycle suite.
+tapectl runs GNU tar for every archive it stages, and holds it to a floor: GNU tar 1.35 built with ACL support (ADR-0012 item 274; below 1.35 `--numeric-owner` does not reach an ACL entry, so a name would be written into the stream, and a 1.35 built without ACL support writes no ACL at all). This step checks the tar it would use and never installs one: Debian 13 and Ubuntu 24.04 and later ship one, and on an older host contrib/hosts/<host>-prep.sh builds it (docs/install.md, "The writer's tar"). It also uses `mt` and the sg3-utils for drive control, health pages, the cartridge's MAM and, from 1.7.2, the drive's Logical Block Protection page (`sg_modes`, `sg_wr_mode`). `age` 1.3.0 or newer is not used by the binary itself — it uses the age crate — but the on-tape RESTORE.sh, the heir path, needs it to read post-quantum keys, and so does the rehearsal in step 12. `setfacl` (package acl) grants the service user read on your data in step 11, and `getfacl` with it, `gzip`, `xz` and `zstd` are what step 4's `cargo test` runs to check the stream's ACLs and read compressed slices back (tests/test_dependencies.rs; the binary compresses in-process, and an heir's RESTORE.sh needs the decompressor of a compressed staging). `lsscsi` and `python3` are for step 6 and the lifecycle suite.
 EOF
 MISSING=()
-for t in mt sg_read_attr sg_logs sg_modes sg_wr_mode setfacl python3 lsscsi; do command -v "$t" >/dev/null 2>&1 || MISSING+=("$t"); done
+for t in mt sg_read_attr sg_logs sg_modes sg_wr_mode setfacl getfacl gzip xz zstd python3 lsscsi; do command -v "$t" >/dev/null 2>&1 || MISSING+=("$t"); done
 if [ -n "$TAR_BIN" ]; then [ -x "$TAR_BIN" ] || die "--tar $TAR_BIN is not executable (on home2, contrib/hosts/home2-prep.sh builds it)"
 else command -v tar >/dev/null 2>&1 || MISSING+=(tar); fi
 if [ "${#MISSING[@]}" -gt 0 ]; then
   note "missing: ${MISSING[*]}"
   explain <<'EOF'
-Debian/Ubuntu package names: tar, mt-st, sg3-utils, acl, python3, lsscsi.
+Debian/Ubuntu package names: tar, mt-st, sg3-utils, acl, gzip, xz-utils, zstd, python3, lsscsi.
 EOF
-  if confirm "Run: sudo apt install tar mt-st sg3-utils acl python3 lsscsi ?"; then run sudo apt install -y tar mt-st sg3-utils acl python3 lsscsi; else die "install the missing tools and re-run with --from 2"; fi
+  if confirm "Run: sudo apt install tar mt-st sg3-utils acl gzip xz-utils zstd python3 lsscsi ?"; then run sudo apt install -y tar mt-st sg3-utils acl gzip xz-utils zstd python3 lsscsi; else die "install the missing tools and re-run with --from 2"; fi
 fi
 # The heir's age (ADR-0012 item 336): every key tapectl 2.2.0 makes is
 # post-quantum (mlkem768x25519), which age reads from 1.3.0 on; 1.2.1, what
