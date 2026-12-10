@@ -733,6 +733,7 @@ pub fn count_judged_units_for_tenant(conn: &Connection, tenant_id: i64) -> Resul
 }
 
 /// Check if any unit in the database has a path that is a parent or child of the given path.
+#[cfg(test)]
 pub fn check_nesting_conflict(conn: &Connection, path: &str) -> Result<Option<String>> {
     check_nesting_conflict_excluding(conn, path, None)
 }

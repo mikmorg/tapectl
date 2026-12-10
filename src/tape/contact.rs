@@ -91,7 +91,7 @@ use tracing::warn;
 
 use crate::config::{Config, LtoBackendConfig};
 use crate::db::busy::{self, BusyPolicy};
-use crate::error::Result;
+use crate::error::{Result, TapectlError};
 use crate::tape::drive_identity::{self, DriveIdentity};
 use crate::tape::log_pages::LogSource;
 use crate::tape::mam::{MamCapture, MamInfo};
@@ -882,6 +882,45 @@ impl<'a> ContactGuard<'a> {
         ) {
             warn!(err = %e, contact_id = id, "cartridge_contacts volume update failed");
         }
+    }
+
+    /// [`record_volume`](ContactGuard::record_volume), but a failure is the
+    /// caller's to act on, not a warning: `cartridge erase` stamps the volume
+    /// it is about to erase before it writes, because `volume unretire` and
+    /// `cartridge unretire` find an erase that was never recorded by this
+    /// row (ADR-0012 item 341, RX-5). An inert guard (no row) is an error
+    /// too: there is nothing to stamp.
+    pub fn record_volume_required(&self, volume_id: i64) -> Result<()> {
+        let id = self
+            .id
+            .ok_or_else(|| TapectlError::Other("the contact row was not recorded".to_string()))?;
+        self.conn.execute(
+            "UPDATE cartridge_contacts SET volume_id = ?2 WHERE id = ?1",
+            params![id, volume_id],
+        )?;
+        Ok(())
+    }
+
+    /// [`journal_mam`](ContactGuard::journal_mam), but a failed INSERT is
+    /// returned rather than warned about, and an inert guard (no row to name)
+    /// is an error: `cartridge erase` writes nothing unless its recheck row
+    /// is recorded (ADR-0012 item 341, RX-5).
+    pub fn journal_mam_required(
+        &self,
+        trigger: Operation,
+        hook: Hook,
+        capture: &MamCapture,
+    ) -> Result<i64> {
+        let id = self
+            .id
+            .ok_or_else(|| TapectlError::Other("the contact row was not recorded".to_string()))?;
+        let row = crate::tape::mam_journal::JournalRow::from_capture(
+            Some(id),
+            trigger.as_str(),
+            hook,
+            capture,
+        );
+        Ok(crate::tape::mam_journal::insert(self.conn, &row)?)
     }
 
     /// Attach the drive this contact talked to (ADR-0013 §1), once

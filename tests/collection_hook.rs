@@ -10,35 +10,15 @@
 //! before it would be opened.
 
 use std::path::Path;
-use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
-fn run_tapectl(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .output()
-        .expect("failed to spawn tapectl binary")
-}
-
-fn ok(home: &Path, args: &[&str]) -> Output {
-    let out = run_tapectl(home, args);
-    assert!(
-        out.status.success(),
-        "`tapectl {}` failed ({:?})\nstdout={}\nstderr={}",
-        args.join(" "),
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    out
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{ok, run as run_tapectl};
 
 fn count(home: &Path, sql: &str) -> i64 {
-    let conn = tapectl::db::open(&home.join(".tapectl").join("tapectl.db")).expect("open catalog");
-    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    cli::count(&cli::db(home), sql)
 }
 
 /// A home with a two-unit collection whose `snapshot_command` is `command`

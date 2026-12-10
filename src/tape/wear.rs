@@ -371,11 +371,12 @@ fn cartridge_for_write(conn: &Connection, volume_id: i64, mam: &MamInfo) -> Resu
 /// the drive, built from the MAM reading the write just took and the
 /// journal's newest page 0x17 / 0x2E for that cartridge. Never refuses and
 /// never fails the write: a catalog error here is a log warning.
+#[cfg(test)]
 pub fn preflight_lines(conn: &Connection, volume_id: i64, mam: &MamInfo) -> Vec<String> {
     preflight_wear(conn, volume_id, mam).map_or_else(Vec::new, |w| w.lines())
 }
 
-/// The [`Wear`] behind [`preflight_lines`], or `None` when the catalog could
+/// The [`Wear`] behind `volume write`'s pre-flight block, or `None` when the catalog could
 /// not be read (a log warning).
 fn preflight_wear(conn: &Connection, volume_id: i64, mam: &MamInfo) -> Option<Wear> {
     let wear = match cartridge_for_write(conn, volume_id, mam) {
@@ -424,7 +425,7 @@ impl WearNotice {
     }
 }
 
-/// Say [`preflight_lines`]: on stderr, the operator channel the write's
+/// Say the pre-flight wear block: on stderr, the operator channel the write's
 /// other pre-flight notices use, when the hardware raised a warning; else
 /// as an INFO event, in the session log and behind `-v` (OQ12: the chip's
 /// wear figures are information, and the summary a write ends with is what

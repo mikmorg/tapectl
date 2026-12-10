@@ -122,31 +122,11 @@ fn collection_sync_dry_run_parses_through_the_real_cli() {
 // ---------------------------------------------------------------------------
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
-fn tapectl(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("TAPECTL_HOME")
-        .env_remove("TAPECTL_CONFIG")
-        .output()
-        .expect("failed to spawn tapectl binary")
-}
-
-fn shown(out: &Output) -> String {
-    format!(
-        "exit={:?}\nstdout={}\nstderr={}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
-}
-
-fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{run as tapectl, shown, stdout};
 
 /// Runs `args` and asserts the exit code.
 fn exits(home: &Path, args: &[&str], code: i32) -> Output {

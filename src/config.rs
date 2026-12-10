@@ -37,33 +37,6 @@ pub fn share_with_group(path: &Path, gid: nix::unistd::Gid) {
     }
 }
 
-/// Write `contents` to `path`, created with `mode` from the very first
-/// `open()` call — no umask-derived default in between. Mirrors
-/// `crypto::keys::save_secret_key`'s pattern. Unlike `secure_path`, a
-/// failure here IS propagated: this is for brand-new files this process is
-/// creating itself under its own home directory, where failure indicates a
-/// real problem (e.g. disk full) worth surfacing, not a foreign-owned or
-/// removable-media destination we should tolerate not being able to touch.
-pub fn write_private_file(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(path)?;
-    file.write_all(contents)?;
-    // `.mode()` on `OpenOptions` only applies when `O_CREAT` actually
-    // creates a new inode. If `path` already existed (e.g. a stage report
-    // regenerated on a re-run), `open()` reuses the existing inode and its
-    // existing permission bits survive untouched — so force the mode
-    // explicitly too, otherwise a stale, looser mode from a prior run can
-    // outlive a rewrite.
-    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    Ok(())
-}
-
 /// The tapectl home implied by a `HOME` value, or `None` when `HOME` names
 /// nothing usable — unset, or set to the empty string.
 ///
@@ -581,6 +554,7 @@ pub fn slice_bytes_on_tape(slice_size: u64) -> u64 {
 
 /// The largest `slice_size` whose slice plus the seal ([`SEAL_ALLOWANCE_BYTES`])
 /// fits in `budget` bytes of tape; `None` when not even the seal fits.
+#[cfg(test)]
 pub fn max_slice_size_within(budget: u64) -> Option<u64> {
     if budget < slice_bytes_on_tape(1) + SEAL_ALLOWANCE_BYTES {
         return None;
@@ -3099,30 +3073,6 @@ mod tests {
         // (never a Result, so nothing to unwrap) demonstrates directly.
         secure_path(&ghost, 0o700);
         assert!(!ghost.exists());
-    }
-
-    #[test]
-    fn write_private_file_creates_with_requested_mode() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("secret.txt");
-
-        write_private_file(&path, b"top secret", 0o600).unwrap();
-
-        assert_eq!(std::fs::read(&path).unwrap(), b"top secret");
-        assert_eq!(mode_of(&path), 0o600);
-    }
-
-    #[test]
-    fn write_private_file_overwrites_existing_content_and_keeps_mode() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("secret.txt");
-        std::fs::write(&path, b"stale, world-readable").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        write_private_file(&path, b"fresh", 0o600).unwrap();
-
-        assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
-        assert_eq!(mode_of(&path), 0o600);
     }
 
     /// The commented `[[backends.lto]]` example `init` writes is the first

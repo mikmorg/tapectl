@@ -693,12 +693,6 @@ pub enum TapectlError {
     EraseVerifyFailed(String),
 
     // General
-    #[error("not initialized — run `tapectl init` first")]
-    NotInitialized,
-
-    #[error("already initialized at {0}")]
-    AlreadyInitialized(String),
-
     /// A signal (SIGINT, SIGTERM or SIGHUP) asked the run to stop, and it
     /// stopped at a point it can be resumed or re-run from (issue #404).
     /// The text says where it stopped and what to run next

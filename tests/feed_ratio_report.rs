@@ -8,26 +8,14 @@
 //! Ungated: no device, no tape, no mhvtl.
 
 use std::path::Path;
-use std::process::{Command, Output};
 
 use tapectl::db::events;
 use tapectl::tape::feed_ratio::{Assessment, FeedRatio, Suppression, EVENT_ACTION, EVENT_FIELD};
 use tempfile::TempDir;
 
-fn tapectl(home: &Path, args: &[&str]) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .arg("--home")
-        .arg(home)
-        .args(args)
-        .output()
-        .expect("spawn tapectl");
-    assert!(
-        out.status.success(),
-        "tapectl {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::ok_at as tapectl;
 
 fn stdout(home: &Path, args: &[&str]) -> String {
     String::from_utf8(tapectl(home, args).stdout).expect("utf-8")

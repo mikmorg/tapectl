@@ -1,6 +1,6 @@
 //! `scripts/first-run.sh` step 13 routes `volume init`'s refusals by phrase
-//! (issues #446, #469): one phrase sends a SEALED tape to `cartridge erase`,
-//! three send the refusals `--force` can override to the overwrite offer, and
+//! (issues #446, #469): two phrases send a tape to `cartridge erase` (a SEALED
+//! volume, and a volume of another layout: ADR-0012 item 341, OPS-1), three send the refusals `--force` can override to the overwrite offer, and
 //! everything else stops with the refusal's own remedy. The phrases are
 //! operator text in `src/volume/write.rs`, so a reworded refusal would silently
 //! send a tape down the wrong branch: this test pins both ends.
@@ -62,6 +62,9 @@ fn refusal_literals(joined: &str) -> Vec<String> {
 /// (phrase, the step-13 branch it selects)
 const ROUTED: &[(&str, &str)] = &[
     ("already carries a SEALED volume", "cartridge erase"),
+    // ADR-0012 item 341 (OPS-1): a Layout 2 tape (1.9.2's) in front of a
+    // 2.x `volume init`, as on home2's fresh start (docs/handoff.md).
+    ("holds a volume of another layout", "cartridge erase"),
     ("identifies a DIFFERENT volume", "the --force offer"),
     ("File 0 is EMPTY", "the --force offer"),
     ("is not provably blank", "the --force offer"),
@@ -106,25 +109,58 @@ fn every_phrase_step_13_routes_on_is_in_a_volume_init_refusal() {
     }
 }
 
-/// The phrase that sends a tape to `cartridge erase` appears in exactly one
-/// refusal, the SEALED one; and the unreadable-File-0 refusals, which cite
-/// ADR-0003 too, are not routed there (#446).
+/// Each phrase that sends a tape to `cartridge erase` appears in exactly one
+/// refusal (the SEALED one, the other-layout one); and the unreadable-File-0
+/// refusals, which cite ADR-0003 too, are not routed there (#446).
 #[test]
-fn only_the_sealed_refusal_routes_to_cartridge_erase() {
+fn only_the_sealed_and_other_layout_refusals_route_to_cartridge_erase() {
     let refusals = refusal_literals(&joined_string_continuations(&read("src/volume/write.rs")));
+    let erase: Vec<&str> = ROUTED
+        .iter()
+        .filter(|(_, b)| *b == "cartridge erase")
+        .map(|(p, _)| *p)
+        .collect();
     assert_eq!(
-        refusals
-            .iter()
-            .filter(|r| r.contains("already carries a SEALED volume"))
-            .count(),
-        1,
-        "the cartridge-erase phrase must name one refusal only"
+        erase.len(),
+        2,
+        "the SEALED and other-layout phrases: {erase:?}"
     );
+    for phrase in &erase {
+        assert_eq!(
+            refusals.iter().filter(|r| r.contains(phrase)).count(),
+            1,
+            "the cartridge-erase phrase {phrase:?} must name one refusal only"
+        );
+    }
     let script = routing_lines(&read("scripts/first-run.sh"));
     assert!(
         !script.contains("ADR-0003"),
         "step 13 routes on \"ADR-0003\" again, which the unreadable-File-0 refusals also cite (#446)"
     );
+}
+
+/// ADR-0012 item 341 (OPS-1): the other-layout refusal takes the SAME branch
+/// as the SEALED one, the `cartridge erase` offer, not the `--force` offer nor
+/// the final `die`: both phrases sit in the one `grep` that opens that branch.
+#[test]
+fn step_13_offers_cartridge_erase_for_a_volume_of_another_layout() {
+    let script = routing_lines(&read("scripts/first-run.sh"));
+    let opener: Vec<&str> = script
+        .lines()
+        .filter(|l| l.contains("elif") && l.contains("already carries a SEALED volume"))
+        .collect();
+    assert_eq!(
+        opener.len(),
+        1,
+        "expected one `elif grep` opening step 13's cartridge-erase branch: {opener:?}"
+    );
+    for (phrase, branch) in ROUTED.iter().filter(|(_, b)| *b == "cartridge erase") {
+        assert!(
+            opener[0].contains(phrase),
+            "{phrase:?} does not open step 13's {branch} branch: {}",
+            opener[0]
+        );
+    }
 }
 
 /// The overwrite phrases must not appear in the refusals `--force` cannot

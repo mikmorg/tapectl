@@ -5,29 +5,11 @@
 //! each journal grew over the trailing 90 days, and `db backup` saying how
 //! much it copied, since the backup's time is what the growth costs.
 
-use std::path::Path;
-use std::process::{Command, Output};
-
 use tempfile::TempDir;
 
-fn run(home: &Path, args: &[&str]) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("TAPECTL_HOME")
-        .env_remove("TAPECTL_CONFIG")
-        .output()
-        .expect("failed to spawn tapectl binary");
-    assert!(
-        out.status.success(),
-        "`tapectl {}` failed\nstdout={}\nstderr={}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::ok as run;
 
 /// A home whose `health_logs` is deliberately heavy beside one tenant row.
 fn heavy_home() -> TempDir {

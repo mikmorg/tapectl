@@ -1561,7 +1561,8 @@ The first writes the public half that goes with that one key to
 escrow.pub; the second prints its sha256, 64 hexadecimal digits, which
 must equal the fingerprint in the record you have for THAT key (the cover
 sheet's FINGERPRINT is the escrow key's alone). A character miscopied is
-refused with "invalid checksum".
+refused: with "invalid character data part" for a B, I or O (letters that
+never occur there), with "invalid checksum" for any other.
 
 If the key file was itself encrypted with a passphrase (it starts with
 `age-encryption.org/v1`, or `-----BEGIN AGE ENCRYPTED FILE-----`), age
@@ -3501,7 +3502,8 @@ The first writes the public half that goes with that one key to
 escrow.pub; the second prints its sha256, 64 hexadecimal digits, which
 must equal the fingerprint in the record you have for THAT key (the cover
 sheet's FINGERPRINT is the escrow key's alone). A character miscopied is
-refused with "invalid checksum".
+refused: with "invalid character data part" for a B, I or O (letters that
+never occur there), with "invalid checksum" for any other.
 
 If the key file was itself encrypted with a passphrase (it starts with
 `age-encryption.org/v1`, or `-----BEGIN AGE ENCRYPTED FILE-----`), age
@@ -6109,7 +6111,7 @@ fn layout3_recovery_md_operator_catalog_db_section() {
 /// by its hash, not its text (it is long, and the file in the tree is the text): a change to
 /// it is a change to every tape's heir path, a CTO decision, and proved in the `tapectl-u26`
 /// container as uid 1000 and by the gate's heir legs before this moves.
-const RESTORE_SH_SHA256: &str = "0a0adfd5df8b42c89989c879a9feac95bc385a29567e9a54edafd00d0aa98a8c";
+const RESTORE_SH_SHA256: &str = "61891745f9567a86b01eda910765e5f6ca2627532a75f47b66b5d3ee88f214fa";
 
 #[test]
 fn layout3_restore_sh_sha256() {

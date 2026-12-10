@@ -2249,6 +2249,486 @@ fn a_damaged_file_list_the_destination_cannot_take_names_the_destination() {
     assert!(!o.stderr.contains("--work"), "{}", o.all());
 }
 
+// ---- a destination that fills, with the work directory on it (HEIR-9,
+// ADR-0012 item 341) ----
+
+/// A `tar` for the destination under `under` that behaves as GNU tar on a
+/// disk that has just filled, where the work directory is too (the default:
+/// inside `--to`): it reads its input, writes nothing, says `words` and ends
+/// 2. A FILE on that disk cannot take its words (they go to `/dev/full`,
+/// which refuses every write with "No space left on device"); a pipe can.
+/// `rc_lost` also leaves tar's status file in the work directory (the
+/// script's TMPDIR) made and empty, and read-only, so the status written
+/// after it is lost as a full disk loses it. Everything else is the host's
+/// tar.
+fn filling_tar(real: &Path, under: &Path, words: &str, rc_lost: bool, full: bool) -> String {
+    let full = if full {
+        "    if [ -f /proc/$$/fd/2 ]; then exec 2>/dev/full; fi\n"
+    } else {
+        ""
+    };
+    let lose = if rc_lost {
+        "  : >\"$TMPDIR/tar.rc\"; chmod 444 \"$TMPDIR/tar.rc\"\n"
+    } else {
+        ""
+    };
+    format!(
+        "#!/bin/bash\nfor a; do case \"$a\" in --version) exec {real} \"$a\" ;; esac; done\n\
+         case \"$*\" in\n  *\"-C {under}/.tapectl-work\"*) exec {real} \"$@\" ;;\n  *\"-C {under}\"*)\n    \
+         cat >/dev/null\n{full}    \
+         printf '%b\\n' {words:?} >&2 2>/dev/null\n{lose}    exit 2 ;;\nesac\n\
+         exec {real} \"$@\"\n",
+        real = real.display(),
+        under = under.display()
+    )
+}
+
+/// HEIR-9: with the work directory inside `--to` (the default), a destination
+/// that fills while tar writes is named as full. tar's words were written to a
+/// file in the work directory, on the full disk, and were lost there; the run
+/// then called the files DAMAGED and sent the heir to another copy.
+#[test]
+fn a_full_destination_is_named_when_the_work_directory_is_on_it() {
+    let t = two();
+    let h = Heir::of(t);
+    let real = heir::host_tool("tar").unwrap();
+    let dest = h.dest("out");
+    let ka = key(&h, Who::TenantA);
+    h.put_tool(
+        "tar",
+        &filling_tar(
+            &real,
+            &dest,
+            "tar: big.bin: Cannot write: No space left on device\ntar: Exiting with failure status due to previous errors",
+            false,
+            true,
+        ),
+    );
+    let args = ["--restore", "--key", &ka, "--to", dest.to_str().unwrap()];
+    let o = h.run(&args);
+    assert_full_named(&o, &dest, "work directory inside --to");
+    assert!(
+        o.stdout
+            .contains("run the same command again: it continues from the damaged-file list"),
+        "{}",
+        o.stdout
+    );
+    h.link_tool("tar", &real);
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_A, &dest);
+}
+
+/// HEIR-9: GNU tar says only "Wrote only N of 10240 bytes", with no errno,
+/// for the write the disk filled part way, and when that is the last member
+/// nothing else follows it. A short write is the destination's file system
+/// refusing bytes, never the stream (every slice is checked before tar sees
+/// it): the destination is named as full, with tar's words.
+#[test]
+fn a_short_write_by_tar_names_the_destination_as_full() {
+    let t = two();
+    let real = heir::host_tool("tar").unwrap();
+    for work_elsewhere in [false, true] {
+        let h = Heir::of(t);
+        let dest = h.dest("out");
+        let work = h.dest("work");
+        let ka = key(&h, Who::TenantA);
+        h.put_tool(
+            "tar",
+            &filling_tar(
+                &real,
+                &dest,
+                "tar: ./big.bin: Wrote only 1536 of 10240 bytes\ntar: Exiting with failure status due to previous errors",
+                false,
+                false,
+            ),
+        );
+        let mut args = vec!["--restore", "--key", &ka, "--to", dest.to_str().unwrap()];
+        if work_elsewhere {
+            args.extend(["--work", work.to_str().unwrap()]);
+        }
+        let o = h.run(&args);
+        let what = format!("--work elsewhere: {work_elsewhere}");
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        for needle in [
+            format!(
+                "RESTORE INCOMPLETE: the destination {} is full: tar: ./big.bin: Wrote only 1536 of 10240 bytes",
+                dest.display()
+            ),
+            "Nothing on the tape is wrong".to_string(),
+            "NOT RESTORED: ".to_string(),
+        ] {
+            assert!(o.stdout.contains(&needle), "{what}: {needle:?}\n{}", o.all());
+        }
+        for never in ["another copy", "DAMAGED:"] {
+            assert!(!o.all().contains(never), "{what}: {never:?}\n{}", o.all());
+        }
+    }
+}
+
+/// HEIR-9: a full disk can refuse even the two bytes of tar's status, in the
+/// work directory. On the destination's disk that is the destination full;
+/// with `--work` on another disk it is the work directory full. Neither is
+/// called damage.
+#[test]
+fn a_lost_tar_status_on_the_destinations_disk_names_the_destination_as_full() {
+    let t = two();
+    let real = heir::host_tool("tar").unwrap();
+    let h = Heir::of(t);
+    let dest = h.dest("out");
+    let ka = key(&h, Who::TenantA);
+    h.put_tool("tar", &filling_tar(&real, &dest, "", true, true));
+    let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    for needle in [
+        format!(
+            "RESTORE INCOMPLETE: the destination {} is full",
+            dest.display()
+        ),
+        "could not take even the status of tar".to_string(),
+        "Nothing on the tape is wrong".to_string(),
+    ] {
+        assert!(o.stdout.contains(&needle), "{needle:?}\n{}", o.all());
+    }
+    for never in ["another copy", "DAMAGED:", "status :"] {
+        assert!(!o.all().contains(never), "{never:?}\n{}", o.all());
+    }
+
+    // The work directory on another disk (here: under it, by --work, and
+    // judged by df: the fake's own disk is the same, so df is told apart by
+    // a stand-in that names another mount point for the work directory).
+    let h = Heir::of(t);
+    let dest = h.dest("out");
+    let work = h.dest("work");
+    let real_df = heir::host_tool("df").unwrap();
+    h.put_tool(
+        "df",
+        &format!(
+            "#!/bin/bash\ncase \"$*\" in\n  *{work}*) {real} \"$@\" | sed '2s#[^ ]*$#/elsewhere#' ;;\n  *) exec {real} \"$@\" ;;\nesac\n",
+            work = work.display(),
+            real = real_df.display()
+        ),
+    );
+    h.put_tool("tar", &filling_tar(&real, &dest, "", true, true));
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ka,
+        "--to",
+        dest.to_str().unwrap(),
+        "--work",
+        work.to_str().unwrap(),
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr
+            .contains("FATAL: could not write tar's status into the work directory")
+            && o.stderr
+                .contains("cannot take it: it is full, or not writable")
+            && o.stderr.contains("Nothing on the tape is wrong"),
+        "{}",
+        o.all()
+    );
+    for never in ["another copy", "DAMAGED:", "destination's disk"] {
+        assert!(!o.all().contains(never), "{never:?}\n{}", o.all());
+    }
+}
+
+/// HEIR-9's control: tar failing for a reason that is not space, on a disk
+/// with room, is never called a full disk: the per-file check decides, and
+/// what it fails is DAMAGED, as before.
+#[test]
+fn a_tar_that_fails_for_another_reason_on_a_disk_with_room_is_still_damage() {
+    let t = two();
+    let real = heir::host_tool("tar").unwrap();
+    let h = Heir::of(t);
+    let dest = h.dest("out");
+    let ka = key(&h, Who::TenantA);
+    h.put_tool(
+        "tar",
+        &filling_tar(
+            &real,
+            &dest,
+            "tar: ./big.bin: Cannot open: Input/output error\ntar: Exiting with failure status due to previous errors",
+            false,
+            false,
+        ),
+    );
+    let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(o.stdout.contains("DAMAGED: "), "{}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE INCOMPLETE: ")
+            && o.stdout.contains("restore them from another copy"),
+        "{}",
+        o.all()
+    );
+    assert!(
+        o.stderr
+            .contains("tar ended with status 2: tar: ./big.bin: Cannot open: Input/output error"),
+        "{}",
+        o.all()
+    );
+    for never in ["is full", "Nothing on the tape is wrong"] {
+        assert!(!o.all().contains(never), "{never:?}\n{}", o.all());
+    }
+}
+
+/// HEIR-9: a work directory inside `--to` that fills while a slice is
+/// decoded names the destination too: it is the same disk.
+#[test]
+fn a_full_work_directory_inside_the_destination_names_the_destination() {
+    let t = two();
+    let h = Heir::of(t);
+    let real_tee = heir::host_tool("tee").unwrap();
+    h.put_tool(
+        "tee",
+        &format!(
+            "#!/bin/bash\ncase \"$1\" in\n  *slice.plain) cat >/dev/null; echo \"tee: $1: No space left on device\" >&2; exit 1 ;;\nesac\nexec {} \"$@\"\n",
+            real_tee.display()
+        ),
+    );
+    let dest = h.dest("out");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dest.to_str().unwrap(),
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains(&format!(
+            "It is on the destination's disk: the destination {} is full, or not writable",
+            dest.display()
+        )) && o.stderr.contains("Nothing on the tape is wrong"),
+        "{}",
+        o.all()
+    );
+    assert!(!o.all().contains("another copy"), "{}", o.all());
+}
+
+/// HEIR-9 on a real 8 MiB tmpfs: a write into the work directory that the full
+/// disk refused before tar ever ran (here `tr` making File 0's text) ended the
+/// script under `set -e` with only the tool's words. Every such end is judged
+/// at exit: the disk with no room is named, the destination when the work
+/// directory is on it, the work directory when `--work` is elsewhere; nothing
+/// on the tape is called wrong. The stand-in `df` says 0 KiB free once the
+/// stand-in `tr` has failed.
+#[test]
+fn a_write_the_full_disk_refused_before_tar_names_the_full_disk() {
+    let t = two();
+    let real_tr = heir::host_tool("tr").unwrap();
+    let real_df = heir::host_tool("df").unwrap();
+    for work_elsewhere in [false, true] {
+        let h = Heir::of(t);
+        h.put_tool(
+            "tr",
+            &format!(
+                "#!/bin/bash\ncase \"$1 $2\" in\n  '-d \\0')\n    cat >/dev/null\n    : >\"$FAKE_TAPE/full\"\n    \
+                 echo 'tr: write error: No space left on device' >&2\n    exit 1 ;;\nesac\nexec {} \"$@\"\n",
+                real_tr.display()
+            ),
+        );
+        h.put_tool(
+            "df",
+            &format!(
+                "#!/bin/bash\nif [ -e \"$FAKE_TAPE/full\" ]; then {real} \"$@\" | awk 'NR == 2 {{ $4 = 0 }} {{ print }}'; exit 0; fi\nexec {real} \"$@\"\n",
+                real = real_df.display()
+            ),
+        );
+        let dest = h.dest("out");
+        let work = h.dest("work");
+        let ka = key(&h, Who::TenantA);
+        let mut args = vec!["--restore", "--key", &ka, "--to", dest.to_str().unwrap()];
+        if work_elsewhere {
+            args.extend(["--work", work.to_str().unwrap()]);
+        }
+        let o = h.run(&args);
+        let what = format!("--work elsewhere: {work_elsewhere}");
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        assert!(o.stderr.contains("tr: write error"), "{what}: {}", o.all());
+        assert!(
+            o.stderr.contains("Nothing on the tape is wrong"),
+            "{what}: {}",
+            o.all()
+        );
+        if work_elsewhere {
+            assert!(
+                o.stderr.contains("The work directory "),
+                "{what}: {}",
+                o.all()
+            );
+            assert!(o.stderr.contains(" is full."), "{what}: {}", o.all());
+        } else {
+            assert!(
+                o.stderr
+                    .contains(&format!("the destination {} is full", dest.display())),
+                "{what}: {}",
+                o.all()
+            );
+        }
+        for never in ["another copy", "DAMAGED"] {
+            assert!(!o.all().contains(never), "{what}: {never:?}\n{}", o.all());
+        }
+    }
+}
+
+// ---- a destination that holds no link (HEIR-10, ADR-0012 item 341) ----
+
+/// A `stat` that says the file system of every path is of kind `hex` (what
+/// `stat -f -c %t` prints: 4d44 FAT, 2011bab0 exFAT, 5346544e NTFS,
+/// 65735546 FUSE), and is the host's for everything else.
+fn fs_stat(real: &Path, hex: &str) -> String {
+    format!(
+        "#!/bin/bash\ncase \"$*\" in\n  \"-f -c %t -- \"*) echo {hex}; exit 0 ;;\nesac\nexec {real} \"$@\"\n",
+        real = real.display()
+    )
+}
+
+/// HEIR-10: a destination on FAT, exFAT or NTFS is refused before anything
+/// is read from a slice, naming why and what to use, for a whole unit and a
+/// named path alike; --any-filesystem restores there all the same. A FUSE
+/// file system that is not fuseblk (sshfs) is not refused, nor is one stat
+/// cannot name.
+#[test]
+fn a_fat_exfat_or_ntfs_destination_is_refused_unless_any_filesystem() {
+    let t = two();
+    let real = heir::host_tool("stat").unwrap();
+    for (hex, name) in [("4d44", "FAT"), ("2011bab0", "exFAT"), ("5346544e", "NTFS")] {
+        for path in [false, true] {
+            let h = Heir::of(t);
+            h.put_tool("stat", &fs_stat(&real, hex));
+            let dest = h.dest("out");
+            let ka = key(&h, Who::TenantA);
+            let mut args = vec!["--restore", "--key", &ka, "--to", dest.to_str().unwrap()];
+            if path {
+                args.extend(["--unit", UNIT_A, "--path", "a-symlink"]);
+            }
+            let what = format!("{name}, --path {path}");
+            let o = h.run(&args);
+            assert_eq!(o.code, 1, "{what}: {}", o.all());
+            for needle in [
+                format!("FATAL: --to {} is on {name}", dest.display()),
+                "symbolic link".to_string(),
+                "ext4 or xfs".to_string(),
+                "--any-filesystem".to_string(),
+            ] {
+                assert!(
+                    o.stderr.contains(&needle),
+                    "{what}: {needle:?}\n{}",
+                    o.all()
+                );
+            }
+            assert!(
+                h.dd_reads().is_empty(),
+                "{what}: read the tape: {:?}",
+                h.dd_reads()
+            );
+            assert_eq!(
+                std::fs::read_dir(&dest).unwrap().count(),
+                0,
+                "{what}: wrote into the destination"
+            );
+            args.push("--any-filesystem");
+            let o = h.run(&args);
+            assert_eq!(o.code, 0, "{what}: {}", o.all());
+            assert!(o.stdout.contains("RESTORE COMPLETE"), "{what}: {}", o.all());
+        }
+    }
+    // FUSE that is not fuseblk (the kernel's table of mounts names this disk's
+    // own kind), and a stat that cannot say: no refusal.
+    for body in [
+        fs_stat(&real, "65735546"),
+        "#!/bin/bash\necho 'stat: cannot read file system information' >&2\nexit 1\n".to_string(),
+    ] {
+        let h = Heir::of(t);
+        h.put_tool("stat", &body);
+        let dest = h.dest("out");
+        let o = h.run(&[
+            "--restore",
+            "--key",
+            &key(&h, Who::TenantA),
+            "--to",
+            dest.to_str().unwrap(),
+        ]);
+        assert_eq!(o.code, 0, "{}", o.all());
+        assert_restored(t, UNIT_A, &dest);
+    }
+}
+
+/// A `tar` that is the host's, but for the destination under `under` makes
+/// no symbolic link, and says so as GNU tar says it on FAT, ending 2.
+fn linkless_tar(real: &Path, under: &Path) -> String {
+    format!(
+        "#!/bin/bash\nfor a; do case \"$a\" in --version) exec {real} \"$a\" ;; esac; done\n\
+         case \"$*\" in\n  *\"-C {under}/.tapectl-work\"*) exec {real} \"$@\" ;;\n  *\"-C {under}\"*)\n    \
+         {real} \"$@\" || true\n    \
+         find {under} -path '*/.tapectl-work*' -prune -o -type l -exec rm -f {{}} +\n    \
+         echo 'tar: ./a-symlink: Cannot create symlink: Operation not permitted' >&2\n    \
+         echo 'tar: Exiting with failure status due to previous errors' >&2\n    exit 2 ;;\nesac\n\
+         exec {real} \"$@\"\n",
+        real = real.display(),
+        under = under.display()
+    )
+}
+
+/// HEIR-10: a symbolic link tar did not make (a file system that holds none)
+/// is named as not made, and the run is incomplete; it was dropped without a
+/// word under "RESTORE COMPLETE", in a whole unit and in a named path. It is
+/// on the damaged-file list, and the same command, where links can be made,
+/// finishes the unit.
+#[test]
+fn a_link_tar_did_not_make_is_named_never_silently_missing() {
+    let t = two();
+    let real = heir::host_tool("tar").unwrap();
+    let h = Heir::of(t);
+    let dest = h.dest("out");
+    let ka = key(&h, Who::TenantA);
+    h.put_tool("tar", &linkless_tar(&real, &dest));
+    let args = ["--restore", "--key", &ka, "--to", dest.to_str().unwrap()];
+    let o = h.run(&args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    for needle in [
+        "NOT MADE: 1 folder(s), link(s) or special file(s) were read whole from the tape",
+        "\n  a-symlink\n",
+        "RESTORE INCOMPLETE: 1 path(s) were read whole from the tape but could not be made",
+        "another copy will not help",
+    ] {
+        assert!(o.stdout.contains(needle), "{needle:?}\n{}", o.all());
+    }
+    assert!(!o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+    let list = std::fs::read_to_string(dest.join(".tapectl-damaged-files.txt")).unwrap();
+    assert!(list.lines().any(|l| l == "a-symlink"), "{list}");
+    h.link_tool("tar", &real);
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(std::fs::symlink_metadata(dest.join("a-symlink"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // The link alone, by --path.
+    let h = Heir::of(t);
+    let dest = h.dest("out");
+    let ka = key(&h, Who::TenantA);
+    h.put_tool("tar", &linkless_tar(&real, &dest));
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ka,
+        "--unit",
+        UNIT_A,
+        "--path",
+        "a-symlink",
+        "--to",
+        dest.to_str().unwrap(),
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(o.stdout.contains("NOT MADE: 1 "), "{}", o.all());
+    assert!(!o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+}
+
 // ---- an awk that fails on the file table's path guard (HEIR-8) ----
 
 /// HEIR-8: the guard that holds every path of a unit's file table inside the

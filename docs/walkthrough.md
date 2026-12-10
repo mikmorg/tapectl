@@ -98,12 +98,12 @@ tapectl init --operator alice
 
     <64 hexadecimal digits>
 
-  Check the paper copy: type it, without the spaces, on one line of a file
-  escrow.key in a folder of your own, then run (age 1.3 or later)
+  Check the paper copy without putting it in a file: run (age 1.3 or later)
 
-    age-keygen -y escrow.key | sha256sum
+    age-keygen -y | sha256sum
 
-  It must print this FINGERPRINT. Then delete escrow.key.
+  type the secret from the paper, without the spaces, press Enter, then
+  Ctrl-D. It must print this FINGERPRINT.
 
 ================================================================================
 
@@ -113,7 +113,7 @@ tapectl initialized at ~/.tapectl
   config:   ~/.tapectl/config.toml
   escrow:   age1pq1tr9fyrxtcst048g5zkhe…(the whole key)
             FINGERPRINT <64 hexadecimal digits>
-            (the SECRET was printed above — transcribe it now onto paper and check it with `age-keygen -y escrow.key | sha256sum`; ADR-0005)
+            (the SECRET was printed above — transcribe it now onto paper and check it with `age-keygen -y | sha256sum`, typing the secret without the spaces, then Enter and Ctrl-D; ADR-0005)
   tar:      tar (GNU tar) 1.35 (found at /usr/bin/tar)
 
 next steps:

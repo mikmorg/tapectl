@@ -12,23 +12,17 @@
 
 use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use nix::fcntl::{Flock, FlockArg};
 use tempfile::TempDir;
 
+#[path = "common/cli.rs"]
+mod cli;
+use cli::run;
+
 const TAPE: &str = "/nonexistent/tapectl-drive-status-test/nst7";
 const SG: &str = "/nonexistent/tapectl-drive-status-test/sg7";
-
-fn run(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("TAPECTL_HOME")
-        .output()
-        .expect("spawn tapectl")
-}
 
 fn ok(out: &Output, what: &str) {
     assert!(

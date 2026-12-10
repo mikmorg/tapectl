@@ -42,7 +42,11 @@
 //! item 216). A dry run and a tape with nothing to erase return them in the
 //! report instead, for the caller to print with its verdict.
 //!    No erase runs without a chip serial read in step 1: nothing else
-//!    proves afterwards which cartridge was erased, or records it.
+//!    proves afterwards which cartridge was erased, or records it. Nor
+//!    without its contact row, with the one volume File 0's uuid resolved
+//!    named on it, and the chip's re-read in step 4 journalled: they are
+//!    how `volume unretire` and `cartridge unretire` know of an erase that
+//!    was never recorded (ADR-0012 item 341, RX-5).
 //! 4. **Erase.** The drive is reopened read-write; File 0 is read again and
 //!    must be what step 1 read, and the chip read again must report step 1's
 //!    serial (the same tape is still loaded — File 0 alone cannot tell two
@@ -1215,6 +1219,36 @@ fn erase_in_contact(
              was written."
         )));
     };
+    // ADR-0012 item 341 (RX-5, RV3-1): `volume unretire` and `cartridge
+    // unretire` find an erase that began and was never recorded by its
+    // contact row (`destructive::volume::refuse_an_unrecorded_erase`), so no
+    // erase writes without one. The row names the cartridge by its chip
+    // serial; a cartridge the catalog holds by barcode alone (no serial) is
+    // not named by it, so the row names the volume File 0's uuid resolved as
+    // well. With no catalog cartridge for the serial, the cross-check found
+    // at most that one volume.
+    let unrecorded = |why: String| {
+        TapectlError::Other(format!(
+            "cartridge erase refused: {why}, and `volume unretire` and `cartridge unretire` \
+             would not know of an erase that stopped part-way. Check the catalog (`tapectl db \
+             fsck`) and run the command again. Nothing was written."
+        ))
+    };
+    if guard.id().is_none() {
+        return Err(unrecorded(
+            "this contact with the tape could not be recorded in the catalog \
+             (`cartridge_contacts`)"
+                .to_string(),
+        ));
+    }
+    if let [only] = checked.volumes.as_slice() {
+        guard.record_volume_required(only.id).map_err(|e| {
+            unrecorded(format!(
+                "the volume to be erased (\"{}\") could not be recorded on this contact: {e}",
+                only.label
+            ))
+        })?;
+    }
 
     // ── 3. consent: the word read from the tape, typed ──
     // File 0's label, else the chip serial — always one, the serial now read.
@@ -1248,11 +1282,18 @@ fn erase_in_contact(
     // tapes it cannot read (or two too large to read whole): both compare
     // equal. The drive is held open read-write from here to the erase.
     let at_erase = chip();
-    guard.journal_mam(
+    // The recheck row is what tells the unretires' guard that this erase
+    // reached the point where it writes (ADR-0012 item 341, RX-5): with no
+    // row, no write.
+    if let Err(e) = guard.journal_mam_required(
         Operation::CartridgeErase,
         Hook::CartridgeEraseRecheck,
         &at_erase.capture,
-    );
+    ) {
+        return Err(unrecorded(format!(
+            "the chip's re-read before the erase could not be recorded (`mam_journal`): {e}"
+        )));
+    }
     if at_erase.mam.serial.as_deref() != Some(serial) {
         return Err(TapectlError::Other(format!(
             "cartridge erase refused: the chip in {device} reported serial {serial} when the \
@@ -1778,6 +1819,18 @@ mod tests {
             "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status, serial_number)
              VALUES (?1, 'LTO-6', 2500000000000, ?2, ?3)",
             params![barcode, status, serial],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    /// A cartridge row bound by barcode alone, as `volume write` makes one
+    /// (no `serial_number`).
+    fn add_cartridge_without_serial(conn: &Connection, barcode: &str, status: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status)
+             VALUES (?1, 'LTO-6', 2500000000000, ?2)",
+            params![barcode, status],
         )
         .unwrap();
         conn.last_insert_rowid()
@@ -2544,6 +2597,112 @@ mod tests {
                 assert_eq!(status_of(&conn, "volumes", v), "sealed");
                 assert_eq!(status_of(&conn, "cartridges", c), "in_use");
             }
+        }
+    }
+
+    /// ADR-0012 item 341 (RX-5, RV3-1): a volume bound by barcode has a
+    /// cartridge row with no serial, so the chip's serial names no cartridge
+    /// and the erase's contact opens with none. An erase of it that fails
+    /// part-way still refuses both unretires: the contact names the volume
+    /// File 0's uuid resolved, and the guard finds the erase by it.
+    #[test]
+    fn both_unretires_refuse_after_a_part_way_erase_of_a_cartridge_with_no_serial() {
+        use crate::cli::operations::{
+            cartridge_retire, cartridge_unretire, volume_retire, volume_unretire,
+        };
+        for by_cartridge in [false, true] {
+            let conn = crate::db::open_memory().unwrap();
+            let c = add_cartridge_without_serial(&conn, "BC0001", "in_use");
+            let v = add_volume(&conn, "L6-0001", UUID, "sealed");
+            mount(&conn, c, v);
+            if by_cartridge {
+                cartridge_retire(
+                    &conn,
+                    &Config::default(),
+                    "BC0001",
+                    None,
+                    true,
+                    true,
+                    false,
+                    false,
+                )
+                .unwrap();
+            } else {
+                volume_retire(&conn, &Config::default(), "L6-0001", true, false, false).unwrap();
+            }
+
+            let fake = sealed_tape("L6-0001");
+            fake.state().erase_fails = true;
+            let err = run(
+                &conn,
+                &fake,
+                opts(EraseMode::Long, Some("L6-0001"), false),
+                &[Some(SERIAL)],
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("part-way"), "{err}");
+            assert!(!writes(&fake).is_empty(), "the erase reached the tape");
+
+            let unretired = if by_cartridge {
+                cartridge_unretire(&conn, "BC0001", false, false)
+            } else {
+                volume_unretire(&conn, "L6-0001", false, false)
+            };
+            let refusal = unretired.expect_err("the tape may be partly erased");
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("began after the retirement and was not recorded"),
+                "by_cartridge={by_cartridge}: {refusal}"
+            );
+            assert_eq!(status_of(&conn, "volumes", v), "retired");
+        }
+    }
+
+    /// ADR-0012 item 341 (RX-5): the guard above rests on the erase's
+    /// contact row, its volume and its recheck journal row. When any of them
+    /// cannot be written, the erase refuses before the tape is touched (exit
+    /// 2, nothing written), rather than erase on a record that is not there.
+    #[test]
+    fn an_erase_whose_contact_or_recheck_row_is_not_recorded_writes_nothing() {
+        for (what, trigger) in [
+            (
+                "contact",
+                "CREATE TEMP TRIGGER no_contact BEFORE INSERT ON cartridge_contacts
+                 BEGIN SELECT RAISE(ABORT, 'injected: contact insert fails'); END;",
+            ),
+            (
+                "contact's volume",
+                "CREATE TEMP TRIGGER no_stamp BEFORE UPDATE OF volume_id ON cartridge_contacts
+                 BEGIN SELECT RAISE(ABORT, 'injected: contact update fails'); END;",
+            ),
+            (
+                "recheck journal",
+                "CREATE TEMP TRIGGER no_recheck BEFORE INSERT ON mam_journal
+                 WHEN NEW.hook = 'cartridge_erase_recheck'
+                 BEGIN SELECT RAISE(ABORT, 'injected: journal insert fails'); END;",
+            ),
+        ] {
+            let conn = crate::db::open_memory().unwrap();
+            let c = add_cartridge_without_serial(&conn, "BC0001", "pending_erase");
+            let v = add_volume(&conn, "L6-0001", UUID, "retired");
+            mount(&conn, c, v);
+            conn.execute_batch(trigger).unwrap();
+            let fake = sealed_tape("L6-0001");
+            let err = run(
+                &conn,
+                &fake,
+                opts(EraseMode::Long, Some("L6-0001"), false),
+                &[Some(SERIAL)],
+            )
+            .expect_err(what);
+            assert!(
+                err.to_string().contains("Nothing was written"),
+                "{what}: {err}"
+            );
+            assert_eq!(exit_code(err), 2, "{what}: the tape untouched");
+            assert!(writes(&fake).is_empty(), "{what}: nothing was written");
+            assert_eq!(status_of(&conn, "volumes", v), "retired");
         }
     }
 

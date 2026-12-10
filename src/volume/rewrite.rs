@@ -251,6 +251,7 @@ pub fn holds(conn: &Connection) -> Result<HashMap<i64, Hold>> {
 }
 
 /// The hold on one stage set, if any.
+#[cfg(test)]
 pub fn hold_on(conn: &Connection, stage_set_id: i64) -> Result<Option<Hold>> {
     Ok(holds(conn)?.remove(&stage_set_id))
 }

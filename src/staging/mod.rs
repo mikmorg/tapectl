@@ -1741,7 +1741,7 @@ fn cleanup_failed_stage_set(conn: &Connection, config: &Config, stage_set_id: i6
 ///
 /// Issue #41: stage reports hold the same plaintext content-metadata index
 /// `tapectl.db` does (unit/tenant names, paths, sizes, checksums) — they
-/// get `write_private_file`'s 0600-from-creation treatment instead of a
+/// are created 0600 from the first `open()` instead of a
 /// plain `fs::write` at whatever mode the process umask hands out.
 /// Factored out of `stage_create` so it's testable without a real tar
 /// binary or a full stage pipeline.

@@ -108,7 +108,7 @@ ESCROW_PUBLIC_KEY=""   # step 7: the ORIGINAL escrow public key (age1pq1…, pos
                        # minting one — a rebuilt or fresh home that keeps the Heir Kit (ADR-0005, #139). Empty = ask
                        # (under --auto: refuse, unless --mint-escrow is on the command line; ADR-0012 item 188).
 ERASE_LABEL=""         # step 13: set by --erase-label ONLY, never by a profile (#469): the File 0 label (or, for a
-                       # tape tapectl did not write, the chip serial) of a SEALED tape step 13 may `cartridge erase`
+                       # tape tapectl did not write, the chip serial) of a SEALED or other-layout tape step 13 may `cartridge erase`
                        # under --auto when `volume init` refuses it. Empty = ask interactively, and never erase
                        # under --auto (a default is never consent to erase).
 ADOPT_KEYS_FROM=""     # steps 7 and 11: a directory of <tenant>.key post-quantum age identity files (the SECRETS, copied out of an
@@ -278,7 +278,8 @@ $(printf '%s\n' "${PROFILE_VARS[*]}" | fold -s -w 72 | sed 's/ *$//; s/^/       
   --adopt-keys-from DIR
                     steps 7 and 11 adopt DIR/<name>.key (a post-quantum age identity file) as the operator's and
                     each profile tenant's key instead of minting one (docs/keys-and-recovery.md)
-  --erase-label L   step 13: when \`volume init\` refuses a tape holding a SEALED volume, \`cartridge erase\`
+  --erase-label L   step 13: when \`volume init\` refuses a tape holding a SEALED volume or a volume of
+                    another layout (a Layout 2 tape), \`cartridge erase\`
                     it under --auto only if L is the label its File 0 carries (a flag only: a profile's
                     ERASE_LABEL is ignored, because a word in a file would be standing consent)
   --escrow-public-key KEY
@@ -1559,18 +1560,18 @@ ok "rustc $(rustc --version | awk '{print $2}'), cargo $(cargo --version | awk '
 hdr 2 "Runtime tools"
 skip_if || {
 explain <<'EOF'
-tapectl runs GNU tar for every archive it stages, and holds it to a floor: GNU tar 1.35 built with ACL support (ADR-0012 item 274; below 1.35 `--numeric-owner` does not reach an ACL entry, so a name would be written into the stream, and a 1.35 built without ACL support writes no ACL at all). This step checks the tar it would use and never installs one: Debian 13 and Ubuntu 24.04 and later ship one, and on an older host contrib/hosts/<host>-prep.sh builds it (docs/install.md, "The writer's tar"). It also uses `mt` and the sg3-utils for drive control, health pages, the cartridge's MAM and, from 1.7.2, the drive's Logical Block Protection page (`sg_modes`, `sg_wr_mode`). `age` 1.3.0 or newer is not used by the binary itself — it uses the age crate — but the on-tape RESTORE.sh, the heir path, needs it to read post-quantum keys, and so does the rehearsal in step 12. `setfacl` (package acl) grants the service user read on your data in step 11. `lsscsi` and `python3` are for step 6 and the lifecycle suite.
+tapectl runs GNU tar for every archive it stages, and holds it to a floor: GNU tar 1.35 built with ACL support (ADR-0012 item 274; below 1.35 `--numeric-owner` does not reach an ACL entry, so a name would be written into the stream, and a 1.35 built without ACL support writes no ACL at all). This step checks the tar it would use and never installs one: Debian 13 and Ubuntu 24.04 and later ship one, and on an older host contrib/hosts/<host>-prep.sh builds it (docs/install.md, "The writer's tar"). It also uses `mt` and the sg3-utils for drive control, health pages, the cartridge's MAM and, from 1.7.2, the drive's Logical Block Protection page (`sg_modes`, `sg_wr_mode`). `age` 1.3.0 or newer is not used by the binary itself — it uses the age crate — but the on-tape RESTORE.sh, the heir path, needs it to read post-quantum keys, and so does the rehearsal in step 12. `setfacl` (package acl) grants the service user read on your data in step 11, and `getfacl` with it, `gzip`, `xz` and `zstd` are what step 4's `cargo test` runs to check the stream's ACLs and read compressed slices back (tests/test_dependencies.rs; the binary compresses in-process, and an heir's RESTORE.sh needs the decompressor of a compressed staging). `lsscsi` and `python3` are for step 6 and the lifecycle suite.
 EOF
 MISSING=()
-for t in mt sg_read_attr sg_logs sg_modes sg_wr_mode setfacl python3 lsscsi; do command -v "$t" >/dev/null 2>&1 || MISSING+=("$t"); done
+for t in mt sg_read_attr sg_logs sg_modes sg_wr_mode setfacl getfacl gzip xz zstd python3 lsscsi; do command -v "$t" >/dev/null 2>&1 || MISSING+=("$t"); done
 if [ -n "$TAR_BIN" ]; then [ -x "$TAR_BIN" ] || die "--tar $TAR_BIN is not executable (on home2, contrib/hosts/home2-prep.sh builds it)"
 else command -v tar >/dev/null 2>&1 || MISSING+=(tar); fi
 if [ "${#MISSING[@]}" -gt 0 ]; then
   note "missing: ${MISSING[*]}"
   explain <<'EOF'
-Debian/Ubuntu package names: tar, mt-st, sg3-utils, acl, python3, lsscsi.
+Debian/Ubuntu package names: tar, mt-st, sg3-utils, acl, gzip, xz-utils, zstd, python3, lsscsi.
 EOF
-  if confirm "Run: sudo apt install tar mt-st sg3-utils acl python3 lsscsi ?"; then run sudo apt install -y tar mt-st sg3-utils acl python3 lsscsi; else die "install the missing tools and re-run with --from 2"; fi
+  if confirm "Run: sudo apt install tar mt-st sg3-utils acl gzip xz-utils zstd python3 lsscsi ?"; then run sudo apt install -y tar mt-st sg3-utils acl gzip xz-utils zstd python3 lsscsi; else die "install the missing tools and re-run with --from 2"; fi
 fi
 # The heir's age (ADR-0012 item 336): every key tapectl 2.2.0 makes is
 # post-quantum (mlkem768x25519), which age reads from 1.3.0 on; 1.2.1, what
@@ -2719,9 +2720,11 @@ EOF
       # Issue #431: no device_sg line and none derivable from device_tape (the
       # drive is not attached, or device_tape is not a /dev/nstN tape node).
       die "volume init refused: no sg node can be derived from device_tape $DEVICE — attach the drive (lsscsi -g), or set device_sg in [[backends.lto]], then re-run scripts/first-run.sh --from 13"
-    elif grep -F "already carries a SEALED volume" "$INIT_OUT" >/dev/null; then
-      # The SEALED case (issue #223): --force does not reach it, so it is never
-      # offered. What does is `cartridge erase` (ADR-0012 2026-10-12 items
+    elif grep -E "already carries a SEALED volume|holds a volume of another layout" "$INIT_OUT" >/dev/null; then
+      # The SEALED case (issue #223), and a tapectl volume of another layout
+      # (Layout 2, as 1.9.2 wrote it, whose seal is never read: volume-format-v3.md
+      # §7.6, ADR-0012 items 269 and 341, OPS-1). --force reaches neither, so it
+      # is never offered. What does is `cartridge erase` (ADR-0012 2026-10-12 items
       # 51-52): it identifies the tape read-only, refuses a volume THIS catalog
       # still holds (naming `volume retire`), takes the label File 0 carries
       # as consent, erases, reads the tape back and records it. Offered here,
@@ -2734,15 +2737,20 @@ EOF
       # a copy (the first tape, still loaded when the second should be), never
       # a tape to erase. Routed on the refusal's own words, pinned by
       # tests/first_run_refusal_phrases.rs.
-      if grep -F "Leave it as it is: eject it" "$INIT_OUT" >/dev/null; then
+      if grep -F "holds a volume of another layout" "$INIT_OUT" >/dev/null; then
+        explain <<'EOF'
+volume init was refused: the loaded cartridge holds a tapectl volume of another layout (the refusal above names it and its label: a Layout 2 tape written by tapectl 1.x, as before a fresh start). This tapectl reads nothing else of it and will not write over it, and --force does not reach it (ADR-0012 item 269). If this IS the cartridge to reuse, `tapectl cartridge erase` erases it: it reads the tape first and shows what it holds (below), asks for the label its File 0 carries, erases (a filemark at the start of the tape, seconds), reads the tape back to prove it, and records the cartridge. If its data is still needed, stop here: read it with the tapectl that wrote it, or with the RESTORE.sh in its own file 2. Never degauss or bulk-erase an LTO cartridge: that destroys its factory servo tracks.
+EOF
+      elif grep -F "Leave it as it is: eject it" "$INIT_OUT" >/dev/null; then
         explain <<'EOF'
 volume init was refused: the loaded cartridge holds a SEALED volume of THIS catalog, which the catalog still counts (the refusal above names it). It is never erased here. The likeliest case is the previous tape still in the drive — the first copy, when the second should be loaded. Leave it as it is: eject it, load a blank cartridge, and re-run this step.
 EOF
         die "the cartridge in $DEVICE is this catalog's own volume (above): eject it ($OP_CMD drive eject --device $DEVICE), load a blank cartridge, then re-run scripts/first-run.sh --from 13 --label $LABEL"
-      fi
-      explain <<'EOF'
+      else
+        explain <<'EOF'
 volume init was refused by an ADR-0003 rule — the loaded cartridge already carries a SEALED volume. A sealed volume is immutable, there is no append, and --force does not reach it. This catalog holds no live copy on it (the refusal above says what it knows of it). The likeliest case right after step 12 is that the TEST cartridge is still in the drive: then do NOT erase anything here — unload it, load the production cartridge, and re-run with --from 13. If this IS the cartridge to reuse (a tape from an old catalog, as after a fresh start), `tapectl cartridge erase` erases it: it reads the tape first and shows what it holds (below), refuses a volume this catalog still counts (retire that first), asks for the label it read from File 0, erases (a filemark at the start of the tape, seconds), reads the tape back to prove it, and records the cartridge. Never degauss or bulk-erase an LTO cartridge: that destroys its factory servo tracks.
 EOF
+      fi
       EOUT="$(dirname "$LOG")/cartridge-erase-dry-run.out"
       if ! run_capture "$EOUT" tc cartridge erase --device "$DEVICE" --dry-run; then
         die "cartridge erase refused this tape (above) — act on its remedy, or load a different cartridge, then re-run scripts/first-run.sh --from 13"

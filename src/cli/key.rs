@@ -631,6 +631,11 @@ fn escrow_kit_json(report: &crate::crypto::escrow_kit::KitReport) -> serde_json:
         "age_removed": report.age_removed,
         "programs_removed": report.programs_removed,
         "other_files": report.other_files,
+        "static_dropped": report.static_dropped.as_ref().map(|d| serde_json::json!({
+            "path": d.path,
+            "reason": d.reason,
+        })),
+        "folder_mode_was": report.folder_mode_was.map(|m| format!("{m:04o}")),
         "not_executable": report.not_executable,
         "age_release": report.age_release.as_ref().map(|r| serde_json::json!({
             "tag": r.tag,
@@ -762,6 +767,24 @@ fn escrow_kit_lines(report: &crate::crypto::escrow_kit::KitReport) -> Vec<String
             "note: removed {} from {}: tapectl programs an earlier kit left, which this \
              kit's sheet does not name",
             file_names(&report.programs_removed).join(", "),
+            report.out_dir.display()
+        ));
+    }
+    // KIT-3 (item 341): an earlier kit's static build that failed its check.
+    if let Some(d) = &report.static_dropped {
+        lines.push(format!(
+            "note: removed {} from {}: an earlier kit's static build, which failed the check \
+             a --static-binary is held to: {}",
+            file_names(std::slice::from_ref(&d.path)).join(""),
+            report.out_dir.display(),
+            d.reason
+        ));
+    }
+    // KIT-1 (item 341): an existing folder made 0700.
+    if let Some(was) = report.folder_mode_was {
+        lines.push(format!(
+            "note: {} was mode {was:04o}; the kit made it 0700, as it makes every kit's \
+             folder: it holds custody documents",
             report.out_dir.display()
         ));
     }
@@ -1246,12 +1269,15 @@ pub fn escrow_secret_warning_lines(public_key: &str, secret_key: &str) -> Vec<St
         String::new(),
         format!("    {}", crate::crypto::escrow_kit::fingerprint(public_key)),
         String::new(),
-        "  Check the paper copy: type it, without the spaces, on one line of a file".into(),
-        "  escrow.key in a folder of your own, then run (age 1.3 or later)".into(),
+        // KEY-1 (item 341): age-keygen reads the secret on stdin, so the
+        // check never puts it in a file (`rm` does not scrub, and a backup
+        // may take it first).
+        "  Check the paper copy without putting it in a file: run (age 1.3 or later)".into(),
         String::new(),
-        "    age-keygen -y escrow.key | sha256sum".into(),
+        "    age-keygen -y | sha256sum".into(),
         String::new(),
-        "  It must print this FINGERPRINT. Then delete escrow.key.".into(),
+        "  type the secret from the paper, without the spaces, press Enter, then".into(),
+        "  Ctrl-D. It must print this FINGERPRINT.".into(),
         String::new(),
         rule,
         String::new(),
@@ -1369,6 +1395,8 @@ mod tests {
             age_removed: Vec::new(),
             programs_removed: Vec::new(),
             other_files: Vec::new(),
+            static_dropped: None,
+            folder_mode_was: None,
             not_executable: Vec::new(),
             catalog_bytes: 795_136,
             escrow_public_key: "age1escrow".to_string(),
@@ -1560,10 +1588,26 @@ mod tests {
             text.contains(&crate::crypto::escrow_kit::fingerprint(&kp.public_key)),
             "{text}"
         );
-        assert!(
-            text.contains("age-keygen -y escrow.key | sha256sum"),
-            "{text}"
-        );
+        // KEY-1 (item 341): the check reads the secret typed on stdin; the
+        // box never asks for it in a file.
+        assert!(text.contains("    age-keygen -y | sha256sum\n"), "{text}");
+        assert!(text.contains("press Enter, then\n  Ctrl-D"), "{text}");
+        assert!(!text.contains("escrow.key"), "{text}");
+        assert!(!text.contains("line of a file"), "{text}");
+        assert!(text.contains("without putting it in a file"), "{text}");
+        // The harnesses take the secret with `tr -d ' \n' | grep -oE
+        // 'AGE-SECRET-KEY-PQ-1[A-Z0-9]{58}'`: exactly one match, the secret.
+        let squeezed: String = text.chars().filter(|c| *c != ' ' && *c != '\n').collect();
+        let found: Vec<&str> = squeezed
+            .match_indices("AGE-SECRET-KEY-PQ-1")
+            .filter_map(|(i, p)| {
+                let tail = squeezed.get(i + p.len()..i + p.len() + 58)?;
+                tail.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    .then(|| &squeezed[i..i + p.len() + 58])
+            })
+            .collect();
+        assert_eq!(found, [kp.secret_key.as_str()]);
     }
 
     /// UX-4 (item 339): the programs an earlier kit left that this one
@@ -1599,6 +1643,42 @@ mod tests {
             "/home/op/heir-kit/tapectl-1.9.2"
         );
         assert_eq!(json["other_files"][0], "/home/op/heir-kit/RECOVERY-old.txt");
+    }
+
+    /// KIT-3 and KIT-1 (item 341): a static build dropped for failing its
+    /// check is named with the check's words, and an existing folder made
+    /// 0700 is named with its mode before; neither, no line.
+    #[test]
+    fn the_listing_names_a_dropped_static_build_and_a_folder_mode_change() {
+        let mut report = kit_report();
+        let quiet = escrow_kit_lines(&report);
+        assert!(!quiet.iter().any(|l| l.contains("failed the check")));
+        assert!(!quiet.iter().any(|l| l.contains("made it 0700")));
+        report.static_dropped = Some(crate::crypto::escrow_kit::StaticDropped {
+            path: report.out_dir.join("tapectl-2.1.0-x86_64-linux-musl"),
+            reason: "it does not open a catalog (SIGILL)".into(),
+        });
+        report.folder_mode_was = Some(0o755);
+        let lines = escrow_kit_lines(&report);
+        assert!(
+            lines.iter().any(|l| l
+                == "note: removed tapectl-2.1.0-x86_64-linux-musl from /home/op/heir-kit: an \
+                    earlier kit's static build, which failed the check a --static-binary is \
+                    held to: it does not open a catalog (SIGILL)"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l
+                == "note: /home/op/heir-kit was mode 0755; the kit made it 0700, as it makes \
+                    every kit's folder: it holds custody documents"),
+            "{lines:#?}"
+        );
+        let json = escrow_kit_json(&report);
+        assert_eq!(
+            json["static_dropped"]["path"],
+            "/home/op/heir-kit/tapectl-2.1.0-x86_64-linux-musl"
+        );
+        assert_eq!(json["folder_mode_was"], "0755");
     }
 
     /// HEIR-2 (item 339): programs whose execute bits the medium dropped

@@ -168,6 +168,7 @@ pub fn mtime_ns_to_rfc3339(ns: i64) -> Option<String> {
 /// the walk records no mtime for such a file now ([`mtime_ns_from_secs`]),
 /// so `None` is what a fresh walk of the same file gives, and a DR rebuild
 /// must not fail over one far-off timestamp.
+#[cfg(test)]
 pub fn mtime_ns_from_rfc3339(text: &str) -> Result<Option<i64>> {
     let bad = || {
         TapectlError::Other(format!(

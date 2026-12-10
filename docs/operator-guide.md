@@ -149,12 +149,12 @@ placeholder; your terminal shows the whole secret there:
 
     <64 hexadecimal digits>
 
-  Check the paper copy: type it, without the spaces, on one line of a file
-  escrow.key in a folder of your own, then run (age 1.3 or later)
+  Check the paper copy without putting it in a file: run (age 1.3 or later)
 
-    age-keygen -y escrow.key | sha256sum
+    age-keygen -y | sha256sum
 
-  It must print this FINGERPRINT. Then delete escrow.key.
+  type the secret from the paper, without the spaces, press Enter, then
+  Ctrl-D. It must print this FINGERPRINT.
 
 ================================================================================
 
@@ -164,7 +164,7 @@ tapectl initialized at ~/.tapectl
   config:   ~/.tapectl/config.toml
   escrow:   age1pq1tr9fyrxtcst048g5zkhe<the rest of the key>
             FINGERPRINT <64 hexadecimal digits>
-            (the SECRET was printed above — transcribe it now onto paper and check it with `age-keygen -y escrow.key | sha256sum`; ADR-0005)
+            (the SECRET was printed above — transcribe it now onto paper and check it with `age-keygen -y | sha256sum`; ADR-0005)
   tar:      tar (GNU tar) 1.35 (found at /usr/bin/tar)
 
 next steps:
@@ -554,12 +554,12 @@ heir kit written to ~/heir-kit
   COVER.txt        the printable cover sheet (print this)
   escrow-kit.html  same content with a QR, for a browser's print dialog
   catalog.db.age   encrypted catalog, 776.5 KiB, covering 1 sealed volume
-  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 207.8 KiB, sha256 d0d56082ef543bcf8156df37507a468d2db7805473fa5cc364a5c68207651c4f (named on the sheet)
-  tapectl-2.2.0    the program that made this kit, <its size>, sha256 <its sha256> (named on the sheet)
+  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 230.2 KiB, sha256 61891745f9567a86b01eda910765e5f6ca2627532a75f47b66b5d3ee88f214fa (named on the sheet)
+  tapectl-2.4.0    the program that made this kit, <its size>, sha256 <its sha256> (named on the sheet)
   age              age v1.3.2, static, for the heir, 6.7 MiB, sha256 eb7dd1b518f0a307c99cd97782623c5321da049154b04acd2d98d21aa7bc9b2c (named on the sheet)
   age-keygen       age-keygen v1.3.2, static, 3.9 MiB, sha256 0a0009db842259d6717f7eeb30acb6b90d2a2eb924c6acd0a0db0ca1f1537899 (named on the sheet)
   age-LICENSE      age's licence (BSD 3-Clause), which goes with every copy
-note: this tapectl is not static; the sheet names the release's static build, https://github.com/mikmorg/tapectl/releases/download/v2.2.0/tapectl-2.2.0-x86_64-linux-musl. To put it in the kit, download it, check it against that release's SHA256SUMS, and run this again with --static-binary FILE
+note: this tapectl is not static; the sheet names the release's static build, https://github.com/mikmorg/tapectl/releases/download/v2.4.0/tapectl-2.4.0-x86_64-linux-musl. To put it in the kit, download it, check it against that release's SHA256SUMS, and run this again with --static-binary FILE
 
 still to do, and only you can do it:
   1. print COVER.txt (or the HTML page)
@@ -3377,7 +3377,7 @@ It writes eight files (five with `--without-age`), and one more with
 | `RESTORE.sh` | From 2.1.0: the heir's restore script, the same bytes this tapectl writes as File 2 of every tape (mode 0755). The cover sheet names it with its size and sha256. It reads every Layout 3 tape written by this release or an earlier one, so when a tape's own RESTORE.sh does not read that tape, the heir runs the kit's in its place. Put it on the same media as `catalog.db.age`. |
 | `tapectl-<version>` | A copy of the tapectl binary that ran the command (mode 0755), from 1.5.0. The cover sheet names it with its size and sha256 and says it is for Linux on one machine type; File 1 on every tape sends an heir there first. Put it on the same media as `catalog.db.age`. Run the installed production binary to make the kit, since the copy is whatever binary ran; after an upgrade, delete the older `tapectl-<oldversion>` the new kit leaves beside it. |
 | `age`, `age-keygen`, `age-LICENSE` | From 2.2.0: the pinned static age v1.3.2 and its licence. Every tape 2.2.0 writes is sealed to post-quantum keys, which only age 1.3 or later reads; Ubuntu 26.04's and Debian 13's age (1.2.1) cannot. The kit copies the pair from `--age-dir DIR` (the unpacked release tarball's `age` directory) or as `command -v` finds them on the PATH tapectl runs with, and only when each one's sha256 is the pinned one: any other build is refused before anything is written. The cover sheet names each with its size and sha256. `--without-age` leaves them out (the sheet then names the release tarball by URL and sha256) and removes an earlier kit's three age files from the folder. Put them on the same media. |
-| `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version, which runs on any Linux on x86_64 machines (the copy above runs only where its C library does). The kit refuses a file that is not a static x86_64 program or whose `--version` is not the running tapectl's. The cover sheet names it first, with its size and sha256. Put it on the same media. |
+| `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version, which runs on any Linux on x86_64 machines (the copy above runs only where its C library does). The release builds up to 2.2.0 die on a CPU without AVX, at the first command that opens a catalog (ADR-0012 item 339). The kit refuses a file that is not a static x86_64 program, whose `--version` is not the running tapectl's, or that does not open a catalog on this machine (it runs `--home <a new temporary folder> init --operator probe --no-escrow` with it). A later regeneration without `--static-binary` keeps the one already in the folder when it passes the same check, and removes it, saying why, when it does not. The cover sheet names it first, with its size and sha256. Put it on the same media. |
 
 **The static binary (1.9.1).** Every release from 1.9.1 carries a static build,
 `tapectl-<version>-x86_64-linux-musl`, and a `SHA256SUMS` file. When the running

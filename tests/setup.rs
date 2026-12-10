@@ -625,6 +625,67 @@ fn one_location_does_not_send_both_copies_to_it() {
     assert!(stdout.contains("<SECOND-PLACE>"), "{stdout}");
 }
 
+/// SETUP-1 (ADR-0012 item 341): quick-start §3's start over, under another
+/// operator, leaves each unit's `.tapectl-unit.toml` naming the first home's
+/// tenant, and the sync refuses them all. Setup said "the sync had warnings"
+/// and exited 0, with nothing registered. It fails now (exit 2), says what
+/// failed and the fix, and points to `collection sync`.
+#[test]
+fn a_collection_sync_that_fails_fails_setup_and_names_the_fix() {
+    let w = World::new();
+    assert_ok(&w.setup(&[]), "the first setup");
+    std::fs::remove_dir_all(w.home()).unwrap();
+    let out = w.setup(&["--operator", "other"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("the sync had warnings"),
+        "a failure is not a warning: {stdout}"
+    );
+    let all = format!("{stdout}\n{stderr}");
+    assert!(
+        all.contains("names tenant \"friend\", which does not exist"),
+        "{all}"
+    );
+    assert!(all.contains(".tapectl-unit.toml"), "{all}");
+    assert!(all.contains("tapectl tenant add"), "{all}");
+    assert!(all.contains("tapectl collection sync"), "{all}");
+}
+
+/// KEY-1 (ADR-0012 item 341): setup's escrow line gives the box's stdin
+/// check of the paper copy, never a file holding the secret.
+#[test]
+fn the_escrow_line_checks_the_paper_copy_on_stdin() {
+    let w = World::new();
+    let (stdout, stderr) = assert_ok(&w.setup(&[]), "setup");
+    assert!(
+        stdout.contains(
+            "check it with `age-keygen -y | sha256sum`, typing the secret without the spaces, \
+             then Enter and Ctrl-D"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("escrow.key") && !stderr.contains("escrow.key"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+/// SETUP-1's control: a sync that registered its units and only warned (an
+/// entry outside every unit) is no failure: setup finishes, exit 0, and says
+/// the sync had warnings.
+#[test]
+fn a_collection_sync_with_warnings_only_finishes_setup() {
+    let w = World::new();
+    std::fs::write(w.p("media/photos/stray.txt"), "not a unit").unwrap();
+    let (stdout, _) = assert_ok(&w.setup(&[]), "setup with a stray file");
+    assert!(stdout.contains("the sync had warnings"), "{stdout}");
+}
+
 /// #599 9-5: timers written for one home are not "already done" for
 /// another home in the same account.
 #[test]

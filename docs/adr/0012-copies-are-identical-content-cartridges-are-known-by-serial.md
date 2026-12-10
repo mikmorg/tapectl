@@ -4894,3 +4894,70 @@ After the whole-project review of 2.2.0 (`docs/audits/2026-12-08-whole-project-r
        before it attaches it.
      - **home2's fresh start** is the operator's, with `v2.3.0` (`docs/handoff.md`). The static
        build goes into home2's kit only once it has opened a catalog on home2.
+
+## Amendment, 2026-12-09 (night): the review of 2.3.0
+
+The whole-project review of 2.3.0 (`docs/audits/2026-12-09-whole-project-review-2.3.0.md`,
+#633) asked RX-1 to RX-7. The CTO answered each as recommended.
+
+341. **2.4.0 comes before home2's fresh start, and carries the review's fixes.** (2026-12-09.)
+     - **RX-1: one more release before home2, as 2.4.0.** It carries every finding of the
+       review's §3: OPS-1 (step 13 routes `volume init`'s other-layout refusal to `cartridge
+       erase`, as the handoff says), HEIR-9, HEIR-10, HEIR-11, PROOF-A, KIT-1 to KIT-3, OPS-2,
+       RV3-1, KEY-1, SETUP-1, OPS-3, RAW-1 and PROOF-B. The on-tape bytes change, so it is a minor
+       version (item 201). home2's fresh start (`docs/handoff.md`) waits for 2.4.0's tag, and
+       takes 2.4.0.
+     - **RX-2: File 1's key sentence is corrected** to name both of age's messages for a
+       miscopied key ("invalid character data part" and "invalid checksum"). `FILE_1_LTO8` and
+       `FILE_1_LTO6` move, each in a commit of its own, under item 268's authorization.
+     - **RX-3: RESTORE.sh names a full destination when the work directory is on it (HEIR-9)
+       and judges a FAT-like destination and the links it cannot hold (HEIR-10).**
+       `RESTORE_SH_SHA256` moves in a commit of its own; each fix has its failing test first,
+       one of them on a real small filesystem, and is proven in the `tapectl-u26` container as
+       uid 1000 and in CI. The recorded tapes are not re-recorded.
+     - **RX-5: amends item 339's RV-3.** `cartridge erase` writes nothing unless its contact
+       row and its recheck journal row were recorded, so the guard RV-3 built rests on rows
+       that exist. The guard also finds an erase of a cartridge whose row had no serial when
+       the erase began (RV3-1).
+     - **RX-4:** item 258(d) stands for now: `catalog rebuild --from-volume` keeps refusing a
+       File 0 that does not read. Reopened after the drill if the operator envelope's
+       `catalog.db` carries what a lenient rebuild needs.
+     - **RX-6:** the `encrypt` setting and `report`'s unused `Summary` are decided after the
+       drill.
+     - **RX-7:** the simplifications I-1 to I-3 (dead catalog structs and functions, one shared
+       test helper for the CLI suites, closing SIMPLIFY-3) go into 2.4.0; I-4 and I-5 after the
+       drill.
+
+## Amendment, 2026-12-10: 2.4.0's chain, the merge and the tag
+
+342. **2.4.0's chain is green apart from one perf leg, which the host failed and a re-run
+     passed. 2.4.0 is merged and tagged under item 341.** (2026-12-10.)
+     - **The chain.** It ran whole on `17906890` (`docs/runs/2026-12-10-2.4.0-chain-17906890.md`).
+       Every leg is green: the full test (5,299 passed), the Ubuntu 26.04 container as uid 1000
+       with the real age v1.3.2, the gate's 85 legs with no re-run, and the upgrade from
+       `v2.3.0`. The one exception is `perf_a_100k_file_unit_scales_linearly`, whose
+       100,000-file `stage_create` stalled on the host's disk: 45.6 s, against 13.2 s for 2.3.0.
+       Run alone twice on the same build it passed, in 10.9 s and 10.7 s. No 2.4.0 change is on
+       that path, and no test was changed.
+     - **RX-3's proof.** `tests/heir_small_fs.rs` is the test on a real small filesystem. It
+       ran on an 8 MiB tmpfs in the u26 container as uid 1000, and on this host's GNU
+       coreutils. Its first run on the host found three more places where a full disk read as
+       damage: before tar, the envelope unpack, and the slice decrypt. The fix,
+       `full_at_exit` plus checks of the status files, moved `RESTORE_SH_SHA256` a second
+       time, in a commit of its own. That is within RX-3's authorization.
+     - **After the chain, one change.** CI's blocking `cargo audit` (item 323) failed on a new
+       advisory, RUSTSEC-2026-0662, in `p521` 0.14.0, which comes in through `hpke` under age
+       0.13. P-521 is not used: tapectl's keys are `mlkem768x25519`, and P-521 is never used to
+       sign. `Cargo.lock` moves `p521` to 0.14.1, and nothing else. After the change these
+       pass: the golden pins, both recorded tapes (with the real age), tenant isolation, and
+       the lib's crypto tests. Every leg's result stands for it.
+     - **The pins** that moved are the ones item 341 names: `FILE_1_LTO8`, `FILE_1_LTO6` and
+       `RESTORE_SH_SHA256` (twice), each in a commit of its own. RECOVERY.md, File 0, the seal,
+       MANIFEST, the front index and the tables are byte-identical to 2.3.0's.
+     - **Not changed: File 1's "run it as `./tapectl-X.Y.Z`".** HEIR-11 was the cover sheet
+       sending the heir outside the kit while still saying `./`. File 1 has the heir copy the
+       program to a Linux disk and `chmod +x` it first, so `./` is right there and no pin moves.
+     - **The merge and the tag** are item 341's (RX-1, "2.4.0 first"). `r240` lands on
+       `master` by pull request and is tagged `v2.4.0`. That pull request carries PR #634's
+       commits, the review and item 341, so #634 closes unmerged.
+     - **home2's fresh start** is the operator's, with `v2.4.0` (`docs/handoff.md`).

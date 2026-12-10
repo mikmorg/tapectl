@@ -344,6 +344,7 @@ pub fn run(
         conn: None,
         changed: false,
         check_failed: false,
+        sync_failed: false,
         timers_written: false,
     };
     if mode == Mode::DryRun {
@@ -370,6 +371,17 @@ pub fn run(
             9 => setup.root_block(),
             _ => setup.next(),
         }?;
+    }
+    if setup.sync_failed {
+        return Err(TapectlError::Other(format!(
+            "setup finished its steps, but `tapectl collection sync` failed (step 6, above): \
+             the units it refused are not registered. A unit whose {dotfile} names a tenant \
+             that does not exist (a home started again, under another operator) is fixed by \
+             deleting that {dotfile}, or by creating the tenant (`tapectl tenant add NAME`); \
+             then run `tapectl collection sync`, and `tapectl collection status` to see them \
+             registered",
+            dotfile = crate::unit::dotfile::UNIT_DOTFILE
+        )));
     }
     if setup.check_failed {
         return Err(TapectlError::Other(
@@ -502,6 +514,8 @@ struct Setup<'a> {
     /// Whether any step changed anything.
     changed: bool,
     check_failed: bool,
+    /// Step 6's `collection sync` exited 2 (SETUP-1, ADR-0012 item 341).
+    sync_failed: bool,
     timers_written: bool,
 }
 
@@ -1415,8 +1429,8 @@ impl Setup<'_> {
                 );
                 println!(
                     "            (the SECRET was printed above, once: copy it onto paper now, \
-                     check it with `age-keygen -y escrow.key | sha256sum`, and keep it in two \
-                     places; ADR-0005)"
+                     check it with `age-keygen -y | sha256sum`, typing the secret without the \
+                     spaces, then Enter and Ctrl-D, and keep it in two places; ADR-0005)"
                 );
             }
         }
@@ -1662,10 +1676,23 @@ impl Setup<'_> {
             false,
         )?;
         self.changed = true;
-        if code != crate::error::EXIT_SUCCESS {
-            println!(
+        // SETUP-1 (ADR-0012 item 341): the sync's exit status is
+        // `collection::Severity`'s. 1 is warnings only: the units it could
+        // register are registered. 2 is an error (a unit refused for a
+        // tenant or archive set the catalog does not know, a root that does
+        // not read): setup fails at its end, as a failed `config check` does.
+        match code {
+            crate::error::EXIT_SUCCESS => {}
+            crate::error::EXIT_WARNING => println!(
                 "  the sync had warnings (above); `tapectl collection status` shows them again"
-            );
+            ),
+            _ => {
+                println!(
+                    "  {}: the sync failed (above), and the units it names are not registered",
+                    crate::render::verdict("FAIL")
+                );
+                self.sync_failed = true;
+            }
         }
         Ok(())
     }
