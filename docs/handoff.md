@@ -92,10 +92,11 @@ check from stdin and the decompressors checked at step 2
 
   Delete or comment that line, and pass `--mint-escrow` (below). Have the paper ready: step 7
   prints the new secret, `AGE-SECRET-KEY-PQ-1…` (77 characters), once, and nothing on the host
-  keeps it. Write it by hand, check it with the cover sheet's FINGERPRINT once step 9 has made
-  the kit (`age-keygen -y escrow.key > escrow.pub`, then `sha256sum escrow.pub`, with the kit's
-  `age-keygen`: [Keys and recovery](keys-and-recovery.md) says how), and seal it in two failure
-  domains. Then clear tmux's scrollback (`tmux clear-history`), which still holds the secret.
+  keeps it. Write it by hand, check it against the FINGERPRINT step 7 prints beside it (and the
+  cover sheet's, once step 9 has made the kit) without putting it in a file: run
+  `age-keygen -y | sha256sum` (age 1.3 or later, the one step 2 installs), type the secret
+  from the paper without the spaces, press Enter, then Ctrl-D ([Keys and
+  recovery](keys-and-recovery.md) says how), and seal it in two failure domains. Then clear tmux's scrollback (`tmux clear-history`), which still holds the secret.
   Before step 9, move the 1.9.2 kit aside, so the new kit is made in an empty folder and the old
   one stays whole until the tidy: `mv ~/tapectl-heir-kit ~/tapectl-heir-kit-1.9.2`. No command replaces an escrow identity later (ADR-0005). The old paper and kits
   stay until the old tapes are erased, and are destroyed at the tidy.
@@ -260,12 +261,13 @@ tape as soon as the first one reads back.
    Download it and its `SHA256SUMS`, check it, and prove it here first:
 
    ```bash
-   D="$(mktemp -d)" && chmod 0755 "$D" && cd "$D"   # 0755: the service user reads the file
-   curl -fLO https://github.com/mikmorg/tapectl/releases/download/v2.4.0/tapectl-2.4.0-x86_64-linux-musl
-   curl -fLO https://github.com/mikmorg/tapectl/releases/download/v2.4.0/SHA256SUMS
-   sha256sum -c SHA256SUMS                         # tapectl-2.4.0-x86_64-linux-musl: OK
-   chmod 0755 tapectl-2.4.0-x86_64-linux-musl
-   ./tapectl-2.4.0-x86_64-linux-musl --home "$(mktemp -d)" init --operator probe --no-escrow
+   D="$(mktemp -d)" && chmod 0755 "$D"            # 0755: the service user reads the file
+   U=https://github.com/mikmorg/tapectl/releases/download/v2.4.0
+   curl -fL -o "$D/tapectl-2.4.0-x86_64-linux-musl" "$U/tapectl-2.4.0-x86_64-linux-musl"
+   curl -fL -o "$D/SHA256SUMS" "$U/SHA256SUMS"
+   (cd "$D" && sha256sum -c SHA256SUMS)             # tapectl-2.4.0-x86_64-linux-musl: OK
+   chmod 0755 "$D/tapectl-2.4.0-x86_64-linux-musl"
+   "$D/tapectl-2.4.0-x86_64-linux-musl" --home "$(mktemp -d)" init --operator probe --no-escrow
    ```
 
    The last line must succeed (the kit makes the same check and refuses a build that fails
