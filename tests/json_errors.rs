@@ -6,19 +6,13 @@
 //! returned. Without `--json`,
 //! nothing changes: `error: …` on stderr and nothing on stdout.
 
-use std::process::{Command, Output};
+use std::process::Output;
 
 use tempfile::TempDir;
 
-fn tapectl(home: &std::path::Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .arg("--home")
-        .arg(home)
-        .args(args)
-        .env_remove("TAPECTL_HOME")
-        .output()
-        .expect("spawn tapectl")
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::run_at as tapectl;
 
 /// The JSON error `out` printed: the whole of stdout is one document of
 /// exactly the two keys, its code the process's exit code, and stderr the

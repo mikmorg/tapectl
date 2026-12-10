@@ -8,29 +8,17 @@
 //! a change to either breaks here. Ungated: no device, no tape, no mhvtl.
 
 use std::path::Path;
-use std::process::{Command, Output};
 
 use tapectl::db::events;
 use tapectl::tape::feed_ratio::{Assessment, FeedRatio, EVENT_ACTION, EVENT_FIELD};
 use tapectl::tape::log_pages::{self, HpPerformance, JournalRow};
 use tempfile::TempDir;
 
-const NOMEDIA_0X34: &[u8] = include_bytes!("fixtures/sg_logs/hp_lto6_sg0_nomedia/page_0x34.bin");
+#[path = "common/cli.rs"]
+mod cli;
+use cli::ok_at as tapectl;
 
-fn tapectl(home: &Path, args: &[&str]) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .arg("--home")
-        .arg(home)
-        .args(args)
-        .output()
-        .expect("spawn tapectl");
-    assert!(
-        out.status.success(),
-        "tapectl {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
-}
+const NOMEDIA_0X34: &[u8] = include_bytes!("fixtures/sg_logs/hp_lto6_sg0_nomedia/page_0x34.bin");
 
 fn stdout(home: &Path, args: &[&str]) -> String {
     String::from_utf8(tapectl(home, args).stdout).expect("utf-8")

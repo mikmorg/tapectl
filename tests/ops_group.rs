@@ -12,19 +12,13 @@
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Command;
 
 use tempfile::TempDir;
 
-fn tapectl(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .arg("--home")
-        .arg(home)
-        .args(args)
-        .env_remove("TAPECTL_HOME")
-        .output()
-        .expect("spawn tapectl")
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::run_at as tapectl;
 
 /// What step 7 appends for `group`: its own `printf` line, run by bash.
 fn first_run_ops_text(group: &str) -> String {

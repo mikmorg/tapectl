@@ -5,8 +5,9 @@
 //! suites take `common/heir`. It does not go through `tests/common/mod.rs`, so
 //! a CLI suite does not compile the microcosm generator.
 //!
-//! Every spawn pins `HOME` to the test's temp dir and clears `TAPECTL_HOME`,
-//! `TAPECTL_CONFIG` and `XDG_CONFIG_HOME`: a shell that exports one of them
+//! Every spawn pins `HOME` to the test's temp dir (or, the `_at` forms, names
+//! the home with `--home`) and clears `TAPECTL_HOME`, `TAPECTL_CONFIG` and
+//! `XDG_CONFIG_HOME`: a shell that exports one of them
 //! cannot steer a test at another home, nor fill an exported empty folder
 //! with test homes (the review's SIMPLIFY-3). Stdin is `/dev/null`, so a
 //! command that would prompt is refused rather than left waiting.
@@ -44,6 +45,41 @@ pub fn ok(home: &Path, args: &[&str]) -> Output {
     assert!(
         out.status.success(),
         "`tapectl {}` failed\n{}",
+        args.join(" "),
+        shown(&out)
+    );
+    out
+}
+
+/// The binary told its home outright (`--home <home>`), with the variables
+/// that could name another home cleared. `HOME` is left as the test runs
+/// with: a suite that wants it pinned sets it.
+pub fn tapectl_at(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tapectl"));
+    cmd.arg("--home")
+        .arg(home)
+        .env_remove("TAPECTL_HOME")
+        .env_remove("TAPECTL_CONFIG")
+        .env_remove("XDG_CONFIG_HOME")
+        .stdin(Stdio::null());
+    cmd
+}
+
+/// `tapectl --home <home> <args>`; any exit.
+pub fn run_at(home: &Path, args: &[&str]) -> Output {
+    tapectl_at(home)
+        .args(args)
+        .output()
+        .expect("failed to spawn tapectl binary")
+}
+
+/// [`run_at`], which must succeed.
+pub fn ok_at(home: &Path, args: &[&str]) -> Output {
+    let out = run_at(home, args);
+    assert!(
+        out.status.success(),
+        "`tapectl --home {} {}` failed\n{}",
+        home.display(),
         args.join(" "),
         shown(&out)
     );

@@ -11,24 +11,22 @@
 //! (`volume::restore::heir_tests`, `repair_tests`), over a fake tape.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use age::secrecy::ExposeSecret;
 use clap::Parser;
 use tapectl::cli::{catalog::CatalogCommands, restore::RestoreCommands, Cli, Commands};
 use tempfile::TempDir;
 
+#[path = "common/cli.rs"]
+mod cli;
+
 const DEVICE: &str = "/nonexistent/tapectl-restore-key-nst";
 
 fn tapectl(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .arg("--home")
-        .arg(home)
+    cli::tapectl_at(home)
         .args(args)
         .env("HOME", home.parent().unwrap())
-        .env_remove("TAPECTL_HOME")
-        .env_remove("XDG_CONFIG_HOME")
-        .stdin(std::process::Stdio::null())
         .output()
         .expect("spawn tapectl")
 }
