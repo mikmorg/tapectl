@@ -120,7 +120,11 @@ fn only_the_sealed_and_other_layout_refusals_route_to_cartridge_erase() {
         .filter(|(_, b)| *b == "cartridge erase")
         .map(|(p, _)| *p)
         .collect();
-    assert_eq!(erase.len(), 2, "the SEALED and other-layout phrases: {erase:?}");
+    assert_eq!(
+        erase.len(),
+        2,
+        "the SEALED and other-layout phrases: {erase:?}"
+    );
     for phrase in &erase {
         assert_eq!(
             refusals.iter().filter(|r| r.contains(phrase)).count(),
