@@ -3,7 +3,6 @@ pub mod catalog_snapshot;
 pub mod events;
 pub mod export;
 pub mod files;
-#[allow(dead_code)]
 pub mod models;
 pub mod ontape_catalog;
 pub mod phase_timings;
