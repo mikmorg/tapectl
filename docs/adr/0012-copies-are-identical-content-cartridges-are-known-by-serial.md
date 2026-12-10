@@ -4966,14 +4966,14 @@ The whole-project review of 2.3.0 (`docs/audits/2026-12-09-whole-project-review-
 
 The CTO asked for an architecture review of the code that changed most since 2026-11-17 (the
 write path and the restore and heir path). It found eight candidates. The CTO took all of
-them and answered each question as recommended.
+them and answered each question as recommended; (5) was recorded instead of built once #636's
+cause was known.
 
-343. **Seven deepenings and #636's fix land before home2's fresh start, as 2.5.0. None
-     changes behaviour.** (2026-12-10.)
+343. **Six deepenings and #636's fix land before home2's fresh start, as 2.4.1. None
+     changes behaviour, and RESTORE.sh is not touched.** (2026-12-10.)
      - **home2 holds.** Its fresh start waits for the CTO's word, after this program.
-     - **The rule: no change in behaviour.** No on-tape byte changes apart from the one
-       RESTORE.sh move below. Every message stays word for word. No budget pin moves. The
-       existing tests stay green; a test is replaced only where the new module makes what it
+     - **The rule: no change in behaviour.** No on-tape byte changes. Every message stays
+       word for word. No budget pin moves. The existing tests stay green; a test is replaced only where the new module makes what it
        checked structurally true, and each replaced test is named in its commit. A real defect
        found on the way is stopped and brought to the CTO, never fixed inside a refactor.
      - **The candidates, in order of work.**
@@ -5003,16 +5003,24 @@ them and answered each question as recommended.
        - Wave 4: **(6) The post-seal follow-through in the library:** one module beside
          `staging::release` carries out a `PostSeal` (the move, then the release) and returns
          what it did; the CLI only prints. `write.rs` still never releases staging.
-       - Wave 5: **(5) One module for RESTORE.sh's background jobs and its way out**, with
-         #636's fix. Its shape is asked of the CTO once #636's cause is known.
-     - **(8) RESTORE.sh's work-directory lists in one module: recorded, not built.** It
-       reopens the class items 313 and 325 closed, with no defect asking for it.
-     - **One RESTORE.sh pin move**, for #636 and (5) together, in a commit of its own; the
-       on-tape bytes change, so the release is 2.5.0 (item 201). The recorded tapes are not
-       re-recorded.
+     - **#636 is a flaw in the test, not in RESTORE.sh.** The signal tests sent their signal
+       after a fake slow read that only slept; a test thread late past the sleep signalled a
+       run that had already ended, inside `cleanup` (which ignores the signals by design,
+       item 313) or after it, so the run ended 0 with `RESTORE COMPLETE` and every file
+       whole. Reproduced deterministically; fixed in (3) by a slow read held until the test
+       releases it after the signal, for every signal test with that window.
+     - **Recorded, not built**, as refactors of RESTORE.sh with no defect asking for them;
+       each would move `RESTORE_SH_SHA256` and change only tapes written afterwards:
+       - **(5) One module for RESTORE.sh's background jobs and its way out** (the six trap
+         states, the read-ahead's `AHEAD_PID` borrowed by the split check). It was ruled in
+         beside #636's fix while that fix looked like a pin move; once #636 proved to be the
+         test's, the CTO recorded it instead (2026-12-10).
+       - **(8) RESTORE.sh's work-directory lists in one module.** It reopens the class items
+         313 and 325 closed.
+     - **No pin moves.** With no on-tape change and no spelling removed, the release is a
+       patch, 2.4.1 (item 201).
      - **Proof.** Each candidate lands by its own pull request, from its own worktree, with
-       the ungated suite and the budget suites green and master's CI checked after it. Wave 5
-       is also proven in the `tapectl-u26` container as uid 1000. The whole chain (gate, u26,
-       perf, upgrade) runs once on the combined commit before the tag.
+       the ungated suite and the budget suites green and master's CI checked after it. The
+       whole chain (gate, u26, perf, upgrade) runs once on the combined commit before the tag.
      - **The records.** CLAUDE.md's architecture list and CONTEXT.md name each new owner (the
        owed run, the tape map, the contact runner) as it lands.
