@@ -21,12 +21,13 @@ POST_WARNING_BYTES=99008M
 
 OPERATOR=mikmorg
 
-# home2's first install is 2.2.0, a fresh start with a NEW post-quantum escrow
-# (ADR-0012 items 336, 337). The X25519 escrow that item 39 kept is retired, and
-# 2.2.0 refuses it by name at step 7's dry run: for that install, have no
+# home2's first install is 2.4.0 (ADR-0012 items 339 and 341), a fresh start with
+# a NEW post-quantum escrow (items 336, 337). The X25519 escrow that item 39 kept is
+# retired, and every release from 2.2.0 refuses it by name at step 7's dry run: for
+# that install, have no
 # ESCROW_PUBLIC_KEY set (take an X25519 one out of the local profile below) and
 # pass --mint-escrow, or run step 7 without --auto, with paper ready.
-# Once a 2.2.0 escrow exists, a reinstall adopts it. Its public key is kept OUT
+# Once that post-quantum escrow exists, a reinstall adopts it. Its public key is kept OUT
 # of git (item 50): put
 #   ESCROW_PUBLIC_KEY=/path/to/escrow.pub   (age-keygen -y escrow.key > escrow.pub,
 #       age 1.3 or later; sha256sum escrow.pub is the cover sheet's FINGERPRINT;
