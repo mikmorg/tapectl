@@ -442,7 +442,11 @@ fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<Vol
 /// read-back is inconclusive, its record fails, or its process dies. Its
 /// contact journal still holds it: a `cartridge_contacts` row of operation
 /// `cartridge erase` on the cartridge (the chip serial names it at the
-/// contact's open, `tape::contact`). One opened at or after the volume's
+/// contact's open, `tape::contact`) or on this volume (the erase names the
+/// volume File 0's uuid resolved before it writes, so a cartridge the
+/// catalog holds by barcode alone, with no serial to name it by, is found
+/// too: ADR-0012 item 341, RV3-1). The erase writes nothing unless that row
+/// and its recheck row below are recorded (RX-5). One opened at or after the volume's
 /// retirement (`retired_at`, its event's timestamp) refuses the return
 /// unless something answers it:
 /// - an `erased` event on the cartridge at or after the contact's open (the
@@ -476,7 +480,7 @@ pub(super) fn refuse_an_unrecorded_erase(
     let began: Option<(i64, String)> = conn
         .query_row(
             "SELECT cc.id, cc.opened_at FROM cartridge_contacts cc
-             WHERE cc.cartridge_id = ?1 AND cc.operation = ?2
+             WHERE (cc.cartridge_id = ?1 OR cc.volume_id = ?5) AND cc.operation = ?2
                AND julianday(cc.opened_at) >= julianday(?3)
                AND (cc.closed_at IS NULL
                     OR EXISTS (SELECT 1 FROM mam_journal mj

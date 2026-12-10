@@ -1215,6 +1215,36 @@ fn erase_in_contact(
              was written."
         )));
     };
+    // ADR-0012 item 341 (RX-5, RV3-1): `volume unretire` and `cartridge
+    // unretire` find an erase that began and was never recorded by its
+    // contact row (`destructive::volume::refuse_an_unrecorded_erase`), so no
+    // erase writes without one. The row names the cartridge by its chip
+    // serial; a cartridge the catalog holds by barcode alone (no serial) is
+    // not named by it, so the row names the volume File 0's uuid resolved as
+    // well. With no catalog cartridge for the serial, the cross-check found
+    // at most that one volume.
+    let unrecorded = |why: String| {
+        TapectlError::Other(format!(
+            "cartridge erase refused: {why}, and `volume unretire` and `cartridge unretire` \
+             would not know of an erase that stopped part-way. Check the catalog (`tapectl db \
+             fsck`) and run the command again. Nothing was written."
+        ))
+    };
+    if guard.id().is_none() {
+        return Err(unrecorded(
+            "this contact with the tape could not be recorded in the catalog \
+             (`cartridge_contacts`)"
+                .to_string(),
+        ));
+    }
+    if let [only] = checked.volumes.as_slice() {
+        guard.record_volume_required(only.id).map_err(|e| {
+            unrecorded(format!(
+                "the volume to be erased (\"{}\") could not be recorded on this contact: {e}",
+                only.label
+            ))
+        })?;
+    }
 
     // ── 3. consent: the word read from the tape, typed ──
     // File 0's label, else the chip serial — always one, the serial now read.
@@ -1248,11 +1278,18 @@ fn erase_in_contact(
     // tapes it cannot read (or two too large to read whole): both compare
     // equal. The drive is held open read-write from here to the erase.
     let at_erase = chip();
-    guard.journal_mam(
+    // The recheck row is what tells the unretires' guard that this erase
+    // reached the point where it writes (ADR-0012 item 341, RX-5): with no
+    // row, no write.
+    if let Err(e) = guard.journal_mam_required(
         Operation::CartridgeErase,
         Hook::CartridgeEraseRecheck,
         &at_erase.capture,
-    );
+    ) {
+        return Err(unrecorded(format!(
+            "the chip's re-read before the erase could not be recorded (`mam_journal`): {e}"
+        )));
+    }
     if at_erase.mam.serial.as_deref() != Some(serial) {
         return Err(TapectlError::Other(format!(
             "cartridge erase refused: the chip in {device} reported serial {serial} when the \
