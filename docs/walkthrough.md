@@ -113,7 +113,7 @@ tapectl initialized at ~/.tapectl
   config:   ~/.tapectl/config.toml
   escrow:   age1pq1tr9fyrxtcst048g5zkhe…(the whole key)
             FINGERPRINT <64 hexadecimal digits>
-            (the SECRET was printed above — transcribe it now onto paper and check it with `age-keygen -y escrow.key | sha256sum`; ADR-0005)
+            (the SECRET was printed above — transcribe it now onto paper and check it with `age-keygen -y | sha256sum`, typing the secret without the spaces, then Enter and Ctrl-D; ADR-0005)
   tar:      tar (GNU tar) 1.35 (found at /usr/bin/tar)
 
 next steps:
