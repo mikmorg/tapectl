@@ -4945,6 +4945,12 @@ The whole-project review of 2.3.0 (`docs/audits/2026-12-09-whole-project-review-
        damage: before tar, the envelope unpack, and the slice decrypt. The fix,
        `full_at_exit` plus checks of the status files, moved `RESTORE_SH_SHA256` a second
        time, in a commit of its own. That is within RX-3's authorization.
+     - **After the chain, one change.** CI's blocking `cargo audit` (item 323) failed on a new
+       advisory, RUSTSEC-2026-0662, in `p521` 0.14.0, which comes in through `hpke` under age
+       0.13. P-521 is not used: tapectl's keys are `mlkem768x25519`, and P-521 is never used to
+       sign. `Cargo.lock` moves `p521` to 0.14.1, and nothing else. After the change these
+       pass: the golden pins, both recorded tapes (with the real age), tenant isolation, and
+       the lib's crypto tests. Every leg's result stands for it.
      - **The pins** that moved are the ones item 341 names: `FILE_1_LTO8`, `FILE_1_LTO6` and
        `RESTORE_SH_SHA256` (twice), each in a commit of its own. RECOVERY.md, File 0, the seal,
        MANIFEST, the front index and the tables are byte-identical to 2.3.0's.
