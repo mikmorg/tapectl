@@ -15,30 +15,14 @@
 //! that does not parse included — and leaves every other command's errors
 //! at 2. No tape is touched: the drive paths here do not exist.
 
-use std::path::Path;
-use std::process::{Command, Output};
 use tempfile::TempDir;
 
-fn tapectl(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("TAPECTL_HOME")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("failed to spawn tapectl binary")
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::run as tapectl;
 
 fn initialised_home() -> TempDir {
-    let home = TempDir::new().unwrap();
-    let out = tapectl(home.path(), &["init", "--no-escrow"]);
-    assert!(
-        out.status.success(),
-        "init failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    home
+    cli::init_home(&["--no-escrow"])
 }
 
 const NO_DRIVE: &str = "/nonexistent/tapectl-verify-exit-nst";
@@ -140,15 +124,11 @@ fn a_mistyped_label_is_named_back_and_never_warned_about_ssh() {
         .unwrap();
     }
     let over_ssh = |label: &str| {
-        Command::new(env!("CARGO_BIN_EXE_tapectl"))
+        cli::tapectl(home.path())
             .args(["volume", "verify", label, "--device", NO_DRIVE])
-            .env("HOME", home.path())
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("TAPECTL_HOME")
             .env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22")
             .env_remove("TMUX")
             .env_remove("STY")
-            .stdin(std::process::Stdio::null())
             .output()
             .expect("failed to spawn tapectl binary")
     };

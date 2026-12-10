@@ -14,30 +14,14 @@
 //! `audit` invocation, a command line that does not parse included, to 70
 //! and leaves every other command's errors at 2.
 
-use std::path::Path;
-use std::process::{Command, Output};
 use tempfile::TempDir;
 
-fn tapectl(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("TAPECTL_HOME")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("failed to spawn tapectl binary")
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::run as tapectl;
 
 fn initialised_home() -> TempDir {
-    let home = TempDir::new().unwrap();
-    let out = tapectl(home.path(), &["init", "--no-escrow"]);
-    assert!(
-        out.status.success(),
-        "init failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    home
+    cli::init_home(&["--no-escrow"])
 }
 
 /// An audit of a unit that does not exist stops on an error: no verdict, so

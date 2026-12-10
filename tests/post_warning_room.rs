@@ -6,40 +6,12 @@
 //! is `staging::tests::stage_create_refuses_a_slice_size_the_post_warning_room_cannot_hold`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
-fn run(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("TAPECTL_HOME")
-        .env_remove("TAPECTL_CONFIG")
-        .output()
-        .expect("failed to spawn tapectl binary")
-}
-
-fn text(out: &Output) -> String {
-    format!(
-        "exit={:?}\nstdout={}\nstderr={}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
-}
-
-fn ok(home: &Path, args: &[&str]) -> Output {
-    let out = run(home, args);
-    assert!(
-        out.status.success(),
-        "`tapectl {}` failed\n{}",
-        args.join(" "),
-        text(&out)
-    );
-    out
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{ok, run, shown as text};
 
 fn config_path(home: &Path) -> PathBuf {
     home.join(".tapectl").join("config.toml")

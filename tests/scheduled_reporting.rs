@@ -13,29 +13,12 @@
 //! comes from the catalog.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use tempfile::TempDir;
 
-fn tapectl(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("TAPECTL_HOME")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("failed to spawn tapectl binary")
-}
-
-fn ok(home: &Path, args: &[&str]) -> Output {
-    let out = tapectl(home, args);
-    assert!(
-        out.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{ok, run as tapectl};
 
 fn json(out: &Output) -> serde_json::Value {
     let text = String::from_utf8_lossy(&out.stdout);
@@ -43,9 +26,7 @@ fn json(out: &Output) -> serde_json::Value {
 }
 
 fn initialised_home() -> TempDir {
-    let home = TempDir::new().unwrap();
-    ok(home.path(), &["init", "--no-escrow"]);
-    home
+    cli::init_home(&["--no-escrow"])
 }
 
 /// Fact 1: the verdict is in the JSON and is the exit code.
@@ -210,13 +191,9 @@ fn what_is_pending_is_in_status_json() {
 }
 
 fn tapectl_env(home: &Path, args: &[&str], env: (&str, &str)) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
+    cli::tapectl(home)
         .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("TAPECTL_HOME")
         .env(env.0, env.1)
-        .stdin(std::process::Stdio::null())
         .output()
         .expect("failed to spawn tapectl binary")
 }

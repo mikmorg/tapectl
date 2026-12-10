@@ -15,30 +15,15 @@
 //! the ones the table covers. No tape is touched: the drive paths here do
 //! not exist.
 
-use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use tempfile::TempDir;
 
-fn tapectl(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("TAPECTL_HOME")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("failed to spawn tapectl binary")
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::run as tapectl;
 
 fn initialised_home() -> TempDir {
-    let home = TempDir::new().unwrap();
-    let out = tapectl(home.path(), &["init", "--no-escrow"]);
-    assert!(
-        out.status.success(),
-        "init failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    home
+    cli::init_home(&["--no-escrow"])
 }
 
 const NO_DRIVE: &str = "/nonexistent/tapectl-write-exit-nst";

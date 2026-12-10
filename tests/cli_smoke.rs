@@ -19,6 +19,13 @@ use std::process::Command;
 use tapectl::cli::Cli;
 use tempfile::TempDir;
 
+#[path = "common/cli.rs"]
+mod cli;
+// `cli::run` detaches stdin, so `cli::consent::confirm`'s non-interactive
+// branch is exercised whatever stdin the suite runs with (issue #237's
+// `volume abort` tests spell it `run_tapectl_noninteractive`).
+use cli::{run as run_tapectl, run as run_tapectl_noninteractive};
+
 /// clap's own consistency check: catches conflicting ids, invalid
 /// defaults, duplicate short flags, etc. across the whole derive tree.
 #[test]
@@ -434,17 +441,6 @@ fn parses_config_check() {
     }
 }
 
-/// Run the real `tapectl` binary with `arg` and a `HOME` pinned to `home`,
-/// so nothing touches the operator's real `~/.tapectl`.
-fn run_tapectl(home: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .output()
-        .expect("failed to spawn tapectl binary")
-}
-
 /// Issue #172's single most important check: `init` must not write a config
 /// `tapectl` itself then refuses to load. Before this issue, `init` wrote six
 /// keys (`logging.level`, `logging.format`, `labels.format`,
@@ -636,10 +632,8 @@ fn logs_are_uncoloured_when_stderr_is_not_a_terminal() {
     let home = TempDir::new().expect("tempdir");
     assert!(run_tapectl(home.path(), &["init"]).status.success());
 
-    let out = Command::new(env!("CARGO_BIN_EXE_tapectl"))
+    let out = cli::tapectl(home.path())
         .args(["--verbose", "config", "show"])
-        .env("HOME", home.path())
-        .env_remove("XDG_CONFIG_HOME")
         .env_remove("NO_COLOR")
         .output()
         .expect("failed to spawn tapectl binary");
@@ -940,10 +934,8 @@ fn issue_233_db_fsck_repair_can_fix_a_database_ordinary_commands_refuse_to_open(
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
     }
     let behind = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_tapectl"))
+        cli::tapectl(home.path())
             .args(args)
-            .env("HOME", home.path())
-            .env_remove("XDG_CONFIG_HOME")
             .env(tapectl::db::PENDING_TEST_MIGRATION_ENV, "1")
             .output()
             .expect("failed to spawn tapectl binary")
@@ -2171,25 +2163,6 @@ fn issue_228_a_bare_relative_config_emits_no_spurious_permissions_warning() {
         !stderr.contains("could not set restrictive permissions"),
         "the empty derived home produced a second, confusing warning; stderr={stderr:?}"
     );
-}
-
-/// Issue #237's investigation: `volume abort`'s `--yes`/`-y` promise against
-/// the global flag (`src/cli/mod.rs`'s `Cli::yes`,
-/// `#[arg(long, short, global = true)]`) versus `VolumeCommands::Abort`'s
-/// own local `#[arg(long)] yes: bool`.
-///
-/// Like `run_tapectl`, but with stdin explicitly detached rather than
-/// inherited, so `cli::consent::confirm`'s non-interactive branch is
-/// exercised deterministically no matter what stdin this suite itself
-/// happens to be run with.
-fn run_tapectl_noninteractive(home: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("failed to spawn tapectl binary")
 }
 
 /// Minimal fixture for issue #244's CLI gate: one unit with exactly one
