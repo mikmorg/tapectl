@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "tapectl"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "age",
  "age-core",
