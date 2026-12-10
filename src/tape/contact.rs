@@ -891,9 +891,9 @@ impl<'a> ContactGuard<'a> {
     /// row (ADR-0012 item 341, RX-5). An inert guard (no row) is an error
     /// too: there is nothing to stamp.
     pub fn record_volume_required(&self, volume_id: i64) -> Result<()> {
-        let id = self.id.ok_or_else(|| {
-            TapectlError::Other("the contact row was not recorded".to_string())
-        })?;
+        let id = self
+            .id
+            .ok_or_else(|| TapectlError::Other("the contact row was not recorded".to_string()))?;
         self.conn.execute(
             "UPDATE cartridge_contacts SET volume_id = ?2 WHERE id = ?1",
             params![id, volume_id],
@@ -911,9 +911,9 @@ impl<'a> ContactGuard<'a> {
         hook: Hook,
         capture: &MamCapture,
     ) -> Result<i64> {
-        let id = self.id.ok_or_else(|| {
-            TapectlError::Other("the contact row was not recorded".to_string())
-        })?;
+        let id = self
+            .id
+            .ok_or_else(|| TapectlError::Other("the contact row was not recorded".to_string()))?;
         let row = crate::tape::mam_journal::JournalRow::from_capture(
             Some(id),
             trigger.as_str(),

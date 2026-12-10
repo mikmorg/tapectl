@@ -154,10 +154,7 @@ impl RawSelection {
     /// positions by format (RAW-1): such a dump needs no plan.
     fn fixed_only(&self) -> bool {
         !self.is_all()
-            && self
-                .types
-                .iter()
-                .all(|t| FIXED_FILES.contains(&t.as_str()))
+            && self.types.iter().all(|t| FIXED_FILES.contains(&t.as_str()))
             && self
                 .positions
                 .iter()
@@ -1397,7 +1394,10 @@ pub(crate) mod tests {
             );
             assert!(report.all_verified(), "{:?}", report.files);
             let text = ending_lines(&report).join("\n");
-            assert!(text.contains("File 0 (the ID thunk) did not read"), "{text}");
+            assert!(
+                text.contains("File 0 (the ID thunk) did not read"),
+                "{text}"
+            );
         }
 
         #[test]
