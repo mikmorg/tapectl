@@ -2796,6 +2796,292 @@ pub fn sealed_range_holder(volume_alias: &str) -> String {
     format!("{volume_alias}.status = 'sealed'")
 }
 
+// ── A spanning stage set's owed run (ADR-0012 item 343, candidate 1) ──
+//
+// One rule, asked by the planner (`volume::write::plan_span_set` and
+// `refuse_runs_that_do_not_join`), `--for-location`
+// (`for_location::staged_set_plan` and `span_in_progress`) and `audit`
+// (`owed_by_copy_count`), which each derived it by hand before:
+//
+// - a stage set is a SPAN IN PROGRESS when it has a `range` row on a sealed
+//   volume ([`sealed_range`]);
+// - a slice of it is OWED while its [`slice_copies`] are below the set's
+//   copy floor ([`copy_floor`] of the resolved policy's
+//   `copy_floor_base`, never `min_copies`: 2b4ce900);
+// - its OWED RUN is the lowest owed slice to the highest, inclusive, so a
+//   slice between them that is not owed is written too (a volume holds one
+//   unbroken run of a set, item 122; `layout-session.md` "What the plan
+//   works from").
+//
+// Each caller still chooses its own sets (the planner the staged ones,
+// `audit` every version not reclaimable or purged, `--for-location` one
+// version's): only the rule lives here.
+
+/// A SQL boolean: the `writes` row `write_alias` is a `range` row (#478)
+/// on a sealed volume `volume_alias` ([`sealed_range_holder`]): its stage
+/// set is a span in progress, and the row marks where it stands (ADR-0012
+/// items 86, 122 and 288). **Never a copy count.**
+///
+/// `also_on` is SQL for a list of volume ids whose `range` rows count
+/// whatever their status (`{volume_alias}.id IN {also_on}`): the volumes a
+/// write carries a run FROM, a `volume rewrite`'s source after its erase
+/// included ([`has_sealed_range`]'s `carried_from`, T5.3). `None` for the
+/// rule alone.
+pub fn sealed_range(write_alias: &str, volume_alias: &str, also_on: Option<&str>) -> String {
+    match also_on {
+        None => format!(
+            "{write_alias}.status = 'range' AND {}",
+            sealed_range_holder(volume_alias)
+        ),
+        Some(ids) => format!(
+            "{write_alias}.status = 'range'
+               AND ({}
+                    OR {volume_alias}.id IN {ids})",
+            sealed_range_holder(volume_alias)
+        ),
+    }
+}
+
+/// A SQL value: the last (`last`) or first written slice number of the
+/// `writes` row `write_alias`, the edge by which a run joins a range
+/// ([`sealed_ranges_adjoining`]). Embeds the aliases `wp` and `sl`.
+pub fn range_edge(write_alias: &str, last: bool) -> String {
+    let aggregate = if last { "MAX" } else { "MIN" };
+    format!(
+        "(SELECT {aggregate}(sl.slice_number) FROM write_positions wp
+                      JOIN stage_slices sl ON sl.id = wp.stage_slice_id
+                     WHERE wp.write_id = {write_alias}.id AND wp.status = 'written')"
+    )
+}
+
+/// The one rule of which sealed ranges a run of a stage set joins (ADR-0012
+/// items 86 and 300): the volumes (label, generation) holding a sealed
+/// `range` of `set` whose last written slice (`last`) or first is `edge`,
+/// in write order. A run `first..=last` joins the ranges ending at
+/// `first - 1` (`last: true`) and beginning at `last + 1` (`last: false`).
+/// `volume::write::continuation_generation_refusal` and `audit`'s
+/// `span_in_progress` both ask it; `for_location`'s
+/// `continued_range_locations` asks the same join of [`sealed_range`] and
+/// [`range_edge`] for the places.
+pub fn sealed_ranges_adjoining(
+    conn: &Connection,
+    set: i64,
+    last: bool,
+    edge: i64,
+) -> crate::error::Result<Vec<(String, Option<String>)>> {
+    Ok(conn
+        .prepare(&format!(
+            "SELECT v.label, v.media_type FROM writes w
+             JOIN volumes v ON v.id = w.volume_id
+             WHERE w.stage_set_id = ?1 AND {range}
+               AND {edge} = ?2
+             ORDER BY w.id",
+            range = sealed_range("w", "v", None),
+            edge = range_edge("w", last),
+        ))?
+        .query_map(params![set, edge], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Whether the stage set `stage_set_id` is a span in progress: it has a
+/// [`sealed_range`] row. One statement.
+///
+/// `carried_from` is the planner's (`volume::write::plan_span_set`): the
+/// volumes this write carries a run FROM (a `volume rewrite`'s source, a
+/// compaction's), whose `range` rows count whatever their status, so the
+/// rewrite's rehearsal (source sealed), its write after the erase (source
+/// retired) and `compact-write` plan the same slices (T5.3; ADR-0012 items
+/// 106 and 288). `None` asks the rule alone (`--for-location`).
+pub fn has_sealed_range(
+    conn: &Connection,
+    stage_set_id: i64,
+    carried_from: Option<&[i64]>,
+) -> crate::error::Result<bool> {
+    let base = |range: String| {
+        format!(
+            "SELECT EXISTS(SELECT 1 FROM writes w JOIN volumes v ON v.id = w.volume_id
+                            WHERE w.stage_set_id = ?1 AND {range})"
+        )
+    };
+    Ok(match carried_from {
+        None => conn.query_row(
+            &base(sealed_range("w", "v", None)),
+            params![stage_set_id],
+            |r| r.get(0),
+        )?,
+        Some(ids) => conn.query_row(
+            &base(sealed_range(
+                "w",
+                "v",
+                Some("(SELECT value FROM json_each(?2))"),
+            )),
+            params![
+                stage_set_id,
+                serde_json::to_string(ids).expect("ids serialize")
+            ],
+            |r| r.get(0),
+        )?,
+    })
+}
+
+/// A span's owed run: its first and last slice numbers, inclusive, and the
+/// copy floor its slices were judged against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwedRun {
+    pub first: i64,
+    pub last: i64,
+    pub floor: i64,
+}
+
+/// The copy floor a spanning set's slices are judged against: the unit's
+/// [`copy_floor`] of `resolved`'s `copy_floor_base` (#493, ADR-0012 item
+/// 149), never its `min_copies`.
+fn span_floor(
+    config: &crate::config::Config,
+    resolved: &crate::policy::ResolvedPolicy,
+    unit_status: &str,
+) -> i64 {
+    copy_floor(config, resolved.copy_floor_base(), unit_status)
+}
+
+/// The run from the lowest of `owed` to the highest; `None` when empty.
+fn run_of(owed: impl IntoIterator<Item = i64>, floor: i64) -> Option<OwedRun> {
+    let owed: Vec<i64> = owed.into_iter().collect();
+    match (owed.iter().min(), owed.iter().max()) {
+        (Some(&first), Some(&last)) => Some(OwedRun { first, last, floor }),
+        _ => None,
+    }
+}
+
+/// The slice numbers of `stage_set_id` short of its copy floor (their
+/// [`slice_copies`] below it), in slice order, with the floor. One
+/// statement. The rule alone, whether or not the set spans: the compaction
+/// refusal (`volume::write::refuse_runs_that_do_not_join`) asks it of the
+/// slices already staged.
+pub fn slices_short_of_floor(
+    conn: &Connection,
+    config: &crate::config::Config,
+    resolved: &crate::policy::ResolvedPolicy,
+    unit_status: &str,
+    stage_set_id: i64,
+) -> crate::error::Result<(Vec<i64>, i64)> {
+    let floor = span_floor(config, resolved, unit_status);
+    let short = slice_copies(conn, stage_set_id)?
+        .into_iter()
+        .filter(|s| s.copies < floor)
+        .map(|s| s.slice_number)
+        .collect();
+    Ok((short, floor))
+}
+
+/// The owed run of a stage set the caller already knows is a span in
+/// progress (it chose its sets by [`sealed_range`]): its slices short of
+/// the floor ([`slices_short_of_floor`]), lowest to highest. `None` when
+/// none is owed. One statement: `audit`'s `owed_by_copy_count` and
+/// `--for-location`'s `span_in_progress` select their sets themselves.
+pub fn owed_run_of_spanning_set(
+    conn: &Connection,
+    config: &crate::config::Config,
+    resolved: &crate::policy::ResolvedPolicy,
+    unit_status: &str,
+    stage_set_id: i64,
+) -> crate::error::Result<Option<OwedRun>> {
+    let (short, floor) = slices_short_of_floor(conn, config, resolved, unit_status, stage_set_id)?;
+    Ok(run_of(short, floor))
+}
+
+/// The owed run of the stage set `stage_set_id`: `None` when it is no span
+/// in progress ([`has_sealed_range`]) or owes no slice. One statement for a
+/// set with no sealed range, two for one with
+/// (`for_location::staged_set_plan`).
+pub fn owed_run(
+    conn: &Connection,
+    config: &crate::config::Config,
+    resolved: &crate::policy::ResolvedPolicy,
+    unit_status: &str,
+    stage_set_id: i64,
+) -> crate::error::Result<Option<OwedRun>> {
+    if !has_sealed_range(conn, stage_set_id, None)? {
+        return Ok(None);
+    }
+    owed_run_of_spanning_set(conn, config, resolved, unit_status, stage_set_id)
+}
+
+/// The volumes a write carries a run of a stage set FROM (a `volume
+/// rewrite`'s source, a compaction's: the volumes whose `compact-LABEL`
+/// staging holds its staged slices), for [`owed_run_carried`].
+pub struct CarriedFrom<'a> {
+    /// `(volume id, label)` of each source.
+    pub sources: &'a [(i64, String)],
+    /// The `stage_slices` ids of the set that are staged.
+    pub staged: &'a std::collections::BTreeSet<i64>,
+}
+
+/// The planner's owed run (`volume::write::plan_span_set`): [`owed_run`],
+/// with the set planned as if the volumes it is carried from hold nothing,
+/// so the run they hold is owed (T5.3; ADR-0012 items 106 and 288). Their
+/// `range` rows count toward [`has_sealed_range`] whatever their status; a
+/// slice a source holds is owed when it is staged (carried), and a source
+/// that [`counts_as_copy`] is one copy fewer of it.
+pub fn owed_run_carried(
+    conn: &Connection,
+    config: &crate::config::Config,
+    resolved: &crate::policy::ResolvedPolicy,
+    unit_status: &str,
+    stage_set_id: i64,
+    carried_from: &CarriedFrom<'_>,
+) -> crate::error::Result<Option<OwedRun>> {
+    let ids: Vec<i64> = carried_from.sources.iter().map(|(id, _)| *id).collect();
+    if !has_sealed_range(conn, stage_set_id, Some(&ids))? {
+        return Ok(None);
+    }
+    let floor = span_floor(config, resolved, unit_status);
+    let mut owed = Vec::new();
+    for s in slice_copies(conn, stage_set_id)? {
+        let mut copies = s.copies;
+        let mut carried = false;
+        for (volume_id, label) in carried_from.sources {
+            if source_holds(conn, *volume_id, s.stage_slice_id)? {
+                carried |= carried_from.staged.contains(&s.stage_slice_id);
+                if counts_as_copy(conn, label)? {
+                    copies -= 1;
+                }
+            }
+        }
+        if copies < floor || carried {
+            owed.push(s.slice_number);
+        }
+    }
+    Ok(run_of(owed, floor))
+}
+
+/// `volume_id` holds a written position of the slice in a `completed` or
+/// `range` write.
+fn source_holds(conn: &Connection, volume_id: i64, slice_id: i64) -> crate::error::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM write_positions wp JOIN writes w ON w.id = wp.write_id
+                        WHERE w.volume_id = ?1 AND wp.stage_slice_id = ?2
+                          AND w.status IN ('completed', 'range') AND wp.status = 'written')",
+        params![volume_id, slice_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// A SQL boolean: the stage set `id_expr` has a `range` row on SOME volume,
+/// whatever the volume's status (ADR-0012 item 121): its slices are on
+/// different volumes and its staging is released slice by slice (item
+/// 129). **Not** [`sealed_range`]: `stage clean`'s release rule
+/// (`staging::clean`) asks of any range row, a span in progress of a
+/// sealed one.
+pub fn holds_a_range(id_expr: &str) -> String {
+    format!(
+        "EXISTS (
+             SELECT 1 FROM writes w
+             WHERE w.stage_set_id = {id_expr} AND w.status = 'range'
+         )"
+    )
+}
+
 /// The volumes the escrow kit's cover sheet speaks of
 /// (`crypto::escrow_kit`): its count of sealed volumes, the media generations
 /// it names the drives for, and the places it lists the tapes at. Sealed,
@@ -7216,6 +7502,227 @@ pub(crate) mod tests {
                 },
             ]
         );
+    }
+
+    // ── a spanning set's owed run (ADR-0012 item 343, candidate 1) ──
+
+    /// The resolved policy of `SpanCatalog`'s unit under the default config
+    /// (a copy floor of 2).
+    fn span_policy(c: &SpanCatalog) -> crate::policy::ResolvedPolicy {
+        let unit = crate::db::queries::get_unit_by_name(&c.conn, "span")
+            .unwrap()
+            .unwrap();
+        crate::policy::resolve(&c.conn, &crate::config::Config::default(), &unit).unwrap()
+    }
+
+    fn retire(c: &SpanCatalog, volume: i64) {
+        c.conn
+            .execute(
+                "UPDATE volumes SET status = 'retired' WHERE id = ?1",
+                params![volume],
+            )
+            .unwrap();
+    }
+
+    /// A span in progress is a `range` row on a SEALED volume: a `completed`
+    /// write is none, a range on a retired volume is none, and the planner's
+    /// carried-from volumes count whatever their status.
+    #[test]
+    fn a_sealed_range_is_a_range_row_on_a_sealed_volume() {
+        let c = SpanCatalog::new();
+        let snap = c.version(1, "staged");
+        let set = c.stage_set(snap, 4);
+        let a = c.volume("SPAN-A", None);
+        let b = c.volume("SPAN-B", None);
+        c.whole(set, 4, b);
+        assert!(!has_sealed_range(&c.conn, set, None).unwrap(), "whole only");
+        c.range(set, a, 1, 2, 4);
+        assert!(has_sealed_range(&c.conn, set, None).unwrap());
+        assert!(has_sealed_range(&c.conn, set, Some(&[][..])).unwrap());
+        retire(&c, a);
+        assert!(!has_sealed_range(&c.conn, set, None).unwrap(), "retired");
+        assert!(!has_sealed_range(&c.conn, set, Some(&[][..])).unwrap());
+        assert!(
+            has_sealed_range(&c.conn, set, Some(&[a][..])).unwrap(),
+            "a carried-from volume counts whatever its status"
+        );
+        assert!(!has_sealed_range(&c.conn, set, Some(&[b][..])).unwrap());
+        assert!(!has_sealed_range(&c.conn, 9999, None).unwrap());
+    }
+
+    /// The owed run runs from the lowest owed slice to the highest, a slice
+    /// between them that is not owed included (item 122), judged against the
+    /// copy floor; a set with no sealed range has no owed run, though its
+    /// slices may be short of the floor.
+    #[test]
+    fn the_owed_run_is_the_lowest_owed_slice_to_the_highest() {
+        let c = SpanCatalog::new();
+        let snap = c.version(1, "current");
+        let set = c.stage_set(snap, 5);
+        let config = crate::config::Config::default();
+        let resolved = span_policy(&c);
+        let b = c.volume("SPAN-B", None);
+        c.whole(set, 5, b);
+        assert_eq!(
+            slices_short_of_floor(&c.conn, &config, &resolved, "active", set).unwrap(),
+            (vec![1, 2, 3, 4, 5], 2),
+            "one copy each, a floor of 2"
+        );
+        assert_eq!(
+            owed_run(&c.conn, &config, &resolved, "active", set).unwrap(),
+            None,
+            "no sealed range: not a span in progress"
+        );
+
+        let a = c.volume("SPAN-A", None);
+        let d = c.volume("SPAN-D", None);
+        c.range(set, a, 1, 2, 5);
+        c.range(set, d, 4, 4, 5);
+        let run = Some(OwedRun {
+            first: 3,
+            last: 5,
+            floor: 2,
+        });
+        assert_eq!(
+            slices_short_of_floor(&c.conn, &config, &resolved, "active", set).unwrap(),
+            (vec![3, 5], 2)
+        );
+        assert_eq!(
+            owed_run(&c.conn, &config, &resolved, "active", set).unwrap(),
+            run,
+            "slice 4 is not owed but lies in the run"
+        );
+        assert_eq!(
+            owed_run_of_spanning_set(&c.conn, &config, &resolved, "active", set).unwrap(),
+            run
+        );
+
+        // Every slice at the floor: a span with nothing owed.
+        let e = c.volume("SPAN-E", None);
+        c.whole(set, 5, e);
+        assert_eq!(
+            owed_run(&c.conn, &config, &resolved, "active", set).unwrap(),
+            None
+        );
+    }
+
+    /// The planner's owed run plans a set as if the volumes it is carried
+    /// from hold nothing: their range counts as a span in progress whatever
+    /// their status, a staged slice they hold is owed, and one that counts as
+    /// a copy is one copy fewer.
+    #[test]
+    fn the_carried_owed_run_plans_the_source_as_holding_nothing() {
+        let c = SpanCatalog::new();
+        let snap = c.version(1, "current");
+        let set = c.stage_set(snap, 4);
+        let config = crate::config::Config::default();
+        let resolved = span_policy(&c);
+        let a = c.volume("SPAN-A", None);
+        let b = c.volume("SPAN-B", None);
+        let e = c.volume("SPAN-E", None);
+        c.range(set, a, 1, 2, 4);
+        c.whole(set, 4, b);
+        c.whole(set, 4, e);
+        let sources = vec![(a, "SPAN-A".to_string())];
+        let none = std::collections::BTreeSet::new();
+        let staged: std::collections::BTreeSet<i64> =
+            [c.slice(set, 1), c.slice(set, 2)].into_iter().collect();
+        let carried = |staged| {
+            owed_run_carried(
+                &c.conn,
+                &config,
+                &resolved,
+                "active",
+                set,
+                &CarriedFrom {
+                    sources: &sources,
+                    staged,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            owed_run(&c.conn, &config, &resolved, "active", set).unwrap(),
+            None,
+            "every slice at the floor"
+        );
+        assert_eq!(
+            carried(&none),
+            None,
+            "slices 1-2 at three copies, less the source's, meet the floor"
+        );
+        let run = Some(OwedRun {
+            first: 1,
+            last: 2,
+            floor: 2,
+        });
+        assert_eq!(carried(&staged), run, "the staged slices it carries");
+
+        // The source retired (a rewrite after its erase): its range still
+        // marks the span; it is no copy, so nothing is subtracted.
+        retire(&c, a);
+        assert_eq!(
+            owed_run(&c.conn, &config, &resolved, "active", set).unwrap(),
+            None
+        );
+        assert_eq!(carried(&none), None);
+        assert_eq!(carried(&staged), run);
+    }
+
+    /// The ranges a run joins: a sealed range whose last (or first) written
+    /// slice is the edge, in write order; a retired one joins none.
+    #[test]
+    fn a_run_joins_the_sealed_ranges_at_its_edges() {
+        let c = SpanCatalog::new();
+        let snap = c.version(1, "current");
+        let set = c.stage_set(snap, 6);
+        let a = c.volume("SPAN-A", None);
+        let d = c.volume("SPAN-D", None);
+        c.range(set, a, 1, 2, 6);
+        c.range(set, d, 5, 6, 6);
+        let lto6 = |label: &str| vec![(label.to_string(), Some("LTO-6".to_string()))];
+        assert_eq!(
+            sealed_ranges_adjoining(&c.conn, set, true, 2).unwrap(),
+            lto6("SPAN-A")
+        );
+        assert_eq!(
+            sealed_ranges_adjoining(&c.conn, set, false, 5).unwrap(),
+            lto6("SPAN-D")
+        );
+        assert!(sealed_ranges_adjoining(&c.conn, set, true, 3)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            sealed_ranges_adjoining(&c.conn, set, false, 1).unwrap(),
+            lto6("SPAN-A"),
+            "a range begins at its first written slice"
+        );
+        assert!(sealed_ranges_adjoining(&c.conn, set, false, 3)
+            .unwrap()
+            .is_empty());
+        retire(&c, a);
+        assert!(sealed_ranges_adjoining(&c.conn, set, true, 2)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// `stage clean`'s range test asks of a range row on any volume, a
+    /// retired one included: not the span-in-progress rule.
+    #[test]
+    fn holds_a_range_reads_a_range_row_on_any_volume() {
+        let c = SpanCatalog::new();
+        let snap = c.version(1, "current");
+        let set = c.stage_set(snap, 3);
+        let a = c.volume("SPAN-A", None);
+        let held = || c.scalar(&holds_a_range("?1"), set);
+        assert_eq!(held(), 0);
+        c.whole(set, 3, a);
+        assert_eq!(held(), 0, "a completed write is no range");
+        let b = c.volume("SPAN-B", None);
+        c.range(set, b, 1, 1, 3);
+        retire(&c, b);
+        assert_eq!(held(), 1);
+        assert!(!has_sealed_range(&c.conn, set, None).unwrap());
     }
 
     /// #493 (ADR-0012 item 149) reaches the span planner: a span in progress
