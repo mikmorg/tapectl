@@ -63,12 +63,24 @@ pub struct RawRestoreReport {
     /// `volume-format-v3.md` §5.1 R2): the end of the tape, so `p` and every
     /// later planned file are not on it.
     pub end_of_data_at: Option<i32>,
+    /// What the dump could not read on a damaged tape, and what it read
+    /// instead (RAW-1, ADR-0012 item 341): a File 0 that did not read or
+    /// parse, a front index that did not read. Empty for a whole tape.
+    pub damage: Vec<String>,
 }
 
-/// What `restore raw-volume` says of a tape that ended early (#420): where,
-/// and each planned file it did not read, as RESTORE.sh's `--verify` says it
-/// (`NOT ON TAPE`, not a failure). Empty for any other tape.
+/// What `restore raw-volume` says of a damaged tape (RAW-1: what it could
+/// not read, and what it read instead) and of a tape that ended early (#420:
+/// where, and each planned file it did not read, as RESTORE.sh's `--verify`
+/// says it, `NOT ON TAPE`, not a failure). Empty for a whole tape that did
+/// not end early.
 pub fn ending_lines(report: &RawRestoreReport) -> Vec<String> {
+    // RAW-1 (ADR-0012 item 341): what a damaged tape did not give, first.
+    let mut lines: Vec<String> = report
+        .damage
+        .iter()
+        .map(|line| format!("  DAMAGED: {line}"))
+        .collect();
     let first = match (report.ended_after, report.end_of_data_at) {
         (Some(k), _) => format!(
             "  the tape ended early: its seal marker, file {}, says it ended after file {k}; \
@@ -82,9 +94,9 @@ pub fn ending_lines(report: &RawRestoreReport) -> Vec<String> {
              are not on it (not a failure)",
             report.not_on_tape.len()
         ),
-        (None, None) => return Vec::new(),
+        (None, None) => return lines,
     };
-    let mut lines = vec![first];
+    lines.push(first);
     lines.extend(
         report
             .not_on_tape
@@ -138,6 +150,20 @@ impl RawSelection {
         self.positions.is_empty() && self.types.is_empty()
     }
 
+    /// Whether every file this names is one of files 0 to 3, at fixed
+    /// positions by format (RAW-1): such a dump needs no plan.
+    fn fixed_only(&self) -> bool {
+        !self.is_all()
+            && self
+                .types
+                .iter()
+                .all(|t| FIXED_FILES.contains(&t.as_str()))
+            && self
+                .positions
+                .iter()
+                .all(|p| (0..FIXED_FILES.len() as i32).contains(p))
+    }
+
     fn selects(&self, entry: &format::ParsedIndexEntry) -> bool {
         self.is_all()
             || self.positions.contains(&entry.position)
@@ -186,8 +212,17 @@ pub fn restore_raw(
 }
 
 /// [`restore_raw`], dumping only the files `selection` names (issue #417).
-/// A listed position the front index does not have is refused after File 3
-/// is read and before anything is written.
+/// A listed position the plan does not have is refused after the plan is
+/// read and before anything is written.
+///
+/// RAW-1 (ADR-0012 item 341): a damaged tape dumps what it can, as every
+/// other reader of it reads on (`volume-format-v3.md` §1.2 rule 2). A File 0
+/// that does not read, or reads and does not parse, leaves the label, the
+/// uuid and the pointers unknown; the front index is File 3 by format, and
+/// the label is its. A front index that does not read gives way to the seal
+/// marker's own copy of it, found by File 0's pointer. A selection of files
+/// 0 to 3 only (`--only restore_sh`) needs neither: they are at fixed
+/// positions. What could not be read is in [`RawRestoreReport::damage`].
 pub fn restore_raw_selected(
     store: &mut dyn Store,
     dest: &Path,
@@ -195,31 +230,81 @@ pub fn restore_raw_selected(
     selection: &RawSelection,
 ) -> Result<RawRestoreReport> {
     selection.check_types()?;
+    let mut damage: Vec<String> = Vec::new();
+    // Files that did not read here: not read again, and not dumped.
+    let mut unreadable: Vec<i32> = Vec::new();
     // File 0: the ID thunk. Small and bounded (plain TOML text), so buffering
     // it into a Vec here (like `volume_identify` does) is fine — only the
     // per-content-file loop below needs to stream.
     // Bounded (issue #400): read no further than `SMALL_FILE_CAP`.
-    let thunk_bytes = crate::store::read_small_bytes(store, 0, "ID thunk")?;
-    let thunk_text = String::from_utf8_lossy(&thunk_bytes).to_string();
-    // Before anything else of it is interpreted (ADR-0012 item 15).
-    format::check_id_thunk_readable(&thunk_text)?;
-    let identity = format::parse_id_thunk_identity(&thunk_text)?;
-    let pointers = format::parse_id_thunk_layout_pointers(&thunk_text)?;
+    let thunk_text = match crate::store::read_small_bytes(store, 0, "ID thunk") {
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).to_string()),
+        Err(e) => {
+            damage.push(format!(
+                "File 0 (the ID thunk) did not read, and is not dumped: {e}"
+            ));
+            unreadable.push(0);
+            None
+        }
+    };
+    let (identity, pointers) = match &thunk_text {
+        None => (None, None),
+        Some(text) => {
+            // Before anything else of it is interpreted (ADR-0012 item 15):
+            // what it states and this tapectl does not know is refused; a
+            // damaged File 0 is read on (§1.2 rule 2).
+            format::check_id_thunk_readable(text)?;
+            let identity = format::parse_id_thunk_identity(text);
+            if let Err(e) = &identity {
+                damage.push(format!(
+                    "File 0 (the ID thunk) is damaged: its label and uuid did not parse ({e})"
+                ));
+            }
+            let pointers = format::parse_id_thunk_layout_pointers(text);
+            if let Err(e) = &pointers {
+                damage.push(format!(
+                    "File 0 (the ID thunk) is damaged: its [layout] pointers did not parse ({e})"
+                ));
+            }
+            (identity.ok(), pointers.ok())
+        }
+    };
 
+    let plan = read_plan(
+        store,
+        pointers.as_ref(),
+        selection,
+        &mut damage,
+        &mut unreadable,
+    )?;
+    let label = identity
+        .as_ref()
+        .map(|i| i.label.clone())
+        .or_else(|| plan.label().map(str::to_string));
     if let Some(expected) = expect_label {
-        if expected != identity.label {
-            return Err(TapectlError::Other(format!(
-                "wrong tape: expected label \"{expected}\", found \"{}\" (uuid {})",
-                identity.label, identity.uuid
-            )));
+        match &label {
+            Some(found) if found == expected => {}
+            Some(found) => {
+                return Err(TapectlError::Other(format!(
+                    "wrong tape: expected label \"{expected}\", found \"{found}\" (uuid {})",
+                    identity.as_ref().map_or(UNKNOWN, |i| i.uuid.as_str())
+                )))
+            }
+            None => {
+                return Err(TapectlError::Other(format!(
+                    "--from {expected}: the tape's label could not be read ({}), so this \
+                     cannot be shown to be that tape. Nothing was dumped; run it again \
+                     without --from to dump what can be read",
+                    damage.join("; ")
+                )))
+            }
         }
     }
+    for line in &damage {
+        tracing::warn!("raw-volume: {line}");
+    }
 
-    // File 3 (by pointer, but always 3 per format §1): the front index.
-    let fi_bytes =
-        crate::store::read_small_bytes(store, pointers.front_index as u32, "front index")?;
-    let fi_text = String::from_utf8_lossy(&fi_bytes).to_string();
-    let entries = format::parse_front_index(&fi_text)?;
+    let mut entries = plan.entries();
     for p in &selection.positions {
         if !entries.iter().any(|e| e.position == *p) {
             return Err(TapectlError::Other(format!(
@@ -231,21 +316,30 @@ pub fn restore_raw_selected(
             )));
         }
     }
+    entries.retain(|e| !unreadable.contains(&e.position));
 
     // #420 (`volume-format-v3.md` §5.1 R1): on a tape that may end early,
     // where it ended is learnt from its seal before any data slice is read,
     // and nothing after that is read (R3). File 3 is the plan; the seal,
     // found by §1.2 rule 6, says which of its files are on the tape. Only a
     // selection that reaches the slices needs it: every file before the
-    // first data slice is on every sealed tape (§5.2 W4).
-    let ending = end_of_tape(
-        store,
-        &thunk_text,
-        &fi_bytes,
-        &pointers,
-        &entries,
-        selection,
-    )?;
+    // first data slice is on every sealed tape (§5.2 W4). A plan that is
+    // the seal's own copy lists only what is on the tape.
+    let ending = match &plan {
+        Plan::FrontIndex { bytes, doc } => {
+            // The seal's planned position: File 0's pointer, else File 3's
+            // own `seal_marker` entry (`store::locate_seal`).
+            let planned = pointers.map(|p| p.seal_marker).or_else(|| {
+                doc.files
+                    .iter()
+                    .rev()
+                    .find(|e| e.type_label == "seal_marker")
+                    .map(|e| e.position)
+            });
+            end_of_tape(store, bytes, planned, &entries, selection)?
+        }
+        Plan::Seal { .. } | Plan::Fixed => None,
+    };
     let (entries, mut not_on_tape) = match ending {
         None => (entries, Vec::new()),
         Some(k) => {
@@ -390,8 +484,9 @@ pub fn restore_raw_selected(
     }
 
     Ok(RawRestoreReport {
-        label: identity.label,
-        uuid: identity.uuid,
+        label: label.unwrap_or_else(|| UNKNOWN.to_string()),
+        uuid: identity.map_or_else(|| UNKNOWN.to_string(), |i| i.uuid),
+        damage,
         files_dumped: files.len(),
         bytes_written: bytes_written_total,
         verified_count,
@@ -402,6 +497,144 @@ pub fn restore_raw_selected(
         not_on_tape,
         end_of_data_at,
     })
+}
+
+/// What a dump says of a label or a uuid it could not read (RAW-1).
+const UNKNOWN: &str = "(unknown)";
+
+/// The front index is File 3 by format (`volume-format-v3.md` §1), whatever
+/// a damaged File 0 says.
+const FRONT_INDEX_POSITION: u32 = 3;
+
+/// Files 0 to 3, in position order: at fixed positions on every tape by
+/// format (§1), so they dump with no plan to name them (RAW-1).
+const FIXED_FILES: [&str; 4] = ["id_thunk", "system_guide", "restore_sh", "front_index"];
+
+/// Where a dump's list of the tape's files came from (RAW-1).
+enum Plan {
+    /// File 3, the front index: its bytes as read, and what they say.
+    FrontIndex {
+        bytes: Vec<u8>,
+        doc: format::ParsedFrontIndex,
+    },
+    /// The seal marker's own copy of the front index: the files on the
+    /// tape, File 3's size and hash among them.
+    Seal(format::ParsedSeal),
+    /// No plan read, and none needed: files 0 to 3 at their fixed
+    /// positions, with no size to trim to and no hash to verify by.
+    Fixed,
+}
+
+impl Plan {
+    /// The label the plan states.
+    fn label(&self) -> Option<&str> {
+        match self {
+            Plan::FrontIndex { doc, .. } => Some(&doc.volume),
+            Plan::Seal(seal) => Some(&seal.volume),
+            Plan::Fixed => None,
+        }
+    }
+
+    fn entries(&self) -> Vec<format::ParsedIndexEntry> {
+        match self {
+            Plan::FrontIndex { doc, .. } => doc.files.clone(),
+            Plan::Seal(seal) => seal.files.clone(),
+            Plan::Fixed => FIXED_FILES
+                .iter()
+                .enumerate()
+                .map(|(position, kind)| format::ParsedIndexEntry {
+                    position: position as i32,
+                    type_label: (*kind).to_string(),
+                    size_bytes: None,
+                    sha256_encrypted: None,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The plan a dump reads the tape by (RAW-1): File 3; else, for a selection
+/// of files 0 to 3 only, their fixed positions; else the seal marker's own
+/// copy of the front index, found by File 0's pointer. What did not read is
+/// added to `damage`. A seal this tapectl must not read is refused by name
+/// (§1.2 rule 1); no plan at all is an error that names what does dump.
+fn read_plan(
+    store: &mut dyn Store,
+    pointers: Option<&format::IdThunkLayoutPointers>,
+    selection: &RawSelection,
+    damage: &mut Vec<String>,
+    unreadable: &mut Vec<i32>,
+) -> Result<Plan> {
+    match crate::store::read_small_bytes(store, FRONT_INDEX_POSITION, "front index") {
+        Ok(bytes) => match format::parse_front_index_document(&String::from_utf8_lossy(&bytes)) {
+            Ok(doc) => return Ok(Plan::FrontIndex { bytes, doc }),
+            Err(e) => damage.push(format!("the front index (file 3) does not parse: {e}")),
+        },
+        Err(e) => {
+            damage.push(format!(
+                "the front index (file 3) did not read, and is not dumped: {e}"
+            ));
+            unreadable.push(FRONT_INDEX_POSITION as i32);
+        }
+    }
+    if selection.fixed_only() {
+        damage.push(
+            "files 0 to 3 are at fixed positions, and are dumped by them: with no plan to \
+             give their sizes and hashes, each is dumped as the tape holds it (block padding \
+             included) and is unverified"
+                .to_string(),
+        );
+        return Ok(Plan::Fixed);
+    }
+    let Some(planned) = pointers.and_then(|p| u32::try_from(p.seal_marker).ok()) else {
+        return Err(no_plan(
+            damage,
+            "File 0 gives no pointer to the seal marker, so the seal's own copy of the front \
+             index cannot be found",
+        ));
+    };
+    let (position, bytes) = match crate::store::locate_seal(store, planned) {
+        crate::store::SealLocation::File { position, bytes } => (position, bytes),
+        crate::store::SealLocation::Oversized { position } => {
+            return Err(no_plan(
+                damage,
+                &format!("file {position}, where the seal marker would be, is too large to be one"),
+            ))
+        }
+        crate::store::SealLocation::Absent => {
+            return Err(no_plan(damage, "the medium holds no seal marker"))
+        }
+        crate::store::SealLocation::Unreadable { position, error } => {
+            return Err(no_plan(
+                damage,
+                &format!("the seal marker (file {position}) did not read: {error}"),
+            ))
+        }
+    };
+    let seal = format::parse_seal_marker(&String::from_utf8_lossy(&bytes)).map_err(|e| {
+        no_plan(
+            damage,
+            &format!("file {position} is not a seal marker this tapectl reads: {e}"),
+        )
+    })?;
+    if let Some(why) = seal.refusal() {
+        return Err(TapectlError::Other(why));
+    }
+    damage.push(format!(
+        "the files are dumped by the seal marker's own copy of the front index (file \
+         {position})"
+    ));
+    Ok(Plan::Seal(seal))
+}
+
+/// The refusal of a dump that found no plan of the tape's files (RAW-1).
+fn no_plan(damage: &[String], why: &str) -> TapectlError {
+    TapectlError::Other(format!(
+        "restore raw-volume: no list of this tape's files could be read: {}; and {why}. \
+         Nothing was dumped. Files 0 to 3 are at fixed positions and dump without one: \
+         `--only restore_sh` takes RESTORE.sh, `--positions 0,1,2,3` all four",
+        damage.join("; ")
+    ))
 }
 
 /// A read error part-way through a dumped file (DI-10, #613): the drive's
@@ -435,9 +668,8 @@ fn not_kept(
 /// tape (R2), as before 1.6.0.
 fn end_of_tape(
     store: &mut dyn Store,
-    thunk_text: &str,
     fi_bytes: &[u8],
-    pointers: &format::IdThunkLayoutPointers,
+    planned: Option<i32>,
     entries: &[format::ParsedIndexEntry],
     selection: &RawSelection,
 ) -> Result<Option<u32>> {
@@ -456,17 +688,14 @@ fn end_of_tape(
     if !reaches_slices {
         return Ok(None);
     }
-    let (Ok(fi_position), Ok(planned)) = (
-        u32::try_from(pointers.front_index),
-        u32::try_from(pointers.seal_marker),
-    ) else {
+    let Some(planned) = planned.and_then(|p| u32::try_from(p).ok()) else {
         return Ok(None);
     };
     let located = crate::volume::rebuild::locate_and_judge_seal(
         store,
-        thunk_text,
+        "",
         format::without_nul_padding(fi_bytes),
-        fi_position,
+        FRONT_INDEX_POSITION,
         planned,
     );
     match located.verdict {
@@ -1173,17 +1402,29 @@ pub(crate) mod tests {
 
         #[test]
         fn a_damaged_front_index_dumps_by_the_seals_copy_and_says_so() {
-            let data = b"the slice of a tape whose front index is damaged".to_vec();
-            let mut store = build_synthetic_tape("RAWFI", &data);
-            store.files[3] = DAMAGED_FRONT_INDEX.to_vec();
+            use crate::volume::restore::short_tape::{self, LABEL};
+            // A tape the write path wrote and sealed: its seal's copy of the
+            // front index is whole, File 3's own size and hash in it.
+            let mut t = short_tape::full_tape();
+            let planned = t.planned_seal as usize;
+            t.store.files[3] = DAMAGED_FRONT_INDEX.to_vec();
             let tmp = TempDir::new().unwrap();
-            let report = restore_raw(&mut store, tmp.path(), Some("RAWFI"))
+            let report = restore_raw(&mut t.store, tmp.path(), Some(LABEL))
                 .unwrap_or_else(|e| panic!("a damaged front index stopped the dump: {e}"));
-            assert_eq!(report.files_dumped, 6, "{:?}", report.files);
-            assert!(report.all_verified(), "{:?}", report.files);
+            assert_eq!(report.files_dumped, planned + 1, "{:?}", report.files);
             assert_eq!(
-                fs::read(tmp.path().join("0004_data_slice.bin")).unwrap(),
-                data
+                report.mismatched_count, 1,
+                "only File 3, the damaged one: {:?}",
+                report.files
+            );
+            assert_eq!(
+                report
+                    .files
+                    .iter()
+                    .filter(|f| f.verified == Some(false))
+                    .map(|f| f.position)
+                    .collect::<Vec<_>>(),
+                [3]
             );
             let text = ending_lines(&report).join("\n");
             assert!(text.contains("the front index (file 3)"), "{text}");
@@ -1192,6 +1433,7 @@ pub(crate) mod tests {
                 "{text}"
             );
 
+            let data = b"the slice of a tape whose front index is damaged".to_vec();
             // `--only restore_sh` needs neither File 3 nor the seal: RESTORE.sh
             // is file 2 by format. The seal is made unreadable to show it is
             // never read.
