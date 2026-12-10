@@ -14,10 +14,6 @@
 //! whatever was in flight, as it does after any crash. The handler runs on
 //! `ctrlc`'s own thread, not in signal context, so printing and exiting
 //! there are safe.
-//!
-//! The flag is consumed where an interruption is handled
-//! ([`clear_interrupted`]): a stop is reported by the phase it reaches, and
-//! does not linger to fire again in a later one.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -52,6 +48,7 @@ impl Signals {
         self.interrupted.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
     fn clear(&self) {
         self.interrupted.store(false, Ordering::SeqCst);
         self.count.store(0, Ordering::SeqCst);
@@ -110,14 +107,6 @@ pub fn is_interrupted() -> bool {
         return true;
     }
     STATE.is_interrupted()
-}
-
-/// Consume the stop request once it has been handled, so it cannot fire
-/// again in a later phase, and so the next signal is a first one again.
-pub fn clear_interrupted() {
-    #[cfg(test)]
-    interrupt_this_thread(false);
-    STATE.clear();
 }
 
 /// `Err(TapectlError::Interrupted)` naming where the run stopped and how

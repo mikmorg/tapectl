@@ -554,6 +554,7 @@ pub fn slice_bytes_on_tape(slice_size: u64) -> u64 {
 
 /// The largest `slice_size` whose slice plus the seal ([`SEAL_ALLOWANCE_BYTES`])
 /// fits in `budget` bytes of tape; `None` when not even the seal fits.
+#[cfg(test)]
 pub fn max_slice_size_within(budget: u64) -> Option<u64> {
     if budget < slice_bytes_on_tape(1) + SEAL_ALLOWANCE_BYTES {
         return None;
