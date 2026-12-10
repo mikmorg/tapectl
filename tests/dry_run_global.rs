@@ -15,34 +15,11 @@
 //! deliberate: two of the four bugs lived in `main.rs`'s dispatch, not in
 //! the command bodies, so a library-level call could not have caught them.
 
-use std::process::Command;
 use tempfile::TempDir;
 
-fn run_tapectl(home: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .output()
-        .expect("failed to spawn tapectl binary")
-}
-
-fn ok(home: &std::path::Path, args: &[&str]) -> std::process::Output {
-    let out = run_tapectl(home, args);
-    assert!(
-        out.status.success(),
-        "`tapectl {}` failed ({:?})\nstdout={}\nstderr={}",
-        args.join(" "),
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    out
-}
-
-fn db(home: &std::path::Path) -> rusqlite::Connection {
-    tapectl::db::open(&home.join(".tapectl").join("tapectl.db")).expect("open catalog")
-}
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{count, db, ok, run as run_tapectl};
 
 /// Name of the location a row currently points at, `None` when unset.
 fn location_of(
@@ -62,10 +39,6 @@ fn location_of(
     )
     .optional()
     .unwrap()
-}
-
-fn count(conn: &rusqlite::Connection, sql: &str) -> i64 {
-    conn.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
 /// `init` plus two shelves and one registered cartridge carrying two
@@ -1690,10 +1663,8 @@ fn db_fsck_repair_dry_run_is_reachable_on_a_database_ordinary_open_refuses() {
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
     }
 
-    let out = Command::new(env!("CARGO_BIN_EXE_tapectl"))
+    let out = cli::tapectl(home.path())
         .args(["db", "fsck", "--repair", "--dry-run"])
-        .env("HOME", home.path())
-        .env_remove("XDG_CONFIG_HOME")
         .env(tapectl::db::PENDING_TEST_MIGRATION_ENV, "1")
         .output()
         .expect("failed to spawn tapectl binary");

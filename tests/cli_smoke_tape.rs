@@ -4,19 +4,14 @@
 //! stage or status output stays in cli_smoke.rs.
 
 use rusqlite::params;
-use std::process::Command;
 use tempfile::TempDir;
 
-/// Run the real `tapectl` binary with `arg` and a `HOME` pinned to `home`,
-/// so nothing touches the operator's real `~/.tapectl`.
-fn run_tapectl(home: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .output()
-        .expect("failed to spawn tapectl binary")
-}
+#[path = "common/cli.rs"]
+mod cli;
+// `cli::run` detaches stdin, so `cli::consent::confirm`'s non-interactive
+// branch is exercised whatever stdin the suite runs with (issue #237's
+// `volume abort` tests spell it `run_tapectl_noninteractive`).
+use cli::{run as run_tapectl, run as run_tapectl_noninteractive};
 
 /// Issue #391 / #299 (ADR-0012 2026-10-06 item 11): `cartridge info` shows
 /// the cartridge's wear — the chip's lifetime attributes and the drive's
@@ -244,25 +239,6 @@ fn write_paths_refuse_an_unconfigured_device_by_name() {
         err.contains("[[backends.lto]]"),
         "a write path with no configured backend must say so; got:\n{err}"
     );
-}
-
-/// Issue #237's investigation: `volume abort`'s `--yes`/`-y` promise against
-/// the global flag (`src/cli/mod.rs`'s `Cli::yes`,
-/// `#[arg(long, short, global = true)]`) versus `VolumeCommands::Abort`'s
-/// own local `#[arg(long)] yes: bool`.
-///
-/// Like `run_tapectl`, but with stdin explicitly detached rather than
-/// inherited, so `cli::consent::confirm`'s non-interactive branch is
-/// exercised deterministically no matter what stdin this suite itself
-/// happens to be run with.
-fn run_tapectl_noninteractive(home: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("failed to spawn tapectl binary")
 }
 
 /// Minimal FK-satisfying fixture for `volume abort`'s Tier-2 gate: a

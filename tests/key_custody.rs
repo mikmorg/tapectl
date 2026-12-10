@@ -4,49 +4,20 @@
 //! `~/.tapectl`.
 
 use std::path::Path;
-use std::process::{Command, Output};
 
 use tempfile::TempDir;
+
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{ok, run, stderr, stdout};
 
 /// The operator tenant every test here initialises.
 const OP: &str = "op";
 
-fn run(home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("failed to spawn tapectl binary")
-}
-
-fn stdout(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-
-fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
-fn ok(home: &Path, args: &[&str]) -> Output {
-    let o = run(home, args);
-    assert!(
-        o.status.success(),
-        "`tapectl {}` failed\nstdout: {}\nstderr: {}",
-        args.join(" "),
-        stdout(&o),
-        stderr(&o)
-    );
-    o
-}
-
 /// `init` with the default escrow identity (ADR-0005), so the operator
 /// tenant carries the escrow row.
 fn init_home() -> TempDir {
-    let home = TempDir::new().unwrap();
-    ok(home.path(), &["init", "--operator", OP]);
-    home
+    cli::init_home(&["--operator", OP])
 }
 
 /// A borderless table row's cells: runs of two or more spaces divide them.

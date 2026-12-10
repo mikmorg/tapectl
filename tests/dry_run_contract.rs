@@ -59,8 +59,11 @@
 
 use clap::CommandFactory;
 use std::collections::HashSet;
-use std::process::Command;
 use tempfile::TempDir;
+
+#[path = "common/cli.rs"]
+mod cli;
+use cli::{ok, run as run_tapectl};
 
 /// One clap leaf's dry-run disposition.
 #[derive(Debug)]
@@ -509,28 +512,6 @@ fn every_clap_leaf_has_exactly_one_table_verdict() {
         "TABLE names leaves that no longer exist in the clap tree: {stale:?} — remove the \
          stale entry"
     );
-}
-
-fn run_tapectl(home: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_tapectl"))
-        .args(args)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .output()
-        .expect("failed to spawn tapectl binary")
-}
-
-fn ok(home: &std::path::Path, args: &[&str]) -> std::process::Output {
-    let out = run_tapectl(home, args);
-    assert!(
-        out.status.success(),
-        "`tapectl {}` failed ({:?})\nstdout={}\nstderr={}",
-        args.join(" "),
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    out
 }
 
 /// Every [`Verdict::Refuses`] entry, run for real against the compiled
