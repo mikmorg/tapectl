@@ -245,6 +245,16 @@ holding at most one unbroken range of a stage set, in slice order. Its
 version is as covered as its least-covered slice.
 _Avoid_: piece, part, fragment, chunk (an age chunk is 64 KiB of ciphertext)
 
+**Owed run**:
+The slices of a spanning stage set that a tape still owes: from its lowest
+slice short of the copy floor to its highest, inclusive, once the set has a
+Range on a sealed volume (a slice between them that is not owed is written
+too, since a tape holds one unbroken range). A set with no such Range is owed
+whole. `policy::coverage` alone decides it (ADR-0012 item 343), for the write,
+`--for-location`, audit and the compaction refusal.
+_Avoid_: owed slices (the run includes slices between that are not owed),
+the gap
+
 **Current**:
 A snapshot that has been sealed onto a volume and still counts. **More than one
 snapshot of a unit may be current at once** — archiving a new version does not
@@ -436,6 +446,14 @@ it and where the cartridge's identity came from. tapectl reads it before it
 trusts anything else on a tape, and every consent to overwrite one rests on it.
 _Avoid_: ID thunk outside the format documents (the same file, by its format
 name), header, label (the volume's name, which File 0 carries)
+
+**Tape map**:
+What a reader learns of a volume from the tape alone, before any slice: File 0,
+the front index (File 3) and the seal, judged by `volume-format-v3.md` §1.2
+(rule 6 finds and accepts the seal at its planned position). tapectl reads it
+in one module, `volume::tape_map` (ADR-0012 item 343); the heir's RESTORE.sh
+keeps its own reader.
+_Avoid_: layout (the plan a write session works from), table of contents
 
 **Drive**:
 A tape drive tapectl reads and writes through. A drive declares the one
