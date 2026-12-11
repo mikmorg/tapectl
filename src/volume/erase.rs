@@ -519,7 +519,7 @@ enum File0Read {
 }
 
 fn read_file0(store: &mut dyn Store) -> File0Read {
-    match crate::store::read_small(store, 0) {
+    match crate::volume::tape_map::read_file0_small(store) {
         Ok(SmallRead::Bytes(b)) => File0Read::Bytes(b),
         Ok(SmallRead::Oversized) => File0Read::Oversized,
         Err(_) => File0Read::Unreadable,
@@ -551,7 +551,7 @@ fn identify(
         (ContactOutcome::IdentityMismatch { found: None }, File0Read::Bytes(b))
             if !b.is_empty() =>
         {
-            seal_by_front_index(store)
+            crate::volume::tape_map::seal_by_front_index_plan(store)
         }
         _ => None,
     };
@@ -702,34 +702,6 @@ fn identify(
         report,
         file0: file0_read,
     }
-}
-
-/// DI-8 (#613): the seal of a tape whose File 0 does not parse, found by
-/// `volume-format-v3.md` §1.2 rule 6 at the planned position File 3's
-/// `seal_marker` entry gives (File 0's own pointer is part of the damage),
-/// and accepted as rule 6 accepts one: at the planned position, or before it
-/// as a short seal. A seal this tapectl must not interpret (a feature it does
-/// not know) still names a tapectl volume. `None` when File 3 is no front
-/// index, plans no seal, or no seal reads there: the tape is then reported as
-/// it was. Files are found by spacing filemarks, never by READ POSITION.
-fn seal_by_front_index(store: &mut dyn Store) -> Option<(u32, format::ParsedSeal)> {
-    let SmallRead::Bytes(fi) = crate::store::read_small(store, 3).ok()? else {
-        return None;
-    };
-    let fi = String::from_utf8_lossy(format::without_nul_padding(&fi)).into_owned();
-    let planned = format::parse_front_index(&fi)
-        .ok()?
-        .iter()
-        .find(|e| e.type_label == "seal_marker")
-        .and_then(|e| u32::try_from(e.position).ok())?;
-    let crate::store::SealLocation::File { position, bytes } =
-        crate::store::locate_seal(store, planned)
-    else {
-        return None;
-    };
-    let seal = format::parse_seal_marker(&String::from_utf8_lossy(&bytes)).ok()?;
-    (position == planned || seal.refusal().is_some() || seal.is_short_seal_at(position))
-        .then_some((position, seal))
 }
 
 /// The words of the note that says a given-up volume of this catalog wears
