@@ -15,6 +15,7 @@ mod heir;
 
 use std::time::{Duration, Instant};
 
+use heir::faults;
 use heir::{Heir, Shape, Tape, Who, UNIT_B};
 
 /// The tape position of slice `n` (from 1) of `unit`.
@@ -84,14 +85,10 @@ fn a_kill_while_a_slice_is_read_ahead_ends_at_once_where_nothing_reaps_orphans()
     let p = slice_pos(&t, UNIT_B, 2);
     let dest = h.dest("out");
     let kb = h.key(Who::TenantB).to_string_lossy().into_owned();
-    let slow = format!("{p}:30");
+    let held = faults::held_read(p);
     let args = ["--restore", "--key", &kb, "--to", dest.to_str().unwrap()];
-    let mut r = h.spawn(&args, &[("FAKE_DD_SLOW", slow.as_str())]);
-    let until = Instant::now() + Duration::from_secs(60);
-    while !h.root.path().join("state/dd.slow").exists() {
-        assert!(Instant::now() < until, "{}", r.text());
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let mut r = h.spawn(&args, &held.env());
+    held.wait(&h, &mut r);
     // Positive control: slice 2 is being read ahead, slowly.
     assert!(
         live_of_run(&h).iter().any(|(_, c)| c == "sleep"),
@@ -113,6 +110,8 @@ fn a_kill_while_a_slice_is_read_ahead_ends_at_once_where_nothing_reaps_orphans()
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    // The kill ended the read ahead; nothing is left to release.
+    held.release(&h);
     let text = r.text();
     assert_eq!(code, 143, "{text}");
     // Positive control: the kill orphaned the read's tools to this process,
@@ -273,14 +272,14 @@ fn work_dirs_in(dest: &std::path::Path) -> Vec<String> {
 fn a_second_ctrl_c_during_the_cleanup_does_not_stop_it() {
     let t = Tape::build(&Shape::two());
     let p = slice_pos(&t, UNIT_B, 2);
-    let slow = format!("{p}:30");
+    let held = faults::held_read(p);
     for group in [false, true] {
         let h = Heir::of(&t);
         slow_cleanup(&h);
         let dest = h.dest("out");
         let kb = h.key(Who::TenantB).to_string_lossy().into_owned();
         let args = ["--restore", "--key", &kb, "--to", dest.to_str().unwrap()];
-        let envs = [("FAKE_DD_SLOW", slow.as_str())];
+        let envs = held.env();
         let mut r = if group {
             h.spawn_group(&args, &envs)
         } else {
@@ -293,7 +292,7 @@ fn a_second_ctrl_c_during_the_cleanup_does_not_stop_it() {
                 r.signal(sig)
             }
         };
-        wait_for_file(&h, &r, "dd.slow");
+        held.wait(&h, &mut r);
         // Positive control: the work directory holds the decrypted envelopes.
         let w = work_dirs_in(&dest);
         assert_eq!(w.len(), 1, "{w:?}");
@@ -310,6 +309,7 @@ fn a_second_ctrl_c_during_the_cleanup_does_not_stop_it() {
         wait_for_file(&h, &r, "in-cleanup");
         send(&r, "INT");
         let (code, text) = end_of(&mut r);
+        held.release(&h);
         let what = format!("group {group}: {text}");
         assert_eq!(code, 130, "{what}");
         assert_eq!(work_dirs_in(&dest), Vec::<String>::new(), "{what}");

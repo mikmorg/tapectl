@@ -22,6 +22,8 @@
 
 #![allow(dead_code)]
 
+pub mod faults;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -990,6 +992,9 @@ exit 0
 
 /// `dd if=<tape> [of=FILE] bs=...`: one tape file per call. `FAKE_DD_FAIL=N`
 /// makes the read of file N fail with an I/O error and lose the position.
+/// `FAKE_DD_SLOW=N:S` makes the read of file N write `dd.slow` and sleep S
+/// seconds first; with `FAKE_DD_HOLD` set it sleeps until the test releases
+/// it instead (`faults::held_read`, #636).
 const FAKE_DD: &str = r#"#!/bin/sh
 T="$FAKE_TAPE"
 D="$FAKE_FILES"
@@ -1020,8 +1025,17 @@ case "$pos" in
     exit 0 ;;
 esac
 if [ -n "${FAKE_DD_SLOW:-}" ] && [ "${FAKE_DD_SLOW%%:*}" = "$pos" ]; then
-  : >"$T/dd.slow"
-  sleep "${FAKE_DD_SLOW#*:}"
+  if [ -n "${FAKE_DD_HOLD:-}" ]; then
+    # Held until the test ends this sleep (faults::HeldRead::release; #636),
+    # at most 60 s.
+    echo $$ >"$T/dd.hold"
+    echo 1 >>"$T/fired.held-read"
+    : >"$T/dd.slow"
+    sleep 60
+  else
+    : >"$T/dd.slow"
+    sleep "${FAKE_DD_SLOW#*:}"
+  fi
 fi
 if [ -e "$D/.fail.$pos" ]; then
   echo "dd: error reading '/dev/nst0': Input/output error" >&2
