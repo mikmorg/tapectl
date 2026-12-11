@@ -2775,24 +2775,20 @@ pub fn index_holder(volume_alias: &str) -> String {
 /// The volume a `range` row (`writes.status = 'range'`, #478) is asked on
 /// when the question is "is a span in progress here, and where does it
 /// stand?" (ADR-0012 items 86, 122 and 288): sealed, **whatever its observed
-/// condition**. The `range` half stays at the call site; this is the volume
-/// half.
-///
-/// Its callers are the planner's mirrors of one rule:
-/// `volume::write::sealed_ranges_adjoining` (which ranges a run joins),
-/// `volume::write::plan_span_set` (whether a set is a span in progress),
-/// `for_location`'s `staged_set_plan`, `continued_range_locations` and
-/// `span_in_progress`, and `audit`'s `owed_by_copy_count`. A quarantined
+/// condition**. The volume half of [`sealed_range`], and private to this
+/// module since ADR-0012 item 343: callers ask [`sealed_range`],
+/// [`has_sealed_range`], the owed run ([`owed_run`] and its kin) or
+/// [`sealed_ranges_adjoining`], never this half with a `range` test of
+/// their own (`tests/coverage_owns_volume_status.rs` holds it). A quarantined
 /// sealed tape's range still marks where its span stands; which of its
 /// slices are owed is [`slice_copies`]'s count against the floor, and that
 /// count asks [`eligible`], so a quarantined tape's slices are owed again.
 ///
 /// "Sealed" is the status alone, as [`every_slice_on_sealed_volume_sql`]
 /// reads it (coordinator fork X33): a verify's quarantine does not undo a
-/// seal. The same rows as [`index_holder`] (`audit`'s
-/// `span_in_progress_findings` asks that one for the same span question),
-/// spelled `= 'sealed'` as the call sites wrote it. **Never a copy count.**
-pub fn sealed_range_holder(volume_alias: &str) -> String {
+/// seal. The same rows as [`index_holder`], spelled `= 'sealed'` as the
+/// call sites wrote it. **Never a copy count.**
+fn sealed_range_holder(volume_alias: &str) -> String {
     format!("{volume_alias}.status = 'sealed'")
 }
 
@@ -2818,7 +2814,7 @@ pub fn sealed_range_holder(volume_alias: &str) -> String {
 // version's): only the rule lives here.
 
 /// A SQL boolean: the `writes` row `write_alias` is a `range` row (#478)
-/// on a sealed volume `volume_alias` ([`sealed_range_holder`]): its stage
+/// on a sealed volume `volume_alias` (`sealed_range_holder`): its stage
 /// set is a span in progress, and the row marks where it stands (ADR-0012
 /// items 86, 122 and 288). **Never a copy count.**
 ///

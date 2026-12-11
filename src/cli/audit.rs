@@ -2712,10 +2712,10 @@ fn next_cartridge_action(joined: Option<&(String, String)>) -> String {
 
 /// #589 (T5.1 Build item 5): the versions whose slices are owed in the
 /// planner's sense and which the statement above does not name: a stage set
-/// with a `range` row on a sealed volume and a slice short of its copy
-/// floor, exactly as `for_location::staged_set_plan` and
-/// `volume::write::plan_span_set` decide it (`coverage::slice_copies` against
-/// `coverage::copy_floor`), whatever the version's status (a `current` one
+/// with a `range` row on a sealed volume ([`policy::coverage::sealed_range`])
+/// and a slice short of its copy floor, its run
+/// [`policy::coverage::owed_run_of_spanning_set`]'s (the rule the planner
+/// and `--for-location` ask too), whatever the version's status (a `current` one
 /// owed by copy count included; a released one is not planned). `named` are
 /// the sets the statement above named already. One statement finds the sets
 /// with a sealed range; only those pay a policy resolve and a slice count.

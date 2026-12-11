@@ -918,11 +918,13 @@ fn scan_ranges(file: &str, src: &str) -> Vec<Hit> {
             if !range {
                 continue;
             }
-            let qualifier = (k >= 2 && matches!(toks[k - 1].1, Tok::Punct(".")))
-                .then(|| match &toks[k - 2].1 {
-                    Tok::Word(a) => a.to_string(),
-                    Tok::Hole(h) => format!("{{{h}}}"),
-                    _ => String::new(),
+            let qualifier =
+                (k >= 2 && matches!(toks[k - 1].1, Tok::Punct("."))).then(|| {
+                    match &toks[k - 2].1 {
+                        Tok::Word(a) => a.to_string(),
+                        Tok::Hole(h) => format!("{{{h}}}"),
+                        _ => String::new(),
+                    }
                 });
             let offset = toks[k].0;
             hits.push(Hit {

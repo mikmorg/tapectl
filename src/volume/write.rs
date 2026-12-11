@@ -8922,7 +8922,7 @@ fn compact_read_contacted(
 /// holds at most one unbroken range of a stage set and writes the run it was
 /// staged as. The slices the write would plan are the ones another source
 /// carries (staged under `compact-LABEL`) and the ones short of the copy
-/// floor ([`plan_span_set`]); a slice already staged whose copies meet the
+/// floor ([`coverage::slices_short_of_floor`]); a slice already staged whose copies meet the
 /// floor and that no source carries is not written, so it cannot break the
 /// run (#598 8-C2). Names the staging.
 fn refuse_runs_that_do_not_join(
@@ -9734,7 +9734,8 @@ struct SpanRow {
 ///   [`coverage::slice_copies`], are below the set's copy floor): from the
 ///   lowest owed slice to the highest, inclusive, so a slice between them
 ///   that is not owed is written too (a volume holds one unbroken run of a
-///   set, item 122);
+///   set, item 122). The rule is [`coverage::owed_run_carried`]'s, with the
+///   sources this write carries from planned as holding nothing;
 /// - otherwise **the whole set** ([`PlanClass::Queued`]): a set with no
 ///   range yet, and a set whose every slice already meets the floor (kept
 ///   staged, say by `--keep-staging`), which a write copies again.

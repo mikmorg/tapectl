@@ -589,12 +589,13 @@ fn padded_slices(
 /// An owed run of a span in progress: its first and last slice numbers.
 type OwedRun = (i64, i64);
 
-/// How the write plans a staged set (`volume::write::find_staged_data` and
-/// its `plan_span_set`, mirrored from the catalog; ADR-0012 items 122 and
-/// 288): its owed run ([`PlanClass::Owed`]) when it has a `range` row on a
-/// sealed volume and slices short of its copy floor, otherwise the whole set
-/// ([`PlanClass::Queued`]). Returns the class, the owed run, and the
-/// block-padded bytes the tape plans.
+/// How the write plans a staged set (ADR-0012 items 122 and 288): its owed
+/// run ([`PlanClass::Owed`]) when [`coverage::owed_run`] finds one (a
+/// `range` row on a sealed volume and slices short of its copy floor),
+/// otherwise the whole set ([`PlanClass::Queued`]). Returns the class, the
+/// owed run, and the block-padded bytes the tape plans. Unlike the
+/// planner's [`coverage::owed_run_carried`], it does not plan a set staged
+/// by `compact-read` or a rewrite as if its source held nothing.
 fn staged_set_plan(
     conn: &Connection,
     config: &Config,
