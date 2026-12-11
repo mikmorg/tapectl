@@ -324,22 +324,15 @@ pub fn restore_raw_selected(
     // first data slice is on every sealed tape (§5.2 W4). A plan that is
     // the seal's own copy lists only what is on the tape.
     let ending = match &plan {
-        Plan::FrontIndex(fi) => {
-            // The seal's planned position: File 0's pointer, else File 3's
-            // own `seal_marker` entry (`store::locate_seal`). The LAST such
-            // entry, where the map's readers take the first
-            // (`tape_map::seal_plan`): one on every tape this tapectl
-            // writes, kept as it was (ADR-0012 item 343).
-            let planned = pointers.map(|p| p.seal_marker).or_else(|| {
-                fi.doc
-                    .files
-                    .iter()
-                    .rev()
-                    .find(|e| e.type_label == "seal_marker")
-                    .map(|e| e.position)
-            });
-            end_of_tape(store, fi, planned, &entries, selection)?
-        }
+        Plan::FrontIndex(fi) => end_of_tape(
+            store,
+            fi,
+            pointers.map(|p| p.seal_marker),
+            label.as_deref().unwrap_or(&fi.doc.volume),
+            &entries,
+            selection,
+            &mut damage,
+        )?,
         Plan::Seal { .. } | Plan::Fixed => None,
     };
     let (entries, mut not_on_tape) = match ending {
@@ -664,12 +657,21 @@ fn not_kept(
 /// seal this tapectl must not interpret refuses the dump by name (§1.2
 /// rule 1). With no seal it accepts, the dump reads on as for an unsealed
 /// tape (R2), as before 1.6.0.
+///
+/// The seal is judged as `catalog rebuild` judges it
+/// ([`tape_map::judge_seal_by_both_plans`], #644): looked for where File 0's
+/// pointer (`file0_pointer`) plans it and, where File 3's `seal_marker` entry
+/// plans it elsewhere, there too (DI-7), and held to this tape's `label`. A
+/// seal found by File 3's plan alone is a damaged File 0, added to `damage`
+/// in rebuild's words. With no File 0 pointer, File 3's plan is the one.
 fn end_of_tape(
     store: &mut dyn Store,
     fi: &tape_map::FrontIndex,
-    planned: Option<i32>,
+    file0_pointer: Option<i32>,
+    label: &str,
     entries: &[format::ParsedIndexEntry],
     selection: &RawSelection,
+    damage: &mut Vec<String>,
 ) -> Result<Option<u32>> {
     // Every Layout 3 tape may end early (`volume-format-v3.md` §1.8): no
     // `requires` entry says so (D1).
@@ -686,10 +688,25 @@ fn end_of_tape(
     if !reaches_slices {
         return Ok(None);
     }
-    let Some(planned) = planned.and_then(|p| u32::try_from(p).ok()) else {
+    let front_index_plan = fi.seal_plan();
+    let Some(file0_pointer) =
+        file0_pointer.or_else(|| front_index_plan.and_then(|p| i32::try_from(p).ok()))
+    else {
         return Ok(None);
     };
-    let located = tape_map::find_seal(store, planned).judge(fi.true_bytes(), FRONT_INDEX_POSITION);
+    let (located, found_by_front_index) =
+        tape_map::judge_seal_by_both_plans(store, file0_pointer, fi, front_index_plan, label);
+    if let Some((file0, plan)) = found_by_front_index {
+        // DI-7: `catalog rebuild`'s words (`seal_pointer_lines`), for a dump.
+        let line = format!(
+            "File 0 says the seal marker is file {file0}, and none seals the tape there; the \
+             front index (file 3) plans it at file {plan}, where it was read and binds the \
+             front index (volume-format-v3.md §1.2 rule 6). File 0 is damaged: the tape is \
+             dumped as its seal says"
+        );
+        tracing::warn!("raw-volume: {line}");
+        damage.push(line);
+    }
     match located.verdict {
         format::SealVerdict::Refused(why) => Err(TapectlError::Other(why)),
         format::SealVerdict::Sealed(_) => Ok(located.ended_after),
