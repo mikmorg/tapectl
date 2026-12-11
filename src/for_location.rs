@@ -589,13 +589,15 @@ fn padded_slices(
 /// An owed run of a span in progress: its first and last slice numbers.
 type OwedRun = (i64, i64);
 
-/// How the write plans a staged set (ADR-0012 items 122 and 288): its owed
-/// run ([`PlanClass::Owed`]) when [`coverage::owed_run`] finds one (a
-/// `range` row on a sealed volume and slices short of its copy floor),
-/// otherwise the whole set ([`PlanClass::Queued`]). Returns the class, the
-/// owed run, and the block-padded bytes the tape plans. Unlike the
-/// planner's [`coverage::owed_run_carried`], it does not plan a set staged
-/// by `compact-read` or a rewrite as if its source held nothing.
+/// How the write plans a staged set (ADR-0012 items 122 and 288), by the
+/// planner's own rule, [`coverage::owed_run_carried`] (#640): its owed run
+/// ([`PlanClass::Owed`]) when there is one (a `range` row on a sealed volume,
+/// or on a volume the set is carried from, and slices owed), otherwise the
+/// whole set ([`PlanClass::Queued`]). A set staged by `compact-read` or a
+/// rewrite (its files under `compact-LABEL`) is planned as if the volumes
+/// it is carried from held nothing, as `volume::write::plan_span_set` plans
+/// it. Returns the class, the owed run, and the block-padded bytes the tape
+/// plans.
 fn staged_set_plan(
     conn: &Connection,
     config: &Config,
@@ -603,21 +605,57 @@ fn staged_set_plan(
     resolved: &ResolvedPolicy,
     stage_set_id: i64,
 ) -> Result<(PlanClass, Option<OwedRun>, u64)> {
-    match coverage::owed_run(conn, config, resolved, &unit.status, stage_set_id)? {
-        Some(owed) => {
-            let run = (owed.first, owed.last);
+    // `(id, slice number, encrypted bytes, staging path)`: one statement,
+    // the one `padded_slices` would read, so a set nothing carries costs
+    // what it did before.
+    let rows: Vec<(i64, i64, i64, Option<String>)> = conn
+        .prepare(
+            "SELECT id, slice_number, encrypted_bytes, staging_path FROM stage_slices
+              WHERE stage_set_id = ?1",
+        )?
+        .query_map(params![stage_set_id], |r| {
             Ok((
-                PlanClass::Owed,
-                Some(run),
-                padded_slices(conn, stage_set_id, false, Some(run))?,
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                r.get(3)?,
             ))
-        }
-        None => Ok((
-            PlanClass::Queued,
-            None,
-            padded_slices(conn, stage_set_id, false, None)?,
-        )),
-    }
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let sources = coverage::carrying_sources(
+        conn,
+        rows.iter()
+            .filter_map(|(_, _, _, path)| path.as_deref())
+            .filter_map(coverage::carried_from_label),
+    )?;
+    let staged: std::collections::BTreeSet<i64> = rows
+        .iter()
+        .filter(|(_, _, _, path)| path.is_some())
+        .map(|(id, ..)| *id)
+        .collect();
+    let owed = coverage::owed_run_carried(
+        conn,
+        config,
+        resolved,
+        &unit.status,
+        stage_set_id,
+        &coverage::CarriedFrom {
+            sources: &sources,
+            staged: &staged,
+        },
+    )?;
+    let run = owed.map(|owed| (owed.first, owed.last));
+    let bytes = rows
+        .iter()
+        .filter(|(_, n, _, _)| run.is_none_or(|(a, b)| (a..=b).contains(n)))
+        .map(|(_, _, bytes, _)| pad_to_blocks((*bytes).max(0) as u64, BLOCK_SIZE))
+        .sum();
+    let class = if run.is_some() {
+        PlanClass::Owed
+    } else {
+        PlanClass::Queued
+    };
+    Ok((class, run, bytes))
 }
 
 /// Where the tapes sit whose `range` of `stage_set_id` ends just before

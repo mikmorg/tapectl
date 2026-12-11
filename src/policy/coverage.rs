@@ -2797,7 +2797,9 @@ fn sealed_range_holder(volume_alias: &str) -> String {
 // One rule, asked by the planner (`volume::write::plan_span_set` and
 // `refuse_runs_that_do_not_join`), `--for-location`
 // (`for_location::staged_set_plan` and `span_in_progress`) and `audit`
-// (`owed_by_copy_count`), which each derived it by hand before:
+// (`owed_by_copy_count`), which each derived it by hand before. The planner
+// and `--for-location` plan a staged set by [`owed_run_carried`] (ADR-0012
+// item 344, #640):
 //
 // - a stage set is a SPAN IN PROGRESS when it has a `range` row on a sealed
 //   volume ([`sealed_range`]);
@@ -2887,7 +2889,8 @@ pub fn sealed_ranges_adjoining(
 /// compaction's), whose `range` rows count whatever their status, so the
 /// rewrite's rehearsal (source sealed), its write after the erase (source
 /// retired) and `compact-write` plan the same slices (T5.3; ADR-0012 items
-/// 106 and 288). `None` asks the rule alone (`--for-location`).
+/// 106 and 288). `None` asks the rule alone; `Some` of no volume asks the
+/// same.
 pub fn has_sealed_range(
     conn: &Connection,
     stage_set_id: i64,
@@ -2987,9 +2990,11 @@ pub fn owed_run_of_spanning_set(
 }
 
 /// The owed run of the stage set `stage_set_id`: `None` when it is no span
-/// in progress ([`has_sealed_range`]) or owes no slice. One statement for a
-/// set with no sealed range, two for one with
-/// (`for_location::staged_set_plan`).
+/// in progress ([`has_sealed_range`]) or owes no slice. The rule with no
+/// carried source: [`owed_run_carried`] with none plans the same run, and
+/// every caller that plans a staged set asks that (#640), so this is the
+/// tests' spelling of the rule alone.
+#[cfg(test)]
 pub fn owed_run(
     conn: &Connection,
     config: &crate::config::Config,
@@ -3049,6 +3054,34 @@ pub fn owed_run_carried(
         }
     }
     Ok(run_of(owed, floor))
+}
+
+/// The label of the volume a staged slice file is carried from: the name of
+/// its directory after `compact-` (what `compact-read`, and so `volume
+/// rewrite`, stage into); `None` for a file staged anywhere else.
+pub fn carried_from_label(staging_path: &str) -> Option<&str> {
+    std::path::Path::new(staging_path)
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("compact-"))
+}
+
+/// [`CarriedFrom::sources`] of `labels` (each [`carried_from_label`] of a
+/// set's staged files): `(volume id, label)` of each that names a volume,
+/// in label order. One statement a label.
+pub fn carrying_sources<'a>(
+    conn: &Connection,
+    labels: impl IntoIterator<Item = &'a str>,
+) -> crate::error::Result<Vec<(i64, String)>> {
+    let labels: std::collections::BTreeSet<&str> = labels.into_iter().collect();
+    let mut out = Vec::new();
+    for label in labels {
+        if let Some(id) = crate::db::queries::volume_id(conn, label)? {
+            out.push((id, label.to_string()));
+        }
+    }
+    Ok(out)
 }
 
 /// `volume_id` holds a written position of the slice in a `completed` or
