@@ -543,7 +543,8 @@ impl Plan {
 
 /// The plan a dump reads the tape by (RAW-1): File 3; else, for a selection
 /// of files 0 to 3 only, their fixed positions; else the seal marker's own
-/// copy of the front index, found by File 0's pointer. What did not read is
+/// copy of the front index, found by File 0's pointer and accepted by §1.2
+/// rule 6 ([`tape_map::accepts`], #644). What did not read is
 /// added to `damage`. A seal this tapectl must not read is refused by name
 /// (§1.2 rule 1); no plan at all is an error that names what does dump.
 fn read_plan(
@@ -581,9 +582,10 @@ fn read_plan(
              index cannot be found",
         ));
     };
-    // The seal's own copy is taken wherever rule 6 found a seal that parses,
-    // with no rule 6 acceptance asked of it (`tape_map::accepts`), as before
-    // the map (ADR-0012 item 343: a difference recorded, not changed).
+    // The seal's own copy is taken only from a seal rule 6 accepts where it
+    // was found (`tape_map::accepts`, #644): at the planned position, any
+    // that parses; before it, a short seal counting the medium, or one this
+    // tapectl must not interpret (refused by name below).
     let (position, bytes) = match tape_map::find_seal(store, planned).location {
         crate::store::SealLocation::File { position, bytes } => (position, bytes),
         crate::store::SealLocation::Oversized { position } => {
@@ -610,6 +612,12 @@ fn read_plan(
     })?;
     if let Some(why) = seal.refusal() {
         return Err(TapectlError::Other(why));
+    }
+    if !tape_map::accepts(&seal, position, planned) {
+        return Err(no_plan(
+            damage,
+            &tape_map::no_short_seal(position, seal.file_count),
+        ));
     }
     damage.push(format!(
         "the files are dumped by the seal marker's own copy of the front index (file \

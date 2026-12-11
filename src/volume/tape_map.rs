@@ -195,6 +195,18 @@ pub(crate) fn accepts(seal: &format::ParsedSeal, position: u32, planned: u32) ->
     position >= planned || seal.refusal().is_some() || seal.is_short_seal_at(position)
 }
 
+/// Why rule 6 ([`accepts`]) takes no seal found BEFORE the planned
+/// position, at `position`, the last file on the medium: it does not count
+/// the medium (it states `file_count`), so it is no short seal. The one
+/// sentence for every reader that says so (#644).
+pub(crate) fn no_short_seal(position: u32, file_count: i32) -> String {
+    format!(
+        "the last file on the tape (file {position}) is a seal marker that does not seal a tape \
+         ending there (it states file_count = {file_count}), so it is no short seal \
+         (volume-format-v3.md §1.2 rule 6)",
+    )
+}
+
 /// What rule 6 found for one planned position: located once
 /// ([`store::locate_seal`]), and every judgement of it taken from that one
 /// read.
@@ -413,15 +425,7 @@ fn judge_located_seal(
     // tape may end with (`volume-format-v3.md` §1.2 rule 6, D1), when it
     // counts the medium.
     if !seal.is_short_seal_at(position) {
-        return LocatedSeal::unsealed(
-            Some(position),
-            format!(
-                "the last file on the tape (file {position}) is a seal marker that does not seal \
-                 a tape ending there (it states file_count = {}), so it is no short seal \
-                 (volume-format-v3.md §1.2 rule 6)",
-                seal.file_count,
-            ),
-        );
+        return LocatedSeal::unsealed(Some(position), no_short_seal(position, seal.file_count));
     }
     match seal.ending(planned_count) {
         format::SealEnding::Short { ended_after } => match u32::try_from(ended_after) {
