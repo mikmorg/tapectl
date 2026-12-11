@@ -1338,3 +1338,82 @@ pub fn work_dir_unremovable() -> Fault {
         )],
     )
 }
+
+// ---- a slow read, held until the test releases it (#636) ----
+
+/// A read of tape file `file` that begins and then HOLDS until the test
+/// releases it ([`HeldRead::release`]), at most 60 s: the stand-in `dd`
+/// writes `dd.slow` (and its mark) as the read begins, then waits on a
+/// `sleep` it can be released from. A test that signals the run in the
+/// middle of the read releases it after the signal, so the signal can never
+/// land after the read has ended (#636: a timed read let a late signal find
+/// the run in its cleanup, or gone).
+pub struct HeldRead {
+    spec: String,
+}
+
+/// The adapter's mark (`FAKE_DD` writes it in its hold).
+pub const HELD_READ: &str = "held-read";
+
+pub fn held_read(file: usize) -> HeldRead {
+    HeldRead {
+        spec: format!("{file}:0"),
+    }
+}
+
+impl HeldRead {
+    /// The environment that makes the read held.
+    pub fn env(&self) -> Vec<(&'static str, &str)> {
+        vec![("FAKE_DD_SLOW", self.spec.as_str()), ("FAKE_DD_HOLD", "1")]
+    }
+
+    /// Wait (at most 60 s) until the read has begun and holds.
+    pub fn wait(&self, h: &Heir, r: &mut super::Running) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !h.root.path().join("state/dd.slow").exists() {
+            assert!(
+                std::time::Instant::now() < until && r.try_wait().is_none(),
+                "the held read never began: {}",
+                r.text()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            h.fired(HELD_READ) > 0,
+            "the read began but did not hold: {}",
+            r.text()
+        );
+    }
+
+    /// Let the read go on: its `sleep` is ended. Where a signal has already
+    /// ended the read (its `dd` gone, or a zombie), there is nothing to let go.
+    pub fn release(&self, h: &Heir) {
+        let Ok(pid) = std::fs::read_to_string(h.root.path().join("state/dd.hold")) else {
+            return;
+        };
+        let pid = pid.trim().to_string();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let state = stat.rsplit(')').next().unwrap_or("").trim_start().chars().next();
+            if state.is_none() || state == Some('Z') {
+                return;
+            }
+            let kids =
+                std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+            if !kids.trim().is_empty() {
+                for kid in kids.split_whitespace() {
+                    let _ = std::process::Command::new("kill")
+                        .arg(kid)
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                return;
+            }
+            if std::time::Instant::now() > until {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}

@@ -21,6 +21,7 @@ mod heir;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use heir::faults;
 use heir::{Heir, Shape, Tape, Who, LABEL, TENANT_A, TENANT_B, UNIT_A, UNIT_B};
 
 // ---- the tapes, built once each ----
@@ -6769,21 +6770,14 @@ fn a_signal_at_the_prompt_or_mid_slice_leaves_no_work_directory_and_no_partial_f
             let dest = h.dest("out");
             let ka = key(&h, Who::TenantA);
             // Mid-slice: the read of slice 3, the second piece of the long
-            // file, takes a few seconds (the signal is taken when it ends).
-            let slow = format!("{}:3", positions(&t[0], 3, 3)[0]);
-            let envs: Vec<(&str, &str)> = if mid {
-                vec![("FAKE_DD_SLOW", slow.as_str())]
-            } else {
-                vec![]
-            };
+            // file, is held until the signal is sent (the signal is taken
+            // when the read ends).
+            let held = faults::held_read(positions(&t[0], 3, 3)[0]);
+            let envs: Vec<(&str, &str)> = if mid { held.env() } else { vec![] };
             let args = restore_all(&ka, &dest);
             let mut r = h.spawn(&args, &envs);
             if mid {
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                while !h.root.path().join("state/dd.slow").exists() {
-                    assert!(std::time::Instant::now() < until, "{}", r.text());
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
+                held.wait(&h, &mut r);
             } else {
                 r.wait_for(heir::PROMPT, 1, 60);
             }
@@ -6798,6 +6792,9 @@ fn a_signal_at_the_prompt_or_mid_slice_leaves_no_work_directory_and_no_partial_f
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             r.signal(sig);
+            if mid {
+                held.release(&h);
+            }
             let o = r.finish();
             let what = format!("SIG{sig} mid-slice {mid}: {}", o.all());
             assert_eq!(o.code, code, "{what}");
@@ -7060,7 +7057,7 @@ fn a_signal_just_after_a_slice_was_fed_leaves_no_partial_file_from_that_slice() 
         let dest = h.dest("out");
         h.put_tool("tar", &heir::lagging_tar(&real, &python, &dest));
         let kb = key(&h, Who::TenantB);
-        let spec = format!("{slow}:2");
+        let held = faults::held_read(*slow);
         let args = [
             "--restore",
             "--key",
@@ -7070,13 +7067,10 @@ fn a_signal_just_after_a_slice_was_fed_leaves_no_partial_file_from_that_slice() 
             "--unit",
             UNIT_B,
         ];
-        let mut r = h.spawn(&args, &[("FAKE_DD_SLOW", spec.as_str())]);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while !h.root.path().join("state/dd.slow").exists() {
-            assert!(std::time::Instant::now() < until, "{}", r.text());
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        let mut r = h.spawn(&args, &held.env());
+        held.wait(&h, &mut r);
         r.signal("INT");
+        held.release(&h);
         let o = r.finish();
         let what = format!("SIGINT in the read of tape file {slow}: {}", o.all());
         assert_eq!(o.code, 130, "{what}");
@@ -8105,14 +8099,10 @@ fn a_kill_while_a_slice_is_read_ahead_leaves_no_process_of_it_behind() {
     log_reads_and_decrypts(&h, "0.3");
     let dest = h.dest("out");
     let kb = key(&h, Who::TenantB);
-    let slow = format!("{p}:20");
+    let held = faults::held_read(p);
     let args = ["--restore", "--key", &kb, "--to", dest_str(&dest)];
-    let mut r = h.spawn(&args, &[("FAKE_DD_SLOW", slow.as_str())]);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !h.root.path().join("state/dd.slow").exists() {
-        assert!(std::time::Instant::now() < until, "{}", r.text());
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let mut r = h.spawn(&args, &held.env());
+    held.wait(&h, &mut r);
     let evs = events(&h);
     let dd_pid = evs
         .iter()
@@ -8130,6 +8120,8 @@ fn a_kill_while_a_slice_is_read_ahead_leaves_no_process_of_it_behind() {
     );
     r.signal("TERM");
     let o = r.finish();
+    // The kill ended the read ahead; nothing is left to release.
+    held.release(&h);
     assert_eq!(o.code, 143, "{}", o.all());
     assert!(
         !running(dd_pid),
