@@ -2468,8 +2468,9 @@ fn short_seal_findings(conn: &Connection) -> Result<Vec<AuditFinding>> {
 // and only the retire floor protects its ranges. This names each such set:
 // a version neither current nor released (`reclaimable`/`purged`) with a
 // `range` on a sealed volume, the slices that are on no sealed volume, and
-// the sealed volumes that hold the rest, each with its run. "Sealed" is the
-// volume's status alone ([`policy::coverage::index_holder`], the same test as
+// the sealed volumes that hold the rest, each with its run. The span is
+// [`policy::coverage::sealed_range`]'s; "sealed" is the volume's status
+// alone (the holders' [`policy::coverage::index_holder`], the same test as
 // the promotion rule's, coordinator fork X33), so a quarantined holder is
 // named too: the index lists it, and the promotion rule counts it.
 //
@@ -2529,10 +2530,10 @@ fn span_in_progress_findings(conn: &Connection, config: &Config) -> Result<Vec<A
          CROSS JOIN snapshots s ON s.id = ss.snapshot_id
          CROSS JOIN units u ON u.id = s.unit_id";
     let span_where = format!(
-        "w.status = 'range' AND {sealed}
+        "{span_in_progress}
          AND s.status NOT IN ('current', 'reclaimable', 'purged')
          AND NOT {promoted}",
-        sealed = policy::coverage::index_holder("v"),
+        span_in_progress = policy::coverage::sealed_range("w", "v", None),
         promoted = policy::coverage::every_slice_on_sealed_volume_sql("ss.id", None),
     );
     let slices = "(SELECT COUNT(*) FROM stage_slices al WHERE al.stage_set_id = ss.id)";
@@ -2732,10 +2733,10 @@ fn owed_by_copy_count(
                CROSS JOIN stage_sets ss ON ss.id = w.stage_set_id
                CROSS JOIN snapshots s ON s.id = ss.snapshot_id
                CROSS JOIN units u ON u.id = s.unit_id
-              WHERE w.status = 'range' AND {}
+              WHERE {}
                 AND s.status NOT IN ('reclaimable', 'purged')
               ORDER BY ss.id",
-            policy::coverage::sealed_range_holder("v")
+            policy::coverage::sealed_range("w", "v", None)
         ))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2751,13 +2752,9 @@ fn owed_by_copy_count(
         let Ok(resolved) = policy::resolve(conn, config, &unit) else {
             continue;
         };
-        let floor = policy::coverage::copy_floor(config, resolved.copy_floor_base(), &unit.status);
-        let owed: Vec<i64> = policy::coverage::slice_copies(conn, set)?
-            .into_iter()
-            .filter(|s| s.copies < floor)
-            .map(|s| s.slice_number)
-            .collect();
-        let (Some(&first), Some(&last)) = (owed.iter().min(), owed.iter().max()) else {
+        let Some(policy::coverage::OwedRun { first, last, floor }) =
+            policy::coverage::owed_run_of_spanning_set(conn, config, &resolved, &unit.status, set)?
+        else {
             continue;
         };
         let run = if first == last {
