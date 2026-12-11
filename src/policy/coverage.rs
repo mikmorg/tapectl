@@ -2794,12 +2794,12 @@ fn sealed_range_holder(volume_alias: &str) -> String {
 
 // ── A spanning stage set's owed run (ADR-0012 item 343, candidate 1) ──
 //
-// One rule, asked by the planner (`volume::write::plan_span_set` and
-// `refuse_runs_that_do_not_join`), `--for-location`
+// One rule, asked by the planner (`volume::write::plan_span_set`), the
+// compaction refusal (`refuse_runs_that_do_not_join`), `--for-location`
 // (`for_location::staged_set_plan` and `span_in_progress`) and `audit`
-// (`owed_by_copy_count`), which each derived it by hand before. The planner
-// and `--for-location` plan a staged set by [`owed_run_carried`] (ADR-0012
-// item 344, #640):
+// (`owed_by_copy_count`), which each derived it by hand before. A staged
+// set is planned by [`owed_run_carried`], by all three that plan one
+// (ADR-0012 item 344, #640 and #641):
 //
 // - a stage set is a SPAN IN PROGRESS when it has a `range` row on a sealed
 //   volume ([`sealed_range`]);
@@ -2954,9 +2954,7 @@ fn run_of(owed: impl IntoIterator<Item = i64>, floor: i64) -> Option<OwedRun> {
 
 /// The slice numbers of `stage_set_id` short of its copy floor (their
 /// [`slice_copies`] below it), in slice order, with the floor. One
-/// statement. The rule alone, whether or not the set spans: the compaction
-/// refusal (`volume::write::refuse_runs_that_do_not_join`) asks it of the
-/// slices already staged.
+/// statement. The rule alone, whether or not the set spans.
 pub fn slices_short_of_floor(
     conn: &Connection,
     config: &crate::config::Config,
