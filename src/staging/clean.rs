@@ -105,7 +105,7 @@ pub(crate) fn release_candidate_predicate_sql(id_expr: &str) -> String {
          AND {finished}
          AND NOT {range}",
         finished = writes_finished_sql(id_expr),
-        range = holds_a_range_sql(id_expr),
+        range = crate::policy::coverage::holds_a_range(id_expr),
     )
 }
 
@@ -118,7 +118,7 @@ pub(crate) fn release_candidate_predicate_sql(id_expr: &str) -> String {
 pub(crate) fn slice_release_candidate_predicate_sql(id_expr: &str) -> String {
     format!(
         "{range} AND {finished}",
-        range = holds_a_range_sql(id_expr),
+        range = crate::policy::coverage::holds_a_range(id_expr),
         finished = writes_finished_sql(id_expr),
     )
 }
@@ -133,18 +133,6 @@ fn writes_finished_sql(id_expr: &str) -> String {
              SELECT 1 FROM writes w
              WHERE w.stage_set_id = {id_expr}
                AND w.status NOT IN ('completed', 'range')
-         )"
-    )
-}
-
-/// A SQL boolean: the stage set `id_expr` has a `'range'` row on some
-/// volume (ADR-0012 item 121), so its slices are on different volumes and
-/// its staging is released slice by slice (item 129).
-fn holds_a_range_sql(id_expr: &str) -> String {
-    format!(
-        "EXISTS (
-             SELECT 1 FROM writes w
-             WHERE w.stage_set_id = {id_expr} AND w.status = 'range'
          )"
     )
 }
@@ -731,7 +719,7 @@ pub(crate) fn staged_sets_holding_a_range(
          JOIN snapshots sn ON sn.id = ss.snapshot_id
          WHERE ss.status = 'staged' AND {} {scope_predicate}
          ORDER BY ss.id",
-        holds_a_range_sql("ss.id")
+        crate::policy::coverage::holds_a_range("ss.id")
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt

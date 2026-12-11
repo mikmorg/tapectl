@@ -2468,8 +2468,9 @@ fn short_seal_findings(conn: &Connection) -> Result<Vec<AuditFinding>> {
 // and only the retire floor protects its ranges. This names each such set:
 // a version neither current nor released (`reclaimable`/`purged`) with a
 // `range` on a sealed volume, the slices that are on no sealed volume, and
-// the sealed volumes that hold the rest, each with its run. "Sealed" is the
-// volume's status alone ([`policy::coverage::index_holder`], the same test as
+// the sealed volumes that hold the rest, each with its run. The span is
+// [`policy::coverage::sealed_range`]'s; "sealed" is the volume's status
+// alone (the holders' [`policy::coverage::index_holder`], the same test as
 // the promotion rule's, coordinator fork X33), so a quarantined holder is
 // named too: the index lists it, and the promotion rule counts it.
 //
@@ -2529,10 +2530,10 @@ fn span_in_progress_findings(conn: &Connection, config: &Config) -> Result<Vec<A
          CROSS JOIN snapshots s ON s.id = ss.snapshot_id
          CROSS JOIN units u ON u.id = s.unit_id";
     let span_where = format!(
-        "w.status = 'range' AND {sealed}
+        "{span_in_progress}
          AND s.status NOT IN ('current', 'reclaimable', 'purged')
          AND NOT {promoted}",
-        sealed = policy::coverage::index_holder("v"),
+        span_in_progress = policy::coverage::sealed_range("w", "v", None),
         promoted = policy::coverage::every_slice_on_sealed_volume_sql("ss.id", None),
     );
     let slices = "(SELECT COUNT(*) FROM stage_slices al WHERE al.stage_set_id = ss.id)";
@@ -2680,12 +2681,12 @@ fn continuation_generation(
             .find_map(|(label, media)| media.map(|m| (label, m)))
     };
     if first > 1 {
-        let before = crate::volume::write::sealed_ranges_adjoining(conn, set, true, first - 1)?;
+        let before = policy::coverage::sealed_ranges_adjoining(conn, set, true, first - 1)?;
         if let Some(found) = known(before) {
             return Ok(Some(found));
         }
     }
-    Ok(known(crate::volume::write::sealed_ranges_adjoining(
+    Ok(known(policy::coverage::sealed_ranges_adjoining(
         conn,
         set,
         false,
@@ -2711,10 +2712,10 @@ fn next_cartridge_action(joined: Option<&(String, String)>) -> String {
 
 /// #589 (T5.1 Build item 5): the versions whose slices are owed in the
 /// planner's sense and which the statement above does not name: a stage set
-/// with a `range` row on a sealed volume and a slice short of its copy
-/// floor, exactly as `for_location::staged_set_plan` and
-/// `volume::write::plan_span_set` decide it (`coverage::slice_copies` against
-/// `coverage::copy_floor`), whatever the version's status (a `current` one
+/// with a `range` row on a sealed volume ([`policy::coverage::sealed_range`])
+/// and a slice short of its copy floor, its run
+/// [`policy::coverage::owed_run_of_spanning_set`]'s (the rule the planner
+/// and `--for-location` ask too), whatever the version's status (a `current` one
 /// owed by copy count included; a released one is not planned). `named` are
 /// the sets the statement above named already. One statement finds the sets
 /// with a sealed range; only those pay a policy resolve and a slice count.
@@ -2732,10 +2733,10 @@ fn owed_by_copy_count(
                CROSS JOIN stage_sets ss ON ss.id = w.stage_set_id
                CROSS JOIN snapshots s ON s.id = ss.snapshot_id
                CROSS JOIN units u ON u.id = s.unit_id
-              WHERE w.status = 'range' AND {}
+              WHERE {}
                 AND s.status NOT IN ('reclaimable', 'purged')
               ORDER BY ss.id",
-            policy::coverage::sealed_range_holder("v")
+            policy::coverage::sealed_range("w", "v", None)
         ))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2751,13 +2752,9 @@ fn owed_by_copy_count(
         let Ok(resolved) = policy::resolve(conn, config, &unit) else {
             continue;
         };
-        let floor = policy::coverage::copy_floor(config, resolved.copy_floor_base(), &unit.status);
-        let owed: Vec<i64> = policy::coverage::slice_copies(conn, set)?
-            .into_iter()
-            .filter(|s| s.copies < floor)
-            .map(|s| s.slice_number)
-            .collect();
-        let (Some(&first), Some(&last)) = (owed.iter().min(), owed.iter().max()) else {
+        let Some(policy::coverage::OwedRun { first, last, floor }) =
+            policy::coverage::owed_run_of_spanning_set(conn, config, &resolved, &unit.status, set)?
+        else {
             continue;
         };
         let run = if first == last {
