@@ -784,6 +784,42 @@ mod tests {
         );
     }
 
+    /// #644 (ADR-0012 item 344): a front index has "one `seal_marker` entry,
+    /// last" (`volume-format-v3.md` §5). One with a second is refused by the
+    /// parser, naming both, so no two readers can take different entries for
+    /// the seal's plan (the first, or the last).
+    #[test]
+    fn a_front_index_with_a_second_seal_marker_entry_is_refused() {
+        let mut t = short_tape::full_tape();
+        let text = String::from_utf8(
+            format::without_nul_padding(&file(&mut t.store, FRONT_INDEX_POSITION)).to_vec(),
+        )
+        .unwrap();
+        let first_slice = front_index(&mut t)
+            .doc
+            .files
+            .iter()
+            .find(|e| e.type_label == "data_slice")
+            .unwrap()
+            .position;
+        let edited = text.replacen("type = \"data_slice\"", "type = \"seal_marker\"", 1);
+        assert_ne!(edited, text, "premise: the edit changed File 3");
+        t.store.files[FRONT_INDEX_POSITION as usize] = edited.into_bytes();
+        let e = match read_front_index(&mut t.store, FRONT_INDEX_POSITION) {
+            FrontIndexRead::Unparsed(e) => e.to_string(),
+            other => panic!("a second seal_marker entry was taken: {other:?}"),
+        };
+        assert!(e.contains("second seal_marker entry"), "{e}");
+        assert!(
+            e.contains(&format!("position {}", t.planned_seal)),
+            "names the second: {e}"
+        );
+        assert!(
+            e.contains(&format!("position {first_slice}")),
+            "names the first: {e}"
+        );
+    }
+
     /// Rule 6 spelled once: at the planned position any seal that parses;
     /// before it only a short seal counting the medium, or a refusal.
     #[test]
