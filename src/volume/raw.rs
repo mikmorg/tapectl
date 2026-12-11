@@ -1604,5 +1604,62 @@ pub(crate) mod tests {
             assert_eq!(report.ended_after, None, "{report:?}");
             assert_eq!(report.end_of_data_at, Some(k as i32 + 2), "{report:?}");
         }
+
+        /// Item 2: when File 3 does not read, the seal's own copy of the plan
+        /// is taken only from a seal rule 6 accepts (`tape_map::accepts`). One
+        /// before the planned position that does not count the medium is no
+        /// short seal, and gives no plan.
+        #[test]
+        fn the_seals_copy_is_taken_only_from_a_seal_rule_6_accepts() {
+            let mut t = short_tape::short_tape();
+            let k = t.ended_after;
+            // The seal moved one file on: it states file_count = K+2 at
+            // position K+2, so it seals no tape ending there.
+            let seal = t.store.files[k as usize + 1].clone();
+            t.store.files.truncate(k as usize + 1);
+            t.store.syncs.truncate(k as usize + 1);
+            t.store.files.push(seal);
+            t.store.files.insert(4, b"stand-in".to_vec());
+            t.store.syncs.push(false);
+            t.store.syncs.push(false);
+            assert!(k + 2 < t.planned_seal, "the seal stays before the plan");
+            t.store.files[3] = b"!! not a front index !!\n".to_vec();
+            let dest = TempDir::new().unwrap();
+            let err = restore_raw(&mut t.store, dest.path(), Some(LABEL))
+                .expect_err("a seal rule 6 does not accept gave the plan")
+                .to_string();
+            assert!(err.contains("no list of this tape's files"), "{err}");
+            assert!(err.contains("so it is no short seal"), "{err}");
+            assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+        }
+
+        /// Item 3, where File 3 does not read: the seal's own copy of the
+        /// plan is not taken from a seal that names another volume than File
+        /// 0 does, in the map's words (`judge_seal_by_both_plans`).
+        #[test]
+        fn another_volumes_seal_gives_no_plan() {
+            let mut t = short_tape::full_tape();
+            let m = t.planned_seal;
+            edit(
+                &mut t,
+                m,
+                &format!("volume = \"{LABEL}\""),
+                "volume = \"OTHER01\"",
+            );
+            t.store.files[3] = b"!! not a front index !!\n".to_vec();
+            let dest = TempDir::new().unwrap();
+            let err = restore_raw(&mut t.store, dest.path(), None)
+                .expect_err("another volume's seal gave the plan")
+                .to_string();
+            assert!(err.contains("no list of this tape's files"), "{err}");
+            assert!(
+                err.contains(&format!(
+                    "the seal marker at file {m} names volume \"OTHER01\", not this tape's \
+                     \"{LABEL}\""
+                )),
+                "{err}"
+            );
+            assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+        }
     }
 }
