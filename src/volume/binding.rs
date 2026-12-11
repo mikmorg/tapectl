@@ -1954,7 +1954,7 @@ pub(crate) enum Corroboration {
 /// are for two KNOWN facts that disagree.
 pub(crate) fn read_file0_facts(store: &mut dyn crate::store::Store) -> File0Facts {
     // Bounded (issue #400): read no further than `SMALL_FILE_CAP`.
-    let raw = match crate::store::read_small_bytes(store, 0, "ID thunk") {
+    let raw = match crate::volume::tape_map::read_file0(store) {
         Ok(raw) => raw,
         Err(e) => {
             tracing::warn!(err = %e, "could not read File 0 at contact; corroborating without it");
