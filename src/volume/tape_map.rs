@@ -552,8 +552,9 @@ mod tests {
 
     /// The seal's text with `from` replaced by `to`, written back in place.
     fn edit_seal(t: &mut ShortTape, position: u32, from: &str, to: &str) {
-        let text = String::from_utf8(format::without_nul_padding(&file(&mut t.store, position)).to_vec())
-            .unwrap();
+        let text =
+            String::from_utf8(format::without_nul_padding(&file(&mut t.store, position)).to_vec())
+                .unwrap();
         assert!(text.contains(from), "{text}");
         t.store.files[position as usize] = text.replace(from, to).into_bytes();
     }
@@ -567,21 +568,33 @@ mod tests {
         assert_eq!(pointers.seal_marker, t.planned_seal as i32);
         let fi = front_index(&mut t);
         assert_eq!(fi.doc.volume, LABEL);
-        assert_eq!(fi.seal_plan(), Some(t.planned_seal), "File 3 plans the seal File 0 does");
+        assert_eq!(
+            fi.seal_plan(),
+            Some(t.planned_seal),
+            "File 3 plans the seal File 0 does"
+        );
 
         let found = find_seal(&mut t.store, t.planned_seal);
         let (position, seal) = found.accepted().expect("rule 6 takes the full seal");
         assert_eq!(position, t.planned_seal);
         assert_eq!(seal.volume, LABEL);
         let located = found.judge(fi.true_bytes(), fi.position);
-        assert!(matches!(located.verdict, format::SealVerdict::Sealed(_)), "{located:?}");
+        assert!(
+            matches!(located.verdict, format::SealVerdict::Sealed(_)),
+            "{located:?}"
+        );
         assert_eq!(located.position, Some(t.planned_seal));
         assert_eq!(located.ended_after, None);
         assert!(!located.read_failed);
         assert!(located.refuses_a_write);
 
-        let (both, by_plan) =
-            judge_seal_by_both_plans(&mut t.store, pointers.seal_marker, &fi, fi.seal_plan(), LABEL);
+        let (both, by_plan) = judge_seal_by_both_plans(
+            &mut t.store,
+            pointers.seal_marker,
+            &fi,
+            fi.seal_plan(),
+            LABEL,
+        );
         assert_eq!(both, located, "the two plans agree: one look");
         assert_eq!(by_plan, None);
     }
@@ -592,10 +605,17 @@ mod tests {
         let k = t.ended_after;
         let fi = front_index(&mut t);
         let found = find_seal(&mut t.store, t.planned_seal);
-        assert_eq!(found.location.position(), Some(k + 1), "the last file on the medium");
+        assert_eq!(
+            found.location.position(),
+            Some(k + 1),
+            "the last file on the medium"
+        );
         assert_eq!(found.accepted().map(|(p, _)| p), Some(k + 1));
         let located = found.judge(fi.true_bytes(), fi.position);
-        assert!(matches!(located.verdict, format::SealVerdict::Sealed(_)), "{located:?}");
+        assert!(
+            matches!(located.verdict, format::SealVerdict::Sealed(_)),
+            "{located:?}"
+        );
         assert_eq!(located.ended_after, Some(k));
         assert_eq!(located.position, Some(k + 1));
         assert!(located.refuses_a_write);
@@ -662,7 +682,11 @@ mod tests {
                 .map(|e| (e.position, e.type_label.clone()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(kinds(&seal.files), kinds(&whole.doc.files), "the seal carries the plan");
+        assert_eq!(
+            kinds(&seal.files),
+            kinds(&whole.doc.files),
+            "the seal carries the plan"
+        );
         assert!(seal.files[3].size_bytes.is_some());
 
         // Past the end of the medium, File 3 does not read at all.
@@ -688,7 +712,9 @@ mod tests {
             "requires = [\"mlkem768x25519\", \"zz-unknown\"]",
         );
         let found = find_seal(&mut t.store, t.planned_seal);
-        let (_, seal) = found.accepted().expect("rule 6 takes a seal it must not read");
+        let (_, seal) = found
+            .accepted()
+            .expect("rule 6 takes a seal it must not read");
         assert!(!seal.is_short_seal_at(k + 1));
         let located = found.judge(fi.true_bytes(), fi.position);
         let format::SealVerdict::Refused(why) = &located.verdict else {
@@ -711,7 +737,9 @@ mod tests {
         assert_eq!(found.location, SealLocation::Absent);
         assert_eq!(found.accepted(), None);
         let located = found.judge(fi.true_bytes(), fi.position);
-        assert!(matches!(&located.verdict, format::SealVerdict::Unsealed(w) if w.contains("holds no file")));
+        assert!(
+            matches!(&located.verdict, format::SealVerdict::Unsealed(w) if w.contains("holds no file"))
+        );
         assert!(!located.read_failed && !located.refuses_a_write);
 
         // The medium ends after the front index: the last file is no seal.
@@ -722,7 +750,9 @@ mod tests {
         assert_eq!(found.location.position(), Some(3));
         assert_eq!(found.accepted(), None);
         let located = found.judge(fi.true_bytes(), fi.position);
-        assert!(matches!(&located.verdict, format::SealVerdict::Unsealed(w) if w.contains("not a seal marker")));
+        assert!(
+            matches!(&located.verdict, format::SealVerdict::Unsealed(w) if w.contains("not a seal marker"))
+        );
         assert!(!located.refuses_a_write);
 
         // A seal before the plan that states another count: no short seal,
@@ -743,7 +773,10 @@ mod tests {
         assert_eq!(found.accepted(), None, "but rule 6 does not take it");
         let located = found.judge(fi.true_bytes(), fi.position);
         assert!(!located.refuses_a_write);
-        assert!(matches!(&located.verdict, format::SealVerdict::Unsealed(_)), "{located:?}");
+        assert!(
+            matches!(&located.verdict, format::SealVerdict::Unsealed(_)),
+            "{located:?}"
+        );
     }
 
     /// Rule 6 spelled once: at the planned position any seal that parses;
@@ -752,10 +785,19 @@ mod tests {
     fn rule_6_accepts_as_the_spec_says() {
         let mut t = short_tape::short_tape();
         let k = t.ended_after;
-        let seal =
-            format::parse_seal_marker(&String::from_utf8_lossy(&file(&mut t.store, k + 1))).unwrap();
-        assert!(accepts(&seal, k + 1, t.planned_seal), "the short seal before the plan");
-        assert!(accepts(&seal, t.planned_seal, t.planned_seal), "any seal at the plan");
-        assert!(!accepts(&seal, k, t.planned_seal), "no short seal at another position");
+        let seal = format::parse_seal_marker(&String::from_utf8_lossy(&file(&mut t.store, k + 1)))
+            .unwrap();
+        assert!(
+            accepts(&seal, k + 1, t.planned_seal),
+            "the short seal before the plan"
+        );
+        assert!(
+            accepts(&seal, t.planned_seal, t.planned_seal),
+            "any seal at the plan"
+        );
+        assert!(
+            !accepts(&seal, k, t.planned_seal),
+            "no short seal at another position"
+        );
     }
 }
