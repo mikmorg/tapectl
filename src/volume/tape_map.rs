@@ -180,7 +180,7 @@ pub(crate) fn read_front_index(store: &mut dyn Store, position: u32) -> FrontInd
 ///   `file_count = N` for the N files on the medium (`position = N-1`), on
 ///   every Layout 3 tape (D1);
 /// - before it, too, a seal this tapectl must not interpret (§1.2 rule 1):
-///   it still names a tapectl volume, and a write fails closed on it
+///   it still names a volume tapectl wrote, and a write fails closed on it
 ///   (ADR-0003).
 ///
 /// Rule 6 never finds a seal past the plan ([`store::locate_seal`] reads at
