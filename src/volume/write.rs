@@ -2109,34 +2109,8 @@ fn build_span_layout(
 /// A compaction reaches the write only through here (`compact-write` is an
 /// ordinary write of what `compact-read` staged), and `volume rewrite` asks
 /// it of its rehearsal ([`rehearse_write_capacity`]), before it erases.
-/// The one rule of which sealed ranges a run of a stage set joins (ADR-0012
-/// items 86 and 300): the volumes (label, generation) holding a sealed `range`
-/// of `set` whose last written slice (`last`) or first is `edge`. A run
-/// `first..=last` joins the ranges ending at `first - 1` (`last: true`) and
-/// beginning at `last + 1` (`last: false`). The refusal below and `audit`'s
-/// `span_in_progress` both ask it.
-pub(crate) fn sealed_ranges_adjoining(
-    conn: &Connection,
-    set: i64,
-    last: bool,
-    edge: i64,
-) -> Result<Vec<(String, Option<String>)>> {
-    let aggregate = if last { "MAX" } else { "MIN" };
-    Ok(conn
-        .prepare(&format!(
-            "SELECT v.label, v.media_type FROM writes w
-             JOIN volumes v ON v.id = w.volume_id
-             WHERE w.stage_set_id = ?1 AND w.status = 'range' AND {sealed}
-               AND (SELECT {aggregate}(sl.slice_number) FROM write_positions wp
-                      JOIN stage_slices sl ON sl.id = wp.stage_slice_id
-                     WHERE wp.write_id = w.id AND wp.status = 'written') = ?2
-             ORDER BY w.id",
-            sealed = coverage::sealed_range_holder("v"),
-        ))?
-        .query_map(params![set, edge], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
+/// The ranges a run joins are [`coverage::sealed_ranges_adjoining`]'s
+/// (ADR-0012 item 343): `audit`'s `span_in_progress` asks the same.
 fn continuation_generation_refusal(
     conn: &Connection,
     label: &str,
@@ -2151,7 +2125,7 @@ fn continuation_generation_refusal(
         _ => a == b,
     };
     let adjoining =
-        |set: i64, last: bool, edge: i64| sealed_ranges_adjoining(conn, set, last, edge);
+        |set: i64, last: bool, edge: i64| coverage::sealed_ranges_adjoining(conn, set, last, edge);
     let named = |g: Option<&str>| g.unwrap_or("of an unrecorded generation").to_string();
     for (unit, class) in batch.units.iter().zip(&batch.classes) {
         let (Some(first), Some(last)) = (unit.slices.first(), unit.slices.last()) else {
@@ -8968,15 +8942,9 @@ fn refuse_runs_that_do_not_join(
         )?;
         let unit = queries::get_unit_by_uuid(conn, &unit_uuid)?
             .ok_or_else(|| TapectlError::UnitNotFound(unit_uuid.clone()))?;
-        let floor = coverage::copy_floor(
-            config,
-            crate::policy::resolve(conn, config, &unit)?.copy_floor_base(),
-            &unit_status,
-        );
-        let copies: std::collections::BTreeMap<i64, i64> = coverage::slice_copies(conn, set)?
-            .into_iter()
-            .map(|s| (s.slice_number, s.copies))
-            .collect();
+        let resolved = crate::policy::resolve(conn, config, &unit)?;
+        let (short, _floor) =
+            coverage::slices_short_of_floor(conn, config, &resolved, &unit_status, set)?;
         let staged: Vec<(i64, String)> = conn
             .prepare(
                 "SELECT slice_number, staging_path FROM stage_slices
@@ -8992,7 +8960,7 @@ fn refuse_runs_that_do_not_join(
                     .and_then(|d| d.file_name())
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("compact-"));
-                carried || copies.get(n).copied().unwrap_or(0) < floor
+                carried || short.contains(n)
             })
             .map(|(n, _)| n)
             .collect();
@@ -9778,7 +9746,7 @@ fn plan_span_set(
     config: &Config,
     stage_set_id: i64,
     unit: &crate::db::models::Unit,
-    min_copies: i64,
+    resolved: &crate::policy::ResolvedPolicy,
     version: i64,
 ) -> Result<PlannedSet> {
     let rows: Vec<SpanRow> = conn
@@ -9812,45 +9780,25 @@ fn plan_span_set(
     // still sealed), its write after the erase (source retired) and
     // `compact-write` (source still sealed) therefore plan the same slices.
     let sources = carrying_sources(conn, &rows)?;
-    let span_in_progress: bool = conn.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM writes w JOIN volumes v ON v.id = w.volume_id
-                            WHERE w.stage_set_id = ?1 AND w.status = 'range'
-                              AND ({}
-                                   OR v.id IN (SELECT value FROM json_each(?2))))",
-            coverage::sealed_range_holder("v")
-        ),
-        params![
-            stage_set_id,
-            serde_json::to_string(&sources.iter().map(|(id, _)| id).collect::<Vec<_>>())
-                .expect("ids serialize")
-        ],
-        |r| r.get(0),
+    let staged: std::collections::BTreeSet<i64> = rows
+        .iter()
+        .filter(|r| r.staging_path.is_some())
+        .map(|r| r.slice.slice_id)
+        .collect();
+    let owed = coverage::owed_run_carried(
+        conn,
+        config,
+        resolved,
+        &unit.status,
+        stage_set_id,
+        &coverage::CarriedFrom {
+            sources: &sources,
+            staged: &staged,
+        },
     )?;
-    let floor = coverage::copy_floor(config, min_copies, &unit.status);
-    let mut owed: Vec<i64> = Vec::new();
-    if span_in_progress {
-        for s in coverage::slice_copies(conn, stage_set_id)? {
-            let mut copies = s.copies;
-            let mut carried = false;
-            for (volume_id, label) in &sources {
-                if source_holds(conn, *volume_id, s.stage_slice_id)? {
-                    carried |= rows
-                        .iter()
-                        .any(|r| r.slice.slice_id == s.stage_slice_id && r.staging_path.is_some());
-                    if coverage::counts_as_copy(conn, label)? {
-                        copies -= 1;
-                    }
-                }
-            }
-            if copies < floor || carried {
-                owed.push(s.slice_number);
-            }
-        }
-    }
-    let (class, run) = match (owed.iter().min(), owed.iter().max()) {
-        (Some(&first), Some(&last)) => (PlanClass::Owed, Some((first, last))),
-        _ => (PlanClass::Queued, None),
+    let (class, run) = match owed {
+        Some(owed) => (PlanClass::Owed, Some((owed.first, owed.last))),
+        None => (PlanClass::Queued, None),
     };
     let in_run = |n: i64| run.is_none_or(|(first, last)| (first..=last).contains(&n));
 
@@ -9936,18 +9884,6 @@ fn carrying_sources(conn: &Connection, rows: &[SpanRow]) -> Result<Vec<(i64, Str
         }
     }
     Ok(out)
-}
-
-/// `volume_id` holds a written position of the slice in a `completed` or
-/// `range` write.
-fn source_holds(conn: &Connection, volume_id: i64, slice_id: i64) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM write_positions wp JOIN writes w ON w.id = wp.write_id
-                        WHERE w.volume_id = ?1 AND wp.stage_slice_id = ?2
-                          AND w.status IN ('completed', 'range') AND wp.status = 'written')",
-        params![volume_id, slice_id],
-        |r| r.get(0),
-    )?)
 }
 
 /// The refusal of a slice this tape plans whose staged file was released
@@ -10067,14 +10003,8 @@ fn find_staged_data(
         let unit = queries::get_unit_by_uuid(conn, &uuid)?
             .ok_or_else(|| TapectlError::UnitNotFound(name.clone()))?;
         let policy = crate::policy::resolve(conn, config, &unit)?;
-        let (slices, span, class, source_order) = plan_span_set(
-            conn,
-            config,
-            ss_id,
-            &unit,
-            policy.copy_floor_base(),
-            snap_ver,
-        )?;
+        let (slices, span, class, source_order) =
+            plan_span_set(conn, config, ss_id, &unit, &policy, snap_ver)?;
         if !slices.is_empty() {
             batch.units.push(BuildUnit {
                 stage_set_id: ss_id,

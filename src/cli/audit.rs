@@ -2680,12 +2680,12 @@ fn continuation_generation(
             .find_map(|(label, media)| media.map(|m| (label, m)))
     };
     if first > 1 {
-        let before = crate::volume::write::sealed_ranges_adjoining(conn, set, true, first - 1)?;
+        let before = policy::coverage::sealed_ranges_adjoining(conn, set, true, first - 1)?;
         if let Some(found) = known(before) {
             return Ok(Some(found));
         }
     }
-    Ok(known(crate::volume::write::sealed_ranges_adjoining(
+    Ok(known(policy::coverage::sealed_ranges_adjoining(
         conn,
         set,
         false,
