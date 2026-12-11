@@ -1952,6 +1952,59 @@ mod tests {
         assert!(at_off.spans_waiting.is_empty());
     }
 
+    /// #640 (ADR-0012 item 344): a set carried by a compaction or a rewrite
+    /// (its slices staged under `compact-LABEL`) is planned as the write
+    /// plans it: as if its source held nothing, so the run the source holds
+    /// is owed though the source's range meets the floor. Slices 1-2 of four
+    /// are on `SRC` and staged under `compact-SRC`; 3-4 are on `OTHER`.
+    #[test]
+    fn a_carried_set_is_planned_as_the_write_plans_it() {
+        let mut c = Cat::new();
+        c.config.defaults.min_copies = 1;
+        let u = c.unit("carried", "active", None);
+        let v = c.version(u, 1, "staged");
+        let set = c.set(v, &[MIB, MIB, MIB, MIB], "staged", false);
+        let src = c.tape("SRC", Some("home"));
+        let other = c.tape("OTHER", Some("home"));
+        c.write(set, src, "range", 1, 2);
+        c.write(set, other, "range", 3, 4);
+        c.conn
+            .execute(
+                "UPDATE stage_slices SET staging_path = '/staging/compact-SRC/' || id
+                  WHERE stage_set_id = ?1 AND slice_number <= 2",
+                params![set],
+            )
+            .unwrap();
+
+        let preview =
+            crate::volume::write::plan_preview(&c.conn, &c.config, u64::MAX, None, BLOCK_SIZE)
+                .unwrap()
+                .expect("the set is staged");
+        assert_eq!(preview.units.len(), 1);
+        let write_bytes: u64 = preview.units[0]
+            .slices
+            .iter()
+            .map(|s| pad_to_blocks(s.encrypted_bytes.max(0) as u64, BLOCK_SIZE))
+            .sum();
+        assert_eq!(
+            (preview.classes[0], write_bytes),
+            (PlanClass::Owed, 2 * MIB),
+            "the write plans the run SRC holds"
+        );
+
+        let unit = crate::db::queries::get_unit_by_uuid(&c.conn, "carried")
+            .unwrap()
+            .unwrap();
+        let resolved = crate::policy::resolve(&c.conn, &c.config, &unit).unwrap();
+        let (class, run, bytes) =
+            staged_set_plan(&c.conn, &c.config, &unit, &resolved, set).unwrap();
+        assert_eq!(
+            (class, run, bytes),
+            (preview.classes[0], Some((1, 2)), write_bytes),
+            "--for-location plans the set as the write does"
+        );
+    }
+
     /// Packing to the volume's room (item 151): whole units first in priority
     /// order (here all group 2 at 0 copies, so by name), then the units that
     /// may span (items 83 and 95), next-fit: the first that does not fit
