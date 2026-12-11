@@ -423,7 +423,12 @@ pub fn destination_full(under: &Path) -> Fault {
 /// go to `/dev/full`); a pipe takes them. `status_lost`: tar's status file in
 /// the work directory is left made, empty and read-only, so the status
 /// written after it is lost as a full disk loses it.
-pub fn destination_filling(under: &Path, words: &str, status_lost: bool, words_lost: bool) -> Fault {
+pub fn destination_filling(
+    under: &Path,
+    words: &str,
+    status_lost: bool,
+    words_lost: bool,
+) -> Fault {
     let real = host_tool("tar").unwrap();
     let full = if words_lost {
         "    if [ -f /proc/$$/fd/2 ]; then exec 2>/dev/full; fi\n"
@@ -1395,12 +1400,18 @@ impl HeldRead {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-            let state = stat.rsplit(')').next().unwrap_or("").trim_start().chars().next();
+            let state = stat
+                .rsplit(')')
+                .next()
+                .unwrap_or("")
+                .trim_start()
+                .chars()
+                .next();
             if state.is_none() || state == Some('Z') {
                 return;
             }
-            let kids =
-                std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+            let kids = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                .unwrap_or_default();
             if !kids.trim().is_empty() {
                 for kid in kids.split_whitespace() {
                     let _ = std::process::Command::new("kill")
