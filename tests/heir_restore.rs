@@ -21,6 +21,7 @@ mod heir;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use heir::faults::{self, act, out, site, when, work, Fault};
 use heir::{Heir, Shape, Tape, Who, LABEL, TENANT_A, TENANT_B, UNIT_A, UNIT_B};
 
 // ---- the tapes, built once each ----
@@ -1984,14 +1985,8 @@ fn a_full_work_directory_while_an_envelope_is_unpacked_is_not_called_damage() {
     // A tape read that fills the work directory is named too: the copy of a
     // file on its way off the tape is written by `head`.
     let h = Heir::of(t);
-    let real_head = heir::host_tool("head").unwrap();
-    h.put_tool(
-        "head",
-        &format!(
-            "#!/bin/bash\ncase \"$*\" in\n  \"-c \"[0-9][0-9][0-9][0-9][0-9]*)\n    cat >/dev/null\n    echo \"head: error writing 'standard output': No space left on device\" >&2\n    exit 1 ;;\nesac\nexec {real} \"$@\"\n",
-            real = real_head.display()
-        ),
-    );
+    let fault = faults::tape_copy_full(None);
+    h.inject(&fault);
     let dest = h.dest("out");
     let o = h.run(&[
         "--restore",
@@ -2000,6 +1995,7 @@ fn a_full_work_directory_while_an_envelope_is_unpacked_is_not_called_damage() {
         "--to",
         dest.to_str().unwrap(),
     ]);
+    h.assert_fired(&fault, "the tape copy fills");
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(
         o.stderr
@@ -2010,21 +2006,6 @@ fn a_full_work_directory_while_an_envelope_is_unpacked_is_not_called_damage() {
 }
 
 // ---- a destination that fills (HEIR-3, ADR-0012 item 339) ----
-
-/// A `tar` that says the destination under `under` is full (it reads its
-/// input and writes nothing), and is the host's own tar for everything else:
-/// its version, and the envelopes unpacked in the work directory.
-fn full_tar(real: &Path, under: &Path) -> String {
-    format!(
-        "#!/bin/bash\nfor a; do case \"$a\" in --version) exec {real} \"$a\" ;; esac; done\n\
-         case \"$*\" in\n  *\"-C {under}/.tapectl-work\"*) exec {real} \"$@\" ;;\n  *\"-C {under}\"*)\n    \
-         cat >/dev/null\n    echo 'tar: big.bin: Cannot write: No space left on device' >&2\n    \
-         echo 'tar: Exiting with failure status due to previous errors' >&2\n    exit 2 ;;\nesac\n\
-         exec {real} \"$@\"\n",
-        real = real.display(),
-        under = under.display()
-    )
-}
 
 fn assert_full_named(o: &heir::Out, dest: &Path, what: &str) {
     assert_eq!(o.code, 1, "{what}: {}", o.all());
@@ -2060,9 +2041,11 @@ fn a_full_destination_is_named_as_one_and_the_same_command_continues() {
     let real = heir::host_tool("tar").unwrap();
     let dest = h.dest("out");
     let ka = key(&h, Who::TenantA);
-    h.put_tool("tar", &full_tar(&real, &dest));
+    let fault = faults::destination_full(&dest);
+    h.inject(&fault);
     let args = ["--restore", "--key", &ka, "--to", dest.to_str().unwrap()];
     let o = h.run(&args);
+    h.assert_fired(&fault, "the destination fills");
     assert_full_named(&o, &dest, "one unit");
     assert!(
         o.stdout
@@ -2081,7 +2064,8 @@ fn a_full_destination_is_named_as_one_and_the_same_command_continues() {
     // A named path: the same command with --overwrite.
     let h = Heir::of(t);
     let dest = h.dest("out");
-    h.put_tool("tar", &full_tar(&real, &dest));
+    let fault = faults::destination_full(&dest);
+    h.inject(&fault);
     let (path, _) = &unit_files(t, UNIT_A)[0];
     let ka = key(&h, Who::TenantA);
     let args = [
@@ -2096,6 +2080,7 @@ fn a_full_destination_is_named_as_one_and_the_same_command_continues() {
         dest.to_str().unwrap(),
     ];
     let o = h.run(&args);
+    h.assert_fired(&fault, "the destination fills");
     assert_full_named(&o, &dest, "a named path");
     assert!(
         o.stdout
@@ -2120,7 +2105,8 @@ fn a_full_destination_under_no_file_check_names_overwrite_not_a_continuation() {
     let real = heir::host_tool("tar").unwrap();
     let dest = h.dest("out");
     let ka = key(&h, Who::TenantA);
-    h.put_tool("tar", &full_tar(&real, &dest));
+    let fault = faults::destination_full(&dest);
+    h.inject(&fault);
     let args = [
         "--restore",
         "--key",
@@ -2130,6 +2116,7 @@ fn a_full_destination_under_no_file_check_names_overwrite_not_a_continuation() {
         "--no-file-check",
     ];
     let o = h.run(&args);
+    h.assert_fired(&fault, "the destination fills");
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(
         o.stdout.contains(&format!(
@@ -2170,7 +2157,8 @@ fn a_full_destination_in_a_restore_of_several_units_names_the_command_that_conti
     let real = heir::host_tool("tar").unwrap();
     let to = h.dest("box");
     let ke = key(&h, Who::Escrow);
-    h.put_tool("tar", &full_tar(&real, &to));
+    let fault = faults::destination_full(&to);
+    h.inject(&fault);
     let o = h.run(&[
         "--restore",
         "--key",
@@ -2179,6 +2167,7 @@ fn a_full_destination_in_a_restore_of_several_units_names_the_command_that_conti
         to.to_str().unwrap(),
         "--all",
     ]);
+    h.assert_fired(&fault, "the destination fills");
     let first = [UNIT_A, UNIT_B]
         .into_iter()
         .find(|u| to.join(u).join(".tapectl-damaged-files.txt").is_file())
@@ -2223,10 +2212,10 @@ fn a_full_destination_in_a_restore_of_several_units_names_the_command_that_conti
 #[test]
 fn a_damaged_file_list_the_destination_cannot_take_names_the_destination() {
     let h = Heir::of(two());
-    let real = heir::host_tool("tar").unwrap();
     let dest = h.dest("out");
     std::fs::create_dir(dest.join(".tapectl-damaged-files.txt")).unwrap();
-    h.put_tool("tar", &full_tar(&real, &dest));
+    let fault = faults::destination_full(&dest);
+    h.inject(&fault);
     let o = h.run(&[
         "--restore",
         "--key",
@@ -2235,6 +2224,7 @@ fn a_damaged_file_list_the_destination_cannot_take_names_the_destination() {
         dest.to_str().unwrap(),
         "--overwrite",
     ]);
+    h.assert_fired(&fault, "the destination fills");
     assert_eq!(o.code, 1, "{}", o.all());
     for needle in [
         "FATAL: cannot write the damaged-file list".to_string(),
@@ -2252,37 +2242,6 @@ fn a_damaged_file_list_the_destination_cannot_take_names_the_destination() {
 // ---- a destination that fills, with the work directory on it (HEIR-9,
 // ADR-0012 item 341) ----
 
-/// A `tar` for the destination under `under` that behaves as GNU tar on a
-/// disk that has just filled, where the work directory is too (the default:
-/// inside `--to`): it reads its input, writes nothing, says `words` and ends
-/// 2. A FILE on that disk cannot take its words (they go to `/dev/full`,
-/// which refuses every write with "No space left on device"); a pipe can.
-/// `rc_lost` also leaves tar's status file in the work directory (the
-/// script's TMPDIR) made and empty, and read-only, so the status written
-/// after it is lost as a full disk loses it. Everything else is the host's
-/// tar.
-fn filling_tar(real: &Path, under: &Path, words: &str, rc_lost: bool, full: bool) -> String {
-    let full = if full {
-        "    if [ -f /proc/$$/fd/2 ]; then exec 2>/dev/full; fi\n"
-    } else {
-        ""
-    };
-    let lose = if rc_lost {
-        "  : >\"$TMPDIR/tar.rc\"; chmod 444 \"$TMPDIR/tar.rc\"\n"
-    } else {
-        ""
-    };
-    format!(
-        "#!/bin/bash\nfor a; do case \"$a\" in --version) exec {real} \"$a\" ;; esac; done\n\
-         case \"$*\" in\n  *\"-C {under}/.tapectl-work\"*) exec {real} \"$@\" ;;\n  *\"-C {under}\"*)\n    \
-         cat >/dev/null\n{full}    \
-         printf '%b\\n' {words:?} >&2 2>/dev/null\n{lose}    exit 2 ;;\nesac\n\
-         exec {real} \"$@\"\n",
-        real = real.display(),
-        under = under.display()
-    )
-}
-
 /// HEIR-9: with the work directory inside `--to` (the default), a destination
 /// that fills while tar writes is named as full. tar's words were written to a
 /// file in the work directory, on the full disk, and were lost there; the run
@@ -2294,18 +2253,11 @@ fn a_full_destination_is_named_when_the_work_directory_is_on_it() {
     let real = heir::host_tool("tar").unwrap();
     let dest = h.dest("out");
     let ka = key(&h, Who::TenantA);
-    h.put_tool(
-        "tar",
-        &filling_tar(
-            &real,
-            &dest,
-            "tar: big.bin: Cannot write: No space left on device\ntar: Exiting with failure status due to previous errors",
-            false,
-            true,
-        ),
-    );
+    let fault = faults::destination_filling(&dest, "tar: big.bin: Cannot write: No space left on device\ntar: Exiting with failure status due to previous errors", false, true);
+    h.inject(&fault);
     let args = ["--restore", "--key", &ka, "--to", dest.to_str().unwrap()];
     let o = h.run(&args);
+    h.assert_fired(&fault, "the destination fills");
     assert_full_named(&o, &dest, "work directory inside --to");
     assert!(
         o.stdout
@@ -2327,27 +2279,19 @@ fn a_full_destination_is_named_when_the_work_directory_is_on_it() {
 #[test]
 fn a_short_write_by_tar_names_the_destination_as_full() {
     let t = two();
-    let real = heir::host_tool("tar").unwrap();
     for work_elsewhere in [false, true] {
         let h = Heir::of(t);
         let dest = h.dest("out");
         let work = h.dest("work");
         let ka = key(&h, Who::TenantA);
-        h.put_tool(
-            "tar",
-            &filling_tar(
-                &real,
-                &dest,
-                "tar: ./big.bin: Wrote only 1536 of 10240 bytes\ntar: Exiting with failure status due to previous errors",
-                false,
-                false,
-            ),
-        );
+        let fault = faults::destination_filling(&dest, "tar: ./big.bin: Wrote only 1536 of 10240 bytes\ntar: Exiting with failure status due to previous errors", false, false);
+        h.inject(&fault);
         let mut args = vec!["--restore", "--key", &ka, "--to", dest.to_str().unwrap()];
         if work_elsewhere {
             args.extend(["--work", work.to_str().unwrap()]);
         }
         let o = h.run(&args);
+        h.assert_fired(&fault, "the destination fills");
         let what = format!("--work elsewhere: {work_elsewhere}");
         assert_eq!(o.code, 1, "{what}: {}", o.all());
         for needle in [
@@ -2373,12 +2317,13 @@ fn a_short_write_by_tar_names_the_destination_as_full() {
 #[test]
 fn a_lost_tar_status_on_the_destinations_disk_names_the_destination_as_full() {
     let t = two();
-    let real = heir::host_tool("tar").unwrap();
     let h = Heir::of(t);
     let dest = h.dest("out");
     let ka = key(&h, Who::TenantA);
-    h.put_tool("tar", &filling_tar(&real, &dest, "", true, true));
+    let fault = faults::destination_filling(&dest, "", true, true);
+    h.inject(&fault);
     let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
+    h.assert_fired(&fault, "the destination fills");
     assert_eq!(o.code, 1, "{}", o.all());
     for needle in [
         format!(
@@ -2409,7 +2354,8 @@ fn a_lost_tar_status_on_the_destinations_disk_names_the_destination_as_full() {
             real = real_df.display()
         ),
     );
-    h.put_tool("tar", &filling_tar(&real, &dest, "", true, true));
+    let fault = faults::destination_filling(&dest, "", true, true);
+    h.inject(&fault);
     let o = h.run(&[
         "--restore",
         "--key",
@@ -2419,6 +2365,7 @@ fn a_lost_tar_status_on_the_destinations_disk_names_the_destination_as_full() {
         "--work",
         work.to_str().unwrap(),
     ]);
+    h.assert_fired(&fault, "the destination fills");
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(
         o.stderr
@@ -2440,21 +2387,13 @@ fn a_lost_tar_status_on_the_destinations_disk_names_the_destination_as_full() {
 #[test]
 fn a_tar_that_fails_for_another_reason_on_a_disk_with_room_is_still_damage() {
     let t = two();
-    let real = heir::host_tool("tar").unwrap();
     let h = Heir::of(t);
     let dest = h.dest("out");
     let ka = key(&h, Who::TenantA);
-    h.put_tool(
-        "tar",
-        &filling_tar(
-            &real,
-            &dest,
-            "tar: ./big.bin: Cannot open: Input/output error\ntar: Exiting with failure status due to previous errors",
-            false,
-            false,
-        ),
-    );
+    let fault = faults::destination_filling(&dest, "tar: ./big.bin: Cannot open: Input/output error\ntar: Exiting with failure status due to previous errors", false, false);
+    h.inject(&fault);
     let o = h.run(&["--restore", "--key", &ka, "--to", dest.to_str().unwrap()]);
+    h.assert_fired(&fault, "the destination fills");
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(o.stdout.contains("DAMAGED: "), "{}", o.all());
     assert!(
@@ -2480,14 +2419,8 @@ fn a_tar_that_fails_for_another_reason_on_a_disk_with_room_is_still_damage() {
 fn a_full_work_directory_inside_the_destination_names_the_destination() {
     let t = two();
     let h = Heir::of(t);
-    let real_tee = heir::host_tool("tee").unwrap();
-    h.put_tool(
-        "tee",
-        &format!(
-            "#!/bin/bash\ncase \"$1\" in\n  *slice.plain) cat >/dev/null; echo \"tee: $1: No space left on device\" >&2; exit 1 ;;\nesac\nexec {} \"$@\"\n",
-            real_tee.display()
-        ),
-    );
+    let fault = faults::copy_full(work::PLAIN_CUT);
+    h.inject(&fault);
     let dest = h.dest("out");
     let o = h.run(&[
         "--restore",
@@ -2496,6 +2429,7 @@ fn a_full_work_directory_inside_the_destination_names_the_destination() {
         "--to",
         dest.to_str().unwrap(),
     ]);
+    h.assert_fired(&fault, "the plain cut fills");
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(
         o.stderr.contains(&format!(
@@ -2518,25 +2452,10 @@ fn a_full_work_directory_inside_the_destination_names_the_destination() {
 #[test]
 fn a_write_the_full_disk_refused_before_tar_names_the_full_disk() {
     let t = two();
-    let real_tr = heir::host_tool("tr").unwrap();
-    let real_df = heir::host_tool("df").unwrap();
     for work_elsewhere in [false, true] {
         let h = Heir::of(t);
-        h.put_tool(
-            "tr",
-            &format!(
-                "#!/bin/bash\ncase \"$1 $2\" in\n  '-d \\0')\n    cat >/dev/null\n    : >\"$FAKE_TAPE/full\"\n    \
-                 echo 'tr: write error: No space left on device' >&2\n    exit 1 ;;\nesac\nexec {} \"$@\"\n",
-                real_tr.display()
-            ),
-        );
-        h.put_tool(
-            "df",
-            &format!(
-                "#!/bin/bash\nif [ -e \"$FAKE_TAPE/full\" ]; then {real} \"$@\" | awk 'NR == 2 {{ $4 = 0 }} {{ print }}'; exit 0; fi\nexec {real} \"$@\"\n",
-                real = real_df.display()
-            ),
-        );
+        let fault = faults::disk_full_making_text();
+        h.inject(&fault);
         let dest = h.dest("out");
         let work = h.dest("work");
         let ka = key(&h, Who::TenantA);
@@ -2545,6 +2464,7 @@ fn a_write_the_full_disk_refused_before_tar_names_the_full_disk() {
             args.extend(["--work", work.to_str().unwrap()]);
         }
         let o = h.run(&args);
+        h.assert_fired(&fault, "the disk fills making text");
         let what = format!("--work elsewhere: {work_elsewhere}");
         assert_eq!(o.code, 1, "{what}: {}", o.all());
         assert!(o.stderr.contains("tr: write error"), "{what}: {}", o.all());
@@ -2576,16 +2496,6 @@ fn a_write_the_full_disk_refused_before_tar_names_the_full_disk() {
 
 // ---- a destination that holds no link (HEIR-10, ADR-0012 item 341) ----
 
-/// A `stat` that says the file system of every path is of kind `hex` (what
-/// `stat -f -c %t` prints: 4d44 FAT, 2011bab0 exFAT, 5346544e NTFS,
-/// 65735546 FUSE), and is the host's for everything else.
-fn fs_stat(real: &Path, hex: &str) -> String {
-    format!(
-        "#!/bin/bash\ncase \"$*\" in\n  \"-f -c %t -- \"*) echo {hex}; exit 0 ;;\nesac\nexec {real} \"$@\"\n",
-        real = real.display()
-    )
-}
-
 /// HEIR-10: a destination on FAT, exFAT or NTFS is refused before anything
 /// is read from a slice, naming why and what to use, for a whole unit and a
 /// named path alike; --any-filesystem restores there all the same. A FUSE
@@ -2594,11 +2504,11 @@ fn fs_stat(real: &Path, hex: &str) -> String {
 #[test]
 fn a_fat_exfat_or_ntfs_destination_is_refused_unless_any_filesystem() {
     let t = two();
-    let real = heir::host_tool("stat").unwrap();
     for (hex, name) in [("4d44", "FAT"), ("2011bab0", "exFAT"), ("5346544e", "NTFS")] {
         for path in [false, true] {
             let h = Heir::of(t);
-            h.put_tool("stat", &fs_stat(&real, hex));
+            let fault = faults::filesystem_kind(hex);
+            h.inject(&fault);
             let dest = h.dest("out");
             let ka = key(&h, Who::TenantA);
             let mut args = vec!["--restore", "--key", &ka, "--to", dest.to_str().unwrap()];
@@ -2607,6 +2517,7 @@ fn a_fat_exfat_or_ntfs_destination_is_refused_unless_any_filesystem() {
             }
             let what = format!("{name}, --path {path}");
             let o = h.run(&args);
+            h.assert_fired(&fault, &what);
             assert_eq!(o.code, 1, "{what}: {}", o.all());
             for needle in [
                 format!("FATAL: --to {} is on {name}", dest.display()),
@@ -2638,12 +2549,15 @@ fn a_fat_exfat_or_ntfs_destination_is_refused_unless_any_filesystem() {
     }
     // FUSE that is not fuseblk (the kernel's table of mounts names this disk's
     // own kind), and a stat that cannot say: no refusal.
-    for body in [
-        fs_stat(&real, "65735546"),
-        "#!/bin/bash\necho 'stat: cannot read file system information' >&2\nexit 1\n".to_string(),
-    ] {
+    for fault in [Some(faults::filesystem_kind("65735546")), None] {
         let h = Heir::of(t);
-        h.put_tool("stat", &body);
+        match &fault {
+            Some(f) => h.inject(f),
+            None => h.put_tool(
+                "stat",
+                "#!/bin/bash\necho 'stat: cannot read file system information' >&2\nexit 1\n",
+            ),
+        }
         let dest = h.dest("out");
         let o = h.run(&[
             "--restore",
@@ -2654,23 +2568,10 @@ fn a_fat_exfat_or_ntfs_destination_is_refused_unless_any_filesystem() {
         ]);
         assert_eq!(o.code, 0, "{}", o.all());
         assert_restored(t, UNIT_A, &dest);
+        if let Some(f) = &fault {
+            h.assert_fired(f, "FUSE");
+        }
     }
-}
-
-/// A `tar` that is the host's, but for the destination under `under` makes
-/// no symbolic link, and says so as GNU tar says it on FAT, ending 2.
-fn linkless_tar(real: &Path, under: &Path) -> String {
-    format!(
-        "#!/bin/bash\nfor a; do case \"$a\" in --version) exec {real} \"$a\" ;; esac; done\n\
-         case \"$*\" in\n  *\"-C {under}/.tapectl-work\"*) exec {real} \"$@\" ;;\n  *\"-C {under}\"*)\n    \
-         {real} \"$@\" || true\n    \
-         find {under} -path '*/.tapectl-work*' -prune -o -type l -exec rm -f {{}} +\n    \
-         echo 'tar: ./a-symlink: Cannot create symlink: Operation not permitted' >&2\n    \
-         echo 'tar: Exiting with failure status due to previous errors' >&2\n    exit 2 ;;\nesac\n\
-         exec {real} \"$@\"\n",
-        real = real.display(),
-        under = under.display()
-    )
 }
 
 /// HEIR-10: a symbolic link tar did not make (a file system that holds none)
@@ -2685,9 +2586,11 @@ fn a_link_tar_did_not_make_is_named_never_silently_missing() {
     let h = Heir::of(t);
     let dest = h.dest("out");
     let ka = key(&h, Who::TenantA);
-    h.put_tool("tar", &linkless_tar(&real, &dest));
+    let fault = faults::linkless_destination(&dest);
+    h.inject(&fault);
     let args = ["--restore", "--key", &ka, "--to", dest.to_str().unwrap()];
     let o = h.run(&args);
+    h.assert_fired(&fault, "tar makes no link");
     assert_eq!(o.code, 1, "{}", o.all());
     for needle in [
         "NOT MADE: 1 folder(s), link(s) or special file(s) were read whole from the tape",
@@ -2712,7 +2615,8 @@ fn a_link_tar_did_not_make_is_named_never_silently_missing() {
     let h = Heir::of(t);
     let dest = h.dest("out");
     let ka = key(&h, Who::TenantA);
-    h.put_tool("tar", &linkless_tar(&real, &dest));
+    let fault = faults::linkless_destination(&dest);
+    h.inject(&fault);
     let o = h.run(&[
         "--restore",
         "--key",
@@ -2724,6 +2628,7 @@ fn a_link_tar_did_not_make_is_named_never_silently_missing() {
         "--to",
         dest.to_str().unwrap(),
     ]);
+    h.assert_fired(&fault, "tar makes no link");
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(o.stdout.contains("NOT MADE: 1 "), "{}", o.all());
     assert!(!o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
@@ -2738,25 +2643,24 @@ fn a_link_tar_did_not_make_is_named_never_silently_missing() {
 #[test]
 fn an_awk_that_fails_on_the_table_path_guard_refuses_the_unit() {
     let t = two();
-    let real = heir::host_tool("awk").unwrap();
     for (mode, extra) in [
         ("restore", vec![]),
         ("path", vec!["--unit", UNIT_A, "--path", "."]),
     ] {
         let h = Heir::of(t);
-        h.put_tool(
-            "awk",
-            &format!(
-                "#!/bin/bash\ncase \"$*\" in\n  *'function refused('*) echo 'awk: out of memory' >&2; exit 2 ;;\nesac\nexec {} \"$@\"\n",
-                real.display()
-            ),
+        let fault = faults::when_called(
+            site::TABLE_PATH_GUARD,
+            when::ALWAYS,
+            "    echo 'awk: out of memory' >&2; exit 2",
         );
+        h.inject(&fault);
         let dest = h.dest("out");
         let ka = key(&h, Who::TenantA);
         let mut args = vec!["--restore", "--key", &ka];
         args.extend(extra);
         args.extend(["--to", dest.to_str().unwrap()]);
         let o = h.run(&args);
+        h.assert_fired(&fault, "awk fails on the table path guard");
         assert_eq!(o.code, 1, "{mode}: {}", o.all());
         for needle in [
             format!("awk could not check the paths of the file table of unit {UNIT_A}"),
@@ -3090,18 +2994,6 @@ fn a_decompressor_that_exits_0_after_short_output_is_caught_by_the_slice_length(
 // cannot take it ends the run and is never called damage. Each verdict is
 // held here by its own words, whatever reads and hashes the bytes.
 
-/// An `age` that is the stand-in for every file but a slice (its input is
-/// `slice.enc`), where it runs `body`, with the stand-in as `$REAL`.
-fn age_on_slices(h: &Heir, body: &str) {
-    h.put_tool(
-        "age",
-        &format!(
-            "#!/bin/bash\nREAL={real}\ncase \"$(ls -l /proc/$$/fd/0 2>/dev/null)\" in\n  *slice.enc) ;;\n  *) exec \"$REAL\" \"$@\" ;;\nesac\n{body}\n",
-            real = heir::heir_age_binary().display()
-        ),
-    );
-}
-
 fn restore_unit_b(h: &Heir) -> (heir::Out, std::path::PathBuf) {
     let dest = h.dest("out");
     let o = h.run(&[
@@ -3177,11 +3069,11 @@ fn a_slice_shorter_on_the_tape_than_written_differs_from_the_front_indexs_hash()
 fn a_plain_cut_of_the_right_length_and_other_bytes_is_caught_by_its_hash() {
     let t = two();
     let h = Heir::of(t);
-    age_on_slices(
-        &h,
-        "\"$REAL\" \"$@\" | tr '\\000' '\\001'\nexit ${PIPESTATUS[0]}",
-    );
+    let fault =
+        faults::on_slice_decrypt("\"$REAL\" \"$@\" | tr '\\000' '\\001'\nexit ${PIPESTATUS[0]}");
+    h.inject(&fault);
     let (o, _) = restore_unit_b(&h);
+    h.assert_fired(&fault, "a slice is decrypted");
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(o.stdout.contains("RESTORE INCOMPLETE"), "{}", o.stdout);
     assert!(
@@ -3225,11 +3117,12 @@ fn a_plain_cut_of_the_right_length_and_other_bytes_is_caught_by_its_hash() {
 fn age_failing_on_a_slice_is_named_and_a_key_that_opens_no_slice_is_told_so() {
     let t = two();
     let h = Heir::of(t);
-    age_on_slices(
-        &h,
+    let fault = faults::on_slice_decrypt(
         "cat >/dev/null\necho 'age: error: failed to decrypt: chunk 2 is not authentic' >&2\nexit 1",
     );
+    h.inject(&fault);
     let (o, _) = restore_unit_b(&h);
+    h.assert_fired(&fault, "a slice is decrypted");
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(o.stdout.contains("RESTORE INCOMPLETE"), "{}", o.stdout);
     assert!(
@@ -3241,11 +3134,12 @@ fn age_failing_on_a_slice_is_named_and_a_key_that_opens_no_slice_is_told_so() {
     );
 
     let h = Heir::of(t);
-    age_on_slices(
-        &h,
+    let fault = faults::on_slice_decrypt(
         "cat >/dev/null\necho \"age: error: no identity matched any of the file's recipients\" >&2\nexit 1",
     );
+    h.inject(&fault);
     let (o, _) = restore_unit_b(&h);
+    h.assert_fired(&fault, "a slice is decrypted");
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(
         o.stderr
@@ -3261,11 +3155,12 @@ fn age_failing_on_a_slice_is_named_and_a_key_that_opens_no_slice_is_told_so() {
 fn a_full_work_directory_while_a_slice_is_decoded_ends_the_run_and_is_not_damage() {
     let t = two();
     let h = Heir::of(t);
-    age_on_slices(
-        &h,
+    let fault = faults::on_slice_decrypt(
         "cat >/dev/null\necho 'age: error: failed to write output: No space left on device' >&2\nexit 1",
     );
+    h.inject(&fault);
     let (o, _) = restore_unit_b(&h);
+    h.assert_fired(&fault, "a slice is decrypted");
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(
         o.stderr.contains("FATAL: writing slice")
@@ -3307,16 +3202,10 @@ fn a_full_work_directory_while_a_slice_is_read_ends_the_run_and_is_not_damage() 
     let t = two();
     let h = Heir::of(t);
     let bad = t.slice_positions()[1];
-    let real_head = heir::host_tool("head").unwrap();
-    h.put_tool(
-        "head",
-        &format!(
-            "#!/bin/bash\ncase \"$*\" in\n  \"-c {size}\")\n    cat >/dev/null\n    echo \"head: error writing 'standard output': No space left on device\" >&2\n    exit 1 ;;\nesac\nexec {real} \"$@\"\n",
-            size = t.size_of(bad),
-            real = real_head.display()
-        ),
-    );
+    let fault = faults::tape_copy_full(Some(t.size_of(bad)));
+    h.inject(&fault);
     let (o, _) = restore_unit_b(&h);
+    h.assert_fired(&fault, "the tape copy fills");
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(
         o.stderr.contains(&format!(
@@ -3332,28 +3221,6 @@ fn a_full_work_directory_while_a_slice_is_read_ends_the_run_and_is_not_damage() 
     }
 }
 
-/// A `tee` that is the host's for every file but one whose name ends in
-/// `name`: that copy it cuts to its first 1000 bytes while it passes every
-/// byte on, as a disk that fills mid-file leaves GNU tee doing. `loud`, it
-/// says so as a full disk does and exits 1; silent, it exits 0. It leaves
-/// `tee.cut` in the state directory (`$FAKE_TAPE`) when it cut a copy: the
-/// script's TMPDIR is its work directory.
-fn short_tee(h: &Heir, name: &str, loud: bool) {
-    let real = heir::host_tool("tee").unwrap();
-    let end = if loud {
-        "echo \"tee: $1: No space left on device\" >&2\nexit 1"
-    } else {
-        "exit 0"
-    };
-    h.put_tool(
-        "tee",
-        &format!(
-            "#!/bin/bash\ncase \"$1\" in\n  *{name}) ;;\n  *) exec {real} \"$@\" ;;\nesac\n: >\"$FAKE_TAPE/tee.cut\"\ncat >\"$FAKE_TAPE/tee.all\"\nhead -c 1000 \"$FAKE_TAPE/tee.all\" >\"$1\"\ncat \"$FAKE_TAPE/tee.all\"\nrm -f \"$FAKE_TAPE/tee.all\"\n{end}\n",
-            real = real.display()
-        ),
-    );
-}
-
 /// The encrypted slice is hashed as it streams off the tape into the work
 /// directory, so a copy cut short while every byte streamed whole would pass
 /// the hash: it is caught by its length, or by tee's words, and said to be
@@ -3364,7 +3231,7 @@ fn a_copy_of_a_slice_cut_short_while_its_bytes_stream_whole_is_the_work_director
     let bad = t.slice_positions()[1];
     for loud in [true, false] {
         let h = Heir::of(t);
-        short_tee(&h, "slice.enc", loud);
+        h.inject(&faults::copy_cut_short(work::SLICE, loud));
         let (o, _) = restore_unit_b(&h);
         assert!(
             h.root.path().join("state/tee.cut").exists(),
@@ -3425,7 +3292,7 @@ fn a_plain_cut_cut_short_while_its_bytes_stream_whole_is_caught() {
                 Some(a) => (compressed(a), Who::TenantA),
             };
             let h = Heir::of(t);
-            short_tee(&h, "slice.plain", loud);
+            h.inject(&faults::copy_cut_short(work::PLAIN_CUT, loud));
             let dest = h.dest("out");
             let o = h.run(&[
                 "--restore",
@@ -6060,16 +5927,13 @@ fn find_envelope_and_list_mark_a_unit_a_range_tape_holds_only_part_of() {
 #[test]
 fn a_destination_refusal_in_tars_words_is_no_damage_when_the_files_check_out() {
     let t = two();
-    let real = heir::host_tool("tar").unwrap();
-    let refusing = format!(
-        "#!/bin/bash\n\"{}\" \"$@\"\nrc=$?\ncase \" $* \" in\n  *\" -C \"*\" --numeric-owner \"*)\n    echo 'tar: ./x: Cannot change ownership to uid 0: Operation not permitted' >&2\n    exit 2 ;;\nesac\nexit $rc\n",
-        real.display()
-    );
+    let fault = faults::destination_refuses_ownership();
     let h = Heir::of(t);
-    h.put_tool("tar", &refusing);
+    h.inject(&fault);
     let ka = key(&h, Who::TenantA);
     let dest = h.dest("whole");
     let o = h.run(&["--restore", "--key", &ka, "--to", dest_str(&dest)]);
+    h.assert_fired(&fault, "the destination refuses ownership");
     assert_eq!(o.code, 0, "{}", o.all());
     assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.stdout);
     assert!(o.stderr.contains("tar ended with status 2"), "{}", o.stderr);
@@ -6769,21 +6633,14 @@ fn a_signal_at_the_prompt_or_mid_slice_leaves_no_work_directory_and_no_partial_f
             let dest = h.dest("out");
             let ka = key(&h, Who::TenantA);
             // Mid-slice: the read of slice 3, the second piece of the long
-            // file, takes a few seconds (the signal is taken when it ends).
-            let slow = format!("{}:3", positions(&t[0], 3, 3)[0]);
-            let envs: Vec<(&str, &str)> = if mid {
-                vec![("FAKE_DD_SLOW", slow.as_str())]
-            } else {
-                vec![]
-            };
+            // file, is held until the signal is sent (the signal is taken
+            // when the read ends).
+            let held = faults::held_read(positions(&t[0], 3, 3)[0]);
+            let envs: Vec<(&str, &str)> = if mid { held.env() } else { vec![] };
             let args = restore_all(&ka, &dest);
             let mut r = h.spawn(&args, &envs);
             if mid {
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                while !h.root.path().join("state/dd.slow").exists() {
-                    assert!(std::time::Instant::now() < until, "{}", r.text());
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
+                held.wait(&h, &mut r);
             } else {
                 r.wait_for(heir::PROMPT, 1, 60);
             }
@@ -6798,6 +6655,9 @@ fn a_signal_at_the_prompt_or_mid_slice_leaves_no_work_directory_and_no_partial_f
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             r.signal(sig);
+            if mid {
+                held.release(&h);
+            }
             let o = r.finish();
             let what = format!("SIG{sig} mid-slice {mid}: {}", o.all());
             assert_eq!(o.code, code, "{what}");
@@ -7060,7 +6920,7 @@ fn a_signal_just_after_a_slice_was_fed_leaves_no_partial_file_from_that_slice() 
         let dest = h.dest("out");
         h.put_tool("tar", &heir::lagging_tar(&real, &python, &dest));
         let kb = key(&h, Who::TenantB);
-        let spec = format!("{slow}:2");
+        let held = faults::held_read(*slow);
         let args = [
             "--restore",
             "--key",
@@ -7070,13 +6930,10 @@ fn a_signal_just_after_a_slice_was_fed_leaves_no_partial_file_from_that_slice() 
             "--unit",
             UNIT_B,
         ];
-        let mut r = h.spawn(&args, &[("FAKE_DD_SLOW", spec.as_str())]);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while !h.root.path().join("state/dd.slow").exists() {
-            assert!(std::time::Instant::now() < until, "{}", r.text());
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        let mut r = h.spawn(&args, &held.env());
+        held.wait(&h, &mut r);
         r.signal("INT");
+        held.release(&h);
         let o = r.finish();
         let what = format!("SIGINT in the read of tape file {slow}: {}", o.all());
         assert_eq!(o.code, 130, "{what}");
@@ -7780,28 +7637,6 @@ enum Event {
     AgeEnd,
 }
 
-/// A `dd` and an `age` that append to `state/events`, each line whole and in
-/// the order it happens: `dd <tape file> <time> <pid>` as each read begins (the
-/// stand-in `dd` then runs in that same process), and `age-start <time>` /
-/// `age-end <time>` around each slice's decryption (never an envelope's).
-/// `age` sleeps `nap` seconds on a slice, so a read begun while it decrypts
-/// lands between its two lines.
-fn log_reads_and_decrypts(h: &Heir, nap: &str) {
-    let bin = h.bin();
-    std::fs::rename(bin.join("dd"), bin.join("dd.fake")).unwrap();
-    h.put_tool(
-        "dd",
-        "#!/bin/sh\necho \"dd $(cat \"$FAKE_TAPE/pos\") $(date +%s.%N) $$\" >>\"$FAKE_TAPE/events\"\nexec \"$(dirname \"$0\")/dd.fake\" \"$@\"\n",
-    );
-    h.put_tool(
-        "age",
-        &format!(
-            "#!/bin/bash\ncase \"$(ls -l /proc/$$/fd/0 2>/dev/null)\" in\n  *slice.enc) ;;\n  *) exec {real} \"$@\" ;;\nesac\necho \"age-start $(date +%s.%N)\" >>\"$FAKE_TAPE/events\"\nsleep {nap}\nrc=0\n{real} \"$@\" || rc=$?\necho \"age-end $(date +%s.%N)\" >>\"$FAKE_TAPE/events\"\nexit $rc\n",
-            real = heir::heir_age_binary().display()
-        ),
-    );
-}
-
 fn events(h: &Heir) -> Vec<Event> {
     std::fs::read_to_string(h.root.path().join("state/events"))
         .unwrap_or_default()
@@ -7843,7 +7678,7 @@ fn reads_begun_at_each_decrypt_end(evs: &[Event], slices: &[usize]) -> Vec<usize
 fn the_next_slice_is_read_from_the_tape_while_one_is_decrypted() {
     let t = two();
     let h = Heir::of(t);
-    log_reads_and_decrypts(&h, "0.3");
+    h.log_reads_and_decrypts("0.3");
     let (o, dest) = restore_unit_b(&h);
     assert_eq!(o.code, 0, "{}", o.all());
     assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.stdout);
@@ -7917,7 +7752,7 @@ fn a_slice_read_ahead_that_fails_has_the_verdict_of_a_read_made_then() {
     let enc = t.size_of(p);
     // The tape cannot give it.
     let h = Heir::of(t);
-    log_reads_and_decrypts(&h, "0.3");
+    h.log_reads_and_decrypts("0.3");
     std::fs::write(h.root.path().join("files").join(format!(".fail.{p}")), "").unwrap();
     let (o, _) = restore_unit_b(&h);
     assert!(
@@ -7942,7 +7777,7 @@ fn a_slice_read_ahead_that_fails_has_the_verdict_of_a_read_made_then() {
     );
     // Its bytes are not the ones the front index lists.
     let h = Heir::of(t);
-    log_reads_and_decrypts(&h, "0.3");
+    h.log_reads_and_decrypts("0.3");
     h.flip(p, 100);
     let (o, _) = restore_unit_b(&h);
     assert!(
@@ -7966,16 +7801,11 @@ fn a_slice_read_ahead_that_fails_has_the_verdict_of_a_read_made_then() {
     // The work directory fills while it is read ahead: the run ends, and the
     // tape is not blamed.
     let h = Heir::of(t);
-    log_reads_and_decrypts(&h, "0.3");
-    let real = heir::host_tool("tee").unwrap();
-    h.put_tool(
-        "tee",
-        &format!(
-            "#!/bin/bash\ncase \"$1\" in\n  *slice.enc.next) ;;\n  *) exec {real} \"$@\" ;;\nesac\ncat >/dev/null\necho \"tee: $1: No space left on device\" >&2\nexit 1\n",
-            real = real.display()
-        ),
-    );
+    h.log_reads_and_decrypts("0.3");
+    let fault = faults::copy_full(work::READ_AHEAD);
+    h.inject(&fault);
     let (o, _) = restore_unit_b(&h);
+    h.assert_fired(&fault, "the read ahead fills");
     assert!(
         read_began_during_decrypt(&events(&h), p, 1),
         "{:?}",
@@ -8001,8 +7831,8 @@ fn a_slice_read_ahead_that_fails_has_the_verdict_of_a_read_made_then() {
     // Its copy is cut short while every byte streams whole, loudly or not.
     for loud in [true, false] {
         let h = Heir::of(t);
-        log_reads_and_decrypts(&h, "0.3");
-        short_tee(&h, "slice.enc.next", loud);
+        h.log_reads_and_decrypts("0.3");
+        h.inject(&faults::copy_cut_short(work::READ_AHEAD, loud));
         let (o, _) = restore_unit_b(&h);
         assert!(
             h.root.path().join("state/tee.cut").exists(),
@@ -8102,17 +7932,13 @@ fn a_kill_while_a_slice_is_read_ahead_leaves_no_process_of_it_behind() {
     let reads = unit_b_reads(t);
     let p = reads[1];
     let h = Heir::of(t);
-    log_reads_and_decrypts(&h, "0.3");
+    h.log_reads_and_decrypts("0.3");
     let dest = h.dest("out");
     let kb = key(&h, Who::TenantB);
-    let slow = format!("{p}:20");
+    let held = faults::held_read(p);
     let args = ["--restore", "--key", &kb, "--to", dest_str(&dest)];
-    let mut r = h.spawn(&args, &[("FAKE_DD_SLOW", slow.as_str())]);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !h.root.path().join("state/dd.slow").exists() {
-        assert!(std::time::Instant::now() < until, "{}", r.text());
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    let mut r = h.spawn(&args, &held.env());
+    held.wait(&h, &mut r);
     let evs = events(&h);
     let dd_pid = evs
         .iter()
@@ -8130,6 +7956,8 @@ fn a_kill_while_a_slice_is_read_ahead_leaves_no_process_of_it_behind() {
     );
     r.signal("TERM");
     let o = r.finish();
+    // The kill ended the read ahead; nothing is left to release.
+    held.release(&h);
     assert_eq!(o.code, 143, "{}", o.all());
     assert!(
         !running(dd_pid),
@@ -8151,14 +7979,9 @@ fn a_kill_while_a_slice_is_read_ahead_leaves_no_process_of_it_behind() {
 fn a_read_ahead_in_flight_before_a_swap_ends_before_the_prompt() {
     let t = span3();
     let h = Heir::of_series(&[&t[0], &t[1], &t[2]]);
-    log_reads_and_decrypts(&h, "0.3");
-    h.put_tool(
-        "age",
-        &format!(
-            "#!/bin/bash\ncase \"$(ls -l /proc/$$/fd/0 2>/dev/null)\" in\n  *slice.enc) ;;\n  *) exec {real} \"$@\" ;;\nesac\nn=$(cat \"$FAKE_TAPE/age.n\" 2>/dev/null || echo 0)\nn=$((n + 1))\necho \"$n\" >\"$FAKE_TAPE/age.n\"\necho \"age-start $(date +%s.%N)\" >>\"$FAKE_TAPE/events\"\nif [ \"$n\" = 2 ]; then\n  cat >/dev/null\n  echo 'age: error: the slice broke' >&2\n  echo \"age-end $(date +%s.%N)\" >>\"$FAKE_TAPE/events\"\n  exit 1\nfi\nrc=0\n{real} \"$@\" || rc=$?\necho \"age-end $(date +%s.%N)\" >>\"$FAKE_TAPE/events\"\nexit $rc\n",
-            real = heir::heir_age_binary().display()
-        ),
-    );
+    h.log_reads_and_decrypts("0.3");
+    let fault = faults::logged_decrypt("0.3", Some(2));
+    h.inject(&fault);
     let p3 = positions(&t[0], 3, 3)[0];
     let slow = format!("{p3}:2");
     let dest = h.dest("out");
@@ -8216,6 +8039,7 @@ fn a_read_ahead_in_flight_before_a_swap_ends_before_the_prompt() {
         assert!(std::time::Instant::now() < until, "{}", r.text());
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
+    h.assert_fired(&fault, "the second slice's decryption fails");
     let all = r.text();
     assert_eq!(asked, 2, "{all}");
     assert_eq!(code, 1, "{all}");
@@ -8242,7 +8066,7 @@ fn named_paths_read_the_next_slice_they_need_while_one_is_decrypted() {
     assert_ne!(s1, s2, "two slices");
     let mut want = vec![slice_pos(t, UNIT_B, *s1), slice_pos(t, UNIT_B, *s2)];
     want.sort_unstable();
-    log_reads_and_decrypts(&h, "0.3");
+    h.log_reads_and_decrypts("0.3");
     h.reset_ops();
     let dest = h.dest("two");
     let o = h.run(&[
@@ -8274,45 +8098,6 @@ fn named_paths_read_the_next_slice_they_need_while_one_is_decrypted() {
     }
 }
 
-/// A disk of `phys` bytes, as `df` and `tee` see it. Its use is what the
-/// restore has put there: the slice files (`slice.*`) in the work directory
-/// and, with `work` unset (the work directory inside `--to`), the files
-/// restored under `dest`; nothing else counts, and until the envelopes are
-/// unpacked it has room to spare (their room is not what this tests). `df`
-/// reports `phys` and one tape block more, the block the script keeps free as
-/// its own margin, so a read ahead it starts on that report fits in `phys`.
-/// `tee` holds the disk to `phys`: a slice file that leaves more than that in
-/// use fails as a full disk does. With `work` set, the work directory under it
-/// is that disk, and every other path has room to spare.
-fn slice_disk(h: &Heir, dest: &Path, work: Option<&Path>, phys: u64) {
-    let root = work.unwrap_or(dest).display().to_string();
-    let files = if work.is_some() {
-        String::new()
-    } else {
-        format!(
-            "  f=$(find \"{d}\" -path '*/.tapectl-work*' -prune -o -type f -printf '%s\\n' 2>/dev/null | awk '{{ s += $1 }} END {{ printf \"%d\", s }}')\n  s=$((s + f))\n",
-            d = dest.display()
-        )
-    };
-    let used = format!(
-        "used() {{\n  s=$(find \"{root}\" -path '*/.tapectl-work*/slice.*' -type f -printf '%s\\n' 2>/dev/null | awk '{{ s += $1 }} END {{ printf \"%d\", s }}')\n{files}  echo \"$s\"\n}}\n"
-    );
-    h.put_tool(
-        "df",
-        &format!(
-            "#!/bin/bash\n{used}for a; do last=$a; done\navail=999999999\ndev=/dev/other\ncase \"$last\" in\n  {root}*)\n    dev=/dev/slices\n    if [ -n \"$(find \"{root}\" -path '*/.tapectl-work*/env.*' -print -quit 2>/dev/null)\" ]; then\n      avail=$(( ({phys} + 524288 - $(used)) / 1024 ))\n    fi ;;\nesac\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\necho \"$dev 999999999 0 $avail 0% /\"\n"
-        ),
-    );
-    let real = heir::host_tool("tee").unwrap();
-    h.put_tool(
-        "tee",
-        &format!(
-            "#!/bin/bash\n{used}case \"$1\" in\n  *slice.*) ;;\n  *) exec {real} \"$@\" ;;\nesac\nrc=0\n{real} \"$@\" || rc=$?\n[ \"$rc\" = 0 ] || exit \"$rc\"\nu=$(used)\nif [ \"$u\" -gt {phys} ]; then\n  echo \"$1 $u\" >>\"$FAKE_TAPE/overfull\"\n  echo \"tee: $1: No space left on device\" >&2\n  exit 1\nfi\n",
-            real = real.display()
-        ),
-    );
-}
-
 /// The read ahead is taken only where there is room for it: a work directory
 /// with room for two of the unit's largest slices (the space check's need)
 /// and not three restores the unit whole, each slice read once, and never
@@ -8328,10 +8113,11 @@ fn a_work_directory_with_room_for_two_slices_restores_whole_without_a_read_ahead
     // The work directory on a disk of its own.
     let h = Heir::of(t);
     let kb = key(&h, Who::TenantB);
-    log_reads_and_decrypts(&h, "0.3");
+    h.log_reads_and_decrypts("0.3");
     let work = h.dest("workdir");
     let dest = h.dest("out");
-    slice_disk(&h, &dest, Some(&work), 2 * big + 1024);
+    let fault = faults::slice_disk(&dest, Some(&work), 2 * big + 1024);
+    h.inject(&fault);
     let o = h.run(&[
         "--restore",
         "--key",
@@ -8341,6 +8127,7 @@ fn a_work_directory_with_room_for_two_slices_restores_whole_without_a_read_ahead
         "--work",
         dest_str(&work),
     ]);
+    h.assert_fired(&fault, "df sizes the slices' disk");
     assert!(
         !h.root.path().join("state/overfull").exists(),
         "the work directory held more than it has room for: {}",
@@ -8367,10 +8154,12 @@ fn a_work_directory_with_room_for_two_slices_restores_whole_without_a_read_ahead
         .filter(|r| r.0 == "f")
         .map(|r| r.2)
         .sum();
-    log_reads_and_decrypts(&h, "0.3");
+    h.log_reads_and_decrypts("0.3");
     let dest = h.dest("out");
-    slice_disk(&h, &dest, None, files + 2 * big + 1024);
+    let fault = faults::slice_disk(&dest, None, files + 2 * big + 1024);
+    h.inject(&fault);
     let o = h.run(&["--restore", "--key", &kb, "--to", dest_str(&dest)]);
+    h.assert_fired(&fault, "df sizes the slices' disk");
     assert!(
         !h.root.path().join("state/overfull").exists(),
         "the disk held more than it has room for: {}",
@@ -9449,23 +9238,8 @@ fn the_scrub_of_a_partial_member_needs_no_room_in_the_work_directory() {
 fn a_write_error_on_the_plain_cut_names_the_work_directory_and_not_the_slice() {
     let t = two();
     let h = Heir::of(t);
-    let real = heir::host_tool("tee").expect("tee");
-    h.put_tool(
-        "tee",
-        &format!(
-            "#!/bin/bash\n\
-             case \"${{1:-}}\" in\n\
-             */slice.plain)\n\
-               \"{real}\" \"$1.whole\" || exit 1\n\
-               head -c 100 \"$1.whole\" >\"$1\"\n\
-               echo \"tee: $1: File too large\" >&2\n\
-               exit 1\n\
-               ;;\n\
-             esac\n\
-             exec \"{real}\" \"$@\"\n",
-            real = real.display()
-        ),
-    );
+    let fault = faults::plain_cut_too_large();
+    h.inject(&fault);
     let dest = h.dest("out");
     let o = h.run(&[
         "--restore",
@@ -9474,6 +9248,7 @@ fn a_write_error_on_the_plain_cut_names_the_work_directory_and_not_the_slice() {
         "--to",
         dest_str(&dest),
     ]);
+    h.assert_fired(&fault, "the plain cut is refused as too large");
     let all = o.all();
     assert_eq!(o.code, 1, "{all}");
     assert!(
@@ -10195,18 +9970,8 @@ fn a_restore_checked_in_pieces_writes_the_same_list_and_words_as_one_checked_who
 fn an_age_killed_on_a_slice_is_no_write_error_of_the_work_directory() {
     let t = two();
     let h = Heir::of(t);
-    let real = heir::heir_age_binary();
-    h.put_tool(
-        "age",
-        &format!(
-            "#!/bin/bash\n\
-             case $(ls -l /proc/$$/fd/0) in\n\
-             */slice.enc) kill -9 $$ ;;\n\
-             esac\n\
-             exec \"{}\" \"$@\"\n",
-            real.display()
-        ),
-    );
+    let fault = faults::on_slice_decrypt("kill -9 $$");
+    h.inject(&fault);
     let dest = h.dest("out");
     let o = h.run(&[
         "--restore",
@@ -10215,6 +9980,7 @@ fn an_age_killed_on_a_slice_is_no_write_error_of_the_work_directory() {
         "--to",
         dest_str(&dest),
     ]);
+    h.assert_fired(&fault, "age is killed on a slice");
     let all = o.all();
     assert_eq!(o.code, 1, "{all}");
     assert!(
@@ -10408,63 +10174,19 @@ fn twin_victim() -> String {
 }
 
 /// A tar stand-in for `twins()`: the real tar runs, and when it restored the
-/// later unit (`-C <to>/bravo-unit`) it damages the victim (bytes added) and
-/// runs `act`, shell text with `$w` each work directory beside the unit's
-/// directory and `$S` the state directory. `act` writes `$S/acted` when it
-/// did what it should and `$S/no-bite` when a permission it set did not
-/// bite (uid 0 writes through any mode).
-fn twin_tar(act: &str) -> String {
-    let real = heir::host_tool("tar").unwrap();
-    format!(
-        r#"#!/bin/bash
-dest=""
-args=("$@")
-for ((i = 0; i < ${{#args[@]}}; i++)); do
-  if [ "${{args[$i]}}" = -C ]; then dest=${{args[$((i + 1))]}}; fi
-done
-"{real}" "$@"
-rc=$?
-case $dest in
-*/{unit})
-  S=$FAKE_TAPE
-  chmod u+w "$dest/{victim}" && echo damaged >>"$dest/{victim}"
-  for w in "$(dirname "$dest")"/.tapectl-work.*; do
-    : "$w"
-{act}
-  done ;;
-esac
-exit $rc
-"#,
-        real = real.display(),
-        unit = UNIT_B,
-        victim = twin_victim(),
-        act = act
-    )
-}
-
-/// The shell text that makes each of `names` (left in `$w` by the earlier
-/// unit's check) readable but not writable, and says whether that bit.
-fn unwritable(names: &[&str]) -> String {
-    format!(
-        r#"    for l in {}; do
-      if [ -f "$w/$l" ]; then
-        chmod 444 "$w/$l"
-        if ( : >>"$w/$l" ) 2>/dev/null; then echo "$l" >>"$S/no-bite"; else echo "$l" >>"$S/acted"; fi
-      else
-        echo "$l" >>"$S/missing"
-      fi
-    done"#,
-        names.join(" ")
-    )
+/// later unit it damages the victim and runs `act` in each work directory
+/// (`faults::later_unit_tar`).
+fn twin_tar(act: &str) -> Fault {
+    faults::later_unit_tar(&twin_victim(), act)
 }
 
 /// A heir of `twins()` whose `nproc` answers `pieces`, with the tar stand-in
 /// `tar` (None: the host's).
-fn twin_heir(pieces: usize, tar: Option<&str>) -> Heir {
+fn twin_heir(pieces: usize, tar: Option<&Fault>) -> Heir {
     let h = Heir::of(twins());
     h.put_tool("nproc", &format!("#!/bin/sh\necho {pieces}\n"));
-    if let Some(body) = tar {
-        h.put_tool("tar", body);
+    if let Some(f) = tar {
+        h.inject(f);
     }
     h
 }
@@ -10506,6 +10228,7 @@ fn assert_bit(h: &Heir, what: &str) {
         !state_mark(h, "acted").is_empty(),
         "{what}: the stand-in did not act"
     );
+    assert!(!h.fired_any().is_empty(), "{what}: no fault acted");
 }
 
 /// The regular files each unit's check counts, from a sound run's lines
@@ -10628,14 +10351,14 @@ fn a_list_the_unit_before_left_unwritable_is_never_read_as_this_units() {
     for pieces in [1usize, 4] {
         let n = twin_control(pieces);
         let sets: [&[&str]; 4] = [
-            &["check.fast"],
-            &["check.slow"],
-            &["check.out"],
-            &["check.fast", "check.slow", "check.out"],
+            &[work::CHECK_FAST],
+            &[work::CHECK_SLOW],
+            &[work::CHECK_OUT],
+            &[work::CHECK_FAST, work::CHECK_SLOW, work::CHECK_OUT],
         ];
         for names in sets {
             let what = format!("{names:?}, {pieces} piece(s)");
-            let h = twin_heir(pieces, Some(&twin_tar(&unwritable(names))));
+            let h = twin_heir(pieces, Some(&twin_tar(&faults::unwritable(names))));
             let (o, dest) = twin_run(&h);
             assert_bit(&h, &what);
             assert_twin_truth(&o, &dest, n, &what);
@@ -10654,24 +10377,7 @@ fn a_list_the_unit_before_left_unwritable_is_never_read_as_this_units() {
 /// rows' append.
 #[test]
 fn a_work_directory_gone_read_only_during_the_hashing_ends_the_run() {
-    let real = heir::host_tool("sha256sum").unwrap();
-    let sha = format!(
-        r#"#!/bin/bash
-case " $* " in
-*" -c "*)
-  if [ -e "$FAKE_TAPE/midhash.flag" ]; then
-    rm -f "$FAKE_TAPE/midhash.flag"
-    list=${{@: -1}}
-    w=$(dirname "$list")
-    chmod 444 "$w"/*
-    chmod 555 "$w"
-    if ( : >"$w/bite.probe" ) 2>/dev/null; then echo w >>"$FAKE_TAPE/no-bite"; else echo "$list" >>"$FAKE_TAPE/acted"; fi
-  fi ;;
-esac
-exec "{}" "$@"
-"#,
-        real.display()
-    );
+    let sha = faults::work_dir_read_only_while_hashing();
     for (pieces, words) in [
         (
             4usize,
@@ -10682,9 +10388,10 @@ exec "{}" "$@"
         let n = twin_control(pieces);
         let what = format!("{pieces} piece(s)");
         let h = twin_heir(pieces, Some(&twin_tar("    : >\"$S/midhash.flag\"")));
-        h.put_tool("sha256sum", &sha);
+        h.inject(&sha);
         let (o, dest) = twin_run(&h);
         assert_bit(&h, &what);
+        h.assert_fired(&sha, &what);
         assert!(
             state_mark(&h, "acted").contains("/check.fast"),
             "{what}: {}",
@@ -10708,29 +10415,15 @@ exec "{}" "$@"
 /// work directory's FATAL; the list is never read in place of this unit's.
 #[test]
 fn a_list_that_cannot_be_removed_ends_the_run() {
-    let real = heir::host_tool("awk").unwrap();
-    let awk = format!(
-        r#"#!/bin/bash
-case "$*" in
-*'bad[$1 ""] = 1'*)
-  if [ -e "$FAKE_TAPE/ro.flag" ]; then
-    rm -f "$FAKE_TAPE/ro.flag"
-    w=$(dirname "${{@: -2:1}}")
-    chmod 555 "$w"
-    if ( : >"$w/bite.probe" ) 2>/dev/null; then echo w >>"$FAKE_TAPE/no-bite"; else echo "$w" >>"$FAKE_TAPE/acted"; fi
-  fi ;;
-esac
-exec "{}" "$@"
-"#,
-        real.display()
-    );
+    let awk = faults::work_dir_read_only_listing_left_out();
     for pieces in [1usize, 4] {
         let n = twin_control(pieces);
         let what = format!("{pieces} piece(s)");
         let h = twin_heir(pieces, Some(&twin_tar("    : >\"$S/ro.flag\"")));
-        h.put_tool("awk", &awk);
+        h.inject(&awk);
         let (o, _) = twin_run(&h);
         assert_bit(&h, &what);
+        h.assert_fired(&awk, &what);
         assert_twin_fatal(
             &o,
             n,
@@ -10750,28 +10443,8 @@ exec "{}" "$@"
 #[test]
 fn a_piece_file_left_behind_is_never_read_as_this_checks() {
     let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    let plant = |files: &str| {
-        format!(
-            r#"    for f in {files}; do
-      case $f in
-      check.fast.*) for i in 1 2 3 4 5 6 7 8; do echo "{empty}  ./empty"; done >"$w/$f" ;;
-      check.out.*) for i in 1 2 3 4 5 6 7 8; do echo "./empty: OK"; done >"$w/$f" ;;
-      check.rc.*) echo 0 >"$w/$f" ;;
-      check.piece) for i in 1 2 3 4 1 2 3 4; do echo "$i"; done >"$w/$f" ;;
-      check.size) for i in 1 2 3 4 5 6 7 8; do echo 0; done >"$w/$f" ;;
-      esac
-      chmod 444 "$w/$f"
-      if ( : >>"$w/$f" ) 2>/dev/null; then echo "$f" >>"$S/no-bite"; else echo "$f" >>"$S/acted"; fi
-    done"#
-        )
-    };
-    let families = [
-        "check.fast.1 check.fast.2 check.fast.3 check.fast.4",
-        "check.out.1 check.out.2 check.out.3 check.out.4",
-        "check.rc.1 check.rc.2 check.rc.3 check.rc.4",
-        "check.piece",
-        "check.size",
-    ];
+    let plant = |files: &str| faults::check_pieces_planted(files, empty);
+    let families = work::CHECK_PIECE_FAMILIES;
     let all = families.join(" ");
     for pieces in [1usize, 4] {
         let n = twin_control(pieces);
@@ -10856,21 +10529,21 @@ fn an_awk_that_ends_non_zero_on_a_list_ends_the_run_whatever_the_count() {
     let cases = [
         (
             "check.fast",
-            r#""  ./" $7"#,
+            site::CHECK_FAST.args,
             2usize,
             "| sed '1h;2g'",
             "check.fast",
         ),
         (
             "check.slow",
-            r#"print $6 "\t" $7"#,
+            site::CHECK_SLOW.args,
             7,
             "| sed '1h;2g'",
             "check.slow",
         ),
         (
             "the append",
-            "ok[FNR] != 1",
+            site::CHECK_APPEND.args,
             2,
             ">/dev/null; sed -n '1s#  \\./#\\t#p' \"${@: -1}\"",
             "check.slow",
@@ -10896,7 +10569,7 @@ fn an_awk_that_ends_non_zero_on_a_list_ends_the_run_whatever_the_count() {
             std::fs::write(
                 &awk,
                 format!(
-                    "#!/bin/bash\ncase \"$*\" in\n*'{mark}'*) \"{r}\" \"$@\" {out}; exit 2 ;;\nesac\nexec \"{r}\" \"$@\"\n",
+                    "#!/bin/bash\ncase \"$*\" in\n{mark}) \"{r}\" \"$@\" {out}; exit 2 ;;\nesac\nexec \"{r}\" \"$@\"\n",
                     r = real.display()
                 ),
             )
@@ -10936,9 +10609,9 @@ fn an_awk_that_ends_non_zero_on_a_list_ends_the_run_whatever_the_count() {
 fn an_awk_killed_after_its_list_is_written_is_left_to_the_count() {
     let real = heir::host_tool("awk").unwrap();
     for (line, mark) in [
-        ("check.fast", r#""  ./" $7"#),
-        ("check.slow", r#"print $6 "\t" $7"#),
-        ("the append", "ok[FNR] != 1"),
+        ("check.fast", site::CHECK_FAST.args),
+        ("check.slow", site::CHECK_SLOW.args),
+        ("the append", site::CHECK_APPEND.args),
     ] {
         for pieces in [1usize, 4] {
             let what = format!("{line}, {pieces} piece(s)");
@@ -10951,7 +10624,7 @@ fn an_awk_killed_after_its_list_is_written_is_left_to_the_count() {
             std::fs::write(
                 &awk,
                 format!(
-                    "#!/bin/bash\ncase \"$*\" in\n*'{mark}'*) \"{r}\" \"$@\"; : >\"$KILLED\"; kill -KILL $$ ;;\nesac\nexec \"{r}\" \"$@\"\n",
+                    "#!/bin/bash\ncase \"$*\" in\n{mark}) \"{r}\" \"$@\"; : >\"$KILLED\"; kill -KILL $$ ;;\nesac\nexec \"{r}\" \"$@\"\n",
                     r = real.display()
                 ),
             )
@@ -10986,17 +10659,20 @@ fn a_check_out_that_cannot_be_made_ends_the_run() {
         let table = g3_tree(root, 5, 0, &[2]);
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let pre = r#"awk() {
+        let pre = format!(
+            r#"awk() {{
   local rc=0
   command awk "$@" || rc=$?
   case "$*" in
-  *'print $6 "\t" $7'*)
+  {slow})
     chmod 555 "$WORK"
     if ( : >"$WORK/bite.probe" ) 2>/dev/null; then echo NO-BITE >&2; fi ;;
   esac
   return $rc
-}"#;
-        let o = file_check_run(root, &table, pieces, "w", &bin, pre);
+}}"#,
+            slow = site::CHECK_SLOW.args
+        );
+        let o = file_check_run(root, &table, pieces, "w", &bin, &pre);
         let out = String::from_utf8_lossy(&o.stdout);
         let err = String::from_utf8_lossy(&o.stderr);
         std::fs::set_permissions(
@@ -11068,23 +10744,17 @@ fn a_check_out_that_cannot_be_emptied_ends_the_run() {
 /// is no failed write. The work directory is gone after.
 #[test]
 fn a_signal_while_a_list_is_written_ends_the_run_with_its_status() {
-    let real = heir::host_tool("awk").unwrap();
-    for (line, mark) in [
-        ("check.fast", r#""  ./" $7"#),
-        ("check.slow", r#"print $6 "\t" $7"#),
-        ("the append", "ok[FNR] != 1"),
+    for (line, site) in [
+        ("check.fast", site::CHECK_FAST),
+        ("check.slow", site::CHECK_SLOW),
+        ("the append", site::CHECK_APPEND),
     ] {
         for (sig, code) in [("INT", 130), ("TERM", 143)] {
             for group in [false, true] {
                 let what = format!("{line}, {sig}, group {group}");
                 let h = twin_heir(1, Some(&twin_tar("    echo tar >>\"$S/acted\"")));
-                h.put_tool(
-                    "awk",
-                    &format!(
-                        "#!/bin/sh\ncase \"$*\" in\n*'{mark}'*) if [ ! -e \"$FAKE_TAPE/awk.slow\" ]; then : >\"$FAKE_TAPE/awk.slow\"; sleep 3; fi ;;\nesac\nexec \"{}\" \"$@\"\n",
-                        real.display()
-                    ),
-                );
+                let slow = faults::slow_once(site);
+                h.inject(&slow);
                 let dest = h.dest("out");
                 let args = twin_args(&h, &dest);
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -11094,7 +10764,7 @@ fn a_signal_while_a_list_is_written_ends_the_run_with_its_status() {
                     h.spawn(&args, &[])
                 };
                 let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
-                while !h.root.path().join("state/awk.slow").exists() {
+                while h.fired(slow.name()) == 0 {
                     assert!(
                         std::time::Instant::now() < until && r.try_wait().is_none(),
                         "{what}: the slow awk never ran: {}",
@@ -11133,41 +10803,6 @@ fn leg(bad: &mut Vec<String>, ok: bool, what: &str, why: &str) {
     }
 }
 
-/// A stand-in awk: the awk whose program holds `mark`, while `armed` (shell
-/// text) holds, runs the host's into a file, writes all of that output but
-/// the end of its last line (it keeps `keep` bytes of that line, a shell
-/// expression in its length `L` with the newline: less than `L`, so the cut
-/// falls inside the last row and its newline is lost), writes `status` to
-/// `acted`, and ends `status`: 137 as an awk killed (KILL), 153 as one
-/// killed by a file-size limit (SIGXFSZ), 134 as mawk 1.3.4's abort on a
-/// failed write, 0 as BusyBox awk after one.
-fn cutting_awk(mark: &str, armed: &str, acted: &str, keep: &str, status: i32) -> String {
-    let real = heir::host_tool("awk").unwrap();
-    format!(
-        r#"#!/bin/bash
-case "$*" in
-*'{mark}'*)
-  if {armed}; then
-    t="{acted}.full"
-    "{real}" "$@" >"$t"
-    n=$(wc -c <"$t")
-    L=$(tail -n 1 "$t" | wc -c)
-    head -c $((n - L + {keep})) "$t"
-    echo {status} >"{acted}"
-    exit {status}
-  fi ;;
-esac
-exec "{real}" "$@"
-"#,
-        real = real.display()
-    )
-}
-
-/// The marks of the check's three list-writing awks.
-const FAST_AWK: &str = r#""  ./" $7"#;
-const SLOW_AWK: &str = r#"print $6 "\t" $7"#;
-const APPEND_AWK: &str = "ok[FNR] != 1";
-
 /// #611 K1 and K2 (ADR-0012 item 313): a list of the check cut inside its
 /// LAST row has no newline there, but sha256sum and awk still read the row,
 /// under a cut hash or a cut name, so the end's count (rows passed plus rows
@@ -11191,7 +10826,7 @@ fn a_list_cut_inside_its_last_row_ends_the_check_before_any_verdict() {
     // the FATAL's detail).
     type Case<'a> = (
         &'a str,
-        &'a str,
+        faults::Site,
         &'a str,
         &'a str,
         &'a [usize],
@@ -11201,8 +10836,8 @@ fn a_list_cut_inside_its_last_row_ends_the_check_before_any_verdict() {
     let cases: [Case; 4] = [
         (
             "check.fast cut in its last row's hash",
-            FAST_AWK,
-            "check.fast",
+            site::CHECK_FAST,
+            work::CHECK_FAST,
             "20",
             &[5],
             false,
@@ -11210,8 +10845,8 @@ fn a_list_cut_inside_its_last_row_ends_the_check_before_any_verdict() {
         ),
         (
             "check.fast cut in its last row's name",
-            FAST_AWK,
-            "check.fast",
+            site::CHECK_FAST,
+            work::CHECK_FAST,
             "$((L - 2))",
             &[5],
             true,
@@ -11219,8 +10854,8 @@ fn a_list_cut_inside_its_last_row_ends_the_check_before_any_verdict() {
         ),
         (
             "check.slow cut in its last row",
-            SLOW_AWK,
-            "check.slow",
+            site::CHECK_SLOW,
+            work::CHECK_SLOW,
             "$((L - 2))",
             &[7],
             false,
@@ -11228,8 +10863,8 @@ fn a_list_cut_inside_its_last_row_ends_the_check_before_any_verdict() {
         ),
         (
             "the append cut in its last row",
-            APPEND_AWK,
-            "check.slow",
+            site::CHECK_APPEND,
+            work::CHECK_SLOW,
             "$((L - 2))",
             &[2, 4],
             false,
@@ -11288,14 +10923,14 @@ fn a_list_cut_inside_its_last_row_ends_the_check_before_any_verdict() {
                 let bin = root.join("bin");
                 std::fs::create_dir_all(&bin).unwrap();
                 let acted = root.join("acted");
-                let awk = cutting_awk(
+                let awk = faults::cut_last_row(
                     mark,
                     &format!("[ ! -e \"{}\" ]", acted.display()),
                     &acted.display().to_string(),
                     keep,
                     status,
                 );
-                std::fs::write(bin.join("awk"), awk).unwrap();
+                std::fs::write(bin.join("awk"), awk.body()).unwrap();
                 std::fs::set_permissions(
                     bin.join("awk"),
                     std::os::unix::fs::PermissionsExt::from_mode(0o755),
@@ -11377,17 +11012,21 @@ fn a_fast_list_cut_inside_its_last_row_gives_the_later_unit_no_verdict() {
                 legs += 1;
                 let what = format!("cut in the {cut}, the awk ends {status}, {pieces} piece(s)");
                 let h = twin_heir(pieces, Some(&twin_tar("    : >\"$S/cut.armed\"")));
-                h.put_tool(
-                    "awk",
-                    &cutting_awk(
-                        FAST_AWK,
-                        r#"[ -e "$FAKE_TAPE/cut.armed" ] && rm -f "$FAKE_TAPE/cut.armed""#,
-                        "$FAKE_TAPE/cut.acted",
-                        keep,
-                        status,
-                    ),
+                let cut = faults::cut_last_row(
+                    site::CHECK_FAST,
+                    r#"[ -e "$FAKE_TAPE/cut.armed" ] && rm -f "$FAKE_TAPE/cut.armed""#,
+                    "$FAKE_TAPE/cut.acted",
+                    keep,
+                    status,
                 );
+                h.inject(&cut);
                 let (o, dest) = twin_run(&h);
+                leg(
+                    &mut bad,
+                    h.fired(cut.name()) > 0,
+                    &what,
+                    "the cut never acted",
+                );
                 let all = o.all();
                 leg(
                     &mut bad,
@@ -11447,47 +11086,11 @@ fn a_fast_list_cut_inside_its_last_row_gives_the_later_unit_no_verdict() {
 
 // ---- #611 K3: the lists of what was left out are this unit's own ----
 
-/// A tar stand-in for `twins()`: the real tar runs; for each unit it
-/// restored (`-C <to>/<unit>`), the files of `damage` named under that unit
-/// get bytes added; after the later unit, `act` runs as `twin_tar`'s does
-/// (`$w` each work directory, `$S` the state directory).
-fn twins_tar(damage: &[(&str, &str)], act: &str) -> String {
-    let real = heir::host_tool("tar").unwrap();
-    let hurt = |unit: &str| {
-        damage
-            .iter()
-            .filter(|(u, _)| *u == unit)
-            .map(|(_, p)| format!("  chmod u+w \"$dest/{p}\" && echo damaged >>\"$dest/{p}\"\n"))
-            .collect::<String>()
-    };
-    format!(
-        r#"#!/bin/bash
-dest=""
-args=("$@")
-for ((i = 0; i < ${{#args[@]}}; i++)); do
-  if [ "${{args[$i]}}" = -C ]; then dest=${{args[$((i + 1))]}}; fi
-done
-"{real}" "$@"
-rc=$?
-S=$FAKE_TAPE
-case $dest in
-*/{a})
-{hurt_a}  ;;
-*/{b})
-{hurt_b}  for w in "$(dirname "$dest")"/.tapectl-work.*; do
-    : "$w"
-{act}
-  done ;;
-esac
-exit $rc
-"#,
-        real = real.display(),
-        a = UNIT_A,
-        b = UNIT_B,
-        hurt_a = hurt(UNIT_A),
-        hurt_b = hurt(UNIT_B),
-        act = act
-    )
+/// A tar stand-in for `twins()`: for each unit it restored, the files of
+/// `damage` named under that unit get bytes added; after the later unit,
+/// `act` runs as `twin_tar`'s does (`faults::units_tar`).
+fn twins_tar(damage: &[(&str, &str)], act: &str) -> Fault {
+    faults::units_tar(UNIT_A, damage, act)
 }
 
 /// Flip a byte of the first slice of `unit` of `twins()`: that slice fails
@@ -11556,6 +11159,7 @@ fn bit_leg(bad: &mut Vec<String>, h: &Heir, what: &str) {
         what,
         "the stand-in did not act",
     );
+    leg(bad, !h.fired_any().is_empty(), what, "no fault acted");
 }
 
 /// #611 K3 (ADR-0012 item 313): `members_in_slices` writes `bad.numbers`
@@ -11597,10 +11201,10 @@ fn a_list_of_what_was_left_out_is_never_the_unit_befores() {
                 truth.2[1]
             );
         }
-        for name in ["left.out", "bad.numbers"] {
+        for name in [work::LEFT_OUT, work::BAD_NUMBERS] {
             legs += 1;
             let what = format!("{way}, {name} unwritable");
-            let h = twin_heir(1, Some(&twins_tar(&[], &unwritable(&[name]))));
+            let h = twin_heir(1, Some(&twins_tar(&[], &faults::unwritable(&[name]))));
             leave_out_first_slice(&h, flipped);
             let (o, dest) = twin_run(&h);
             bit_leg(&mut bad, &h, &what);
@@ -11622,33 +11226,6 @@ fn a_list_of_what_was_left_out_is_never_the_unit_befores() {
     );
 }
 
-/// A stand-in for the host's `tool` that, while `$FAKE_TAPE/<tool>.armed`
-/// is there and its arguments match the shell pattern `args`, runs `body`
-/// (and notes `acted`); else it runs the host's.
-fn armed_tool(tool: &str, args: &str, body: &str) -> String {
-    let real = heir::host_tool(tool).unwrap();
-    format!(
-        r#"#!/bin/bash
-if [ -e "$FAKE_TAPE/{tool}.armed" ]; then
-  case "$*" in
-  {args})
-    echo {tool} >>"$FAKE_TAPE/acted"
-{body}
-    ;;
-  esac
-fi
-exec "{real}" "$@"
-"#,
-        real = real.display()
-    )
-}
-
-/// An `rm` that, armed, cannot remove a path ending in `/<name>`: it ends 1
-/// and the path stays, as where the directory or the file system refuses.
-fn refusing_rm(name: &str) -> String {
-    armed_tool("rm", &format!("*/{name}"), "    exit 1")
-}
-
 /// #611 K3 (ADR-0012 item 313): where `left.out` or `bad.numbers` cannot be
 /// removed before it is written, or cannot be written, the run ends with
 /// the work directory's FATAL, never on a list another unit left or one cut
@@ -11666,62 +11243,47 @@ fn a_list_of_what_was_left_out_that_cannot_be_made_anew_ends_the_run() {
     let numbers = "FATAL: could not write the numbers of the slices left out: ";
     // (case, the tar stand-in's act, stand-ins (tool, body), the FATAL's
     // start, the list it names).
-    type Case<'a> = (&'a str, &'a str, Vec<(&'a str, String)>, &'a str, &'a str);
-    let ro_awk = format!(
-        r#"#!/bin/bash
-case "$*" in
-*'slice %s: %s'*)
-  if [ -e "$FAKE_TAPE/ro.armed" ]; then
-    rm -f "$FAKE_TAPE/ro.armed"
-    w=$(dirname "${{@: -1}}")
-    chmod 555 "$w"
-    if ( : >"$w/bite.probe" ) 2>/dev/null; then echo w >>"$FAKE_TAPE/no-bite"; else echo "$w" >>"$FAKE_TAPE/acted"; fi
-  fi ;;
-esac
-exec "{}" "$@"
-"#,
-        heir::host_tool("awk").unwrap().display()
-    );
+    type Case<'a> = (&'a str, String, Vec<Fault>, &'a str, &'a str);
     let cases: Vec<Case> = vec![
         (
             "rm cannot remove left.out",
-            "    : >\"$S/rm.armed\"",
-            vec![("rm", refusing_rm("left.out"))],
+            "    : >\"$S/rm.armed\"".into(),
+            vec![faults::refusing_rm(work::LEFT_OUT)],
             removal,
             "/left.out",
         ),
         (
             "rm cannot remove bad.numbers",
-            "    : >\"$S/rm.armed\"",
-            vec![("rm", refusing_rm("bad.numbers"))],
+            "    : >\"$S/rm.armed\"".into(),
+            vec![faults::refusing_rm(work::BAD_NUMBERS)],
             removal,
             "/bad.numbers",
         ),
         (
             "a dangling link left.out that rm cannot remove",
-            "    rm -f \"$w/left.out\"; ln -s \"$S/outside.left\" \"$w/left.out\"; : >\"$S/rm.armed\"",
-            vec![("rm", refusing_rm("left.out"))],
+            faults::dangling_link(work::LEFT_OUT, "outside.left", "; : >\"$S/rm.armed\""),
+            vec![faults::refusing_rm(work::LEFT_OUT)],
             removal,
             "/left.out",
         ),
         (
             "the work directory made read-only",
-            "    : >\"$S/ro.armed\"",
-            vec![("awk", ro_awk.clone())],
+            "    : >\"$S/ro.armed\"".into(),
+            vec![faults::work_dir_read_only_reporting_left_out()],
             removal,
             "/left.out",
         ),
         (
             "the awk that lists the members ends 2",
-            "    : >\"$S/awk.armed\"",
-            vec![("awk", armed_tool("awk", r#"*'bad[$1 ""] = 1'*"#, "    exit 2"))],
+            "    : >\"$S/awk.armed\"".into(),
+            vec![faults::armed(site::LEFT_OUT_MEMBERS, "    exit 2")],
             left,
             "/left.out",
         ),
         (
             "cut ends 1",
-            "    : >\"$S/cut.armed\"",
-            vec![("cut", armed_tool("cut", "*'-f1 '*/bad.slices", "    exit 1"))],
+            "    : >\"$S/cut.armed\"".into(),
+            vec![faults::armed(site::LEFT_OUT_NUMBERS, "    exit 1")],
             numbers,
             "/bad.numbers",
         ),
@@ -11740,9 +11302,9 @@ exec "{}" "$@"
     let mut bad = Vec::new();
     let legs = cases.len();
     for (what, act, tools, words, list) in cases {
-        let h = twin_heir(1, Some(&twins_tar(&[], act)));
-        for (tool, body) in &tools {
-            h.put_tool(tool, body);
+        let h = twin_heir(1, Some(&twins_tar(&[], &act)));
+        for f in &tools {
+            h.inject(f);
         }
         leave_out_first_slice(&h, UNIT_B);
         let (o, dest) = twin_run(&h);
@@ -11772,6 +11334,14 @@ exec "{}" "$@"
             what,
             "the stand-in did not act",
         );
+        for f in &tools {
+            leg(
+                &mut bad,
+                h.fired(f.name()) > 0,
+                what,
+                "the fault never acted",
+            );
+        }
         leg(&mut bad, o.code == 1, what, &all);
         let fatal = o
             .stderr
@@ -11816,29 +11386,6 @@ exec "{}" "$@"
         bad.len(),
         bad.join("\n")
     );
-}
-
-/// A stand-in awk for a continuation of `twins()` into `to`: when the
-/// continuation lists a unit's other rows and `listed.paths` is already in
-/// the work directory (the later unit's turn: the earlier one wrote it), it
-/// runs `act`, `$w` the work directory, then the host's awk.
-fn continuing_awk(to: &Path, act: &str) -> String {
-    format!(
-        r#"#!/bin/bash
-case "$*" in
-*'$1 != "f" && $1 != "h" {{ print $7 }}'*)
-  for w in "{to}"/.tapectl-work.*; do
-    if [ -f "$w/listed.paths" ] && [ ! -e "$FAKE_TAPE/continued" ]; then
-      : >"$FAKE_TAPE/continued"
-{act}
-    fi
-  done ;;
-esac
-exec "{real}" "$@"
-"#,
-        to = to.display(),
-        real = heir::host_tool("awk").unwrap().display()
-    )
 }
 
 /// #611 K3 (ADR-0012 item 313): a continued unit lists the paths its
@@ -11944,15 +11491,25 @@ fn a_continued_units_listed_paths_are_never_the_unit_befores() {
     let o = second(&h, &dest);
     truth(&mut bad, &o, &dest, "control");
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-    let probe = r#"      chmod 444 "$w/listed.paths"
-      if ( : >>"$w/listed.paths" ) 2>/dev/null; then echo listed.paths >>"$FAKE_TAPE/no-bite"; else echo listed.paths >>"$FAKE_TAPE/acted"; fi"#;
+    let probe = format!(
+        r#"      chmod 444 "$w/{l}"
+      if ( : >>"$w/{l}" ) 2>/dev/null; then echo {l} >>"$FAKE_TAPE/no-bite"; else echo {l} >>"$FAKE_TAPE/acted"; fi"#,
+        l = work::LISTED_PATHS
+    );
     let legs = 5;
     // listed.paths unwritable: the truth.
     let what = "listed.paths unwritable";
     let (h, dest) = first(false);
-    h.put_tool("awk", &continuing_awk(&dest, probe));
+    let cont = faults::continuing(&dest, &probe);
+    h.inject(&cont);
     let o = second(&h, &dest);
     bit_leg(&mut bad, &h, what);
+    leg(
+        &mut bad,
+        h.fired(cont.name()) > 0,
+        what,
+        "the fault never acted",
+    );
     truth(&mut bad, &o, &dest, what);
     // The list names no path: the truth.
     let what = "the later unit's list names no path";
@@ -11960,42 +11517,38 @@ fn a_continued_units_listed_paths_are_never_the_unit_befores() {
     let o = second(&h, &dest);
     truth(&mut bad, &o, &dest, what);
     // sed ends 4, grep ends 2, rm cannot remove listed.paths: the FATAL.
-    for (what, tool, body, words) in [
+    for (what, fault, words) in [
         (
             "sed ends 4 on the list",
-            "sed",
-            armed_tool(
-                "sed",
-                "*'2,$p '*/.tapectl-damaged-files.txt",
+            faults::armed(
+                site::UNIT_LIST_PATHS,
                 "    rm -f \"$FAKE_TAPE/sed.armed\"\n    exit 4",
             ),
             "FATAL: could not write the list of the paths the damaged-file list names: ",
         ),
         (
             "grep ends 2 on the list",
-            "grep",
-            armed_tool(
-                "grep",
-                "'-v ^$'",
+            faults::armed(
+                site::NONEMPTY_PIPED,
                 "    rm -f \"$FAKE_TAPE/grep.armed\"\n    cat >/dev/null\n    exit 2",
             ),
             "FATAL: could not write the list of the paths the damaged-file list names: ",
         ),
         (
             "rm cannot remove listed.paths",
-            "rm",
-            refusing_rm("listed.paths"),
+            faults::refusing_rm(work::LISTED_PATHS),
             "FATAL: could not remove a list the unit before left: ",
         ),
     ] {
         let (h, dest) = first(false);
         let blist = dest.join(UNIT_B).join(".tapectl-damaged-files.txt");
         let before = std::fs::read_to_string(&blist).unwrap();
-        h.put_tool(
-            "awk",
-            &continuing_awk(&dest, &format!("      : >\"$FAKE_TAPE/{tool}.armed\"")),
-        );
-        h.put_tool(tool, &body);
+        let tool = fault.tool();
+        h.inject(&faults::continuing(
+            &dest,
+            &format!("      : >\"$FAKE_TAPE/{tool}.armed\""),
+        ));
+        h.inject(&fault);
         let o = second(&h, &dest);
         let all = o.all();
         leg(
@@ -12003,6 +11556,12 @@ fn a_continued_units_listed_paths_are_never_the_unit_befores() {
             !state_mark(&h, "acted").is_empty(),
             what,
             "the stand-in did not act",
+        );
+        leg(
+            &mut bad,
+            h.fired(fault.name()) > 0,
+            what,
+            "the fault never acted",
         );
         leg(&mut bad, o.code == 1, what, &all);
         let fatal = o
@@ -12052,11 +11611,13 @@ fn a_dangling_link_named_as_a_check_list_makes_nothing_at_its_target() {
     let mut legs = 0;
     for pieces in [1usize, 4] {
         let n = twin_control(pieces);
-        for name in ["check.fast", "check.out"] {
+        for name in [work::CHECK_FAST, work::CHECK_OUT] {
             legs += 1;
             let what = format!("{name}, {pieces} piece(s)");
-            let act = format!(
-                "    rm -f \"$w/{name}\"; ln -s \"$S/outside.{name}\" \"$w/{name}\" && echo {name} >>\"$S/acted\""
+            let act = faults::dangling_link(
+                name,
+                &format!("outside.{name}"),
+                &format!(" && echo {name} >>\"$S/acted\""),
             );
             let h = twin_heir(pieces, Some(&twin_tar(&act)));
             let (o, dest) = twin_run(&h);
@@ -12146,33 +11707,6 @@ if ( : >"$WORK/bite.probe" ) 2>/dev/null; then echo NO-BITE >&2; fi"#,
 
 // ---- #611's older faults (ADR-0012 item 324): every list is this unit's own ----
 
-/// A stand-in for the host's `tool`: the `n`-th call whose arguments match
-/// the shell pattern `args` runs `body` first (`$S` the state directory, `$w`
-/// the work directory, the script's TMPDIR) and writes `<tool>` to
-/// `$S/acted`; every call then runs the host's tool, unless `body` ended it.
-fn nth_tool(tool: &str, args: &str, n: usize, body: &str) -> String {
-    let real = heir::host_tool(tool).unwrap();
-    format!(
-        r#"#!/bin/bash
-case "$*" in
-{args})
-  S=$FAKE_TAPE
-  w=$TMPDIR
-  c=0
-  [ ! -f "$S/{tool}.count" ] || read -r c <"$S/{tool}.count"
-  c=$((c + 1))
-  echo "$c" >"$S/{tool}.count"
-  if [ "$c" -eq {n} ]; then
-    echo {tool} >>"$S/acted"
-{body}
-  fi ;;
-esac
-exec "{real}" "$@"
-"#,
-        real = real.display()
-    )
-}
-
 const A_DEEP: &str = "inner/alpha-unit-deep.dat";
 const B_EMPTY: &str = "empty";
 
@@ -12240,6 +11774,7 @@ fn fatal_leg(
         what,
         "the stand-in did not act",
     );
+    leg(bad, !h.fired_any().is_empty(), what, "no fault acted");
     leg(bad, o.code == 1, what, &all);
     let fatal = o
         .stderr
@@ -12270,7 +11805,6 @@ fn fatal_leg(
 const NAMES_WORDS: &str =
     "FATAL: could not write the list of the paths the damaged-file list names: ";
 const REMOVAL_WORDS: &str = "FATAL: could not remove a list the unit before left: ";
-const B_LIST_SED: &str = "*'2,$p '*/bravo-unit/.tapectl-damaged-files.txt";
 
 /// #611 (ADR-0012 items 313, 324): `merge_damaged_list` wrote `list.old`,
 /// `list.kept` and `list.new` in the one work directory of the run, with
@@ -12305,11 +11839,14 @@ fn a_merged_damaged_file_list_is_never_the_unit_befores() {
         "control"
     );
     let mut bad = Vec::new();
-    let names = ["list.old", "list.kept", "list.new"];
+    let names = [work::LIST_OLD, work::LIST_KEPT, work::LIST_NEW];
     for name in names {
         let what = format!("{name} unwritable");
         let (h, dest) = twins_with_lists();
-        h.put_tool("sed", &nth_tool("sed", B_LIST_SED, 1, &unwritable(&[name])));
+        h.inject(&faults::nth_call(
+            site::LATER_FIRST_SED,
+            &faults::unwritable(&[name]),
+        ));
         let o = twin_continue(&h, &dest, true);
         bit_leg(&mut bad, &h, &what);
         leg(&mut bad, !o.all().contains("FATAL"), &what, &o.all());
@@ -12347,80 +11884,72 @@ fn a_merged_damaged_file_list_is_never_the_unit_befores() {
 fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
     let kept = "FATAL: could not write the list of the paths the damaged-file list keeps: ";
     let merged = "FATAL: could not write the merged damaged-file list: ";
-    // (case, --no-file-check, tool, stand-in, words, list)
-    type Case<'a> = (&'a str, bool, &'a str, String, &'a str, &'a str);
+    // (case, --no-file-check, stand-in, words, list)
+    type Case<'a> = (&'a str, bool, Fault, &'a str, &'a str);
     let cases: Vec<Case> = vec![
         (
             "rm cannot remove list.old",
             true,
-            "rm",
-            nth_tool("rm", "*/list.old", 2, "    exit 1"),
+            faults::nth_call(site::LATER_RM_LIST_OLD, "    exit 1"),
             REMOVAL_WORDS,
             "/list.old",
         ),
         (
             "rm cannot remove list.kept",
             true,
-            "rm",
-            nth_tool("rm", "*/list.kept", 2, "    exit 1"),
+            faults::nth_call(site::LATER_RM_LIST_KEPT, "    exit 1"),
             REMOVAL_WORDS,
             "/list.kept",
         ),
         (
             "rm cannot remove list.new",
             true,
-            "rm",
-            nth_tool("rm", "*/list.new", 2, "    exit 1"),
+            faults::nth_call(site::LATER_RM_LIST_NEW, "    exit 1"),
             REMOVAL_WORDS,
             "/list.new",
         ),
         (
             "sed ends 4 on the later unit's list",
             true,
-            "sed",
-            nth_tool("sed", B_LIST_SED, 3, "    exit 4"),
+            faults::nth_call(site::LATER_MERGE_SED, "    exit 4"),
             NAMES_WORDS,
             "/list.old",
         ),
         (
             "grep ends 2 on the later unit's list",
             true,
-            "grep",
-            nth_tool("grep", "'-v ^$'", 7, "    cat >/dev/null\n    exit 2"),
+            faults::nth_call(site::LATER_MERGE_GREP, "    cat >/dev/null\n    exit 2"),
             NAMES_WORDS,
             "/list.old",
         ),
         (
             "cat ends 1 on list.old",
             true,
-            "cat",
-            nth_tool("cat", "*/list.old", 3, "    exit 1"),
+            faults::nth_call(site::LATER_CAT_LIST_OLD, "    exit 1"),
             kept,
             "/list.kept",
         ),
         (
             "sort ends 2 on list.kept",
             true,
-            "sort",
-            nth_tool("sort", "*/list.kept*", 2, "    exit 2"),
+            faults::nth_call(site::LATER_SORT_LIST_KEPT, "    exit 2"),
             merged,
             "/list.new",
         ),
         (
             "the awk that keeps the paths ends 2",
             false,
-            "awk",
-            nth_tool("awk", r#"*'drop[$0 ""] = 1'*"#, 3, "    exit 2"),
+            faults::nth_call(site::LATER_KEPT_PATHS, "    exit 2"),
             kept,
             "/list.kept",
         ),
     ];
     let mut bad = Vec::new();
     let legs = cases.len() + 1;
-    for (what, nfc, tool, body, words, list) in cases {
+    for (what, nfc, fault, words, list) in cases {
         let (h, dest) = twins_with_lists();
         let before = b_list(&dest);
-        h.put_tool(tool, &body);
+        h.inject(&fault);
         let o = twin_continue(&h, &dest, nfc);
         fatal_leg(&mut bad, &h, &o, &before, what, words, list);
     }
@@ -12463,21 +11992,19 @@ fn a_merged_list_that_cannot_be_made_anew_ends_the_run() {
 #[test]
 fn a_continued_units_list_read_short_under_no_file_check_ends_the_run() {
     let mut bad = Vec::new();
-    for (what, tool, body) in [
+    for (what, fault) in [
         (
             "sed ends 4",
-            "sed",
-            nth_tool("sed", B_LIST_SED, 1, "    exit 4"),
+            faults::nth_call(site::LATER_FIRST_SED, "    exit 4"),
         ),
         (
             "grep ends 2",
-            "grep",
-            nth_tool("grep", "'-v ^$'", 5, "    cat >/dev/null\n    exit 2"),
+            faults::nth_call(site::LATER_NFC_GREP, "    cat >/dev/null\n    exit 2"),
         ),
     ] {
         let (h, dest) = twins_with_lists();
         let before = b_list(&dest);
-        h.put_tool(tool, &body);
+        h.inject(&fault);
         let o = twin_continue(&h, &dest, true);
         fatal_leg(
             &mut bad,
@@ -12518,28 +12045,6 @@ fn a_continued_units_list_read_short_under_no_file_check_ends_the_run() {
     );
 }
 
-/// A `tr` that, the first time it runs with the script's work directory as
-/// its TMPDIR (before `--paths-from` is read), leaves an empty `want.paths`
-/// there, readable but not writable, and says whether that bit.
-fn planting_tr() -> String {
-    format!(
-        r#"#!/bin/bash
-S=$FAKE_TAPE
-case $TMPDIR in
-*/.tapectl-work.*)
-  if [ ! -e "$S/planted" ]; then
-    : >"$S/planted"
-    : >"$TMPDIR/want.paths"
-    chmod 444 "$TMPDIR/want.paths"
-    if ( : >>"$TMPDIR/want.paths" ) 2>/dev/null; then echo want.paths >>"$S/no-bite"; else echo tr >>"$S/acted"; fi
-  fi ;;
-esac
-exec "{}" "$@"
-"#,
-        heir::host_tool("tr").unwrap().display()
-    )
-}
-
 /// #611 (ADR-0012 items 313, 324): `--paths-from` read the list's paths into
 /// `want.paths` by `sed | grep` behind a `|| true` (grep ends 1 when the list
 /// names no path): where its open failed, or `sed` failed, the repair said
@@ -12576,22 +12081,20 @@ fn a_repair_list_read_short_ends_the_run() {
     );
     assert!(!list.exists(), "control: {}", o.all());
     let mut bad = Vec::new();
-    for (what, tool, body) in [
-        ("want.paths cannot be opened", "tr", planting_tr()),
+    for (what, fault) in [
+        ("want.paths cannot be opened", faults::want_paths_planted()),
         (
             "sed ends 4",
-            "sed",
-            nth_tool("sed", "*'2,$p '*", 1, "    exit 4"),
+            faults::nth_call(site::REPAIR_SED, "    exit 4"),
         ),
         (
             "grep ends 2",
-            "grep",
-            nth_tool("grep", "'-v ^$'", 1, "    cat >/dev/null\n    exit 2"),
+            faults::nth_call(site::REPAIR_GREP, "    cat >/dev/null\n    exit 2"),
         ),
     ] {
         let (h, dest) = twins_with_lists();
         let before = b_list(&dest);
-        h.put_tool(tool, &body);
+        h.inject(&fault);
         let (o, _) = repair(&h, &dest);
         leg(
             &mut bad,
@@ -12667,18 +12170,15 @@ fn a_lost_append_to_the_paths_left_out_ends_the_run() {
     );
     assert_eq!(damaged_list(&to), vec![victim.clone()], "control");
     let h = Heir::of(t);
-    h.put_tool(
-        "awk",
-        &nth_tool(
-            "awk",
-            "*'exit f ? 0 : 1'*/bad.slices",
-            1,
-            &unwritable(&["left.out"]),
-        ),
+    let fault = faults::nth_call(
+        site::FIRST_LEFT_OUT_APPEND,
+        &faults::unwritable(&[work::LEFT_OUT]),
     );
+    h.inject(&fault);
     let (o, _) = run(&h);
     let all = o.all();
     assert_bit(&h, "left.out");
+    h.assert_fired(&fault, "left.out");
     assert_eq!(o.code, 1, "{all}");
     let fatal = o
         .stderr
@@ -12723,17 +12223,21 @@ fn a_list_of_the_paths_left_out_cut_short_by_an_awk_that_ends_0_ends_the_run() {
     ] {
         let h = twin_heir(1, Some(&twins_tar(&[], "    :")));
         leave_out_first_slice(&h, UNIT_B);
-        h.put_tool(
-            "awk",
-            &cutting_awk(
-                r#"bad[$1 ""] = 1"#,
-                r#"[ -s "$TMPDIR/bad.slices" ] && [ ! -e "$FAKE_TAPE/awk.cut" ]"#,
-                "$FAKE_TAPE/awk.cut",
-                keep,
-                0,
-            ),
+        let cut = faults::cut_last_row(
+            site::LEFT_OUT_MEMBERS,
+            when::LEFT_OUT_LISTED_ONCE,
+            "$FAKE_TAPE/awk.cut",
+            keep,
+            0,
         );
+        h.inject(&cut);
         let (o, dest) = twin_run(&h);
+        leg(
+            &mut bad,
+            h.fired(cut.name()) > 0,
+            what,
+            "the cut never acted",
+        );
         let all = o.all();
         leg(
             &mut bad,
@@ -12803,35 +12307,13 @@ fn a_lost_append_for_a_long_members_later_slice_ends_the_run() {
         o.all()
     );
     let h = Heir::of_series(&[&t[2], &t[0], &t[1]]);
-    let real = heir::host_tool("grep").unwrap();
-    h.put_tool(
-        "grep",
-        &format!(
-            r#"#!/bin/bash
-case "$*" in
-'-x '*/absent.slices)
-  S=$FAKE_TAPE
-  w=$TMPDIR
-  c=0
-  [ ! -f "$S/grep.count" ] || read -r c <"$S/grep.count"
-  c=$((c + 1))
-  echo "$c" >"$S/grep.count"
-  if [ "$c" -eq 1 ]; then
-{lock}
-  else
-    chmod 644 "$w/absent.slices"
-  fi ;;
-esac
-exec "{real}" "$@"
-"#,
-            lock = unwritable(&["absent.slices"]),
-            real = real.display()
-        ),
-    );
+    let fault = faults::absent_slices_locked_once();
+    h.inject(&fault);
     let dest = h.dest("out");
     let o = h.run_prompted(&restore_all(&ka, &dest), |_, _| Some("done".to_string()));
     let all = o.all();
     assert_bit(&h, "absent.slices");
+    h.assert_fired(&fault, "absent.slices");
     assert_eq!(o.code, 1, "{all}");
     let fatal = all
         .lines()
@@ -12848,37 +12330,6 @@ exec "{real}" "$@"
 
 // ---- round 2 (ADR-0012 item 324, the CTO's ruling of 2026-12-01): every list
 // an awk writes is held to a count where one is known ----
-
-/// A stand-in awk: a call whose program holds `mark` and for which the shell
-/// test `when` holds runs `body` (it writes `awk` to `$FAKE_TAPE/acted`
-/// first); every other call is the host's awk. `$real` is the host's awk.
-/// `when` tells a list's write (its standard output a file) from its count
-/// (a pipe) by `[ -p /dev/stdout ]`.
-fn awk_when(mark: &str, when: &str, body: &str) -> String {
-    format!(
-        r#"#!/bin/bash
-real="{real}"
-case "$*" in
-*'{mark}'*)
-  if {when}; then
-    echo awk >>"$FAKE_TAPE/acted"
-{body}
-  fi ;;
-esac
-exec "$real" "$@"
-"#,
-        real = heir::host_tool("awk").unwrap().display()
-    )
-}
-
-/// The body that stands for BusyBox awk after a refused write: the program
-/// runs, nothing it prints to its standard output reaches the list, and it
-/// ends 0.
-const LOST_WRITE: &str = "    \"$real\" \"$@\" >/dev/null\n    exit 0";
-/// The write of a list (its standard output is a file).
-const WRITE: &str = "[ ! -p /dev/stdout ]";
-/// The count of a list (its standard output is a pipe).
-const COUNT: &str = "[ -p /dev/stdout ]";
 
 /// The FATAL line of a run, or "".
 fn fatal_of(o: &heir::Out) -> String {
@@ -12899,6 +12350,7 @@ fn io_fatal_leg(bad: &mut Vec<String>, h: &Heir, o: &heir::Out, what: &str, word
         what,
         "the stand-in did not act",
     );
+    leg(bad, !h.fired_any().is_empty(), what, "no fault acted");
     leg(bad, o.code == 1, what, &format!("exit {}: {all}", o.code));
     leg(
         bad,
@@ -12928,14 +12380,11 @@ fn a_count_of_the_paths_left_out_that_fails_ends_the_run_with_the_fatal() {
     ] {
         let h = twin_heir(1, None);
         leave_out_first_slice(&h, UNIT_B);
-        h.put_tool(
-            "awk",
-            &awk_when(
-                r#"bad[$1 ""] = 1"#,
-                &format!(r#"{COUNT} && [ -s "$TMPDIR/bad.slices" ]"#),
-                body,
-            ),
-        );
+        h.inject(&faults::when_called(
+            site::LEFT_OUT_MEMBERS,
+            when::LEFT_OUT_COUNT,
+            body,
+        ));
         let (o, _) = twin_run(&h);
         io_fatal_leg(
             &mut bad,
@@ -13004,32 +12453,23 @@ fn a_kept_list_lost_by_an_awk_that_ends_0_never_removes_the_damaged_file_list() 
         "control: {}",
         o.all()
     );
-    let mut legs: Vec<(&str, String)> = vec![(
+    let mut legs: Vec<(&str, Fault)> = vec![(
         "the write of list.kept lost, awk ends 0",
-        awk_when(r#"drop[$0 ""] = 1"#, WRITE, LOST_WRITE),
+        faults::when_called(site::KEPT_PATHS, when::WRITE, act::LOST_WRITE),
     )];
     if let Some(bb) = heir::host_tool("busybox") {
         legs.push((
             "BusyBox awk, the write of list.kept refused",
-            format!(
-                r#"#!/bin/bash
-case "$*" in
-*'drop[$0 ""] = 1'*)
-  if [ ! -p /dev/stdout ]; then echo awk >>"$FAKE_TAPE/acted"; trap '' XFSZ; ulimit -f 0; fi ;;
-esac
-exec "{}" awk "$@"
-"#,
-                bb.display()
-            ),
+            faults::busybox_awk_refusing(&bb, site::KEPT_PATHS),
         ));
     } else {
         eprintln!("no busybox on this host: the BusyBox leg is not run");
     }
     let mut bad = Vec::new();
-    for (what, body) in legs {
+    for (what, fault) in legs {
         let (h, dest) = twins_with_lists();
         let before = b_list(&dest);
-        h.put_tool("awk", &body);
+        h.inject(&fault);
         let o = path_into_list(&h, &dest, &[B_EMPTY]);
         io_fatal_leg(
             &mut bad,
@@ -13131,10 +12571,11 @@ fn a_list_of_the_other_rows_lost_by_an_awk_that_ends_0_ends_the_run() {
     let mut bad = Vec::new();
     let what = "the write of other.rows lost, awk ends 0";
     let (h, dest) = first();
-    h.put_tool(
-        "awk",
-        &awk_when(r#"$1 != "f" && $1 != "h" { print $7 }"#, WRITE, LOST_WRITE),
-    );
+    h.inject(&faults::when_called(
+        site::OTHER_ROWS,
+        when::WRITE,
+        act::LOST_WRITE,
+    ));
     let o = continue_b(&h, &dest);
     io_fatal_leg(
         &mut bad,
@@ -13183,7 +12624,11 @@ fn a_list_of_the_paths_that_pass_lost_by_an_awk_that_ends_0_ends_the_run() {
     let mut bad = Vec::new();
     let what = "the write of passes.paths lost, awk ends 0";
     let (h, dest) = first();
-    h.put_tool("awk", &awk_when(r#"no[$0 ""] = 1"#, WRITE, LOST_WRITE));
+    h.inject(&faults::when_called(
+        site::PATHS_THAT_PASS,
+        when::WRITE,
+        act::LOST_WRITE,
+    ));
     let o = continue_b(&h, &dest);
     io_fatal_leg(
         &mut bad,
@@ -13249,35 +12694,33 @@ fn the_lists_of_the_named_paths_lost_by_an_awk_that_ends_0_end_the_run() {
         "control: {}",
         o.all()
     );
-    let mark = r#"rows = ENVIRON["ROWS_OUT"]"#;
-    let write = r#"case "$*" in *count=1*) false ;; *) true ;; esac"#;
     let short = "FATAL: the lists of the named paths were cut short in the work directory: ";
     let mut bad = Vec::new();
     for (what, paths, when, body, words) in [
         (
             "wanted.rows lost, awk ends 0",
             vec![deep.as_str(), B_EMPTY],
-            write,
-            "    \"$real\" \"$@\"\n    : >\"$ROWS_OUT\"\n    exit 0",
+            when::NAMED_WRITE,
+            act::lose_output(out::ROWS),
             short,
         ),
         (
             "missing.paths lost, awk ends 0",
             vec![deep.as_str(), "no/such/file"],
-            write,
-            "    \"$real\" \"$@\"\n    : >\"$MISSING_OUT\"\n    exit 0",
+            when::NAMED_WRITE,
+            act::lose_output(out::MISSING),
             short,
         ),
         (
             "the count's awk ends 2",
             vec![deep.as_str(), B_EMPTY],
-            r#"case "$*" in *count=1*) true ;; *) false ;; esac"#,
-            "    exit 2",
+            when::NAMED_COUNT,
+            "    exit 2".to_string(),
             "FATAL: could not count what belongs in the lists of the named paths: ",
         ),
     ] {
         let h = Heir::of(twins());
-        h.put_tool("awk", &awk_when(mark, when, body));
+        h.inject(&faults::when_called(site::NAMED_PATHS, when, &body));
         let (o, _) = run(&h, &paths);
         io_fatal_leg(&mut bad, &h, &o, what, words);
     }
@@ -13291,39 +12734,6 @@ fn the_lists_of_the_named_paths_lost_by_an_awk_that_ends_0_end_the_run() {
 
 // ---- round 3 (items 324 and 325, the CTO's ruling "Last round, swept"):
 // the rest of the class ----
-
-/// A stand-in for the host's `tool`, as [`awk_when`] is for awk.
-fn tool_when(tool: &str, mark: &str, when: &str, body: &str) -> String {
-    format!(
-        r#"#!/bin/bash
-real="{real}"
-case "$*" in
-*'{mark}'*)
-  if {when}; then
-    echo {tool} >>"$FAKE_TAPE/acted"
-{body}
-  fi ;;
-esac
-exec "$real" "$@"
-"#,
-        real = heir::host_tool(tool).unwrap().display()
-    )
-}
-
-/// The call of `tool` that `mark` and `when` pick has its writes to files
-/// refused, as BusyBox does on a full disk: BusyBox's own `tool` under
-/// `ulimit -f 0` (SIGXFSZ ignored; it ends 0) where the host has busybox,
-/// else `emulate`, which loses the writes and ends 0 too.
-fn refused(tool: &str, mark: &str, when: &str, emulate: &str) -> String {
-    let body = match heir::host_tool("busybox") {
-        Some(bb) => format!(
-            "    trap '' XFSZ\n    ulimit -f 0\n    exec \"{}\" {tool} \"$@\"",
-            bb.display()
-        ),
-        None => emulate.to_string(),
-    };
-    tool_when(tool, mark, when, &body)
-}
 
 fn cut_short(what: &str) -> String {
     format!("FATAL: {what} was cut short in the work directory: ")
@@ -13381,39 +12791,40 @@ fn round3_the_lists_of_a_path_restore_end_the_run_when_lost() {
         o.all()
     );
     assert!(to.join(&deep).is_file() && to.join(&link).is_file());
-    let rows = r#"rows = ENVIRON["ROWS_OUT"]"#;
-    let write = r#"case "$*" in *count=1*) false ;; *) true ;; esac"#;
-    let count = r#"case "$*" in *count=1*) true ;; *) false ;; esac"#;
-    let legs: Vec<(&str, String, String)> = vec![
+    let legs: Vec<(&str, Fault, String)> = vec![
         (
             "want.canon refused",
-            refused("awk", "canon[vis($7)] = $7", WRITE, LOST_WRITE),
+            faults::refused(site::WANT_CANON, when::WRITE, act::LOST_WRITE),
             cut_short("the list of the named paths"),
         ),
         (
             "the first pass of resolve_paths ends 2",
-            awk_when(rows, write, "    exit 2"),
+            faults::when_called(site::NAMED_PATHS, when::NAMED_WRITE, "    exit 2"),
             "FATAL: could not write the lists of the named paths: ".into(),
         ),
         (
             "brought.paths alone lost",
-            awk_when(
-                rows,
-                write,
-                "    \"$real\" \"$@\"\n    : >\"$BROUGHT_OUT\"\n    exit 0",
+            faults::when_called(
+                site::NAMED_PATHS,
+                when::NAMED_WRITE,
+                &act::lose_output(out::BROUGHT),
             ),
             "FATAL: the lists of the named paths were cut short in the work directory: ".into(),
         ),
         (
             "missing.paths removed between the write and the count",
-            awk_when(rows, count, "    rm -f \"$MISSING_OUT\""),
+            faults::when_called(
+                site::NAMED_PATHS,
+                when::NAMED_COUNT,
+                &act::remove_output(out::MISSING),
+            ),
             "FATAL: could not read back the lists of the named paths: ".into(),
         ),
     ];
     let mut bad = Vec::new();
-    for (what, body, words) in legs {
+    for (what, fault, words) in legs {
         let h = Heir::of(twins());
-        h.put_tool("awk", &body);
+        h.inject(&fault);
         let (o, _) = path_fresh(&h, &[deep.as_str(), link.as_str()]);
         io_fatal_leg(&mut bad, &h, &o, what, &words);
     }
@@ -13460,46 +12871,43 @@ fn round3_the_lists_of_a_continuation_end_the_run_when_lost() {
     assert_eq!(o.code, 1, "control: {}", o.all());
     assert!(!o.all().contains("FATAL"), "control: {}", o.all());
     let mut bad = Vec::new();
-    // (case, --no-file-check, the link listed, tool, stand-in, words)
-    type Leg = (&'static str, bool, bool, &'static str, String, String);
+    // (case, --no-file-check, the link listed, stand-in, words)
+    type Leg = (&'static str, bool, bool, Fault, String);
     let legs: Vec<Leg> = vec![
         (
             "wanted.rows.new refused",
             false,
             true,
-            "awk",
-            refused("awk", "skip[$0] = 1", WRITE, LOST_WRITE),
+            faults::refused(site::ROWS_TO_FEED, when::WRITE, act::LOST_WRITE),
             cut_short("the list of the rows to feed"),
         ),
         (
             "failed.paths refused (grep)",
             true,
             false,
-            "grep",
-            refused("grep", "-v ^$", WRITE, LOST_WRITE),
+            faults::refused(site::NONEMPTY, when::WRITE, act::LOST_WRITE),
             cut_short("the list of the paths the damaged-file list names"),
         ),
         (
             "other.rows removed between the write and the count",
             false,
             false,
-            "awk",
-            awk_when(
-                r#"$1 != "f" && $1 != "h" { print $7 }"#,
-                COUNT,
-                "    rm -f \"$TMPDIR/other.rows\"",
+            faults::when_called(
+                site::OTHER_ROWS,
+                when::COUNT,
+                &act::remove_work_file(work::OTHER_ROWS),
             ),
             "FATAL: could not read back the list of the unit's folders, links and special files: "
                 .into(),
         ),
     ];
-    for (what, nfc, linked, tool, body, words) in legs {
+    for (what, nfc, linked, fault, words) in legs {
         let (h, dest) = if linked {
             with_link()
         } else {
             twins_with_lists()
         };
-        h.put_tool(tool, &body);
+        h.inject(&fault);
         let o = if nfc {
             twin_continue(&h, &dest, true)
         } else {
@@ -13557,32 +12965,29 @@ fn round3_the_lists_read_from_a_damaged_file_list_end_the_run_when_lost() {
     );
     let names = cut_short("the list of the paths the damaged-file list names");
     let mut bad = Vec::new();
-    for (what, repairing, tool, body, words) in [
+    for (what, repairing, fault, words) in [
         (
             "want.paths of --paths-from refused (grep)",
             true,
-            "grep",
-            refused("grep", "-v ^$", WRITE, LOST_WRITE),
+            faults::refused(site::NONEMPTY, when::WRITE, act::LOST_WRITE),
             names.clone(),
         ),
         (
             "chosen.txt of the repair refused",
             true,
-            "awk",
-            refused("awk", "!n++ || ($5 + 0) > best", WRITE, LOST_WRITE),
+            faults::refused(site::CHOSEN, when::WRITE, act::LOST_WRITE),
             cut_short("the list of the unit chosen"),
         ),
         (
             "list.old of a path restore refused (grep)",
             false,
-            "grep",
-            refused("grep", "-v ^$", WRITE, LOST_WRITE),
+            faults::refused(site::NONEMPTY, when::WRITE, act::LOST_WRITE),
             names.clone(),
         ),
     ] {
         let (h, dest) = twins_with_lists();
         let before = b_list(&dest);
-        h.put_tool(tool, &body);
+        h.inject(&fault);
         let o = if repairing {
             repair(&h, &dest)
         } else {
@@ -13624,36 +13029,29 @@ fn round3_the_units_and_the_maps_end_the_run_when_lost() {
     let o = h.run(&["--info"]);
     assert_eq!(o.code, 0, "control: {}", o.all());
     let mut bad = Vec::new();
-    let units = r#"[ ! -p /dev/stdout ] && [ -s "$TMPDIR/units.txt" ]"#;
-    let index = r#"[ ! -p /dev/stdout ] && case "$*" in *index.toml) true ;; *) false ;; esac"#;
-    let seal = r#"[ ! -p /dev/stdout ] && case "$*" in *seal.toml) true ;; *) false ;; esac"#;
     for (what, info, when, words) in [
         (
             "units.txt of the second envelope refused",
             false,
-            units,
+            when::LATER_ENVELOPE_WRITE,
             cut_short("the list of the units in the envelopes"),
         ),
         (
             "files_from_index.txt refused",
             true,
-            index,
+            when::INDEX_MAP_WRITE,
             cut_short("the front index's map"),
         ),
         (
             "files_from_seal.txt refused",
             true,
-            seal,
+            when::SEAL_MAP_WRITE,
             cut_short("the seal marker's map"),
         ),
     ] {
-        let mark = if info {
-            "sha256_encrypted = /"
-        } else {
-            "snapshot_version = /"
-        };
+        let site = if info { site::MAPS } else { site::UNITS_LIST };
         let h = twin_heir(1, None);
-        h.put_tool("awk", &refused("awk", mark, when, LOST_WRITE));
+        h.inject(&faults::refused(site, when, act::LOST_WRITE));
         let o = if info {
             h.run(&["--info"])
         } else {
@@ -13685,10 +13083,11 @@ fn round3_the_lists_of_a_unit_across_cartridges_end_the_run_when_lost() {
     let ka = |h: &Heir| key(h, Who::TenantA);
     // slices.here, at the second cartridge.
     let h = Heir::of_series(&[&t3[0], &t3[1], &t3[2]]);
-    h.put_tool(
-        "awk",
-        &refused("awk", r#"key = $3 "|" $2"#, WRITE, LOST_WRITE),
-    );
+    h.inject(&faults::refused(
+        site::SLICES_HERE,
+        when::WRITE,
+        act::LOST_WRITE,
+    ));
     let dest = h.dest("out");
     let k = ka(&h);
     let o = h.run_prompted(&restore_all(&k, &dest), |n, _| {
@@ -13708,20 +13107,20 @@ fn round3_the_lists_of_a_unit_across_cartridges_end_the_run_when_lost() {
     );
     // holders.txt and absent.other: a start on the third tape (its index
     // names the two written before it), done.
-    for (what, mark, words) in [
+    for (what, site, words) in [
         (
             "holders.txt refused",
-            "cartridge_serial",
+            site::HOLDERS,
             cut_short("the list of the tapes that hold the unit"),
         ),
         (
             "absent.other refused",
-            "!(($1 + 0) in o)",
+            site::ABSENT_OTHER,
             cut_short("the list of the slices not on this cartridge"),
         ),
     ] {
         let h = Heir::of_series(&[&t3[2], &t3[0], &t3[1]]);
-        h.put_tool("awk", &refused("awk", mark, WRITE, LOST_WRITE));
+        h.inject(&faults::refused(site, when::WRITE, act::LOST_WRITE));
         let dest = h.dest("out");
         let k = ka(&h);
         let o = h.run_prompted(&restore_all(&k, &dest), |_, _| Some("done".into()));
@@ -13730,15 +13129,11 @@ fn round3_the_lists_of_a_unit_across_cartridges_end_the_run_when_lost() {
     // hardlinks.absent: a start on the tape of slices 2-8, done (the first
     // name of the hard link is in slice 1).
     let h = Heir::of_series(&[&t2[1], &t2[0]]);
-    h.put_tool(
-        "awk",
-        &refused(
-            "awk",
-            r#"out = ENVIRON["ABSENT_OUT"]"#,
-            "true",
-            "    \"$real\" \"$@\"\n    rc=$?\n    : >\"$ABSENT_OUT\"\n    exit $rc",
-        ),
-    );
+    h.inject(&faults::refused(
+        site::HARDLINKS_ABSENT,
+        when::ALWAYS,
+        &act::lose_output_keep_status(out::ABSENT),
+    ));
     let dest = h.dest("out");
     let k = ka(&h);
     let o = h.run_prompted(&restore_all(&k, &dest), |_, _| Some("done".into()));
@@ -13787,7 +13182,11 @@ fn round3_the_lists_of_a_unit_across_cartridges_end_the_run_when_lost() {
         o.all()
     );
     let h = Heir::of_series(&[&t2[0], &t2[1]]);
-    h.put_tool("awk", &refused("awk", "made[$0] = 1", WRITE, LOST_WRITE));
+    h.inject(&faults::refused(
+        site::NOT_READ,
+        when::WRITE,
+        act::LOST_WRITE,
+    ));
     let (o, _) = named(&h);
     io_fatal_leg(
         &mut bad,
@@ -13823,14 +13222,11 @@ fn an_awk_that_fails_on_one_envelope_of_several_ends_the_run() {
     );
     let h = twin_heir(1, None);
     // The envelope the first call reads is the one that fails, in each pass.
-    h.put_tool(
-        "awk",
-        &awk_when(
-            "snapshot_version = /",
-            r#"m=${@: -1}; [ -f "$FAKE_TAPE/first.manifest" ] || echo "$m" >"$FAKE_TAPE/first.manifest"; [ "$m" = "$(cat "$FAKE_TAPE/first.manifest")" ]"#,
-            "    exit 2",
-        ),
-    );
+    h.inject(&faults::when_called(
+        site::UNITS_LIST,
+        when::FIRST_ENVELOPE,
+        "    exit 2",
+    ));
     let (o, _) = twin_run(&h);
     let mut bad = Vec::new();
     io_fatal_leg(

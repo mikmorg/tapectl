@@ -7,6 +7,7 @@ mod heir;
 
 use std::sync::OnceLock;
 
+use heir::faults;
 use heir::{Heir, Shape, Tape, Who};
 
 fn two() -> &'static Tape {
@@ -168,27 +169,8 @@ fn the_work_directory_is_removed_where_a_file_held_open_cannot_be() {
     use std::os::unix::fs::MetadataExt;
     let t = two();
     let h = Heir::of(t);
-    let real = heir::host_tool("rm").expect("rm");
-    h.put_tool(
-        "rm",
-        &format!(
-            "#!/bin/bash\n\
-             for a; do\n\
-               case ${{a##*/}} in\n\
-               .tapectl-work.*)\n\
-                 if [ -d \"$a\" ] && [ -e /proc/self/fd/8 ]; then\n\
-                   [ ! -e \"$a/.mtime.ref\" ] || mv \"$a/.mtime.ref\" \"$a/.nfs0001\"\n\
-                   find \"$a\" -mindepth 1 -maxdepth 1 ! -name .nfs0001 -exec \"{real}\" -rf {{}} +\n\
-                   echo \"rm: cannot remove '$a': Directory not empty\" >&2\n\
-                   exit 1\n\
-                 fi\n\
-                 ;;\n\
-               esac\n\
-             done\n\
-             exec \"{real}\" \"$@\"\n",
-            real = real.display()
-        ),
-    );
+    let fault = faults::work_dir_held_open();
+    h.inject(&fault);
     let dest = h.dest("nfs");
     let o = h.run(&[
         "--restore",
@@ -197,6 +179,7 @@ fn the_work_directory_is_removed_where_a_file_held_open_cannot_be() {
         "--to",
         dstr(&dest),
     ]);
+    h.assert_fired(&fault, "rm meets the held file");
     let all = o.all();
     assert_eq!(o.code, 0, "{all}");
     assert!(o.stdout.contains("RESTORE COMPLETE"), "{all}");
@@ -250,20 +233,8 @@ fn a_work_directory_that_cannot_be_removed_gives_the_warning_and_no_note_on_the_
     use std::os::unix::fs::MetadataExt;
     let t = two();
     let h = Heir::of(t);
-    let real = heir::host_tool("rm").expect("rm");
-    h.put_tool(
-        "rm",
-        &format!(
-            "#!/bin/bash\n\
-             for a; do\n\
-               case ${{a##*/}} in\n\
-               .tapectl-work.*) echo \"rm: cannot remove '$a': Operation not permitted\" >&2; exit 1 ;;\n\
-               esac\n\
-             done\n\
-             exec \"{}\" \"$@\"\n",
-            real.display()
-        ),
-    );
+    let fault = faults::work_dir_unremovable();
+    h.inject(&fault);
     let dest = h.dest("stuck");
     let o = h.run(&[
         "--restore",
@@ -272,6 +243,7 @@ fn a_work_directory_that_cannot_be_removed_gives_the_warning_and_no_note_on_the_
         "--to",
         dstr(&dest),
     ]);
+    h.assert_fired(&fault, "rm refuses the work directory");
     let all = o.all();
     assert_eq!(o.code, 0, "{all}");
     assert!(o.stdout.contains("RESTORE COMPLETE"), "{all}");
