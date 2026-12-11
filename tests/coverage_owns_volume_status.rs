@@ -814,3 +814,239 @@ fn the_walk_keeps_production_after_a_test_module_and_drops_test_files() {
         .test_only
         .contains(&crate_root().join("src/volume/write.rs")));
 }
+
+// ── The span in progress: a `range` row on a sealed volume (item 343) ──
+//
+// `policy::coverage` owns, besides every `volumes.status` predicate, the
+// predicate "a `range` row on a sealed volume" (`coverage::sealed_range`)
+// and the owed run built on it (ADR-0012 item 343, candidate 1; question
+// Q7's answer (a)). Four modules once derived it by hand, and fixes
+// 2b4ce900, 7cf787f5 and 6c9b5581 each brought one copy back into line.
+//
+// The volume half alone (`v.status = 'sealed'`) is held by the scan above,
+// and `coverage::sealed_range_holder` is private to coverage. What is left
+// to hold is the `range` half asked of a volume outside coverage: a test
+// `<alias>.status = 'range'` (or a bare `status = 'range'`) in a literal
+// that also names `'sealed'` or reads the `volumes` table (`FROM`/`JOIN
+// volumes`): a `range` row's volume asked about in raw SQL, whatever helper
+// fills its volume half. A `range` test that never reaches a volume
+// (`stage clean`'s release rule, `adopt-lost`'s promotion through
+// `every_slice_on_sealed_volume_sql`) is another question and is not
+// matched; `IN ('completed', 'range')` (a write that holds slices) is not
+// matched either.
+
+/// The explicit exemptions of the range scan: `(file, predicate, how many,
+/// why)`, held as [`EXEMPT`] is.
+const EXEMPT_RANGE: &[(&str, &str, usize, &str)] = &[
+    // `report`'s `range_holdings_by_unit`: which IN-SERVICE tape holds which
+    // part of a current version, for the operator's listing. Not the span in
+    // progress (sealed, whatever its condition): a different question, and
+    // its volume half is `coverage::in_service`.
+    (
+        "src/cli/report.rs",
+        "w.status = 'range'",
+        1,
+        "report's range holdings by unit",
+    ),
+    // `slice_holders::other_copies_of_version`: `w.status = 'range'` as a
+    // selected column and a sort key (is this holder a range?), not a
+    // filter; its volumes are asked through `coverage::in_service` and
+    // `coverage::holds_bytes_to_verify`.
+    (
+        "src/volume/slice_holders.rs",
+        "w.status = 'range'",
+        2,
+        "other_copies_of_version's range column and sort key",
+    ),
+    // `audit`'s `verify_age_sql` (the per-slice full-readback date): whether the
+    // set has a range on an ELIGIBLE volume, so its date is read slice by
+    // slice. A copy question (`coverage::eligible`), not the span in progress.
+    (
+        "src/cli/audit.rs",
+        "rw.status = 'range'",
+        1,
+        "the full-readback date's range on an eligible volume",
+    ),
+    // `audit`'s `span_in_progress_findings`, its missing-slice half: is the
+    // slice `ml` written on a sealed volume, by a completed write or a range
+    // (the promotion rule's question, `coverage::index_holder` for the
+    // volume). The span itself is `coverage::sealed_range`; this one
+    // statement is pinned by `tests/catalog_budget.rs`.
+    (
+        "src/cli/audit.rs",
+        "qw.status = 'range'",
+        1,
+        "span_in_progress_findings' slice-on-a-sealed-volume test",
+    ),
+    // `volume::write::recorded_ranges` and `keep_together`: the ranges the
+    // volume LABELLED here holds (no status asked), and the chain of ranges
+    // on ELIGIBLE volumes that make one copy across tapes (item 134, a copy
+    // question, `coverage::eligible`). Not the span in progress.
+    (
+        "src/volume/write.rs",
+        "w.status = 'range'",
+        3,
+        "recorded_ranges and keep_together: ranges by label and the copy chain",
+    ),
+];
+
+/// Every `range` test of a write asked of a volume in `src` (test code
+/// dropped): see the section's comment.
+fn scan_ranges(file: &str, src: &str) -> Vec<Hit> {
+    let prod = production(src);
+    let lits = literals(&prod.text);
+    let reads_volumes = |toks: &[(usize, Tok<'_>)]| {
+        toks.iter().enumerate().any(|(k, (_, t))| {
+            matches!(t, Tok::Word(w) if w.eq_ignore_ascii_case("volumes"))
+                && k > 0
+                && (word_is(toks.get(k - 1), "from") || word_is(toks.get(k - 1), "join"))
+        })
+    };
+    let mut hits = Vec::new();
+    for (n, &(line, lit)) in lits.iter().enumerate() {
+        let toks = tokens(lit);
+        let mut asks_a_volume = reads_volumes(&toks)
+            || toks
+                .iter()
+                .any(|(_, t)| matches!(t, Tok::Quoted(q) if *q == "'sealed'"));
+        // A fragment naming no table of its own (a `WHERE` built apart, as
+        // `audit`'s `span_where` was) reads the query of the literals just
+        // before it, as the scan above reads a bare column.
+        if !asks_a_volume && nearest_table(&toks, toks.len()).is_none() {
+            for (l, prev) in lits[..n].iter().rev() {
+                if line - l > 40 {
+                    break;
+                }
+                if reads_volumes(&tokens(prev)) {
+                    asks_a_volume = true;
+                    break;
+                }
+            }
+        }
+        if !asks_a_volume {
+            continue;
+        }
+        for k in 0..toks.len() {
+            if !word_is(toks.get(k), "status") {
+                continue;
+            }
+            let range = matches!(toks.get(k + 1), Some((_, Tok::Punct("=" | "=="))))
+                && matches!(toks.get(k + 2), Some((_, Tok::Quoted("'range'"))));
+            if !range {
+                continue;
+            }
+            let qualifier =
+                (k >= 2 && matches!(toks[k - 1].1, Tok::Punct("."))).then(|| {
+                    match &toks[k - 2].1 {
+                        Tok::Word(a) => a.to_string(),
+                        Tok::Hole(h) => format!("{{{h}}}"),
+                        _ => String::new(),
+                    }
+                });
+            let offset = toks[k].0;
+            hits.push(Hit {
+                file: file.to_string(),
+                line: line + lit[..offset].matches('\n').count(),
+                predicate: match qualifier {
+                    Some(q) => format!("{q}.status = 'range'"),
+                    None => "status = 'range'".to_string(),
+                },
+            });
+        }
+    }
+    hits
+}
+
+#[test]
+fn no_range_on_a_volume_outside_policy_coverage() {
+    let tree = tree();
+    let (mut hits, mut files) = (Vec::new(), 0);
+    for (path, src) in &tree.files {
+        if rel(path) == COVERAGE || tree.test_only.contains(path) {
+            continue;
+        }
+        files += 1;
+        hits.extend(scan_ranges(&rel(path), src));
+    }
+    // Positive control (b): the scan searched the tree, not nothing.
+    assert!(files > 150, "scanned only {files} files");
+
+    let mut by_exemption: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut found = Vec::new();
+    for hit in &hits {
+        match EXEMPT_RANGE
+            .iter()
+            .find(|(f, p, _, _)| *f == hit.file && *p == hit.predicate)
+        {
+            Some((f, p, _, _)) => *by_exemption.entry((f, p)).or_default() += 1,
+            None => found.push(format!("{}:{}: {}", hit.file, hit.line, hit.predicate)),
+        }
+    }
+    for (f, p, count, why) in EXEMPT_RANGE {
+        let seen = by_exemption.get(&(*f, *p)).copied().unwrap_or(0);
+        assert_eq!(
+            seen, *count,
+            "range exemption {f} `{p}` ({why}) expects {count} hit(s), the scan saw {seen}: \
+             a new predicate beside it, or a stale exemption"
+        );
+    }
+    assert!(
+        found.is_empty(),
+        "a `range` row asked of a volume outside policy::coverage (ADR-0012 item 343): \
+         ask coverage::sealed_range, has_sealed_range, owed_run or \
+         sealed_ranges_adjoining, or add a helper there named for what it means.\n{}",
+        found.join("\n")
+    );
+}
+
+/// Positive control (a) of the range scan: a planted span-in-progress test
+/// is seen in each spelling, raw and through a helper's placeholder; what
+/// asks no volume, and test code, is not.
+#[test]
+fn the_range_scan_sees_a_planted_span_in_progress() {
+    let planted = r##"
+fn a(conn: &Connection) {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM writes w JOIN volumes v ON v.id = w.volume_id
+                    WHERE w.stage_set_id = ?1 AND w.status = 'range' AND v.status = 'sealed')", [], f);
+    let sql = format!("SELECT 1 FROM writes w JOIN volumes v ON v.id = w.volume_id
+                       WHERE w.status = 'range' AND {}", coverage::index_holder("v"));
+    let s = format!("SELECT 1 FROM writes WHERE status = 'range' AND volume_id IN
+                     (SELECT id FROM volumes WHERE {sealed})");
+    let t = "SELECT 1 FROM writes w WHERE w.status == 'range' AND w.volume_id = 'sealed'";
+    let span = "FROM writes w CROSS JOIN volumes v ON v.id = w.volume_id";
+    let span_where = format!("w.status = 'range' AND {sealed}", sealed = index_holder("v"));
+}
+#[cfg(test)]
+mod tests {
+    fn t() { q("SELECT 1 FROM writes w JOIN volumes v WHERE w.status = 'range'"); }
+}
+"##;
+    let got: Vec<String> = scan_ranges("planted.rs", planted)
+        .into_iter()
+        .map(|h| format!("{}: {}", h.line, h.predicate))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "4: w.status = 'range'",
+            "6: w.status = 'range'",
+            "7: status = 'range'",
+            "9: w.status = 'range'",
+            // A fragment reads the query of the literal before it.
+            "11: w.status = 'range'",
+        ]
+    );
+
+    let not_spans = r##"
+// SELECT 1 FROM writes w JOIN volumes v WHERE w.status = 'range' AND v.status = 'sealed'
+fn b(conn: &Connection) {
+    conn.query_row("SELECT 1 FROM writes w WHERE w.stage_set_id = ?1 AND w.status = 'range'", [], f);
+    conn.query_row("SELECT 1 FROM writes w JOIN volumes v ON v.id = w.volume_id
+                    WHERE w.status IN ('completed', 'range')", [], f);
+    let s = format!("SELECT 1 FROM writes w WHERE w.status = 'range' AND {}", every_slice("w"));
+    conn.query_row("SELECT 1 FROM writes w JOIN volumes v ON v.id = w.volume_id
+                    WHERE w.status <> 'range'", [], f);
+}
+"##;
+    assert_eq!(scan_ranges("not.rs", not_spans), Vec::<Hit>::new());
+}

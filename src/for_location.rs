@@ -589,12 +589,13 @@ fn padded_slices(
 /// An owed run of a span in progress: its first and last slice numbers.
 type OwedRun = (i64, i64);
 
-/// How the write plans a staged set (`volume::write::find_staged_data` and
-/// its `plan_span_set`, mirrored from the catalog; ADR-0012 items 122 and
-/// 288): its owed run ([`PlanClass::Owed`]) when it has a `range` row on a
-/// sealed volume and slices short of its copy floor, otherwise the whole set
-/// ([`PlanClass::Queued`]). Returns the class, the owed run, and the
-/// block-padded bytes the tape plans.
+/// How the write plans a staged set (ADR-0012 items 122 and 288): its owed
+/// run ([`PlanClass::Owed`]) when [`coverage::owed_run`] finds one (a
+/// `range` row on a sealed volume and slices short of its copy floor),
+/// otherwise the whole set ([`PlanClass::Queued`]). Returns the class, the
+/// owed run, and the block-padded bytes the tape plans. Unlike the
+/// planner's [`coverage::owed_run_carried`], it does not plan a set staged
+/// by `compact-read` or a rewrite as if its source held nothing.
 fn staged_set_plan(
     conn: &Connection,
     config: &Config,
@@ -602,33 +603,16 @@ fn staged_set_plan(
     resolved: &ResolvedPolicy,
     stage_set_id: i64,
 ) -> Result<(PlanClass, Option<OwedRun>, u64)> {
-    let sealed_range: bool = conn.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM writes w JOIN volumes v ON v.id = w.volume_id
-                            WHERE w.stage_set_id = ?1 AND w.status = 'range'
-                              AND {})",
-            coverage::sealed_range_holder("v")
-        ),
-        params![stage_set_id],
-        |r| r.get(0),
-    )?;
-    let floor = coverage::copy_floor(config, resolved.copy_floor_base(), &unit.status);
-    let owed: Vec<i64> = if sealed_range {
-        coverage::slice_copies(conn, stage_set_id)?
-            .into_iter()
-            .filter(|s| s.copies < floor)
-            .map(|s| s.slice_number)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    match (owed.iter().min(), owed.iter().max()) {
-        (Some(&first), Some(&last)) => Ok((
-            PlanClass::Owed,
-            Some((first, last)),
-            padded_slices(conn, stage_set_id, false, Some((first, last)))?,
-        )),
-        _ => Ok((
+    match coverage::owed_run(conn, config, resolved, &unit.status, stage_set_id)? {
+        Some(owed) => {
+            let run = (owed.first, owed.last);
+            Ok((
+                PlanClass::Owed,
+                Some(run),
+                padded_slices(conn, stage_set_id, false, Some(run))?,
+            ))
+        }
+        None => Ok((
             PlanClass::Queued,
             None,
             padded_slices(conn, stage_set_id, false, None)?,
@@ -650,12 +634,11 @@ fn continued_range_locations(
             "SELECT DISTINCT l.name FROM writes w
                JOIN volumes v ON v.id = w.volume_id
                LEFT JOIN locations l ON l.id = v.location_id
-              WHERE w.stage_set_id = ?1 AND w.status = 'range' AND {}
-                AND (SELECT MAX(sl.slice_number) FROM write_positions wp
-                       JOIN stage_slices sl ON sl.id = wp.stage_slice_id
-                      WHERE wp.write_id = w.id AND wp.status = 'written') = ?2
+              WHERE w.stage_set_id = ?1 AND {range}
+                AND {edge} = ?2
               ORDER BY l.name",
-            coverage::sealed_range_holder("v")
+            range = coverage::sealed_range("w", "v", None),
+            edge = coverage::range_edge("w", true),
         ))?
         .query_map(params![stage_set_id, first - 1], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
@@ -724,21 +707,17 @@ fn span_in_progress(
             "SELECT DISTINCT w.stage_set_id FROM writes w
                JOIN volumes v ON v.id = w.volume_id
                JOIN stage_sets ss ON ss.id = w.stage_set_id
-              WHERE ss.snapshot_id = ?1 AND w.status = 'range' AND {}
+              WHERE ss.snapshot_id = ?1 AND {}
               ORDER BY w.stage_set_id",
-            coverage::sealed_range_holder("v")
+            coverage::sealed_range("w", "v", None)
         ))?
         .query_map(params![snapshot_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let floor = coverage::copy_floor(config, resolved.copy_floor_base(), &unit.status);
     for set in sets {
-        let owed: Vec<i64> = coverage::slice_copies(conn, set)?
-            .into_iter()
-            .filter(|s| s.copies < floor)
-            .map(|s| s.slice_number)
-            .collect();
-        if let (Some(&first), Some(&last)) = (owed.iter().min(), owed.iter().max()) {
-            return Ok(Some((set, (first, last))));
+        if let Some(owed) =
+            coverage::owed_run_of_spanning_set(conn, config, resolved, &unit.status, set)?
+        {
+            return Ok(Some((set, (owed.first, owed.last))));
         }
     }
     Ok(None)
