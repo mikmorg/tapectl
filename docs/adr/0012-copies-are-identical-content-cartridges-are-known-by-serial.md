@@ -5024,3 +5024,25 @@ cause was known.
        whole chain (gate, u26, perf, upgrade) runs once on the combined commit before the tag.
      - **The records.** CLAUDE.md's architecture list and CONTEXT.md name each new owner (the
        owed run, the tape map, the contact runner) as it lands.
+
+## Amendment, 2026-12-11: what wave 1 found
+
+Item 343's rule keeps every refactor free of behaviour changes, so each disagreement a
+worker found was preserved and brought to the CTO. The CTO answered each as recommended.
+
+344. **The disagreements wave 1 found are fixed before home2's fresh start, each by its own
+     pull request with a failing test first, in 2.4.1.** (2026-12-11.)
+     - **#640:** `--for-location` plans a set carried by a compaction or a rewrite as the
+       write does (`coverage::owed_run_carried`), not as Queued.
+     - **#641:** the compaction refusal `refuse_runs_that_do_not_join` counts the slices the
+       write would plan, by the same coverage function, as its doc already says.
+     - **#644:** `volume raw` judges the seal as rebuild and erase do: both planned positions
+       (DI-7), rule 6's acceptance and the label check. The front-index parser refuses a
+       second `seal_marker` entry (`volume-format-v3.md`: "one `seal_marker` entry, last");
+       verify's contact asks rule 6. After wave 4, `session.rs`, `write.rs` and `adopt_lost`
+       read through the tape map with no behaviour change, so rule 6 is spelled once.
+     - **#638** (a staging test whose 3 s hold ran out under CI's load) is fixed in the test,
+       like #636: the hold ends on the condition the test asserts, not on a clock.
+     - These are behaviour fixes outside item 343's rule, which still binds the refactors
+       themselves. None changes the on-tape bytes a write generates, so the release stays the
+       patch 2.4.1 (item 201).
