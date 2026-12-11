@@ -7064,6 +7064,38 @@ fn seal_names(store: &mut dyn Store, position: u32, label: &str) -> bool {
     }
 }
 
+#[cfg(test)]
+mod seal_names_tests {
+    //! #644 item 5 (ADR-0012 item 344): verify's contact takes a seal for
+    //! one only where rule 6 accepts it (`tape_map::accepts`).
+    use super::seal_names;
+    use crate::volume::restore::short_tape::{self, LABEL};
+
+    #[test]
+    fn a_seal_rule_6_does_not_accept_names_no_volume() {
+        // The control: a short tape's short seal, before the plan.
+        let mut t = short_tape::short_tape();
+        assert!(seal_names(&mut t.store, t.planned_seal, LABEL));
+        assert!(!seal_names(&mut t.store, t.planned_seal, "OTHER01"));
+
+        // The seal moved one file on: before the plan, it states file_count
+        // = K+2 at position K+2, so it seals no tape ending there.
+        let k = t.ended_after;
+        let seal = t.store.files[k as usize + 1].clone();
+        t.store.files.truncate(k as usize + 1);
+        t.store.syncs.truncate(k as usize + 1);
+        t.store.files.push(seal);
+        t.store.files.insert(4, b"stand-in".to_vec());
+        t.store.syncs.push(false);
+        t.store.syncs.push(false);
+        assert!(k + 2 < t.planned_seal, "the seal stays before the plan");
+        assert!(
+            !seal_names(&mut t.store, t.planned_seal, LABEL),
+            "a seal rule 6 does not accept identified the tape"
+        );
+    }
+}
+
 /// The bytes a full readback of `layout`'s tape reads, block-padded: the
 /// one sum behind a confirm's and a verify's progress total (issue #386)
 /// and a verify's read-error rates (issue #495), so the two cannot drift
