@@ -207,6 +207,15 @@ pub(crate) fn no_short_seal(position: u32, file_count: i32) -> String {
     )
 }
 
+/// Why a seal at `position` that names volume `volume` is not this tape's,
+/// labelled `label`: the one sentence for every reader that holds a seal to
+/// its tape's label (`catalog rebuild`, `restore raw-volume`; #644).
+pub(crate) fn names_another_volume(position: u32, volume: &str, label: &str) -> String {
+    format!(
+        "the seal marker at file {position} names volume \"{volume}\", not this tape's \"{label}\""
+    )
+}
+
 /// What rule 6 found for one planned position: located once
 /// ([`store::locate_seal`]), and every judgement of it taken from that one
 /// read.
@@ -498,12 +507,7 @@ pub(crate) fn judge_seal_by_both_plans(
                 refuses_a_write: located.refuses_a_write,
                 ..LocatedSeal::unsealed(
                     located.position,
-                    format!(
-                        "the seal marker at file {} names volume \"{}\", not this tape's \
-                         \"{label}\"",
-                        located.position.unwrap_or(planned),
-                        seal.volume
-                    ),
+                    names_another_volume(located.position.unwrap_or(planned), &seal.volume, label),
                 )
             },
             _ => located,

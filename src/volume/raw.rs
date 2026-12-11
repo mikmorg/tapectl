@@ -271,6 +271,7 @@ pub fn restore_raw_selected(
     let plan = read_plan(
         store,
         pointers.as_ref(),
+        identity.as_ref().map(|i| i.label.as_str()),
         selection,
         &mut damage,
         &mut unreadable,
@@ -543,13 +544,15 @@ impl Plan {
 
 /// The plan a dump reads the tape by (RAW-1): File 3; else, for a selection
 /// of files 0 to 3 only, their fixed positions; else the seal marker's own
-/// copy of the front index, found by File 0's pointer and accepted by §1.2
-/// rule 6 ([`tape_map::accepts`], #644). What did not read is
+/// copy of the front index, found by File 0's pointer, accepted by §1.2
+/// rule 6 ([`tape_map::accepts`], #644) and naming File 0's label
+/// (`file0_label`, when File 0's identity parsed). What did not read is
 /// added to `damage`. A seal this tapectl must not read is refused by name
 /// (§1.2 rule 1); no plan at all is an error that names what does dump.
 fn read_plan(
     store: &mut dyn Store,
     pointers: Option<&format::IdThunkLayoutPointers>,
+    file0_label: Option<&str>,
     selection: &RawSelection,
     damage: &mut Vec<String>,
     unreadable: &mut Vec<i32>,
@@ -617,6 +620,15 @@ fn read_plan(
         return Err(no_plan(
             damage,
             &tape_map::no_short_seal(position, seal.file_count),
+        ));
+    }
+    // A seal that names another volume than File 0 does is not this tape's,
+    // as `catalog rebuild` holds it (#644). With no File 0 label there is
+    // nothing to hold it to: the seal's is the label, and `--from` checks it.
+    if let Some(label) = file0_label.filter(|label| *label != seal.volume) {
+        return Err(no_plan(
+            damage,
+            &tape_map::names_another_volume(position, &seal.volume, label),
         ));
     }
     damage.push(format!(
