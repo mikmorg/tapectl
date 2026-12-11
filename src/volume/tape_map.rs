@@ -1,11 +1,16 @@
 //! One tape map (ADR-0012 item 343, candidate 2): File 0, the front index and
 //! the seal marker, read over the [`Store`] trait and judged by
-//! `volume-format-v3.md` §1.2, in one place, for every Rust reader that
-//! learns a volume's map from the tape itself: `restore raw-volume`
+//! `volume-format-v3.md` §1.2, in one place, for five readers that learn a
+//! volume's map from the tape itself: `restore raw-volume`
 //! ([`crate::volume::raw`]), `catalog rebuild` ([`crate::volume::rebuild`]),
 //! `cartridge erase` ([`crate::volume::erase`]), each read contact's File 0
 //! facts ([`crate::volume::binding`]) and the loaded tape's lookup
-//! ([`crate::volume::loaded`]). RESTORE.sh keeps its own reader.
+//! ([`crate::volume::loaded`]). RESTORE.sh keeps its own reader. Not yet
+//! moved onto it: the write path's contact check (`session::contact_report`,
+//! with its own spelling of rule 6, `ContactFacts::accepts`), `volume
+//! write`'s and `volume verify`'s own reads of File 0, File 3 and the seal
+//! (`write.rs`, `seal_names` among them), and the adoption of a lost write's
+//! reads of File 0 and File 3 (`adopt_lost`; its seal judgement is the map's).
 //!
 //! **The map judges; each command keeps its own words.** What a piece found
 //! comes back typed (a read error, a parse error, where rule 6 found the
