@@ -894,18 +894,35 @@ const EXEMPT_RANGE: &[(&str, &str, usize, &str)] = &[
 /// dropped): see the section's comment.
 fn scan_ranges(file: &str, src: &str) -> Vec<Hit> {
     let prod = production(src);
+    let lits = literals(&prod.text);
+    let reads_volumes = |toks: &[(usize, Tok<'_>)]| {
+        toks.iter().enumerate().any(|(k, (_, t))| {
+            matches!(t, Tok::Word(w) if w.eq_ignore_ascii_case("volumes"))
+                && k > 0
+                && (word_is(toks.get(k - 1), "from") || word_is(toks.get(k - 1), "join"))
+        })
+    };
     let mut hits = Vec::new();
-    for (line, lit) in literals(&prod.text) {
+    for (n, &(line, lit)) in lits.iter().enumerate() {
         let toks = tokens(lit);
-        let asks_a_volume = toks.iter().enumerate().any(|(k, (_, t))| match t {
-            Tok::Quoted(q) => *q == "'sealed'",
-            Tok::Word(w) => {
-                w.eq_ignore_ascii_case("volumes")
-                    && k > 0
-                    && (word_is(toks.get(k - 1), "from") || word_is(toks.get(k - 1), "join"))
+        let mut asks_a_volume = reads_volumes(&toks)
+            || toks
+                .iter()
+                .any(|(_, t)| matches!(t, Tok::Quoted(q) if *q == "'sealed'"));
+        // A fragment naming no table of its own (a `WHERE` built apart, as
+        // `audit`'s `span_where` was) reads the query of the literals just
+        // before it, as the scan above reads a bare column.
+        if !asks_a_volume && nearest_table(&toks, toks.len()).is_none() {
+            for (l, prev) in lits[..n].iter().rev() {
+                if line - l > 40 {
+                    break;
+                }
+                if reads_volumes(&tokens(prev)) {
+                    asks_a_volume = true;
+                    break;
+                }
             }
-            _ => false,
-        });
+        }
         if !asks_a_volume {
             continue;
         }
@@ -996,6 +1013,8 @@ fn a(conn: &Connection) {
     let s = format!("SELECT 1 FROM writes WHERE status = 'range' AND volume_id IN
                      (SELECT id FROM volumes WHERE {sealed})");
     let t = "SELECT 1 FROM writes w WHERE w.status == 'range' AND w.volume_id = 'sealed'";
+    let span = "FROM writes w CROSS JOIN volumes v ON v.id = w.volume_id";
+    let span_where = format!("w.status = 'range' AND {sealed}", sealed = index_holder("v"));
 }
 #[cfg(test)]
 mod tests {
@@ -1013,6 +1032,8 @@ mod tests {
             "6: w.status = 'range'",
             "7: status = 'range'",
             "9: w.status = 'range'",
+            // A fragment reads the query of the literal before it.
+            "11: w.status = 'range'",
         ]
     );
 
