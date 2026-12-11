@@ -102,6 +102,7 @@ use crate::error::{Result, TapectlError};
 use crate::store::{Store, TapeStore};
 use crate::volume::envelope::{self, EnvelopeManifest, OpenError, OpenedEnvelope};
 use crate::volume::format;
+use crate::volume::tape_map;
 
 /// What a rebuild inserted. Every counter is rows actually written — a second
 /// run over the same cartridge reports zeroes, which is the idempotence
@@ -881,12 +882,15 @@ fn rebuild_contacted(
     medium_serial: Option<&str>,
 ) -> Result<RebuildReport> {
     // Bounded (issue #400): read no further than `SMALL_FILE_CAP`.
-    let thunk = crate::store::read_small_bytes(store, 0, "ID thunk")?;
-    let thunk_text = String::from_utf8_lossy(&thunk).to_string();
+    let thunk = tape_map::read_file0(store)?;
     // Before anything else of it is interpreted (ADR-0012 item 15).
-    format::check_id_thunk_readable(&thunk_text)?;
-    let ident = format::parse_id_thunk_identity(&thunk_text)?;
-    let pointers = format::parse_id_thunk_layout_pointers(&thunk_text)?;
+    let tape_map::File0 {
+        text: thunk_text,
+        identity,
+        pointers,
+    } = tape_map::File0::judge(tape_map::File0::text_of(&thunk))?;
+    let ident = identity?;
+    let pointers = pointers?;
     let meta = format::parse_id_thunk_volume_meta(&thunk_text)?;
     // Every File 0 this tapectl writes carries `[media]` (ADR-0010); one
     // without it, or with one that does not parse, is not a tape this
@@ -962,11 +966,11 @@ fn rebuild_contacted(
         None => false,
     };
 
-    let fi = crate::store::read_small_bytes(store, pointers.front_index as u32, "front index")?;
-    let entries = format::parse_front_index(&String::from_utf8_lossy(&fi))?;
+    let fi = tape_map::read_front_index(store, pointers.front_index as u32).into_result()?;
+    let entries = &fi.doc.files;
 
     let EnvelopeWalk { opened, unreadable } =
-        open_all_envelopes(store, &entries, identities, scratch)?;
+        open_all_envelopes(store, entries, identities, scratch)?;
     // The operator envelope is the one a rebuild cannot do without, copy or
     // backup: it names every unit and carries the `catalog.db`.
     if let Some(op) = unreadable.iter().find(|u| u.is_operator()) {
@@ -978,10 +982,7 @@ fn rebuild_contacted(
     // cost_budget` pins the motion). The same read dates the tape (#305).
     // #420: located by `volume-format-v3.md` §1.2 rule 6, so a tape that
     // ended early is read as sealed at its short seal, with `ended_after`.
-    let front_index_plan = entries
-        .iter()
-        .find(|e| e.type_label == "seal_marker")
-        .and_then(|e| u32::try_from(e.position).ok());
+    let front_index_plan = fi.seal_plan();
     let (
         LocatedSeal {
             verdict: seal,
@@ -991,10 +992,9 @@ fn rebuild_contacted(
             ..
         },
         seal_found_by_front_index,
-    ) = read_seal(
+    ) = tape_map::judge_seal_by_both_plans(
         store,
-        &pointers,
-        &thunk_text,
+        pointers.seal_marker,
         &fi,
         front_index_plan,
         &ident.label,
@@ -1004,7 +1004,7 @@ fn rebuild_contacted(
         // one it must not interpret (`volume-format-v3.md` §1.2 rule 1).
         return Err(TapectlError::Other(why.clone()));
     }
-    let dates = tape_dates(&thunk_text, &entries, &seal, ended_after);
+    let dates = tape_dates(&thunk_text, entries, &seal, ended_after);
     let unsealed_reason = match &seal {
         format::SealVerdict::Unsealed(why) => Some(why.clone()),
         _ => None,
@@ -2085,302 +2085,13 @@ fn unreadable_seal_row_unchanged(
     )?)
 }
 
-/// What `volume-format-v3.md` §1.2 rule 6 found at the end of a tape and
-/// accepts as its seal, judged against the front index beside it (#420): the
-/// one judgement `catalog rebuild`, the adoption of a lost write
-/// ([`crate::volume::adopt_lost`]) and `restore raw-volume` share, so the
-/// three can never disagree about where a tape ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LocatedSeal {
-    /// [`format::SealVerdict::Sealed`] only for a seal rule 6 accepts where
-    /// it was found and that binds the front index.
-    pub verdict: format::SealVerdict,
-    /// Where the seal was read: the planned position, or the last file on a
-    /// medium that ends before it. `None` when no file was there at all.
-    pub position: Option<u32>,
-    /// `Some(K)` for an accepted SHORT seal at K+1 (§5): every planned
-    /// position after K is not on the tape (§5.1). `None` for a full seal,
-    /// and for no seal.
-    pub ended_after: Option<u32>,
-    /// The seal's position could not be READ (a read error, or a medium
-    /// whose end is not known): the verdict is `Unsealed` so that nothing
-    /// counts, but the tape is NOT known to lack a seal, and every caller that
-    /// records or advises on it must say so (ADR-0012 #277: an unreadable
-    /// seal never silently means "unsealed"; #582). False for every seal that
-    /// read and was judged.
-    pub read_failed: bool,
-    /// A seal marker parsed where it was found and the write path's contact
-    /// check accepts it there (`volume-format-v3.md` §1.2 rule 6, "Which
-    /// seal a reader accepts": at the planned position any seal that
-    /// parses; before it a short seal counting the medium, or one this
-    /// tapectl must not interpret), whether or not it binds the front
-    /// index: `volume write` refuses that tape (ADR-0003; DI-6, #613).
-    pub refuses_a_write: bool,
-}
-
-impl LocatedSeal {
-    fn unsealed(position: Option<u32>, why: String) -> Self {
-        Self {
-            verdict: format::SealVerdict::Unsealed(why),
-            position,
-            ended_after: None,
-            read_failed: false,
-            refuses_a_write: false,
-        }
-    }
-
-    /// An unsealed verdict for a seal that could not be read ([`Self::read_failed`]).
-    fn unreadable(position: Option<u32>, why: String) -> Self {
-        Self {
-            read_failed: true,
-            ..Self::unsealed(position, why)
-        }
-    }
-}
-
-/// Find the seal by `volume-format-v3.md` §1.2 rule 6 ([`crate::store::
-/// locate_seal`]: at `planned`, File 0's `[layout] seal_marker`, or, on a
-/// medium that ends before it, the last file), judge it against the front
-/// index (`front_index` = File 3's true bytes, at `front_index_position`) by
-/// [`format::judge_seal`], and accept it as rule 6 does:
-///
-/// - **at the planned position**, a seal whose `file_count` is the plan's
-///   (`planned + 1`): the full seal (§5 "Classification");
-/// - **before it**, on every Layout 3 tape (`volume-format-v3.md` §1.2 rule
-///   6, D1: no `requires` entry), a seal that keeps §5's parse rules (it
-///   parsed) and states `file_count = N` for the N files on the medium. Its
-///   `ended_after` is K. `_file0` is no longer read for it.
-///
-/// Anything else is [`format::SealVerdict::Unsealed`], naming why: a reader
-/// of a catalog row only ever records a tape sealed on a seal it accepts. A
-/// seal this tapectl must not interpret is [`format::SealVerdict::Refused`]
-/// wherever it is (§1.2 rule 1: refused by name, never misread). A read that
-/// fails is `Unsealed` here, so that no caller counts the tape (#458), but it
-/// is marked [`LocatedSeal::read_failed`]: a seal that could not be read is
-/// not a seal that is absent (ADR-0012 #277), and a caller that records or
-/// advises on the tape must not treat the two alike (#582).
-pub(crate) fn locate_and_judge_seal(
-    store: &mut dyn Store,
-    _file0: &str,
-    front_index: &[u8],
-    front_index_position: u32,
-    planned: u32,
-) -> LocatedSeal {
-    let (position, bytes) = match crate::store::locate_seal(store, planned) {
-        crate::store::SealLocation::File { position, bytes } => (position, bytes),
-        crate::store::SealLocation::Oversized { position } => {
-            return LocatedSeal::unsealed(
-                Some(position),
-                format!(
-                    "file {position}, where the seal marker would be, is larger than any seal \
-                     marker, so it is not one"
-                ),
-            )
-        }
-        crate::store::SealLocation::Absent => {
-            return LocatedSeal::unsealed(
-                None,
-                format!(
-                    "no seal marker reads at file {planned}, where File 0 says it is: the \
-                     medium holds no file at all"
-                ),
-            )
-        }
-        crate::store::SealLocation::Unreadable { position, error } => {
-            return LocatedSeal::unreadable(
-                Some(position),
-                format!("no seal marker reads at file {position}: {error}"),
-            )
-        }
-    };
-    // DI-6 (#613): whether the write path's contact check takes this file
-    // for a seal (`ContactFacts::accepts`, §1.2 rule 6), judged before and
-    // apart from whether it binds this tape: a write refuses it either way.
-    let refuses_a_write =
-        format::parse_seal_marker(&String::from_utf8_lossy(&bytes)).is_ok_and(|s| {
-            position >= planned || s.refusal().is_some() || s.is_short_seal_at(position)
-        });
-    LocatedSeal {
-        refuses_a_write,
-        ..judge_located_seal(&bytes, front_index, front_index_position, planned, position)
-    }
-}
-
-/// [`locate_and_judge_seal`]'s judgement of the file rule 6 found at
-/// `position` for the planned position `planned`.
-fn judge_located_seal(
-    bytes: &[u8],
-    front_index: &[u8],
-    front_index_position: u32,
-    planned: u32,
-    position: u32,
-) -> LocatedSeal {
-    let seal = match format::judge_seal(Ok(bytes), front_index, front_index_position, position) {
-        format::SealVerdict::Sealed(seal) => seal,
-        verdict => {
-            return LocatedSeal {
-                verdict,
-                position: Some(position),
-                ended_after: None,
-                read_failed: false,
-                refuses_a_write: false,
-            }
-        }
-    };
-    let planned_count = u64::from(planned) + 1;
-    if position >= planned {
-        // The planned position: only the full seal (rule 6). A 1.6.0 seal
-        // states its own position (`file_count - 1`, rule S1), so one found
-        // here that states another is the tape's two ends disagreeing.
-        return match seal.ending(planned_count) {
-            format::SealEnding::Full => LocatedSeal {
-                verdict: format::SealVerdict::Sealed(seal),
-                position: Some(position),
-                ended_after: None,
-                read_failed: false,
-                refuses_a_write: false,
-            },
-            _ => LocatedSeal::unsealed(
-                Some(position),
-                format!(
-                    "the seal marker at file {position} states file_count = {}, but the plan \
-                     (File 0) has {planned_count} files with the seal last: the tape's two ends \
-                     disagree",
-                    seal.file_count
-                ),
-            ),
-        };
-    }
-    // Before the planned position: the short seal, which every Layout 3
-    // tape may end with (`volume-format-v3.md` §1.2 rule 6, D1), when it
-    // counts the medium.
-    if !seal.is_short_seal_at(position) {
-        return LocatedSeal::unsealed(
-            Some(position),
-            format!(
-                "the last file on the tape (file {position}) is a seal marker that does not seal \
-                 a tape ending there (it states file_count = {}), so it is no short seal \
-                 (volume-format-v3.md §1.2 rule 6)",
-                seal.file_count,
-            ),
-        );
-    }
-    match seal.ending(planned_count) {
-        format::SealEnding::Short { ended_after } => match u32::try_from(ended_after) {
-            Ok(k) if k.checked_add(1) == Some(position) => LocatedSeal {
-                verdict: format::SealVerdict::Sealed(seal),
-                position: Some(position),
-                ended_after: Some(k),
-                read_failed: false,
-                refuses_a_write: false,
-            },
-            _ => LocatedSeal::unsealed(
-                Some(position),
-                format!(
-                    "the seal marker at file {position} states ended_after = {ended_after}, \
-                     which is not the file before it"
-                ),
-            ),
-        },
-        _ => LocatedSeal::unsealed(
-            Some(position),
-            format!(
-                "the seal marker at file {position} states file_count = {}, which the plan \
-                 (File 0, {planned_count} files) does not end short at",
-                seal.file_count
-            ),
-        ),
-    }
-}
-
-/// Read the seal marker (issue #458): located by `volume-format-v3.md` §1.2
-/// rule 6 from File 0's `[layout]` pointer, and judged by
-/// [`locate_and_judge_seal`] against the front index already in hand (`fi`,
-/// as read, block padding included).
-///
-/// Every failure to read or to bind is [`format::SealVerdict::Unsealed`]: a
-/// rebuild does not verify the tape (module doc), and a tape with no
-/// readable seal marker is an unsealed one. A seal marker that names
-/// another volume is not this tape's seal either. Only a seal this tapectl
-/// must not interpret is [`format::SealVerdict::Refused`]. A short seal
-/// (#420) comes back with its `ended_after`.
-///
-/// DI-7 (#613): `front_index_plan` is File 3's `seal_marker` entry, the
-/// other planned position rule 6 names. Where it is not File 0's, the seal
-/// is also looked for there, and taken from there when it seals the tape
-/// (`.1` then names both positions), refuses the read, or cannot be read.
-fn read_seal(
-    store: &mut dyn Store,
-    pointers: &format::IdThunkLayoutPointers,
-    thunk_text: &str,
-    fi: &[u8],
-    front_index_plan: Option<u32>,
-    label: &str,
-) -> (LocatedSeal, Option<(i64, u32)>) {
-    let judge = |store: &mut dyn Store, planned: u32| {
-        let located = locate_and_judge_seal(
-            store,
-            thunk_text,
-            format::without_nul_padding(fi),
-            pointers.front_index as u32,
-            planned,
-        );
-        match located.verdict {
-            format::SealVerdict::Sealed(seal) if seal.volume != label => LocatedSeal {
-                refuses_a_write: located.refuses_a_write,
-                ..LocatedSeal::unsealed(
-                    located.position,
-                    format!(
-                        "the seal marker at file {} names volume \"{}\", not this tape's \
-                         \"{label}\"",
-                        located.position.unwrap_or(planned),
-                        seal.volume
-                    ),
-                )
-            },
-            _ => located,
-        }
-    };
-    let file0_plan = u32::try_from(pointers.seal_marker).ok();
-    let by_file0 = match file0_plan {
-        Some(planned) => judge(store, planned),
-        None => LocatedSeal::unsealed(
-            None,
-            format!("File 0 names seal marker position {}", pointers.seal_marker),
-        ),
-    };
-    // DI-7 (#613; §1.2 rule 6: the planned position is File 0's `[layout]
-    // seal_marker` OR File 3's `seal_marker` entry). On every sound tape the
-    // two agree and the seal is read once, as before. Where they disagree,
-    // File 0 is damaged (a lowered digit points into the data, a raised one
-    // past the end, where the last file reads as a short seal), and the seal
-    // is looked for where the front index plans it, by filemarks. The seal
-    // binds that front index, so a seal found there is the tape's; a seal
-    // that cannot be read there is not known to be absent (#277).
-    let Some(plan) = front_index_plan.filter(|p| Some(*p) != file0_plan) else {
-        return (by_file0, None);
-    };
-    let by_plan = judge(store, plan);
-    let refuses_a_write = by_file0.refuses_a_write || by_plan.refuses_a_write;
-    let (taken, found_by_plan) = match (&by_plan.verdict, &by_file0.verdict) {
-        (format::SealVerdict::Sealed(_), _) => (by_plan, true),
-        (format::SealVerdict::Refused(_), _) => (by_plan, false),
-        (_, format::SealVerdict::Sealed(_)) => (by_file0, false),
-        _ if by_plan.read_failed => (by_plan, false),
-        _ => (by_file0, false),
-    };
-    (
-        LocatedSeal {
-            refuses_a_write,
-            ..taken
-        },
-        found_by_plan.then(|| (i64::from(pointers.seal_marker), plan)),
-    )
-}
+// The seal's judgement is the tape map's (ADR-0012 item 343): named here
+// too for `adopt_lost` and this module's own readers.
+pub(crate) use crate::volume::tape_map::{locate_and_judge_seal, LocatedSeal};
 
 /// What the tape says about when it was written: File 0's provenance (already
 /// in hand) and the seal marker's `sealed_at`, which only a seal that bound
-/// this tape's front index gives ([`read_seal`]). Every failure is an
+/// this tape's front index gives ([`tape_map::judge_seal_by_both_plans`]). Every failure is an
 /// absence: a File 0 without the keys rebuilds as it always did, with those
 /// dates unknown.
 fn tape_dates(

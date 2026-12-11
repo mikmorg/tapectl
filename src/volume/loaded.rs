@@ -38,8 +38,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::error::{Result, TapectlError};
 use crate::policy::coverage;
 use crate::store::{
-    read_small_bytes, CapacityReport, ConfirmPlan, EarlyWarning, EraseMode, Evidence, Store,
-    SMALL_FILE_CAP,
+    CapacityReport, ConfirmPlan, EarlyWarning, EraseMode, Evidence, Store, SMALL_FILE_CAP,
 };
 use crate::volume::binding::{self, File0Facts};
 use crate::volume::layout_model::Layout;
@@ -277,7 +276,7 @@ pub(crate) fn identify<'s>(
     conn: &Connection,
     store: &'s mut dyn Store,
 ) -> Result<(LoadedVolume, Peeked<'s>)> {
-    let raw = read_small_bytes(store, 0, "ID thunk").map_err(|e| {
+    let raw = crate::volume::tape_map::read_file0(store).map_err(|e| {
         TapectlError::Other(format!(
             "could not read File 0 of the loaded tape to find which volume it is: {e}. Is the \
              tape blank or not yet initialised? Name the volume on the command line instead."
