@@ -4961,3 +4961,66 @@ The whole-project review of 2.3.0 (`docs/audits/2026-12-09-whole-project-review-
        `master` by pull request and is tagged `v2.4.0`. That pull request carries PR #634's
        commits, the review and item 341, so #634 closes unmerged.
      - **home2's fresh start** is the operator's, with `v2.4.0` (`docs/handoff.md`).
+
+## Amendment, 2026-12-10 (night): the deepening program before home2
+
+The CTO asked for an architecture review of the code that changed most since 2026-11-17 (the
+write path and the restore and heir path). It found eight candidates. The CTO took all of
+them and answered each question as recommended; (5) was recorded instead of built once #636's
+cause was known.
+
+343. **Six deepenings and #636's fix land before home2's fresh start, as 2.4.1. None
+     changes behaviour, and RESTORE.sh is not touched.** (2026-12-10.)
+     - **home2 holds.** Its fresh start waits for the CTO's word, after this program.
+     - **The rule: no change in behaviour.** No on-tape byte changes. Every message stays
+       word for word. No budget pin moves. The existing tests stay green; a test is replaced only where the new module makes what it
+       checked structurally true, and each replaced test is named in its commit. A real defect
+       found on the way is stopped and brought to the CTO, never fixed inside a refactor.
+     - **The candidates, in order of work.**
+       - Wave 1, in parallel:
+         - **(3) Named fault adapters in the heir harness** (`tests/common/heir/`). Every fake
+           tool that matches RESTORE.sh's internals (its `$WORK` names, its awk programs,
+           `write_held`'s shape) moves into a named adapter; a plain stand-in for a tool stays
+           where it is. Each adapter has a positive control that it fired, and is shown once
+           to fail against a script whose guard is broken. The test count does not drop.
+         - **(2) One tape map:** one Rust module over `Store` reads File 0, the front index
+           and the seal, and returns one judged map with its damage notes, for `raw`,
+           `rebuild`, `erase`, `binding` and `loaded`. §1.2's rule 6 is spelled once. Each
+           command keeps its own words. RESTORE.sh keeps its own reader.
+         - **(1) The owed run in `policy::coverage`:** coverage owns the owed run of a
+           spanning stage set and the predicate "a range row on a sealed volume", held by a
+           source scan like `coverage_owns_volume_status`. The planner, `--for-location`, audit
+           and the compaction refusal ask it; each still chooses its own sets.
+       - Wave 2: **(7) A contact runner** owns the contact slot, the lazy open at the MAM
+         read, the one post-command sweep and the health record (ADR-0013), for every contact,
+         read side included. The health code moves out of `volume/write.rs` to sit beside
+         `tape/contact.rs`. A source scan that the runner makes structurally true becomes a
+         test of the runner; one that pins a fact across modules stays.
+       - Wave 3: **(4) One request per command:** write, init and resume each take one request
+         value sharing a flags value, through one entry point with the drive or `MemStore`
+         as its two adapters (ADR-0006). The test-only routes into the write go. init's two
+         barcode parameters become one typed field. ADR-0002's typestate is untouched.
+       - Wave 4: **(6) The post-seal follow-through in the library:** one module beside
+         `staging::release` carries out a `PostSeal` (the move, then the release) and returns
+         what it did; the CLI only prints. `write.rs` still never releases staging.
+     - **#636 is a flaw in the test, not in RESTORE.sh.** The signal tests sent their signal
+       after a fake slow read that only slept; a test thread late past the sleep signalled a
+       run that had already ended, inside `cleanup` (which ignores the signals by design,
+       item 313) or after it, so the run ended 0 with `RESTORE COMPLETE` and every file
+       whole. Reproduced deterministically; fixed in (3) by a slow read held until the test
+       releases it after the signal, for every signal test with that window.
+     - **Recorded, not built**, as refactors of RESTORE.sh with no defect asking for them;
+       each would move `RESTORE_SH_SHA256` and change only tapes written afterwards:
+       - **(5) One module for RESTORE.sh's background jobs and its way out** (the six trap
+         states, the read-ahead's `AHEAD_PID` borrowed by the split check). It was ruled in
+         beside #636's fix while that fix looked like a pin move; once #636 proved to be the
+         test's, the CTO recorded it instead (2026-12-10).
+       - **(8) RESTORE.sh's work-directory lists in one module.** It reopens the class items
+         313 and 325 closed.
+     - **No pin moves.** With no on-tape change and no spelling removed, the release is a
+       patch, 2.4.1 (item 201).
+     - **Proof.** Each candidate lands by its own pull request, from its own worktree, with
+       the ungated suite and the budget suites green and master's CI checked after it. The
+       whole chain (gate, u26, perf, upgrade) runs once on the combined commit before the tag.
+     - **The records.** CLAUDE.md's architecture list and CONTEXT.md name each new owner (the
+       owed run, the tape map, the contact runner) as it lands.
