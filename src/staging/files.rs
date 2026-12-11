@@ -951,7 +951,10 @@ pub(crate) mod faults {
         /// The member hasher panics as the `n`th file's range is asked.
         pub(crate) hash_panic_at: Option<u64>,
         /// The member hasher waits, as the `held`th file's range is asked,
-        /// for slice `until` to sync, or `limit` at most.
+        /// for slice `until` to sync or the stream's refusal to reach the
+        /// stage, or `limit` at most. On threads, the refusal is not
+        /// recorded until the hasher waits there, or `limit` at most
+        /// (#638: a hasher starved of CPU had taken no range yet).
         pub(crate) hash_hold: Option<Hold>,
         /// One bit of the `n`th file's digest flipped (0-based): the parity
         /// tests' positive control.
@@ -982,6 +985,13 @@ pub(crate) mod faults {
         /// The member hasher's hold ended at its `limit`, not on its
         /// condition: whatever a test reads of it after is inconclusive.
         pub(crate) hash_hold_ran_out: bool,
+        /// The member hasher is waiting in its hold.
+        pub(crate) hash_parked: bool,
+        /// The stream's refusal reached the stage ([`stream_refused`]).
+        pub(crate) refused: bool,
+        /// The refusal gave up, at the hold's `limit`, waiting for the
+        /// member hasher to reach its hold.
+        pub(crate) refusal_wait_ran_out: bool,
     }
 
     thread_local! {
@@ -1046,7 +1056,9 @@ pub(crate) mod faults {
         let (seals, cv) = &*f.seals;
         let deadline = Instant::now() + hold.limit;
         let mut s = seals.lock().unwrap();
-        while !s.synced.contains(&hold.until) {
+        s.hash_parked = true;
+        cv.notify_all();
+        while !s.synced.contains(&hold.until) && !s.refused {
             let now = Instant::now();
             if now >= deadline {
                 s.timed_out = true;
@@ -1061,15 +1073,38 @@ pub(crate) mod faults {
     /// On the stage's thread, as a refusal of the stream reaches it (the
     /// reader's, or tar's own exit after the stream ended): what the
     /// member hasher had taken by then, and whether it was still held.
+    /// Under a [`Faults::hash_hold`] on threads, it first waits for the
+    /// hasher to reach its hold (`limit` at most), and the hold then ends.
     pub(crate) fn stream_refused() {
         let f = get();
-        let mut s = f.seals.0.lock().unwrap();
+        let (seals, cv) = &*f.seals;
+        let mut s = seals.lock().unwrap();
+        if let Some(hold) = f.hash_hold {
+            if !super::super::serial_hook::get() {
+                let deadline = Instant::now() + hold.limit;
+                while !s.hash_parked {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        s.refusal_wait_ran_out = true;
+                        break;
+                    }
+                    s = cv.wait_timeout(s, deadline - now).unwrap().0;
+                }
+            }
+        }
         s.at_refusal = Some((s.hashed_files, s.hash_released));
+        s.refused = true;
+        cv.notify_all();
     }
 
     /// This thread's [`Seals::hash_hold_ran_out`].
     pub(crate) fn hash_hold_ran_out() -> bool {
         get().seals.0.lock().unwrap().hash_hold_ran_out
+    }
+
+    /// This thread's [`Seals::refusal_wait_ran_out`].
+    pub(crate) fn refusal_wait_ran_out() -> bool {
+        get().seals.0.lock().unwrap().refusal_wait_ran_out
     }
 
     /// This thread's [`Seals::at_refusal`].

@@ -1916,6 +1916,9 @@ mod parallel_tests {
         /// [`faults::hash_hold_ran_out`]: the member hasher's hold ended
         /// at its cap, not on its condition.
         hash_hold_ran_out: bool,
+        /// [`faults::refusal_wait_ran_out`]: the refusal gave up waiting
+        /// for the member hasher to reach its hold.
+        refusal_wait_ran_out: bool,
     }
 
     /// The outcome tar's report records for stage set `id`.
@@ -1950,6 +1953,7 @@ mod parallel_tests {
         serial_hook::set(false);
         let at_refusal = faults::at_refusal();
         let hash_hold_ran_out = faults::hash_hold_ran_out();
+        let refusal_wait_ran_out = faults::refusal_wait_ran_out();
         faults::set(Faults::default());
         bound_hook::set(None);
         let (error, panicked) = match outcome {
@@ -2003,6 +2007,7 @@ mod parallel_tests {
             recorded_rows: recorded.len() as i64,
             at_refusal,
             hash_hold_ran_out,
+            refusal_wait_ran_out,
         }
     }
 
@@ -2364,9 +2369,17 @@ mod parallel_tests {
                 ..Faults::default()
             });
         });
-        // A hold that ran out at its cap means the refusal waited on the
-        // hasher (a defect), or a runner too slow to say (inconclusive):
-        // said first, before any reading taken after it.
+        // Either wait running out at its cap is said first, before any
+        // reading taken after it: a refusal that waited the cap for the
+        // hasher to reach its hold, or a hold that ran out before the
+        // refusal (the refusal waited on the hasher, a defect). Either may
+        // instead be a runner too slow to say (inconclusive).
+        assert!(
+            !parallel.refusal_wait_ran_out,
+            "the member hasher had not reached its hold at the second file {CAP:?} \
+             after the refusal: either it was never asked for that range, or the \
+             runner is too slow for this test to say (inconclusive): {parallel:?}"
+        );
         assert!(
             !parallel.hash_hold_ran_out,
             "the member hasher's hold ran out at its {CAP:?} cap before the refusal \
