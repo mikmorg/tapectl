@@ -979,6 +979,9 @@ pub(crate) mod faults {
         /// At the stream's refusal: the ranges the hasher had taken, and
         /// whether its hold had ended ([`stream_refused`]).
         pub(crate) at_refusal: Option<(u64, bool)>,
+        /// The member hasher's hold ended at its `limit`, not on its
+        /// condition: whatever a test reads of it after is inconclusive.
+        pub(crate) hash_hold_ran_out: bool,
     }
 
     thread_local! {
@@ -1047,6 +1050,7 @@ pub(crate) mod faults {
             let now = Instant::now();
             if now >= deadline {
                 s.timed_out = true;
+                s.hash_hold_ran_out = true;
                 break;
             }
             s = cv.wait_timeout(s, deadline - now).unwrap().0;
@@ -1061,6 +1065,11 @@ pub(crate) mod faults {
         let f = get();
         let mut s = f.seals.0.lock().unwrap();
         s.at_refusal = Some((s.hashed_files, s.hash_released));
+    }
+
+    /// This thread's [`Seals::hash_hold_ran_out`].
+    pub(crate) fn hash_hold_ran_out() -> bool {
+        get().seals.0.lock().unwrap().hash_hold_ran_out
     }
 
     /// This thread's [`Seals::at_refusal`].
