@@ -23,4 +23,5 @@ pub mod session;
 pub mod slice_holders;
 #[cfg(test)]
 mod span_proofs;
+pub(crate) mod tape_map;
 pub mod write;
