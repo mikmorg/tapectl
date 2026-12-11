@@ -9,8 +9,9 @@
 //! moved onto it: the write path's contact check (`session::contact_report`,
 //! with its own spelling of rule 6, `ContactFacts::accepts`), `volume
 //! write`'s and `volume verify`'s own reads of File 0, File 3 and the seal
-//! (`write.rs`, `seal_names` among them), and the adoption of a lost write's
-//! reads of File 0 and File 3 (`adopt_lost`; its seal judgement is the map's).
+//! (`write.rs`; verify's contact, `seal_names`, asks the map's [`accepts`],
+//! #644), and the adoption of a lost write's reads of File 0 and File 3
+//! (`adopt_lost`; its seal judgement is the map's).
 //!
 //! **The map judges; each command keeps its own words.** What a piece found
 //! comes back typed (a read error, a parse error, where rule 6 found the

@@ -7050,18 +7050,16 @@ fn damaged_front_index(
 }
 
 /// Whether the seal at `position` (§1.2 rule 6: there, or the last file
-/// when the medium ends before it) reads and names volume `label`: the
-/// third way a verify's contact identifies its tape (#613, #164). The seal
-/// carries the label only. A seal that states what this tapectl does not
-/// know still names its volume; the walk judges the rest of it.
+/// when the medium ends before it) reads, is one rule 6 accepts there
+/// ([`crate::volume::tape_map::accepts`], #644), and names volume `label`:
+/// the third way a verify's contact identifies its tape (#613, #164). The
+/// seal carries the label only. A seal that states what this tapectl does
+/// not know still names its volume (rule 6 accepts it anywhere); the walk
+/// judges the rest of it.
 fn seal_names(store: &mut dyn Store, position: u32, label: &str) -> bool {
-    match crate::store::locate_seal(store, position) {
-        crate::store::SealLocation::File { bytes, .. } => {
-            format::parse_seal_marker(&String::from_utf8_lossy(&bytes))
-                .is_ok_and(|seal| seal.volume == label)
-        }
-        _ => false,
-    }
+    crate::volume::tape_map::find_seal(store, position)
+        .accepted()
+        .is_some_and(|(_, seal)| seal.volume == label)
 }
 
 #[cfg(test)]
