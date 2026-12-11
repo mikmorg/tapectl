@@ -110,16 +110,16 @@ impl FrontIndex {
     }
 
     /// The seal's planned position by this front index (§1.2 rule 6: File
-    /// 3's `seal_marker` entry): the first such entry.
+    /// 3's `seal_marker` entry, of which the parser allows one, #644).
     pub(crate) fn seal_plan(&self) -> Option<u32> {
         seal_plan(&self.doc.files)
     }
 }
 
 /// The seal's planned position by a front index's entries (§1.2 rule 6):
-/// the first `seal_marker` entry. `restore raw-volume` takes the last one
-/// instead (its own lookup, kept as it was: on a front index with one seal
-/// entry, every tape this tapectl writes, the two agree).
+/// its `seal_marker` entry. A front index with a second is refused by the
+/// parser ([`format::parse_front_index_document`], #644), so every reader
+/// takes the one entry.
 pub(crate) fn seal_plan(entries: &[format::ParsedIndexEntry]) -> Option<u32> {
     entries
         .iter()
