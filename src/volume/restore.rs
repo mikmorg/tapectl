@@ -15,6 +15,7 @@ use crate::progress;
 use crate::staging::pack::Algorithm;
 use crate::store::Store;
 use crate::tape::contact::{self, ContactSite, Operation};
+use crate::tape::contact_runner::{Ending, Follow, OpenContact, Phases, Plain, Timings};
 use crate::volume::filetable::{self, Kind};
 use crate::volume::restore_record::{self, RestoreRecord, TarReport};
 
@@ -610,15 +611,13 @@ pub(crate) fn restore_unit_from_loaded_bay(
     site: ContactSite<'_>,
 ) -> Result<RestoreReport> {
     let started_at = restore_record::now_sqlite();
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, None);
-    phase.done();
+    let open = site.open_contact(conn, None, Phases::BOTH);
     let kind = target.kind();
     let (found, primed) = match crate::volume::loaded::identify(conn, bay.store()) {
         Ok((found, peeked)) => (found, peeked.into_file0()),
-        Err(e) => return refuse_loaded_contact(conn, guard, &site, None, kind, e),
+        Err(e) => return refuse_loaded_contact(conn, open, &site, kind, e),
     };
-    guard.record_volume(found.volume_id);
+    open.record_volume(found.volume_id);
     crate::volume::loaded::announce("restoring from", &found);
     let (selection, _plan) = match plan_before_tape(
         conn,
@@ -630,13 +629,13 @@ pub(crate) fn restore_unit_from_loaded_bay(
         version,
     ) {
         Ok(planned) => planned,
-        Err(e) => return refuse_loaded_contact(conn, guard, &site, Some(found.volume_id), kind, e),
+        Err(e) => return refuse_loaded_contact(conn, open, &site, kind, e),
     };
     restore_unit_in_contact(
         conn,
         paths,
         config,
-        guard,
+        open,
         Some(found.volume_id),
         &started_at,
         unit_name,
@@ -655,33 +654,26 @@ pub(crate) fn restore_unit_from_loaded_bay(
 /// the reason, and the one post-command reading every contact takes. The
 /// refusal goes out unchanged.
 ///
-/// `volume_id` is the volume the catalog resolved, `None` when it resolved
-/// none (a tape it does not know). `kind` names the restore for its phase
-/// timings, which have no volume to be recorded against in that case.
+/// The reading and the timings name the volume the catalog resolved
+/// ([`OpenContact::record_volume`]), none when it resolved none (a tape it
+/// does not know). `kind` names the restore for its phase timings, which
+/// have no volume to be recorded against in that case and are drained.
 fn refuse_loaded_contact<T>(
     conn: &Connection,
-    guard: contact::ContactGuard<'_>,
+    open: OpenContact<'_>,
     site: &ContactSite<'_>,
-    volume_id: Option<i64>,
     kind: &str,
     e: TapectlError,
 ) -> Result<T> {
-    let contact_id = guard.id();
-    guard.finish(contact::OUTCOME_FAILED, Some(&e.to_string()));
-    let phase = progress::phase("health-sweep", None);
-    crate::volume::write::health_after_read_contact(conn, site, volume_id, contact_id);
-    phase.done();
-    match volume_id {
-        Some(id) => crate::db::phase_timings::record_drained(
-            conn,
-            &format!("restore {kind}"),
-            crate::db::phase_timings::Subject::Volume(id),
-        ),
-        None => {
-            let _ = progress::drain();
-        }
-    }
-    Err(e)
+    let mut r = Err(e);
+    open.end(
+        conn,
+        site,
+        &mut r,
+        &mut Plain,
+        Timings::VolumeOrDrain(&format!("restore {kind}")),
+    );
+    r
 }
 
 /// The restore's checks that need no tape and no file table (issue #406), in
@@ -1031,69 +1023,97 @@ pub fn restore_raw_volume_selected(
     site: ContactSite<'_>,
 ) -> Result<crate::volume::raw::RawRestoreReport> {
     let started_at = restore_record::now_sqlite();
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, None);
-    phase.done();
-    let contact_id = guard.id();
-    let phase = progress::phase("dump", None);
-    let r = crate::volume::raw::restore_raw_selected(store, dest, expect_label, selection);
-    if r.is_ok() {
-        phase.done();
-    } else {
-        drop(phase);
-    }
-    // A dump whose checksums did not all verify is how this contact ENDED,
-    // even though the function returns `Ok` — the CLI's exit status says the
-    // same thing (`RawRestoreReport::all_verified`).
-    let (outcome, error) = match &r {
-        Ok(report) if !report.all_verified() => (
-            contact::OUTCOME_FAILED,
-            Some(format!(
-                "{} of {} files mismatched",
-                report.mismatched_count, report.files_dumped
-            )),
-        ),
-        Ok(_) => (contact::OUTCOME_OK, None),
-        Err(e) => (contact::OUTCOME_FAILED, Some(e.to_string())),
-    };
-    guard.finish(outcome, error.as_deref());
-    // The restore's own record (issue #306), the same outcome as its
-    // contact. `volume_label` is what the TAPE said, or what was asked for
-    // when the dump failed before File 0 could say; `volume_id` is NULL,
-    // as on the contact: this path names no catalog row (ADR-0005).
-    let report = r.as_ref().ok();
-    restore_record::record(
-        conn,
-        &RestoreRecord {
-            contact_id,
-            volume_id: None,
-            volume_label: report.map(|rep| rep.label.as_str()).or(expect_label),
-            unit_id: None,
-            unit_name: None,
-            version: None,
-            kind: restore_record::KIND_RAW_VOLUME,
-            file_path: None,
-            destination: &dest.to_string_lossy(),
-            started_at: &started_at,
-            outcome,
-            error: error.as_deref(),
-            slices_read: None,
-            bytes_restored: report.map(|rep| rep.bytes_written as i64),
-            files_restored: report.map(|rep| rep.files_dumped as i64),
-            tar: None,
-            tar_version: None,
-        },
-    );
     // The post-command health reading (issue #320), on every outcome — a
     // dump that failed its checksums is exactly when the read-error
     // counters matter. The heir's dump itself stays `Connection`-free.
-    let phase = progress::phase("health-sweep", None);
-    crate::volume::write::health_after_read_contact(conn, &site, None, contact_id);
-    phase.done();
     // Issue #386: the phases are in the session log; a raw dump names no
     // catalog volume to record them against, so they go no further.
-    let _ = progress::drain();
-    r
+    site.run(
+        conn,
+        None,
+        Phases::BOTH,
+        Timings::Drain,
+        |_| {
+            let phase = progress::phase("dump", None);
+            let r = crate::volume::raw::restore_raw_selected(store, dest, expect_label, selection);
+            if r.is_ok() {
+                phase.done();
+            } else {
+                drop(phase);
+            }
+            r
+        },
+        &mut RawFollow {
+            conn,
+            started_at,
+            dest,
+            expect_label,
+        },
+    )
+}
+
+/// A raw dump's part of its contact besides the dump
+/// ([`restore_raw_volume_selected`]).
+struct RawFollow<'r> {
+    conn: &'r Connection,
+    started_at: String,
+    dest: &'r Path,
+    expect_label: Option<&'r str>,
+}
+
+impl Follow<crate::volume::raw::RawRestoreReport> for RawFollow<'_> {
+    fn ending(&self, r: &Result<crate::volume::raw::RawRestoreReport>) -> Ending {
+        // A dump whose checksums did not all verify is how this contact ENDED,
+        // even though the function returns `Ok` — the CLI's exit status says the
+        // same thing (`RawRestoreReport::all_verified`).
+        match r {
+            Ok(report) if !report.all_verified() => Ending {
+                outcome: contact::OUTCOME_FAILED,
+                detail: Some(format!(
+                    "{} of {} files mismatched",
+                    report.mismatched_count, report.files_dumped
+                )),
+            },
+            _ => Ending::of(r),
+        }
+    }
+
+    /// The `restores` row is written between the close and the sweep, as it
+    /// always was: its outcome is the contact's own.
+    fn after_close(
+        &mut self,
+        contact_id: Option<i64>,
+        r: &mut Result<crate::volume::raw::RawRestoreReport>,
+    ) {
+        let ending = self.ending(r);
+        // The restore's own record (issue #306), the same outcome as its
+        // contact. `volume_label` is what the TAPE said, or what was asked for
+        // when the dump failed before File 0 could say; `volume_id` is NULL,
+        // as on the contact: this path names no catalog row (ADR-0005).
+        let report = r.as_ref().ok();
+        restore_record::record(
+            self.conn,
+            &RestoreRecord {
+                contact_id,
+                volume_id: None,
+                volume_label: report.map(|rep| rep.label.as_str()).or(self.expect_label),
+                unit_id: None,
+                unit_name: None,
+                version: None,
+                kind: restore_record::KIND_RAW_VOLUME,
+                file_path: None,
+                destination: &self.dest.to_string_lossy(),
+                started_at: &self.started_at,
+                outcome: ending.outcome,
+                error: ending.detail.as_deref(),
+                slices_read: None,
+                bytes_restored: report.map(|rep| rep.bytes_written as i64),
+                files_restored: report.map(|rep| rep.files_dumped as i64),
+                tar: None,
+                tar_version: None,
+            },
+        );
+    }
 }
 
 /// [`restore_unit`] minus the tape device — everything from the contact
@@ -1237,14 +1257,12 @@ pub(crate) fn restore_unit_from_bay(
     // `volume_id` this command cannot resolve describes.
     let volume_id: Option<i64> = queries::volume_id(conn, volume_label)?;
     let started_at = restore_record::now_sqlite();
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, volume_id);
-    phase.done();
+    let open = site.open_contact(conn, volume_id, Phases::BOTH);
     restore_unit_in_contact(
         conn,
         paths,
         config,
-        guard,
+        open,
         volume_id,
         &started_at,
         unit_name,
@@ -1271,7 +1289,7 @@ fn restore_unit_in_contact(
     conn: &Connection,
     paths: &TapectlPaths,
     config: &Config,
-    guard: contact::ContactGuard<'_>,
+    open: OpenContact<'_>,
     volume_id: Option<i64>,
     started_at: &str,
     unit_name: &str,
@@ -1283,9 +1301,9 @@ fn restore_unit_in_contact(
     primed: Option<Vec<u8>>,
     site: &ContactSite<'_>,
 ) -> Result<RestoreReport> {
-    let contact_id = guard.id();
+    let contact_id = open.id();
     let mut trace = RestoreTrace::default();
-    let mut supply = Supply::start(conn, bay, guard, volume_id, volume_label, *site);
+    let mut supply = Supply::start(conn, bay, open, volume_id, volume_label, *site);
     supply.prime(primed);
     supply.set_subject(format!("unit \"{unit_name}\" v{version}"));
     let r = restore_unit_contacted(
@@ -2320,14 +2338,12 @@ fn restore_units_from_loaded_bay(
     bay: &mut dyn Bay,
     site: ContactSite<'_>,
 ) -> Result<UnitsReport> {
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, None);
-    phase.done();
+    let open = site.open_contact(conn, None, Phases::BOTH);
     let (found, primed) = match crate::volume::loaded::identify(conn, bay.store()) {
         Ok((found, peeked)) => (found, peeked.into_file0()),
-        Err(e) => return refuse_loaded_contact(conn, guard, &site, None, "volume", e),
+        Err(e) => return refuse_loaded_contact(conn, open, &site, "volume", e),
     };
-    guard.record_volume(found.volume_id);
+    open.record_volume(found.volume_id);
     crate::volume::loaded::announce("restoring from", &found);
     let planned = (|| {
         let names = if unit_names.is_empty() {
@@ -2346,15 +2362,13 @@ fn restore_units_from_loaded_bay(
     })();
     let planned = match planned {
         Ok(planned) => planned,
-        Err(e) => {
-            return refuse_loaded_contact(conn, guard, &site, Some(found.volume_id), "volume", e)
-        }
+        Err(e) => return refuse_loaded_contact(conn, open, &site, "volume", e),
     };
     restore_units_in_contact(
         conn,
         paths,
         config,
-        guard,
+        open,
         Some(found.volume_id),
         &found.label,
         &planned,
@@ -2592,14 +2606,12 @@ fn restore_units_from_bay(
     site: ContactSite<'_>,
 ) -> Result<UnitsReport> {
     let volume_id: Option<i64> = queries::volume_id(conn, volume_label)?;
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, volume_id);
-    phase.done();
+    let open = site.open_contact(conn, volume_id, Phases::BOTH);
     restore_units_in_contact(
         conn,
         paths,
         config,
-        guard,
+        open,
         volume_id,
         volume_label,
         planned,
@@ -2619,7 +2631,7 @@ fn restore_units_in_contact(
     conn: &Connection,
     paths: &TapectlPaths,
     config: &Config,
-    guard: contact::ContactGuard<'_>,
+    open: OpenContact<'_>,
     volume_id: Option<i64>,
     volume_label: &str,
     planned: &[PlannedUnit],
@@ -2629,9 +2641,9 @@ fn restore_units_in_contact(
     primed: Option<Vec<u8>>,
     site: &ContactSite<'_>,
 ) -> Result<UnitsReport> {
-    let contact_id = guard.id();
+    let contact_id = open.id();
 
-    let mut supply = Supply::start(conn, bay, guard, volume_id, volume_label, *site);
+    let mut supply = Supply::start(conn, bay, open, volume_id, volume_label, *site);
     supply.prime(primed);
     let corroborated = supply.corroborate_first(volume_label);
     let mut units = Vec::with_capacity(planned.len());
@@ -3357,9 +3369,9 @@ mod tests {
     ) -> Result<Vec<u8>> {
         let conn = crate::db::open_memory().unwrap();
         let site = site(Operation::RestoreUnit);
-        let guard = site.open(&conn, None);
+        let open = site.open_contact(&conn, None, Phases::SWEEP_ONLY);
         let mut bay = FixedBay(store);
-        let mut supply = Supply::start(&conn, &mut bay, guard, None, "TEST", site);
+        let mut supply = Supply::start(&conn, &mut bay, open, None, "TEST", site);
         let r = supply.read_slice(wp, identities, None).and_then(|read| {
             // A slice nothing could read is a bad slice, not an error of the
             // restore (item 264, #583): a test of the read itself sees it so.
@@ -5089,21 +5101,25 @@ mod tests {
             // Issue #442: the seam opens the contact and ends in ONE tail,
             // `restore_unit_in_contact`, which the no-label restore ends in
             // too; the tail takes the reading.
+            // ADR-0012 item 343: a contact opens through the contact runner
+            // (`ContactSite::open_contact`) and is swept only where it ends
+            // (`OpenContact::end`, which consumes it), so the counts of the
+            // old reading helper are gone with the helper.
             let seam = body("fn restore_unit_in_contact(");
             let opener = body("fn restore_unit_from_bay(");
-            assert_eq!(opener.matches(".open(conn").count(), 1);
+            assert_eq!(opener.matches(".open_contact(conn").count(), 1);
             assert_eq!(opener.matches("restore_unit_in_contact(").count(), 1);
-            assert!(!opener.contains("health_after_read_contact("));
             for (name, b) in [
                 ("restore_file", file),
                 ("restore_unit", unit),
                 ("restore_through_drive", drive),
             ] {
                 for forbidden in [
-                    "health_after_read_contact(",
                     "collect_health",
                     "log_pages::",
                     ".open(conn",
+                    ".open_contact(conn",
+                    ".end(conn",
                 ] {
                     assert!(
                         !b.contains(forbidden),
@@ -5121,16 +5137,13 @@ mod tests {
                 "the tail of the seam that opens the contact closes the last cartridge's \
                  contact, which takes its one reading"
             );
-            assert!(!seam.contains("health_after_read_contact("));
             // Issue #398: a multi-unit restore is ONE contact, so its seam
             // closes ONE for the whole set — never one per unit.
             let units = body("fn restore_units_in_contact(");
             assert_eq!(units.matches("supply.finish(").count(), 1);
-            assert!(!units.contains("health_after_read_contact("));
             let units_opener = body("fn restore_units_from_bay(");
-            assert_eq!(units_opener.matches(".open(conn").count(), 1);
+            assert_eq!(units_opener.matches(".open_contact(conn").count(), 1);
             assert_eq!(units_opener.matches("restore_units_in_contact(").count(), 1);
-            assert!(!units_opener.contains("health_after_read_contact("));
             assert!(
                 !units.contains("restore_unit_from_store(")
                     && !units.contains("restore_unit_in_contact("),
@@ -5151,27 +5164,12 @@ mod tests {
                 ),
             ] {
                 let b = body(opener);
-                assert_eq!(b.matches(".open(conn").count(), 1, "{opener}");
+                assert_eq!(b.matches(".open_contact(conn").count(), 1, "{opener}");
                 assert_eq!(b.matches(tail).count(), 1, "{opener}");
-                assert!(!b.contains("health_after_read_contact("), "{opener}");
                 assert!(b.contains("refuse_loaded_contact("), "{opener}");
             }
-            let closer = body("fn refuse_loaded_contact<T>(");
-            assert_eq!(closer.matches("health_after_read_contact(").count(), 1);
-            assert_eq!(
-                prod.matches("health_after_read_contact(").count(),
-                2,
-                "restore.rs takes readings in exactly two places: raw-volume's, and the refusal \
-                 of a no-label restore's contact; every other contact closes through the \
-                 supply"
-            );
             const SUPPLY: &str = include_str!("restore/supply.rs");
             let supply = SUPPLY.split("#[cfg(test)]\nmod tests").next().unwrap();
-            assert_eq!(
-                supply.matches("health_after_read_contact(").count(),
-                1,
-                "the supply takes a cartridge's reading in one place, where its contact closes"
-            );
             assert_eq!(
                 supply.matches(".close(").count(),
                 3,

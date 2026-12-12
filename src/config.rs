@@ -375,7 +375,7 @@ pub struct LtoBackendConfig {
     /// EMPTY — absent and not derivable (a drive that is not attached, a
     /// non-st path). Empty is never used: every reader reaches its backend
     /// through [`resolve_lto_backend`] / [`resolve_device`] (or
-    /// `volume::write::health_backend`), and each refuses or drops an empty
+    /// `tape::contact_runner::sweep::health_backend`), and each refuses or drops an empty
     /// one by name through
     /// [`crate::tape::drive_identity::sg_pairing_problem`]. An explicit
     /// `device_sg = ""` is a load error, so the empty state cannot be

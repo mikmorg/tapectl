@@ -7,17 +7,15 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::{Config, TapectlPaths};
-use crate::db::{events, phase_timings, queries};
+use crate::db::{events, queries};
 use crate::error::{Result, TapectlError};
 use crate::policy::coverage;
 use crate::progress;
 use crate::staging;
 use crate::tape::contact::{self, ContactSite, ContactSlot, Medium, Operation};
-use crate::tape::drive_identity;
+use crate::tape::contact_runner::{AtRead, Ending, OpenContact, Phases, Plain, Swept, Timings};
 use crate::tape::feed_ratio;
-use crate::tape::health;
-use crate::tape::log_pages;
-use crate::tape::mam_journal::{Hook, MamReads};
+use crate::tape::mam_journal::MamReads;
 use crate::tape::media_detect::MediumDecision;
 use crate::util::{HashingWriter, TruncatingWriter};
 
@@ -361,76 +359,57 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
     // for `--force` to override. The one shared refusal since issue #355 —
     // every tape-touching command gives the same one.
     crate::tape::media_detect::ensure_medium_loaded(device)?;
-    let det = crate::tape::media_detect::detect(device, &backend.device_sg);
-    // The health probe's two test seams, taken off the slot BEFORE it opens:
-    // `open` hands back a guard that keeps the slot borrowed for the rest of
-    // the contact. `None`/`None` in production — the drive answers.
-    let injected_identity = contact.injected_drive_identity();
-    let probe = HealthProbe {
-        log_source: contact.injected_log_source(),
-        identity: injected_identity.as_ref(),
-    };
-    // THE CONTACT BEGINS HERE: the MAM read above is the first moment this
-    // command and a cartridge were in the same drive, and `volume_id` is
-    // NULL because no `volumes` row exists yet — `init` creates it below.
-    // Everything from here down is inside the contact, including the six
-    // ADR-0010/ADR-0012 fact refusals, each of which really did happen with
-    // a tape loaded.
-    let contact = contact.open(
-        conn,
-        config,
-        Operation::VolumeInit,
-        device,
-        None,
-        Medium::Observed {
-            backend,
-            mam: &det.mam,
-        },
-    );
-    // The same one read, verbatim, into the journal (issue #297) — against
-    // this contact's id, or NULL if the contact row could not be written.
-    contact.journal_mam(Operation::VolumeInit, Hook::VolumeInit, &det.capture);
-
-    let r = volume_init_in_contact(
-        conn,
-        label,
-        device,
-        block_size,
-        force,
-        declared_media,
-        cartridge_barcode,
-        barcode,
-        backend,
-        drive_gen,
-        &det,
-        contact,
-        store,
-    );
-
+    // THE CONTACT BEGINS at the MAM read below (the contact runner opens it
+    // there, journals that read and takes the one sweep): the read is the
+    // first moment this command and a cartridge were in the same drive, and
+    // the contact's `volume_id` is NULL because no `volumes` row exists yet
+    // — `init` creates it below. Everything inside the body is inside the
+    // contact, including the six ADR-0010/ADR-0012 fact refusals, each of
+    // which really did happen with a tape loaded.
+    //
     // ONE post-command sweep per init contact (issue #339; ADR-0013's
     // 2026-09-23 evening amendment: "every contact takes one post-command
     // sweep, volume init included"), on every outcome the contact saw —
-    // the `?`s inside `volume_init_in_contact` all return HERE, so a refusal
-    // after the MAM read is swept exactly as a success is. The `TapeStore`
-    // was dropped when that function returned, so the st close (which
-    // writes the filemark that ends File 0) is INSIDE the swept window —
-    // as it is for `volume write` and `volume resume` since issue #342 gave
-    // them this same shape. The reading names the
-    // volume when the init made one, and nothing when it refused — the
-    // contact itself names none either way, having opened before the row
-    // existed. Best-effort: nothing here can fail or refuse the init.
-    collect_health_best_effort(
+    // the `?`s inside `volume_init_in_contact` all return to the runner, so
+    // a refusal after the MAM read is swept exactly as a success is. The
+    // `TapeStore` was dropped when that function returned, so the st close
+    // (which writes the filemark that ends File 0) is INSIDE the swept
+    // window — as it is for `volume write` and `volume resume` since issue
+    // #342 gave them this same shape. The reading names the volume when the
+    // init made one, and nothing when it refused — the contact itself names
+    // none either way, having opened before the row existed. Best-effort:
+    // nothing there can fail or refuse the init.
+    contact.run(
         conn,
-        config,
-        device,
-        r.as_ref().ok().map(|i| i.volume_id),
-        contact.id(),
-        health::Reading::Init,
-        Operation::VolumeInit,
-        probe,
-    );
-
-    r
+        AtRead {
+            config,
+            operation: Operation::VolumeInit,
+            device,
+            backend,
+            volume_id: None,
+            timed: None,
+        },
+        || crate::tape::media_detect::detect(device, &backend.device_sg),
+        |contact, det| {
+            volume_init_in_contact(
+                conn,
+                label,
+                device,
+                block_size,
+                force,
+                declared_media,
+                cartridge_barcode,
+                barcode,
+                backend,
+                drive_gen,
+                det,
+                contact,
+                store,
+            )
+        },
+        |r| r.as_ref().ok().map(|i| i.volume_id),
+        |_, _| {},
+    )
 }
 
 /// Everything `volume init` does INSIDE its contact, from the fact refusals
@@ -1545,10 +1524,9 @@ pub(crate) fn volume_write_contacted<'c>(
 
     // Issue #386: the contact's opening reads — the MAM, the drive's
     // identity, the st counters — are the "sweep at open" phase.
-    let phase = progress::phase("contact-open", None);
-
+    //
     // One read of the loaded medium, serving three purposes (ADR-0010): the
-    // wrong-cartridge and wrong-generation checks immediately below, the MAM
+    // wrong-cartridge and wrong-generation checks inside the contact, the MAM
     // bookkeeping UPDATE, and the ID thunk's MAM fields. Read before the tape
     // stream itself is opened — `detect` opens the device read-only and drops
     // the fd, and the st driver refuses a second concurrent open.
@@ -1557,157 +1535,127 @@ pub(crate) fn volume_write_contacted<'c>(
     // pre-flight capacity gate reads `volumes.capacity_bytes`, which was
     // decided at init from the medium's detected generation
     // (`layout-session.md`'s validation point 1).
-    let det = crate::tape::media_detect::detect(device, &backend.device_sg);
-    // The health probe's two test seams, taken off the slot BEFORE it opens
-    // (issue #342, as `volume init` does): `open` hands back a guard that
-    // keeps the slot borrowed for the rest of the contact. `None`/`None` in
-    // production — the drive answers.
-    let injected_identity = contact.injected_drive_identity();
-    let probe = HealthProbe {
-        log_source: contact.injected_log_source(),
-        identity: injected_identity.as_ref(),
-    };
-    // THE CONTACT BEGINS HERE, at the same one read of the medium the three
-    // refusals in `volume_write_in_contact` consult — the `st` driver refuses
-    // a second concurrent open, so there is no second reading to be had and
-    // none is taken.
-    let contact = contact.open(
-        conn,
-        config,
-        Operation::VolumeWrite,
-        device,
-        Some(volume_id),
-        Medium::Observed {
-            backend,
-            mam: &det.mam,
-        },
-    );
-    // The same one read, verbatim, into the journal (issue #297) — against
-    // this contact's id, or NULL if the contact row could not be written.
-    contact.journal_mam(Operation::VolumeWrite, Hook::VolumeWrite, &det.capture);
-    phase.done();
-    // Issue #391: the worn-cartridge notice (ADR-0012 2026-10-06 item 11) —
-    // figures, and a WARNING only on what the hardware raised. Never refuses.
-    crate::tape::wear::preflight_notice(conn, volume_id, label, &det.mam);
-
-    let result = volume_write_in_contact(
-        conn,
-        paths,
-        config,
-        label,
-        device,
-        block_size,
-        force,
-        allow_missing_escrow,
-        SliceCheck::from_prewrite_hash(prewrite_hash),
-        &post_seal,
-        StagedWrite {
-            backend,
-            volume_id,
-            volume_media_type,
-            nominal_capacity,
-            budget,
-            batch,
-            session,
-        },
-        &det,
-        contact,
-        store,
-    );
-
+    //
+    // THE CONTACT BEGINS at that read (the contact runner opens it there and
+    // journals the read), at the same one read of the medium the three
+    // refusals in `volume_write_in_contact` consult — the `st` driver
+    // refuses a second concurrent open, so there is no second reading to be
+    // had and none is taken.
+    //
     // ONE post-command sweep per write contact (issue #342; ADR-0013:
     // "every contact takes one post-command sweep"), on every outcome the
-    // contact saw — the `?`s inside `volume_write_in_contact` all return
-    // HERE, so a write refused at the File 0 check, at `bind_late`, at
+    // contact saw — the `?`s inside `volume_write_in_contact` all return to
+    // the runner, so a write refused at the File 0 check, at `bind_late`, at
     // `plan` or at `execute` is swept exactly as a completed one is, and a
     // refusal above the MAM read (no contact) sweeps nothing. The
     // `TapeStore` was dropped when that function returned, so the st close
     // is inside the swept window, as it is for `volume init`. Best-effort:
-    // nothing here can fail or refuse the write.
-    let phase = progress::phase("health-sweep", None);
-    collect_health_best_effort(
+    // nothing there can fail or refuse the write. Then the feed ratio below,
+    // and this session's phases, on every outcome the contact saw.
+    let result = contact.run(
         conn,
-        config,
-        device,
-        Some(volume_id),
-        contact.id(),
-        health::Reading::Write,
-        Operation::VolumeWrite,
-        probe,
-    );
-    phase.done();
-
-    // Issue #338: native tape consumed per byte of data this write sent,
-    // from the sweep above — read back from `log_page_journal` by contact
-    // (every consumer reads the journal, migration 023), never a second
-    // read of the drive. Two conditions to RECORD, each a reason the ratio
-    // would be a wrong number rather than a measurement:
-    //
-    // - the write completed (`Ok`, carrying its Layout): an aborted or
-    //   interrupted write sent fewer bytes than its Layout, so the Layout
-    //   is the wrong denominator. (A quarantined write sent every byte and
-    //   only failed confirm; it is NOT special-cased and gets no ratio — a
-    //   deliberate omission, see `feed_ratio`'s module doc.)
-    // - `on_tape_bytes()` is `Ok`: every entry sized, which `validate`
-    //   already required of this same Layout before a byte was written.
-    //
-    // And one condition to WARN, which does not stop the recording:
-    // `capacity_override` is a knob for drives that lie about capacity —
-    // virtual drives (mhvtl) and the microcosm harnesses, and nothing else
-    // (ADR-0010). mhvtl lists page 0x0c and reports a BOP→EOD of 500 MB
-    // beside "0 GB written", a figure with no relation to any write, so on
-    // such a drive the row is recorded (the gate exercises the whole path,
-    // and the 16x is there to read) but the warning is suppressed and the
-    // row's `details` says why (`"suppressed": "capacity_override"`).
-    //
-    // The denominator is the WHOLE Layout, block-padded — every file from
-    // the ID thunk to the seal marker, exactly the bytes the fixed-block
-    // driver sent (run 3's `wchar` over all 14 files) — not
-    // `volumes.bytes_written`, which is slices only. It WARNS on stderr
-    // (`eprintln!`, the operator-facing channel, as the line-425 convention
-    // has it) and never touches `result`: the volume is complete and
-    // sealed. The warning names the cause the drive's own evidence supports
-    // (ADR-0012 item 170): the host only when page 0x34 reports repositions,
-    // the drive or the cartridge when page 0x02's corrections jumped across
-    // the write (read from this sweep and the previous contact's in the same
-    // load, never a second read of the drive), and otherwise none.
-    if let Ok(layout_snapshot) = &result {
-        if let Ok(data_bytes) = layout_snapshot.on_tape_bytes() {
-            // Issue #391: the capacity this write actually used, so the
-            // fill ceiling can be tuned from data (ADR-0012 item 16).
-            feed_ratio::record_capacity_used(
+        AtRead {
+            config,
+            operation: Operation::VolumeWrite,
+            device,
+            backend,
+            volume_id: Some(volume_id),
+            timed: Some("volume write"),
+        },
+        || crate::tape::media_detect::detect(device, &backend.device_sg),
+        |contact, det| {
+            // Issue #391: the worn-cartridge notice (ADR-0012 2026-10-06
+            // item 11) — figures, and a WARNING only on what the hardware
+            // raised. Never refuses.
+            crate::tape::wear::preflight_notice(conn, volume_id, label, &det.mam);
+            volume_write_in_contact(
                 conn,
-                contact.id(),
-                volume_id,
+                paths,
+                config,
                 label,
-                data_bytes,
-                nominal_capacity as u64,
-                backend.fill_ceiling,
-            );
-            let suppressed = backend
-                .capacity_override
-                .as_ref()
-                .map(|_| feed_ratio::Suppression::CapacityOverride);
-            if let Some(assessment) = feed_ratio::assess_and_record(
-                conn,
-                contact.id(),
-                volume_id,
-                label,
-                data_bytes,
-                suppressed,
-            ) {
-                if assessment.warns() {
-                    eprintln!("{}", assessment.warning_text(label));
+                device,
+                block_size,
+                force,
+                allow_missing_escrow,
+                SliceCheck::from_prewrite_hash(prewrite_hash),
+                &post_seal,
+                StagedWrite {
+                    backend,
+                    volume_id,
+                    volume_media_type,
+                    nominal_capacity,
+                    budget,
+                    batch,
+                    session,
+                },
+                det,
+                contact,
+                store,
+            )
+        },
+        |_| Some(volume_id),
+        |result, contact_id| {
+            // Issue #338: native tape consumed per byte of data this write sent,
+            // from the sweep above — read back from `log_page_journal` by contact
+            // (every consumer reads the journal, migration 023), never a second
+            // read of the drive. Two conditions to RECORD, each a reason the ratio
+            // would be a wrong number rather than a measurement:
+            //
+            // - the write completed (`Ok`, carrying its Layout): an aborted or
+            //   interrupted write sent fewer bytes than its Layout, so the Layout
+            //   is the wrong denominator. (A quarantined write sent every byte and
+            //   only failed confirm; it is NOT special-cased and gets no ratio — a
+            //   deliberate omission, see `feed_ratio`'s module doc.)
+            // - `on_tape_bytes()` is `Ok`: every entry sized, which `validate`
+            //   already required of this same Layout before a byte was written.
+            //
+            // And one condition to WARN, which does not stop the recording:
+            // `capacity_override` is a knob for drives that lie about capacity —
+            // virtual drives (mhvtl) and the microcosm harnesses, and nothing else
+            // (ADR-0010). mhvtl lists page 0x0c and reports a BOP→EOD of 500 MB
+            // beside "0 GB written", a figure with no relation to any write, so on
+            // such a drive the row is recorded (the gate exercises the whole path,
+            // and the 16x is there to read) but the warning is suppressed and the
+            // row's `details` says why (`"suppressed": "capacity_override"`).
+            //
+            // The denominator is the WHOLE Layout, block-padded — every file from
+            // the ID thunk to the seal marker, exactly the bytes the fixed-block
+            // driver sent (run 3's `wchar` over all 14 files) — not
+            // `volumes.bytes_written`, which is slices only. It WARNS on stderr
+            // (`eprintln!`, the operator-facing channel, as the line-425 convention
+            // has it) and never touches `result`: the volume is complete and
+            // sealed. The warning names the cause the drive's own evidence supports
+            // (ADR-0012 item 170): the host only when page 0x34 reports repositions,
+            // the drive or the cartridge when page 0x02's corrections jumped across
+            // the write (read from this sweep and the previous contact's in the same
+            // load, never a second read of the drive), and otherwise none.
+            if let Ok(layout_snapshot) = &result {
+                if let Ok(data_bytes) = layout_snapshot.on_tape_bytes() {
+                    // Issue #391: the capacity this write actually used, so the
+                    // fill ceiling can be tuned from data (ADR-0012 item 16).
+                    feed_ratio::record_capacity_used(
+                        conn,
+                        contact_id,
+                        volume_id,
+                        label,
+                        data_bytes,
+                        nominal_capacity as u64,
+                        backend.fill_ceiling,
+                    );
+                    let suppressed = backend
+                        .capacity_override
+                        .as_ref()
+                        .map(|_| feed_ratio::Suppression::CapacityOverride);
+                    if let Some(assessment) = feed_ratio::assess_and_record(
+                        conn, contact_id, volume_id, label, data_bytes, suppressed,
+                    ) {
+                        if assessment.warns() {
+                            eprintln!("{}", assessment.warning_text(label));
+                        }
+                    }
                 }
             }
-        }
-    }
-
-    // Issue #386: this session's phases, on every outcome the contact saw.
-    phase_timings::record_drained(
-        conn,
-        "volume write",
-        phase_timings::Subject::Volume(volume_id),
+        },
     );
 
     result.map(|_| ())
@@ -3417,59 +3365,18 @@ pub(crate) fn volume_resume_contacted<'c>(
     // ~2 minute no-medium timeout. Nothing about the session is touched by
     // this refusal — reload the cartridge and resume again.
     crate::tape::media_detect::ensure_medium_loaded(device)?;
-    let phase = progress::phase("contact-open", None);
-    let det = crate::tape::media_detect::detect(device, &backend.device_sg);
-    // The health probe's two test seams, off the slot BEFORE it opens
-    // (issue #342) — see `volume_write_contacted`.
-    let injected_identity = contact.injected_drive_identity();
-    let probe = HealthProbe {
-        log_source: contact.injected_log_source(),
-        identity: injected_identity.as_ref(),
-    };
-    // THE CONTACT BEGINS HERE — resume's `det` is this contact's own reading
-    // of the tape, exactly like `volume_write`'s, and the contact records
-    // the same one.
-    let contact = contact.open(
-        conn,
-        config,
-        Operation::VolumeResume,
-        device,
-        Some(volume_id),
-        Medium::Observed {
-            backend,
-            mam: &det.mam,
-        },
-    );
-    // The same one read, verbatim, into the journal (issue #297) — against
-    // this contact's id, or NULL if the contact row could not be written.
-    contact.journal_mam(Operation::VolumeResume, Hook::VolumeResume, &det.capture);
-    phase.done();
-
-    let result = volume_resume_in_contact(
-        conn,
-        label,
-        device,
-        block_size,
-        backend,
-        &det,
-        volume_id,
-        volume_media_type.as_deref(),
-        usable_bytes,
-        session,
-        &layout_snapshot,
-        &keys,
-        slice_check,
-        &post_seal,
-        Some(config.defaults.verify_interval_days),
-        store,
-    );
-
+    // THE CONTACT BEGINS at the MAM read below — resume's `det` is this
+    // contact's own reading of the tape, exactly like `volume_write`'s, and
+    // the contact records the same one (the contact runner opens it there
+    // and journals the read).
+    //
     // ONE post-command sweep per resume contact (issue #342; ADR-0013),
     // on every outcome — the `?`s inside `volume_resume_in_contact` all
-    // return HERE, so a resume refused at corroboration, at the drive
-    // check, at `TapeStore::open` or inside `session.resume` is swept
+    // return to the runner, so a resume refused at corroboration, at the
+    // drive check, at `TapeStore::open` or inside `session.resume` is swept
     // exactly as a completed one is. Same shape as `volume write` and
-    // `volume init`; best-effort, nothing here can fail the resume.
+    // `volume init`; best-effort, nothing there can fail the resume. Then
+    // this session's phases, on every outcome the contact saw.
     //
     // `'resume'` — the honest word, and the record says it from migration 021
     // (issue #296) onward. It could not before: `001_initial.sql`'s
@@ -3479,29 +3386,45 @@ pub(crate) fn volume_resume_contacted<'c>(
     // writing `'resume'` would have silently DROPPED the health row on every
     // resume, strictly worse than the mislabel. #295 threaded the word
     // through as a parameter so this became one literal; 021 dropped the
-    // CHECK, and this is that literal flipped. "Free TEXT so a new value
+    // CHECK, and that literal was flipped. It now lives in
+    // `Operation::reading()` (tape/contact.rs), which the contact runner
+    // asks for this site's `VolumeResume` (ADR-0012 item 343). "Free TEXT so a new value
     // costs no migration" was true only AFTER the migration that made it
     // free (the #295 hazard note).
-    let phase = progress::phase("health-sweep", None);
-    collect_health_best_effort(
+    let result = contact.run(
         conn,
-        config,
-        device,
-        Some(volume_id),
-        contact.id(),
-        health::Reading::Resume,
-        Operation::VolumeResume,
-        probe,
+        AtRead {
+            config,
+            operation: Operation::VolumeResume,
+            device,
+            backend,
+            volume_id: Some(volume_id),
+            timed: Some("volume resume"),
+        },
+        || crate::tape::media_detect::detect(device, &backend.device_sg),
+        |_, det| {
+            volume_resume_in_contact(
+                conn,
+                label,
+                device,
+                block_size,
+                backend,
+                det,
+                volume_id,
+                volume_media_type.as_deref(),
+                usable_bytes,
+                session,
+                &layout_snapshot,
+                &keys,
+                slice_check,
+                &post_seal,
+                Some(config.defaults.verify_interval_days),
+                store,
+            )
+        },
+        |_| Some(volume_id),
+        |_, _| {},
     );
-    phase.done();
-
-    // Issue #386: this session's phases, on every outcome the contact saw.
-    phase_timings::record_drained(
-        conn,
-        "volume resume",
-        phase_timings::Subject::Volume(volume_id),
-    );
-
     result.map(|()| post_seal)
 }
 
@@ -3611,48 +3534,22 @@ fn volume_resume_adopt_lost_contacted<'c>(
     let backend = crate::config::resolve_lto_backend(config, Some(device))?;
     // An empty drive first, by name and at once (issue #355).
     crate::tape::media_detect::ensure_medium_loaded(device)?;
-    let phase = progress::phase("contact-open", None);
-    let det = crate::tape::media_detect::detect(device, &backend.device_sg);
-    let injected_identity = contact.injected_drive_identity();
-    let probe = HealthProbe {
-        log_source: contact.injected_log_source(),
-        identity: injected_identity.as_ref(),
-    };
-    let contact = contact.open(
-        conn,
-        config,
-        Operation::VolumeResume,
-        device,
-        Some(volume_id),
-        Medium::Observed {
-            backend,
-            mam: &det.mam,
-        },
-    );
-    contact.journal_mam(Operation::VolumeResume, Hook::VolumeResume, &det.capture);
-    phase.done();
-
-    let result = adopt_lost_in_contact(conn, label, device, block_size, &det, volume_id);
-
     // ONE post-command sweep per contact, on every outcome (issue #342).
-    let phase = progress::phase("health-sweep", None);
-    collect_health_best_effort(
+    contact.run(
         conn,
-        config,
-        device,
-        Some(volume_id),
-        contact.id(),
-        health::Reading::Resume,
-        Operation::VolumeResume,
-        probe,
-    );
-    phase.done();
-    phase_timings::record_drained(
-        conn,
-        "volume resume",
-        phase_timings::Subject::Volume(volume_id),
-    );
-    result
+        AtRead {
+            config,
+            operation: Operation::VolumeResume,
+            device,
+            backend,
+            volume_id: Some(volume_id),
+            timed: Some("volume resume"),
+        },
+        || crate::tape::media_detect::detect(device, &backend.device_sg),
+        |_, det| adopt_lost_in_contact(conn, label, device, block_size, det, volume_id),
+        |_| Some(volume_id),
+        |_, _| {},
+    )
 }
 
 /// Everything the lost-write adoption does inside its contact: corroborate
@@ -5333,335 +5230,6 @@ pub(crate) fn quarantine_on_medium_evidence(
     }))
 }
 
-/// Best-effort sg_logs health collection. Never lets a collection failure
-/// shadow the session's real outcome (matching v1: always attempted, its own
-/// errors only logged).
-///
-/// `operation` is the caller's own word for what it was doing, threaded
-/// through rather than hardcoded because several different commands land
-/// here. Issue #295 threaded it; migration 021 (issue #296) dropped the CHECK
-/// that had been forcing `volume resume` to call itself `write`, and the
-/// resume call site now passes [`health::Reading::Resume`]; `volume init`
-/// passes [`health::Reading::Init`] (issue #339).
-///
-/// `trigger` is the COMMAND, verbatim — the `cartridge_contacts.operation`
-/// vocabulary — which every `log_page_journal` row records (issue #298). A
-/// different list from `operation`'s reading kind; neither stands in for the
-/// other.
-///
-/// `contact_id` is the contact the caller's guard opened (issue #296): the
-/// reading names it, and the drive this collection identifies is attached to
-/// it — see [`record_health_and_drive`].
-///
-/// LENIENT by construction, which is what lets the read paths share it
-/// (issue #320): a device no configured backend claims — the DR machine
-/// with keys and no `drive add` — gets a warning and nothing else. No
-/// sweep, no row, and never an error, so a restore cannot fail on its
-/// health reading.
-///
-/// `probe` is the test seam (issue #320): [`HealthProbe::default`] — every
-/// production caller — asks the drive.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn collect_health_best_effort(
-    conn: &Connection,
-    config: &Config,
-    device: &str,
-    volume_id: Option<i64>,
-    contact_id: Option<i64>,
-    operation: health::Reading,
-    trigger: Operation,
-    probe: HealthProbe<'_, '_>,
-) {
-    match health_backend(config, device) {
-        Ok(bk) => collect_and_record_health(
-            conn, bk, volume_id, contact_id, None, operation, trigger, probe,
-        ),
-        Err(unattributed) => note_unattributed(operation, &unattributed),
-    }
-}
-
-/// Say that a contact's drive matched no configured `[[backends.lto]]`
-/// entry (ADR-0012 item 220): a warning only where a write needs the
-/// drive's config — a write, resume, init, erase or eject — and a debug
-/// line on the read and heir paths (`restore`, `catalog rebuild`, `volume
-/// read-slices`, `volume verify`), which run with no config by design (the
-/// DR machine with keys and no `drive add`, ADR-0005). An heir saw it twice,
-/// as a raw tracing line, on a restore that needed nothing from it.
-fn note_unattributed(reading: health::Reading, unattributed: &str) {
-    if unattributed_is_debug(reading) {
-        tracing::debug!("{unattributed}");
-    } else {
-        warn!("{unattributed}");
-    }
-}
-
-/// Whether a contact of this reading kind runs with no drive config by
-/// design: the read and heir paths ([`note_unattributed`]).
-fn unattributed_is_debug(reading: health::Reading) -> bool {
-    matches!(reading, health::Reading::Restore | health::Reading::Verify)
-}
-
-/// Where a health collection's hardware answers come from. The default —
-/// every production path — is the drive itself: `sg_logs` and one INQUIRY on
-/// the backend's sg node, and the drive's identity from sysfs / VPD 0x80.
-/// A test substitutes a fixture log source and a fixed identity, the same
-/// two seams a read path's [`ContactSite`] carries
-/// ([`ContactSite::with_log_source`], [`ContactSite::with_drive_identity`]).
-///
-/// Two lifetimes, not one (issue #339): `volume init`'s slot OWNS its
-/// injected identity, so the identity borrow is a local one, while the log
-/// source is borrowed for the whole contact. One shared lifetime would
-/// force the local to outlive the contact, which it cannot.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct HealthProbe<'l, 'i> {
-    pub log_source: Option<&'l std::cell::RefCell<dyn log_pages::LogSource + 'l>>,
-    pub identity: Option<&'i drive_identity::DriveIdentity>,
-}
-
-/// The post-command health reading of a READ-path contact (issue #320,
-/// ADR-0013's 2026-09-23 amendment): one log-page sweep, its journal rows
-/// and one `health_logs` row of kind [`health::Reading::Restore`], all
-/// naming `contact_id`, the drive attached to it by id.
-///
-/// Called by each read-path store seam exactly once, AFTER its guard has
-/// closed the contact — post-command and attached by contact id, as
-/// `volume verify` does — and on EVERY outcome: a restore that failed on a
-/// read error is precisely the contact whose read-error counters (page
-/// 0x03) this suite most needs. Because the seam that OPENS the contact is
-/// the one place this is called, a contact gets one sweep by construction:
-/// `restore file` reaches the drive through `restore unit`'s seam and so
-/// shares its one contact and its one sweep.
-///
-/// Through [`collect_health_best_effort`] and so [`health_backend`] — the
-/// same resolution `volume write`/`volume resume` use (#313's canonicalising
-/// match), which is what puts #313 under tape coverage on the read path.
-/// Lenient and best-effort throughout: nothing here can fail the command.
-///
-/// `trigger` is the site's own operation, never a constant: `compact_read`
-/// serves both `volume compact-read` and `volume compact`.
-pub(crate) fn health_after_read_contact(
-    conn: &Connection,
-    site: &ContactSite<'_>,
-    volume_id: Option<i64>,
-    contact_id: Option<i64>,
-) {
-    collect_health_best_effort(
-        conn,
-        site.config(),
-        site.device(),
-        volume_id,
-        contact_id,
-        health::Reading::Restore,
-        site.operation(),
-        HealthProbe {
-            log_source: site.injected_log_source(),
-            identity: site.injected_drive_identity(),
-        },
-    );
-}
-
-/// The configured backend a health collection on `device` reads through,
-/// or — when none claims it — the warning that says so.
-///
-/// `Err` is not a failure of the command: a contact happened and the
-/// catalog cannot attribute it to a drive (issue #313). It is returned
-/// rather than logged here so the "looked and matched nothing" case is
-/// assertable by value, distinct from "never looked" — the shape issues
-/// #282/#284/#285/#293 were all bitten by.
-fn health_backend<'a>(
-    config: &'a Config,
-    device: &str,
-) -> std::result::Result<&'a crate::config::LtoBackendConfig, String> {
-    let backend = config
-        .backends
-        .lto
-        .iter()
-        // The ONE resolver (`config::device_matches`, canonicalizing), the
-        // same one `resolve_device` and `ContactGuard::open` use — issue
-        // #187 was two lookups of one backend disagreeing on a spelling.
-        .find(|b| crate::config::device_matches(&b.device_tape, device))
-        .ok_or_else(|| {
-            format!(
-                "device {device} matched no configured [[backends.lto]] entry; drive health \
-                 (sg_logs) was not collected and this contact is not attributed to a drive"
-            )
-        })?;
-    // Issue #431: this lookup reaches the backend without `resolve_device`'s
-    // sg check, and an undeclared, underivable `device_sg` is empty — never
-    // sweep log pages through it.
-    if backend.device_sg.is_empty() {
-        return Err(format!(
-            "{} Drive health (sg_logs) was not collected and this contact is not attributed \
-             to a drive.",
-            crate::tape::drive_identity::unresolved_sg_problem(backend)
-        ));
-    }
-    Ok(backend)
-}
-
-/// The hardware half of a health reading: ONE log-page sweep
-/// ([`log_pages::sweep`] — page 0x00, then every page it lists), one
-/// standard INQUIRY for the `raw_log` identity header, and the drive's
-/// identity from the backend the caller ALREADY resolved (no second lookup
-/// to disagree with the first, #187); then [`record_sweep_and_health`] does
-/// every database write.
-///
-/// Each log page is read at most once here (ADR-0013's read-to-clear
-/// hazard, issue #298): the sweep is the ONLY log-page reader, the counters
-/// are parsed from its offline decode, and the identity comes from sysfs /
-/// VPD 0x80 and an INQUIRY — never from a second `sg_logs` run.
-#[allow(clippy::too_many_arguments)]
-fn collect_and_record_health(
-    conn: &Connection,
-    bk: &crate::config::LtoBackendConfig,
-    volume_id: Option<i64>,
-    contact_id: Option<i64>,
-    session_id: Option<i64>,
-    reading: health::Reading,
-    trigger: Operation,
-    probe: HealthProbe<'_, '_>,
-) {
-    // An injected source stands in for the drive entirely: no `sg_logs`,
-    // and no INQUIRY either (the header is an addition to the record, never
-    // a precondition for it).
-    let (sweep, header) = match probe.log_source {
-        Some(source) => (log_pages::sweep(&mut *source.borrow_mut()), None),
-        None => (
-            log_pages::sweep(&mut log_pages::SgLogs::new(&bk.device_sg)),
-            log_pages::inquiry_header(&bk.device_sg),
-        ),
-    };
-    let identity = match probe.identity {
-        Some(identity) => identity.clone(),
-        None => drive_identity::read_identity(bk),
-    };
-    record_sweep_and_health(
-        conn,
-        HealthSite {
-            volume_id,
-            contact_id,
-            session_id,
-            reading,
-            trigger,
-            device_tape: &bk.device_tape,
-        },
-        &sweep,
-        header.as_deref(),
-        identity,
-    );
-}
-
-/// Where a health reading was taken — the facts about the CALLER a sweep's
-/// rows and its `health_logs` row are attributed with.
-pub(crate) struct HealthSite<'a> {
-    pub volume_id: Option<i64>,
-    pub contact_id: Option<i64>,
-    pub session_id: Option<i64>,
-    pub reading: health::Reading,
-    pub trigger: Operation,
-    pub device_tape: &'a str,
-}
-
-/// Every database write one health collection makes, with no hardware in
-/// it (issue #298): journal EVERY page the sweep read, verbatim, against the
-/// contact (`log_page_journal`); then the `health_logs` row and the drive via
-/// [`record_health_and_drive`], from the sweep's decoded health pages and the
-/// INQUIRY identity header. Returns the `drives.id` attached, if any.
-///
-/// When the sweep read no health page there is no reading to record — the
-/// journal rows are still written, and the drive still attaches.
-pub(crate) fn record_sweep_and_health(
-    conn: &Connection,
-    site: HealthSite<'_>,
-    sweep: &log_pages::Sweep,
-    header: Option<&str>,
-    identity: drive_identity::DriveIdentity,
-) -> Option<i64> {
-    log_pages::record_sweep(
-        conn,
-        site.contact_id,
-        site.trigger.as_str(),
-        Some(site.device_tape),
-        sweep,
-    );
-    let collected = sweep.health(header);
-    record_health_and_drive(
-        conn,
-        site.volume_id,
-        site.contact_id,
-        site.session_id,
-        site.reading,
-        collected.as_ref().map(|(c, raw)| (c, raw.as_str())),
-        identity,
-        site.device_tape,
-    )
-}
-
-/// The `health_logs` and drive writes of a health reading, with no hardware
-/// in it — split from [`collect_and_record_health`] so the attribution issue
-/// #296 exists for is testable by value; [`record_sweep_and_health`] is its
-/// production caller.
-///
-/// 1. The `health_logs` row, naming its contact (ADR-0013 §2) and, on the
-///    verify path, its `verification_sessions` row (§3). Skipped only when
-///    the sweep read no health page: there is no reading to record.
-/// 2. The drive (ADR-0013 §1, issue #295) — AFTER the health row,
-///    deliberately: identity capture is an addition to the record, never a
-///    precondition for it. The identity header at the top of `raw_log` (an
-///    INQUIRY rendered as sg_logs printed it, issue #298) fills any field
-///    sysfs did not yield. A drive with no serial records NO row — unknown
-///    by absence, never a guess.
-/// 3. The contact's `drive_id`, by id rather than through a guard, because
-///    on the verify path the guard has already closed
-///    ([`contact::record_drive_for`]). Attempted on the sg_logs-failed path
-///    too: a drive whose counters could not be read is still the drive that
-///    was contacted. Since issue #314 the contact already names its drive
-///    from the moment it opened; this second attachment writes the same id
-///    (same serial, same `drives` row) and never writes NULL, so a reading
-///    that could not identify the drive leaves the open's attribution.
-///
-/// Returns the `drives.id` attached, if any. Best-effort throughout: every
-/// failure is a warning, never an error.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn record_health_and_drive(
-    conn: &Connection,
-    volume_id: Option<i64>,
-    contact_id: Option<i64>,
-    session_id: Option<i64>,
-    reading: health::Reading,
-    collected: Option<(&health::HealthCounters, &str)>,
-    mut identity: drive_identity::DriveIdentity,
-    device_for_log: &str,
-) -> Option<i64> {
-    if let Some((counters, raw)) = collected {
-        if let Err(e) = health::record(
-            conn, volume_id, contact_id, session_id, reading, counters, raw,
-        ) {
-            warn!(err = %e, "health_logs insert failed");
-        }
-        identity.backfill_from_sg_logs_header(raw);
-    }
-    match drive_identity::upsert(conn, &identity) {
-        Ok(Some(drive_id)) => {
-            if let Some(cid) = contact_id {
-                contact::record_drive_for(conn, cid, drive_id);
-            }
-            Some(drive_id)
-        }
-        Ok(None) => {
-            warn!(
-                device = %device_for_log,
-                "drive identity unavailable (no serial) at health collection; no drive attached by this reading"
-            );
-            None
-        }
-        Err(e) => {
-            warn!(err = %e, "drives upsert failed");
-            None
-        }
-    }
-}
-
 /// Record what follows a copy that is sealed, confirmed and committed: the
 /// volume's write-summary figures ([`record_write_bookkeeping`]) and its
 /// `write_completed` event. Never fails the write (ADR-0012 2026-10-07 item
@@ -7247,21 +6815,19 @@ pub(crate) fn verify_loaded_with_store(
     tier: Tier,
     site: ContactSite<'_>,
 ) -> Result<(loaded::LoadedVolume, VerifyReport)> {
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, None);
-    phase.done();
+    let open = site.open_contact(conn, None, Phases::BOTH);
     let (found, mut peeked) = match loaded::identify(conn, store) {
         Ok(identified) => identified,
-        Err(e) => return refuse_verify_contact(conn, guard, &site, None, tier, e),
+        Err(e) => return refuse_verify_contact(conn, open, &site, None, tier, e),
     };
-    guard.record_volume(found.volume_id);
+    open.record_volume(found.volume_id);
     let volume = Some((found.volume_id, found.label.as_str()));
     loaded::announce("verifying", &found);
     // Issue #376: the verify is a session on this volume, as with a label.
     let _volume_lock =
         match crate::staging::lock::acquire_volume(conn, found.volume_id, &found.label) {
             Ok(lock) => lock,
-            Err(e) => return refuse_verify_contact(conn, guard, &site, volume, tier, e),
+            Err(e) => return refuse_verify_contact(conn, open, &site, volume, tier, e),
         };
     let mut r = verify_contacted(
         conn,
@@ -7272,7 +6838,7 @@ pub(crate) fn verify_loaded_with_store(
         tier,
         &site,
     );
-    close_verify_contact(conn, guard, &site, volume, tier, &mut r);
+    close_verify_contact(conn, open, &site, volume, tier, &mut r);
     Ok((found, r?))
 }
 
@@ -7281,14 +6847,14 @@ pub(crate) fn verify_loaded_with_store(
 /// any other.
 fn refuse_verify_contact<T>(
     conn: &Connection,
-    guard: contact::ContactGuard<'_>,
+    open: OpenContact<'_>,
     site: &ContactSite<'_>,
     volume: Option<(i64, &str)>,
     tier: Tier,
     e: TapectlError,
 ) -> Result<T> {
     let mut r = Err(e);
-    close_verify_contact(conn, guard, site, volume, tier, &mut r);
+    close_verify_contact(conn, open, site, volume, tier, &mut r);
     match r {
         Err(e) => Err(e),
         Ok(_) => unreachable!("closing a refusal leaves it a refusal"),
@@ -7311,8 +6877,8 @@ fn refuse_verify_contact<T>(
 /// front index that would not read, a store error — closed its contact
 /// `failed` and took no sweep and no `health_logs` row, on precisely the
 /// contact whose read-error counters the record most wants. In here it runs
-/// after the guard has closed, on every outcome, the same shape as
-/// [`health_after_read_contact`]; and it can be driven with a `MemStore`
+/// after the guard has closed, on every outcome, the same shape as every
+/// read path's ([`OpenContact::end`]); and it can be driven with a `MemStore`
 /// and a fixture drive through the site's two probe seams, which the old
 /// placement ("needs the drive's sg node, which a `MemStore` does not
 /// have") predated.
@@ -7325,11 +6891,9 @@ pub fn volume_verify_with_store(
     tier: Tier,
     site: ContactSite<'_>,
 ) -> Result<VerifyReport> {
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, Some(volume_id));
-    phase.done();
+    let open = site.open_contact(conn, Some(volume_id), Phases::BOTH);
     let mut r = verify_contacted(conn, store, label, volume_id, block_size, tier, &site);
-    close_verify_contact(conn, guard, &site, Some((volume_id, label)), tier, &mut r);
+    close_verify_contact(conn, open, &site, Some((volume_id, label)), tier, &mut r);
     r
 }
 
@@ -7349,42 +6913,18 @@ pub fn volume_verify_with_store(
 /// `restore raw-volume`, which names none, records none).
 fn close_verify_contact(
     conn: &Connection,
-    guard: contact::ContactGuard<'_>,
+    open: OpenContact<'_>,
     site: &ContactSite<'_>,
     volume: Option<(i64, &str)>,
     tier: Tier,
     r: &mut Result<VerifyReport>,
 ) {
-    let contact_id = guard.id();
-    // NOT `finish_result` (issue #296). A verify that found mismatches
-    // returns `Ok(report)` with `report.failed > 0` — the non-zero exit is
-    // `verify_exit_code`'s job, one layer up — and `finish_result` would
-    // read that `Ok` as OUTCOME_OK. Migration 020 says this table exists for
-    // "the 2031 operator holding a tape with two uncorrected read errors";
-    // a contact that found errors and recorded `ok` is precisely the
-    // confident wrong answer that migration's own prose objects to.
-    match &*r {
-        Ok(report) if report.failed > 0 => guard.finish(
-            contact::OUTCOME_FAILED,
-            Some(&format!(
-                "{} of {} files mismatched",
-                report.failed, report.checked
-            )),
-        ),
-        Ok(_) => guard.finish(contact::OUTCOME_OK, None),
-        Err(e) => guard.finish(contact::OUTCOME_FAILED, Some(&e.to_string())),
-    }
-    // Carried out on the report (issue #296): the guard is gone after this,
-    // and the operator reads it back from `volume verify --json`.
-    if let Ok(report) = r.as_mut() {
-        report.contact_id = contact_id;
-    }
-
     // ONE post-command sweep per verify contact (ADR-0013: "every contact
     // takes one post-command sweep"), on EVERY outcome — `r` is a value
     // here, not a `?`, so a failed verify is swept exactly as a clean one.
-    // Post-command and attached by contact id, the guard having closed
-    // above. Best-effort throughout: nothing here can fail the verify.
+    // Post-command and attached by contact id: `OpenContact::end` closes the
+    // contact first (worded by `VerifyFollow::ending`), then sweeps.
+    // Best-effort throughout: nothing here can fail the verify.
     //
     // Issue #187: the ONE canonicalising resolver (`health_backend`), the
     // same one `volume write`/`volume resume` use, so a by-id `--device`
@@ -7394,78 +6934,122 @@ fn close_verify_contact(
     // `session_id` (issue #295) names the `verification_sessions` row a
     // completed verify made; a failed one names none (one stopped during
     // its readback leaves its row `aborted`, issue #410).
-    let phase = progress::phase("health-sweep", None);
-    match health_backend(site.config(), site.device()) {
-        Ok(bk) => collect_and_record_health(
+    open.end(
+        conn,
+        site,
+        r,
+        &mut VerifyFollow {
             conn,
-            bk,
-            volume.map(|(id, _)| id),
-            contact_id,
-            r.as_ref().ok().and_then(|report| report.session_id),
-            health::Reading::Verify,
-            Operation::VolumeVerify,
-            HealthProbe {
-                log_source: site.injected_log_source(),
-                identity: site.injected_drive_identity(),
+            device: site.device(),
+            volume,
+            tier,
+        },
+        // Issue #386: this verify's phases, on every outcome — against its
+        // volume, or (no volume to record them against) in the session log.
+        Timings::VolumeOrDrain("volume verify"),
+    );
+}
+
+/// A verify contact's part besides its work ([`close_verify_contact`]).
+struct VerifyFollow<'v> {
+    conn: &'v Connection,
+    device: &'v str,
+    volume: Option<(i64, &'v str)>,
+    tier: Tier,
+}
+
+impl crate::tape::contact_runner::Follow<VerifyReport> for VerifyFollow<'_> {
+    fn ending(&self, r: &Result<VerifyReport>) -> Ending {
+        // NOT `finish_result` (issue #296). A verify that found mismatches
+        // returns `Ok(report)` with `report.failed > 0` — the non-zero exit is
+        // `verify_exit_code`'s job, one layer up — and `finish_result` would
+        // read that `Ok` as OUTCOME_OK. Migration 020 says this table exists for
+        // "the 2031 operator holding a tape with two uncorrected read errors";
+        // a contact that found errors and recorded `ok` is precisely the
+        // confident wrong answer that migration's own prose objects to.
+        match r {
+            Ok(report) if report.failed > 0 => Ending {
+                outcome: contact::OUTCOME_FAILED,
+                detail: Some(format!(
+                    "{} of {} files mismatched",
+                    report.failed, report.checked
+                )),
             },
-        ),
-        Err(unattributed) => {
-            // ADR-0012 item 220: a read path; the note below says it once.
-            note_unattributed(health::Reading::Verify, &unattributed);
+            _ => Ending::of(r),
+        }
+    }
+
+    /// The volume the contact resolved, and the `verification_sessions` row
+    /// a completed verify made (issue #295); a failed one names none (one
+    /// stopped during its readback leaves its row `aborted`, issue #410).
+    fn names(
+        &self,
+        r: &Result<VerifyReport>,
+        _contact_volume: Option<i64>,
+    ) -> (Option<i64>, Option<i64>) {
+        (
+            self.volume.map(|(id, _)| id),
+            r.as_ref().ok().and_then(|report| report.session_id),
+        )
+    }
+
+    /// Carried out on the report (issue #296): the guard is gone after the
+    /// close, and the operator reads it back from `volume verify --json`.
+    fn after_close(&mut self, contact_id: Option<i64>, r: &mut Result<VerifyReport>) {
+        if let Ok(report) = r.as_mut() {
+            report.contact_id = contact_id;
+        }
+    }
+
+    fn after_sweep(&mut self, contact_id: Option<i64>, swept: Swept, r: &mut Result<VerifyReport>) {
+        // Issue #187: when no backend claims the device, SAY so on the
+        // report rather than silently recording nothing (the DR machine with
+        // keys and no `drive add`, ADR-0005: the verify itself is
+        // unaffected). ADR-0012 item 220: a read path; the sweep's note said
+        // it once.
+        if swept == Swept::Unattributed {
             if let Ok(report) = r.as_mut() {
                 report.drive_health_note = Some(format!(
                     "no [[backends.lto]] entry configured for device {}; drive health \
                      (sg_logs) was not collected. The verification above is unaffected.",
-                    site.device()
+                    self.device
                 ));
             }
         }
-    }
-    phase.done();
-    // Issue #421 (ADR-0012 2026-10-06 item 12): the read errors the drive
-    // corrected during this verify, per GiB read, from the page 0x03 the
-    // sweep above just journalled — recorded for a FULL verify that made a
-    // session, so `audit` and `report health` can trend them per cartridge.
-    // Issue #495: per GiB of the bytes this verify's readback read
-    // (`VerifyReport::verify_bytes`), never page 0x03's own parameter 5,
-    // which counts data sets on the HP drive.
-    // Not for `--quick` (Tier::Navigable): it reads File 0, the front index
-    // and the seal, a few MB, and a rate over that sample is 0 or huge —
-    // either one beside full readbacks flags a healthy cartridge or hides a
-    // real rise. #421's figure is "the delta over the readback", and a
-    // quick verify has none.
-    if tier == Tier::Integrity {
-        if let (
-            Ok(
-                report @ VerifyReport {
-                    session_id: Some(session_id),
-                    ..
-                },
-            ),
-            Some((volume_id, label)),
-        ) = (&*r, volume)
-        {
-            crate::tape::read_errors::record_for_verify(
-                conn,
-                contact_id,
-                *session_id,
-                volume_id,
-                label,
-                tier,
-                report.verify_bytes,
-            );
-        }
-    }
-    // Issue #386: this verify's phases, on every outcome.
-    match volume {
-        Some((volume_id, _)) => phase_timings::record_drained(
-            conn,
-            "volume verify",
-            phase_timings::Subject::Volume(volume_id),
-        ),
-        // No volume to record them against: they are in the session log.
-        None => {
-            let _ = progress::drain();
+        let conn = self.conn;
+        // Issue #421 (ADR-0012 2026-10-06 item 12): the read errors the drive
+        // corrected during this verify, per GiB read, from the page 0x03 the
+        // sweep above just journalled — recorded for a FULL verify that made a
+        // session, so `audit` and `report health` can trend them per cartridge.
+        // Issue #495: per GiB of the bytes this verify's readback read
+        // (`VerifyReport::verify_bytes`), never page 0x03's own parameter 5,
+        // which counts data sets on the HP drive.
+        // Not for `--quick` (Tier::Navigable): it reads File 0, the front index
+        // and the seal, a few MB, and a rate over that sample is 0 or huge —
+        // either one beside full readbacks flags a healthy cartridge or hides a
+        // real rise. #421's figure is "the delta over the readback", and a
+        // quick verify has none.
+        if self.tier == Tier::Integrity {
+            if let (
+                Ok(
+                    report @ VerifyReport {
+                        session_id: Some(session_id),
+                        ..
+                    },
+                ),
+                Some((volume_id, label)),
+            ) = (&*r, self.volume)
+            {
+                crate::tape::read_errors::record_for_verify(
+                    conn,
+                    contact_id,
+                    *session_id,
+                    volume_id,
+                    label,
+                    self.tier,
+                    report.verify_bytes,
+                );
+            }
         }
     }
 }
@@ -7888,25 +7472,39 @@ pub fn volume_identify_corroborated(
     // tape claims to be is discovered BELOW, from File 0 — a claim, not the
     // command's subject, and recording it in the contact's `volume_id`
     // would turn the tape's own assertion into the catalog's.
-    let guard = site.open(conn, None);
-    let contact_id = guard.id();
-    let r = identify_contacted(conn, store, site.medium_serial());
-    // A contradiction is what the CLI turns into a non-zero exit, so it is
-    // how this contact ENDED even though the function returns `Ok` — the
-    // same split `volume_verify_with_store` makes for a failed verify.
-    match &r {
-        Ok(Identified {
-            contradiction: Some(why),
-            ..
-        }) => guard.finish(contact::OUTCOME_FAILED, Some(why)),
-        Ok(_) => guard.finish(contact::OUTCOME_OK, None),
-        Err(e) => guard.finish(contact::OUTCOME_FAILED, Some(&e.to_string())),
-    }
+    //
     // Identify reads tape data (File 0), so it is a read-path contact and
     // takes the post-command reading (issue #320) — naming no volume, as
     // its contact names none.
-    health_after_read_contact(conn, &site, None, contact_id);
-    r
+    site.run(
+        conn,
+        None,
+        Phases::NONE,
+        Timings::None,
+        |_| identify_contacted(conn, store, site.medium_serial()),
+        &mut IdentifyFollow,
+    )
+}
+
+/// How an identify contact closes: a contradiction is what the CLI turns
+/// into a non-zero exit, so it is how this contact ENDED even though the
+/// function returns `Ok` — the same split `volume_verify_with_store` makes
+/// for a failed verify.
+struct IdentifyFollow;
+
+impl crate::tape::contact_runner::Follow<Identified> for IdentifyFollow {
+    fn ending(&self, r: &Result<Identified>) -> Ending {
+        match r {
+            Ok(Identified {
+                contradiction: Some(why),
+                ..
+            }) => Ending {
+                outcome: contact::OUTCOME_FAILED,
+                detail: Some(why.clone()),
+            },
+            _ => Ending::of(r),
+        }
+    }
 }
 
 /// [`volume_identify_corroborated`] minus the contact bookkeeping.
@@ -8317,32 +7915,26 @@ pub fn read_slices(
     // and read the MAM, so a tape was in a drive whether or not the label
     // resolves — which is exactly why `volume_id` is nullable.
     let from_vol_id: Option<i64> = queries::volume_id(conn, from_label)?;
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, from_vol_id);
-    phase.done();
-    let contact_id = guard.id();
-    let r = guard.finish_result(read_slices_contacted(
+    // The post-command health reading (issue #320), on every outcome, and
+    // (issue #386) this read's phases, recorded when the volume resolved.
+    site.run(
         conn,
-        config,
-        from_label,
-        unit_name,
-        version,
-        store,
-        site.medium_serial(),
-    ));
-    // The post-command health reading (issue #320), on every outcome.
-    let phase = progress::phase("health-sweep", None);
-    health_after_read_contact(conn, &site, from_vol_id, contact_id);
-    phase.done();
-    // Issue #386: this read's phases, on every outcome.
-    if let Some(id) = from_vol_id {
-        phase_timings::record_drained(
-            conn,
-            "volume read-slices",
-            phase_timings::Subject::Volume(id),
-        );
-    }
-    r
+        from_vol_id,
+        Phases::BOTH,
+        Timings::Volume("volume read-slices"),
+        |_| {
+            read_slices_contacted(
+                conn,
+                config,
+                from_label,
+                unit_name,
+                version,
+                store,
+                site.medium_serial(),
+            )
+        },
+        &mut Plain,
+    )
 }
 
 /// The source volume of a recovery read, corroborated at contact before a
@@ -8730,32 +8322,19 @@ pub fn compact_read(
     // physically what happens, because the read-only store must close before
     // the same device can be opened for writing.
     let volume_id: Option<i64> = queries::volume_id(conn, label)?;
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, volume_id);
-    phase.done();
-    let contact_id = guard.id();
-    let r = guard.finish_result(compact_read_contacted(
-        conn,
-        config,
-        label,
-        store,
-        site.medium_serial(),
-    ));
     // The post-command health reading (issue #320), on every outcome — for
     // `volume compact` this is step 1's contact; step 2's write contact
-    // takes its own through `volume_write`.
-    let phase = progress::phase("health-sweep", None);
-    health_after_read_contact(conn, &site, volume_id, contact_id);
-    phase.done();
-    // Issue #386: this read's phases, on every outcome.
-    if let Some(id) = volume_id {
-        phase_timings::record_drained(
-            conn,
-            "volume compact-read",
-            phase_timings::Subject::Volume(id),
-        );
-    }
-    r
+    // takes its own through `volume_write`. Issue #386: this read's phases,
+    // on every outcome, recorded when the volume resolved — as "volume
+    // compact-read" whichever command this contact is.
+    site.run(
+        conn,
+        volume_id,
+        Phases::BOTH,
+        Timings::Volume("volume compact-read"),
+        |_| compact_read_contacted(conn, config, label, store, site.medium_serial()),
+        &mut Plain,
+    )
 }
 
 /// [`compact_read`] minus the contact bookkeeping.
@@ -10361,7 +9940,9 @@ pub fn generate_tables(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::phase_timings;
     use crate::store::{Evidence, Mismatch, MismatchKind};
+    use crate::tape::drive_identity;
     use crate::tape::mam::MamInfo;
     use crate::tape::mam_journal::MamReads;
     use sha2::{Digest, Sha256};
@@ -13087,24 +12668,6 @@ mod tests {
         assert_eq!(report.contact_id, Some(verify_contact));
     }
 
-    /// A contact on `conn` for the health-recorder tests below, plus a volume
-    /// to hang the reading on.
-    fn contact_and_volume(conn: &Connection, label: &str) -> (i64, i64) {
-        conn.execute(
-            "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
-             VALUES (?1, 'lto', 'lto0', 'LTO-6', 2500000000000, 'active')",
-            params![label],
-        )
-        .unwrap();
-        let vid = conn.last_insert_rowid();
-        let guard = site(Operation::VolumeWrite).open(conn, Some(vid));
-        let cid = guard
-            .id()
-            .expect("positive control: the contact row exists");
-        guard.finish(contact::OUTCOME_OK, None);
-        (vid, cid)
-    }
-
     fn identity_with_serial(serial: Option<&str>) -> drive_identity::DriveIdentity {
         drive_identity::DriveIdentity {
             serial: serial.map(str::to_string),
@@ -13112,571 +12675,6 @@ mod tests {
             model: Some("Ultrium 6-SCSI".to_string()),
             firmware_rev: Some("35GD".to_string()),
         }
-    }
-
-    fn drive_of_contact(conn: &Connection, contact_id: i64) -> Option<i64> {
-        conn.query_row(
-            "SELECT drive_id FROM cartridge_contacts WHERE id = ?1",
-            params![contact_id],
-            |r| r.get(0),
-        )
-        .unwrap()
-    }
-
-    /// THE attribution issue #296 exists for, by value: a health reading
-    /// names the contact it was taken in, and that contact names the drive
-    /// the reading identified. Before this, `record_drive` had no production
-    /// caller and `cartridge_contacts.drive_id` was NULL on every real row
-    /// (20 of 20 in the pass-1 mhvtl gate).
-    ///
-    /// Two contacts and two drives, with the reading attributed to the
-    /// SECOND of each — so "some contact got some drive" cannot pass for
-    /// "this contact got this drive". `collect_health_best_effort` only
-    /// WARNS on a failed insert, so the rows are asserted to EXIST, not
-    /// inferred from the absence of an error.
-    /// Issue #314: a contact now names its drive when it OPENS; the health
-    /// path then attaches a drive again, by id. That second write must be
-    /// harmless: the same serial upserts to the same `drives` row, so the
-    /// contact's `drive_id` is unchanged and no second drive appears. And a
-    /// health reading that could NOT identify the drive must not erase the
-    /// attribution the open made — `record_health_and_drive` only ever
-    /// writes an id, never NULL.
-    #[test]
-    fn the_health_paths_second_drive_attachment_agrees_with_the_one_at_open() {
-        let conn = crate::db::open_memory().unwrap();
-        conn.execute(
-            "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
-             VALUES ('HR-OPEN', 'lto', 'lto0', 'LTO-6', 2500000000000, 'active')",
-            [],
-        )
-        .unwrap();
-        let vid = conn.last_insert_rowid();
-        let mam = MamInfo::default();
-        let at_open = identity_with_serial(Some("HUJ808A5L4"));
-        let guard = site_observed(Operation::VolumeWrite, &mam)
-            .with_drive_identity(&at_open)
-            .open(&conn, Some(vid));
-        let cid = guard.id().expect("a live contact");
-        guard.finish(contact::OUTCOME_OK, None);
-        let opened_with = drive_of_contact(&conn, cid).expect("attributed at open");
-
-        let counters = health::HealthCounters::default();
-        let again = record_health_and_drive(
-            &conn,
-            Some(vid),
-            Some(cid),
-            None,
-            health::Reading::Write,
-            Some((&counters, "raw")),
-            identity_with_serial(Some("HUJ808A5L4")),
-            "/dev/nst-test",
-        );
-        assert_eq!(again, Some(opened_with), "same serial, same drives row");
-        assert_eq!(drive_of_contact(&conn, cid), Some(opened_with));
-
-        let unidentified = record_health_and_drive(
-            &conn,
-            Some(vid),
-            Some(cid),
-            None,
-            health::Reading::Write,
-            Some((&counters, "raw")),
-            identity_with_serial(None),
-            "/dev/nst-test",
-        );
-        assert_eq!(unidentified, None);
-        assert_eq!(
-            drive_of_contact(&conn, cid),
-            Some(opened_with),
-            "a later reading that could not identify the drive leaves the open's attribution"
-        );
-        let drives: i64 = conn
-            .query_row("SELECT COUNT(*) FROM drives", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(drives, 1);
-    }
-
-    #[test]
-    fn a_health_reading_names_its_contact_and_the_contact_names_its_drive() {
-        let conn = crate::db::open_memory().unwrap();
-        let (_, other_cid) = contact_and_volume(&conn, "HR-OTHER");
-        let other_drive =
-            drive_identity::upsert(&conn, &identity_with_serial(Some("OTHER_SERIAL")))
-                .unwrap()
-                .unwrap();
-        let (vid, cid) = contact_and_volume(&conn, "HR-THIS");
-        assert_ne!(cid, other_cid, "positive control: two distinct contacts");
-
-        let counters = health::HealthCounters {
-            total_uncorrected: Some(2),
-            tape_alerts: Some(0),
-            ..Default::default()
-        };
-        let drive_id = record_health_and_drive(
-            &conn,
-            Some(vid),
-            Some(cid),
-            None,
-            health::Reading::Write,
-            Some((&counters, "=== page 0x02 ===\nraw")),
-            identity_with_serial(Some("HUJ808A5L4")),
-            "/dev/nst-test",
-        )
-        .expect("an identity with a serial must produce a drive");
-
-        let expected_drive: i64 = conn
-            .query_row(
-                "SELECT id FROM drives WHERE serial = 'HUJ808A5L4'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_ne!(
-            expected_drive, other_drive,
-            "positive control: two distinct drives"
-        );
-        assert_eq!(drive_id, expected_drive);
-        assert_eq!(
-            drive_of_contact(&conn, cid),
-            Some(expected_drive),
-            "the contact must name the drive this reading identified"
-        );
-        assert_eq!(
-            drive_of_contact(&conn, other_cid),
-            None,
-            "an unrelated contact must not be touched"
-        );
-
-        /// `(volume_id, contact_id, operation, total_uncorrected)`.
-        type HealthRow = (Option<i64>, Option<i64>, String, Option<i64>);
-        let rows: Vec<HealthRow> = conn
-            .prepare("SELECT volume_id, contact_id, operation, total_uncorrected FROM health_logs")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            rows,
-            vec![(Some(vid), Some(cid), "write".to_string(), Some(2))],
-            "exactly one health row, naming THIS contact"
-        );
-    }
-
-    /// `sg_logs` failed: there is no reading, so no health row — but the
-    /// drive was still the one contacted, and its identity is read by a
-    /// different route, so the contact still gets its drive.
-    #[test]
-    fn a_failed_collection_still_attaches_the_drive_to_the_contact() {
-        let conn = crate::db::open_memory().unwrap();
-        let (vid, cid) = contact_and_volume(&conn, "HR-NOLOG");
-        let drive_id = record_health_and_drive(
-            &conn,
-            Some(vid),
-            Some(cid),
-            None,
-            health::Reading::Verify,
-            None,
-            identity_with_serial(Some("XYZZY_A1")),
-            "/dev/nst-test",
-        )
-        .expect("the identity has a serial");
-        assert_eq!(drive_of_contact(&conn, cid), Some(drive_id));
-        let health_rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM health_logs", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(
-            health_rows, 0,
-            "no sg_logs output means no reading to record"
-        );
-    }
-
-    /// A drive that publishes no serial gets no `drives` row (migration
-    /// 019's rule) and the contact's `drive_id` stays NULL — unknown by
-    /// absence, never guessed. The reading is still recorded and still
-    /// names its contact: identity is an addition to the record, never a
-    /// precondition for it.
-    #[test]
-    fn a_drive_with_no_serial_leaves_the_contact_without_a_drive() {
-        let conn = crate::db::open_memory().unwrap();
-        let (vid, cid) = contact_and_volume(&conn, "HR-NOSERIAL");
-        let drive = record_health_and_drive(
-            &conn,
-            Some(vid),
-            Some(cid),
-            None,
-            health::Reading::Write,
-            Some((&health::HealthCounters::default(), "raw")),
-            identity_with_serial(None),
-            "/dev/nst-test",
-        );
-        assert_eq!(drive, None);
-        assert_eq!(drive_of_contact(&conn, cid), None);
-        let drives: i64 = conn
-            .query_row("SELECT COUNT(*) FROM drives", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(drives, 0);
-        let named: Option<i64> = conn
-            .query_row("SELECT contact_id FROM health_logs", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(named, Some(cid));
-    }
-
-    /// Issue #298, end to end with no hardware: the fixture drive's sweep
-    /// through [`record_sweep_and_health`] — the production writer — leaves
-    /// one `log_page_journal` row per page, ALL naming this contact and the
-    /// command; ONE health row naming the contact, whose `raw_log` still
-    /// carries the INQUIRY identity header; and the drive attached. Rows
-    /// asserted to EXIST, by value — every write here only warns on failure.
-    #[test]
-    fn a_health_sweep_journals_every_page_against_its_contact() {
-        use crate::tape::log_pages::{self, tests::FixtureSource, tests::LISTED};
-        let conn = crate::db::open_memory().unwrap();
-        let (_, other_cid) = contact_and_volume(&conn, "HS-OTHER");
-        let (vid, cid) = contact_and_volume(&conn, "HS-THIS");
-        assert_ne!(cid, other_cid, "positive control: two distinct contacts");
-        let header = "    IBM       ULT3580-TD8       2160";
-
-        let drive = record_sweep_and_health(
-            &conn,
-            HealthSite {
-                volume_id: Some(vid),
-                contact_id: Some(cid),
-                session_id: None,
-                reading: health::Reading::Write,
-                trigger: Operation::VolumeWrite,
-                device_tape: "/dev/nst-fixture",
-            },
-            &log_pages::sweep(&mut FixtureSource::default()),
-            Some(header),
-            identity_with_serial(Some("XYZZY_A1")),
-        )
-        .expect("the identity has a serial");
-
-        let journal: Vec<(u8, Option<i64>, String, i64)> = conn
-            .prepare("SELECT page_code, contact_id, trigger, ok FROM log_page_journal ORDER BY id")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            journal,
-            LISTED
-                .iter()
-                .map(|p| (*p, Some(cid), "volume write".to_string(), 1))
-                .collect::<Vec<_>>(),
-            "every listed page, once, against THIS contact, trigger = the command"
-        );
-
-        let (contact, operation, raw_log): (Option<i64>, String, String) = conn
-            .query_row(
-                "SELECT contact_id, operation, raw_log FROM health_logs",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(contact, Some(cid));
-        assert_eq!(operation, "write", "health_logs keeps the READING kind");
-        assert!(raw_log.starts_with(&format!("{header}\n=== page 0x02 ===\n")));
-        let id = drive_identity::parse_sg_logs_identity_header(&raw_log)
-            .expect("the #295 header route still resolves from raw_log");
-        assert_eq!(id.model.as_deref(), Some("ULT3580-TD8"));
-        assert_eq!(drive_of_contact(&conn, cid), Some(drive));
-        assert_eq!(drive_of_contact(&conn, other_cid), None);
-    }
-
-    /// A listed page that fails does not fail the reading: the journal has
-    /// its `ok = 0` row, the health row is still written, the drive still
-    /// attaches. Positive control: the same page from a working source is
-    /// `ok = 1` in the first sweep.
-    #[test]
-    fn a_failed_listed_page_leaves_an_ok_zero_row_and_the_reading_stands() {
-        use crate::tape::log_pages::{self, tests::FixtureSource};
-        let conn = crate::db::open_memory().unwrap();
-        let (vid, cid) = contact_and_volume(&conn, "HS-FAIL");
-        let site = |c| HealthSite {
-            volume_id: Some(vid),
-            contact_id: Some(c),
-            session_id: None,
-            reading: health::Reading::Verify,
-            trigger: Operation::VolumeVerify,
-            device_tape: "/dev/nst-fixture",
-        };
-        let (_, good_cid) = contact_and_volume(&conn, "HS-GOOD");
-        record_sweep_and_health(
-            &conn,
-            site(good_cid),
-            &log_pages::sweep(&mut FixtureSource::default()),
-            None,
-            identity_with_serial(Some("XYZZY_A1")),
-        );
-        let mut failing = FixtureSource::default();
-        failing.fail.insert(0x17);
-        let drive = record_sweep_and_health(
-            &conn,
-            site(cid),
-            &log_pages::sweep(&mut failing),
-            None,
-            identity_with_serial(Some("XYZZY_A1")),
-        );
-        let ok_of = |c: i64| -> i64 {
-            conn.query_row(
-                "SELECT ok FROM log_page_journal WHERE contact_id = ?1 AND page_code = 23",
-                params![c],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(ok_of(good_cid), 1, "positive control");
-        assert_eq!(ok_of(cid), 0);
-        let health_rows: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM health_logs WHERE contact_id = ?1",
-                params![cid],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(health_rows, 1, "the reading stands");
-        assert_eq!(drive_of_contact(&conn, cid), drive);
-        assert!(drive.is_some());
-    }
-
-    /// Each health call site journals under the COMMAND that is its
-    /// contact's operation — pinned by source scan, since the callers need a
-    /// drive. Calibrated: each call site is found first.
-    #[test]
-    fn every_health_call_site_names_its_command_as_the_trigger() {
-        const SRC: &str = include_str!("write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
-        for (reading, trigger) in [
-            ("health::Reading::Write,", "Operation::VolumeWrite,"),
-            ("health::Reading::Resume,", "Operation::VolumeResume,"),
-            ("health::Reading::Verify,", "Operation::VolumeVerify,"),
-            // Issue #320: the one read-path caller takes the command from
-            // its site — `compact_read` serves two commands.
-            ("health::Reading::Restore,", "site.operation(),"),
-            // Issue #339: init's own kind, under its own command.
-            ("health::Reading::Init,", "Operation::VolumeInit,"),
-        ] {
-            let sites = health_sites_missing_trigger(prod, reading, trigger)
-                .unwrap_or_else(|| panic!("positive control: a call site passes {reading}"));
-            assert!(
-                sites.is_empty(),
-                "every {reading} call site must pass {trigger} next; these do not: {sites:?}"
-            );
-        }
-        // Resume has two sites; each is held, not the first alone.
-        assert_eq!(
-            prod.matches("health::Reading::Resume,").count(),
-            2,
-            "volume resume and the adoption of a lost write each sweep"
-        );
-
-        // Positive control for the check itself: a second site that names
-        // the wrong command, behind a first that is right, is found.
-        let two = "collect(health::Reading::Resume,\n    Operation::VolumeResume,\n);\n\
-                   collect(health::Reading::Resume,\n    Operation::VolumeWrite,\n);\n";
-        assert_eq!(
-            health_sites_missing_trigger(
-                two,
-                "health::Reading::Resume,",
-                "Operation::VolumeResume,"
-            )
-            .unwrap()
-            .len(),
-            1,
-            "the second of two sites is judged too"
-        );
-        assert_eq!(
-            health_sites_missing_trigger("nothing", "health::Reading::Resume,", "x"),
-            None,
-            "no site at all is not a pass"
-        );
-        // A diagnostic that only names the reading is not a call site.
-        let named = "note_unattributed(health::Reading::Verify, &e);\n\
-                     collect(health::Reading::Verify,\n    Operation::VolumeVerify,\n);\n";
-        assert_eq!(
-            health_sites_missing_trigger(
-                named,
-                "health::Reading::Verify,",
-                "Operation::VolumeVerify,"
-            )
-            .unwrap()
-            .len(),
-            0
-        );
-    }
-
-    /// The byte offsets of every `reading` in `prod` that does not have
-    /// `trigger` next (a `note_unattributed(` argument is a name, not a call
-    /// site). `None` when there is no call site at all.
-    fn health_sites_missing_trigger(
-        prod: &str,
-        reading: &str,
-        trigger: &str,
-    ) -> Option<Vec<usize>> {
-        let mut sites = 0;
-        let mut missing = Vec::new();
-        for (at, _) in prod.match_indices(reading) {
-            if prod[..at].trim_end().ends_with("note_unattributed(") {
-                continue;
-            }
-            sites += 1;
-            if !prod[at + reading.len()..].trim_start().starts_with(trigger) {
-                missing.push(at);
-            }
-        }
-        (sites > 0).then_some(missing)
-    }
-
-    /// Every production path that writes a health row must hand it a
-    /// contact (issue #296). The recorder is hardware-free and tested by
-    /// value above; what no ungated test can drive is the three CALLERS
-    /// (`sg_logs` needs a drive), so their wiring is pinned by source scan —
-    /// calibrated by a positive control that the scan found each one.
-    /// A config with ONE backend whose `device_tape` is `tape` — a real
-    /// file, so `config::device_matches` has something to canonicalize.
-    fn health_backend_config(tape: &std::path::Path) -> Config {
-        let mut config = Config::default();
-        config.backends.lto.push(crate::config::LtoBackendConfig {
-            name: "by-id-drive".to_string(),
-            device_tape: tape.display().to_string(),
-            device_sg: "/nonexistent/tapectl-health-backend-sg".to_string(),
-            generation: "LTO-6".to_string(),
-            capacity_override: None,
-            fill_ceiling: 0.95,
-            enospc_buffer: "1GiB".to_string(),
-            post_warning_bytes: None,
-        });
-        config
-    }
-
-    /// ADR-0012 item 220: a drive that matched no configured
-    /// `[[backends.lto]]` entry is a warning only where a write needs the
-    /// drive's config, and a debug line on the read and heir paths, which
-    /// run without one by design. Spelled out kind by kind, and pinned on
-    /// the two sites that report it, so neither goes back to `warn!` alone.
-    #[test]
-    fn an_unattributed_drive_warns_only_where_a_write_needs_its_config() {
-        use crate::tape::health::Reading;
-        for (reading, debug) in [
-            (Reading::Write, false),
-            (Reading::Resume, false),
-            (Reading::Init, false),
-            (Reading::Erase, false),
-            (Reading::Eject, false),
-            (Reading::Restore, true),
-            (Reading::Verify, true),
-        ] {
-            assert_eq!(unattributed_is_debug(reading), debug, "{reading:?}");
-        }
-        const SRC: &str = include_str!("write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
-        assert!(
-            prod.contains("fn collect_health_best_effort(")
-                && !prod.contains("warn!(\"{unattributed}\");\n            if let Ok(report)")
-                && !prod.contains("Err(unattributed) => warn!("),
-            "a site reports the unattributed drive with warn! whatever the path"
-        );
-        assert_eq!(
-            prod.matches("note_unattributed(").count(),
-            3,
-            "the definition and its two sites: collect_health_best_effort and the verify seam"
-        );
-    }
-
-    /// Issue #313: `--device` spelled BY-ID — the form `CLAUDE.md` tells the
-    /// operator to use — must find the backend configured as `/dev/nstN`.
-    /// Before the fix the lookup was a raw string compare, so the by-id
-    /// spelling silently skipped the whole health block: no sweep, no health
-    /// row, no drive. Asserted on the resolved backend's NAME, not merely on
-    /// the absence of an error.
-    #[test]
-    fn a_by_id_device_spelling_finds_its_health_backend() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let nst = tmp.path().join("nst1");
-        std::fs::File::create(&nst).unwrap();
-        let by_id = tmp.path().join("scsi-XYZZY_A1-nst");
-        std::os::unix::fs::symlink(&nst, &by_id).unwrap();
-        let config = health_backend_config(&nst);
-
-        // Positive control: the configured spelling itself resolves.
-        assert_eq!(
-            health_backend(&config, &nst.display().to_string())
-                .unwrap()
-                .name,
-            "by-id-drive"
-        );
-        let found = health_backend(&config, &by_id.display().to_string())
-            .expect("a by-id symlink to the configured node must resolve to its backend");
-        assert_eq!(found.name, "by-id-drive");
-    }
-
-    /// Issue #431: a backend that declares no `device_sg` and whose node the
-    /// kernel cannot name has an EMPTY one, and this lookup (which never
-    /// goes through `resolve_device`'s sg check) must say so rather than
-    /// hand `sg_logs` an empty device.
-    #[test]
-    fn a_backend_with_no_sg_node_is_not_swept_and_says_why() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let nst = tmp.path().join("nst1");
-        std::fs::File::create(&nst).unwrap();
-        let mut config = health_backend_config(&nst);
-        let device = nst.display().to_string();
-        // Positive control: with an sg node it resolves.
-        assert!(health_backend(&config, &device).is_ok());
-
-        config.backends.lto[0].device_sg = String::new();
-        let msg = health_backend(&config, &device)
-            .expect_err("an empty device_sg must not resolve for a sweep");
-        assert!(msg.contains("by-id-drive"), "names the backend: {msg}");
-        assert!(msg.contains("device_sg"), "names the field: {msg}");
-        assert!(
-            msg.contains("not attributed to a drive"),
-            "says what was lost: {msg}"
-        );
-    }
-
-    /// The paired negative for #313: a device no backend claims is LOOKED
-    /// UP and reported — an `Err` naming the device, which the caller warns
-    /// with — distinguishable by construction from a lookup that never ran.
-    /// And `collect_health_best_effort` on it records nothing and fails
-    /// nothing.
-    #[test]
-    fn a_device_matching_no_backend_says_so_rather_than_falling_silent() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let nst = tmp.path().join("nst1");
-        std::fs::File::create(&nst).unwrap();
-        let other = tmp.path().join("nst7");
-        std::fs::File::create(&other).unwrap();
-        let config = health_backend_config(&nst);
-        let device = other.display().to_string();
-
-        let msg = health_backend(&config, &device)
-            .expect_err("a device naming a different node must not resolve");
-        assert!(msg.contains(&device), "the warning names the device: {msg}");
-        assert!(
-            msg.contains("not attributed to a drive"),
-            "the warning says what was lost: {msg}"
-        );
-
-        let conn = crate::db::open_memory().unwrap();
-        let (vid, cid) = contact_and_volume(&conn, "HB-NONE");
-        collect_health_best_effort(
-            &conn,
-            &config,
-            &device,
-            Some(vid),
-            Some(cid),
-            health::Reading::Write,
-            Operation::VolumeWrite,
-            HealthProbe::default(),
-        );
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM health_logs", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(rows, 0, "no backend, so no reading was taken");
     }
 
     /// Issue #391 (ADR-0012 2026-10-06 item 11): the worn-cartridge notice
@@ -13748,6 +12746,11 @@ mod tests {
         );
     }
 
+    /// Every production path that writes a health row must hand it a
+    /// contact (issue #296). The recorder is hardware-free and tested by
+    /// value above; what no ungated test can drive is the three CALLERS
+    /// (`sg_logs` needs a drive), so their wiring is pinned by source scan —
+    /// calibrated by a positive control that the scan found each one.
     #[test]
     fn every_health_writer_passes_its_contact() {
         const SRC: &str = include_str!("write.rs");
@@ -13756,8 +12759,12 @@ mod tests {
             prod.len() < SRC.len(),
             "positive control: the production half was separated from the tests"
         );
+        // ADR-0012 item 343: the health writer moved beside the contact
+        // (`tape/contact_runner/sweep.rs`), which has no test module.
         assert_eq!(
-            prod.matches("health::record(").count(),
+            include_str!("../tape/contact_runner/sweep.rs")
+                .matches("health::record(")
+                .count(),
             1,
             "health::record must have ONE production caller, record_health_and_drive — a \
              second writer is a second place to forget the contact"
@@ -13776,85 +12783,43 @@ mod tests {
                 && verify_outer.contains("volume_verify_with_store("),
             "body extraction: volume_verify still reaches its seam and nothing else"
         );
-        assert!(
-            !verify_outer.contains("collect_health_best_effort(")
-                && !verify_outer.contains("collect_and_record_health("),
-            "volume_verify must take no sweep of its own: the seam takes the one (issue #342)"
-        );
-        for (f, needle) in [
-            ("fn volume_write_contacted", "contact.id(),"),
-            ("fn volume_resume_contacted", "contact.id(),"),
-            ("fn volume_resume_adopt_lost_contacted", "contact.id(),"),
-            // Issue #442: the closing and the sweep live in ONE function,
-            // `close_verify_contact`, which both the labelled seam and the
-            // no-label seam (and its refusals) end in — so a verify contact
-            // is swept exactly once however it ended.
-            ("fn close_verify_contact(", "contact_id,"),
-            // Issue #339: init sweeps too, in the function that holds the
-            // guard — not in `volume_init_in_contact`, which the `?`s leave.
-            ("fn volume_init_contacted_barcoded", "contact.id(),"),
-        ] {
+        // ADR-0012 item 343: the sweep's own functions are private to the
+        // contact runner, so a second sweep here could only be a second
+        // runner contact — its open, its one-contact run or its end. The
+        // spellings are live: the seam opens its contact with the first and
+        // `close_verify_contact` ends it with `.end(`.
+        let body_of = |f: &str| {
             let start = prod.find(f).unwrap_or_else(|| panic!("no {f}"));
             let end = prod[start..].find("\n}\n").unwrap() + start;
-            let body = &prod[start..end];
+            &prod[start..end]
+        };
+        assert!(
+            body_of("pub fn volume_verify_with_store(").contains("open_contact(")
+                && body_of("fn close_verify_contact(").contains(".end("),
+            "positive control: verify's one contact is opened in its seam and ended in \
+             close_verify_contact"
+        );
+        for needle in [
+            "open_contact(",
+            ".run(",
+            ".end(",
+            "end_with_log_source(",
+            "end_with_the_sweep_as_work(",
+        ] {
             assert!(
-                !body[f.len()..].contains("\npub fn "),
-                "{f}: body extraction overran into another function"
+                !verify_outer.contains(needle),
+                "volume_verify must take no contact or sweep of its own ({needle}): the seam \
+                 takes the one (issue #342)"
             );
-            assert!(
-                body.contains("collect_health_best_effort(")
-                    || body.contains("collect_and_record_health("),
-                "positive control: {f} must still collect health"
-            );
-            let calls = health_collection_calls(body);
-            assert!(
-                !calls.is_empty(),
-                "positive control: {f} has a collection call"
-            );
-            for call in &calls {
-                assert!(
-                    call.contains(needle),
-                    "{f} must pass its contact ({needle}) to the health collection: {call}"
-                );
-            }
         }
-
-        // Positive control for the check itself: the needle elsewhere in a
-        // long body, outside the collection call, is not passing it.
-        let elsewhere = "let id = contact.id(),;\nfoo();\ncollect_health_best_effort(\n    conn,\n    None,\n);\n";
-        let calls = health_collection_calls(elsewhere);
-        assert_eq!(calls.len(), 1);
-        assert!(!calls[0].contains("contact.id(),"), "{}", calls[0]);
-        let inside = "collect_health_best_effort(\n    conn,\n    contact.id(),\n);\n";
-        assert!(health_collection_calls(inside)[0].contains("contact.id(),"));
-    }
-
-    /// The argument text of every call to the health collection in `body`
-    /// (from its name to the parenthesis that closes it).
-    fn health_collection_calls(body: &str) -> Vec<&str> {
-        let mut calls = Vec::new();
-        for name in ["collect_health_best_effort(", "collect_and_record_health("] {
-            for (at, _) in body.match_indices(name) {
-                let open = at + name.len() - 1;
-                let mut depth = 0usize;
-                let mut end = None;
-                for (i, c) in body[open..].char_indices() {
-                    match c {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = Some(open + i);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                calls.push(&body[at..end.expect("a call closes")]);
-            }
-        }
-        calls
+        // ADR-0012 item 343: every contact's sweep goes through the contact
+        // runner, which passes the id of the guard it holds — the write
+        // paths, init and erase through `ContactSlot::run`, verify (whose
+        // `close_verify_contact` both seams and their refusals end in, issue
+        // #442) through `OpenContact::end`, which consumes the contact. A
+        // sweep naming another contact can no longer be spelled at a site,
+        // so the per-function scan of the calls' arguments is gone; the
+        // runner's tests hold it by value.
     }
 
     /// Issue #338: the feed-ratio assessment runs AFTER `volume write`'s
@@ -13862,7 +12827,8 @@ mod tests {
     /// RECORDED under the two conditions its comment names and WARNED only
     /// when the drive has no `capacity_override` (the suppression travels
     /// into the row). Pinned on the source because the production probe
-    /// (`HealthProbe::default()`) asks the drive, so the wiring cannot be
+    /// (the contact runner's, `tape::contact_runner`) asks the drive, so
+    /// the wiring cannot be
     /// driven from a unit test; the module's own tests prove the
     /// computation, the events row and the suppression; the mhvtl gate's
     /// `feed_ratio_recorded` step proves the wiring on a real (virtual)
@@ -13898,9 +12864,14 @@ mod tests {
             !body[f.len()..].contains("\npub fn "),
             "body extraction overran into another function"
         );
+        // ADR-0012 item 343: the sweep is the contact runner's, taken after
+        // the body (`volume_write_in_contact`) returns and before the
+        // after-sweep closure this assessment sits in; the anchor is that
+        // body. Sweep-before-assess is the runner's own order, held by its
+        // tests.
         let sweep = body
-            .find("collect_health_best_effort(")
-            .expect("positive control: the write still sweeps");
+            .find("volume_write_in_contact(")
+            .expect("positive control: the write still reaches its body");
         let assess = body
             .find("feed_ratio::assess_and_record(")
             .expect("the write assesses its feed ratio");
@@ -22966,62 +21937,6 @@ mod tests {
             );
         }
 
-        /// Every read seam takes its reading through the ONE helper, once,
-        /// and nothing else in production calls it — so backend resolution
-        /// (`health_backend`, #313) is identical on every read path.
-        /// Calibrated: each seam is found first.
-        #[test]
-        fn every_read_seam_calls_the_one_read_path_helper_once() {
-            let corpus = [
-                ("write.rs", include_str!("write.rs")),
-                ("restore.rs", include_str!("restore.rs")),
-                ("rebuild.rs", include_str!("rebuild.rs")),
-            ];
-            // The restore supply has no test module of its own to split off.
-            let supply = include_str!("restore/supply.rs");
-            let mut total = supply
-                .matches("health_after_read_contact(conn, site,")
-                .count();
-            for (file, src) in corpus {
-                let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
-                assert!(prod.len() < src.len(), "positive control: {file} split");
-                // The seams that own their `ContactSite` pass `&site`; the
-                // restore tails (issue #442) are handed it by reference.
-                total += prod
-                    .matches("health_after_read_contact(conn, &site,")
-                    .count()
-                    + prod
-                        .matches("health_after_read_contact(conn, site,")
-                        .count();
-            }
-            assert_eq!(
-                total, 7,
-                "six read seams — restore raw-volume, catalog rebuild, volume identify, \
-                 read-slices, compact-read, and the restore supply's closing of a cartridge's \
-                 contact (issue #480: restore unit, restore of several units (#398) and every \
-                 cartridge swapped in mid-restore close their contacts through the one \
-                 `Presence::close`, which was two call sites, one per tail) — one call each, \
-                 and a seventh: the closer of a no-label restore's contact refused before it \
-                 reached its seam (#442), which a contact never takes along with its seam's"
-            );
-            let write = corpus[0].1.split("#[cfg(test)]\nmod tests").next().unwrap();
-            for f in [
-                "pub fn volume_identify_corroborated(",
-                "pub fn read_slices(",
-                "pub fn compact_read(",
-            ] {
-                let start = write.find(f).unwrap_or_else(|| panic!("no {f}"));
-                let end = write[start..].find("\n}\n").unwrap() + start;
-                assert_eq!(
-                    write[start..end]
-                        .matches("health_after_read_contact(")
-                        .count(),
-                    1,
-                    "{f}"
-                );
-            }
-        }
-
         /// `identify` runs against whatever tape is loaded, so `volume_id` is
         /// NULL by construction — one of the two cases migration 020 names
         /// for that column being nullable. The volume File 0 CLAIMS is a
@@ -23545,37 +22460,6 @@ mod tests {
             assert_eq!(journal(&intact).len(), 2, "positive control");
         }
 
-        /// The source-scan half: `volume_resume` (undrivable ungated) and,
-        /// as calibration, the two write paths driven above all journal
-        /// their read right after their contact opens, with their own hook.
-        #[test]
-        fn the_three_write_paths_journal_their_read_at_their_contact() {
-            const SRC: &str = include_str!("write.rs");
-            for (f, op) in [
-                ("fn volume_init_contacted_barcoded", "VolumeInit"),
-                ("fn volume_write_contacted", "VolumeWrite"),
-                ("fn volume_resume_contacted", "VolumeResume"),
-                ("fn volume_resume_adopt_lost_contacted", "VolumeResume"),
-            ] {
-                let start = SRC.find(f).unwrap_or_else(|| panic!("no fn {f}"));
-                let end = SRC[start..].find("\n}\n").unwrap() + start;
-                let body = &SRC[start..end];
-                assert!(!body[f.len()..].contains("\npub fn "), "{f}: scan overran");
-                let fill = body.find("contact.open(").unwrap();
-                let call =
-                    format!("contact.journal_mam(Operation::{op}, Hook::{op}, &det.capture);");
-                let journal = body
-                    .find(&call)
-                    .unwrap_or_else(|| panic!("{f} does not journal its MAM read: {call}"));
-                assert!(fill < journal, "{f}: journal before the contact opens");
-                assert_eq!(
-                    body.matches("journal_mam(").count(),
-                    1,
-                    "{f}: one read, one row"
-                );
-            }
-        }
-
         /// Every production read path routes BOTH its MAM reads through a
         /// holder and hands the holder to its contact. Counted by name so a
         /// new read path that forgets is caught; the positive control is
@@ -23885,11 +22769,18 @@ mod tests {
         #[test]
         fn the_three_write_paths_open_their_contact_at_their_own_mam_read() {
             const SRC: &str = include_str!("write.rs");
-            for f in [
-                "fn volume_init_contacted_barcoded",
-                "fn volume_write_contacted",
-                "fn volume_resume_contacted",
-                "fn volume_resume_adopt_lost_contacted",
+            // ADR-0012 item 343: each body hands its contact to the contact
+            // runner (`ContactSlot::run`), which reads the MAM, opens the
+            // contact on that read and journals it — in that order, held by
+            // the runner's own tests. What stays pinned here is each body's
+            // part: ONE runner call, its read closure the body's own MAM
+            // read, written before the work closure, and the command's own
+            // operation named — and no contact of its own besides.
+            for (f, op) in [
+                ("fn volume_init_contacted_barcoded", "VolumeInit"),
+                ("fn volume_write_contacted", "VolumeWrite"),
+                ("fn volume_resume_contacted", "VolumeResume"),
+                ("fn volume_resume_adopt_lost_contacted", "VolumeResume"),
             ] {
                 let start = SRC.find(f).unwrap_or_else(|| panic!("no fn {f}"));
                 let end = SRC[start..].find("\n}\n").unwrap() + start;
@@ -23899,36 +22790,42 @@ mod tests {
                     "{f}: body extraction overran into another function; fix this test's \
                      scan before trusting its verdict"
                 );
-                let detect = body
-                    .find("media_detect::detect(")
-                    .unwrap_or_else(|| panic!("{f} no longer reads the MAM at all"));
-                let fill = body.find("contact.open(").unwrap_or_else(|| {
-                    panic!(
-                        "{f} no longer opens its contact. A write path that reaches the \
-                         drive and records nothing is issue #296 returning."
-                    )
-                });
-                assert!(
-                    detect < fill,
-                    "{f} must open its contact AFTER its own MAM read, from the reading it \
-                     already holds — the st driver refuses a second concurrent open, so a \
-                     contact opened earlier could only be filled by a second read that \
-                     cannot happen"
-                );
                 assert_eq!(
-                    body.matches("contact.open(").count(),
+                    body.matches("contact.run(").count(),
                     1,
-                    "{f} must open exactly ONE contact: one command holding the drive is \
-                     one physical contact"
+                    "{f} must run exactly ONE contact: one command holding the drive is \
+                     one physical contact. A write path that reaches the drive and records \
+                     nothing is issue #296 returning."
                 );
-                // Issue #314: through the SLOT, whose `open` carries the drive
+                let run = body.find("contact.run(").unwrap();
+                let detect = body
+                    .find("crate::tape::media_detect::detect(device")
+                    .unwrap_or_else(|| panic!("{f} no longer reads the MAM at all"));
+                let work = body[run..]
+                    .find("_in_contact(")
+                    .map(|i| i + run)
+                    .unwrap_or_else(|| panic!("{f}: the runner no longer reaches the body"));
+                assert!(
+                    run < detect && detect < work,
+                    "{f}: the MAM read is the runner's read closure, before the work \
+                     closure — the contact opens on the reading it already holds, the st \
+                     driver refusing a second concurrent open"
+                );
+                assert!(
+                    body[run..].contains(&format!("operation: Operation::{op},")),
+                    "{f} must name its own operation, {op}"
+                );
+                // Issue #314: through the SLOT, whose runner carries the drive
                 // attribution (and its test seam) — a bare `ContactGuard::open`
-                // here would bypass the slot's injected identity.
-                assert_eq!(
-                    body.matches("ContactGuard::open").count(),
-                    0,
-                    "{f} must open its contact through its ContactSlot"
-                );
+                // here would bypass the slot's injected identity; and the read
+                // is journalled by the runner, once.
+                for gone in ["contact.open(", "ContactGuard::open", "journal_mam("] {
+                    assert_eq!(
+                        body.matches(gone).count(),
+                        0,
+                        "{f}: {gone} is the contact runner's, not the body's"
+                    );
+                }
             }
         }
 
@@ -24078,10 +22975,11 @@ mod tests {
         /// rows and zero `health_logs` rows: the 2026-09-23 real-drive
         /// rehearsal recorded exactly that for every init contact.
         ///
-        /// Negative control (run by hand, not committed): delete the
-        /// `collect_health_best_effort(` call at the end of
-        /// `volume_init_contacted` and this fails at the journal assertion
-        /// with an empty list — which is what reverts the ruling.
+        /// Negative control (run by hand, not committed): delete the sweep
+        /// from `ContactSlot::run` (`tape::contact_runner`, which
+        /// `volume_init_contacted` runs its contact through, ADR-0012 item
+        /// 343) and this fails at the journal assertion with an empty list —
+        /// which is what reverts the ruling.
         #[test]
         fn an_init_on_memstore_sweeps_once_after_file_zero() {
             use crate::tape::log_pages::tests::{assert_each_page_read_once, FixtureSource};
@@ -24437,10 +23335,10 @@ mod tests {
         /// check, above its sweep, so this outcome left zero
         /// `log_page_journal` rows and zero `health_logs` rows.
         ///
-        /// Negative control (run by hand, not committed): move the
-        /// `collect_health_best_effort(` call back inside
-        /// `volume_write_in_contact` below `finish_session` and this fails
-        /// at the journal assertion with an empty list.
+        /// Negative control (run by hand, not committed): make
+        /// `ContactSlot::run` (`tape::contact_runner`, ADR-0012 item 343)
+        /// sweep only when its body returns `Ok` and this fails at the
+        /// journal assertion with an empty list.
         #[test]
         fn a_write_refused_at_file_zero_by_a_foreign_identity_is_swept_once() {
             use crate::tape::log_pages::tests::{assert_each_page_read_once, FixtureSource};
@@ -24519,8 +23417,9 @@ mod tests {
         /// printing.
         ///
         /// Negative control (run by hand, not committed): add a second
-        /// `collect_health_best_effort(` call in `volume_write_contacted`
-        /// and the journal assertion fails with every page twice.
+        /// `collect_health_best_effort(` call in `ContactSlot::run`
+        /// (`tape::contact_runner`, ADR-0012 item 343) and the journal
+        /// assertion fails with every page twice.
         #[test]
         fn a_completed_write_on_memstore_is_swept_once_and_then_rated() {
             use crate::tape::log_pages::tests::{assert_each_page_read_once, FixtureSource};
@@ -26214,85 +25113,6 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(sessions, 0, "no session to resume: the write starts over");
-        }
-
-        /// The structural statement of "once per contact" for all three
-        /// write paths (issue #342), including `volume resume`, which no
-        /// ungated test can drive past its MAM read: each `_contacted`
-        /// function — the one that holds the guard — calls
-        /// `collect_health_best_effort(` exactly once, and each `_in_contact`
-        /// function — the one whose every `?` returns to that call — calls
-        /// it never. Calibrated: every one of the six bodies is found first,
-        /// and the `_contacted` body must reach its `_in_contact`.
-        #[test]
-        fn every_write_path_sweeps_in_its_contacted_function_and_never_in_its_body() {
-            const SRC: &str = include_str!("write.rs");
-            let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
-            assert!(
-                prod.len() < SRC.len(),
-                "positive control: production half separated"
-            );
-            // `volume init`'s contact is held by `volume_init_contacted_barcoded`
-            // (ADR-0012 item 219 added `--barcode`); `volume_init_contacted`
-            // is a test-only delegate to it, judged below on its own.
-            for (outer, inner) in [
-                (
-                    "fn volume_init_contacted_barcoded<'c>(",
-                    "fn volume_init_in_contact",
-                ),
-                ("fn volume_write_contacted", "fn volume_write_in_contact"),
-                ("fn volume_resume_contacted", "fn volume_resume_in_contact"),
-                // #360: resume's lost-write adoption is its own contact.
-                (
-                    "fn volume_resume_adopt_lost_contacted",
-                    "fn adopt_lost_in_contact",
-                ),
-            ]
-            .map(|(outer, inner)| (outer.to_string(), inner.to_string()))
-            {
-                let body_of = |f: &str| -> &str {
-                    let start = prod.find(f).unwrap_or_else(|| panic!("no {f}"));
-                    let end = prod[start..].find("\n}\n").unwrap() + start;
-                    let body = &prod[start..end];
-                    assert!(
-                        !body[f.len()..].contains("\npub fn ")
-                            && !body[f.len()..].contains("\nfn "),
-                        "{f}: body extraction overran into another function"
-                    );
-                    body
-                };
-                let outer_body = body_of(&outer);
-                let inner_body = body_of(&inner);
-                assert!(
-                    outer_body.contains(&format!("{}(", &inner[3..])),
-                    "positive control: {outer} reaches {inner}"
-                );
-                assert_eq!(
-                    outer_body.matches("collect_health_best_effort(").count(),
-                    1,
-                    "{outer} sweeps exactly once — after {inner} returned, on every outcome"
-                );
-                assert_eq!(
-                    inner_body.matches("collect_health_best_effort(").count()
-                        + inner_body.matches("collect_and_record_health(").count(),
-                    0,
-                    "{inner} must not sweep: its `?`s return to {outer}'s one sweep, and a \
-                     sweep here is either a double or one that an early exit skips"
-                );
-            }
-            // The test-only delegate only delegates: no sweep of its own (a
-            // second one per contact), and it reaches the body above.
-            let delegate = "fn volume_init_contacted<'c>(";
-            let start = prod
-                .find(delegate)
-                .unwrap_or_else(|| panic!("no {delegate}"));
-            let end = prod[start..].find("\n}\n").unwrap() + start;
-            let body = &prod[start..end];
-            assert!(
-                body.contains("volume_init_contacted_barcoded(")
-                    && !body.contains("collect_health_best_effort("),
-                "{delegate} must delegate to the body and sweep nothing: {body}"
-            );
         }
 
         /// `volume write` and `volume resume` cannot be driven without a tape

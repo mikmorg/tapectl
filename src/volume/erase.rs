@@ -74,14 +74,13 @@ use crate::config::Config;
 use crate::error::{Result, TapectlError};
 use crate::policy::coverage;
 use crate::store::{EraseMode, SmallRead, Store, TapeStore};
-use crate::tape::contact::{ContactSlot, Medium, Operation};
-use crate::tape::health;
+use crate::tape::contact::{ContactSlot, Operation};
+use crate::tape::contact_runner::AtRead;
 use crate::tape::mam_journal::Hook;
 use crate::tape::media_detect::{self, Detected};
 use crate::volume::binding;
 use crate::volume::format;
 use crate::volume::session::{self, ContactOutcome};
-use crate::volume::write::{collect_health_best_effort, HealthProbe};
 
 /// What the command line asked for.
 #[derive(Debug, Clone, Copy)]
@@ -463,44 +462,25 @@ pub(crate) fn erase_with_showing<'c>(
     crate::tape::media_detect::ensure_medium_loaded(device)?;
     let before = chip();
 
-    let injected_identity = contact.injected_drive_identity();
-    let probe = HealthProbe {
-        log_source: contact.injected_log_source(),
-        identity: injected_identity.as_ref(),
-    };
-    // THE CONTACT BEGINS HERE, at the first chip read, as `volume init`'s.
-    let guard = contact.open(
-        conn,
-        config,
-        Operation::CartridgeErase,
-        device,
-        None,
-        Medium::Observed {
-            backend,
-            mam: &before.mam,
-        },
-    );
-    guard.journal_mam(
-        Operation::CartridgeErase,
-        Hook::CartridgeErase,
-        &before.capture,
-    );
-
-    let r = erase_in_contact(conn, device, opts, drive_gen, &before, chip, guard, show);
-
-    // One post-command sweep, on every outcome the contact saw (ADR-0013's
+    // THE CONTACT BEGINS HERE, at the first chip read, as `volume init`'s:
+    // the contact runner opens it on that read and journals it. One
+    // post-command sweep, on every outcome the contact saw (ADR-0013's
     // 2026-09-23 evening amendment). Best-effort.
-    collect_health_best_effort(
+    contact.run(
         conn,
-        config,
-        device,
-        None,
-        guard.id(),
-        health::Reading::Erase,
-        Operation::CartridgeErase,
-        probe,
-    );
-    r
+        AtRead {
+            config,
+            operation: Operation::CartridgeErase,
+            device,
+            backend,
+            volume_id: None,
+            timed: None,
+        },
+        move || before,
+        |guard, before| erase_in_contact(conn, device, opts, drive_gen, before, chip, guard, show),
+        |_| None,
+        |_, _| {},
+    )
 }
 
 /// What step 1 read, beside the report.

@@ -30,6 +30,7 @@ use crate::config::{Config, LtoBackendConfig, TapectlPaths};
 use crate::error::{Result, TapectlError, EXIT_SUCCESS};
 use crate::staging::lock::{self, DriveLockState};
 use crate::tape::contact::{ContactSite, Medium, Operation, OUTCOME_FAILED, OUTCOME_OK};
+use crate::tape::contact_runner::{Ending, Follow, Phases, Timings};
 use crate::tape::drive_identity::{self, DriveIdentity};
 use crate::tape::ioctl::{self, CartridgeState, TapeNodeStatus};
 use crate::tape::lbp;
@@ -1854,61 +1855,94 @@ pub fn eject(
     if let Some(root) = probe.sysfs_root {
         site = site.with_sysfs_root(root);
     }
-    let guard = site.open(conn, None);
-    report.contact_id = guard.id();
-    guard.journal_mam(Operation::DriveEject, Hook::DriveEject, &mam_read.capture);
+    let open = site.open_contact(conn, None, Phases::NONE);
+    report.contact_id = open.id();
+    open.guard()
+        .journal_mam(Operation::DriveEject, Hook::DriveEject, &mam_read.capture);
     let unloaded = match probe.unload.take() {
         Some(unload) => unload(),
         None => ioctl::offline(device),
     };
-    match unloaded {
-        Ok(()) => {
-            guard.finish(OUTCOME_OK, Some(&format!("unloaded {what}")));
-            report.outcome = EjectOutcome::Ejected;
-            report.message = format!("ejected {what} from {device}");
-            match record_ejected(conn, &report, device) {
-                Ok(id) => report.event_id = id,
-                Err(e) => report.warnings.push(format!(
-                    "the cartridge was unloaded, but the catalog could not record the \
-                     `ejected` event: {e}"
-                )),
-            }
-            if report.event_id.is_none() && report.warnings.is_empty() {
-                report.warnings.push(
-                    "the cartridge was unloaded; no `ejected` event was written because \
-                     neither the cartridge nor the drive is identified in this catalog (the \
-                     `drive eject` contact is the record)"
-                        .into(),
-                );
-            }
-        }
-        Err(e) => {
-            guard.finish(OUTCOME_FAILED, Some(&e.to_string()));
-            report.outcome = EjectOutcome::UnloadFailed;
-            report.message = format!(
-                "drive eject: unloading {what} from {device} failed: {e}. The contact is \
-                 recorded as failed and nothing else in the catalog changed; check the drive \
-                 (`tapectl drive status`)."
-            );
-        }
-    }
     // 6. The sweep, after the close and on either outcome (the drive lock is
     //    still held, so no poll reads these pages first). Best-effort:
     //    nothing in it can change the eject's result.
-    crate::volume::write::collect_health_best_effort(
+    open.end_with_log_source(
         conn,
-        config,
-        device,
-        None,
-        report.contact_id,
-        crate::tape::health::Reading::Eject,
-        Operation::DriveEject,
-        crate::volume::write::HealthProbe {
-            log_source: probe.log_source,
-            identity: probe.identity.as_ref(),
+        &site,
+        &mut Ok(unloaded),
+        &mut EjectFollow {
+            conn,
+            report: &mut report,
+            what: &what,
+            device,
         },
+        Timings::None,
+        probe.log_source,
     );
     Ok(report)
+}
+
+/// An eject's part of its contact besides the unload ([`eject`]). The
+/// unload's own `std::io::Error` is carried by value (`Ok(Err(e))`), so the
+/// contact's detail and the report's message keep its text.
+struct EjectFollow<'e> {
+    conn: &'e Connection,
+    report: &'e mut EjectReport,
+    what: &'e str,
+    device: &'e str,
+}
+
+impl Follow<std::io::Result<()>> for EjectFollow<'_> {
+    fn ending(&self, r: &Result<std::io::Result<()>>) -> Ending {
+        let what = self.what;
+        match r {
+            Ok(Ok(())) => Ending {
+                outcome: OUTCOME_OK,
+                detail: Some(format!("unloaded {what}")),
+            },
+            Ok(Err(e)) => Ending {
+                outcome: OUTCOME_FAILED,
+                detail: Some(e.to_string()),
+            },
+            Err(_) => Ending::of(r),
+        }
+    }
+
+    /// The report and the `ejected` event, between the close and the sweep
+    /// as they always were (the event's time is the close's).
+    fn after_close(&mut self, _contact_id: Option<i64>, r: &mut Result<std::io::Result<()>>) {
+        let (what, device) = (self.what, self.device);
+        match r {
+            Ok(Ok(())) => {
+                self.report.outcome = EjectOutcome::Ejected;
+                self.report.message = format!("ejected {what} from {device}");
+                match record_ejected(self.conn, self.report, self.device) {
+                    Ok(id) => self.report.event_id = id,
+                    Err(e) => self.report.warnings.push(format!(
+                        "the cartridge was unloaded, but the catalog could not record the \
+                         `ejected` event: {e}"
+                    )),
+                }
+                if self.report.event_id.is_none() && self.report.warnings.is_empty() {
+                    self.report.warnings.push(
+                        "the cartridge was unloaded; no `ejected` event was written because \
+                         neither the cartridge nor the drive is identified in this catalog (the \
+                         `drive eject` contact is the record)"
+                            .into(),
+                    );
+                }
+            }
+            Ok(Err(e)) => {
+                self.report.outcome = EjectOutcome::UnloadFailed;
+                self.report.message = format!(
+                    "drive eject: unloading {what} from {device} failed: {e}. The contact is \
+                     recorded as failed and nothing else in the catalog changed; check the drive \
+                     (`tapectl drive status`)."
+                );
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// Write the `ejected` event for a good unload, and return its id. The
@@ -3637,60 +3671,6 @@ mod tests {
         assert_eq!(r.outcome, EjectOutcome::NoCartridge);
         assert!(source.borrow().reads.is_empty(), "no page was read");
         assert_eq!(eject_rows(&env.conn), 0);
-    }
-
-    /// The sweep is wired once, AFTER both outcomes' contact close and
-    /// outside the match that separates them (so neither can skip it), and
-    /// it names the contact. Pinned on the source because production reads
-    /// the pages with `sg_logs`; the tests above prove the behaviour with a
-    /// fixture source.
-    #[test]
-    fn the_eject_sweep_is_one_call_after_the_unload_match_and_names_the_contact() {
-        const SRC: &str = include_str!("drive.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
-        assert!(
-            prod.len() < SRC.len(),
-            "positive control: the production half was separated from the tests"
-        );
-        let f = "pub fn eject(";
-        let start = prod.find(f).expect("positive control: eject exists");
-        let end = prod[start..].find("\n}\n").unwrap() + start;
-        let body = &prod[start..end];
-        assert!(
-            !body[f.len()..].contains("\npub fn "),
-            "body extraction overran into another function"
-        );
-        assert_eq!(
-            body.matches("collect_health_best_effort(").count(),
-            1,
-            "one sweep per contact, in one place"
-        );
-        let sweep = body.find("collect_health_best_effort(").unwrap();
-        let unload_match = body
-            .find("match unloaded {")
-            .expect("positive control: the unload match");
-        let match_end = body[unload_match..]
-            .find("\n    }\n")
-            .expect("the match closes at the function's indent")
-            + unload_match;
-        assert!(
-            sweep > match_end,
-            "the sweep follows the unload match, so a failed unload is swept too"
-        );
-        let call = &body[sweep..];
-        assert!(
-            call[..call.find(");").unwrap()].contains("report.contact_id"),
-            "the sweep names the eject's own contact"
-        );
-        assert!(
-            call.contains("Operation::DriveEject") && call.contains("Reading::Eject"),
-            "and the eject's own trigger and reading kind"
-        );
-        assert!(
-            body.matches("guard.finish(").count() == 2
-                && sweep > body.rfind("guard.finish(").unwrap(),
-            "positive control: both closes come before the sweep"
-        );
     }
 
     /// A failed unload is a failed contact and nothing else: no event, the
