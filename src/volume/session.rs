@@ -562,7 +562,10 @@ pub enum ExecuteOutcome {
 /// own File-0 pointer, none of the three inferred (see
 /// `resume_reconfirm_eligible`). `seal()` must NEVER run on this path
 /// (sacred invariant 1) — the tape is already sealed; resume re-enters
-/// `confirm` directly on the `SealedPending` it already is.
+/// `confirm` directly on the `SealedPending` it already is. A seal this
+/// tapectl must not interpret, where File 0's identity and seal pointer
+/// match, is neither: the resume refuses with an error (#649 P5), as it does
+/// a matching File 0 stating such a requirement (#649 P4).
 pub enum ResumeOutcome {
     Ready(ReadyToSeal),
     Interrupted(InterruptedSession),
@@ -1415,8 +1418,9 @@ pub(crate) fn contact_report(
 ///
 /// Any failure — File 0 unreadable, unparseable, a non-matching identity, no
 /// recorded pointer, a pointer that disagrees with this session's Layout, or
-/// a position that does not parse as a seal marker — returns `None`, and
-/// the caller keeps today's behaviour: quarantine, never proceed.
+/// a position that does not parse as a seal marker — returns
+/// [`Reconfirm::Quarantine`], and the caller keeps today's behaviour:
+/// quarantine, never proceed.
 ///
 /// From 1.6.0 condition 3 is "the seal rule 6 locates for that position"
 /// (#420): the planned position M, or K+1 on a tape that ended early. The
@@ -1424,34 +1428,62 @@ pub(crate) fn contact_report(
 /// seal at M is the full ending; one before it must be the short seal at
 /// K+1 (`ended_after = K`, classified short against the plan's count),
 /// else this is not this session's seal.
+///
+/// A seal this tapectl must not interpret (a feature it does not know,
+/// `volume-format-v3.md` §1.2 rule 1), found where conditions 1 and 2 hold,
+/// gets one handling wherever it sits, at M or before it (#649 P5, ADR-0012
+/// item 345): [`Reconfirm::Refuse`], with the seal's own refusal, the
+/// sentence every reader gives. It is not re-confirmed (the chain walk could
+/// only end inconclusive) and not quarantined.
 fn resume_reconfirm_eligible(
     facts: &ContactFacts,
     expected_label: &str,
     expected_uuid: &str,
     expected_seal_position: Option<u32>,
-) -> Option<Ending> {
-    let expected_seal_position = expected_seal_position?;
-    let identity = facts.identity.as_ref()?;
+) -> Reconfirm {
+    let Some(expected_seal_position) = expected_seal_position else {
+        return Reconfirm::Quarantine;
+    };
+    let Some(identity) = facts.identity.as_ref() else {
+        return Reconfirm::Quarantine;
+    };
     if identity.label != expected_label || identity.uuid != expected_uuid {
-        return None;
+        return Reconfirm::Quarantine;
     }
     if facts.seal_pointer != Some(i64::from(expected_seal_position)) {
-        return None;
+        return Reconfirm::Quarantine;
     }
-    let (position, seal) = facts.accepted_seal(expected_seal_position)?;
+    let Some((position, seal)) = facts.accepted_seal(expected_seal_position) else {
+        return Reconfirm::Quarantine;
+    };
+    if let Some(why) = seal.refusal() {
+        return Reconfirm::Refuse(why);
+    }
     if position == expected_seal_position {
-        return Some(Ending::Full);
+        return Reconfirm::Confirm(Ending::Full);
     }
     match seal.ending(u64::from(expected_seal_position) + 1) {
-        format::SealEnding::Short { ended_after }
-            if u64::from(position) == ended_after + 1 && seal.refusal().is_none() =>
-        {
-            Some(Ending::Short {
-                ended_after: u32::try_from(ended_after).ok()?,
-            })
+        format::SealEnding::Short { ended_after } if u64::from(position) == ended_after + 1 => {
+            match u32::try_from(ended_after) {
+                Ok(ended_after) => Reconfirm::Confirm(Ending::Short { ended_after }),
+                Err(_) => Reconfirm::Quarantine,
+            }
         }
-        _ => None,
+        _ => Reconfirm::Quarantine,
     }
+}
+
+/// What [`resume_reconfirm_eligible`] decided of a resume that met
+/// [`ContactOutcome::AlreadySealed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reconfirm {
+    /// This session's own seal: re-enter confirm with the ending it states.
+    Confirm(Ending),
+    /// This session's own tape, sealed by a seal this tapectl must not
+    /// interpret: refuse, naming the seal's requirement (#649 P5).
+    Refuse(String),
+    /// Not this session's seal: quarantine, as before.
+    Quarantine,
 }
 
 /// Whether THIS volume's own `seal()` already ran — `volumes.sealed_at`
@@ -2300,6 +2332,18 @@ impl InterruptedSession {
         )
     }
 
+    /// The end of a resume's refusal that wrote nothing: the state the
+    /// session's rows are really in. An adopted `aborted` session (#280) is
+    /// not `interrupted`; its rows stay `aborted`.
+    fn nothing_written(&self) -> &'static str {
+        if self.adopted_from_aborted {
+            "Nothing was written; the session's `writes` rows stay `aborted` and the sealed \
+             cartridge is untouched."
+        } else {
+            "Nothing was written; the session stays `interrupted`."
+        }
+    }
+
     /// Resume the same session against the same tape —
     /// `docs/design/layout-session.md`'s Resume rule, verbatim: revalidate
     /// the Layout (staged slices present at their recorded size — full-hashed
@@ -2321,7 +2365,11 @@ impl InterruptedSession {
     /// — this is exactly what THIS session's own `seal()` left behind, and
     /// resume skips straight to re-entering `confirm` instead of
     /// quarantining. Any of the three failing keeps the original rule:
-    /// mismatch = divergence = quarantine, not overwrite.
+    /// mismatch = divergence = quarantine, not overwrite. A seal this
+    /// tapectl must not interpret (§1.2 rule 1), found where the first two
+    /// hold, is refused, naming its requirement: neither re-confirmed nor
+    /// quarantined (#649 P5). So is a matching File 0 that states such a
+    /// requirement, on a tape with no seal recorded (#649 P4).
     ///
     /// Caller note: this requires only that `self` carry a valid
     /// `BuiltLayout`, however it was sourced — either the same in-memory
@@ -2485,7 +2533,23 @@ impl InterruptedSession {
                         warning_in_data,
                     }));
                 }
-                // sealed_at is NULL: the seal is still genuinely owed.
+                // sealed_at is NULL: the seal is still genuinely owed, and
+                // what follows writes. #649 P4 (ADR-0012 item 345): a File 0
+                // whose identity matches but which states a feature this
+                // tapectl does not know (`volume-format-v3.md` §1.2 rule 1)
+                // is refused first, in the words every reader refuses it
+                // with; never written past, never quarantined. (`Blank` read
+                // no File 0, so there is nothing to ask.)
+                if let Some(file0) = facts.file0() {
+                    if let Err(why) =
+                        format::check_id_thunk_readable(&String::from_utf8_lossy(file0))
+                    {
+                        return Err(TapectlError::Other(format!(
+                            "volume resume: {why}. {}",
+                            self.nothing_written()
+                        )));
+                    }
+                }
                 // Fall through to the two-case cursor rule exactly as
                 // before.
             }
@@ -2621,12 +2685,27 @@ impl InterruptedSession {
                 // `check_tape_contact` reports this same shape for a
                 // genuinely FOREIGN sealed tape too (its own seal probe runs
                 // "whether or not the identity matched", issue #208).
-                if let Some(ending) = resume_reconfirm_eligible(
+                let ending = match resume_reconfirm_eligible(
                     &facts,
                     &self.built.layout.label,
                     &self.built.layout.volume_uuid,
                     seal_position,
                 ) {
+                    Reconfirm::Confirm(ending) => Some(ending),
+                    // #649 P5 (ADR-0012 item 345): this session's own tape,
+                    // sealed by a seal this tapectl must not interpret, at
+                    // the planned position or before it. Refused before
+                    // anything is recorded, in the readers' words; never
+                    // re-confirmed, never quarantined.
+                    Reconfirm::Refuse(why) => {
+                        return Err(TapectlError::Other(format!(
+                            "volume resume: {why}. {}",
+                            self.nothing_written()
+                        )));
+                    }
+                    Reconfirm::Quarantine => None,
+                };
+                if let Some(ending) = ending {
                     // #420: the already-sealed path takes the ending from
                     // the seal's own bytes (step 2), whatever the catalog
                     // recorded.
@@ -7633,6 +7712,310 @@ mod tests {
         assert_eq!(condition, "quarantined");
     }
 
+    /// #649 P5, at the planned position (ADR-0012 item 345): this session's
+    /// own tape — identity and seal pointer match — sealed by a seal this
+    /// tapectl must not interpret (a feature it does not know, §1.2 rule 1).
+    /// The resume refuses and names the seal's requirement in the readers'
+    /// words (`ParsedSeal::refusal`, as raw and rebuild give it): it neither
+    /// re-enters confirm (whose chain walk could only end inconclusive) nor
+    /// records a `sealed_at`, nor quarantines. Nothing is written.
+    #[test]
+    fn resume_refuses_a_seal_it_must_not_interpret_at_the_planned_position() {
+        let f = make_fixture();
+        let mut store = MemStore::new(BS as usize);
+        let label = f.built.layout.label.clone();
+        let uuid = f.built.layout.volume_uuid.clone();
+        let seal_pos = f
+            .built
+            .layout
+            .entries
+            .iter()
+            .find(|e| matches!(e.kind, ZoneKind::SealMarker))
+            .expect("layout has a seal marker")
+            .position as u32;
+        let validated = f
+            .built
+            .into_validated(&f.keys, SliceCheck::Size, &mut store)
+            .unwrap();
+        let planned = validated.plan(&f.conn, f.volume_id, &f.units).unwrap();
+        let interrupted = match planned
+            .execute_checking(&f.conn, &mut store, || true)
+            .unwrap()
+        {
+            ExecuteOutcome::Interrupted(i) => i,
+            _ => panic!("expected Interrupted"),
+        };
+
+        let seal = fixture_seal_requiring("SESSTEST", seal_pos, "deadbeef", &["unknown-feature"]);
+        let why = format::parse_seal_marker(&String::from_utf8_lossy(&seal))
+            .expect("the seal parses, to be refused by name")
+            .refusal()
+            .expect("this tapectl must not interpret it");
+        assert!(why.contains("\"unknown-feature\""), "{why}");
+        let mut seal_padded = seal;
+        seal_padded.resize(BS as usize, 0);
+        if store.files.len() <= seal_pos as usize {
+            store.files.resize(seal_pos as usize + 1, Vec::new());
+            store.syncs.resize(seal_pos as usize + 1, false);
+        }
+        store.files[seal_pos as usize] = seal_padded;
+        let thunk = layout::generate_id_thunk_v2(&layout::IdThunkV2Params {
+            label: &label,
+            uuid: &uuid,
+            media_type: "LTO-6",
+            tapectl_version: "0.1.0-test",
+            nominal_capacity: 1,
+            mam_capacity: 1,
+            total_files: seal_pos as i32 + 1,
+            mam_manufacturer: "",
+            mam_serial: "",
+            mam_length: 0,
+            mam_loads: 0,
+            created_at: "2026-07-22T20:09:00Z",
+            cartridge_identity_source: None,
+        });
+        let mut thunk_padded = thunk.into_bytes();
+        thunk_padded.resize(BS as usize, 0);
+        store.files[0] = thunk_padded;
+
+        let mut store = NoWriteStore(store);
+        let err = match interrupted.resume_checking(
+            &f.conn,
+            &f.keys,
+            SliceCheck::Size,
+            &mut store,
+            || false,
+        ) {
+            Err(e) => e.to_string(),
+            Ok(ResumeOutcome::Confirming(_)) => {
+                panic!("expected the resume to refuse, got Confirming")
+            }
+            Ok(ResumeOutcome::Quarantined(q)) => {
+                panic!(
+                    "expected the resume to refuse, got Quarantined: {:?}",
+                    q.reason
+                )
+            }
+            Ok(_) => panic!("expected the resume to refuse"),
+        };
+        assert_eq!(
+            err,
+            format!("volume resume: {why}. Nothing was written; the session stays `interrupted`."),
+            "the readers' words, verbatim, in resume's frame"
+        );
+
+        let (status, condition, sealed_at): (String, String, Option<String>) = f
+            .conn
+            .query_row(
+                "SELECT status, observed_condition, sealed_at FROM volumes WHERE id = ?1",
+                params![f.volume_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((status.as_str(), condition.as_str()), ("initialized", "ok"));
+        assert_eq!(sealed_at, None, "a refused seal is never recorded");
+        let write_status: String = f
+            .conn
+            .query_row(
+                "SELECT status FROM writes WHERE volume_id = ?1",
+                params![f.volume_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(write_status, "interrupted", "the session stays resumable");
+    }
+
+    /// The other side of #649 P5's boundary (ADR-0012 item 345): the same
+    /// seal this tapectl must not interpret, at the planned position, on a
+    /// FOREIGN tape (File 0's uuid is not this session's). Condition 1 fails
+    /// before the seal is weighed, so the resume quarantines as it always
+    /// did; the refusal is only for this session's own tape.
+    #[test]
+    fn resume_quarantines_a_foreign_tape_whatever_its_seal_requires() {
+        let f = make_fixture();
+        let mut store = MemStore::new(BS as usize);
+        let label = f.built.layout.label.clone();
+        let seal_pos = f
+            .built
+            .layout
+            .entries
+            .iter()
+            .find(|e| matches!(e.kind, ZoneKind::SealMarker))
+            .expect("layout has a seal marker")
+            .position as u32;
+        let validated = f
+            .built
+            .into_validated(&f.keys, SliceCheck::Size, &mut store)
+            .unwrap();
+        let planned = validated.plan(&f.conn, f.volume_id, &f.units).unwrap();
+        let interrupted = match planned
+            .execute_checking(&f.conn, &mut store, || true)
+            .unwrap()
+        {
+            ExecuteOutcome::Interrupted(i) => i,
+            _ => panic!("expected Interrupted"),
+        };
+
+        let seal = fixture_seal_requiring("SESSTEST", seal_pos, "deadbeef", &["unknown-feature"]);
+        assert!(
+            format::parse_seal_marker(&String::from_utf8_lossy(&seal))
+                .expect("the seal parses")
+                .refusal()
+                .is_some(),
+            "fixture premise: a seal this tapectl must not interpret"
+        );
+        let mut seal_padded = seal;
+        seal_padded.resize(BS as usize, 0);
+        put_file(&mut store, seal_pos as usize, seal_padded);
+        put_file(
+            &mut store,
+            0,
+            contact_id_thunk_bytes(
+                &label,
+                "00000000-0000-4000-8000-000000000000",
+                seal_pos as i32 + 1,
+            ),
+        );
+
+        let mut store = NoWriteStore(store);
+        match interrupted
+            .resume_checking(&f.conn, &f.keys, SliceCheck::Size, &mut store, || false)
+            .expect("a foreign tape quarantines, it does not refuse")
+        {
+            ResumeOutcome::Quarantined(q) => assert!(
+                matches!(
+                    q.reason,
+                    QuarantineReason::AlreadySealed { seal_position } if seal_position == seal_pos
+                ),
+                "{:?}",
+                q.reason
+            ),
+            _ => panic!("expected Quarantined"),
+        }
+        let condition: String = f
+            .conn
+            .query_row(
+                "SELECT observed_condition FROM volumes WHERE id = ?1",
+                params![f.volume_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(condition, "quarantined");
+    }
+
+    /// #649 P4 on the resume path (ADR-0012 item 345): this session's own
+    /// tape — File 0's identity matches — but File 0 states a feature this
+    /// tapectl does not know (`volume-format-v3.md` §1.2 rule 1), and there
+    /// is no seal. Every reader refuses such a File 0 before anything else of
+    /// it; the resume, which would go on to write, refuses it too, with
+    /// `check_id_thunk_readable`'s words in resume's frame. Nothing is
+    /// written (`NoWriteStore`), nothing is recorded, nothing quarantined.
+    #[test]
+    fn resume_refuses_a_file0_it_must_not_interpret_before_writing() {
+        let f = make_fixture();
+        let mut store = MemStore::new(BS as usize);
+        let label = f.built.layout.label.clone();
+        let uuid = f.built.layout.volume_uuid.clone();
+        let seal_pos = f
+            .built
+            .layout
+            .entries
+            .iter()
+            .find(|e| matches!(e.kind, ZoneKind::SealMarker))
+            .expect("layout has a seal marker")
+            .position as u32;
+        let validated = f
+            .built
+            .into_validated(&f.keys, SliceCheck::Size, &mut store)
+            .unwrap();
+        let planned = validated.plan(&f.conn, f.volume_id, &f.units).unwrap();
+        let interrupted = match planned
+            .execute_checking(&f.conn, &mut store, || true)
+            .unwrap()
+        {
+            ExecuteOutcome::Interrupted(i) => i,
+            _ => panic!("expected Interrupted"),
+        };
+        assert!(
+            store.files.len() <= seal_pos as usize,
+            "fixture premise: no seal on the tape"
+        );
+
+        // File 0 as this session writes it, its `requires` naming a feature
+        // this tapectl does not know (the same length: one block still).
+        let thunk = contact_id_thunk_bytes(&label, &uuid, seal_pos as i32 + 1);
+        let text = String::from_utf8_lossy(&thunk).into_owned();
+        assert!(
+            text.contains("requires = [\"mlkem768x25519\"]"),
+            "positive control: {text}"
+        );
+        let text = text.replacen(
+            "requires = [\"mlkem768x25519\"]",
+            "requires = [\"future-feature\"]",
+            1,
+        );
+        assert_eq!(text.len(), thunk.len());
+        put_file(&mut store, 0, text.into_bytes());
+        let why = format::check_id_thunk_readable(&String::from_utf8_lossy(&store.files[0]))
+            .expect_err("§1.2 rule 1 refuses this File 0")
+            .to_string();
+        assert!(why.contains("\"future-feature\""), "{why}");
+        assert_eq!(
+            check_tape_contact(&mut store, &label, &uuid, Some(seal_pos)),
+            ContactOutcome::Matches,
+            "fixture premise: the contact itself reads this File 0 as a match"
+        );
+
+        let mut store = NoWriteStore(store);
+        let err = match interrupted.resume_checking(
+            &f.conn,
+            &f.keys,
+            SliceCheck::Size,
+            &mut store,
+            || false,
+        ) {
+            Err(e) => e.to_string(),
+            Ok(ResumeOutcome::Ready(_)) => {
+                panic!("expected the resume to refuse, got Ready: it would write")
+            }
+            Ok(ResumeOutcome::Confirming(_)) => {
+                panic!("expected the resume to refuse, got Confirming")
+            }
+            Ok(ResumeOutcome::Quarantined(q)) => {
+                panic!(
+                    "expected the resume to refuse, got Quarantined: {:?}",
+                    q.reason
+                )
+            }
+            Ok(_) => panic!("expected the resume to refuse"),
+        };
+        assert_eq!(
+            err,
+            format!("volume resume: {why}. Nothing was written; the session stays `interrupted`."),
+            "the readers' words, verbatim, in resume's frame"
+        );
+
+        let (status, condition, sealed_at): (String, String, Option<String>) = f
+            .conn
+            .query_row(
+                "SELECT status, observed_condition, sealed_at FROM volumes WHERE id = ?1",
+                params![f.volume_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((status.as_str(), condition.as_str()), ("initialized", "ok"));
+        assert_eq!(sealed_at, None);
+        let write_status: String = f
+            .conn
+            .query_row(
+                "SELECT status FROM writes WHERE volume_id = ?1",
+                params![f.volume_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(write_status, "interrupted", "the session stays resumable");
+    }
+
     /// Condition 2 alone failing: File 0's identity matches (condition 1
     /// holds) and its OWN self-reported seal pointer parses as a real seal
     /// marker (condition 3 holds in isolation), but that position DISAGREES
@@ -10253,6 +10636,86 @@ mod tests {
         assert!(msg.contains("stay `aborted`"), "{msg}");
     }
 
+    /// #649 P5 on an adopted `aborted` session (#280, ADR-0012 item 345):
+    /// its seal at the planned position now states a feature this tapectl
+    /// does not know. The resume refuses in the readers' words, and the
+    /// message names the state the session is really in: its `writes` rows
+    /// are `aborted`, never `interrupted`. Nothing is written or recorded.
+    #[test]
+    fn adopted_session_refusing_a_seal_it_must_not_interpret_says_its_rows_stay_aborted() {
+        let mut sa = quarantined_by_confirm();
+        run_clean_full_verify(&mut sa);
+        let adopted = InterruptedSession::adopt_aborted(&sa.conn, sa.volume_id)
+            .unwrap()
+            .expect("fixture premise: adoptable");
+        let seal_pos = adopted
+            .built
+            .layout
+            .entries
+            .iter()
+            .find(|e| matches!(e.kind, ZoneKind::SealMarker))
+            .expect("layout has a seal marker")
+            .position as usize;
+        // The same length, so the file's blocks are unchanged.
+        let text = String::from_utf8_lossy(&sa.store.files[seal_pos]).into_owned();
+        assert!(text.contains("requires = [\"mlkem768x25519\"]"), "{text}");
+        let text = text.replacen(
+            "requires = [\"mlkem768x25519\"]",
+            "requires = [\"future-feature\"]",
+            1,
+        );
+        assert_eq!(text.len(), sa.store.files[seal_pos].len());
+        sa.store.files[seal_pos] = text.into_bytes();
+        let why = format::parse_seal_marker(&String::from_utf8_lossy(&sa.store.files[seal_pos]))
+            .expect("the seal parses, to be refused by name")
+            .refusal()
+            .expect("this tapectl must not interpret it");
+
+        let mut store = NoWriteStore(std::mem::replace(&mut sa.store, MemStore::new(BS as usize)));
+        let msg =
+            match adopted
+                .resume_checking(&sa.conn, &sa.keys, SliceCheck::Size, &mut store, || false)
+            {
+                Err(e) => e.to_string(),
+                Ok(ResumeOutcome::Confirming(_)) => {
+                    panic!("expected the resume to refuse, got Confirming")
+                }
+                Ok(ResumeOutcome::Quarantined(q)) => {
+                    panic!(
+                        "expected the resume to refuse, got Quarantined: {:?}",
+                        q.reason
+                    )
+                }
+                Ok(_) => panic!("expected the resume to refuse"),
+            };
+        assert_eq!(
+            msg,
+            format!(
+                "volume resume: {why}. Nothing was written; the session's `writes` rows stay \
+                 `aborted` and the sealed cartridge is untouched."
+            )
+        );
+        let condition: String = sa
+            .conn
+            .query_row(
+                "SELECT observed_condition FROM volumes WHERE id = ?1",
+                params![sa.volume_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(condition, "ok", "a refusal is no quarantine");
+        let statuses: Vec<String> = sa
+            .conn
+            .prepare("SELECT status FROM writes WHERE volume_id = ?1")
+            .unwrap()
+            .query_map(params![sa.volume_id], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(!statuses.is_empty());
+        assert!(statuses.iter().all(|s| s == "aborted"), "{statuses:?}");
+    }
+
     /// Condition 1: the seal is RECORDED, never inferred. With `sealed_at`
     /// NULL, everything else in place, there is nothing sealed to re-confirm.
     #[test]
@@ -12516,6 +12979,78 @@ mod tests {
                     .unwrap(),
             );
             assert_eq!(done.unwritten_units, ["c"]);
+        }
+
+        /// #649 P5, before the planned position (ADR-0012 item 345): the
+        /// same tape as the test above, its short seal at K+1 stating a
+        /// feature this tapectl does not know (§1.2 rule 1). Rule 6 accepts
+        /// it there (it may be a newer tapectl's sealed tape), and it gets
+        /// the one handling a seal this tapectl must not interpret gets at
+        /// the planned position: the resume refuses and names the seal's
+        /// requirement, in the readers' words. Before #649 it quarantined.
+        /// Nothing is written, nothing is recorded.
+        #[test]
+        fn a_resume_refuses_a_short_seal_it_must_not_interpret_and_never_quarantines() {
+            let (s, interrupted, mut store, k) = sealed_short_unrecorded();
+            let at = k as usize + 1;
+            // The same length, so the file's blocks are unchanged.
+            let text = String::from_utf8_lossy(&store.files[at]).into_owned();
+            assert!(text.contains("requires = [\"mlkem768x25519\"]"), "{text}");
+            let text = text.replacen(
+                "requires = [\"mlkem768x25519\"]",
+                "requires = [\"future-feature\"]",
+                1,
+            );
+            assert_eq!(text.len(), store.files[at].len());
+            store.files[at] = text.into_bytes();
+            let why = parsed_seal(&store.files[at])
+                .refusal()
+                .expect("this tapectl must not interpret it");
+            assert!(why.contains("\"future-feature\""), "{why}");
+
+            let mut store = NoWriteStore(store);
+            let err = match interrupted.resume_checking(
+                &s.conn,
+                &s.keys,
+                SliceCheck::Size,
+                &mut store,
+                || false,
+            ) {
+                Err(e) => e.to_string(),
+                Ok(ResumeOutcome::Quarantined(q)) => {
+                    panic!(
+                        "expected the resume to refuse, got Quarantined: {:?}",
+                        q.reason
+                    )
+                }
+                Ok(ResumeOutcome::Confirming(_)) => {
+                    panic!("expected the resume to refuse, got Confirming")
+                }
+                Ok(_) => panic!("expected the resume to refuse"),
+            };
+            assert_eq!(
+                err,
+                format!(
+                    "volume resume: {why}. Nothing was written; the session stays \
+                     `interrupted`."
+                ),
+                "the readers' words, verbatim, in resume's frame"
+            );
+            assert_eq!(volume(&s), ("initialized".into(), None, "ok".into()));
+            let sealed_at: Option<String> = s
+                .conn
+                .query_row(
+                    "SELECT sealed_at FROM volumes WHERE id = ?1",
+                    params![s.volume_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(sealed_at, None, "a refused seal is never recorded");
+            assert!(
+                rows(&s).iter().all(|(_, w, _)| w == "interrupted"),
+                "{:?}",
+                rows(&s)
+            );
         }
 
         /// Step 1: `sealed_at` and `ended_after` are recorded, and the seal
