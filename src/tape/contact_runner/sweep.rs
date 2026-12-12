@@ -100,6 +100,21 @@ pub(crate) enum Swept {
 /// read-slices`, `volume verify`), which run with no config by design (the
 /// DR machine with keys and no `drive add`, ADR-0005). An heir saw it twice,
 /// as a raw tracing line, on a restore that needed nothing from it.
+///
+/// **Why `volume verify` alone also says it on its report** (issue #650 D6,
+/// ADR-0012 item 345). Item 220 ruled out the raw tracing line on the read
+/// paths, not the fact: its own fix kept verify's `note:` (and
+/// `drive_health_note` in `--json`, issue #187) and made only the line
+/// debug. The note follows what a read path's report holds of its sweep.
+/// A full verify records its evidence from the sweep, namely the read-error
+/// rates `read_errors::record_for_verify` takes from page 0x03 against its
+/// verification session (issue #421). With no backend that record is
+/// missing, and the report says so. Restore, raw-volume, read-slices,
+/// compact-read, identify and catalog rebuild keep nothing from their sweep
+/// in what they report. Their sweep is the contact's bookkeeping, and a
+/// missing one changes nothing they say, so they keep the debug line and no
+/// note. The note is set in one place, verify's `after_sweep`, from
+/// [`Swept::Unattributed`], and says the fact once.
 pub(super) fn note_unattributed(reading: health::Reading, unattributed: &str) {
     if unattributed_is_debug(reading) {
         tracing::debug!(target: LOG_TARGET, "{unattributed}");
