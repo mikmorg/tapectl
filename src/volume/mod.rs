@@ -16,6 +16,7 @@ pub(crate) mod loaded;
 pub mod manifest;
 pub mod raw;
 pub mod rebuild;
+pub mod request;
 pub mod restore;
 pub mod restore_record;
 pub mod rewrite;

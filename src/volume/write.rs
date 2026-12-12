@@ -21,6 +21,10 @@ use crate::util::{HashingWriter, TruncatingWriter};
 
 use crate::store::{ConfirmPlan, OpenMode, Store, TapeStore, Tier};
 
+pub use super::request::{
+    CartridgeNaming, InitRequest, ResumeRequest, WriteDrive, WriteFlags, WriteRequest,
+};
+
 use super::adopt_lost;
 use super::binding;
 use super::build::{self, BuildInputs, BuildSlice, BuildUnit, SpanSlice, TenantInfo, UnitSpan};
