@@ -147,16 +147,11 @@ pub struct DeviceRunDrive<'a> {
 
 impl RunDrive for DeviceRunDrive<'_> {
     fn init(&self, label: &str) -> Result<crate::volume::write::Initialized> {
-        crate::volume::write::volume_init_barcoded(
+        crate::volume::write::volume_init(
             self.conn,
             self.config,
-            label,
-            self.device,
-            self.block_size,
-            false,
-            None,
-            None,
-            None,
+            crate::volume::write::InitRequest::new(label),
+            crate::volume::write::WriteDrive::device(self.device, self.block_size),
         )
     }
 

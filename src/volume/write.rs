@@ -164,7 +164,7 @@ fn volume_uuid(conn: &Connection, volume_id: i64) -> Result<String> {
 /// amendment rules that every contact takes ONE log-page sweep, `volume
 /// init` included — it is the first contact a cartridge gets on a drive,
 /// so its reading is the baseline every later trend starts from. It sits
-/// in [`volume_init_contacted`] after [`volume_init_in_contact`] returns:
+/// in [`volume_init_contacted_barcoded`] after [`volume_init_in_contact`] returns:
 /// after File 0 is written, after the binding has committed and the contact
 /// has named its cartridge, and on EVERY outcome the contact saw — a
 /// refusal after the MAM read (no medium serial, an unwritable generation, a
@@ -172,64 +172,38 @@ fn volume_uuid(conn: &Connection, volume_id: i64) -> Result<String> {
 /// only a refusal BEFORE the contact opened takes none, because nothing was
 /// in the drive as far as the command is concerned. Best-effort throughout:
 /// the reading can never fail or refuse the init.
-#[allow(clippy::too_many_arguments)] // conn/config + label/device/block_size + force + the two ADR-0010 declarations
-pub fn volume_init(
-    conn: &Connection,
+///
+/// **The request (ADR-0012 item 343).** `req.flags.force` is `--force`, the
+/// only flag init reads; `req.generation` is `--generation`; and
+/// `req.cartridge` is `--cartridge` (a registered cartridge to bind to when
+/// the chip's serial matches no row) and `--barcode` (ADR-0012 item 219: the
+/// sticker a cartridge being registered, or one still wearing its chip
+/// serial as a placeholder, takes at this init; `None` gives it the volume's
+/// label; either way the chip serial stays the identity,
+/// [`binding::plan_first_barcode`]). `drive` is the device, or a store
+/// standing in for its open ([`WriteDrive::over`]).
+pub fn volume_init<'c>(
+    conn: &'c Connection,
     config: &Config,
-    label: &str,
-    device: &str,
-    block_size: usize,
-    force: bool,
-    declared_media: Option<&str>,
-    cartridge_barcode: Option<&str>,
-) -> Result<Initialized> {
-    volume_init_barcoded(
-        conn,
-        config,
-        label,
-        device,
-        block_size,
-        force,
-        declared_media,
-        cartridge_barcode,
-        None,
-    )
-}
-
-/// [`volume_init`], with `--barcode` (ADR-0012 item 219): the sticker a
-/// cartridge being registered, or one still wearing its chip serial as a
-/// placeholder, takes at this init. `None` gives it the volume's label;
-/// either way the chip serial stays the identity
-/// ([`binding::plan_first_barcode`]).
-#[allow(clippy::too_many_arguments)]
-pub fn volume_init_barcoded(
-    conn: &Connection,
-    config: &Config,
-    label: &str,
-    device: &str,
-    block_size: usize,
-    force: bool,
-    declared_media: Option<&str>,
-    cartridge_barcode: Option<&str>,
-    barcode: Option<&str>,
+    req: InitRequest<'_>,
+    drive: WriteDrive<'c, '_>,
 ) -> Result<Initialized> {
     // The contact cannot be opened here: every refusal above the MAM read
     // below — a label that already exists, no backend, an empty drive — is a
     // command that never reached a cartridge. See [`ContactSlot`]: the
     // contact runner opens it at the read and closes it (issue #650 D1).
-    let mut contact = ContactSlot::empty();
+    let (device, block_size, store, mut contact) = drive.into_parts();
     volume_init_contacted_barcoded(
         conn,
         config,
-        label,
+        req.label,
         device,
         block_size,
-        force,
-        declared_media,
-        cartridge_barcode,
-        barcode,
+        req.flags.force,
+        req.generation,
+        req.cartridge,
         &mut contact,
-        ContactStore::Device,
+        store,
     )
 }
 
@@ -272,11 +246,10 @@ pub enum ContactStore<'s> {
     Injected(&'s mut dyn Store),
 }
 
-/// [`volume_init_contacted_barcoded`] with no `--barcode`: the tests' and
-/// the span proofs' seam, whose cartridges take the volume's label.
-#[cfg(test)]
+/// [`volume_init`]'s body, around its contact: the refusals before the MAM
+/// read, then the contact runner around [`volume_init_in_contact`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn volume_init_contacted<'c>(
+fn volume_init_contacted_barcoded<'c>(
     conn: &'c Connection,
     config: &Config,
     label: &str,
@@ -287,40 +260,8 @@ pub(crate) fn volume_init_contacted<'c>(
     // generation. Only consulted when nothing could be detected; an error
     // when it contradicts a detected density code.
     declared_media: Option<&str>,
-    // `--cartridge <CARTRIDGE>`: bind to this already-registered cartridge
-    // (by barcode or chip serial) when the medium's serial matches no row
-    // (or no serial is readable).
-    cartridge_barcode: Option<&str>,
-    contact: &mut ContactSlot<'c>,
-    store: ContactStore<'_>,
-) -> Result<Initialized> {
-    volume_init_contacted_barcoded(
-        conn,
-        config,
-        label,
-        device,
-        block_size,
-        force,
-        declared_media,
-        cartridge_barcode,
-        None,
-        contact,
-        store,
-    )
-}
-
-/// [`volume_init_contacted`] with `--barcode` ([`volume_init_barcoded`]).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn volume_init_contacted_barcoded<'c>(
-    conn: &'c Connection,
-    config: &Config,
-    label: &str,
-    device: &str,
-    block_size: usize,
-    force: bool,
-    declared_media: Option<&str>,
-    cartridge_barcode: Option<&str>,
-    barcode: Option<&str>,
+    // `--cartridge` and `--barcode`, as one typed field.
+    naming: CartridgeNaming<'_>,
     contact: &mut ContactSlot<'c>,
     store: ContactStore<'_>,
 ) -> Result<Initialized> {
@@ -403,8 +344,7 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
                 block_size,
                 force,
                 declared_media,
-                cartridge_barcode,
-                barcode,
+                naming,
                 backend,
                 drive_gen,
                 det,
@@ -423,7 +363,7 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
 }
 
 /// Everything `volume init` does INSIDE its contact, from the fact refusals
-/// through the File 0 write — split from [`volume_init_contacted`] (issue
+/// through the File 0 write — split from [`volume_init_contacted_barcoded`] (issue
 /// #339) so that function can take the post-command sweep after this one
 /// returns, whichever way it returned. The body is unchanged by the split:
 /// the six ADR-0010/ADR-0012 fact checks, the capacity resolution, the
@@ -437,14 +377,17 @@ pub(crate) fn volume_init_in_contact<'c>(
     block_size: usize,
     force: bool,
     declared_media: Option<&str>,
-    cartridge_barcode: Option<&str>,
-    barcode: Option<&str>,
+    naming: CartridgeNaming<'_>,
     backend: &crate::config::LtoBackendConfig,
     drive_gen: crate::media::Generation,
     det: &crate::tape::media_detect::Detected,
     contact: &contact::ContactGuard<'c>,
     store: ContactStore<'_>,
 ) -> Result<Initialized> {
+    let CartridgeNaming {
+        cartridge: cartridge_barcode,
+        barcode,
+    } = naming;
     let declared = match declared_media {
         Some(m) => Some(crate::media::Generation::parse(m).ok_or_else(|| {
             TapectlError::Other(format!(
@@ -2988,35 +2931,6 @@ fn volume_write_in_contact<'c>(
         eprintln!("{waiting}");
     }
     Ok(layout_snapshot)
-}
-
-/// Test seam for integration tests (tests/restore_memory.rs, #571): `volume init` over any
-/// Store. Production code goes through volume_init / volume_init_barcoded.
-#[doc(hidden)]
-pub fn volume_init_over_store_for_tests(
-    conn: &Connection,
-    config: &Config,
-    label: &str,
-    device: &str,
-    block_size: usize,
-    barcode: Option<&str>,
-    store: &mut dyn Store,
-) -> Result<()> {
-    let mut slot = ContactSlot::empty();
-    volume_init_contacted_barcoded(
-        conn,
-        config,
-        label,
-        device,
-        block_size,
-        false,
-        None,
-        barcode,
-        None,
-        &mut slot,
-        ContactStore::Injected(store),
-    )
-    .map(|_| ())
 }
 
 /// Test seam for integration tests (tests/restore_memory.rs, #571): `volume write` over any
@@ -22545,12 +22459,8 @@ mod tests {
             volume_init(
                 &conn,
                 &config,
-                "JI-NEW",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                None,
-                None,
+                InitRequest::new("JI-NEW"),
+                WriteDrive::device(GENCHK_DEVICE, 512 * 1024),
             )
             .unwrap_err();
             volume_write(
@@ -23029,12 +22939,8 @@ mod tests {
             let err = volume_init(
                 &conn,
                 &config,
-                "IC-NEW",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                None,
-                None,
+                InitRequest::new("IC-NEW"),
+                WriteDrive::device(GENCHK_DEVICE, 512 * 1024),
             )
             .unwrap_err()
             .to_string();
@@ -23058,20 +22964,13 @@ mod tests {
             let conn = crate::db::open_memory().unwrap();
             let tmp = tempfile::TempDir::new().unwrap();
             let config = lto8_config(tmp.path());
-            let mut slot = ContactSlot::empty().with_drive_identity(identity);
-            let r = volume_init_contacted(
+            let r = volume_init(
                 &conn,
                 &config,
-                "IC-DRIVE",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                None,
-                None,
-                &mut slot,
-                ContactStore::Device,
+                InitRequest::new("IC-DRIVE"),
+                WriteDrive::device(GENCHK_DEVICE, 512 * 1024).with_drive_identity(identity),
             );
-            let err = slot.finish_result(r).unwrap_err().to_string();
+            let err = r.unwrap_err().to_string();
             assert!(err.contains("no medium serial"), "{err}");
             let (operation, outcome, _) = only_contact(&conn);
             assert_eq!(operation, "volume init");
@@ -23164,7 +23063,7 @@ mod tests {
         ///
         /// Negative control (run by hand, not committed): delete the sweep
         /// from `ContactSlot::run` (`tape::contact_runner`, which
-        /// `volume_init_contacted` runs its contact through, ADR-0012 item
+        /// `volume_init_contacted_barcoded` runs its contact through, ADR-0012 item
         /// 343) and this fails at the journal assertion with an empty list —
         /// which is what reverts the ruling.
         #[test]
@@ -23185,26 +23084,24 @@ mod tests {
             .unwrap();
 
             let src = std::cell::RefCell::new(FixtureSource::default());
-            let mut slot = ContactSlot::empty()
-                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
-                .with_log_source(&src);
             let mut store = crate::store::MemStore::new(512 * 1024);
-            let r = volume_init_contacted(
+            let r = volume_init(
                 &conn,
                 &config,
-                "MI-NEW",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                None,
-                Some("MEM-INIT-1"),
-                &mut slot,
-                ContactStore::Injected(&mut store),
+                InitRequest {
+                    label: "MI-NEW",
+                    flags: WriteFlags::default(),
+                    generation: None,
+                    cartridge: CartridgeNaming {
+                        cartridge: Some("MEM-INIT-1"),
+                        barcode: None,
+                    },
+                },
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store)
+                    .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                    .with_log_source(&src),
             );
-            let volume_id = slot
-                .finish_result(r)
-                .expect("init on a blank MemStore succeeds")
-                .volume_id;
+            let volume_id = r.expect("init on a blank MemStore succeeds").volume_id;
 
             // The init did its job: one File 0 carrying the label, the
             // volume row bound to the named cartridge, the contact closed ok.
@@ -23250,23 +23147,24 @@ mod tests {
             )
             .unwrap();
             let src = std::cell::RefCell::new(FixtureSource::default());
-            let mut slot = ContactSlot::empty()
-                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
-                .with_log_source(&src);
             let mut store = crate::store::MemStore::new(512 * 1024);
-            let r = volume_init_contacted(
+            let r = volume_init(
                 &conn,
                 &config,
-                "MI-D4",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                None,
-                Some("MEM-INIT-D4"),
-                &mut slot,
-                ContactStore::Injected(&mut store),
+                InitRequest {
+                    label: "MI-D4",
+                    flags: WriteFlags::default(),
+                    generation: None,
+                    cartridge: CartridgeNaming {
+                        cartridge: Some("MEM-INIT-D4"),
+                        barcode: None,
+                    },
+                },
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store)
+                    .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                    .with_log_source(&src),
             );
-            let made = slot.finish_result(r).expect("init succeeds").volume_id;
+            let made = r.expect("init succeeds").volume_id;
             let reading: Option<i64> = conn
                 .query_row("SELECT volume_id FROM health_logs", [], |r| r.get(0))
                 .unwrap();
@@ -23303,24 +23201,24 @@ mod tests {
             )
             .unwrap();
             let src = std::cell::RefCell::new(FixtureSource::default());
-            let mut slot = ContactSlot::empty()
-                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
-                .with_log_source(&src);
             let mut store = crate::store::MemStore::new(512 * 1024);
             let (r, started) = crate::progress::phases_started_in(|| {
-                let r = volume_init_contacted(
+                volume_init(
                     &conn,
                     &config,
-                    "MI-D5",
-                    GENCHK_DEVICE,
-                    512 * 1024,
-                    false,
-                    None,
-                    Some("MEM-INIT-D5"),
-                    &mut slot,
-                    ContactStore::Injected(&mut store),
-                );
-                slot.finish_result(r)
+                    InitRequest {
+                        label: "MI-D5",
+                        flags: WriteFlags::default(),
+                        generation: None,
+                        cartridge: CartridgeNaming {
+                            cartridge: Some("MEM-INIT-D5"),
+                            barcode: None,
+                        },
+                    },
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store)
+                        .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                        .with_log_source(&src),
+                )
             });
             r.expect("positive control: the init succeeds");
             assert_eq!(once_each(&started), (1, 1), "volume init: {started:?}");
@@ -23362,23 +23260,24 @@ mod tests {
             )
             .unwrap();
             let src = std::cell::RefCell::new(FixtureSource::default());
-            let mut slot = ContactSlot::empty()
-                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
-                .with_log_source(&src);
             let mut store = crate::store::MemStore::new(512 * 1024);
             let _capture = crate::progress::start_capture();
             crate::progress::phase("outer", None).done();
-            let made = volume_init_contacted(
+            let made = volume_init(
                 &conn,
                 &config,
-                "MI-OWN",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                None,
-                Some("MEM-INIT-OWN"),
-                &mut slot,
-                ContactStore::Injected(&mut store),
+                InitRequest {
+                    label: "MI-OWN",
+                    flags: WriteFlags::default(),
+                    generation: None,
+                    cartridge: CartridgeNaming {
+                        cartridge: Some("MEM-INIT-OWN"),
+                        barcode: None,
+                    },
+                },
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store)
+                    .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                    .with_log_source(&src),
             )
             .expect("positive control: the init succeeds")
             .volume_id;
@@ -23438,21 +23337,21 @@ mod tests {
             let held = crate::staging::lock::acquire_volume(&holder, next_id, "ELSEWHERE").unwrap();
 
             let init = |conn: &Connection, store: &mut crate::store::MemStore| {
-                let mut slot = ContactSlot::empty()
-                    .with_drive_identity(identity_with_serial(Some("XYZZY_A1")));
-                let r = volume_init_contacted(
+                volume_init(
                     conn,
                     &config,
-                    "LI-NEW",
-                    GENCHK_DEVICE,
-                    512 * 1024,
-                    false,
-                    None,
-                    Some("LOCK-INIT-1"),
-                    &mut slot,
-                    ContactStore::Injected(store),
-                );
-                slot.finish_result(r)
+                    InitRequest {
+                        label: "LI-NEW",
+                        flags: WriteFlags::default(),
+                        generation: None,
+                        cartridge: CartridgeNaming {
+                            cartridge: Some("LOCK-INIT-1"),
+                            barcode: None,
+                        },
+                    },
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store)
+                        .with_drive_identity(identity_with_serial(Some("XYZZY_A1"))),
+                )
             };
 
             let mut store = crate::store::MemStore::new(512 * 1024);
@@ -23503,22 +23402,15 @@ mod tests {
             let tmp = tempfile::TempDir::new().unwrap();
             let config = lto8_config(tmp.path());
             let src = std::cell::RefCell::new(FixtureSource::default());
-            let mut slot = ContactSlot::empty()
-                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
-                .with_log_source(&src);
-            let r = volume_init_contacted(
+            let r = volume_init(
                 &conn,
                 &config,
-                "IC-SWEEP",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                None,
-                None,
-                &mut slot,
-                ContactStore::Device,
+                InitRequest::new("IC-SWEEP"),
+                WriteDrive::device(GENCHK_DEVICE, 512 * 1024)
+                    .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                    .with_log_source(&src),
             );
-            let err = slot.finish_result(r).unwrap_err().to_string();
+            let err = r.unwrap_err().to_string();
             assert!(err.contains("no medium serial"), "{err}");
             let (operation, outcome, _) = only_contact(&conn);
             assert_eq!(operation, "volume init");
@@ -23553,12 +23445,8 @@ mod tests {
             volume_init(
                 &conn,
                 &config,
-                "IC-DUP",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                None,
-                None,
+                InitRequest::new("IC-DUP"),
+                WriteDrive::device(GENCHK_DEVICE, 512 * 1024),
             )
             .unwrap_err();
             assert_eq!(contact_count(&conn), 0);
@@ -25789,7 +25677,7 @@ mod tests {
         fn volume_init_parses_capacity_override_decimally() {
             const SRC: &str = include_str!("write.rs");
             // The parse lives in the inner function since issue #339 split
-            // it out of `volume_init_contacted` (which now holds only the
+            // it out of `volume_init_contacted_barcoded` (which now holds only the
             // contact and its sweep). The call moved, so the citation moved.
             let f = "fn volume_init_in_contact";
             let start = SRC.find(f).unwrap_or_else(|| panic!("no fn {f}"));
@@ -29733,8 +29621,7 @@ mod tests {
                 BS,
                 force,
                 None,
-                cartridge,
-                barcode,
+                CartridgeNaming { cartridge, barcode },
                 backend,
                 drive_gen,
                 det,
@@ -30656,8 +30543,10 @@ mod tests {
                 BS,
                 false,
                 declared,
-                cartridge,
-                None,
+                CartridgeNaming {
+                    cartridge,
+                    barcode: None,
+                },
                 backend,
                 drive_gen,
                 det,
@@ -31478,20 +31367,21 @@ mod layout_3_tables_tests {
             )
             .unwrap();
             let mut medium = MemStore::new(BS);
-            let mut slot = ContactSlot::empty();
-            let r = write::volume_init_contacted(
+            write::volume_init(
                 &self.conn,
                 &self.config,
-                label,
-                DEVICE,
-                BS,
-                false,
-                None,
-                Some(&barcode),
-                &mut slot,
-                ContactStore::Injected(&mut medium),
-            );
-            slot.finish_result(r).unwrap();
+                write::InitRequest {
+                    label,
+                    flags: write::WriteFlags::default(),
+                    generation: None,
+                    cartridge: write::CartridgeNaming {
+                        cartridge: Some(&barcode),
+                        barcode: None,
+                    },
+                },
+                write::WriteDrive::over(DEVICE, BS, &mut medium),
+            )
+            .unwrap();
             medium
         }
 

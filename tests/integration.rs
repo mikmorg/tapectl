@@ -170,7 +170,8 @@ impl StagedHome {
     fn write(&self) -> tapectl::store::MemStore {
         use tapectl::cli::cartridge::CartridgeCommands;
         use tapectl::volume::write::{
-            volume_init_over_store_for_tests, volume_write_over_store_for_tests,
+            volume_init, volume_write_over_store_for_tests, CartridgeNaming, InitRequest,
+            WriteDrive,
         };
 
         tapectl::cli::cartridge::run(
@@ -189,14 +190,18 @@ impl StagedHome {
         )
         .unwrap();
         let mut tape = tapectl::store::MemStore::new(MEM_BLOCK);
-        volume_init_over_store_for_tests(
+        // The old seam's `barcode` argument fed `--cartridge`.
+        volume_init(
             &self.conn,
             &self.config,
-            "MEM001",
-            MEM_DEVICE,
-            MEM_BLOCK,
-            Some("MEM001-STK"),
-            &mut tape,
+            InitRequest {
+                cartridge: CartridgeNaming {
+                    cartridge: Some("MEM001-STK"),
+                    barcode: None,
+                },
+                ..InitRequest::new("MEM001")
+            },
+            WriteDrive::over(MEM_DEVICE, MEM_BLOCK, &mut tape),
         )
         .unwrap();
         volume_write_over_store_for_tests(

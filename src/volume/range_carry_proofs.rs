@@ -187,20 +187,20 @@ impl RewriteSteps for MemSteps<'_> {
         self.log.borrow_mut().push(format!("init {label}"));
         let mut tapes = self.tapes.borrow_mut();
         let mut medium = tapes.remove(&self.source).expect("the cartridge's medium");
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_init_contacted(
+        let r = write::volume_init(
             &self.h.conn,
             &self.h.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            None,
-            Some(&self.barcode()),
-            &mut slot,
-            ContactStore::Injected(&mut medium),
+            write::InitRequest {
+                label,
+                flags: write::WriteFlags::default(),
+                generation: None,
+                cartridge: write::CartridgeNaming {
+                    cartridge: Some(&self.barcode()),
+                    barcode: None,
+                },
+            },
+            write::WriteDrive::over(DEVICE, BS, &mut medium),
         );
-        let r = slot.finish_result(r);
         tapes.insert(label.to_string(), medium);
         r
     }

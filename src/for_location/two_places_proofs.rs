@@ -161,21 +161,21 @@ impl Home {
         )
         .unwrap();
         let mut medium = MemStore::new(BS);
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_init_contacted(
+        write::volume_init(
             &self.conn,
             &self.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            None,
-            Some(&barcode),
-            &mut slot,
-            ContactStore::Injected(&mut medium),
-        );
-        slot.finish_result(r)
-            .unwrap_or_else(|e| panic!("volume init {label}: {e}"));
+            write::InitRequest {
+                label,
+                flags: write::WriteFlags::default(),
+                generation: None,
+                cartridge: write::CartridgeNaming {
+                    cartridge: Some(&barcode),
+                    barcode: None,
+                },
+            },
+            write::WriteDrive::over(DEVICE, BS, &mut medium),
+        )
+        .unwrap_or_else(|e| panic!("volume init {label}: {e}"));
         self.tapes.insert(label.to_string(), medium);
     }
 

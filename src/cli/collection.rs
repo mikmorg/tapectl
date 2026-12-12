@@ -3004,20 +3004,20 @@ mod run_tests {
         fn init(&self, label: &str) -> Result<Initialized> {
             self.calls.borrow_mut().push(format!("init {label}"));
             let mut medium = self.medium.borrow_mut();
-            let mut slot = ContactSlot::empty();
-            let r = write::volume_init_contacted(
+            write::volume_init(
                 &self.home.conn,
                 &self.home.config,
-                label,
-                DEVICE,
-                BS,
-                false,
-                None,
-                Some(CARTRIDGE),
-                &mut slot,
-                ContactStore::Injected(&mut *medium),
-            );
-            slot.finish_result(r)
+                write::InitRequest {
+                    label,
+                    flags: write::WriteFlags::default(),
+                    generation: None,
+                    cartridge: write::CartridgeNaming {
+                        cartridge: Some(CARTRIDGE),
+                        barcode: None,
+                    },
+                },
+                write::WriteDrive::over(DEVICE, BS, &mut *medium),
+            )
         }
 
         fn write(&self, label: &str, full_confirm: bool, scope: WriteScope) -> Result<()> {

@@ -399,12 +399,8 @@ fn write_volume(name: &str, label: &str, units: &[(&str, &str, usize)]) -> Harne
     volume::write::volume_init(
         &h.conn,
         &h.config,
-        label,
-        &tape_dev(),
-        BLOCK_SIZE,
-        false,
-        None,
-        None,
+        volume::write::InitRequest::new(label),
+        volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
     )
     .unwrap();
     volume::write::volume_write(
@@ -877,12 +873,8 @@ fn mhvtl_no_plaintext_tenant_metadata() {
     volume::write::volume_init(
         &h.conn,
         &h.config,
-        label,
-        &tape_dev(),
-        BLOCK_SIZE,
-        false,
-        None,
-        None,
+        volume::write::InitRequest::new(label),
+        volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
     )
     .unwrap();
     volume::write::volume_write(
@@ -2105,12 +2097,8 @@ fn mhvtl_a_short_seal_at_the_test_hooks_warning_reads_back_over_real_st() {
     volume::write::volume_init(
         &h.conn,
         &h.config,
-        label,
-        &tape_dev(),
-        BLOCK_SIZE,
-        false,
-        None,
-        None,
+        volume::write::InitRequest::new(label),
+        volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
     )
     .unwrap();
     // 30 MiB from BOT: past File 0-3, the envelopes and the two small units
@@ -2303,12 +2291,8 @@ fn mhvtl_a_short_seal_at_the_test_hooks_warning_reads_back_over_real_st() {
         volume::write::volume_init(
             &h.conn,
             &h.config,
-            label2,
-            &tape_dev(),
-            BLOCK_SIZE,
-            false,
-            None,
-            None,
+            volume::write::InitRequest::new(label2),
+            volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
         )?;
         volume::write::volume_write(
             &h.conn,
@@ -2516,12 +2500,8 @@ fn mhvtl_a_seal_lost_past_the_cartridges_end_never_seals() {
     volume::write::volume_init(
         &h.conn,
         &h.config,
-        label,
-        &tape_dev(),
-        BLOCK_SIZE,
-        false,
-        None,
-        None,
+        volume::write::InitRequest::new(label),
+        volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
     )
     .unwrap();
     let written = volume::write::volume_write(

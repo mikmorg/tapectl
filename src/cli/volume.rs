@@ -2039,16 +2039,25 @@ impl WriteSteps for DriveWriteSteps<'_> {
     }
 
     fn init(&self, label: &str, force: bool) -> Result<Initialized> {
-        write::volume_init_barcoded(
+        write::volume_init(
             self.conn,
             self.config,
-            label,
-            self.device,
-            DEFAULT_BLOCK_SIZE,
-            force,
-            None,
-            None,
-            self.barcode.as_deref(),
+            write::InitRequest {
+                label,
+                flags: write::WriteFlags {
+                    force,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false,
+                    assume_yes: false,
+                },
+                generation: None,
+                cartridge: write::CartridgeNaming {
+                    cartridge: None,
+                    barcode: self.barcode.as_deref(),
+                },
+            },
+            write::WriteDrive::device(self.device, DEFAULT_BLOCK_SIZE),
         )
     }
 
@@ -2559,16 +2568,25 @@ pub fn run(
                 ));
             }
             let device = write_device(config, device.as_deref())?;
-            let init = write::volume_init_barcoded(
+            let init = write::volume_init(
                 conn,
                 config,
-                label,
-                &device,
-                DEFAULT_BLOCK_SIZE,
-                *force,
-                generation.as_deref(),
-                cartridge.as_deref(),
-                barcode.as_deref(),
+                write::InitRequest {
+                    label,
+                    flags: write::WriteFlags {
+                        force: *force,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false,
+                        assume_yes: false,
+                    },
+                    generation: generation.as_deref(),
+                    cartridge: write::CartridgeNaming {
+                        cartridge: cartridge.as_deref(),
+                        barcode: barcode.as_deref(),
+                    },
+                },
+                write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
             )?;
             if json_output {
                 crate::render::print_json(&init_json(label, &init));
@@ -6725,7 +6743,7 @@ mod tests {
             let drive = SRC.find("impl WriteSteps for DriveWriteSteps").unwrap();
             assert!(
                 SRC[drive..drive + 1500].contains("write::volume_write_scoped(")
-                    && SRC[drive..drive + 1500].contains("write::volume_init_barcoded("),
+                    && SRC[drive..drive + 1500].contains("write::volume_init("),
                 "DriveWriteSteps is the real init and the real write"
             );
 

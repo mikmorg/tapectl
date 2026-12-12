@@ -1255,12 +1255,8 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
         write::volume_init(
             self.conn,
             self.config,
-            label,
-            self.device,
-            crate::cli::volume::DEFAULT_BLOCK_SIZE,
-            false,
-            None,
-            None,
+            write::InitRequest::new(label),
+            write::WriteDrive::device(self.device, crate::cli::volume::DEFAULT_BLOCK_SIZE),
         )
     }
 
@@ -4989,8 +4985,7 @@ mod tests {
                 REAL_BS,
                 false,
                 None,
-                None,
-                None,
+                write::CartridgeNaming::default(),
                 backend,
                 drive_gen,
                 &det,
