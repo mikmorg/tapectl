@@ -1007,8 +1007,11 @@ pub enum ContactOutcome {
     /// File 0 parsed and its identity matches `expected_label`/`expected_uuid`,
     /// and nothing parseable was found at the seal positions (File 0's own
     /// pointer and, when given, the caller's) -- each either read and not a
-    /// seal marker, or positively past the end of data (issue #460) — safe
-    /// to continue.
+    /// seal marker, or positively past the end of data (issue #460). A write
+    /// or a resume continues only once File 0 also passes
+    /// [`crate::volume::format::check_id_thunk_readable`] (§1.2 rule 1): both
+    /// callers ask it of [`ContactFacts::file0`] before going on (#649 P4,
+    /// ADR-0012 item 345).
     Matches,
     /// File 0 parsed but disagrees with the expected identity, or was
     /// readable yet failed to parse at all (ambiguous is treated as a

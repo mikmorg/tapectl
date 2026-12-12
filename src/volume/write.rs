@@ -6120,6 +6120,10 @@ impl SealedHolder {
 /// And knowing `sealed` (ADR-0012 item 216): what this catalog holds of the
 /// sealed volume [`ContactOutcome::AlreadySealed`] found, which chooses the
 /// way on that refusal offers and nothing else.
+///
+/// Not the whole decision: before it, [`check_fresh_write_contact_on`]
+/// refuses a matching File 0 that §1.2 rule 1 refuses, which `--force`
+/// cannot override (#649 P4, ADR-0012 item 345).
 fn decide_fresh_write_contact_on(
     outcome: &ContactOutcome,
     label: &str,
