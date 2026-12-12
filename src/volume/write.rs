@@ -7050,18 +7050,16 @@ fn damaged_front_index(
 }
 
 /// Whether the seal at `position` (§1.2 rule 6: there, or the last file
-/// when the medium ends before it) reads and names volume `label`: the
-/// third way a verify's contact identifies its tape (#613, #164). The seal
-/// carries the label only. A seal that states what this tapectl does not
-/// know still names its volume; the walk judges the rest of it.
+/// when the medium ends before it) reads, is one rule 6 accepts there
+/// ([`crate::volume::tape_map::accepts`], #644), and names volume `label`:
+/// the third way a verify's contact identifies its tape (#613, #164). The
+/// seal carries the label only. A seal that states what this tapectl does
+/// not know still names its volume (rule 6 accepts it anywhere); the walk
+/// judges the rest of it.
 fn seal_names(store: &mut dyn Store, position: u32, label: &str) -> bool {
-    match crate::store::locate_seal(store, position) {
-        crate::store::SealLocation::File { bytes, .. } => {
-            format::parse_seal_marker(&String::from_utf8_lossy(&bytes))
-                .is_ok_and(|seal| seal.volume == label)
-        }
-        _ => false,
-    }
+    crate::volume::tape_map::find_seal(store, position)
+        .accepted()
+        .is_some_and(|(_, seal)| seal.volume == label)
 }
 
 /// The bytes a full readback of `layout`'s tape reads, block-padded: the
@@ -32476,5 +32474,37 @@ mod layout_3_tables_tests {
             );
         }
         assert!(positions.iter().all(|e| e.type_label != "file_table"));
+    }
+}
+
+#[cfg(test)]
+mod seal_names_tests {
+    //! #644 item 5 (ADR-0012 item 344): verify's contact takes a seal for
+    //! one only where rule 6 accepts it (`tape_map::accepts`).
+    use super::seal_names;
+    use crate::volume::restore::short_tape::{self, LABEL};
+
+    #[test]
+    fn a_seal_rule_6_does_not_accept_names_no_volume() {
+        // The control: a short tape's short seal, before the plan.
+        let mut t = short_tape::short_tape();
+        assert!(seal_names(&mut t.store, t.planned_seal, LABEL));
+        assert!(!seal_names(&mut t.store, t.planned_seal, "OTHER01"));
+
+        // The seal moved one file on: before the plan, it states file_count
+        // = K+2 at position K+2, so it seals no tape ending there.
+        let k = t.ended_after;
+        let seal = t.store.files[k as usize + 1].clone();
+        t.store.files.truncate(k as usize + 1);
+        t.store.syncs.truncate(k as usize + 1);
+        t.store.files.push(seal);
+        t.store.files.insert(4, b"stand-in".to_vec());
+        t.store.syncs.push(false);
+        t.store.syncs.push(false);
+        assert!(k + 2 < t.planned_seal, "the seal stays before the plan");
+        assert!(
+            !seal_names(&mut t.store, t.planned_seal, LABEL),
+            "a seal rule 6 does not accept identified the tape"
+        );
     }
 }
