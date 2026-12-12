@@ -7938,12 +7938,14 @@ pub fn read_slices(
     // resolves — which is exactly why `volume_id` is nullable.
     let from_vol_id: Option<i64> = queries::volume_id(conn, from_label)?;
     // The post-command health reading (issue #320), on every outcome, and
-    // (issue #386) this read's phases, recorded when the volume resolved.
+    // (issue #386) this read's phases, recorded when the volume resolved and
+    // drained when it did not (issue #650 D3), never left for a later
+    // command in this process to record under its own label.
     site.run(
         conn,
         from_vol_id,
         Phases::BOTH,
-        Timings::Volume("volume read-slices"),
+        Timings::VolumeOrDrain("volume read-slices"),
         |_| {
             read_slices_contacted(
                 conn,
@@ -8348,12 +8350,13 @@ pub fn compact_read(
     // `volume compact` this is step 1's contact; step 2's write contact
     // takes its own through `volume_write`. Issue #386: this read's phases,
     // on every outcome, recorded when the volume resolved — as "volume
-    // compact-read" whichever command this contact is.
+    // compact-read" whichever command this contact is — and drained when it
+    // did not (issue #650 D3).
     site.run(
         conn,
         volume_id,
         Phases::BOTH,
-        Timings::Volume("volume compact-read"),
+        Timings::VolumeOrDrain("volume compact-read"),
         |_| compact_read_contacted(conn, config, label, store, site.medium_serial()),
         &mut Plain,
     )

@@ -205,13 +205,13 @@ impl Phases {
 /// "volume compact-read", and a restore as `restore <kind>`.
 #[derive(Clone, Copy)]
 pub(crate) enum Timings<'w> {
-    /// Records nothing and drains nothing.
+    /// Records nothing and drains nothing: the phases are an enclosing
+    /// command's to record (a cartridge swapped in mid-restore).
     None,
-    /// Recorded under the label against the contact's volume — only when
-    /// it has one; otherwise left as they are.
-    Volume(&'w str),
-    /// As `Volume`, and drained (left in the session log only) when the
-    /// contact has no volume.
+    /// Recorded under the label against the contact's volume, or drained
+    /// (left in the session log only) when the contact has none — never
+    /// left for a later command to record under its own label (issue #650
+    /// D3).
     VolumeOrDrain(&'w str),
     /// Always drained: a contact that names no catalog volume.
     Drain,
@@ -385,7 +385,7 @@ impl<'c> OpenContact<'c> {
         }
         follow.after_sweep(contact_id, swept, r);
         match (timings, volume) {
-            (Timings::Volume(label) | Timings::VolumeOrDrain(label), Some(volume_id)) => {
+            (Timings::VolumeOrDrain(label), Some(volume_id)) => {
                 phase_timings::record_drained(
                     conn,
                     label,
@@ -395,7 +395,7 @@ impl<'c> OpenContact<'c> {
             (Timings::VolumeOrDrain(_) | Timings::Drain, _) => {
                 let _ = progress::drain();
             }
-            (Timings::None | Timings::Volume(_), _) => {}
+            (Timings::None, _) => {}
         }
     }
 }
@@ -1864,29 +1864,16 @@ mod tests {
 
     /// R8. A site contact takes exactly the phases its shape names, and its
     /// timings go where they say: recorded under the caller's label against
-    /// the contact's volume, drained, or left alone (the volume-less
-    /// read-slices and compact-read leave theirs, D3).
+    /// the contact's volume, drained, or left alone for an enclosing
+    /// command. (Issue #650 D3 took out the shape that left a volume-less
+    /// contact's phases on the thread, read-slices' and compact-read's.)
     #[test]
     fn the_shape_decides_the_phases_and_the_timings() {
         let config = runner_config();
         let open_and_sweep = ["contact-open", "health-sweep"];
         /// (phases, timings, has a volume, rows recorded, phases left after).
         type Case<'w> = (Phases, Timings<'w>, bool, &'w [&'w str], &'w [&'w str]);
-        let cases: [Case<'_>; 8] = [
-            (
-                Phases::BOTH,
-                Timings::Volume("L"),
-                true,
-                &open_and_sweep,
-                &[],
-            ),
-            (
-                Phases::BOTH,
-                Timings::Volume("L"),
-                false,
-                &[],
-                &open_and_sweep,
-            ),
+        let cases: [Case<'_>; 6] = [
             (
                 Phases::BOTH,
                 Timings::VolumeOrDrain("L"),
