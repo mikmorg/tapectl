@@ -1288,12 +1288,19 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
             self.conn,
             self.paths,
             self.config,
-            label,
-            self.device,
-            crate::cli::volume::DEFAULT_BLOCK_SIZE,
-            self.prewrite_hash,
-            true,
+            write::ResumeRequest::new(
+                label,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: self.prewrite_hash,
+                    full_confirm: true,
+                    assume_yes: false,
+                },
+            ),
+            write::WriteDrive::device(self.device, crate::cli::volume::DEFAULT_BLOCK_SIZE),
         )
+        .map(|_| ())
     }
 
     fn chip_serial(&self) -> Option<String> {

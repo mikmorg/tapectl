@@ -7114,11 +7114,17 @@ fn volume_write_and_resume_refuse_a_volume_whose_seal_could_not_be_read() {
         &conn,
         &paths,
         &config,
-        LABEL,
-        "/nonexistent/tapectl-582-nst",
-        512 * 1024,
-        false,
-        false,
+        tapectl::volume::write::ResumeRequest::new(
+            LABEL,
+            tapectl::volume::write::WriteFlags {
+                force: false,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: false,
+                assume_yes: false,
+            },
+        ),
+        tapectl::volume::write::WriteDrive::device("/nonexistent/tapectl-582-nst", 512 * 1024),
     )
     .unwrap_err()
     .to_string();
@@ -7193,11 +7199,17 @@ fn a_later_clean_read_finishes_the_record_an_unreadable_seal_began() {
         &conn,
         &paths,
         &config,
-        LABEL,
-        "/nonexistent/tapectl-582-nst",
-        512 * 1024,
-        false,
-        false,
+        tapectl::volume::write::ResumeRequest::new(
+            LABEL,
+            tapectl::volume::write::WriteFlags {
+                force: false,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: false,
+                assume_yes: false,
+            },
+        ),
+        tapectl::volume::write::WriteDrive::device("/nonexistent/tapectl-582-nst", 512 * 1024),
     )
     .map(|_| ())
     .unwrap_err()
@@ -7335,11 +7347,17 @@ fn write_and_resume_errors(conn: &rusqlite::Connection) -> [(&'static str, Strin
         conn,
         &paths,
         &config,
-        LABEL,
-        "/nonexistent/tapectl-582-nst",
-        512 * 1024,
-        false,
-        false,
+        tapectl::volume::write::ResumeRequest::new(
+            LABEL,
+            tapectl::volume::write::WriteFlags {
+                force: false,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: false,
+                assume_yes: false,
+            },
+        ),
+        tapectl::volume::write::WriteDrive::device("/nonexistent/tapectl-582-nst", 512 * 1024),
     )
     .map(|_| ())
     .unwrap_err()
@@ -7415,11 +7433,17 @@ fn volume_resume_of_an_aborted_write_does_not_just_say_run_volume_write() {
         &conn,
         &paths,
         &tapectl::config::Config::default(),
-        LABEL,
-        "/nonexistent/tapectl-582-nst",
-        512 * 1024,
-        false,
-        false,
+        tapectl::volume::write::ResumeRequest::new(
+            LABEL,
+            tapectl::volume::write::WriteFlags {
+                force: false,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: false,
+                assume_yes: false,
+            },
+        ),
+        tapectl::volume::write::WriteDrive::device("/nonexistent/tapectl-582-nst", 512 * 1024),
     )
     .unwrap_err()
     .to_string();

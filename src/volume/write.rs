@@ -2942,79 +2942,48 @@ fn volume_write_in_contact<'c>(
 /// The frozen generated zones are re-hashed byte-identical either way.
 ///
 /// `full_confirm` is `--full-confirm`, as on [`volume_write`]: the confirm
-/// this resume runs, or re-enters, reads every file back. What the
-/// interrupted write recorded is kept as [`volume_resume_asked`] keeps it;
-/// this is that function told nothing but `full_confirm`, for a caller that
-/// moves and releases nothing after (`volume rewrite`).
-#[allow(clippy::too_many_arguments)]
-pub fn volume_resume(
-    conn: &Connection,
+/// this resume runs, or re-enters, reads every file back.
+///
+/// The request also carries what `volume resume` was told on its own command
+/// line (`req.flags.full_confirm`, `req.move_to`, `req.keep_staging`;
+/// [`ResumeRequest::new`] tells it nothing but the flags, for a caller that
+/// moves and releases nothing after, `volume rewrite`). The write that began
+/// the session recorded what it asked for once its tape is sealed
+/// ([`session::WriteIntent`], ADR-0012 item 215), and the resume keeps that
+/// too ([`PostSeal::for_resume`]: a full confirm is never downgraded, a
+/// different `--move-to` is refused naming both), saying what it keeps
+/// before the drive is touched. The confirm runs here; the move and the
+/// staging release are the caller's, from the [`PostSeal`] returned once the
+/// volume is sealed and confirmed. A session directory written before
+/// tapectl 1.9.0 records nothing, and the resume does what it was told.
+pub fn volume_resume<'c>(
+    conn: &'c Connection,
     paths: &TapectlPaths,
     config: &Config,
-    label: &str,
-    device: &str,
-    block_size: usize,
-    prewrite_hash: bool,
-    full_confirm: bool,
-) -> Result<()> {
-    volume_resume_asked(
-        conn,
-        paths,
-        config,
-        label,
-        device,
-        block_size,
-        prewrite_hash,
-        &ResumeAsk {
-            full_confirm,
-            ..ResumeAsk::default()
-        },
-    )
-    .map(|_| ())
-}
-
-/// [`volume_resume`], told what `volume resume` was told on its own command
-/// line (`asked`: `--full-confirm`, `--move-to`, `--keep-staging`). The
-/// write that began the session recorded what it asked for once its tape is
-/// sealed ([`session::WriteIntent`], ADR-0012 item 215), and the resume
-/// keeps that too ([`PostSeal::for_resume`]: a full confirm is never
-/// downgraded, a different `--move-to` is refused naming both), saying what
-/// it keeps before the drive is touched. The confirm runs here; the move and
-/// the staging release are the caller's, from the [`PostSeal`] returned once
-/// the volume is sealed and confirmed. A session directory written before
-/// tapectl 1.9.0 records nothing, and the resume does what `asked` says.
-#[allow(clippy::too_many_arguments)]
-pub fn volume_resume_asked(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    label: &str,
-    device: &str,
-    block_size: usize,
-    prewrite_hash: bool,
-    asked: &ResumeAsk,
+    req: ResumeRequest<'_>,
+    drive: WriteDrive<'c, '_>,
 ) -> Result<PostSeal> {
     // See [`ContactSlot`]: resume refuses on the volume's status, on its
     // `writes` rows and on a missing backend long before it reads the MAM,
     // and none of those refusals is a contact. The contact runner opens and
     // closes it.
-    let mut contact = ContactSlot::empty();
+    let (device, block_size, store, mut contact) = drive.into_parts();
     volume_resume_contacted(
         conn,
         paths,
         config,
-        label,
+        req.label,
         device,
         block_size,
-        SliceCheck::from_prewrite_hash(prewrite_hash),
-        asked,
+        SliceCheck::from_prewrite_hash(req.flags.prewrite_hash),
+        &req.asked(),
         &mut contact,
-        ContactStore::Device,
+        store,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn volume_resume_contacted<'c>(
+fn volume_resume_contacted<'c>(
     conn: &'c Connection,
     // See `volume_write`'s `_paths` for why this is unused but kept.
     _paths: &TapectlPaths,
@@ -16122,11 +16091,17 @@ mod tests {
             &conn,
             &paths,
             &config,
-            "L6-REBUILT-R",
-            "/nonexistent/tapectl-resume-rebuilt-test-nst",
-            512 * 1024,
-            false,
-            false, // --full-confirm
+            ResumeRequest::new(
+                "L6-REBUILT-R",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: false,
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-resume-rebuilt-test-nst", 512 * 1024),
         )
         .unwrap_err();
 
@@ -16222,11 +16197,17 @@ mod tests {
             &conn,
             &TapectlPaths::new(tmp.path().join("home")),
             &Config::default(),
-            "L6-LOST",
-            "/nonexistent/tapectl-resume-lost-test-nst",
-            512 * 1024,
-            false,
-            false, // --full-confirm
+            ResumeRequest::new(
+                "L6-LOST",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: false,
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-resume-lost-test-nst", 512 * 1024),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -16778,11 +16759,17 @@ mod tests {
             &conn,
             &paths,
             &config,
-            "L6-QUAR",
-            "/nonexistent/tapectl-resume-status-test-nst",
-            512 * 1024,
-            false,
-            false, // --full-confirm
+            ResumeRequest::new(
+                "L6-QUAR",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: false,
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-resume-status-test-nst", 512 * 1024),
         )
         .unwrap_err();
 
@@ -16869,11 +16856,17 @@ mod tests {
             &conn,
             &paths,
             &config,
-            "L6-PLANNED",
-            "/nonexistent/tapectl-resume-planned-test-nst",
-            512 * 1024,
-            false,
-            false, // --full-confirm
+            ResumeRequest::new(
+                "L6-PLANNED",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: false,
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-resume-planned-test-nst", 512 * 1024),
         )
         .unwrap_err();
 
@@ -16928,11 +16921,20 @@ mod tests {
             &conn,
             &paths,
             &config,
-            "L6-INPROG",
-            "/nonexistent/tapectl-resume-inprogress-test-nst",
-            512 * 1024,
-            false,
-            false, // --full-confirm
+            ResumeRequest::new(
+                "L6-INPROG",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: false,
+                },
+            ),
+            WriteDrive::device(
+                "/nonexistent/tapectl-resume-inprogress-test-nst",
+                512 * 1024,
+            ),
         )
         .unwrap_err();
 
@@ -17054,11 +17056,17 @@ mod tests {
                 conn,
                 &paths,
                 &config,
-                "L6-LIVE",
-                "/nonexistent/tapectl-resume-live-test-nst",
-                512 * 1024,
-                false,
-                false, // --full-confirm
+                ResumeRequest::new(
+                    "L6-LIVE",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false, // --full-confirm
+                        assume_yes: false,
+                    },
+                ),
+                WriteDrive::device("/nonexistent/tapectl-resume-live-test-nst", 512 * 1024),
             )
             .unwrap_err()
         };
@@ -17151,11 +17159,20 @@ mod tests {
             &conn,
             &paths,
             &config,
-            "L6-INTR",
-            "/nonexistent/tapectl-resume-interrupted-test-nst",
-            512 * 1024,
-            false,
-            false, // --full-confirm
+            ResumeRequest::new(
+                "L6-INTR",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: false,
+                },
+            ),
+            WriteDrive::device(
+                "/nonexistent/tapectl-resume-interrupted-test-nst",
+                512 * 1024,
+            ),
         )
         .unwrap_err();
 
@@ -17230,11 +17247,17 @@ mod tests {
             conn,
             &paths,
             &config,
-            label,
-            "/nonexistent/tapectl-resume-pm280-test-nst",
-            512 * 1024,
-            false,
-            false, // --full-confirm
+            ResumeRequest::new(
+                label,
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: false,
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-resume-pm280-test-nst", 512 * 1024),
         )
         .unwrap_err()
     }
@@ -17545,11 +17568,17 @@ mod tests {
             &conn,
             &paths,
             &config,
-            "L6-RESUMEGEN",
-            "/nonexistent/tapectl-resume-gencheck-nst",
-            512 * 1024,
-            false,
-            false, // --full-confirm
+            ResumeRequest::new(
+                "L6-RESUMEGEN",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: false,
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-resume-gencheck-nst", 512 * 1024),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -25786,20 +25815,25 @@ mod tests {
                 asked: &ResumeAsk,
             ) -> (Result<PostSeal>, crate::progress::heard::Heard) {
                 crate::progress::heard::during(|| {
-                    let mut slot = ContactSlot::empty();
-                    let r = volume_resume_contacted(
+                    // `prewrite_hash: false` is `SliceCheck::Size`.
+                    volume_resume(
                         &s.conn,
                         &s.paths,
                         &s.config,
-                        label,
-                        GENCHK_DEVICE,
-                        512 * 1024,
-                        SliceCheck::Size,
-                        asked,
-                        &mut slot,
-                        ContactStore::Injected(store),
-                    );
-                    slot.finish_result(r)
+                        ResumeRequest {
+                            label,
+                            flags: WriteFlags {
+                                force: false,
+                                allow_missing_escrow: false,
+                                prewrite_hash: false,
+                                full_confirm: asked.full_confirm,
+                                assume_yes: false,
+                            },
+                            move_to: asked.move_to.clone(),
+                            keep_staging: asked.keep_staging,
+                        },
+                        WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store),
+                    )
                 })
             }
 

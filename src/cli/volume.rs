@@ -2791,19 +2791,23 @@ pub fn run(
                     ))
                 }
             };
-            let post_seal = write::volume_resume_asked(
+            let post_seal = write::volume_resume(
                 conn,
                 paths,
                 config,
-                label,
-                &device,
-                DEFAULT_BLOCK_SIZE,
-                *prewrite_hash,
-                &write::ResumeAsk {
-                    full_confirm: *full_confirm,
+                write::ResumeRequest {
+                    label,
+                    flags: write::WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: *prewrite_hash,
+                        full_confirm: *full_confirm,
+                        assume_yes: false,
+                    },
                     move_to: move_to.clone(),
                     keep_staging: *keep_staging,
                 },
+                write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
             )?;
             // As for `volume write`: only an `Ok` resume (sealed and
             // confirmed, whichever of its three routes) gets here. Issue #440.
@@ -6762,7 +6766,7 @@ mod tests {
             let body = &run_body
                 [start..start + run_body[start..].find("VolumeCommands::Abort {").unwrap()];
             let call = body
-                .find("write::volume_resume_asked(")
+                .find("write::volume_resume(")
                 .unwrap_or_else(|| panic!("{arm}: no resume"));
             let question = call + body[call..].find(")?;").expect("the resume's own `?`");
             let follow = body
