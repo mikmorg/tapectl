@@ -6946,7 +6946,9 @@ fn close_verify_contact(
     // takes one post-command sweep"), on EVERY outcome — `r` is a value
     // here, not a `?`, so a failed verify is swept exactly as a clean one.
     // Post-command and attached by contact id: `OpenContact::end` closes the
-    // contact first (worded by `VerifyFollow::ending`), then sweeps.
+    // contact first (worded by `VerifyFollow::ending`), then sweeps. The
+    // sweep's trigger and its kind of reading are the site's operation's,
+    // as on every read path; verify spells neither (issue #650 D7).
     // Best-effort throughout: nothing here can fail the verify.
     //
     // Issue #187: the ONE canonicalising resolver (`health_backend`), the
@@ -21977,6 +21979,66 @@ mod tests {
 
             assert_one_verify_sweep(&conn, cid, v, None);
             assert_each_page_read_once(&src.borrow().reads);
+        }
+
+        /// Issue #650 D7 (ADR-0012 item 345): verify's sweep takes its
+        /// trigger (`log_page_journal.trigger`) and its kind of reading
+        /// (`health_logs.operation`) from its site, as every other read
+        /// path does, and spells neither itself. It once hard-coded both
+        /// ("volume verify", `Reading::Verify`). Every caller passes a
+        /// `VolumeVerify` site, so no production path or test could tell
+        /// the two apart. This one runs verify's own seam on a site of
+        /// another operation as well, which only a sweep that reads its
+        /// site gets right.
+        #[test]
+        fn a_verify_sweeps_under_its_sites_trigger_and_reading() {
+            use crate::tape::log_pages::tests::FixtureSource;
+            for op in [Operation::VolumeVerify, Operation::RestoreUnit] {
+                let conn = crate::db::open_memory().unwrap();
+                let data = b"verify seam health fixture bytes. ".repeat(4);
+                seed_one_slice_fixture(
+                    &conn,
+                    "VST-VOL",
+                    "vst-unit",
+                    4,
+                    &data,
+                    "completed",
+                    "staged",
+                );
+                let v = volume_id(&conn, "VST-VOL");
+                let mut store = MemStore::new(4096);
+                let tmp = tempfile::TempDir::new().unwrap();
+                let config = swept_config(tmp.path());
+                let src = std::cell::RefCell::new(FixtureSource::default());
+                let identity = identity_with_serial(Some("XYZZY_A1"));
+                let _ = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "VST-VOL",
+                    v,
+                    4096,
+                    Tier::Integrity,
+                    ContactSite::new(&config, op, TEST_DEVICE, Medium::NoBackend)
+                        .with_drive_identity(&identity)
+                        .with_log_source(&src),
+                );
+                let triggers: Vec<String> = conn
+                    .prepare("SELECT DISTINCT trigger FROM log_page_journal")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                assert_eq!(triggers, [op.as_str()], "{op:?}: the trigger is the site's");
+                let reading: String = conn
+                    .query_row("SELECT operation FROM health_logs", [], |r| r.get(0))
+                    .unwrap_or_else(|e| panic!("{op:?}: one reading: {e}"));
+                assert_eq!(
+                    reading,
+                    op.reading().as_str(),
+                    "{op:?}: the reading is the site's"
+                );
+            }
         }
 
         /// A verify with no label that is refused after File 0 (a tape the
