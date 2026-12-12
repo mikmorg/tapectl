@@ -46,6 +46,12 @@ const LOG_TARGET: &str = "tapectl::volume::write";
 ///
 /// `probe` is the test seam (issue #320): [`HealthProbe::default`] — every
 /// production caller — asks the drive.
+///
+/// `session_id` names the `verification_sessions` row a reading belongs to
+/// (`volume verify`'s, issue #295), `None` everywhere else. The return says
+/// whether a backend claimed the device ([`Swept::Taken`]) or the note above
+/// was all there was ([`Swept::Unattributed`]): the contact runner's
+/// after-sweep steps are told which (ADR-0012 item 343).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_health_best_effort(
     conn: &Connection,
@@ -53,16 +59,34 @@ pub(crate) fn collect_health_best_effort(
     device: &str,
     volume_id: Option<i64>,
     contact_id: Option<i64>,
+    session_id: Option<i64>,
     operation: health::Reading,
     trigger: Operation,
     probe: HealthProbe<'_, '_>,
-) {
+) -> Swept {
     match health_backend(config, device) {
-        Ok(bk) => collect_and_record_health(
-            conn, bk, volume_id, contact_id, None, operation, trigger, probe,
-        ),
-        Err(unattributed) => note_unattributed(operation, &unattributed),
+        Ok(bk) => {
+            collect_and_record_health(
+                conn, bk, volume_id, contact_id, session_id, operation, trigger, probe,
+            );
+            Swept::Taken
+        }
+        Err(unattributed) => {
+            note_unattributed(operation, &unattributed);
+            Swept::Unattributed
+        }
     }
+}
+
+/// What a contact's one sweep did, for the steps that follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Swept {
+    /// A configured backend claimed the device and the sweep was taken
+    /// (whatever it read: a failed page is still a sweep).
+    Taken,
+    /// No backend claimed the device: nothing was read and nothing
+    /// recorded, and [`note_unattributed`] has already said so.
+    Unattributed,
 }
 
 /// Say that a contact's drive matched no configured `[[backends.lto]]`
@@ -136,6 +160,7 @@ pub(crate) fn health_after_read_contact(
         site.device(),
         volume_id,
         contact_id,
+        None,
         health::Reading::Restore,
         site.operation(),
         HealthProbe {

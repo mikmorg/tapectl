@@ -1901,6 +1901,7 @@ pub fn eject(
         device,
         None,
         report.contact_id,
+        None,
         crate::tape::health::Reading::Eject,
         Operation::DriveEject,
         crate::tape::contact_runner::HealthProbe {

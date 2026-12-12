@@ -1265,22 +1265,34 @@ Read error counter page  [0x3]
             "a resume must record the word it means, not 'write'"
         );
 
-        // Half two: the production writer. `volume_resume` is the only caller
-        // that may pass this, and it reaches `record` through
-        // `collect_health_best_effort`'s `operation` parameter — threaded
-        // through by #295 for exactly this flip.
-        let resume_fn = source_of("volume/write.rs")
-            .split("fn volume_resume_contacted")
-            .nth(1)
-            .expect(
-                "positive control: volume_resume_contacted must exist in \
-                 src/volume/write.rs — the scan below is vacuous without it",
-            )
-            .to_string();
+        // Half two: the production writer. Since ADR-0012 item 343 the
+        // contact runner sweeps under `Operation::reading()`, so the pairing
+        // is that one exhaustive match, and `volume_resume` must name
+        // itself to the runner. Its PRODUCTION body only, cut at its own
+        // close: an open-ended split would read the rest of write.rs, its
+        // test module included, and pass on test text (the #342 class).
+        assert_eq!(
+            crate::tape::contact::Operation::VolumeResume.reading(),
+            Reading::Resume,
+            "volume resume's sweep records the reading kind `resume`"
+        );
+        let write = source_of("volume/write.rs");
+        let f = "fn volume_resume_contacted";
+        let start = write.find(f).expect(
+            "positive control: volume_resume_contacted must exist in \
+             src/volume/write.rs — the scan below is vacuous without it",
+        );
+        let end = write[start..].find("\n}\n").unwrap() + start;
+        let resume_fn = &write[start..end];
         assert!(
-            resume_fn.contains("health::Reading::Resume") || resume_fn.contains("Reading::Resume"),
-            "volume_resume_contacted must pass Reading::Resume — a vocabulary \
-             value with no writer is the `read`/`clean` defect ADR-0013 §4 names"
+            !resume_fn[f.len()..].contains("\npub fn ") && resume_fn.contains("contact.run("),
+            "positive control: the cut is volume_resume_contacted's own body, which runs its \
+             contact"
+        );
+        assert!(
+            resume_fn.contains("operation: Operation::VolumeResume,"),
+            "volume_resume_contacted must name itself VolumeResume to the runner — a \
+             vocabulary value with no writer is the `read`/`clean` defect ADR-0013 §4 names"
         );
     }
 
@@ -1362,6 +1374,19 @@ Read error counter page  [0x3]
         // The fifth (ADR-0012 item 343): the contact runner, where the sweep
         // moved from write.rs. Its sweep has no test module; the runner's
         // own is cut the same way.
+        // The sixth (ADR-0012 item 343): tape/contact.rs's production half,
+        // whose `Operation::reading()` is the one place a command's reading
+        // kind is chosen. Its test module is `pub(crate) mod tests`, cut on
+        // that spelling.
+        let contact_full = source_of("tape/contact.rs");
+        let contact_prod = match contact_full.find("#[cfg(test)]\npub(crate) mod tests") {
+            Some(i) => &contact_full[..i],
+            None => &contact_full[..],
+        };
+        assert!(
+            contact_prod.len() < contact_full.len(),
+            "positive control: contact.rs's test module was separated from its production half"
+        );
         let sweep = source_of("tape/contact_runner/sweep.rs");
         let runner_full = source_of("tape/contact_runner.rs");
         let runner_prod = match runner_full.find("#[cfg(test)]\nmod tests") {
@@ -1379,6 +1404,7 @@ Read error counter page  [0x3]
             .chain(drive_prod.lines())
             .chain(sweep.lines())
             .chain(runner_prod.lines())
+            .chain(contact_prod.lines())
             .filter(|l| !l.trim_start().starts_with("//"))
             .map(|l| format!("{l}\n"))
             .collect();
@@ -1398,7 +1424,7 @@ Read error counter page  [0x3]
             let variant = format!("Reading::{reading:?}");
             assert!(
                 crate::tape::contact::tests::contains_identifier(&corpus, &variant),
-                "{variant} has no PRODUCTION writer in src/volume/write.rs, src/tape/poll.rs, src/volume/erase.rs, src/cli/drive.rs or src/tape/contact_runner — a vocabulary \
+                "{variant} has no PRODUCTION writer in src/volume/write.rs, src/tape/poll.rs, src/volume/erase.rs, src/cli/drive.rs, src/tape/contact_runner or src/tape/contact.rs — a vocabulary \
                  value with no writer is exactly the `read`/`clean` defect \
                  ADR-0013 §4 names, and it is a FINDING, not a row to add"
             );

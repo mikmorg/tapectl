@@ -8,10 +8,131 @@
 
 mod sweep;
 
+use rusqlite::Connection;
+
+use crate::config::{Config, LtoBackendConfig};
+use crate::db::phase_timings;
+use crate::error::Result;
+use crate::progress;
+use crate::tape::contact::{ContactGuard, ContactSlot, Medium, Operation};
+use crate::tape::media_detect::Detected;
+
 pub(crate) use sweep::{
     collect_and_record_health, collect_health_best_effort, health_after_read_contact,
     health_backend, note_unattributed, record_health_and_drive, HealthProbe,
 };
+
+// ── The slot family: init, write, resume, adopt-lost, erase ───────────────
+
+/// Where a slot contact opens: at its own MAM read (ADR-0012 item 343). The
+/// command names itself — the runner names no operation of its own, so
+/// `tape::contact`'s operation-vocabulary scan still finds each one at the
+/// command that makes it.
+pub(crate) struct AtRead<'o> {
+    pub(crate) config: &'o Config,
+    pub(crate) operation: Operation,
+    pub(crate) device: &'o str,
+    pub(crate) backend: &'o LtoBackendConfig,
+    /// The contact ROW's volume: `None` for `volume init` (no row exists
+    /// yet) and `cartridge erase`.
+    pub(crate) volume_id: Option<i64>,
+    /// `Some(label)`: the read, the open and the journal are the
+    /// "contact-open" phase, the sweep the "health-sweep" phase, and the
+    /// session's phases are recorded under `label` against `volume_id`
+    /// (when it is `Some`). `None`: no phase and no timings (init and erase
+    /// take none, as before).
+    pub(crate) timed: Option<&'static str>,
+}
+
+impl<'c> ContactSlot<'c> {
+    /// Run a slot contact: the one MAM read, the contact opened from it and
+    /// that read journalled, the command's `body` inside the contact, then
+    /// the one post-command sweep — on every outcome the body had, since
+    /// each of its `?`s returns here — then `after_sweep` and the timings.
+    ///
+    /// The order, each step exactly once:
+    ///
+    /// 1. \[timed\] the "contact-open" phase begins;
+    /// 2. `read()`: nothing before it is a contact (a refusal above this
+    ///    call leaves no row, no journal and no sweep);
+    /// 3. the slot's test seams are taken BEFORE the open (issue #339);
+    /// 4. the contact opens on that read, and the read is journalled under
+    ///    the operation's own hook ([`Operation::own_read_hook`]);
+    /// 5. \[timed\] the phase ends; `body` runs;
+    /// 6. \[timed\] the "health-sweep" phase around ONE sweep of kind
+    ///    [`Operation::reading`], the trigger the operation, naming the
+    ///    volume `reading_volume` gives and this contact;
+    /// 7. `after_sweep(&r, contact id)`;
+    /// 8. \[timed, with a volume\] the phase timings, drained.
+    ///
+    /// It does NOT close the contact: the entry point's
+    /// [`ContactSlot::finish_result`] does, after this returns, so a slot
+    /// contact is swept while still open (its st close counters include the
+    /// sweep). Nothing here can fail the command: only `body`'s result is
+    /// returned, unchanged. A body that panics leaves its contact open and
+    /// unswept (ADR-0013: a command that is killed takes no sweep).
+    pub(crate) fn run<T>(
+        &mut self,
+        conn: &'c Connection,
+        at: AtRead<'_>,
+        read: impl FnOnce() -> Detected,
+        body: impl FnOnce(&ContactGuard<'c>, &Detected) -> Result<T>,
+        reading_volume: impl FnOnce(&Result<T>) -> Option<i64>,
+        after_sweep: impl FnOnce(&Result<T>, Option<i64>),
+    ) -> Result<T> {
+        let phase = at.timed.map(|_| progress::phase("contact-open", None));
+        let det = read();
+        let injected_identity = self.injected_drive_identity();
+        let probe = HealthProbe {
+            log_source: self.injected_log_source(),
+            identity: injected_identity.as_ref(),
+        };
+        let guard = self.open(
+            conn,
+            at.config,
+            at.operation,
+            at.device,
+            at.volume_id,
+            Medium::Observed {
+                backend: at.backend,
+                mam: &det.mam,
+            },
+        );
+        guard.journal_mam(
+            at.operation,
+            at.operation
+                .own_read_hook()
+                .expect("a slot contact's operation has its own read hook"),
+            &det.capture,
+        );
+        if let Some(phase) = phase {
+            phase.done();
+        }
+
+        let r = body(guard, &det);
+
+        let phase = at.timed.map(|_| progress::phase("health-sweep", None));
+        collect_health_best_effort(
+            conn,
+            at.config,
+            at.device,
+            reading_volume(&r),
+            guard.id(),
+            None,
+            at.operation.reading(),
+            at.operation,
+            probe,
+        );
+        if let Some(phase) = phase {
+            phase.done();
+        }
+        after_sweep(&r, guard.id());
+        if let (Some(label), Some(volume_id)) = (at.timed, at.volume_id) {
+            phase_timings::record_drained(conn, label, phase_timings::Subject::Volume(volume_id));
+        }
+        r
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -559,16 +680,18 @@ mod tests {
 
         let conn = crate::db::open_memory().unwrap();
         let (vid, cid) = contact_and_volume(&conn, "HB-NONE");
-        collect_health_best_effort(
+        let swept = collect_health_best_effort(
             &conn,
             &config,
             &device,
             Some(vid),
             Some(cid),
+            None,
             health::Reading::Write,
             Operation::VolumeWrite,
             HealthProbe::default(),
         );
+        assert_eq!(swept, Swept::Unattributed, "it says it took no sweep");
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM health_logs", [], |r| r.get(0))
             .unwrap();
@@ -669,6 +792,427 @@ mod tests {
         assert!(
             control.contains(" tapectl::tape::contact_runner::tests: "),
             "positive control: an event with no target prints its module: {control}"
+        );
+    }
+
+    // ── The runner's own tests (ADR-0012 item 343) ───────────────────────
+
+    use super::AtRead;
+    use crate::error::{Result, TapectlError};
+    use crate::tape::contact::ContactSlot;
+    use crate::tape::log_pages::tests::{assert_each_page_read_once, FixtureSource, LISTED};
+    use crate::tape::log_pages::LogSource;
+    use crate::tape::media_detect::Detected;
+
+    /// The device the runner's contacts are made on: nonexistent, so no
+    /// test here can open a device node, and spelled exactly as the one
+    /// configured backend's `device_tape`, so the sweep resolves it.
+    const RUN_DEVICE: &str = "/nonexistent/tapectl-runner-nst";
+
+    /// A config with one backend claiming [`RUN_DEVICE`].
+    fn runner_config() -> Config {
+        let mut config = Config::default();
+        config.backends.lto.push(crate::config::LtoBackendConfig {
+            name: "runner-drive".to_string(),
+            device_tape: RUN_DEVICE.to_string(),
+            device_sg: "/nonexistent/tapectl-runner-sg".to_string(),
+            generation: "LTO-8".to_string(),
+            capacity_override: None,
+            fill_ceiling: 0.95,
+            enospc_buffer: "1GiB".to_string(),
+            post_warning_bytes: None,
+        });
+        config
+    }
+
+    /// A chip reading carrying a serial and a load count, as `detect` hands
+    /// a slot contact its one read.
+    fn chip(load_count: i64) -> Detected {
+        Detected {
+            generation: Some(crate::media::Generation::Lto8),
+            code: Some(0x5e),
+            source: crate::tape::media_detect::DetectSource::MamMedium,
+            mam: MamInfo {
+                serial: Some("RUNNER0001".into()),
+                load_count: Some(load_count),
+                ..MamInfo::default()
+            },
+            capture: crate::tape::mam::MamCapture::default(),
+        }
+    }
+
+    /// A volume row, for a contact (and its timings) to name.
+    fn volume(conn: &Connection, label: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
+             VALUES (?1, 'lto', 'runner-drive', 'LTO-8', 12000000000000, 'active')",
+            params![label],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// The one new adapter: a fixture drive that, at its FIRST page read —
+    /// the moment the sweep begins — notes whether the latest contact was
+    /// still open, and whether a marker row an after-close step writes was
+    /// already there. That is how the order of the close, the after-close
+    /// step and the sweep is asserted on behaviour, not on source text.
+    struct ObservingSource<'a> {
+        inner: FixtureSource,
+        conn: &'a Connection,
+        /// `(contact open, marker rows)` at the first page read.
+        seen: Option<(bool, i64)>,
+    }
+
+    impl<'a> ObservingSource<'a> {
+        fn new(conn: &'a Connection) -> Self {
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS runner_marker (x INTEGER)")
+                .unwrap();
+            ObservingSource {
+                inner: FixtureSource::default(),
+                conn,
+                seen: None,
+            }
+        }
+    }
+
+    impl LogSource for ObservingSource<'_> {
+        fn device_sg(&self) -> &str {
+            self.inner.device_sg()
+        }
+        fn read_page(&mut self, page: u8) -> (Vec<String>, std::io::Result<std::process::Output>) {
+            if self.seen.is_none() {
+                let open: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT closed_at IS NULL FROM cartridge_contacts ORDER BY id DESC LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let marked = count(self.conn, "SELECT COUNT(*) FROM runner_marker");
+                self.seen = Some((open, marked));
+            }
+            self.inner.read_page(page)
+        }
+        fn decode(&mut self, raw: &[u8]) -> std::result::Result<String, String> {
+            self.inner.decode(raw)
+        }
+        fn tool_version(&mut self) -> Option<String> {
+            self.inner.tool_version()
+        }
+    }
+
+    /// The four operations a slot contact is made for.
+    const SLOT_OPERATIONS: [Operation; 4] = [
+        Operation::VolumeInit,
+        Operation::VolumeWrite,
+        Operation::VolumeResume,
+        Operation::CartridgeErase,
+    ];
+
+    fn at<'o>(config: &'o Config, operation: Operation, volume_id: Option<i64>) -> AtRead<'o> {
+        AtRead {
+            config,
+            operation,
+            device: RUN_DEVICE,
+            backend: &config.backends.lto[0],
+            volume_id,
+            timed: None,
+        }
+    }
+
+    /// R1. A slot the command never ran — every refusal above the MAM read
+    /// — is no contact: no row, no journal, no sweep, and its closing
+    /// hands the refusal back unchanged.
+    #[test]
+    fn a_slot_never_run_records_no_contact_and_takes_no_sweep() {
+        let conn = crate::db::open_memory().unwrap();
+        let src = std::cell::RefCell::new(FixtureSource::default());
+        let slot = ContactSlot::empty().with_log_source(&src);
+        let r: Result<()> = slot.finish_result(Err(TapectlError::Other("refused".into())));
+        assert_eq!(r.unwrap_err().to_string(), "refused");
+        for table in [
+            "cartridge_contacts",
+            "mam_journal",
+            "log_page_journal",
+            "health_logs",
+        ] {
+            assert_eq!(
+                count(&conn, &format!("SELECT COUNT(*) FROM {table}")),
+                0,
+                "{table}"
+            );
+        }
+        assert!(src.borrow().reads.is_empty(), "the drive was never asked");
+    }
+
+    /// R2. For each slot operation: the MAM is read ONCE, and nothing is a
+    /// contact before it (no row exists while it runs); the contact opens
+    /// on that reading (its `chip_load_count` is the read's); and the read
+    /// is journalled once, against that contact, under the command and its
+    /// own hook.
+    #[test]
+    fn a_slot_reads_the_mam_once_and_opens_and_journals_on_that_reading() {
+        for op in SLOT_OPERATIONS {
+            let conn = crate::db::open_memory().unwrap();
+            let config = runner_config();
+            let reads = std::cell::Cell::new(0);
+            let mut slot = ContactSlot::empty();
+            let r = slot.run(
+                &conn,
+                at(&config, op, None),
+                || {
+                    reads.set(reads.get() + 1);
+                    assert_eq!(
+                        count(&conn, "SELECT COUNT(*) FROM cartridge_contacts"),
+                        0,
+                        "{op:?}: a contact row exists before the MAM read"
+                    );
+                    chip(41)
+                },
+                |guard, det| {
+                    assert_eq!(det.mam.load_count, Some(41), "the body has the one read");
+                    Ok(guard.id())
+                },
+                |_| None,
+                |_, _| {},
+            );
+            let cid = slot.finish_result(r).unwrap().expect("a live contact");
+            assert_eq!(reads.get(), 1, "{op:?}: one MAM read");
+            let (operation, load): (String, Option<i64>) = conn
+                .query_row(
+                    "SELECT operation, chip_load_count FROM cartridge_contacts WHERE id = ?1",
+                    params![cid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((operation.as_str(), load), (op.as_str(), Some(41)));
+            let journal: Vec<(Option<i64>, String, String)> = conn
+                .prepare("SELECT contact_id, trigger, hook FROM mam_journal")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(
+                journal,
+                vec![(
+                    Some(cid),
+                    op.as_str().to_string(),
+                    op.own_read_hook().unwrap().as_str().to_string()
+                )],
+                "{op:?}: one read, one row, on this contact"
+            );
+        }
+    }
+
+    /// R3. A slot contact is swept ONCE, on Ok and on Err alike, while it is
+    /// still OPEN (ADR-0013's write-path order: the st close counters take
+    /// in the sweep's LOG SENSE commands); each page is read once, the
+    /// reading names the contact, and the close comes after, from the
+    /// entry point's `finish_result`.
+    #[test]
+    fn a_slot_contact_is_swept_once_while_still_open_on_ok_and_on_err() {
+        for ok in [true, false] {
+            let conn = crate::db::open_memory().unwrap();
+            let config = runner_config();
+            let vid = volume(&conn, "RUN-SWEPT");
+            let src = std::cell::RefCell::new(ObservingSource::new(&conn));
+            let mut slot = ContactSlot::empty().with_log_source(&src);
+            let r = slot.run(
+                &conn,
+                at(&config, Operation::VolumeWrite, Some(vid)),
+                || chip(1),
+                |guard, _| {
+                    if ok {
+                        Ok(guard.id())
+                    } else {
+                        Err(TapectlError::Other("refused inside the contact".into()))
+                    }
+                },
+                |_| Some(vid),
+                |_, _| {},
+            );
+            assert_eq!(
+                src.borrow().seen.map(|(open, _)| open),
+                Some(true),
+                "ok={ok}: swept with the contact still open"
+            );
+            assert_each_page_read_once(&src.borrow().inner.reads);
+            let r = slot.finish_result(r);
+            assert_eq!(r.is_ok(), ok);
+            let (cid, closed, outcome): (i64, bool, String) = conn
+                .query_row(
+                    "SELECT id, closed_at IS NOT NULL, outcome FROM cartridge_contacts",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert!(closed, "ok={ok}: finish_result closes it");
+            assert_eq!(outcome, if ok { "ok" } else { "failed" });
+            assert_eq!(
+                count(&conn, "SELECT COUNT(*) FROM log_page_journal") as usize,
+                LISTED.len(),
+                "ok={ok}: one sweep"
+            );
+            let health: (Option<i64>, Option<i64>, String) = conn
+                .query_row(
+                    "SELECT contact_id, volume_id, operation FROM health_logs",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(health, (Some(cid), Some(vid), "write".to_string()));
+        }
+    }
+
+    /// R10 (the slot's half). The slot's injected identity answers both the
+    /// open's attribution and the sweep's second attachment: one `drives`
+    /// row, the contact naming it before the sweep and after.
+    #[test]
+    fn the_seams_answer_both_the_open_and_the_sweep() {
+        let conn = crate::db::open_memory().unwrap();
+        let config = runner_config();
+        let src = std::cell::RefCell::new(FixtureSource::default());
+        let mut slot = ContactSlot::empty()
+            .with_drive_identity(identity_with_serial(Some("RUN-DRIVE-1")))
+            .with_log_source(&src);
+        let at_open = std::cell::Cell::new(None);
+        let r = slot.run(
+            &conn,
+            at(&config, Operation::VolumeInit, None),
+            || chip(1),
+            |guard, _| {
+                let cid = guard.id().unwrap();
+                at_open.set(drive_of_contact(&conn, cid));
+                Ok(cid)
+            },
+            |_| None,
+            |_, _| {},
+        );
+        let cid = slot.finish_result(r).unwrap();
+        let drive: i64 = conn
+            .query_row(
+                "SELECT id FROM drives WHERE serial = 'RUN-DRIVE-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(at_open.get(), Some(drive), "the open attributed the drive");
+        assert_eq!(
+            drive_of_contact(&conn, cid),
+            Some(drive),
+            "the sweep agreed"
+        );
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM drives"), 1);
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM health_logs") as usize,
+            1,
+            "positive control: the sweep ran"
+        );
+    }
+
+    /// R11 (the slot's half). A body that panics leaves its contact open
+    /// (`closed_at` NULL) and unswept: a command that is killed takes no
+    /// sweep (ADR-0013), and the runner adds no Drop logic of its own.
+    #[test]
+    fn a_body_that_panics_leaves_its_contact_open_and_unswept() {
+        let conn = crate::db::open_memory().unwrap();
+        let config = runner_config();
+        let src = std::cell::RefCell::new(FixtureSource::default());
+        let mut slot = ContactSlot::empty().with_log_source(&src);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slot.run(
+                &conn,
+                at(&config, Operation::VolumeWrite, None),
+                || chip(1),
+                |_, _| -> Result<()> { panic!("killed inside the contact") },
+                |_| None,
+                |_, _| {},
+            )
+        }));
+        assert!(unwound.is_err(), "positive control: the body panicked");
+        drop(slot);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM cartridge_contacts WHERE closed_at IS NULL"
+            ),
+            1,
+            "the contact was opened and never closed"
+        );
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM log_page_journal"), 0);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM health_logs"), 0);
+        assert!(src.borrow().reads.is_empty(), "the drive was never swept");
+    }
+
+    /// R17. A slot's after-sweep step (the write's feed ratio) runs inside
+    /// the contact, after its sweep — this contact's journal rows are there
+    /// and it is still open — and before its timings, which are then
+    /// recorded under the command's label: the open phase, then the sweep.
+    #[test]
+    fn a_slot_runs_its_after_sweep_inside_the_contact_and_before_its_timings() {
+        let conn = crate::db::open_memory().unwrap();
+        let config = runner_config();
+        let vid = volume(&conn, "RUN-TIMED");
+        let _capture = crate::progress::start_capture();
+        let src = std::cell::RefCell::new(FixtureSource::default());
+        let mut slot = ContactSlot::empty().with_log_source(&src);
+        let after = std::cell::Cell::new(false);
+        let r = slot.run(
+            &conn,
+            AtRead {
+                timed: Some("volume write"),
+                ..at(&config, Operation::VolumeWrite, Some(vid))
+            },
+            || chip(1),
+            |guard, _| Ok(guard.id()),
+            |_| Some(vid),
+            |r, contact_id| {
+                assert_eq!(r.as_ref().unwrap(), &contact_id);
+                let cid = contact_id.unwrap();
+                let journalled: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM log_page_journal WHERE contact_id = ?1",
+                        params![cid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(journalled as usize, LISTED.len(), "after the sweep");
+                assert_eq!(
+                    count(
+                        &conn,
+                        "SELECT COUNT(*) FROM cartridge_contacts WHERE closed_at IS NULL"
+                    ),
+                    1,
+                    "inside the contact"
+                );
+                assert_eq!(
+                    count(&conn, "SELECT COUNT(*) FROM phase_timings"),
+                    0,
+                    "before the timings"
+                );
+                after.set(true);
+            },
+        );
+        slot.finish_result(r).unwrap();
+        assert!(after.get(), "positive control: the after-sweep step ran");
+        let phases: Vec<(String, String)> = crate::db::phase_timings::latest_for_volume(&conn, vid)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.operation, p.phase))
+            .collect();
+        assert_eq!(
+            phases,
+            vec![
+                ("volume write".to_string(), "contact-open".to_string()),
+                ("volume write".to_string(), "health-sweep".to_string()),
+            ]
         );
     }
 }
