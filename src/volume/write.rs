@@ -373,9 +373,10 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
     // the `?`s inside `volume_init_in_contact` all return to the runner, so
     // a refusal after the MAM read is swept exactly as a success is. The
     // `TapeStore` was dropped when that function returned, so the st close
-    // (which writes the filemark that ends File 0) is INSIDE the swept
-    // window — as it is for `volume write` and `volume resume` since issue
-    // #342 gave them this same shape. The contact and its reading both name
+    // (which writes the filemark that ends File 0) comes before the
+    // contact's close, and the sweep after both (issue #650 D1) — as for
+    // `volume write` and `volume resume`, which issue #342 gave this same
+    // shape. The contact and its reading both name
     // the volume when the init made one (the body records it on the
     // contact, issue #650 D4), and nothing when it refused. Best-effort:
     // nothing there can fail or refuse the init.
@@ -1553,7 +1554,8 @@ pub(crate) fn volume_write_contacted<'c>(
     // `plan` or at `execute` is swept exactly as a completed one is, and a
     // refusal above the MAM read (no contact) sweeps nothing. The
     // `TapeStore` was dropped when that function returned, so the st close
-    // is inside the swept window, as it is for `volume init`. Best-effort:
+    // comes before the contact's close, and the sweep after both (issue
+    // #650 D1), as for `volume init`. Best-effort:
     // nothing there can fail or refuse the write. Then the feed ratio below,
     // and this session's phases, on every outcome the contact saw.
     let result = contact.run(
