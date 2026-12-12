@@ -1913,6 +1913,12 @@ mod parallel_tests {
         /// [`faults::at_refusal`]: the member hasher's ranges taken, and
         /// its hold ended, when the reader's refusal reached the stage.
         at_refusal: Option<(u64, bool)>,
+        /// [`faults::hash_hold_ran_out`]: the member hasher's hold ended
+        /// at its cap, not on its condition.
+        hash_hold_ran_out: bool,
+        /// [`faults::refusal_wait_ran_out`]: the refusal gave up waiting
+        /// for the member hasher to reach its hold.
+        refusal_wait_ran_out: bool,
     }
 
     /// The outcome tar's report records for stage set `id`.
@@ -1946,6 +1952,8 @@ mod parallel_tests {
         let budgets = super::super::files::budgets::take();
         serial_hook::set(false);
         let at_refusal = faults::at_refusal();
+        let hash_hold_ran_out = faults::hash_hold_ran_out();
+        let refusal_wait_ran_out = faults::refusal_wait_ran_out();
         faults::set(Faults::default());
         bound_hook::set(None);
         let (error, panicked) = match outcome {
@@ -1998,6 +2006,8 @@ mod parallel_tests {
             unrecorded,
             recorded_rows: recorded.len() as i64,
             at_refusal,
+            hash_hold_ran_out,
+            refusal_wait_ran_out,
         }
     }
 
@@ -2337,23 +2347,45 @@ mod parallel_tests {
     }
 
     /// The stream refused while the member hasher still has files to hash:
-    /// it is held at the second file's range (3 s at most) while the reader
-    /// reads on to the late file shrunk under tar. The stage fails as the
-    /// serial one does, under the harness's timeout, with no credit lent
-    /// past it.
+    /// it is held at the second file's range while the reader reads on to
+    /// the late file shrunk under tar, and the refusal is not recorded
+    /// until the hasher is held there; the hold ends with the refusal
+    /// (#638: a 3 s clock ran out on a loaded runner). The stage fails as
+    /// the serial one does, under the harness's timeout, with no credit
+    /// lent past it.
     #[test]
     fn a_stream_refused_with_files_still_to_hash_fails_the_same() {
+        // A safety cap only: the refusal ends the hold. Under the
+        // harness's three minutes whichever way the hold ends.
+        const CAP: Duration = Duration::from_secs(60);
         let (serial, parallel) = failing_stages("none", |src| {
             shrink_late(src);
             faults::set(Faults {
                 hash_hold: Some(Hold {
                     held: 2,
                     until: u64::MAX,
-                    limit: Duration::from_secs(3),
+                    limit: CAP,
                 }),
                 ..Faults::default()
             });
         });
+        // Either wait running out at its cap is said first, before any
+        // reading taken after it: a refusal that waited the cap for the
+        // hasher to reach its hold, or a hold that ran out before the
+        // refusal (the refusal waited on the hasher, a defect). Either may
+        // instead be a runner too slow to say (inconclusive).
+        assert!(
+            !parallel.refusal_wait_ran_out,
+            "the member hasher had not reached its hold at the second file {CAP:?} \
+             after the refusal: either it was never asked for that range, or the \
+             runner is too slow for this test to say (inconclusive): {parallel:?}"
+        );
+        assert!(
+            !parallel.hash_hold_ran_out,
+            "the member hasher's hold ran out at its {CAP:?} cap before the refusal \
+             reached the stage: either the refusal waits on the hasher, or the \
+             runner is too slow for this test to say (inconclusive): {parallel:?}"
+        );
         for f in [&serial, &parallel] {
             assert!(
                 f.error.contains("z-late.bin")
@@ -2367,8 +2399,7 @@ mod parallel_tests {
         }
         // The refusal reached the stage while the hasher was still held at
         // the second file: the reader had asked for every file before
-        // z-late.bin, so their ranges were still to hash. A hold that ran
-        // out first (the reader slowed to its end) would say so here.
+        // z-late.bin, so their ranges were still to hash.
         assert_eq!(parallel.at_refusal, Some((2, false)), "{parallel:?}");
         assert_eq!(
             serial.at_refusal,
