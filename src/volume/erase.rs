@@ -2119,6 +2119,33 @@ mod tests {
         assert_eq!(reading, Some(v), "the reading names the volume erased");
     }
 
+    /// Issue #650 D5 (ADR-0012 item 345): every contact takes its
+    /// "contact-open" and "health-sweep" phases; `cartridge erase` took
+    /// neither.
+    #[test]
+    fn an_erase_takes_its_open_and_sweep_phases() {
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge(&conn, "L6-0001", SERIAL, "pending_erase");
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        let fake = sealed_tape("L6-0001");
+        let (r, started) = crate::progress::phases_started_in(|| {
+            run(
+                &conn,
+                &fake,
+                opts(EraseMode::Short, Some("L6-0001"), false),
+                &[Some(SERIAL)],
+            )
+        });
+        r.expect("positive control: a retired volume may be erased");
+        let n = |p: &str| started.iter().filter(|s| *s == p).count();
+        assert_eq!(
+            (n("contact-open"), n("health-sweep")),
+            (1, 1),
+            "cartridge erase: {started:?}"
+        );
+    }
+
     /// ADR-0012 item 331: the record step writes each status only over the
     /// status the cross-check read before the erase. A row another command
     /// changed in the meantime is not a reversal of the erase, which cannot

@@ -624,6 +624,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// Issue #650 D5 (ADR-0012 item 345): every contact takes its
+    /// "contact-open" and "health-sweep" phases, a cartridge swapped in
+    /// mid-restore too, which took the sweep's and not the open's.
+    #[test]
+    fn a_swapped_in_cartridge_takes_its_open_and_sweep_phases() {
+        let mut h = copies("256K", None, &[A, B]);
+        damage(&mut h, A, 3, 0);
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let ((r, _dest), started) = crate::progress::phases_started_in(|| {
+            restore_unit(&h, A, &RestoreOptions::default(), &mut bay)
+        });
+        r.expect("positive control: the restore comes back whole");
+        assert_eq!(contacts(&h).len(), 2, "positive control: two contacts");
+        let n = |p: &str| started.iter().filter(|s| *s == p).count();
+        assert_eq!(
+            (n("contact-open"), n("health-sweep")),
+            (2, 2),
+            "one of each per cartridge: {started:?}"
+        );
+    }
+
     /// And the rule that keeps swaps few: A is bad at slice 2 and B at slice 4,
     /// so the cartridge asked for at slice 2 (B) is bad at 4 and A is asked for
     /// again: two swaps for two bad slices, never one per slice read.

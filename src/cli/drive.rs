@@ -3579,6 +3579,23 @@ mod tests {
         (report, seen)
     }
 
+    /// Issue #650 D5 (ADR-0012 item 345): every contact takes its
+    /// "contact-open" and "health-sweep" phases; `drive eject` took
+    /// neither.
+    #[test]
+    fn an_eject_takes_its_open_and_sweep_phases() {
+        let mut env = eject_env();
+        let ((report, _), started) =
+            crate::progress::phases_started_in(|| run_swept_eject(&mut env, Ok(())));
+        assert!(report.contact_id.is_some(), "positive control: a contact");
+        let n = |p: &str| started.iter().filter(|s| *s == p).count();
+        assert_eq!(
+            (n("contact-open"), n("health-sweep")),
+            (1, 1),
+            "drive eject: {started:?}"
+        );
+    }
+
     /// ADR-0013 (2026-09-23 evening): every contact takes one post-command
     /// sweep, none excepted (issue #466). An eject's lands on its own
     /// contact, once per page, and a FAILED unload is swept too — the

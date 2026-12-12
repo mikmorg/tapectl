@@ -903,6 +903,29 @@ pub fn start_capture() -> SessionGuard {
     start_session(None, "capture", Display::Off, false)
 }
 
+/// Run `f` inside a session whose log is kept, and give back what `f`
+/// returned and the name of every phase it started, in order: the session
+/// log is the one trace a phase leaves once it is recorded or drained
+/// (issue #650 D5's tests).
+#[cfg(test)]
+pub(crate) fn phases_started_in<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let session = start_session(Some(dir.path()), "phases", Display::Off, false);
+    let log = session
+        .log_path()
+        .expect("a session given a log directory keeps a log")
+        .to_path_buf();
+    let out = f();
+    drop(session);
+    let text = std::fs::read_to_string(&log).unwrap();
+    let started = text
+        .lines()
+        .filter_map(|l| l.split_once("phase start: "))
+        .map(|(_, rest)| rest.split(" (").next().unwrap_or(rest).to_string())
+        .collect();
+    (out, started)
+}
+
 // --- phases ------------------------------------------------------------------
 
 /// An open phase. End it with [`Phase::done`]; dropped without that (an

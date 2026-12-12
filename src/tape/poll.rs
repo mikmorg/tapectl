@@ -539,6 +539,24 @@ mod tests {
         );
     }
 
+    /// Issue #650 D5 (ADR-0012 item 345): every contact takes its
+    /// "contact-open" and "health-sweep" phases, a poll's too, whose sweep
+    /// is its work. It took neither.
+    #[test]
+    fn a_poll_takes_its_open_and_sweep_phases() {
+        let conn = crate::db::open_memory().unwrap();
+        let (report, started) = crate::progress::phases_started_in(|| {
+            run(&conn, FixtureSource::default(), mam(None))
+        });
+        assert!(report.contact_id.is_some(), "positive control: a contact");
+        let n = |p: &str| started.iter().filter(|s| *s == p).count();
+        assert_eq!(
+            (n("contact-open"), n("health-sweep")),
+            (1, 1),
+            "drive poll: {started:?}"
+        );
+    }
+
     /// The positive control: a known cartridge loaded — the contact names
     /// it, and the report names the live volume the catalog has on it.
     #[test]

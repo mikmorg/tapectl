@@ -23211,6 +23211,65 @@ mod tests {
             assert_eq!(contact, Some(made), "the contact names the volume it made");
         }
 
+        /// Issue #650 D5 (ADR-0012 item 345): every contact takes its
+        /// "contact-open" and "health-sweep" phases. `volume init` and
+        /// `volume identify` took neither.
+        #[test]
+        fn an_init_and_an_identify_take_their_open_and_sweep_phases() {
+            use crate::tape::log_pages::tests::FixtureSource;
+            let once_each = |started: &[String]| {
+                let n = |p: &str| started.iter().filter(|s| *s == p).count();
+                (n("contact-open"), n("health-sweep"))
+            };
+
+            let conn = crate::db::open_memory().unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = lto8_config(tmp.path());
+            config.backends.lto[0].generation = "LTO-6".into();
+            conn.execute(
+                "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status)
+                 VALUES ('MEM-INIT-D5', 'LTO-6', 2500000000000, 'available')",
+                [],
+            )
+            .unwrap();
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            let mut slot = ContactSlot::empty()
+                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                .with_log_source(&src);
+            let mut store = crate::store::MemStore::new(512 * 1024);
+            let (r, started) = crate::progress::phases_started_in(|| {
+                let r = volume_init_contacted(
+                    &conn,
+                    &config,
+                    "MI-D5",
+                    GENCHK_DEVICE,
+                    512 * 1024,
+                    false,
+                    None,
+                    Some("MEM-INIT-D5"),
+                    &mut slot,
+                    ContactStore::Injected(&mut store),
+                );
+                slot.finish_result(r)
+            });
+            r.expect("positive control: the init succeeds");
+            assert_eq!(once_each(&started), (1, 1), "volume init: {started:?}");
+
+            let conn = crate::db::open_memory().unwrap();
+            let data = b"x".repeat(16);
+            let mut store = mem_store_v2_tape("ID-D5", &data, &data);
+            let (r, started) = crate::progress::phases_started_in(|| {
+                volume_identify_corroborated(
+                    &conn,
+                    &mut store,
+                    site_observed(Operation::VolumeIdentify, &mam_serial("SER-ANY")),
+                )
+            });
+            r.expect("positive control: the identify reads File 0");
+            assert_eq!(contact_count(&conn), 1, "positive control: one contact");
+            assert_eq!(once_each(&started), (1, 1), "volume identify: {started:?}");
+        }
+
         /// Issue #461: `volume init` takes the volume's session lock before
         /// the transaction that inserts the row commits (it used to take it
         /// after). A lock that cannot be had now rolls the whole transaction

@@ -4695,6 +4695,27 @@ mod tests {
             .unwrap()
         }
 
+        /// Issue #650 D5 (ADR-0012 item 345): every contact takes its
+        /// "contact-open" and "health-sweep" phases; `catalog rebuild` took
+        /// neither.
+        #[test]
+        fn a_rebuild_takes_its_open_and_sweep_phases() {
+            let mut t = short_tape::short_tape();
+            let fresh = crate::db::open_memory().unwrap();
+            let (_, started) =
+                crate::progress::phases_started_in(|| rebuild_into(&fresh, &mut t));
+            let contacts: i64 = fresh
+                .query_row("SELECT COUNT(*) FROM cartridge_contacts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(contacts, 1, "positive control: one contact");
+            let n = |p: &str| started.iter().filter(|s| *s == p).count();
+            assert_eq!(
+                (n("contact-open"), n("health-sweep")),
+                (1, 1),
+                "catalog rebuild: {started:?}"
+            );
+        }
+
         /// THE pin: a rebuild of a short tape gives the rows the write that
         /// made it gave — each unit `completed`, `range` or no row alike, the
         /// same positions `written` (at or before K) and `pending` (after it),
