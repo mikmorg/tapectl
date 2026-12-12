@@ -19,10 +19,7 @@ use crate::progress;
 use crate::tape::contact::{self, ContactGuard, ContactSite, ContactSlot, Medium, Operation};
 use crate::tape::media_detect::Detected;
 
-pub(crate) use sweep::{
-    collect_health_best_effort, health_after_read_contact, record_health_and_drive, HealthProbe,
-    Swept,
-};
+pub(crate) use sweep::{collect_health_best_effort, record_health_and_drive, HealthProbe, Swept};
 
 // ── The slot family: init, write, resume, adopt-lost, erase ───────────────
 
@@ -184,8 +181,6 @@ impl Phases {
     };
     /// A cartridge swapped in mid-restore: its open is inside the restore's
     /// own phases, its sweep is not.
-    // TEMPORARY (item 343, candidate 7): its callers convert in the next steps.
-    #[allow(dead_code)]
     pub(crate) const SWEEP_ONLY: Phases = Phases {
         open: false,
         sweep: true,
@@ -196,8 +191,6 @@ impl Phases {
 /// (issue #386). The label is the caller's literal, never derived from the
 /// operation: `volume compact` and `volume rewrite` record theirs as
 /// "volume compact-read", and a restore as `restore <kind>`.
-// TEMPORARY (item 343, candidate 7): its callers convert in the next steps.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) enum Timings<'w> {
     /// Records nothing and drains nothing.
@@ -292,16 +285,12 @@ impl<'c> OpenContact<'c> {
     }
 
     /// The contact's row, `None` for an inert guard.
-    // TEMPORARY (item 343, candidate 7): its callers convert in the next steps.
-    #[allow(dead_code)]
     pub(crate) fn id(&self) -> Option<i64> {
         self.guard.id()
     }
 
     /// [`ContactGuard::record_volume`] — the same one UPDATE — and the
     /// volume remembered for the reading and the timings.
-    // TEMPORARY (item 343, candidate 7): its callers convert in the next steps.
-    #[allow(dead_code)]
     pub(crate) fn record_volume(&self, volume_id: i64) {
         self.guard.record_volume(volume_id);
         self.volume.set(Some(volume_id));
@@ -1881,5 +1870,67 @@ mod tests {
                 "the contact closed either way"
             );
         }
+    }
+
+    /// R6. Every operation's contact is swept under its own trigger (the
+    /// operation, `log_page_journal.trigger`) and its own kind of reading
+    /// ([`Operation::reading`], `health_logs.operation`), whichever family
+    /// runs it: the four slot operations through `ContactSlot::run`, every
+    /// other through a site. `drive poll` takes its sweep as its work
+    /// (issue #296), not through this, and is left out.
+    #[test]
+    fn every_operation_sweeps_under_its_own_reading_and_trigger() {
+        let config = runner_config();
+        let mut swept = 0;
+        for &op in Operation::ALL {
+            if op == Operation::DrivePoll {
+                continue;
+            }
+            let conn = crate::db::open_memory().unwrap();
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            if op.own_read_hook().is_some() {
+                let mut slot = ContactSlot::empty().with_log_source(&src);
+                let r = slot.run(
+                    &conn,
+                    at(&config, op, None),
+                    || chip(1),
+                    |_, _| Ok(()),
+                    |_| None,
+                    |_, _| {},
+                );
+                slot.finish_result(r).unwrap();
+            } else {
+                read_site(&config, op, &src)
+                    .run(
+                        &conn,
+                        None,
+                        Phases::NONE,
+                        Timings::None,
+                        |_| Ok(()),
+                        &mut Plain,
+                    )
+                    .unwrap();
+            }
+            let triggers: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT DISTINCT trigger FROM log_page_journal")
+                    .unwrap();
+                stmt.query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            assert_eq!(triggers, vec![op.as_str().to_string()], "{op:?}");
+            let reading: String = conn
+                .query_row("SELECT operation FROM health_logs", [], |r| r.get(0))
+                .unwrap_or_else(|e| panic!("{op:?}: one reading: {e}"));
+            assert_eq!(reading, op.reading().as_str(), "{op:?}");
+            swept += 1;
+        }
+        assert_eq!(
+            swept,
+            Operation::ALL.len() - 1,
+            "positive control: every operation but drive poll was swept"
+        );
     }
 }

@@ -117,8 +117,8 @@ use crate::pass_count::Sha256;
 use crate::progress;
 use crate::staging::pack::Algorithm;
 use crate::store::{Store, TapeStore};
-use crate::tape::contact::{self, ContactGuard, ContactSite, Medium, Operation};
-use crate::tape::contact_runner::health_after_read_contact;
+use crate::tape::contact::{self, ContactSite, Medium, Operation};
+use crate::tape::contact_runner::{Ending, Follow, OpenContact, Phases, Timings};
 use crate::tape::mam::MamInfo;
 use crate::tape::mam_journal::MamReads;
 use crate::util::{HashingWriter, TruncatingWriter};
@@ -645,7 +645,7 @@ struct Presence<'c, 'a> {
     volume_id: Option<i64>,
     label: String,
     /// `None` once the contact is closed.
-    guard: Option<ContactGuard<'c>>,
+    guard: Option<OpenContact<'c>>,
     site: PresenceSite<'c, 'a>,
     /// What happened to slices here, for the contact's closing detail.
     notes: Vec<String>,
@@ -684,22 +684,42 @@ impl Presence<'_, '_> {
         device: &str,
         outcome: Option<&TapectlError>,
     ) -> Option<i64> {
-        let guard = self.guard.take()?;
-        let contact_id = guard.id();
-        let detail = detail_of(&self.notes, outcome);
-        guard.finish(
-            match outcome {
+        let open = self.guard.take()?;
+        let contact_id = open.id();
+        let mut follow = PresenceFollow {
+            notes: &self.notes,
+            outcome,
+            volume_id: self.volume_id,
+        };
+        self.site.with(config, operation, device, |site| {
+            open.end(conn, site, &mut Ok(()), &mut follow, Timings::None);
+        });
+        contact_id
+    }
+}
+
+/// A cartridge's stay closes with the restore's outcome and what happened to
+/// slices here ([`detail_of`]), and its reading names the volume the
+/// presence is of.
+struct PresenceFollow<'n> {
+    notes: &'n [String],
+    outcome: Option<&'n TapectlError>,
+    volume_id: Option<i64>,
+}
+
+impl Follow<()> for PresenceFollow<'_> {
+    fn ending(&self, _r: &Result<()>) -> Ending {
+        Ending {
+            outcome: match self.outcome {
                 None => contact::OUTCOME_OK,
                 Some(_) => contact::OUTCOME_FAILED,
             },
-            detail.as_deref(),
-        );
-        self.site.with(config, operation, device, |site| {
-            let phase = progress::phase("health-sweep", None);
-            health_after_read_contact(conn, site, self.volume_id, contact_id);
-            phase.done();
-        });
-        contact_id
+            detail: detail_of(self.notes, self.outcome),
+        }
+    }
+
+    fn names(&self, _r: &Result<()>, _contact_volume: Option<i64>) -> (Option<i64>, Option<i64>) {
+        (self.volume_id, None)
     }
 }
 
@@ -847,7 +867,7 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
     pub(crate) fn start(
         conn: &'c Connection,
         bay: &'b mut dyn Bay,
-        guard: ContactGuard<'c>,
+        guard: OpenContact<'c>,
         volume_id: Option<i64>,
         label: &str,
         site: ContactSite<'s>,
@@ -1889,7 +1909,7 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
         let (guard, serial) =
             arrival.with_site(self.config, self.operation, &self.device, |site| {
                 (
-                    site.open(self.conn, volume_id),
+                    site.open_contact(self.conn, volume_id, Phases::SWEEP_ONLY),
                     site.medium_serial().map(str::to_string),
                 )
             });
@@ -2243,5 +2263,161 @@ mod tests {
             bare.contains("unproven") && !bare.contains("hole"),
             "{bare}"
         );
+    }
+
+    // ── R18 (ADR-0012 item 343) ─────────────────────────────────────────
+
+    use crate::tape::log_pages::tests::FixtureSource;
+    use rusqlite::params;
+
+    const DEVICE: &str = "/nonexistent/tapectl-supply-nst";
+
+    fn config() -> Config {
+        let mut config = Config::default();
+        config.backends.lto.push(LtoBackendConfig {
+            name: "supply-drive".to_string(),
+            device_tape: DEVICE.to_string(),
+            device_sg: "/nonexistent/tapectl-supply-sg".to_string(),
+            generation: "LTO-8".to_string(),
+            capacity_override: None,
+            fill_ceiling: 0.95,
+            enospc_buffer: "1GiB".to_string(),
+            post_warning_bytes: None,
+        });
+        config
+    }
+
+    fn volume(conn: &Connection, label: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
+             VALUES (?1, 'lto', 'supply-drive', 'LTO-8', 12000000000000, 'active')",
+            params![label],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    /// A cartridge's stay, its contact opened the way an arrival opens one
+    /// (the sweep a phase, the open inside the restore's own).
+    fn presence<'c, 'a>(
+        conn: &'c Connection,
+        site: ContactSite<'a>,
+        volume_id: i64,
+        label: &str,
+        notes: &[&str],
+    ) -> Presence<'c, 'a> {
+        Presence {
+            volume_id: Some(volume_id),
+            label: label.to_string(),
+            guard: Some(site.open_contact(conn, Some(volume_id), Phases::SWEEP_ONLY)),
+            site: PresenceSite::Given(site),
+            notes: notes.iter().map(|n| n.to_string()).collect(),
+        }
+    }
+
+    /// R18 (ADR-0012 item 343). Each cartridge in the drive during a restore
+    /// (issue #480) is its own contact: closing one closes that contact
+    /// only, worded with its own notes ([`detail_of`]), and takes ONE reading
+    /// naming that contact and that cartridge's volume. A second close of
+    /// the same stay does nothing. The second stay stands in for a
+    /// cartridge swapped in: an `Arrived` site differs only in being built
+    /// from its own MAM read, which no ungated test has.
+    #[test]
+    fn a_swapped_cartridge_is_closed_and_swept_on_its_own_contact() {
+        let config = config();
+        let rows = |conn: &Connection| -> Vec<(i64, Option<i64>, Option<i64>)> {
+            let mut stmt = conn
+                .prepare("SELECT id, contact_id, volume_id FROM health_logs ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        let contact =
+            |conn: &Connection, id: i64| -> (Option<String>, Option<String>, Option<i64>) {
+                conn.query_row(
+                    "SELECT outcome, detail, volume_id FROM cartridge_contacts WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap()
+            };
+
+        // Positive control: a restore that never swaps has one reading.
+        let conn = crate::db::open_memory().unwrap();
+        let a = volume(&conn, "SUP-A");
+        let src = std::cell::RefCell::new(FixtureSource::default());
+        let site = ContactSite::new(&config, Operation::RestoreUnit, DEVICE, Medium::NoBackend)
+            .with_log_source(&src);
+        let mut only = presence(&conn, site, a, "SUP-A", &[]);
+        let id = only
+            .close(&conn, &config, Operation::RestoreUnit, DEVICE, None)
+            .unwrap();
+        assert_eq!(rows(&conn).len(), 1);
+        assert_eq!(contact(&conn, id), (Some("ok".to_string()), None, Some(a)));
+
+        // Two stays: the first leaves on a damaged slice, the second ends the
+        // restore failed.
+        let conn = crate::db::open_memory().unwrap();
+        let a = volume(&conn, "SUP-A");
+        let b = volume(&conn, "SUP-B");
+        let src_a = std::cell::RefCell::new(FixtureSource::default());
+        let src_b = std::cell::RefCell::new(FixtureSource::default());
+        let site_a = ContactSite::new(&config, Operation::RestoreUnit, DEVICE, Medium::NoBackend)
+            .with_log_source(&src_a);
+        let site_b = ContactSite::new(&config, Operation::RestoreUnit, DEVICE, Medium::NoBackend)
+            .with_log_source(&src_b);
+        let mut first = presence(&conn, site_a, a, "SUP-A", &["slice 3 damaged here"]);
+        let mut second = presence(&conn, site_b, b, "SUP-B", &["supplied slice 3"]);
+        let first_id = first
+            .close(&conn, &config, Operation::RestoreUnit, DEVICE, None)
+            .unwrap();
+        assert_eq!(
+            contact(&conn, second.guard.as_ref().unwrap().id().unwrap()).0,
+            None,
+            "closing one stay leaves the other's contact open"
+        );
+        assert_eq!(
+            first.close(&conn, &config, Operation::RestoreUnit, DEVICE, None),
+            None,
+            "a stay is closed once"
+        );
+        let refused = TapectlError::Other("1 of 1 units not restored".into());
+        let second_id = second
+            .close(
+                &conn,
+                &config,
+                Operation::RestoreUnit,
+                DEVICE,
+                Some(&refused),
+            )
+            .unwrap();
+        assert_ne!(first_id, second_id);
+        assert_eq!(
+            contact(&conn, first_id),
+            (
+                Some("ok".to_string()),
+                Some("slice 3 damaged here".to_string()),
+                Some(a)
+            )
+        );
+        assert_eq!(
+            contact(&conn, second_id),
+            (
+                Some("failed".to_string()),
+                Some("1 of 1 units not restored; supplied slice 3".to_string()),
+                Some(b)
+            )
+        );
+        let readings: Vec<(Option<i64>, Option<i64>)> =
+            rows(&conn).into_iter().map(|(_, c, v)| (c, v)).collect();
+        assert_eq!(
+            readings,
+            vec![(Some(first_id), Some(a)), (Some(second_id), Some(b))],
+            "one reading per stay, each naming its own contact and volume"
+        );
+        assert!(src_a.borrow().reads.values().all(|n| *n == 1));
+        assert!(src_b.borrow().reads.values().all(|n| *n == 1));
     }
 }

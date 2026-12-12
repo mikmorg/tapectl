@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use tracing::warn;
 
 use crate::config::Config;
-use crate::tape::contact::{self, ContactSite, Operation};
+use crate::tape::contact::{self, Operation};
 use crate::tape::drive_identity;
 use crate::tape::health;
 use crate::tape::log_pages;
@@ -114,8 +114,9 @@ pub(super) fn unattributed_is_debug(reading: health::Reading) -> bool {
 /// every production path — is the drive itself: `sg_logs` and one INQUIRY on
 /// the backend's sg node, and the drive's identity from sysfs / VPD 0x80.
 /// A test substitutes a fixture log source and a fixed identity, the same
-/// two seams a read path's [`ContactSite`] carries
-/// ([`ContactSite::with_log_source`], [`ContactSite::with_drive_identity`]).
+/// two seams a read path's [`ContactSite`](contact::ContactSite) carries
+/// ([`with_log_source`](contact::ContactSite::with_log_source),
+/// [`with_drive_identity`](contact::ContactSite::with_drive_identity)).
 ///
 /// Two lifetimes, not one (issue #339): `volume init`'s slot OWNS its
 /// injected identity, so the identity borrow is a local one, while the log
@@ -125,49 +126,6 @@ pub(super) fn unattributed_is_debug(reading: health::Reading) -> bool {
 pub(crate) struct HealthProbe<'l, 'i> {
     pub log_source: Option<&'l std::cell::RefCell<dyn log_pages::LogSource + 'l>>,
     pub identity: Option<&'i drive_identity::DriveIdentity>,
-}
-
-/// The post-command health reading of a READ-path contact (issue #320,
-/// ADR-0013's 2026-09-23 amendment): one log-page sweep, its journal rows
-/// and one `health_logs` row of kind [`health::Reading::Restore`], all
-/// naming `contact_id`, the drive attached to it by id.
-///
-/// Called by each read-path store seam exactly once, AFTER its guard has
-/// closed the contact — post-command and attached by contact id, as
-/// `volume verify` does — and on EVERY outcome: a restore that failed on a
-/// read error is precisely the contact whose read-error counters (page
-/// 0x03) this suite most needs. Because the seam that OPENS the contact is
-/// the one place this is called, a contact gets one sweep by construction:
-/// `restore file` reaches the drive through `restore unit`'s seam and so
-/// shares its one contact and its one sweep.
-///
-/// Through [`collect_health_best_effort`] and so [`health_backend`] — the
-/// same resolution `volume write`/`volume resume` use (#313's canonicalising
-/// match), which is what puts #313 under tape coverage on the read path.
-/// Lenient and best-effort throughout: nothing here can fail the command.
-///
-/// `trigger` is the site's own operation, never a constant: `compact_read`
-/// serves both `volume compact-read` and `volume compact`.
-pub(crate) fn health_after_read_contact(
-    conn: &Connection,
-    site: &ContactSite<'_>,
-    volume_id: Option<i64>,
-    contact_id: Option<i64>,
-) {
-    collect_health_best_effort(
-        conn,
-        site.config(),
-        site.device(),
-        volume_id,
-        contact_id,
-        None,
-        health::Reading::Restore,
-        site.operation(),
-        HealthProbe {
-            log_source: site.injected_log_source(),
-            identity: site.injected_drive_identity(),
-        },
-    );
 }
 
 /// The configured backend a health collection on `device` reads through,

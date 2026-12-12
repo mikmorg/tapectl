@@ -6877,8 +6877,8 @@ fn refuse_verify_contact<T>(
 /// front index that would not read, a store error — closed its contact
 /// `failed` and took no sweep and no `health_logs` row, on precisely the
 /// contact whose read-error counters the record most wants. In here it runs
-/// after the guard has closed, on every outcome, the same shape as
-/// [`health_after_read_contact`]; and it can be driven with a `MemStore`
+/// after the guard has closed, on every outcome, the same shape as every
+/// read path's ([`OpenContact::end`]); and it can be driven with a `MemStore`
 /// and a fixture drive through the site's two probe seams, which the old
 /// placement ("needs the drive's sg node, which a `MemStore` does not
 /// have") predated.
@@ -21888,49 +21888,6 @@ mod tests {
                 health,
                 vec![(Some(cid), None)],
                 "one health reading, on the contact, naming no volume"
-            );
-        }
-
-        /// Every read seam takes its reading through the ONE helper, once,
-        /// and nothing else in production calls it — so backend resolution
-        /// (`health_backend`, #313) is identical on every read path.
-        /// Calibrated: each seam is found first.
-        ///
-        /// ADR-0012 item 343: identify, read-slices, compact-read and
-        /// catalog rebuild end their contact through the contact runner
-        /// (`OpenContact::end`, which consumes the contact and sweeps it
-        /// once); the three sites left are counted here until they convert.
-        #[test]
-        fn every_read_seam_calls_the_one_read_path_helper_once() {
-            let corpus = [
-                ("write.rs", include_str!("write.rs")),
-                ("restore.rs", include_str!("restore.rs")),
-                ("rebuild.rs", include_str!("rebuild.rs")),
-            ];
-            // The restore supply has no test module of its own to split off.
-            let supply = include_str!("restore/supply.rs");
-            let mut total = supply
-                .matches("health_after_read_contact(conn, site,")
-                .count();
-            for (file, src) in corpus {
-                let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
-                assert!(prod.len() < src.len(), "positive control: {file} split");
-                // The seams that own their `ContactSite` pass `&site`; the
-                // restore tails (issue #442) are handed it by reference.
-                total += prod
-                    .matches("health_after_read_contact(conn, &site,")
-                    .count()
-                    + prod
-                        .matches("health_after_read_contact(conn, site,")
-                        .count();
-            }
-            assert_eq!(
-                total, 3,
-                "restore raw-volume, the restore supply's closing of a cartridge's contact \
-                 (issue #480: restore unit, restore of several units (#398) and every \
-                 cartridge swapped in mid-restore close their contacts through the one \
-                 `Presence::close`), and the closer of a no-label restore's contact refused \
-                 before it reached its seam (#442) — one call each"
             );
         }
 
