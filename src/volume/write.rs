@@ -233,10 +233,9 @@ pub struct Initialized {
 /// before the tape device is opened, and on the write path the pre-flight
 /// `validate` too — is untouched: an injected store is simply not opened.
 ///
-/// `pub` for the reason [`ContactSite::with_log_source`] is: production
-/// never constructs `Injected`, and a crate-private variant only tests build
-/// is dead code to the lib target.
-pub enum ContactStore<'s> {
+/// Built only by [`WriteDrive`]: [`WriteDrive::device`] or, for a test's
+/// store, [`WriteDrive::over`].
+pub(crate) enum ContactStore<'s> {
     /// Production: open a [`TapeStore`] on the device, sized from the
     /// capacity the fact checks resolved.
     Device,

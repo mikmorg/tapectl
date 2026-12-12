@@ -1986,7 +1986,7 @@ pub(crate) fn print_move_after_write(label: &str, moved: &MoveAfterWrite) {
 /// The two library calls of a `volume write` that touch the drive, as a
 /// seam: the arm's own logic — what runs after what, and what does not run
 /// when a step stops — is then testable with no tape, as the write path's
-/// own `ContactStore` seam does for the library. Production is
+/// own store adapter (`WriteDrive::over`) does for the library. Production is
 /// [`DriveWriteSteps`].
 trait WriteSteps {
     /// What the write refuses from the catalog and the disk alone, asked
