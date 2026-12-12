@@ -7,18 +7,14 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::{Config, TapectlPaths};
-use crate::db::{events, phase_timings, queries};
+use crate::db::{events, queries};
 use crate::error::{Result, TapectlError};
 use crate::policy::coverage;
 use crate::progress;
 use crate::staging;
 use crate::tape::contact::{self, ContactSite, ContactSlot, Medium, Operation};
-use crate::tape::contact_runner::{
-    collect_and_record_health, health_backend, note_unattributed, AtRead, Ending, HealthProbe,
-    Phases, Plain, Timings,
-};
+use crate::tape::contact_runner::{AtRead, Ending, OpenContact, Phases, Plain, Swept, Timings};
 use crate::tape::feed_ratio;
-use crate::tape::health;
 use crate::tape::mam_journal::MamReads;
 use crate::tape::media_detect::MediumDecision;
 use crate::util::{HashingWriter, TruncatingWriter};
@@ -6819,21 +6815,19 @@ pub(crate) fn verify_loaded_with_store(
     tier: Tier,
     site: ContactSite<'_>,
 ) -> Result<(loaded::LoadedVolume, VerifyReport)> {
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, None);
-    phase.done();
+    let open = site.open_contact(conn, None, Phases::BOTH);
     let (found, mut peeked) = match loaded::identify(conn, store) {
         Ok(identified) => identified,
-        Err(e) => return refuse_verify_contact(conn, guard, &site, None, tier, e),
+        Err(e) => return refuse_verify_contact(conn, open, &site, None, tier, e),
     };
-    guard.record_volume(found.volume_id);
+    open.record_volume(found.volume_id);
     let volume = Some((found.volume_id, found.label.as_str()));
     loaded::announce("verifying", &found);
     // Issue #376: the verify is a session on this volume, as with a label.
     let _volume_lock =
         match crate::staging::lock::acquire_volume(conn, found.volume_id, &found.label) {
             Ok(lock) => lock,
-            Err(e) => return refuse_verify_contact(conn, guard, &site, volume, tier, e),
+            Err(e) => return refuse_verify_contact(conn, open, &site, volume, tier, e),
         };
     let mut r = verify_contacted(
         conn,
@@ -6844,7 +6838,7 @@ pub(crate) fn verify_loaded_with_store(
         tier,
         &site,
     );
-    close_verify_contact(conn, guard, &site, volume, tier, &mut r);
+    close_verify_contact(conn, open, &site, volume, tier, &mut r);
     Ok((found, r?))
 }
 
@@ -6853,14 +6847,14 @@ pub(crate) fn verify_loaded_with_store(
 /// any other.
 fn refuse_verify_contact<T>(
     conn: &Connection,
-    guard: contact::ContactGuard<'_>,
+    open: OpenContact<'_>,
     site: &ContactSite<'_>,
     volume: Option<(i64, &str)>,
     tier: Tier,
     e: TapectlError,
 ) -> Result<T> {
     let mut r = Err(e);
-    close_verify_contact(conn, guard, site, volume, tier, &mut r);
+    close_verify_contact(conn, open, site, volume, tier, &mut r);
     match r {
         Err(e) => Err(e),
         Ok(_) => unreachable!("closing a refusal leaves it a refusal"),
@@ -6897,11 +6891,9 @@ pub fn volume_verify_with_store(
     tier: Tier,
     site: ContactSite<'_>,
 ) -> Result<VerifyReport> {
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, Some(volume_id));
-    phase.done();
+    let open = site.open_contact(conn, Some(volume_id), Phases::BOTH);
     let mut r = verify_contacted(conn, store, label, volume_id, block_size, tier, &site);
-    close_verify_contact(conn, guard, &site, Some((volume_id, label)), tier, &mut r);
+    close_verify_contact(conn, open, &site, Some((volume_id, label)), tier, &mut r);
     r
 }
 
@@ -6921,37 +6913,12 @@ pub fn volume_verify_with_store(
 /// `restore raw-volume`, which names none, records none).
 fn close_verify_contact(
     conn: &Connection,
-    guard: contact::ContactGuard<'_>,
+    open: OpenContact<'_>,
     site: &ContactSite<'_>,
     volume: Option<(i64, &str)>,
     tier: Tier,
     r: &mut Result<VerifyReport>,
 ) {
-    let contact_id = guard.id();
-    // NOT `finish_result` (issue #296). A verify that found mismatches
-    // returns `Ok(report)` with `report.failed > 0` — the non-zero exit is
-    // `verify_exit_code`'s job, one layer up — and `finish_result` would
-    // read that `Ok` as OUTCOME_OK. Migration 020 says this table exists for
-    // "the 2031 operator holding a tape with two uncorrected read errors";
-    // a contact that found errors and recorded `ok` is precisely the
-    // confident wrong answer that migration's own prose objects to.
-    match &*r {
-        Ok(report) if report.failed > 0 => guard.finish(
-            contact::OUTCOME_FAILED,
-            Some(&format!(
-                "{} of {} files mismatched",
-                report.failed, report.checked
-            )),
-        ),
-        Ok(_) => guard.finish(contact::OUTCOME_OK, None),
-        Err(e) => guard.finish(contact::OUTCOME_FAILED, Some(&e.to_string())),
-    }
-    // Carried out on the report (issue #296): the guard is gone after this,
-    // and the operator reads it back from `volume verify --json`.
-    if let Ok(report) = r.as_mut() {
-        report.contact_id = contact_id;
-    }
-
     // ONE post-command sweep per verify contact (ADR-0013: "every contact
     // takes one post-command sweep"), on EVERY outcome — `r` is a value
     // here, not a `?`, so a failed verify is swept exactly as a clean one.
@@ -6966,78 +6933,122 @@ fn close_verify_contact(
     // `session_id` (issue #295) names the `verification_sessions` row a
     // completed verify made; a failed one names none (one stopped during
     // its readback leaves its row `aborted`, issue #410).
-    let phase = progress::phase("health-sweep", None);
-    match health_backend(site.config(), site.device()) {
-        Ok(bk) => collect_and_record_health(
+    open.end(
+        conn,
+        site,
+        r,
+        &mut VerifyFollow {
             conn,
-            bk,
-            volume.map(|(id, _)| id),
-            contact_id,
-            r.as_ref().ok().and_then(|report| report.session_id),
-            health::Reading::Verify,
-            Operation::VolumeVerify,
-            HealthProbe {
-                log_source: site.injected_log_source(),
-                identity: site.injected_drive_identity(),
+            device: site.device(),
+            volume,
+            tier,
+        },
+        // Issue #386: this verify's phases, on every outcome — against its
+        // volume, or (no volume to record them against) in the session log.
+        Timings::VolumeOrDrain("volume verify"),
+    );
+}
+
+/// A verify contact's part besides its work ([`close_verify_contact`]).
+struct VerifyFollow<'v> {
+    conn: &'v Connection,
+    device: &'v str,
+    volume: Option<(i64, &'v str)>,
+    tier: Tier,
+}
+
+impl crate::tape::contact_runner::Follow<VerifyReport> for VerifyFollow<'_> {
+    fn ending(&self, r: &Result<VerifyReport>) -> Ending {
+        // NOT `finish_result` (issue #296). A verify that found mismatches
+        // returns `Ok(report)` with `report.failed > 0` — the non-zero exit is
+        // `verify_exit_code`'s job, one layer up — and `finish_result` would
+        // read that `Ok` as OUTCOME_OK. Migration 020 says this table exists for
+        // "the 2031 operator holding a tape with two uncorrected read errors";
+        // a contact that found errors and recorded `ok` is precisely the
+        // confident wrong answer that migration's own prose objects to.
+        match r {
+            Ok(report) if report.failed > 0 => Ending {
+                outcome: contact::OUTCOME_FAILED,
+                detail: Some(format!(
+                    "{} of {} files mismatched",
+                    report.failed, report.checked
+                )),
             },
-        ),
-        Err(unattributed) => {
-            // ADR-0012 item 220: a read path; the note below says it once.
-            note_unattributed(health::Reading::Verify, &unattributed);
+            _ => Ending::of(r),
+        }
+    }
+
+    /// The volume the contact resolved, and the `verification_sessions` row
+    /// a completed verify made (issue #295); a failed one names none (one
+    /// stopped during its readback leaves its row `aborted`, issue #410).
+    fn names(
+        &self,
+        r: &Result<VerifyReport>,
+        _contact_volume: Option<i64>,
+    ) -> (Option<i64>, Option<i64>) {
+        (
+            self.volume.map(|(id, _)| id),
+            r.as_ref().ok().and_then(|report| report.session_id),
+        )
+    }
+
+    /// Carried out on the report (issue #296): the guard is gone after the
+    /// close, and the operator reads it back from `volume verify --json`.
+    fn after_close(&mut self, contact_id: Option<i64>, r: &mut Result<VerifyReport>) {
+        if let Ok(report) = r.as_mut() {
+            report.contact_id = contact_id;
+        }
+    }
+
+    fn after_sweep(&mut self, contact_id: Option<i64>, swept: Swept, r: &mut Result<VerifyReport>) {
+        // Issue #187: when no backend claims the device, SAY so on the
+        // report rather than silently recording nothing (the DR machine with
+        // keys and no `drive add`, ADR-0005: the verify itself is
+        // unaffected). ADR-0012 item 220: a read path; the sweep's note said
+        // it once.
+        if swept == Swept::Unattributed {
             if let Ok(report) = r.as_mut() {
                 report.drive_health_note = Some(format!(
                     "no [[backends.lto]] entry configured for device {}; drive health \
                      (sg_logs) was not collected. The verification above is unaffected.",
-                    site.device()
+                    self.device
                 ));
             }
         }
-    }
-    phase.done();
-    // Issue #421 (ADR-0012 2026-10-06 item 12): the read errors the drive
-    // corrected during this verify, per GiB read, from the page 0x03 the
-    // sweep above just journalled — recorded for a FULL verify that made a
-    // session, so `audit` and `report health` can trend them per cartridge.
-    // Issue #495: per GiB of the bytes this verify's readback read
-    // (`VerifyReport::verify_bytes`), never page 0x03's own parameter 5,
-    // which counts data sets on the HP drive.
-    // Not for `--quick` (Tier::Navigable): it reads File 0, the front index
-    // and the seal, a few MB, and a rate over that sample is 0 or huge —
-    // either one beside full readbacks flags a healthy cartridge or hides a
-    // real rise. #421's figure is "the delta over the readback", and a
-    // quick verify has none.
-    if tier == Tier::Integrity {
-        if let (
-            Ok(
-                report @ VerifyReport {
-                    session_id: Some(session_id),
-                    ..
-                },
-            ),
-            Some((volume_id, label)),
-        ) = (&*r, volume)
-        {
-            crate::tape::read_errors::record_for_verify(
-                conn,
-                contact_id,
-                *session_id,
-                volume_id,
-                label,
-                tier,
-                report.verify_bytes,
-            );
-        }
-    }
-    // Issue #386: this verify's phases, on every outcome.
-    match volume {
-        Some((volume_id, _)) => phase_timings::record_drained(
-            conn,
-            "volume verify",
-            phase_timings::Subject::Volume(volume_id),
-        ),
-        // No volume to record them against: they are in the session log.
-        None => {
-            let _ = progress::drain();
+        let conn = self.conn;
+        // Issue #421 (ADR-0012 2026-10-06 item 12): the read errors the drive
+        // corrected during this verify, per GiB read, from the page 0x03 the
+        // sweep above just journalled — recorded for a FULL verify that made a
+        // session, so `audit` and `report health` can trend them per cartridge.
+        // Issue #495: per GiB of the bytes this verify's readback read
+        // (`VerifyReport::verify_bytes`), never page 0x03's own parameter 5,
+        // which counts data sets on the HP drive.
+        // Not for `--quick` (Tier::Navigable): it reads File 0, the front index
+        // and the seal, a few MB, and a rate over that sample is 0 or huge —
+        // either one beside full readbacks flags a healthy cartridge or hides a
+        // real rise. #421's figure is "the delta over the readback", and a
+        // quick verify has none.
+        if self.tier == Tier::Integrity {
+            if let (
+                Ok(
+                    report @ VerifyReport {
+                        session_id: Some(session_id),
+                        ..
+                    },
+                ),
+                Some((volume_id, label)),
+            ) = (&*r, self.volume)
+            {
+                crate::tape::read_errors::record_for_verify(
+                    conn,
+                    contact_id,
+                    *session_id,
+                    volume_id,
+                    label,
+                    self.tier,
+                    report.verify_bytes,
+                );
+            }
         }
     }
 }
@@ -9908,6 +9919,7 @@ pub fn generate_tables(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::phase_timings;
     use crate::store::{Evidence, Mismatch, MismatchKind};
     use crate::tape::drive_identity;
     use crate::tape::mam::MamInfo;
@@ -12755,78 +12767,14 @@ mod tests {
                 && !verify_outer.contains("collect_and_record_health("),
             "volume_verify must take no sweep of its own: the seam takes the one (issue #342)"
         );
-        // ADR-0012 item 343: the write paths, init and erase sweep through
-        // the contact runner (`ContactSlot::run`), which passes the id of the
-        // guard it opened itself — structurally its own contact, so they are
-        // no longer scanned here (the runner's tests hold it by value).
-        for (f, needle) in [
-            // Issue #442: the closing and the sweep live in ONE function,
-            // `close_verify_contact`, which both the labelled seam and the
-            // no-label seam (and its refusals) end in — so a verify contact
-            // is swept exactly once however it ended.
-            ("fn close_verify_contact(", "contact_id,"),
-        ] {
-            let start = prod.find(f).unwrap_or_else(|| panic!("no {f}"));
-            let end = prod[start..].find("\n}\n").unwrap() + start;
-            let body = &prod[start..end];
-            assert!(
-                !body[f.len()..].contains("\npub fn "),
-                "{f}: body extraction overran into another function"
-            );
-            assert!(
-                body.contains("collect_health_best_effort(")
-                    || body.contains("collect_and_record_health("),
-                "positive control: {f} must still collect health"
-            );
-            let calls = health_collection_calls(body);
-            assert!(
-                !calls.is_empty(),
-                "positive control: {f} has a collection call"
-            );
-            for call in &calls {
-                assert!(
-                    call.contains(needle),
-                    "{f} must pass its contact ({needle}) to the health collection: {call}"
-                );
-            }
-        }
-
-        // Positive control for the check itself: the needle elsewhere in a
-        // long body, outside the collection call, is not passing it.
-        let elsewhere = "let id = contact.id(),;\nfoo();\ncollect_health_best_effort(\n    conn,\n    None,\n);\n";
-        let calls = health_collection_calls(elsewhere);
-        assert_eq!(calls.len(), 1);
-        assert!(!calls[0].contains("contact.id(),"), "{}", calls[0]);
-        let inside = "collect_health_best_effort(\n    conn,\n    contact.id(),\n);\n";
-        assert!(health_collection_calls(inside)[0].contains("contact.id(),"));
-    }
-
-    /// The argument text of every call to the health collection in `body`
-    /// (from its name to the parenthesis that closes it).
-    fn health_collection_calls(body: &str) -> Vec<&str> {
-        let mut calls = Vec::new();
-        for name in ["collect_health_best_effort(", "collect_and_record_health("] {
-            for (at, _) in body.match_indices(name) {
-                let open = at + name.len() - 1;
-                let mut depth = 0usize;
-                let mut end = None;
-                for (i, c) in body[open..].char_indices() {
-                    match c {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = Some(open + i);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                calls.push(&body[at..end.expect("a call closes")]);
-            }
-        }
-        calls
+        // ADR-0012 item 343: every contact's sweep goes through the contact
+        // runner, which passes the id of the guard it holds — the write
+        // paths, init and erase through `ContactSlot::run`, verify (whose
+        // `close_verify_contact` both seams and their refusals end in, issue
+        // #442) through `OpenContact::end`, which consumes the contact. A
+        // sweep naming another contact can no longer be spelled at a site,
+        // so the per-function scan of the calls' arguments is gone; the
+        // runner's tests hold it by value.
     }
 
     /// Issue #338: the feed-ratio assessment runs AFTER `volume write`'s

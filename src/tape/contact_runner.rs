@@ -20,8 +20,8 @@ use crate::tape::contact::{self, ContactGuard, ContactSite, ContactSlot, Medium,
 use crate::tape::media_detect::Detected;
 
 pub(crate) use sweep::{
-    collect_and_record_health, collect_health_best_effort, health_after_read_contact,
-    health_backend, note_unattributed, record_health_and_drive, HealthProbe, Swept,
+    collect_health_best_effort, health_after_read_contact, record_health_and_drive, HealthProbe,
+    Swept,
 };
 
 // ── The slot family: init, write, resume, adopt-lost, erase ───────────────
@@ -814,8 +814,8 @@ mod tests {
             assert_eq!(unattributed_is_debug(reading), debug, "{reading:?}");
         }
         // ADR-0012 item 343: the sweep moved to `contact_runner/sweep.rs`
-        // (no test module), and verify's own site is still in write.rs —
-        // the two files are counted together.
+        // (no test module), and verify sweeps through the runner, so its
+        // own site is gone; write.rs is still read for a site of its own.
         const SWEEP: &str = include_str!("contact_runner/sweep.rs");
         const SRC: &str = include_str!("../volume/write.rs");
         let write_prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
@@ -832,8 +832,9 @@ mod tests {
         );
         assert_eq!(
             prod.matches("note_unattributed(").count(),
-            3,
-            "the definition and its two sites: collect_health_best_effort and the verify seam"
+            2,
+            "the definition and its one site, collect_health_best_effort, which every \
+             contact's sweep goes through (verify's included, by the contact runner)"
         );
     }
 
