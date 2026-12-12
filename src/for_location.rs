@@ -589,13 +589,15 @@ fn padded_slices(
 /// An owed run of a span in progress: its first and last slice numbers.
 type OwedRun = (i64, i64);
 
-/// How the write plans a staged set (ADR-0012 items 122 and 288): its owed
-/// run ([`PlanClass::Owed`]) when [`coverage::owed_run`] finds one (a
-/// `range` row on a sealed volume and slices short of its copy floor),
-/// otherwise the whole set ([`PlanClass::Queued`]). Returns the class, the
-/// owed run, and the block-padded bytes the tape plans. Unlike the
-/// planner's [`coverage::owed_run_carried`], it does not plan a set staged
-/// by `compact-read` or a rewrite as if its source held nothing.
+/// How the write plans a staged set (ADR-0012 items 122 and 288), by the
+/// planner's own rule, [`coverage::owed_run_carried`] (#640): its owed run
+/// ([`PlanClass::Owed`]) when there is one (a `range` row on a sealed volume,
+/// or on a volume the set is carried from, and slices owed), otherwise the
+/// whole set ([`PlanClass::Queued`]). A set staged by `compact-read` or a
+/// rewrite (its files under `compact-LABEL`) is planned as if the volumes
+/// it is carried from held nothing, as `volume::write::plan_span_set` plans
+/// it. Returns the class, the owed run, and the block-padded bytes the tape
+/// plans.
 fn staged_set_plan(
     conn: &Connection,
     config: &Config,
@@ -603,21 +605,57 @@ fn staged_set_plan(
     resolved: &ResolvedPolicy,
     stage_set_id: i64,
 ) -> Result<(PlanClass, Option<OwedRun>, u64)> {
-    match coverage::owed_run(conn, config, resolved, &unit.status, stage_set_id)? {
-        Some(owed) => {
-            let run = (owed.first, owed.last);
+    // `(id, slice number, encrypted bytes, staging path)`: one statement,
+    // the one `padded_slices` would read, so a set nothing carries costs
+    // what it did before.
+    let rows: Vec<(i64, i64, i64, Option<String>)> = conn
+        .prepare(
+            "SELECT id, slice_number, encrypted_bytes, staging_path FROM stage_slices
+              WHERE stage_set_id = ?1",
+        )?
+        .query_map(params![stage_set_id], |r| {
             Ok((
-                PlanClass::Owed,
-                Some(run),
-                padded_slices(conn, stage_set_id, false, Some(run))?,
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                r.get(3)?,
             ))
-        }
-        None => Ok((
-            PlanClass::Queued,
-            None,
-            padded_slices(conn, stage_set_id, false, None)?,
-        )),
-    }
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let sources = coverage::carrying_sources(
+        conn,
+        rows.iter()
+            .filter_map(|(_, _, _, path)| path.as_deref())
+            .filter_map(coverage::carried_from_label),
+    )?;
+    let staged: std::collections::BTreeSet<i64> = rows
+        .iter()
+        .filter(|(_, _, _, path)| path.is_some())
+        .map(|(id, ..)| *id)
+        .collect();
+    let owed = coverage::owed_run_carried(
+        conn,
+        config,
+        resolved,
+        &unit.status,
+        stage_set_id,
+        &coverage::CarriedFrom {
+            sources: &sources,
+            staged: &staged,
+        },
+    )?;
+    let run = owed.map(|owed| (owed.first, owed.last));
+    let bytes = rows
+        .iter()
+        .filter(|(_, n, _, _)| run.is_none_or(|(a, b)| (a..=b).contains(n)))
+        .map(|(_, _, bytes, _)| pad_to_blocks((*bytes).max(0) as u64, BLOCK_SIZE))
+        .sum();
+    let class = if run.is_some() {
+        PlanClass::Owed
+    } else {
+        PlanClass::Queued
+    };
+    Ok((class, run, bytes))
 }
 
 /// Where the tapes sit whose `range` of `stage_set_id` ends just before
@@ -1950,6 +1988,59 @@ mod tests {
         assert_eq!(at_off.planned[0].class, PlanClass::Owed);
         assert_eq!(at_off.planned[0].need.group(), Some(2));
         assert!(at_off.spans_waiting.is_empty());
+    }
+
+    /// #640 (ADR-0012 item 344): a set carried by a compaction or a rewrite
+    /// (its slices staged under `compact-LABEL`) is planned as the write
+    /// plans it: as if its source held nothing, so the run the source holds
+    /// is owed though the source's range meets the floor. Slices 1-2 of four
+    /// are on `SRC` and staged under `compact-SRC`; 3-4 are on `OTHER`.
+    #[test]
+    fn a_carried_set_is_planned_as_the_write_plans_it() {
+        let mut c = Cat::new();
+        c.config.defaults.min_copies = 1;
+        let u = c.unit("carried", "active", None);
+        let v = c.version(u, 1, "staged");
+        let set = c.set(v, &[MIB, MIB, MIB, MIB], "staged", false);
+        let src = c.tape("SRC", Some("home"));
+        let other = c.tape("OTHER", Some("home"));
+        c.write(set, src, "range", 1, 2);
+        c.write(set, other, "range", 3, 4);
+        c.conn
+            .execute(
+                "UPDATE stage_slices SET staging_path = '/staging/compact-SRC/' || id
+                  WHERE stage_set_id = ?1 AND slice_number <= 2",
+                params![set],
+            )
+            .unwrap();
+
+        let preview =
+            crate::volume::write::plan_preview(&c.conn, &c.config, u64::MAX, None, BLOCK_SIZE)
+                .unwrap()
+                .expect("the set is staged");
+        assert_eq!(preview.units.len(), 1);
+        let write_bytes: u64 = preview.units[0]
+            .slices
+            .iter()
+            .map(|s| pad_to_blocks(s.encrypted_bytes.max(0) as u64, BLOCK_SIZE))
+            .sum();
+        assert_eq!(
+            (preview.classes[0], write_bytes),
+            (PlanClass::Owed, 2 * MIB),
+            "the write plans the run SRC holds"
+        );
+
+        let unit = crate::db::queries::get_unit_by_uuid(&c.conn, "carried")
+            .unwrap()
+            .unwrap();
+        let resolved = crate::policy::resolve(&c.conn, &c.config, &unit).unwrap();
+        let (class, run, bytes) =
+            staged_set_plan(&c.conn, &c.config, &unit, &resolved, set).unwrap();
+        assert_eq!(
+            (class, run, bytes),
+            (preview.classes[0], Some((1, 2)), write_bytes),
+            "--for-location plans the set as the write does"
+        );
     }
 
     /// Packing to the volume's room (item 151): whole units first in priority
