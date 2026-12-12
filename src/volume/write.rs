@@ -23497,11 +23497,10 @@ mod tests {
         fn a_write_refuses_a_matching_file_zero_it_must_not_interpret_even_with_force() {
             const LABEL: &str = "SW-P4";
             let file0 = file_zero_requiring(LABEL, FW_UUID, "future-feature");
-            let why = crate::volume::format::check_id_thunk_readable(&String::from_utf8_lossy(
-                &file0,
-            ))
-            .unwrap_err()
-            .to_string();
+            let why =
+                crate::volume::format::check_id_thunk_readable(&String::from_utf8_lossy(&file0))
+                    .unwrap_err()
+                    .to_string();
             let mut premise = MemStore::new(512 * 1024);
             fw_put_file(&mut premise, 0, file0.clone());
             assert_eq!(
