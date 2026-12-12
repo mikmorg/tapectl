@@ -5076,5 +5076,9 @@ D1 to D9 were ruled more widely than recommended.
        - D7: verify's sweep trigger comes from its site.
        - D8: a failed restore never closes its contact ok.
        - D9: poll's inert contact stays the one documented exception.
+     - **P4's reach (CTO, 2026-12-12).** Rule 1 refuses only when the write would continue
+       this tape, that is, when File 0's identity matches. With an identity mismatch,
+       `--force` still overwrites: an overwrite interprets nothing on the tape, and `--force`
+       is the operator's consent. Erase is unchanged.
      - Like item 344's fixes, each has its failing test first, and none changes the on-tape
        bytes a write generates: the release stays 2.4.1.

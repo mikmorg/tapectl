@@ -46,6 +46,11 @@ contact.
 Any moment a tape is physically in a drive and read or written. The only
 moment the tape is authoritative, and therefore the reconciliation event:
 every contact corroborates or contradicts outstanding claims and assertions.
+tapectl runs every contact through one module, the contact runner
+(`tape::contact_runner`, ADR-0012 item 343). It opens the contact's row at the
+first read of the cartridge's MAM, sweeps the drive's health once after the
+command, and records the reading and the phase timings. Each command supplies
+only what it does while the tape is in the drive.
 
 **Divergence**:
 A contradiction between a tape's self-description and the catalog's claims or
