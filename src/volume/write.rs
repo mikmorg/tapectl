@@ -23204,7 +23204,11 @@ mod tests {
             let reading: Option<i64> = conn
                 .query_row("SELECT volume_id FROM health_logs", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(reading, Some(made), "positive control: the reading names it");
+            assert_eq!(
+                reading,
+                Some(made),
+                "positive control: the reading names it"
+            );
             let contact: Option<i64> = conn
                 .query_row("SELECT volume_id FROM cartridge_contacts", [], |r| r.get(0))
                 .unwrap();

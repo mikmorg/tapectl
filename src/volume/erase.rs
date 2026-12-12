@@ -2108,7 +2108,8 @@ mod tests {
             &mut slot,
             &mut chip,
         );
-        slot.finish_result(r).expect("a retired volume may be erased");
+        slot.finish_result(r)
+            .expect("a retired volume may be erased");
         let contact: Option<i64> = conn
             .query_row("SELECT volume_id FROM cartridge_contacts", [], |r| r.get(0))
             .unwrap();

@@ -2005,7 +2005,7 @@ mod tests {
                     at(&config, op, None),
                     || chip(1),
                     |_, _| Ok(()),
-                        |_, _| {},
+                    |_, _| {},
                 );
                 slot.finish_result(r).unwrap();
             } else {

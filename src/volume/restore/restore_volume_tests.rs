@@ -449,7 +449,11 @@ fn an_empty_set_on_the_wrong_tape_closes_its_contact_failed() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("wrong tape"), "{err}");
-    assert_eq!(*reads.borrow(), vec![0], "positive control: File 0 was read");
+    assert_eq!(
+        *reads.borrow(),
+        vec![0],
+        "positive control: File 0 was read"
+    );
     let contacts = contact_rows(&h.conn);
     assert_eq!(contacts.len(), 1, "{contacts:?}");
     assert_eq!(

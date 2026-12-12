@@ -4702,8 +4702,7 @@ mod tests {
         fn a_rebuild_takes_its_open_and_sweep_phases() {
             let mut t = short_tape::short_tape();
             let fresh = crate::db::open_memory().unwrap();
-            let (_, started) =
-                crate::progress::phases_started_in(|| rebuild_into(&fresh, &mut t));
+            let (_, started) = crate::progress::phases_started_in(|| rebuild_into(&fresh, &mut t));
             let contacts: i64 = fresh
                 .query_row("SELECT COUNT(*) FROM cartridge_contacts", [], |r| r.get(0))
                 .unwrap();

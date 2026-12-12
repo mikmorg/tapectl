@@ -545,9 +545,8 @@ mod tests {
     #[test]
     fn a_poll_takes_its_open_and_sweep_phases() {
         let conn = crate::db::open_memory().unwrap();
-        let (report, started) = crate::progress::phases_started_in(|| {
-            run(&conn, FixtureSource::default(), mam(None))
-        });
+        let (report, started) =
+            crate::progress::phases_started_in(|| run(&conn, FixtureSource::default(), mam(None)));
         assert!(report.contact_id.is_some(), "positive control: a contact");
         let n = |p: &str| started.iter().filter(|s| *s == p).count();
         assert_eq!(
