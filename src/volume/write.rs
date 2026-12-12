@@ -21314,6 +21314,51 @@ mod tests {
             }
         }
 
+        /// Issue #650 D2 (ADR-0012 item 345): the phases a compact-read
+        /// records go under the command its contact is, as the contact row
+        /// does: `volume compact` and `volume rewrite` record theirs as
+        /// themselves, not as "volume compact-read".
+        #[test]
+        fn compact_read_records_its_phases_under_the_command_its_site_carries() {
+            for (operation, expected) in [
+                (Operation::VolumeCompactRead, "volume compact-read"),
+                (Operation::VolumeCompact, "volume compact"),
+                (Operation::VolumeRewrite, "volume rewrite"),
+            ] {
+                let conn = crate::db::open_memory().unwrap();
+                let data = b"compact-read phase label fixture, repeated. ".repeat(4);
+                seed_one_slice_fixture(
+                    &conn,
+                    "CRP-OK",
+                    "crp-unit",
+                    4,
+                    &data,
+                    "completed",
+                    "current",
+                );
+                let v = volume_id(&conn, "CRP-OK");
+                let mut store = mem_store_v2_tape("CRP-OK", &data, &data);
+                let tmp = tempfile::TempDir::new().unwrap();
+                let mut config = Config::default();
+                config.staging.directory = tmp.path().to_string_lossy().into_owned();
+                let _capture = crate::progress::start_capture();
+
+                compact_read(&conn, &config, "CRP-OK", &mut store, site(operation)).unwrap();
+
+                let labels: std::collections::BTreeSet<String> =
+                    crate::db::phase_timings::latest_for_volume(&conn, v)
+                        .unwrap()
+                        .into_iter()
+                        .map(|p| p.operation)
+                        .collect();
+                assert_eq!(
+                    labels,
+                    std::collections::BTreeSet::from([expected.to_string()]),
+                    "{operation:?}: the phases are recorded, under the contact's own command"
+                );
+            }
+        }
+
         #[test]
         fn compact_read_refused_for_the_wrong_tape_still_records_its_contact() {
             let conn = crate::db::open_memory().unwrap();
