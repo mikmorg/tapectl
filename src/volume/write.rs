@@ -8349,14 +8349,15 @@ pub fn compact_read(
     // The post-command health reading (issue #320), on every outcome — for
     // `volume compact` this is step 1's contact; step 2's write contact
     // takes its own through `volume_write`. Issue #386: this read's phases,
-    // on every outcome, recorded when the volume resolved — as "volume
-    // compact-read" whichever command this contact is — and drained when it
-    // did not (issue #650 D3).
+    // on every outcome, recorded when the volume resolved — under the
+    // command this contact is, as its row names it (`volume compact-read`,
+    // `volume compact`, `volume rewrite`; issue #650 D2) — and drained when
+    // it did not (issue #650 D3).
     site.run(
         conn,
         volume_id,
         Phases::BOTH,
-        Timings::VolumeOrDrain("volume compact-read"),
+        Timings::VolumeOrDrain(site.operation().as_str()),
         |_| compact_read_contacted(conn, config, label, store, site.medium_serial()),
         &mut Plain,
     )
