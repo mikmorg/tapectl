@@ -896,7 +896,15 @@ mod tests {
             write_prod.len() < SRC.len(),
             "positive control: write.rs's test module was separated"
         );
-        let prod = format!("{SWEEP}{write_prod}");
+        // The runner's own production half too: `note_unattributed` is
+        // `pub(super)` in the sweep, so the runner can reach it as well.
+        const RUNNER: &str = include_str!("contact_runner.rs");
+        let runner_prod = production_half(RUNNER);
+        assert!(
+            runner_prod.len() < RUNNER.len() / 2,
+            "positive control: contact_runner.rs's test module was separated"
+        );
+        let prod = format!("{SWEEP}{write_prod}{runner_prod}");
         assert!(
             prod.contains("fn collect_health_best_effort(")
                 && !prod.contains("warn!(\"{unattributed}\");\n            if let Ok(report)")
@@ -2131,8 +2139,33 @@ mod tests {
         "contact.open(",
     ];
 
+    /// A guard's raw open and its close: only the runner and the guard's
+    /// definer, `tape/contact.rs` (whose `ContactSite::open` and
+    /// `ContactSlot::open` open the guard, and whose `finish_result`s close
+    /// it), may spell these.
+    const GUARD_ONLY: &[&str] = &[
+        "ContactGuard::open",
+        "open_with_identity(",
+        "open_full(",
+        ".finish(contact::OUTCOME",
+        ".finish(crate::tape::contact::OUTCOME",
+        ".finish(OUTCOME_",
+    ];
+
+    /// The slot family's close stays at its entry points on purpose (ADR-0012
+    /// item 343, as this refactor reads it: `ContactSlot::run` sweeps the
+    /// contact while it is still open, and the entry point's
+    /// `finish_result` closes it after): `volume_init_barcoded`,
+    /// `volume_write_scoped`, the two `_over_store_for_tests` seams and
+    /// `volume_resume_asked` in write.rs, `cartridge_erase_showing` in
+    /// erase.rs. Each file's count is exact, so a sixth close, or one gone,
+    /// fails the scan.
+    const FINISH_RESULT_AT: &[(&str, usize)] = &[("volume/write.rs", 5), ("volume/erase.rs", 1)];
+
     /// `file: needle` for every runner-only call outside the runner's two
-    /// files in `corpus` (`(path relative to src, production half)`).
+    /// files in `corpus` (`(path relative to src, production half)`), every
+    /// guard-only call outside those and `tape/contact.rs`, and every file
+    /// whose `finish_result(` count is not its entry points'.
     fn stray_callers(corpus: &[(String, String)]) -> Vec<String> {
         let mut stray = Vec::new();
         for (path, prod) in corpus {
@@ -2144,12 +2177,60 @@ mod tests {
                     stray.push(format!("{path}: {needle}"));
                 }
             }
+            if path == "tape/contact.rs" {
+                continue;
+            }
+            for needle in GUARD_ONLY {
+                if prod.contains(needle) {
+                    stray.push(format!("{path}: {needle}"));
+                }
+            }
+            let closes = prod.matches("finish_result(").count();
+            let allowed = FINISH_RESULT_AT
+                .iter()
+                .find(|(p, _)| p == path)
+                .map_or(0, |(_, n)| *n);
+            if closes != allowed {
+                stray.push(format!(
+                    "{path}: finish_result( {closes} times, its entry points {allowed}"
+                ));
+            }
         }
         stray
     }
 
-    /// Every `.rs` file under `src`, as `(path relative to src, production
-    /// half)`.
+    /// Whole files that are test modules: declared `#[cfg(test)]` from their
+    /// parent (or by `#[path]` from such a file), so they carry no `mod
+    /// tests` of their own to cut at, and would read as production. The
+    /// scans skip them; R13 checks each is there and was skipped. A new one
+    /// not listed reads as production, which errs strict, never vacuous.
+    /// (A `#[cfg(test)]` module inline in a file's production region, such
+    /// as write.rs's `shared_place_log`, is still read; that too errs strict.)
+    const TEST_ONLY_FILES: &[&str] = &[
+        "crypto/cctv_tests.rs",
+        "for_location/two_places_proofs.rs",
+        "staging/plaintext_audit.rs",
+        "staging/tar_stage_tests.rs",
+        "tape/fake.rs",
+        "volume/compression_proofs.rs",
+        "volume/cost_budget.rs",
+        "volume/range_carry_proofs.rs",
+        "volume/restore/fixture.rs",
+        "volume/restore/header_scan_tests.rs",
+        "volume/restore/heir_tests.rs",
+        "volume/restore/reader_tests.rs",
+        "volume/restore/repair_tests.rs",
+        "volume/restore/restore_tests.rs",
+        "volume/restore/restore_volume_tests.rs",
+        "volume/restore/short_ending_tests.rs",
+        "volume/restore/short_tape.rs",
+        "volume/restore/span_restore_tests.rs",
+        "volume/restore/utf8_tests.rs",
+        "volume/span_proofs.rs",
+    ];
+
+    /// Every `.rs` file under `src` but the [`TEST_ONLY_FILES`], as `(path
+    /// relative to src, production half)`.
     fn production_corpus() -> Vec<(String, String)> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut out = Vec::new();
@@ -2161,6 +2242,9 @@ mod tests {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|e| e == "rs") {
                     let rel = path.strip_prefix(&root).unwrap().display().to_string();
+                    if TEST_ONLY_FILES.contains(&rel.as_str()) {
+                        continue;
+                    }
                     let src = std::fs::read_to_string(&path).unwrap();
                     out.push((rel, production_half(&src)));
                 }
@@ -2173,12 +2257,15 @@ mod tests {
     /// R13 (ADR-0012 item 343). Only the contact runner opens a contact,
     /// sweeps the drive and records its health: no production code outside
     /// `tape/contact_runner.rs` and `tape/contact_runner/` calls the
-    /// log-page sweep, the health record, a site's open or a slot's open
-    /// (`ContactSite::open`, `ContactSlot::open` and `ContactGuard::open`
-    /// stay `pub` library API, which src tests call; this holds
-    /// production). A command reaches a contact through `ContactSlot::run`,
-    /// `ContactSite::open_contact`/`run` and `OpenContact::end`, which close
-    /// it once and sweep it once.
+    /// log-page sweep, the health record, a site's open or a slot's open;
+    /// and nothing outside those and the guard's definer, `tape/contact.rs`,
+    /// opens a guard raw or closes one (`ContactSite::open`,
+    /// `ContactSlot::open` and `ContactGuard::open` stay `pub` library API,
+    /// which src tests call; this holds production). A command reaches a
+    /// contact through `ContactSlot::run`, `ContactSite::open_contact`/`run`
+    /// and `OpenContact::end`, which close it once and sweep it once; the
+    /// slot family alone is closed by its entry point's `finish_result`, at
+    /// the sites [`FINISH_RESULT_AT`] names.
     #[test]
     fn only_the_contact_runner_opens_closes_and_sweeps() {
         // The cut, both spellings, each on a file that has it.
@@ -2235,6 +2322,31 @@ mod tests {
             "positive control: the runner opens"
         );
 
+        // Positive control: every whole-file test module is there, and was
+        // skipped; the guard's definer was read and holds what it is exempt
+        // for; each named entry point's file was read.
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for f in TEST_ONLY_FILES {
+            assert!(
+                src_dir.join(f).is_file(),
+                "positive control: the test-only file {f} exists"
+            );
+            assert!(
+                !corpus.iter().any(|(p, _)| p == f),
+                "positive control: the test-only file {f} was skipped"
+            );
+        }
+        let definer = runner("tape/contact.rs");
+        for needle in ["ContactGuard::open_full(", "finish_result("] {
+            assert!(
+                definer.contains(needle),
+                "positive control: contact.rs, the definer, spells {needle}"
+            );
+        }
+        for (p, _) in FINISH_RESULT_AT {
+            runner(p);
+        }
+
         let stray = stray_callers(&corpus);
         assert!(
             stray.is_empty(),
@@ -2263,6 +2375,31 @@ mod tests {
             vec![
                 "volume/stray.rs: site.open(".to_string(),
                 "volume/stray.rs: .open(conn".to_string()
+            ]
+        );
+        // A raw guard open and its close are flagged outside the definer, and
+        // a `finish_result(` count that is not the entry points' is too.
+        let guard = |path: &str, prod: &str| (path.to_string(), production_half(prod));
+        let synthetic = vec![
+            guard(
+                "volume/raw_guard.rs",
+                "fn g() {\n    let g = ContactGuard::open_with_identity(conn, c, o, d, None, m, None);\n    g.finish(contact::OUTCOME_OK, None);\n    slot.finish_result(r)\n}\n",
+            ),
+            guard(
+                "tape/contact.rs",
+                "fn f() {\n    let g = ContactGuard::open_full(conn);\n    guard.finish_result(r);\n    self.finish(OUTCOME_OK, None);\n}\n",
+            ),
+            guard("volume/erase.rs", "fn e() {\n    contact.finish_result(r)\n}\n"),
+            guard("volume/write.rs", "fn w() {\n    slot.finish_result(r)\n}\n"),
+        ];
+        assert_eq!(
+            stray_callers(&synthetic),
+            vec![
+                "volume/raw_guard.rs: ContactGuard::open".to_string(),
+                "volume/raw_guard.rs: open_with_identity(".to_string(),
+                "volume/raw_guard.rs: .finish(contact::OUTCOME".to_string(),
+                "volume/raw_guard.rs: finish_result( 1 times, its entry points 0".to_string(),
+                "volume/write.rs: finish_result( 1 times, its entry points 5".to_string(),
             ]
         );
     }
