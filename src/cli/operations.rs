@@ -3280,14 +3280,17 @@ pub fn quick_archive(
         conn,
         paths,
         config,
-        volume,
-        device,
-        512 * 1024,
-        false,
-        false,
-        prewrite_hash,
-        full_confirm,
-        assume_yes,
+        crate::volume::write::WriteRequest::new(
+            volume,
+            crate::volume::write::WriteFlags {
+                force: false,
+                allow_missing_escrow: false,
+                prewrite_hash,
+                full_confirm,
+                assume_yes,
+            },
+        ),
+        crate::volume::write::WriteDrive::device(device, 512 * 1024),
     )?;
     if json_output {
         crate::render::print_json(

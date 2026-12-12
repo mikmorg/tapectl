@@ -6,7 +6,7 @@
 //! unit is a folder registered by `unit init`, `snapshot create` and `stage
 //! create` run the real tar and age, each volume is made by the real `volume
 //! init` over a [`MemStore`], and each tape is written by the real `volume
-//! write` ([`write::volume_write_contacted`], the store injected) followed by
+//! write` ([`write::volume_write`] over [`write::WriteDrive::over`]) followed by
 //! the release the CLI runs after it. The shelves are `location add`'s and
 //! `volume move`'s. The only rows written by hand are a tape-only unit's
 //! status (where `unit mark-tape-only` needs a source that is gone).
@@ -23,8 +23,7 @@ use crate::cli::location::LocationCommands;
 use crate::cli::volume::{StagingKeep, StagingRelease};
 use crate::config::LtoBackendConfig;
 use crate::store::MemStore;
-use crate::tape::contact::ContactSlot;
-use crate::volume::write::{self, ContactStore, StagedScope, WriteScope};
+use crate::volume::write::{self, StagedScope, WriteScope};
 
 const BS: usize = 4096;
 const DEVICE: &str = "/nonexistent/tapectl-two-places-nst";
@@ -161,21 +160,21 @@ impl Home {
         )
         .unwrap();
         let mut medium = MemStore::new(BS);
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_init_contacted(
+        write::volume_init(
             &self.conn,
             &self.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            None,
-            Some(&barcode),
-            &mut slot,
-            ContactStore::Injected(&mut medium),
-        );
-        slot.finish_result(r)
-            .unwrap_or_else(|e| panic!("volume init {label}: {e}"));
+            write::InitRequest {
+                label,
+                flags: write::WriteFlags::default(),
+                generation: None,
+                cartridge: write::CartridgeNaming {
+                    cartridge: Some(&barcode),
+                    barcode: None,
+                },
+            },
+            write::WriteDrive::over(DEVICE, BS, &mut medium),
+        )
+        .unwrap_or_else(|e| panic!("volume init {label}: {e}"));
         self.tapes.insert(label.to_string(), medium);
     }
 
@@ -201,24 +200,23 @@ impl Home {
             armed.syncs = medium.syncs;
             medium = armed;
         }
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_write_contacted(
+        let r = write::volume_write(
             &self.conn,
             &self.paths,
             &self.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            false,
-            false,
-            false,
-            true,
-            &mut slot,
-            ContactStore::Injected(&mut medium),
-            scope,
+            write::WriteRequest::new(
+                label,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false,
+                    assume_yes: true,
+                },
+            )
+            .scoped(scope),
+            write::WriteDrive::over(DEVICE, BS, &mut medium),
         );
-        let r = slot.finish_result(r);
         self.tapes.insert(label.to_string(), medium);
         r.unwrap_or_else(|e| panic!("volume write {label}: {e}"));
         self.release(label, keep)

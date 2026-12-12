@@ -25,8 +25,8 @@ use crate::cli::cartridge::CartridgeCommands;
 use crate::config::{Config, LtoBackendConfig, TapectlPaths};
 use crate::error::Result;
 use crate::store::{MemStore, Store};
-use crate::tape::contact::{ContactSite, ContactSlot, Medium, Operation};
-use crate::volume::write::{self, ContactStore};
+use crate::tape::contact::{ContactSite, Medium, Operation};
+use crate::volume::write;
 
 /// The tape's block size: small, so a fixture's slices are a few blocks.
 pub(crate) const BS: usize = 4096;
@@ -240,45 +240,43 @@ impl Home {
         )
         .unwrap();
         let mut medium = MemStore::new(BS);
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_init_contacted(
+        write::volume_init(
             &self.conn,
             &self.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            None,
-            Some(&barcode),
-            &mut slot,
-            ContactStore::Injected(&mut medium),
-        );
-        slot.finish_result(r)
-            .unwrap_or_else(|e| panic!("volume init {label}: {e}"));
+            write::InitRequest {
+                label,
+                flags: write::WriteFlags::default(),
+                generation: None,
+                cartridge: write::CartridgeNaming {
+                    cartridge: Some(&barcode),
+                    barcode: None,
+                },
+            },
+            write::WriteDrive::over(DEVICE, BS, &mut medium),
+        )
+        .unwrap_or_else(|e| panic!("volume init {label}: {e}"));
         self.tapes.insert(label.to_string(), medium);
     }
 
     /// `volume write` of `label`: everything staged that needs a copy.
     pub(crate) fn write(&mut self, label: &str) {
         let mut medium = self.tapes.remove(label).expect("the volume was made");
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_write_contacted(
+        let r = write::volume_write(
             &self.conn,
             &self.paths,
             &self.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            false,
-            false,
-            false,
-            true,
-            &mut slot,
-            ContactStore::Injected(&mut medium),
-            None,
+            write::WriteRequest::new(
+                label,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false,
+                    assume_yes: true,
+                },
+            ),
+            write::WriteDrive::over(DEVICE, BS, &mut medium),
         );
-        let r = slot.finish_result(r);
         self.tapes.insert(label.to_string(), medium);
         r.unwrap_or_else(|e| panic!("volume write {label}: {e}"));
         crate::cli::volume::release_staging_after_write(&self.conn, &self.config, label, false);

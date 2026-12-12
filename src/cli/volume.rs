@@ -1986,7 +1986,7 @@ pub(crate) fn print_move_after_write(label: &str, moved: &MoveAfterWrite) {
 /// The two library calls of a `volume write` that touch the drive, as a
 /// seam: the arm's own logic — what runs after what, and what does not run
 /// when a step stops — is then testable with no tape, as the write path's
-/// own `ContactStore` seam does for the library. Production is
+/// own store adapter (`WriteDrive::over`) does for the library. Production is
 /// [`DriveWriteSteps`].
 trait WriteSteps {
     /// What the write refuses from the catalog and the disk alone, asked
@@ -2005,10 +2005,9 @@ struct DriveWriteSteps<'a> {
     paths: &'a TapectlPaths,
     config: &'a Config,
     device: &'a str,
-    allow_missing_escrow: bool,
-    prewrite_hash: bool,
-    full_confirm: bool,
-    assume_yes: bool,
+    /// The write's flags, `force` false: [`WriteSteps::init`] and
+    /// [`WriteSteps::write`] each set it per call.
+    flags: write::WriteFlags,
     /// The staged sets the write takes: every one, or with `--for-location`
     /// those with need there (#493).
     scope: write::StagedScope,
@@ -2033,45 +2032,51 @@ impl WriteSteps for DriveWriteSteps<'_> {
             self.conn,
             self.config,
             label,
-            self.allow_missing_escrow,
+            self.flags.allow_missing_escrow,
             &self.scope,
         )
     }
 
     fn init(&self, label: &str, force: bool) -> Result<Initialized> {
-        write::volume_init_barcoded(
+        write::volume_init(
             self.conn,
             self.config,
-            label,
-            self.device,
-            DEFAULT_BLOCK_SIZE,
-            force,
-            None,
-            None,
-            self.barcode.as_deref(),
+            write::InitRequest {
+                label,
+                flags: write::WriteFlags {
+                    force,
+                    ..self.flags
+                },
+                generation: None,
+                cartridge: write::CartridgeNaming {
+                    cartridge: None,
+                    barcode: self.barcode.as_deref(),
+                },
+            },
+            write::WriteDrive::device(self.device, DEFAULT_BLOCK_SIZE),
         )
     }
 
     fn write(&self, label: &str, force: bool) -> Result<()> {
-        write::volume_write_scoped(
+        write::volume_write(
             self.conn,
             self.paths,
             self.config,
-            label,
-            self.device,
-            DEFAULT_BLOCK_SIZE,
-            force,
-            self.allow_missing_escrow,
-            self.prewrite_hash,
-            self.full_confirm,
-            self.assume_yes,
-            write::WriteScope {
-                staged: self.scope.clone(),
-                moved_to: self.moved_to.clone(),
-                for_location: self.for_location.clone(),
-                keep_staging: self.keep == StagingKeep::All,
-                keep_staging_for_locations: self.keep == StagingKeep::UntilEveryLocation,
+            write::WriteRequest {
+                label,
+                flags: write::WriteFlags {
+                    force,
+                    ..self.flags
+                },
+                scope: write::WriteScope {
+                    staged: self.scope.clone(),
+                    moved_to: self.moved_to.clone(),
+                    for_location: self.for_location.clone(),
+                    keep_staging: self.keep == StagingKeep::All,
+                    keep_staging_for_locations: self.keep == StagingKeep::UntilEveryLocation,
+                },
             },
+            write::WriteDrive::device(self.device, DEFAULT_BLOCK_SIZE),
         )
     }
 }
@@ -2559,16 +2564,25 @@ pub fn run(
                 ));
             }
             let device = write_device(config, device.as_deref())?;
-            let init = write::volume_init_barcoded(
+            let init = write::volume_init(
                 conn,
                 config,
-                label,
-                &device,
-                DEFAULT_BLOCK_SIZE,
-                *force,
-                generation.as_deref(),
-                cartridge.as_deref(),
-                barcode.as_deref(),
+                write::InitRequest {
+                    label,
+                    flags: write::WriteFlags {
+                        force: *force,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false,
+                        assume_yes: false,
+                    },
+                    generation: generation.as_deref(),
+                    cartridge: write::CartridgeNaming {
+                        cartridge: cartridge.as_deref(),
+                        barcode: barcode.as_deref(),
+                    },
+                },
+                write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
             )?;
             if json_output {
                 crate::render::print_json(&init_json(label, &init));
@@ -2669,10 +2683,13 @@ pub fn run(
                 paths,
                 config,
                 device: &device,
-                allow_missing_escrow: *allow_missing_escrow,
-                prewrite_hash: *prewrite_hash,
-                full_confirm: *full_confirm,
-                assume_yes: yes,
+                flags: write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: *allow_missing_escrow,
+                    prewrite_hash: *prewrite_hash,
+                    full_confirm: *full_confirm,
+                    assume_yes: yes,
+                },
                 scope: match for_x_sets {
                     Some(ids) => write::StagedScope::ForLocation(ids),
                     None => write::StagedScope::Every,
@@ -2770,19 +2787,23 @@ pub fn run(
                     ))
                 }
             };
-            let post_seal = write::volume_resume_asked(
+            let post_seal = write::volume_resume(
                 conn,
                 paths,
                 config,
-                label,
-                &device,
-                DEFAULT_BLOCK_SIZE,
-                *prewrite_hash,
-                &write::ResumeAsk {
-                    full_confirm: *full_confirm,
+                write::ResumeRequest {
+                    label,
+                    flags: write::WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: *prewrite_hash,
+                        full_confirm: *full_confirm,
+                        assume_yes: false,
+                    },
                     move_to: move_to.clone(),
                     keep_staging: *keep_staging,
                 },
+                write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
             )?;
             // As for `volume write`: only an `Ok` resume (sealed and
             // confirmed, whichever of its three routes) gets here. Issue #440.
@@ -3574,12 +3595,14 @@ pub fn run(
                 paths,
                 config,
                 destination,
-                &device,
-                DEFAULT_BLOCK_SIZE,
-                *allow_missing_escrow,
-                *prewrite_hash,
-                *full_confirm,
-                yes,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: *allow_missing_escrow,
+                    prewrite_hash: *prewrite_hash,
+                    full_confirm: *full_confirm,
+                    assume_yes: yes,
+                },
+                write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
             )?;
             if json_output {
                 crate::render::print_json(
@@ -3704,12 +3727,14 @@ pub fn run(
                 // Issue #391: `--fill-ceiling` for step 2's write only.
                 &config.with_fill_ceiling(*fill_ceiling),
                 dest_label,
-                &device,
-                DEFAULT_BLOCK_SIZE,
-                *allow_missing_escrow,
-                *prewrite_hash,
-                *full_confirm,
-                yes,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: *allow_missing_escrow,
+                    prewrite_hash: *prewrite_hash,
+                    full_confirm: *full_confirm,
+                    assume_yes: yes,
+                },
+                write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
             )?;
             println!("  Write completed");
 
@@ -6724,8 +6749,8 @@ mod tests {
             );
             let drive = SRC.find("impl WriteSteps for DriveWriteSteps").unwrap();
             assert!(
-                SRC[drive..drive + 1500].contains("write::volume_write_scoped(")
-                    && SRC[drive..drive + 1500].contains("write::volume_init_barcoded("),
+                SRC[drive..drive + 1500].contains("write::volume_write(")
+                    && SRC[drive..drive + 1500].contains("write::volume_init("),
                 "DriveWriteSteps is the real init and the real write"
             );
 
@@ -6737,7 +6762,7 @@ mod tests {
             let body = &run_body
                 [start..start + run_body[start..].find("VolumeCommands::Abort {").unwrap()];
             let call = body
-                .find("write::volume_resume_asked(")
+                .find("write::volume_resume(")
                 .unwrap_or_else(|| panic!("{arm}: no resume"));
             let question = call + body[call..].find(")?;").expect("the resume's own `?`");
             let follow = body
@@ -6776,7 +6801,7 @@ mod tests {
                 .next()
                 .unwrap();
             assert!(
-                write_rs.contains("pub fn volume_write("),
+                write_rs.contains("pub fn volume_write<'c>("),
                 "positive control: the split kept volume::write's production code"
             );
             assert!(
@@ -7941,10 +7966,13 @@ mod tests {
                         paths: &paths,
                         config: &config,
                         device: "/nonexistent/tapectl-438-nst",
-                        allow_missing_escrow: false,
-                        prewrite_hash: false,
-                        full_confirm: true,
-                        assume_yes: true,
+                        flags: write::WriteFlags {
+                            force: false,
+                            allow_missing_escrow: false,
+                            prewrite_hash: false,
+                            full_confirm: true,
+                            assume_yes: true,
+                        },
                         scope: write::StagedScope::Every,
                         moved_to: Some("offsite".into()),
                         for_location: None,

@@ -399,26 +399,25 @@ fn write_volume(name: &str, label: &str, units: &[(&str, &str, usize)]) -> Harne
     volume::write::volume_init(
         &h.conn,
         &h.config,
-        label,
-        &tape_dev(),
-        BLOCK_SIZE,
-        false,
-        None,
-        None,
+        volume::write::InitRequest::new(label),
+        volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
     )
     .unwrap();
     volume::write::volume_write(
         &h.conn,
         &h.paths,
         &h.config,
-        label,
-        &tape_dev(),
-        BLOCK_SIZE,
-        true,
-        false,
-        false,
-        false, // --full-confirm
-        true,
+        volume::write::WriteRequest::new(
+            label,
+            volume::write::WriteFlags {
+                force: true,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: false, // --full-confirm
+                assume_yes: true,
+            },
+        ),
+        volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
     )
     .unwrap();
     h
@@ -877,26 +876,25 @@ fn mhvtl_no_plaintext_tenant_metadata() {
     volume::write::volume_init(
         &h.conn,
         &h.config,
-        label,
-        &tape_dev(),
-        BLOCK_SIZE,
-        false,
-        None,
-        None,
+        volume::write::InitRequest::new(label),
+        volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
     )
     .unwrap();
     volume::write::volume_write(
         &h.conn,
         &h.paths,
         &h.config,
-        label,
-        &tape_dev(),
-        BLOCK_SIZE,
-        true,
-        false,
-        false,
-        false, // --full-confirm
-        true,
+        volume::write::WriteRequest::new(
+            label,
+            volume::write::WriteFlags {
+                force: true,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: false, // --full-confirm
+                assume_yes: true,
+            },
+        ),
+        volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
     )
     .unwrap();
 
@@ -2105,12 +2103,8 @@ fn mhvtl_a_short_seal_at_the_test_hooks_warning_reads_back_over_real_st() {
     volume::write::volume_init(
         &h.conn,
         &h.config,
-        label,
-        &tape_dev(),
-        BLOCK_SIZE,
-        false,
-        None,
-        None,
+        volume::write::InitRequest::new(label),
+        volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
     )
     .unwrap();
     // 30 MiB from BOT: past File 0-3, the envelopes and the two small units
@@ -2121,14 +2115,17 @@ fn mhvtl_a_short_seal_at_the_test_hooks_warning_reads_back_over_real_st() {
             &h.conn,
             &h.paths,
             &h.config,
-            label,
-            &tape_dev(),
-            BLOCK_SIZE,
-            true,
-            false,
-            false,
-            false, // --full-confirm: the default tier; item 114's readback runs anyway
-            true,
+            volume::write::WriteRequest::new(
+                label,
+                volume::write::WriteFlags {
+                    force: true,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm: the default tier; item 114's readback runs anyway
+                    assume_yes: true,
+                },
+            ),
+            volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
         )
         .expect("a short seal is a successful write");
     }
@@ -2303,25 +2300,24 @@ fn mhvtl_a_short_seal_at_the_test_hooks_warning_reads_back_over_real_st() {
         volume::write::volume_init(
             &h.conn,
             &h.config,
-            label2,
-            &tape_dev(),
-            BLOCK_SIZE,
-            false,
-            None,
-            None,
+            volume::write::InitRequest::new(label2),
+            volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
         )?;
         volume::write::volume_write(
             &h.conn,
             &h.paths,
             &h.config,
-            label2,
-            &tape_dev(),
-            BLOCK_SIZE,
-            true,
-            false,
-            false,
-            false,
-            true,
+            volume::write::WriteRequest::new(
+                label2,
+                volume::write::WriteFlags {
+                    force: true,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false,
+                    assume_yes: true,
+                },
+            ),
+            volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
         )
     })();
     // The first cartridge back in the drive, whatever happened.
@@ -2516,26 +2512,25 @@ fn mhvtl_a_seal_lost_past_the_cartridges_end_never_seals() {
     volume::write::volume_init(
         &h.conn,
         &h.config,
-        label,
-        &tape_dev(),
-        BLOCK_SIZE,
-        false,
-        None,
-        None,
+        volume::write::InitRequest::new(label),
+        volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
     )
     .unwrap();
     let written = volume::write::volume_write(
         &h.conn,
         &h.paths,
         &h.config,
-        label,
-        &tape_dev(),
-        BLOCK_SIZE,
-        true,
-        false,
-        false,
-        false,
-        true,
+        volume::write::WriteRequest::new(
+            label,
+            volume::write::WriteFlags {
+                force: true,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: false,
+                assume_yes: true,
+            },
+        ),
+        volume::write::WriteDrive::device(&tape_dev(), BLOCK_SIZE),
     );
     let err = written.expect_err("a seal past the cartridge's end must not seal");
     assert!(

@@ -67,14 +67,20 @@ mod tests {
             conn,
             &paths,
             &Config::default(),
-            "L1",
-            "/nonexistent/tapectl-precheck-test-nst",
-            512 * 1024,
-            false,
-            false,
-            false,
-            false,
-            true,
+            crate::volume::write::WriteRequest::new(
+                "L1",
+                crate::volume::write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false,
+                    assume_yes: true,
+                },
+            ),
+            crate::volume::write::WriteDrive::device(
+                "/nonexistent/tapectl-precheck-test-nst",
+                512 * 1024,
+            ),
         )
         .unwrap_err()
         .to_string()

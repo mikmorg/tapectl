@@ -41,7 +41,9 @@ use tapectl::cli::cartridge::CartridgeCommands;
 use tapectl::config::{Config, LtoBackendConfig, TapectlPaths};
 use tapectl::store::MemStore;
 use tapectl::volume::restore::{restore_unit_from_store_for_tests, RestoreOptions};
-use tapectl::volume::write::{volume_init_over_store_for_tests, volume_write_over_store_for_tests};
+use tapectl::volume::write::{
+    volume_init, volume_write, CartridgeNaming, InitRequest, WriteDrive, WriteFlags, WriteRequest,
+};
 
 struct Counting;
 
@@ -206,18 +208,37 @@ fn measure(slice_size: &str, compression: &str, sizes: &[usize]) -> Measured {
     )
     .unwrap();
     let mut tape = MemStore::new(BS);
-    volume_init_over_store_for_tests(
+    // The old seam's `barcode` argument fed `--cartridge`.
+    volume_init(
         &conn,
         &config,
-        "MEM001",
-        DEVICE,
-        BS,
-        Some("MEM001-STK"),
-        &mut tape,
+        InitRequest {
+            cartridge: CartridgeNaming {
+                cartridge: Some("MEM001-STK"),
+                barcode: None,
+            },
+            ..InitRequest::new("MEM001")
+        },
+        WriteDrive::over(DEVICE, BS, &mut tape),
     )
     .unwrap();
-    volume_write_over_store_for_tests(&conn, &paths, &config, "MEM001", DEVICE, BS, &mut tape)
-        .unwrap();
+    volume_write(
+        &conn,
+        &paths,
+        &config,
+        WriteRequest::new(
+            "MEM001",
+            WriteFlags {
+                force: false,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: false,
+                assume_yes: true,
+            },
+        ),
+        WriteDrive::over(DEVICE, BS, &mut tape),
+    )
+    .unwrap();
 
     // The window: only the restore.
     let dest = tmp.path().join("dest");

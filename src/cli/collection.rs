@@ -2873,8 +2873,7 @@ mod run_tests {
     use crate::collection::batch::{RunConfirm, RunDrive};
     use crate::config::{CollectionConfig, LtoBackendConfig};
     use crate::store::MemStore;
-    use crate::tape::contact::ContactSlot;
-    use crate::volume::write::{self, ContactStore, Initialized, WriteScope};
+    use crate::volume::write::{self, Initialized, WriteScope};
     use std::cell::RefCell;
 
     /// The tape's block size: small, so a slice is a few blocks.
@@ -3004,20 +3003,20 @@ mod run_tests {
         fn init(&self, label: &str) -> Result<Initialized> {
             self.calls.borrow_mut().push(format!("init {label}"));
             let mut medium = self.medium.borrow_mut();
-            let mut slot = ContactSlot::empty();
-            let r = write::volume_init_contacted(
+            write::volume_init(
                 &self.home.conn,
                 &self.home.config,
-                label,
-                DEVICE,
-                BS,
-                false,
-                None,
-                Some(CARTRIDGE),
-                &mut slot,
-                ContactStore::Injected(&mut *medium),
-            );
-            slot.finish_result(r)
+                write::InitRequest {
+                    label,
+                    flags: write::WriteFlags::default(),
+                    generation: None,
+                    cartridge: write::CartridgeNaming {
+                        cartridge: Some(CARTRIDGE),
+                        barcode: None,
+                    },
+                },
+                write::WriteDrive::over(DEVICE, BS, &mut *medium),
+            )
         }
 
         fn write(&self, label: &str, full_confirm: bool, scope: WriteScope) -> Result<()> {
@@ -3029,24 +3028,23 @@ mod run_tests {
                 return Err(TapectlError::Other("the drive refused the write".into()));
             }
             let mut medium = self.medium.borrow_mut();
-            let mut slot = ContactSlot::empty();
-            let r = write::volume_write_contacted(
+            write::volume_write(
                 &self.home.conn,
                 &self.home.paths,
                 &self.home.config,
-                label,
-                DEVICE,
-                BS,
-                false,
-                false,
-                false,
-                full_confirm,
-                true,
-                &mut slot,
-                ContactStore::Injected(&mut *medium),
-                scope,
-            );
-            slot.finish_result(r)
+                write::WriteRequest::new(
+                    label,
+                    write::WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm,
+                        assume_yes: true,
+                    },
+                )
+                .scoped(scope),
+                write::WriteDrive::over(DEVICE, BS, &mut *medium),
+            )
         }
     }
 

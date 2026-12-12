@@ -11,8 +11,8 @@
 //! dotfile as an operator edits it; `snapshot create` and `stage create` run
 //! the real tar and age. Each cartridge is registered and each volume made by
 //! the real `volume init` over a [`MemStore`], and each tape is written by the
-//! real `volume write` ([`write::volume_write_contacted`] with the store
-//! injected), followed by the release the CLI runs after it. The drive's
+//! real `volume write` ([`write::volume_write`] over
+//! [`write::WriteDrive::over`]), followed by the release the CLI runs after it. The drive's
 //! early warning is MemStore's own ([`MemStore::with_early_warning_after`]),
 //! armed where a test puts it ([`Warn`]). No catalog row is made by hand.
 
@@ -29,11 +29,11 @@ use crate::cli::volume::StagingRelease;
 use crate::config::{Config, LtoBackendConfig, TapectlPaths};
 use crate::error::Result;
 use crate::store::{MemStore, Store};
-use crate::tape::contact::{ContactSite, ContactSlot, Medium, Operation};
+use crate::tape::contact::{ContactSite, Medium, Operation};
 use crate::volume::format::ParsedIndexEntry;
 use crate::volume::restore::repair_tests::tests::{Reply, TestBay};
 use crate::volume::restore::{RestoreOptions, RestoreReport, RestoreTarget};
-use crate::volume::write::{self, ContactStore, RecordedRange};
+use crate::volume::write::{self, RecordedRange};
 
 /// The tape's block size: small, so a fixture's slices are a few blocks.
 const BS: usize = 4096;
@@ -266,21 +266,21 @@ impl Home {
         )
         .unwrap();
         let mut medium = MemStore::new(BS);
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_init_contacted(
+        write::volume_init(
             &self.conn,
             &self.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            None,
-            Some(&barcode),
-            &mut slot,
-            ContactStore::Injected(&mut medium),
-        );
-        slot.finish_result(r)
-            .unwrap_or_else(|e| panic!("volume init {label}: {e}"));
+            write::InitRequest {
+                label,
+                flags: write::WriteFlags::default(),
+                generation: None,
+                cartridge: write::CartridgeNaming {
+                    cartridge: Some(&barcode),
+                    barcode: None,
+                },
+            },
+            write::WriteDrive::over(DEVICE, BS, &mut medium),
+        )
+        .unwrap_or_else(|e| panic!("volume init {label}: {e}"));
         self.tapes.insert(label.to_string(), medium);
     }
 
@@ -295,24 +295,22 @@ impl Home {
     fn try_write(&mut self, label: &str, warn: Warn) -> Result<StagingRelease> {
         let medium = self.tapes.remove(label).expect("the volume was made");
         let mut drive = Drive::new(&self.conn, label, medium, warn);
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_write_contacted(
+        let r = write::volume_write(
             &self.conn,
             &self.paths,
             &self.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            false,
-            false,
-            false,
-            true,
-            &mut slot,
-            ContactStore::Injected(&mut drive),
-            None,
+            write::WriteRequest::new(
+                label,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false,
+                    assume_yes: true,
+                },
+            ),
+            write::WriteDrive::over(DEVICE, BS, &mut drive),
         );
-        let r = slot.finish_result(r);
         self.tapes.insert(label.to_string(), drive.medium);
         r?;
         Ok(crate::cli::volume::release_staging_after_write(

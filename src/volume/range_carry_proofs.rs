@@ -7,8 +7,8 @@
 //! pieces: each tape is written by the real `volume write` over a
 //! [`MemStore`], each stage set by the real `stage create`. The rewrite runs
 //! the real [`rewrite::rewrite`] over [`MemSteps`], whose read, init and write
-//! are the real `compact_read`, `volume_init_contacted` and
-//! `volume_write_contacted` on a medium in memory, and whose erase leaves in
+//! are the real `compact_read`, `volume_init` and `volume_write` over a
+//! medium in memory (`WriteDrive::over`), and whose erase leaves in
 //! the catalog what `cartridge erase` leaves (the real erase needs a drive).
 //! No catalog row is made by hand.
 
@@ -187,20 +187,20 @@ impl RewriteSteps for MemSteps<'_> {
         self.log.borrow_mut().push(format!("init {label}"));
         let mut tapes = self.tapes.borrow_mut();
         let mut medium = tapes.remove(&self.source).expect("the cartridge's medium");
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_init_contacted(
+        let r = write::volume_init(
             &self.h.conn,
             &self.h.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            None,
-            Some(&self.barcode()),
-            &mut slot,
-            ContactStore::Injected(&mut medium),
+            write::InitRequest {
+                label,
+                flags: write::WriteFlags::default(),
+                generation: None,
+                cartridge: write::CartridgeNaming {
+                    cartridge: Some(&self.barcode()),
+                    barcode: None,
+                },
+            },
+            write::WriteDrive::over(DEVICE, BS, &mut medium),
         );
-        let r = slot.finish_result(r);
         tapes.insert(label.to_string(), medium);
         r
     }
@@ -218,24 +218,24 @@ impl RewriteSteps for MemSteps<'_> {
         let mut tapes = self.tapes.borrow_mut();
         let medium = tapes.remove(label).expect("the destination was made");
         let mut drive = Drive::new(&self.h.conn, label, medium, self.dest_warn.get());
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_write_contacted(
+        let r = write::volume_write(
             &self.h.conn,
             &self.h.paths,
             &self.h.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            false,
-            false,
-            true,
-            true,
-            &mut slot,
-            ContactStore::Injected(&mut drive),
-            only_stage_sets,
+            write::WriteRequest::new(
+                label,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: true,
+                    assume_yes: true,
+                },
+            )
+            // The bare `Option` (`None` is `StagedScope::Every`), not production's `rewrite_write_scope`.
+            .scoped(only_stage_sets),
+            write::WriteDrive::over(DEVICE, BS, &mut drive),
         );
-        let r = slot.finish_result(r);
         tapes.insert(label.to_string(), drive.medium);
         r
     }
@@ -262,24 +262,22 @@ fn write_full(h: &mut Home, label: &str, warn: Warn) {
 fn try_write_full(h: &mut Home, label: &str, warn: Warn) -> Result<()> {
     let medium = h.tapes.remove(label).expect("the volume was made");
     let mut drive = Drive::new(&h.conn, label, medium, warn);
-    let mut slot = ContactSlot::empty();
-    let r = write::volume_write_contacted(
+    let r = write::volume_write(
         &h.conn,
         &h.paths,
         &h.config,
-        label,
-        DEVICE,
-        BS,
-        false,
-        false,
-        false,
-        true,
-        true,
-        &mut slot,
-        ContactStore::Injected(&mut drive),
-        None,
+        write::WriteRequest::new(
+            label,
+            write::WriteFlags {
+                force: false,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: true,
+                assume_yes: true,
+            },
+        ),
+        write::WriteDrive::over(DEVICE, BS, &mut drive),
     );
-    let r = slot.finish_result(r);
     h.tapes.insert(label.to_string(), drive.medium);
     r
 }
