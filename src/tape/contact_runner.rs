@@ -8,18 +8,20 @@
 
 mod sweep;
 
+use std::cell::Cell;
+
 use rusqlite::Connection;
 
 use crate::config::{Config, LtoBackendConfig};
 use crate::db::phase_timings;
 use crate::error::Result;
 use crate::progress;
-use crate::tape::contact::{ContactGuard, ContactSlot, Medium, Operation};
+use crate::tape::contact::{self, ContactGuard, ContactSite, ContactSlot, Medium, Operation};
 use crate::tape::media_detect::Detected;
 
 pub(crate) use sweep::{
     collect_and_record_health, collect_health_best_effort, health_after_read_contact,
-    health_backend, note_unattributed, record_health_and_drive, HealthProbe,
+    health_backend, note_unattributed, record_health_and_drive, HealthProbe, Swept,
 };
 
 // ── The slot family: init, write, resume, adopt-lost, erase ───────────────
@@ -131,6 +133,238 @@ impl<'c> ContactSlot<'c> {
             phase_timings::record_drained(conn, label, phase_timings::Subject::Volume(volume_id));
         }
         r
+    }
+}
+
+// ── Both families ─────────────────────────────────────────────────────────
+
+/// How a contact's close is worded (`cartridge_contacts.outcome` and
+/// `detail`).
+pub(crate) struct Ending {
+    pub(crate) outcome: &'static str,
+    pub(crate) detail: Option<String>,
+}
+
+impl Ending {
+    /// [`ContactGuard::finish_result`]'s rule: `Ok` closes `ok` with no
+    /// detail, `Err(e)` closes `failed` with the error's text.
+    pub(crate) fn of<T>(r: &Result<T>) -> Ending {
+        match r {
+            Ok(_) => Ending {
+                outcome: contact::OUTCOME_OK,
+                detail: None,
+            },
+            Err(e) => Ending {
+                outcome: contact::OUTCOME_FAILED,
+                detail: Some(e.to_string()),
+            },
+        }
+    }
+}
+
+// ── The site family: every read path, eject, poll ─────────────────────────
+
+/// Which of the two phases a site contact takes (issue #386): the
+/// "contact-open" phase around its open, the "health-sweep" phase around
+/// its sweep. Each site keeps exactly the phases it took before the runner.
+#[derive(Clone, Copy)]
+pub(crate) struct Phases {
+    pub(crate) open: bool,
+    pub(crate) sweep: bool,
+}
+
+impl Phases {
+    pub(crate) const BOTH: Phases = Phases {
+        open: true,
+        sweep: true,
+    };
+    pub(crate) const NONE: Phases = Phases {
+        open: false,
+        sweep: false,
+    };
+    /// A cartridge swapped in mid-restore: its open is inside the restore's
+    /// own phases, its sweep is not.
+    // TEMPORARY (item 343, candidate 7): its callers convert in the next steps.
+    #[allow(dead_code)]
+    pub(crate) const SWEEP_ONLY: Phases = Phases {
+        open: false,
+        sweep: true,
+    };
+}
+
+/// What a site contact does with its session's phases once it has ended
+/// (issue #386). The label is the caller's literal, never derived from the
+/// operation: `volume compact` and `volume rewrite` record theirs as
+/// "volume compact-read", and a restore as `restore <kind>`.
+// TEMPORARY (item 343, candidate 7): its callers convert in the next steps.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub(crate) enum Timings<'w> {
+    /// Records nothing and drains nothing.
+    None,
+    /// Recorded under the label against the contact's volume — only when
+    /// it has one; otherwise left as they are.
+    Volume(&'w str),
+    /// As `Volume`, and drained (left in the session log only) when the
+    /// contact has no volume.
+    VolumeOrDrain(&'w str),
+    /// Always drained: a contact that names no catalog volume.
+    Drain,
+}
+
+/// A command's part of a site contact besides its body: how the close is
+/// worded, what the reading names, and what runs between the close and the
+/// sweep and after the sweep. Every method has the default most sites want.
+pub(crate) trait Follow<T> {
+    /// How the contact closes. Default: [`Ending::of`].
+    fn ending(&self, r: &Result<T>) -> Ending {
+        Ending::of(r)
+    }
+    /// `(volume, session)` the `health_logs` row names. Default: the
+    /// contact's volume, and no session.
+    fn names(&self, _r: &Result<T>, contact_volume: Option<i64>) -> (Option<i64>, Option<i64>) {
+        (contact_volume, None)
+    }
+    /// Runs after the close and before the sweep.
+    fn after_close(&mut self, _contact_id: Option<i64>, _r: &mut Result<T>) {}
+    /// Runs after the sweep and before the timings.
+    fn after_sweep(&mut self, _contact_id: Option<i64>, _swept: Swept, _r: &mut Result<T>) {}
+}
+
+/// The site contact with nothing of its own besides its body.
+pub(crate) struct Plain;
+
+impl<T> Follow<T> for Plain {}
+
+/// An open site contact. [`OpenContact::end`] consumes it, so a contact is
+/// closed once and swept once.
+pub(crate) struct OpenContact<'c> {
+    guard: ContactGuard<'c>,
+    /// The contact's volume, as opened or learned
+    /// ([`OpenContact::record_volume`]): the reading's and the timings'.
+    volume: Cell<Option<i64>>,
+    sweep_phase: bool,
+}
+
+impl ContactSite<'_> {
+    /// Open the contact this site describes (in the "contact-open" phase
+    /// when `phases.open`), remembering whether its sweep is a phase too.
+    pub(crate) fn open_contact<'c>(
+        &self,
+        conn: &'c Connection,
+        volume_id: Option<i64>,
+        phases: Phases,
+    ) -> OpenContact<'c> {
+        let phase = phases.open.then(|| progress::phase("contact-open", None));
+        let guard = self.open(conn, volume_id);
+        if let Some(phase) = phase {
+            phase.done();
+        }
+        OpenContact {
+            guard,
+            volume: Cell::new(volume_id),
+            sweep_phase: phases.sweep,
+        }
+    }
+
+    /// The one-contact shape: [`open_contact`](ContactSite::open_contact),
+    /// `body` inside it, then [`OpenContact::end`]. Returns the body's
+    /// result as `follow` left it.
+    pub(crate) fn run<'c, T>(
+        &self,
+        conn: &'c Connection,
+        volume_id: Option<i64>,
+        phases: Phases,
+        timings: Timings<'_>,
+        body: impl FnOnce(&ContactGuard<'c>) -> Result<T>,
+        follow: &mut dyn Follow<T>,
+    ) -> Result<T> {
+        let open = self.open_contact(conn, volume_id, phases);
+        let mut r = body(open.guard());
+        open.end(conn, self, &mut r, follow, timings);
+        r
+    }
+}
+
+impl<'c> OpenContact<'c> {
+    pub(crate) fn guard(&self) -> &ContactGuard<'c> {
+        &self.guard
+    }
+
+    /// The contact's row, `None` for an inert guard.
+    // TEMPORARY (item 343, candidate 7): its callers convert in the next steps.
+    #[allow(dead_code)]
+    pub(crate) fn id(&self) -> Option<i64> {
+        self.guard.id()
+    }
+
+    /// [`ContactGuard::record_volume`] — the same one UPDATE — and the
+    /// volume remembered for the reading and the timings.
+    // TEMPORARY (item 343, candidate 7): its callers convert in the next steps.
+    #[allow(dead_code)]
+    pub(crate) fn record_volume(&self, volume_id: i64) {
+        self.guard.record_volume(volume_id);
+        self.volume.set(Some(volume_id));
+    }
+
+    /// End the contact, on whatever outcome `r` is. The order, each step
+    /// once: the close, worded by `follow.ending`; `follow.after_close`;
+    /// \[the "health-sweep" phase around\] ONE sweep of kind
+    /// [`Operation::reading`] of the site's operation, the trigger that
+    /// operation, naming what `follow.names` says and this contact;
+    /// `follow.after_sweep`; the timings. A site contact closes BEFORE its
+    /// sweep (the read paths' order since issue #320), unlike a slot's.
+    ///
+    /// `site` must be the site the contact was opened with: its seams
+    /// answer the sweep. Nothing here can fail the command.
+    pub(crate) fn end<T>(
+        self,
+        conn: &Connection,
+        site: &ContactSite<'_>,
+        r: &mut Result<T>,
+        follow: &mut dyn Follow<T>,
+        timings: Timings<'_>,
+    ) {
+        let contact_id = self.guard.id();
+        let volume = self.volume.get();
+        let ending = follow.ending(r);
+        self.guard.finish(ending.outcome, ending.detail.as_deref());
+        follow.after_close(contact_id, r);
+        let (reading_volume, session_id) = follow.names(r, volume);
+        let phase = self
+            .sweep_phase
+            .then(|| progress::phase("health-sweep", None));
+        let swept = collect_health_best_effort(
+            conn,
+            site.config(),
+            site.device(),
+            reading_volume,
+            contact_id,
+            session_id,
+            site.operation().reading(),
+            site.operation(),
+            HealthProbe {
+                log_source: site.injected_log_source(),
+                identity: site.injected_drive_identity(),
+            },
+        );
+        if let Some(phase) = phase {
+            phase.done();
+        }
+        follow.after_sweep(contact_id, swept, r);
+        match (timings, volume) {
+            (Timings::Volume(label) | Timings::VolumeOrDrain(label), Some(volume_id)) => {
+                phase_timings::record_drained(
+                    conn,
+                    label,
+                    phase_timings::Subject::Volume(volume_id),
+                );
+            }
+            (Timings::VolumeOrDrain(_) | Timings::Drain, _) => {
+                let _ = progress::drain();
+            }
+            (Timings::None | Timings::Volume(_), _) => {}
+        }
     }
 }
 
@@ -1115,6 +1349,58 @@ mod tests {
             1,
             "positive control: the sweep ran"
         );
+
+        // The site's half: its injected identity (borrowed for the whole
+        // contact) answers the open and the sweep alike.
+        let conn = crate::db::open_memory().unwrap();
+        let identity = identity_with_serial(Some("RUN-DRIVE-2"));
+        let mam = MamInfo::default();
+        let src = std::cell::RefCell::new(FixtureSource::default());
+        let site = ContactSite::new(
+            &config,
+            Operation::RestoreUnit,
+            RUN_DEVICE,
+            Medium::Observed {
+                backend: &config.backends.lto[0],
+                mam: &mam,
+            },
+        )
+        .with_drive_identity(&identity)
+        .with_log_source(&src);
+        let at_open = std::cell::Cell::new(None);
+        let cid = site
+            .run(
+                &conn,
+                None,
+                super::Phases::NONE,
+                super::Timings::None,
+                |guard| {
+                    let cid = guard.id().unwrap();
+                    at_open.set(drive_of_contact(&conn, cid));
+                    Ok(cid)
+                },
+                &mut super::Plain,
+            )
+            .unwrap();
+        let drive: i64 = conn
+            .query_row(
+                "SELECT id FROM drives WHERE serial = 'RUN-DRIVE-2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(at_open.get(), Some(drive), "the open attributed the drive");
+        assert_eq!(
+            drive_of_contact(&conn, cid),
+            Some(drive),
+            "the sweep agreed"
+        );
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM drives"), 1);
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM health_logs"),
+            1,
+            "positive control: the sweep ran"
+        );
     }
 
     /// R11 (the slot's half). A body that panics leaves its contact open
@@ -1214,5 +1500,385 @@ mod tests {
                 ("volume write".to_string(), "health-sweep".to_string()),
             ]
         );
+    }
+
+    use super::{Follow, Phases, Plain, Timings};
+
+    /// A read-path site on [`runner_config`], its sweep answered by `src`.
+    fn read_site<'a>(
+        config: &'a Config,
+        operation: Operation,
+        src: &'a std::cell::RefCell<dyn LogSource + 'a>,
+    ) -> ContactSite<'a> {
+        ContactSite::new(config, operation, RUN_DEVICE, Medium::NoBackend).with_log_source(src)
+    }
+
+    /// R4. A site contact is CLOSED first and then swept, once, on Ok and on
+    /// Err alike (the read paths' order since issue #320): at the sweep's
+    /// first page read the contact already has its `closed_at`; each page is
+    /// read once; the reading names the contact and its volume, under the
+    /// site's operation's kind.
+    #[test]
+    fn a_site_contact_is_closed_then_swept_once_on_ok_and_on_err() {
+        for ok in [true, false] {
+            let conn = crate::db::open_memory().unwrap();
+            let config = runner_config();
+            let vid = volume(&conn, "RUN-SITE");
+            let src = std::cell::RefCell::new(ObservingSource::new(&conn));
+            let site = read_site(&config, Operation::RestoreUnit, &src);
+            let r = site.run(
+                &conn,
+                Some(vid),
+                Phases::NONE,
+                Timings::None,
+                |guard| {
+                    if ok {
+                        Ok(guard.id())
+                    } else {
+                        Err(TapectlError::Other("refused in the read".into()))
+                    }
+                },
+                &mut Plain,
+            );
+            assert_eq!(r.is_ok(), ok);
+            assert_eq!(
+                src.borrow().seen.map(|(open, _)| open),
+                Some(false),
+                "ok={ok}: closed before the sweep"
+            );
+            assert_each_page_read_once(&src.borrow().inner.reads);
+            let (cid, outcome, detail): (i64, String, Option<String>) = conn
+                .query_row(
+                    "SELECT id, outcome, detail FROM cartridge_contacts",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            if ok {
+                assert_eq!((outcome.as_str(), detail), ("ok", None));
+            } else {
+                assert_eq!(
+                    (outcome.as_str(), detail.as_deref()),
+                    ("failed", Some("refused in the read"))
+                );
+            }
+            let health: (Option<i64>, Option<i64>, String) = conn
+                .query_row(
+                    "SELECT contact_id, volume_id, operation FROM health_logs",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(health, (Some(cid), Some(vid), "restore".to_string()));
+        }
+    }
+
+    /// What a site's follow-up saw, for R5 and R9.
+    struct Watching<'a> {
+        conn: &'a Connection,
+        after_close: Option<Option<i64>>,
+        after_sweep: Option<(Swept, i64)>,
+    }
+
+    impl<'a> Watching<'a> {
+        fn new(conn: &'a Connection) -> Self {
+            Watching {
+                conn,
+                after_close: None,
+                after_sweep: None,
+            }
+        }
+    }
+
+    impl Follow<()> for Watching<'_> {
+        fn after_close(&mut self, contact_id: Option<i64>, _r: &mut Result<()>) {
+            assert!(self.after_sweep.is_none(), "after_close runs first");
+            self.conn
+                .execute("INSERT INTO runner_marker (x) VALUES (1)", [])
+                .unwrap();
+            self.after_close = Some(contact_id);
+        }
+        fn after_sweep(&mut self, contact_id: Option<i64>, swept: Swept, _r: &mut Result<()>) {
+            let journalled: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM log_page_journal WHERE contact_id IS ?1",
+                    params![contact_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            self.after_sweep = Some((swept, journalled));
+        }
+    }
+
+    /// R5. A site contact's after-close step runs between the close and the
+    /// sweep (raw's `restores` row and eject's event carry the close's
+    /// time, not one a long sweep later), and its after-sweep step after
+    /// the sweep, which it sees.
+    #[test]
+    fn after_close_runs_between_the_close_and_the_sweep_and_after_sweep_after_it() {
+        let conn = crate::db::open_memory().unwrap();
+        let config = runner_config();
+        let src = std::cell::RefCell::new(ObservingSource::new(&conn));
+        let site = read_site(&config, Operation::RestoreRawVolume, &src);
+        let mut follow = Watching::new(&conn);
+        site.run(
+            &conn,
+            None,
+            Phases::NONE,
+            Timings::None,
+            |_| Ok(()),
+            &mut follow,
+        )
+        .unwrap();
+        let cid: i64 = conn
+            .query_row("SELECT id FROM cartridge_contacts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(follow.after_close, Some(Some(cid)), "after_close named it");
+        assert_eq!(
+            src.borrow().seen,
+            Some((false, 1)),
+            "at the sweep: the contact closed and the after-close row written"
+        );
+        assert_eq!(
+            follow.after_sweep,
+            Some((Swept::Taken, LISTED.len() as i64)),
+            "after_sweep sees this contact's sweep"
+        );
+    }
+
+    /// R7. The reading's volume is the command's fact: a slot names what
+    /// its `reading_volume` says (`volume init`: the volume it made, while
+    /// its contact names none; `cartridge erase`: none, while its contact
+    /// names the volume it erased); a site names its contact's volume, as
+    /// opened or as learned through `OpenContact::record_volume`; and a
+    /// follow-up may name a session (`volume verify`'s).
+    #[test]
+    fn the_reading_names_the_contacts_volume_unless_the_command_says_otherwise() {
+        let health = |conn: &Connection| -> (Option<i64>, Option<i64>) {
+            conn.query_row("SELECT volume_id, session_id FROM health_logs", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+        };
+        let contact_volume = |conn: &Connection| -> Option<i64> {
+            conn.query_row("SELECT volume_id FROM cartridge_contacts", [], |r| r.get(0))
+                .unwrap()
+        };
+        let config = runner_config();
+
+        // Init: the contact names none, the reading the made volume.
+        let conn = crate::db::open_memory().unwrap();
+        let made = volume(&conn, "RUN-MADE");
+        let src = std::cell::RefCell::new(FixtureSource::default());
+        let mut slot = ContactSlot::empty().with_log_source(&src);
+        let r = slot.run(
+            &conn,
+            at(&config, Operation::VolumeInit, None),
+            || chip(1),
+            |_, _| Ok(made),
+            |r| r.as_ref().ok().copied(),
+            |_, _| {},
+        );
+        slot.finish_result(r).unwrap();
+        assert_eq!(
+            (contact_volume(&conn), health(&conn)),
+            (None, (Some(made), None))
+        );
+
+        // Erase: the contact names the volume, the reading none.
+        let conn = crate::db::open_memory().unwrap();
+        let erased = volume(&conn, "RUN-ERASED");
+        let src = std::cell::RefCell::new(FixtureSource::default());
+        let mut slot = ContactSlot::empty().with_log_source(&src);
+        let r = slot.run(
+            &conn,
+            at(&config, Operation::CartridgeErase, None),
+            || chip(1),
+            |guard, _| guard.record_volume_required(erased),
+            |_| None,
+            |_, _| {},
+        );
+        slot.finish_result(r).unwrap();
+        assert_eq!(
+            (contact_volume(&conn), health(&conn)),
+            (Some(erased), (None, None))
+        );
+
+        // A site: the volume it opened with.
+        let conn = crate::db::open_memory().unwrap();
+        let named = volume(&conn, "RUN-NAMED");
+        let src = std::cell::RefCell::new(FixtureSource::default());
+        read_site(&config, Operation::RestoreUnit, &src)
+            .run(
+                &conn,
+                Some(named),
+                Phases::NONE,
+                Timings::None,
+                |_| Ok(()),
+                &mut Plain,
+            )
+            .unwrap();
+        assert_eq!(
+            (contact_volume(&conn), health(&conn)),
+            (Some(named), (Some(named), None))
+        );
+
+        // A site that learns its volume after it opened.
+        let conn = crate::db::open_memory().unwrap();
+        let learned = volume(&conn, "RUN-LEARNED");
+        let src = std::cell::RefCell::new(FixtureSource::default());
+        let site = read_site(&config, Operation::RestoreVolume, &src);
+        let open = site.open_contact(&conn, None, Phases::NONE);
+        open.record_volume(learned);
+        open.end(&conn, &site, &mut Ok(()), &mut Plain, Timings::None);
+        assert_eq!(
+            (contact_volume(&conn), health(&conn)),
+            (Some(learned), (Some(learned), None))
+        );
+
+        // A follow-up that names a session.
+        struct Session(i64);
+        impl Follow<()> for Session {
+            fn names(&self, _r: &Result<()>, volume: Option<i64>) -> (Option<i64>, Option<i64>) {
+                (volume, Some(self.0))
+            }
+        }
+        let conn = crate::db::open_memory().unwrap();
+        let verified = volume(&conn, "RUN-VERIFIED");
+        conn.execute(
+            "INSERT INTO verification_sessions (volume_id) VALUES (?1)",
+            params![verified],
+        )
+        .unwrap();
+        let session = conn.last_insert_rowid();
+        let src = std::cell::RefCell::new(FixtureSource::default());
+        read_site(&config, Operation::VolumeVerify, &src)
+            .run(
+                &conn,
+                Some(verified),
+                Phases::NONE,
+                Timings::None,
+                |_| Ok(()),
+                &mut Session(session),
+            )
+            .unwrap();
+        assert_eq!(health(&conn), (Some(verified), Some(session)));
+    }
+
+    /// R8. A site contact takes exactly the phases its shape names, and its
+    /// timings go where they say: recorded under the caller's label against
+    /// the contact's volume, drained, or left alone (the volume-less
+    /// read-slices and compact-read leave theirs, D3).
+    #[test]
+    fn the_shape_decides_the_phases_and_the_timings() {
+        let config = runner_config();
+        let open_and_sweep = ["contact-open", "health-sweep"];
+        /// (phases, timings, has a volume, rows recorded, phases left after).
+        type Case<'w> = (Phases, Timings<'w>, bool, &'w [&'w str], &'w [&'w str]);
+        let cases: [Case<'_>; 8] = [
+            (
+                Phases::BOTH,
+                Timings::Volume("L"),
+                true,
+                &open_and_sweep,
+                &[],
+            ),
+            (
+                Phases::BOTH,
+                Timings::Volume("L"),
+                false,
+                &[],
+                &open_and_sweep,
+            ),
+            (
+                Phases::BOTH,
+                Timings::VolumeOrDrain("L"),
+                true,
+                &open_and_sweep,
+                &[],
+            ),
+            (Phases::BOTH, Timings::VolumeOrDrain("L"), false, &[], &[]),
+            (Phases::BOTH, Timings::Drain, true, &[], &[]),
+            (Phases::BOTH, Timings::None, true, &[], &open_and_sweep),
+            (
+                Phases::SWEEP_ONLY,
+                Timings::VolumeOrDrain("L"),
+                true,
+                &["health-sweep"],
+                &[],
+            ),
+            (Phases::NONE, Timings::VolumeOrDrain("L"), true, &[], &[]),
+        ];
+        for (i, (phases, timings, has_volume, recorded, left)) in cases.into_iter().enumerate() {
+            let conn = crate::db::open_memory().unwrap();
+            let _capture = crate::progress::start_capture();
+            let vid = volume(&conn, "RUN-PHASES");
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            read_site(&config, Operation::VolumeReadSlices, &src)
+                .run(
+                    &conn,
+                    has_volume.then_some(vid),
+                    phases,
+                    timings,
+                    |_| Ok(()),
+                    &mut Plain,
+                )
+                .unwrap();
+            let rows: Vec<(String, String)> =
+                crate::db::phase_timings::latest_for_volume(&conn, vid)
+                    .unwrap()
+                    .into_iter()
+                    .map(|p| (p.operation, p.phase))
+                    .collect();
+            assert_eq!(
+                rows,
+                recorded
+                    .iter()
+                    .map(|p| ("L".to_string(), p.to_string()))
+                    .collect::<Vec<_>>(),
+                "case {i}: recorded"
+            );
+            let still: Vec<String> = crate::progress::drain()
+                .into_iter()
+                .map(|p| p.phase)
+                .collect();
+            assert_eq!(still, left.to_vec(), "case {i}: left undrained");
+        }
+    }
+
+    /// R9. A device no configured backend claims takes no sweep and records
+    /// no reading, and the follow-up is told so (`volume verify` says it on
+    /// its report); the same contact on a configured device is `Taken`.
+    #[test]
+    fn an_unattributed_contact_reaches_after_sweep_as_unattributed_and_records_no_reading() {
+        for (config, swept, readings) in [
+            (Config::default(), Swept::Unattributed, 0),
+            (runner_config(), Swept::Taken, 1),
+        ] {
+            let conn = crate::db::open_memory().unwrap();
+            let src = std::cell::RefCell::new(ObservingSource::new(&conn));
+            let mut follow = Watching::new(&conn);
+            read_site(&config, Operation::VolumeVerify, &src)
+                .run(
+                    &conn,
+                    None,
+                    Phases::NONE,
+                    Timings::None,
+                    |_| Ok(()),
+                    &mut follow,
+                )
+                .unwrap();
+            assert_eq!(follow.after_sweep.map(|(s, _)| s), Some(swept));
+            assert_eq!(count(&conn, "SELECT COUNT(*) FROM health_logs"), readings);
+            assert_eq!(
+                count(
+                    &conn,
+                    "SELECT COUNT(*) FROM cartridge_contacts WHERE closed_at IS NOT NULL"
+                ),
+                1,
+                "the contact closed either way"
+            );
+        }
     }
 }

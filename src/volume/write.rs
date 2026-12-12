@@ -14,8 +14,8 @@ use crate::progress;
 use crate::staging;
 use crate::tape::contact::{self, ContactSite, ContactSlot, Medium, Operation};
 use crate::tape::contact_runner::{
-    collect_and_record_health, health_after_read_contact, health_backend, note_unattributed,
-    AtRead, HealthProbe,
+    collect_and_record_health, health_backend, note_unattributed, AtRead, Ending, HealthProbe,
+    Phases, Plain, Timings,
 };
 use crate::tape::feed_ratio;
 use crate::tape::health;
@@ -7460,25 +7460,39 @@ pub fn volume_identify_corroborated(
     // tape claims to be is discovered BELOW, from File 0 — a claim, not the
     // command's subject, and recording it in the contact's `volume_id`
     // would turn the tape's own assertion into the catalog's.
-    let guard = site.open(conn, None);
-    let contact_id = guard.id();
-    let r = identify_contacted(conn, store, site.medium_serial());
-    // A contradiction is what the CLI turns into a non-zero exit, so it is
-    // how this contact ENDED even though the function returns `Ok` — the
-    // same split `volume_verify_with_store` makes for a failed verify.
-    match &r {
-        Ok(Identified {
-            contradiction: Some(why),
-            ..
-        }) => guard.finish(contact::OUTCOME_FAILED, Some(why)),
-        Ok(_) => guard.finish(contact::OUTCOME_OK, None),
-        Err(e) => guard.finish(contact::OUTCOME_FAILED, Some(&e.to_string())),
-    }
+    //
     // Identify reads tape data (File 0), so it is a read-path contact and
     // takes the post-command reading (issue #320) — naming no volume, as
     // its contact names none.
-    health_after_read_contact(conn, &site, None, contact_id);
-    r
+    site.run(
+        conn,
+        None,
+        Phases::NONE,
+        Timings::None,
+        |_| identify_contacted(conn, store, site.medium_serial()),
+        &mut IdentifyFollow,
+    )
+}
+
+/// How an identify contact closes: a contradiction is what the CLI turns
+/// into a non-zero exit, so it is how this contact ENDED even though the
+/// function returns `Ok` — the same split `volume_verify_with_store` makes
+/// for a failed verify.
+struct IdentifyFollow;
+
+impl crate::tape::contact_runner::Follow<Identified> for IdentifyFollow {
+    fn ending(&self, r: &Result<Identified>) -> Ending {
+        match r {
+            Ok(Identified {
+                contradiction: Some(why),
+                ..
+            }) => Ending {
+                outcome: contact::OUTCOME_FAILED,
+                detail: Some(why.clone()),
+            },
+            _ => Ending::of(r),
+        }
+    }
 }
 
 /// [`volume_identify_corroborated`] minus the contact bookkeeping.
@@ -7889,32 +7903,26 @@ pub fn read_slices(
     // and read the MAM, so a tape was in a drive whether or not the label
     // resolves — which is exactly why `volume_id` is nullable.
     let from_vol_id: Option<i64> = queries::volume_id(conn, from_label)?;
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, from_vol_id);
-    phase.done();
-    let contact_id = guard.id();
-    let r = guard.finish_result(read_slices_contacted(
+    // The post-command health reading (issue #320), on every outcome, and
+    // (issue #386) this read's phases, recorded when the volume resolved.
+    site.run(
         conn,
-        config,
-        from_label,
-        unit_name,
-        version,
-        store,
-        site.medium_serial(),
-    ));
-    // The post-command health reading (issue #320), on every outcome.
-    let phase = progress::phase("health-sweep", None);
-    health_after_read_contact(conn, &site, from_vol_id, contact_id);
-    phase.done();
-    // Issue #386: this read's phases, on every outcome.
-    if let Some(id) = from_vol_id {
-        phase_timings::record_drained(
-            conn,
-            "volume read-slices",
-            phase_timings::Subject::Volume(id),
-        );
-    }
-    r
+        from_vol_id,
+        Phases::BOTH,
+        Timings::Volume("volume read-slices"),
+        |_| {
+            read_slices_contacted(
+                conn,
+                config,
+                from_label,
+                unit_name,
+                version,
+                store,
+                site.medium_serial(),
+            )
+        },
+        &mut Plain,
+    )
 }
 
 /// The source volume of a recovery read, corroborated at contact before a
@@ -8302,32 +8310,19 @@ pub fn compact_read(
     // physically what happens, because the read-only store must close before
     // the same device can be opened for writing.
     let volume_id: Option<i64> = queries::volume_id(conn, label)?;
-    let phase = progress::phase("contact-open", None);
-    let guard = site.open(conn, volume_id);
-    phase.done();
-    let contact_id = guard.id();
-    let r = guard.finish_result(compact_read_contacted(
-        conn,
-        config,
-        label,
-        store,
-        site.medium_serial(),
-    ));
     // The post-command health reading (issue #320), on every outcome — for
     // `volume compact` this is step 1's contact; step 2's write contact
-    // takes its own through `volume_write`.
-    let phase = progress::phase("health-sweep", None);
-    health_after_read_contact(conn, &site, volume_id, contact_id);
-    phase.done();
-    // Issue #386: this read's phases, on every outcome.
-    if let Some(id) = volume_id {
-        phase_timings::record_drained(
-            conn,
-            "volume compact-read",
-            phase_timings::Subject::Volume(id),
-        );
-    }
-    r
+    // takes its own through `volume_write`. Issue #386: this read's phases,
+    // on every outcome, recorded when the volume resolved — as "volume
+    // compact-read" whichever command this contact is.
+    site.run(
+        conn,
+        volume_id,
+        Phases::BOTH,
+        Timings::Volume("volume compact-read"),
+        |_| compact_read_contacted(conn, config, label, store, site.medium_serial()),
+        &mut Plain,
+    )
 }
 
 /// [`compact_read`] minus the contact bookkeeping.
@@ -21952,6 +21947,11 @@ mod tests {
         /// and nothing else in production calls it — so backend resolution
         /// (`health_backend`, #313) is identical on every read path.
         /// Calibrated: each seam is found first.
+        ///
+        /// ADR-0012 item 343: identify, read-slices, compact-read and
+        /// catalog rebuild end their contact through the contact runner
+        /// (`OpenContact::end`, which consumes the contact and sweeps it
+        /// once); the three sites left are counted here until they convert.
         #[test]
         fn every_read_seam_calls_the_one_read_path_helper_once() {
             let corpus = [
@@ -21977,31 +21977,13 @@ mod tests {
                         .count();
             }
             assert_eq!(
-                total, 7,
-                "six read seams — restore raw-volume, catalog rebuild, volume identify, \
-                 read-slices, compact-read, and the restore supply's closing of a cartridge's \
-                 contact (issue #480: restore unit, restore of several units (#398) and every \
+                total, 3,
+                "restore raw-volume, the restore supply's closing of a cartridge's contact \
+                 (issue #480: restore unit, restore of several units (#398) and every \
                  cartridge swapped in mid-restore close their contacts through the one \
-                 `Presence::close`, which was two call sites, one per tail) — one call each, \
-                 and a seventh: the closer of a no-label restore's contact refused before it \
-                 reached its seam (#442), which a contact never takes along with its seam's"
+                 `Presence::close`), and the closer of a no-label restore's contact refused \
+                 before it reached its seam (#442) — one call each"
             );
-            let write = corpus[0].1.split("#[cfg(test)]\nmod tests").next().unwrap();
-            for f in [
-                "pub fn volume_identify_corroborated(",
-                "pub fn read_slices(",
-                "pub fn compact_read(",
-            ] {
-                let start = write.find(f).unwrap_or_else(|| panic!("no {f}"));
-                let end = write[start..].find("\n}\n").unwrap() + start;
-                assert_eq!(
-                    write[start..end]
-                        .matches("health_after_read_contact(")
-                        .count(),
-                    1,
-                    "{f}"
-                );
-            }
         }
 
         /// `identify` runs against whatever tape is loaded, so `volume_id` is
