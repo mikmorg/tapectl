@@ -5,6 +5,15 @@
 //!
 //! The health sweep itself is [`sweep`], moved here from `volume/write.rs`
 //! to sit beside the contact it reads for ([`crate::tape::contact`]).
+//!
+//! **The one exception: `drive poll`** (issue #650 D9, ADR-0012 item 345).
+//! Every other contact takes one post-command sweep through this runner;
+//! an inert one (its row could not be written) still sweeps, with
+//! `contact_id` NULL. Poll's sweep is not post-command, it IS the command
+//! ([`OpenContact::end_with_the_sweep_as_work`]), and its inert contact
+//! takes none: page 0x2E is read-to-clear, so a read with no contact row to
+//! journal it against would destroy the alerts it exists to catch. This is
+//! by design and is the runner's only contact that may end unswept.
 
 mod sweep;
 
@@ -407,6 +416,11 @@ impl<'c> OpenContact<'c> {
     /// `policy` and a failure returned, not warned ([`StrictSweep`]); then
     /// `judge`, which words the close from what was recorded; then the
     /// close. There is no second sweep, and no phases or timings.
+    ///
+    /// The inert refusal is the runner's one documented exception (issue
+    /// #650 D9, ADR-0012 item 345; the module doc): every other inert
+    /// contact still takes its sweep, but a poll that reads 0x2E with no
+    /// row to journal it against clears the alerts and records nothing.
     ///
     /// `log_source` is the caller's, as for
     /// [`end_with_log_source`](OpenContact::end_with_log_source).
