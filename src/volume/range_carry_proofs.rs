@@ -254,7 +254,13 @@ impl RewriteSteps for MemSteps<'_> {
 /// ([`crate::policy::coverage::staged_slices_fully_read_back`]).
 fn write_full(h: &mut Home, label: &str, warn: Warn) {
     try_write_full(h, label, warn).unwrap_or_else(|e| panic!("volume write {label}: {e}"));
-    crate::cli::volume::release_staging_after_write(&h.conn, &h.config, label, false);
+    crate::staging::post_seal::follow(
+        &h.conn,
+        &h.config,
+        label,
+        crate::staging::post_seal::AfterSeal::keeping(false),
+    )
+    .release;
 }
 
 /// [`write_full`]'s write, its result given back (the medium is put back

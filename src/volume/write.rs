@@ -25731,7 +25731,8 @@ mod tests {
         //    write asked for, and says one next command ──
         mod interrupted_copy {
             use super::*;
-            use crate::cli::volume::{follow_resume, left_initialized_line, MoveAfterWrite};
+            use crate::cli::volume::{follow_resume, left_initialized_line};
+            use crate::staging::post_seal::MoveAfterWrite;
             use crate::volume::session::{WriteIntent, WRITE_INTENT_FILE};
 
             /// A write stopped by its store, with the catalog and the home it
@@ -27082,11 +27083,18 @@ mod tests {
                 // The release `volume write` runs after it: `a` has its one
                 // copy and is released; `b` is a range and `c` has no row, so
                 // they keep their staging.
-                let release = crate::cli::volume::release_staging_after_write(
-                    &f.conn, &f.config, "SE-1", false,
-                );
+                let release = crate::staging::post_seal::follow(
+                    &f.conn,
+                    &f.config,
+                    "SE-1",
+                    crate::staging::post_seal::AfterSeal::keeping(false),
+                )
+                .release;
                 assert!(
-                    matches!(release, crate::cli::volume::StagingRelease::Released(_)),
+                    matches!(
+                        release,
+                        crate::staging::post_seal::StagingRelease::Released(_)
+                    ),
                     "{release:?}"
                 );
                 assert_eq!(stage_set_status(&f, "a"), "cleaned");
@@ -28596,9 +28604,13 @@ mod tests {
                         .0
                         .expect("tape 1 seals short");
 
-                    let release = crate::cli::volume::release_staging_after_write(
-                        &f.conn, &f.config, "SL-1", false,
-                    );
+                    let release = crate::staging::post_seal::follow(
+                        &f.conn,
+                        &f.config,
+                        "SL-1",
+                        crate::staging::post_seal::AfterSeal::keeping(false),
+                    )
+                    .release;
                     let (out, err) = crate::cli::volume::render_staging_release("SL-1", &release);
                     let id = stage_set_of(&f, "b");
                     assert!(

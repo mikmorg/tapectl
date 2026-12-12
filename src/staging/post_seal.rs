@@ -198,7 +198,7 @@ pub(crate) fn follow_with<R>(
 /// volume now holds a completed write of. Never fails the write: an error
 /// becomes [`StagingRelease::Failed`], the warning naming the step and
 /// `tapectl stage clean`, which finishes it.
-pub(crate) fn release_staging_after_write(
+fn release_staging_after_write(
     conn: &Connection,
     config: &Config,
     label: &str,
@@ -252,11 +252,7 @@ pub(crate) enum MoveAfterWrite {
 /// ([`crate::location::move_volume`]), so the shelf and the catalog
 /// cannot drift (ADR-0011). Never fails the write: an error becomes
 /// [`MoveAfterWrite::Failed`].
-pub(crate) fn move_after_write(
-    conn: &Connection,
-    label: &str,
-    move_to: Option<&str>,
-) -> MoveAfterWrite {
+fn move_after_write(conn: &Connection, label: &str, move_to: Option<&str>) -> MoveAfterWrite {
     let Some(to) = move_to else {
         return MoveAfterWrite::NotAsked;
     };
@@ -382,8 +378,11 @@ mod tests {
                         panic!("held for offsite: {:?}", followed.release);
                     };
                     assert_eq!(units.len(), 1);
-                    let short: Vec<&str> =
-                        units[0].short_at.iter().map(|s| s.location.as_str()).collect();
+                    let short: Vec<&str> = units[0]
+                        .short_at
+                        .iter()
+                        .map(|s| s.location.as_str())
+                        .collect();
                     assert_eq!(short, ["offsite"]);
                     assert_eq!(stage_set_status(&conn, s.stage_set_id), "staged");
                 }
@@ -449,7 +448,11 @@ mod tests {
             warning.ends_with("To finish it: tapectl volume move V-NEW --to  nowhere "),
             "{warning}"
         );
-        assert_eq!(location_of(&conn, NEW), None, "the tape was left where it was");
+        assert_eq!(
+            location_of(&conn, NEW),
+            None,
+            "the tape was left where it was"
+        );
         let StagingRelease::Retained { units, .. } = &followed.release else {
             panic!("the release ran: {:?}", followed.release);
         };
@@ -468,7 +471,11 @@ mod tests {
 
         let kept = follow(&conn, &config, NEW, AfterSeal::keeping(true));
         assert!(matches!(kept.moved, MoveAfterWrite::NotAsked));
-        assert!(matches!(kept.release, StagingRelease::Kept), "{:?}", kept.release);
+        assert!(
+            matches!(kept.release, StagingRelease::Kept),
+            "{:?}",
+            kept.release
+        );
 
         let released = follow(&conn, &config, NEW, AfterSeal::keeping(false));
         assert!(matches!(released.moved, MoveAfterWrite::NotAsked));
@@ -536,5 +543,91 @@ mod tests {
             recorded: None,
         };
         assert_eq!(AfterSeal::from(&none), AfterSeal::keeping(false));
+    }
+
+    /// The release after a seal is made here and nowhere else: the
+    /// production code of `volume write`'s, `volume resume`'s, `volume
+    /// rewrite`'s and `collection run`'s modules never asks the release's
+    /// two primitives itself, and the library never reaches the
+    /// follow-through (or the mover) through the CLI. Not a ban on
+    /// `crate::cli::volume::` as a whole: rewrite keeps its drive adapter's
+    /// `DEFAULT_BLOCK_SIZE` and `crate::cli::consent` on purpose.
+    #[test]
+    fn only_the_follow_through_releases_after_a_seal() {
+        fn production(name: &str, src: &'static str) -> &'static str {
+            assert!(!src.is_empty(), "{name}: read nothing");
+            let (production, _) = src
+                .split_once("#[cfg(test)]\nmod tests")
+                .unwrap_or_else(|| panic!("{name}: no test module to cut at"));
+            production
+        }
+        let callers = [
+            (
+                "cli/volume.rs",
+                production("cli/volume.rs", include_str!("../cli/volume.rs")),
+            ),
+            (
+                "cli/collection.rs",
+                production("cli/collection.rs", include_str!("../cli/collection.rs")),
+            ),
+            (
+                "collection/batch.rs",
+                production(
+                    "collection/batch.rs",
+                    include_str!("../collection/batch.rs"),
+                ),
+            ),
+            (
+                "volume/rewrite.rs",
+                production("volume/rewrite.rs", include_str!("../volume/rewrite.rs")),
+            ),
+            (
+                "volume/write.rs",
+                production("volume/write.rs", include_str!("../volume/write.rs")),
+            ),
+        ];
+        for (name, src) in callers {
+            for primitive in ["unit_ids_written_to(", "release_if_covered_holding("] {
+                assert!(
+                    !src.contains(primitive),
+                    "{name} asks {primitive}..) itself: the release after a seal is \
+                     post_seal's"
+                );
+            }
+        }
+        for (name, src) in [callers[2], callers[3]] {
+            for up in [
+                "cli::volume::move_after_write",
+                "cli::volume::release_staging_after_write",
+                "cli::volume::StagingRelease",
+                "cli::volume::StagingKeep",
+                "cli::volume::MoveAfterWrite",
+                "cli::location::move_",
+            ] {
+                assert!(!src.contains(up), "{name} reaches {up} through the CLI");
+            }
+        }
+        let own = production("staging/post_seal.rs", include_str!("post_seal.rs"));
+        assert!(
+            !own.contains("crate::cli::"),
+            "post_seal calls up into the CLI"
+        );
+
+        // Positive controls: the scan reads the code that follows a seal.
+        for needle in [
+            "unit_ids_written_to(",
+            "release_if_covered_holding(",
+            "fn follow_with<R>(",
+        ] {
+            assert!(own.contains(needle), "post_seal.rs has no {needle}");
+        }
+        assert!(
+            callers[2].1.contains("post_seal::follow_with("),
+            "collection run follows its seal through post_seal"
+        );
+        assert!(
+            callers[3].1.contains("post_seal::follow("),
+            "volume rewrite follows its seal through post_seal"
+        );
     }
 }

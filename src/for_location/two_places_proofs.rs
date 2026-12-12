@@ -20,8 +20,8 @@ use tempfile::TempDir;
 use super::*;
 use crate::cli::cartridge::CartridgeCommands;
 use crate::cli::location::LocationCommands;
-use crate::cli::volume::{StagingKeep, StagingRelease};
 use crate::config::LtoBackendConfig;
+use crate::staging::post_seal::{AfterSeal, StagingKeep, StagingRelease};
 use crate::store::MemStore;
 use crate::volume::write::{self, StagedScope, WriteScope};
 
@@ -180,7 +180,7 @@ impl Home {
 
     /// `volume move`.
     fn shelve(&self, label: &str, location: &str) {
-        crate::cli::location::move_volume(&self.conn, label, location, false).unwrap();
+        crate::location::move_volume(&self.conn, label, location, false).unwrap();
     }
 
     /// `volume write LABEL` (with `scope`), the drive's early warning after
@@ -223,7 +223,8 @@ impl Home {
     }
 
     fn release(&self, label: &str, keep: StagingKeep) -> StagingRelease {
-        crate::cli::volume::release_staging_after_write(&self.conn, &self.config, label, keep)
+        crate::staging::post_seal::follow(&self.conn, &self.config, label, AfterSeal::keeping(keep))
+            .release
     }
 
     /// The statuses of `unit`'s stage sets, in id order.

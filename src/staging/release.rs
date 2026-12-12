@@ -8,7 +8,7 @@
 //! the gate in front of it. Two
 //! callers share it: `collection run`'s batch (via
 //! `collection::batch::release_if_covered`) and `volume write` / `volume
-//! resume` (via `cli::volume`), each right after a copy is sealed AND
+//! resume` (via `staging::post_seal`), each right after a copy is sealed AND
 //! confirmed (ADR-0012 2026-10-07, items 2 and 33: staging is released
 //! after a quick confirm too, and a failed release is a warning, never a
 //! failed write).
@@ -573,7 +573,8 @@ pub fn unit_ids_written_to(conn: &Connection, volume_label: &str) -> Result<Vec<
 }
 
 /// Catalog fixtures for this module's tests and for the `volume write` /
-/// `volume resume` tests in `cli::volume`, which exercise the same rule.
+/// `volume resume` tests in `cli::volume` and in `staging::post_seal`, which
+/// exercise the same rule.
 #[cfg(test)]
 pub(crate) mod fixtures {
     use std::path::{Path, PathBuf};

@@ -6,13 +6,10 @@ use tabled::Tabled;
 use crate::cli::{read_device, write_device};
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
+use crate::staging::post_seal::{self, AfterSeal, MoveAfterWrite, StagingKeep, StagingRelease};
 use crate::store::{TapeStore, Tier};
 use crate::tape::contact::{ContactSite, Medium, Operation};
 use crate::volume::write::{self, Initialized};
-pub(crate) use crate::staging::post_seal::{
-    move_after_write, release_staging_after_write, MoveAfterWrite, StagingKeep, StagingRelease,
-};
-use crate::staging::post_seal::{self, AfterSeal};
 
 pub(crate) const DEFAULT_BLOCK_SIZE: usize = 512 * 1024; // 512 KB
 

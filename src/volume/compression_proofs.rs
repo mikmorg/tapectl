@@ -741,7 +741,13 @@ fn write_full(h: &mut Home, label: &str, warn: Warn) {
     );
     h.tapes.insert(label.to_string(), drive.medium);
     r.unwrap_or_else(|e| panic!("volume write {label}: {e}"));
-    crate::cli::volume::release_staging_after_write(&h.conn, &h.config, label, false);
+    crate::staging::post_seal::follow(
+        &h.conn,
+        &h.config,
+        label,
+        crate::staging::post_seal::AfterSeal::keeping(false),
+    )
+    .release;
 }
 
 /// A compressed unit over two fully read back cartridges, the first holding
