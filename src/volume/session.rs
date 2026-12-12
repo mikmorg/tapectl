@@ -1415,8 +1415,9 @@ pub(crate) fn contact_report(
 ///
 /// Any failure — File 0 unreadable, unparseable, a non-matching identity, no
 /// recorded pointer, a pointer that disagrees with this session's Layout, or
-/// a position that does not parse as a seal marker — returns `None`, and
-/// the caller keeps today's behaviour: quarantine, never proceed.
+/// a position that does not parse as a seal marker — returns
+/// [`Reconfirm::Quarantine`], and the caller keeps today's behaviour:
+/// quarantine, never proceed.
 ///
 /// From 1.6.0 condition 3 is "the seal rule 6 locates for that position"
 /// (#420): the planned position M, or K+1 on a tape that ended early. The
@@ -1424,34 +1425,62 @@ pub(crate) fn contact_report(
 /// seal at M is the full ending; one before it must be the short seal at
 /// K+1 (`ended_after = K`, classified short against the plan's count),
 /// else this is not this session's seal.
+///
+/// A seal this tapectl must not interpret (a feature it does not know,
+/// `volume-format-v3.md` §1.2 rule 1), found where conditions 1 and 2 hold,
+/// gets one handling wherever it sits, at M or before it (#649 P5, ADR-0012
+/// item 345): [`Reconfirm::Refuse`], with the seal's own refusal, the
+/// sentence every reader gives. It is not re-confirmed (the chain walk could
+/// only end inconclusive) and not quarantined.
 fn resume_reconfirm_eligible(
     facts: &ContactFacts,
     expected_label: &str,
     expected_uuid: &str,
     expected_seal_position: Option<u32>,
-) -> Option<Ending> {
-    let expected_seal_position = expected_seal_position?;
-    let identity = facts.identity.as_ref()?;
+) -> Reconfirm {
+    let Some(expected_seal_position) = expected_seal_position else {
+        return Reconfirm::Quarantine;
+    };
+    let Some(identity) = facts.identity.as_ref() else {
+        return Reconfirm::Quarantine;
+    };
     if identity.label != expected_label || identity.uuid != expected_uuid {
-        return None;
+        return Reconfirm::Quarantine;
     }
     if facts.seal_pointer != Some(i64::from(expected_seal_position)) {
-        return None;
+        return Reconfirm::Quarantine;
     }
-    let (position, seal) = facts.accepted_seal(expected_seal_position)?;
+    let Some((position, seal)) = facts.accepted_seal(expected_seal_position) else {
+        return Reconfirm::Quarantine;
+    };
+    if let Some(why) = seal.refusal() {
+        return Reconfirm::Refuse(why);
+    }
     if position == expected_seal_position {
-        return Some(Ending::Full);
+        return Reconfirm::Confirm(Ending::Full);
     }
     match seal.ending(u64::from(expected_seal_position) + 1) {
-        format::SealEnding::Short { ended_after }
-            if u64::from(position) == ended_after + 1 && seal.refusal().is_none() =>
-        {
-            Some(Ending::Short {
-                ended_after: u32::try_from(ended_after).ok()?,
-            })
+        format::SealEnding::Short { ended_after } if u64::from(position) == ended_after + 1 => {
+            match u32::try_from(ended_after) {
+                Ok(ended_after) => Reconfirm::Confirm(Ending::Short { ended_after }),
+                Err(_) => Reconfirm::Quarantine,
+            }
         }
-        _ => None,
+        _ => Reconfirm::Quarantine,
     }
+}
+
+/// What [`resume_reconfirm_eligible`] decided of a resume that met
+/// [`ContactOutcome::AlreadySealed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Reconfirm {
+    /// This session's own seal: re-enter confirm with the ending it states.
+    Confirm(Ending),
+    /// This session's own tape, sealed by a seal this tapectl must not
+    /// interpret: refuse, naming the seal's requirement (#649 P5).
+    Refuse(String),
+    /// Not this session's seal: quarantine, as before.
+    Quarantine,
 }
 
 /// Whether THIS volume's own `seal()` already ran — `volumes.sealed_at`
@@ -2621,12 +2650,27 @@ impl InterruptedSession {
                 // `check_tape_contact` reports this same shape for a
                 // genuinely FOREIGN sealed tape too (its own seal probe runs
                 // "whether or not the identity matched", issue #208).
-                if let Some(ending) = resume_reconfirm_eligible(
+                let ending = match resume_reconfirm_eligible(
                     &facts,
                     &self.built.layout.label,
                     &self.built.layout.volume_uuid,
                     seal_position,
                 ) {
+                    Reconfirm::Confirm(ending) => Some(ending),
+                    // #649 P5 (ADR-0012 item 345): this session's own tape,
+                    // sealed by a seal this tapectl must not interpret, at
+                    // the planned position or before it. Refused before
+                    // anything is recorded, in the readers' words; never
+                    // re-confirmed, never quarantined.
+                    Reconfirm::Refuse(why) => {
+                        return Err(TapectlError::Other(format!(
+                            "volume resume: {why}. Nothing was written; the session stays \
+                             `interrupted`."
+                        )));
+                    }
+                    Reconfirm::Quarantine => None,
+                };
+                if let Some(ending) = ending {
                     // #420: the already-sealed path takes the ending from
                     // the seal's own bytes (step 2), whatever the catalog
                     // recorded.
