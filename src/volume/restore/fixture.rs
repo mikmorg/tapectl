@@ -284,8 +284,7 @@ impl Home {
             &self.config,
             label,
             crate::staging::post_seal::AfterSeal::keeping(false),
-        )
-        .release;
+        );
     }
 
     /// The stage set of `unit`'s version `version`, the latest staged.

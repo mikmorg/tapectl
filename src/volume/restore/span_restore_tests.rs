@@ -133,8 +133,7 @@ fn write_warned(h: &mut Home, label: &str, warn: Warn) {
         &h.config,
         label,
         crate::staging::post_seal::AfterSeal::keeping(false),
-    )
-    .release;
+    );
 }
 
 // ── the units and the tapes ──
@@ -896,8 +895,7 @@ fn a_range_is_a_source_for_the_files_it_holds_whole_and_for_no_other() {
         &h.config,
         A,
         crate::staging::post_seal::AfterSeal::keeping(false),
-    )
-    .release;
+    );
     h.config.defaults.min_copies = 2;
     h.config.defaults.slice_size = "40K".into();
     let snapshot: i64 = h

@@ -746,8 +746,7 @@ fn write_full(h: &mut Home, label: &str, warn: Warn) {
         &h.config,
         label,
         crate::staging::post_seal::AfterSeal::keeping(false),
-    )
-    .release;
+    );
 }
 
 /// A compressed unit over two fully read back cartridges, the first holding

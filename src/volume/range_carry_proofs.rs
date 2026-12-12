@@ -259,8 +259,7 @@ fn write_full(h: &mut Home, label: &str, warn: Warn) {
         &h.config,
         label,
         crate::staging::post_seal::AfterSeal::keeping(false),
-    )
-    .release;
+    );
 }
 
 /// [`write_full`]'s write, its result given back (the medium is put back
