@@ -118,6 +118,7 @@ use crate::progress;
 use crate::staging::pack::Algorithm;
 use crate::store::{Store, TapeStore};
 use crate::tape::contact::{self, ContactGuard, ContactSite, Medium, Operation};
+use crate::tape::contact_runner::health_after_read_contact;
 use crate::tape::mam::MamInfo;
 use crate::tape::mam_journal::MamReads;
 use crate::util::{HashingWriter, TruncatingWriter};
@@ -695,7 +696,7 @@ impl Presence<'_, '_> {
         );
         self.site.with(config, operation, device, |site| {
             let phase = progress::phase("health-sweep", None);
-            crate::volume::write::health_after_read_contact(conn, site, self.volume_id, contact_id);
+            health_after_read_contact(conn, site, self.volume_id, contact_id);
             phase.done();
         });
         contact_id

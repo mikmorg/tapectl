@@ -864,7 +864,7 @@ pub fn rebuild_from_store(
     // names no volume, as the contact names none: the row a rebuild inserts
     // is its output. On the DR machine this rebuild exists for there is
     // usually no backend, and then there is no reading and nothing fails.
-    crate::volume::write::health_after_read_contact(conn, &site, None, contact_id);
+    crate::tape::contact_runner::health_after_read_contact(conn, &site, None, contact_id);
     r
 }
 

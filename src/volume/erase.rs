@@ -75,13 +75,13 @@ use crate::error::{Result, TapectlError};
 use crate::policy::coverage;
 use crate::store::{EraseMode, SmallRead, Store, TapeStore};
 use crate::tape::contact::{ContactSlot, Medium, Operation};
+use crate::tape::contact_runner::{collect_health_best_effort, HealthProbe};
 use crate::tape::health;
 use crate::tape::mam_journal::Hook;
 use crate::tape::media_detect::{self, Detected};
 use crate::volume::binding;
 use crate::volume::format;
 use crate::volume::session::{self, ContactOutcome};
-use crate::volume::write::{collect_health_best_effort, HealthProbe};
 
 /// What the command line asked for.
 #[derive(Debug, Clone, Copy)]

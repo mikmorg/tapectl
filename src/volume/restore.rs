@@ -669,7 +669,7 @@ fn refuse_loaded_contact<T>(
     let contact_id = guard.id();
     guard.finish(contact::OUTCOME_FAILED, Some(&e.to_string()));
     let phase = progress::phase("health-sweep", None);
-    crate::volume::write::health_after_read_contact(conn, site, volume_id, contact_id);
+    crate::tape::contact_runner::health_after_read_contact(conn, site, volume_id, contact_id);
     phase.done();
     match volume_id {
         Some(id) => crate::db::phase_timings::record_drained(
@@ -1088,7 +1088,7 @@ pub fn restore_raw_volume_selected(
     // dump that failed its checksums is exactly when the read-error
     // counters matter. The heir's dump itself stays `Connection`-free.
     let phase = progress::phase("health-sweep", None);
-    crate::volume::write::health_after_read_contact(conn, &site, None, contact_id);
+    crate::tape::contact_runner::health_after_read_contact(conn, &site, None, contact_id);
     phase.done();
     // Issue #386: the phases are in the session log; a raw dump names no
     // catalog volume to record them against, so they go no further.

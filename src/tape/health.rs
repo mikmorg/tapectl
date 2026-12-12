@@ -1359,11 +1359,26 @@ Read error counter page  [0x3]
             drive_prod.len() < drive_full.len(),
             "positive control: drive.rs's test module was separated from its production half"
         );
+        // The fifth (ADR-0012 item 343): the contact runner, where the sweep
+        // moved from write.rs. Its sweep has no test module; the runner's
+        // own is cut the same way.
+        let sweep = source_of("tape/contact_runner/sweep.rs");
+        let runner_full = source_of("tape/contact_runner.rs");
+        let runner_prod = match runner_full.find("#[cfg(test)]\nmod tests") {
+            Some(i) => &runner_full[..i],
+            None => &runner_full[..],
+        };
+        assert!(
+            runner_prod.len() < runner_full.len(),
+            "positive control: contact_runner.rs's test module was separated from its production half"
+        );
         let corpus: String = prod
             .lines()
             .chain(poll_prod.lines())
             .chain(erase_prod.lines())
             .chain(drive_prod.lines())
+            .chain(sweep.lines())
+            .chain(runner_prod.lines())
             .filter(|l| !l.trim_start().starts_with("//"))
             .map(|l| format!("{l}\n"))
             .collect();
@@ -1383,7 +1398,7 @@ Read error counter page  [0x3]
             let variant = format!("Reading::{reading:?}");
             assert!(
                 crate::tape::contact::tests::contains_identifier(&corpus, &variant),
-                "{variant} has no PRODUCTION writer in src/volume/write.rs, src/tape/poll.rs, src/volume/erase.rs or src/cli/drive.rs — a vocabulary \
+                "{variant} has no PRODUCTION writer in src/volume/write.rs, src/tape/poll.rs, src/volume/erase.rs, src/cli/drive.rs or src/tape/contact_runner — a vocabulary \
                  value with no writer is exactly the `read`/`clean` defect \
                  ADR-0013 §4 names, and it is a FINDING, not a row to add"
             );

@@ -389,7 +389,7 @@ fn record(
     }
     // The drive, best-effort as every reading's is: which drive answered is
     // an addition to the record, and the contact already names it.
-    crate::volume::write::record_health_and_drive(
+    crate::tape::contact_runner::record_health_and_drive(
         conn,
         None,
         Some(contact_id),

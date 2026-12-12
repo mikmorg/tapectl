@@ -1895,7 +1895,7 @@ pub fn eject(
     // 6. The sweep, after the close and on either outcome (the drive lock is
     //    still held, so no poll reads these pages first). Best-effort:
     //    nothing in it can change the eject's result.
-    crate::volume::write::collect_health_best_effort(
+    crate::tape::contact_runner::collect_health_best_effort(
         conn,
         config,
         device,
@@ -1903,7 +1903,7 @@ pub fn eject(
         report.contact_id,
         crate::tape::health::Reading::Eject,
         Operation::DriveEject,
-        crate::volume::write::HealthProbe {
+        crate::tape::contact_runner::HealthProbe {
             log_source: probe.log_source,
             identity: probe.identity.as_ref(),
         },
