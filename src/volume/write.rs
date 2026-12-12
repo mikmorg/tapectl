@@ -6342,6 +6342,24 @@ fn check_fresh_write_contact_on(
     catalog: Option<&Connection>,
 ) -> Result<Option<binding::BlankProof>> {
     let (outcome, facts) = session::contact_report(store, label, volume_uuid, seal_position);
+    // #649 P4 (ADR-0012 item 345): a File 0 whose identity MATCHES, so the
+    // write would continue this tape, but which states a feature this
+    // tapectl does not know (`volume-format-v3.md` §1.2 rule 1), is refused
+    // first, in the words every reader refuses it with, and `--force` does
+    // not reach it. Only on a match (the CTO, 2026-12-12): a mismatched
+    // File 0 is overwritten, not continued, and an overwrite interprets
+    // nothing, so it stays `decide_fresh_write_contact_on`'s, `--force`
+    // included. The bytes are the ones the contact already read.
+    if matches!(outcome, ContactOutcome::Matches) {
+        if let Some(file0) = facts.file0() {
+            if let Err(why) = format::check_id_thunk_readable(&String::from_utf8_lossy(file0)) {
+                return Err(TapectlError::Other(format!(
+                    "refusing to write volume \"{label}\" (uuid {volume_uuid}): {why}. Nothing \
+                     was written, and --force cannot override this."
+                )));
+            }
+        }
+    }
     let sealed = match (&outcome, catalog) {
         (ContactOutcome::AlreadySealed { .. }, Some(conn)) => {
             SealedHolder::of(conn, facts.file0())?
