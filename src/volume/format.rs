@@ -411,6 +411,22 @@ pub fn parse_front_index_document(raw: &str) -> Result<ParsedFrontIndex> {
             env!("CARGO_PKG_VERSION"),
         )));
     }
+    // "One `seal_marker` entry, last" (`volume-format-v3.md` §5): a second
+    // is refused here, by name, so no reader can take a different entry for
+    // the seal's plan than another does (#644, ADR-0012 item 344). Only the
+    // front index: the seal's own copy is judged by `validate_consistency`.
+    let mut seal_entries = doc
+        .files
+        .iter()
+        .filter(|e| e.type_label == "seal_marker")
+        .map(|e| e.position);
+    if let (Some(first), Some(second)) = (seal_entries.next(), seal_entries.next()) {
+        return Err(TapectlError::Other(format!(
+            "front index: a second seal_marker entry, at position {second} (the first is at \
+             position {first}); a front index has one seal_marker entry, last \
+             (volume-format-v3.md §5)"
+        )));
+    }
     Ok(ParsedFrontIndex {
         volume: doc.index.volume,
         may_end_early: doc.index.may_end_early,

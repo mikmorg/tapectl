@@ -9,8 +9,9 @@
 //! moved onto it: the write path's contact check (`session::contact_report`,
 //! with its own spelling of rule 6, `ContactFacts::accepts`), `volume
 //! write`'s and `volume verify`'s own reads of File 0, File 3 and the seal
-//! (`write.rs`, `seal_names` among them), and the adoption of a lost write's
-//! reads of File 0 and File 3 (`adopt_lost`; its seal judgement is the map's).
+//! (`write.rs`; verify's contact, `seal_names`, asks the map's [`accepts`],
+//! #644), and the adoption of a lost write's reads of File 0 and File 3
+//! (`adopt_lost`; its seal judgement is the map's).
 //!
 //! **The map judges; each command keeps its own words.** What a piece found
 //! comes back typed (a read error, a parse error, where rule 6 found the
@@ -110,16 +111,16 @@ impl FrontIndex {
     }
 
     /// The seal's planned position by this front index (§1.2 rule 6: File
-    /// 3's `seal_marker` entry): the first such entry.
+    /// 3's `seal_marker` entry, of which the parser allows one, #644).
     pub(crate) fn seal_plan(&self) -> Option<u32> {
         seal_plan(&self.doc.files)
     }
 }
 
 /// The seal's planned position by a front index's entries (§1.2 rule 6):
-/// the first `seal_marker` entry. `restore raw-volume` takes the last one
-/// instead (its own lookup, kept as it was: on a front index with one seal
-/// entry, every tape this tapectl writes, the two agree).
+/// its `seal_marker` entry. A front index with a second is refused by the
+/// parser ([`format::parse_front_index_document`], #644), so every reader
+/// takes the one entry.
 pub(crate) fn seal_plan(entries: &[format::ParsedIndexEntry]) -> Option<u32> {
     entries
         .iter()
@@ -193,6 +194,27 @@ pub(crate) fn accepts(seal: &format::ParsedSeal, position: u32, planned: u32) ->
         "rule 6 found a seal at file {position}, past its planned position {planned}"
     );
     position >= planned || seal.refusal().is_some() || seal.is_short_seal_at(position)
+}
+
+/// Why rule 6 ([`accepts`]) takes no seal found BEFORE the planned
+/// position, at `position`, the last file on the medium: it does not count
+/// the medium (it states `file_count`), so it is no short seal. The one
+/// sentence for every reader that says so (#644).
+pub(crate) fn no_short_seal(position: u32, file_count: i32) -> String {
+    format!(
+        "the last file on the tape (file {position}) is a seal marker that does not seal a tape \
+         ending there (it states file_count = {file_count}), so it is no short seal \
+         (volume-format-v3.md §1.2 rule 6)",
+    )
+}
+
+/// Why a seal at `position` that names volume `volume` is not this tape's,
+/// labelled `label`: the one sentence for every reader that holds a seal to
+/// its tape's label (`catalog rebuild`, `restore raw-volume`; #644).
+pub(crate) fn names_another_volume(position: u32, volume: &str, label: &str) -> String {
+    format!(
+        "the seal marker at file {position} names volume \"{volume}\", not this tape's \"{label}\""
+    )
 }
 
 /// What rule 6 found for one planned position: located once
@@ -413,15 +435,7 @@ fn judge_located_seal(
     // tape may end with (`volume-format-v3.md` §1.2 rule 6, D1), when it
     // counts the medium.
     if !seal.is_short_seal_at(position) {
-        return LocatedSeal::unsealed(
-            Some(position),
-            format!(
-                "the last file on the tape (file {position}) is a seal marker that does not seal \
-                 a tape ending there (it states file_count = {}), so it is no short seal \
-                 (volume-format-v3.md §1.2 rule 6)",
-                seal.file_count,
-            ),
-        );
+        return LocatedSeal::unsealed(Some(position), no_short_seal(position, seal.file_count));
     }
     match seal.ending(planned_count) {
         format::SealEnding::Short { ended_after } => match u32::try_from(ended_after) {
@@ -494,12 +508,7 @@ pub(crate) fn judge_seal_by_both_plans(
                 refuses_a_write: located.refuses_a_write,
                 ..LocatedSeal::unsealed(
                     located.position,
-                    format!(
-                        "the seal marker at file {} names volume \"{}\", not this tape's \
-                         \"{label}\"",
-                        located.position.unwrap_or(planned),
-                        seal.volume
-                    ),
+                    names_another_volume(located.position.unwrap_or(planned), &seal.volume, label),
                 )
             },
             _ => located,
@@ -781,6 +790,42 @@ mod tests {
         assert!(
             matches!(&located.verdict, format::SealVerdict::Unsealed(_)),
             "{located:?}"
+        );
+    }
+
+    /// #644 (ADR-0012 item 344): a front index has "one `seal_marker` entry,
+    /// last" (`volume-format-v3.md` §5). One with a second is refused by the
+    /// parser, naming both, so no two readers can take different entries for
+    /// the seal's plan (the first, or the last).
+    #[test]
+    fn a_front_index_with_a_second_seal_marker_entry_is_refused() {
+        let mut t = short_tape::full_tape();
+        let text = String::from_utf8(
+            format::without_nul_padding(&file(&mut t.store, FRONT_INDEX_POSITION)).to_vec(),
+        )
+        .unwrap();
+        let first_slice = front_index(&mut t)
+            .doc
+            .files
+            .iter()
+            .find(|e| e.type_label == "data_slice")
+            .unwrap()
+            .position;
+        let edited = text.replacen("type = \"data_slice\"", "type = \"seal_marker\"", 1);
+        assert_ne!(edited, text, "premise: the edit changed File 3");
+        t.store.files[FRONT_INDEX_POSITION as usize] = edited.into_bytes();
+        let e = match read_front_index(&mut t.store, FRONT_INDEX_POSITION) {
+            FrontIndexRead::Unparsed(e) => e.to_string(),
+            other => panic!("a second seal_marker entry was taken: {other:?}"),
+        };
+        assert!(e.contains("second seal_marker entry"), "{e}");
+        assert!(
+            e.contains(&format!("position {}", t.planned_seal)),
+            "names the second: {e}"
+        );
+        assert!(
+            e.contains(&format!("position {first_slice}")),
+            "names the first: {e}"
         );
     }
 

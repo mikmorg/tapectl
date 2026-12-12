@@ -6618,18 +6618,16 @@ fn damaged_front_index(
 }
 
 /// Whether the seal at `position` (§1.2 rule 6: there, or the last file
-/// when the medium ends before it) reads and names volume `label`: the
-/// third way a verify's contact identifies its tape (#613, #164). The seal
-/// carries the label only. A seal that states what this tapectl does not
-/// know still names its volume; the walk judges the rest of it.
+/// when the medium ends before it) reads, is one rule 6 accepts there
+/// ([`crate::volume::tape_map::accepts`], #644), and names volume `label`:
+/// the third way a verify's contact identifies its tape (#613, #164). The
+/// seal carries the label only. A seal that states what this tapectl does
+/// not know still names its volume (rule 6 accepts it anywhere); the walk
+/// judges the rest of it.
 fn seal_names(store: &mut dyn Store, position: u32, label: &str) -> bool {
-    match crate::store::locate_seal(store, position) {
-        crate::store::SealLocation::File { bytes, .. } => {
-            format::parse_seal_marker(&String::from_utf8_lossy(&bytes))
-                .is_ok_and(|seal| seal.volume == label)
-        }
-        _ => false,
-    }
+    crate::volume::tape_map::find_seal(store, position)
+        .accepted()
+        .is_some_and(|(_, seal)| seal.volume == label)
 }
 
 /// The bytes a full readback of `layout`'s tape reads, block-padded: the
@@ -8496,14 +8494,18 @@ fn compact_read_contacted(
 
 /// Refuse, before anything is read, a read that would leave one staging with
 /// runs of slices that do not join (T5.3; ADR-0012 item 122): the slices
-/// `live` holds of a set, with those of it already staged that the write
-/// would plan beside them, must be one unbroken run, because a destination
-/// holds at most one unbroken range of a stage set and writes the run it was
-/// staged as. The slices the write would plan are the ones another source
-/// carries (staged under `compact-LABEL`) and the ones short of the copy
-/// floor ([`coverage::slices_short_of_floor`]); a slice already staged whose copies meet the
-/// floor and that no source carries is not written, so it cannot break the
-/// run (#598 8-C2). Names the staging.
+/// `live` holds of a set, with those of it already staged, are planned as
+/// the write would plan them once this read has staged them, and the ones
+/// the write plans must be one unbroken run, because a destination holds at
+/// most one unbroken range of a stage set and writes the run it was staged
+/// as. The plan is the write's own rule, [`coverage::owed_run_carried`]
+/// (#641, ADR-0012 item 344): the volumes the set is carried from are
+/// `label` and those whose `compact-LABEL` staging holds its slices, each
+/// planned as holding nothing; the run is from the lowest owed slice to the
+/// highest, a staged slice between them included, and with no run (a set no
+/// sealed range marks) the write plans every slice. A slice already staged
+/// that the write would not plan (its copies meet the floor and no source
+/// carries it) cannot break the run (#598 8-C2). Names the staging.
 fn refuse_runs_that_do_not_join(
     conn: &Connection,
     config: &Config,
@@ -8522,34 +8524,50 @@ fn refuse_runs_that_do_not_join(
         let unit = queries::get_unit_by_uuid(conn, &unit_uuid)?
             .ok_or_else(|| TapectlError::UnitNotFound(unit_uuid.clone()))?;
         let resolved = crate::policy::resolve(conn, config, &unit)?;
-        let (short, _floor) =
-            coverage::slices_short_of_floor(conn, config, &resolved, &unit_status, set)?;
-        let staged: Vec<(i64, String)> = conn
+        let staged: Vec<(i64, i64, String)> = conn
             .prepare(
-                "SELECT slice_number, staging_path FROM stage_slices
+                "SELECT id, slice_number, staging_path FROM stage_slices
                  WHERE stage_set_id = ?1 AND staging_path IS NOT NULL",
             )?
-            .query_map(params![set], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(params![set], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<std::result::Result<_, _>>()?;
-        let mut numbers: std::collections::BTreeSet<i64> = staged
-            .into_iter()
-            .filter(|(n, path)| {
-                let carried = Path::new(path)
-                    .parent()
-                    .and_then(|d| d.file_name())
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("compact-"));
-                carried || short.contains(n)
-            })
-            .map(|(n, _)| n)
-            .collect();
+        // The set's staging once this read has staged its slices: slice id
+        // to slice number.
+        let mut after: std::collections::BTreeMap<i64, i64> =
+            staged.iter().map(|(id, n, _)| (*id, *n)).collect();
         for s in live.iter().filter(|s| s.stage_set_id == set) {
-            numbers.insert(conn.query_row(
-                "SELECT slice_number FROM stage_slices WHERE id = ?1",
-                params![s.slice_id],
-                |r| r.get(0),
-            )?);
+            after.insert(
+                s.slice_id,
+                conn.query_row(
+                    "SELECT slice_number FROM stage_slices WHERE id = ?1",
+                    params![s.slice_id],
+                    |r| r.get(0),
+                )?,
+            );
         }
+        let sources = coverage::carrying_sources(
+            conn,
+            staged
+                .iter()
+                .filter_map(|(_, _, path)| coverage::carried_from_label(path))
+                .chain(std::iter::once(label)),
+        )?;
+        let staged_ids: std::collections::BTreeSet<i64> = after.keys().copied().collect();
+        let run = coverage::owed_run_carried(
+            conn,
+            config,
+            &resolved,
+            &unit_status,
+            set,
+            &coverage::CarriedFrom {
+                sources: &sources,
+                staged: &staged_ids,
+            },
+        )?;
+        let numbers: std::collections::BTreeSet<i64> = after
+            .into_values()
+            .filter(|n| run.is_none_or(|r| (r.first..=r.last).contains(n)))
+            .collect();
         let (Some(first), Some(last)) = (numbers.iter().next(), numbers.iter().next_back()) else {
             continue;
         };
@@ -31276,5 +31294,37 @@ mod layout_3_tables_tests {
             );
         }
         assert!(positions.iter().all(|e| e.type_label != "file_table"));
+    }
+}
+
+#[cfg(test)]
+mod seal_names_tests {
+    //! #644 item 5 (ADR-0012 item 344): verify's contact takes a seal for
+    //! one only where rule 6 accepts it (`tape_map::accepts`).
+    use super::seal_names;
+    use crate::volume::restore::short_tape::{self, LABEL};
+
+    #[test]
+    fn a_seal_rule_6_does_not_accept_names_no_volume() {
+        // The control: a short tape's short seal, before the plan.
+        let mut t = short_tape::short_tape();
+        assert!(seal_names(&mut t.store, t.planned_seal, LABEL));
+        assert!(!seal_names(&mut t.store, t.planned_seal, "OTHER01"));
+
+        // The seal moved one file on: before the plan, it states file_count
+        // = K+2 at position K+2, so it seals no tape ending there.
+        let k = t.ended_after;
+        let seal = t.store.files[k as usize + 1].clone();
+        t.store.files.truncate(k as usize + 1);
+        t.store.syncs.truncate(k as usize + 1);
+        t.store.files.push(seal);
+        t.store.files.insert(4, b"stand-in".to_vec());
+        t.store.syncs.push(false);
+        t.store.syncs.push(false);
+        assert!(k + 2 < t.planned_seal, "the seal stays before the plan");
+        assert!(
+            !seal_names(&mut t.store, t.planned_seal, LABEL),
+            "a seal rule 6 does not accept identified the tape"
+        );
     }
 }

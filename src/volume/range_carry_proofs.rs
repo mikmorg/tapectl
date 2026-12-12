@@ -1297,6 +1297,43 @@ fn staged_slices_the_write_would_not_plan_do_not_refuse_a_rewrite() {
     );
 }
 
+/// #641 (ADR-0012 item 344): the compaction refusal counts the slices the
+/// write would plan, as the write plans them. Tape 1 (1-2) is compacted,
+/// tape 2's slices 3-4 are staged by `read-slices`, then tape 3 (5-6) is
+/// compacted: the write plans 1-6, every slice of it staged, one unbroken
+/// run. The refusal must not call 1, 2, 5, 6 a staging that does not join
+/// while 3-4 sit staged between them, and the write then lays all six.
+#[test]
+fn a_compaction_read_whose_gap_is_already_staged_is_not_refused() {
+    let mut h = three_tape_span_home();
+    compact_read_from(&h, S8_TAPES[0]).unwrap_or_else(|e| panic!("{e}"));
+    let mut store = copy_of(&h.tapes[S8_TAPES[1]]);
+    write::read_slices(
+        &h.conn,
+        &h.config,
+        S8_TAPES[1],
+        S8,
+        None,
+        &mut store,
+        ContactSite::new(
+            &h.config,
+            Operation::VolumeReadSlices,
+            DEVICE,
+            Medium::NoBackend,
+        ),
+    )
+    .unwrap();
+    compact_read_from(&h, S8_TAPES[2])
+        .unwrap_or_else(|e| panic!("compact-read {}: {e}", S8_TAPES[2]));
+    h.volume("SPL-C");
+    compact_write_to(&mut h, "SPL-C");
+    assert_eq!(
+        laid_on(&h, "SPL-C"),
+        (1..=6).map(|n| (S8.to_string(), n)).collect::<Vec<_>>(),
+        "the write lays the run 1-6"
+    );
+}
+
 const HEAD8: &str = "kumquat-alpha-hhh";
 const TAIL8: &str = "kumquat-bravo-ttt";
 const ORDER_TAPES: [&str; 3] = ["ORD-T1", "ORD-T2", "ORD-T3"];
