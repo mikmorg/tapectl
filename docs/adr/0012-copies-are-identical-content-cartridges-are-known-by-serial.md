@@ -5046,3 +5046,35 @@ worker found was preserved and brought to the CTO. The CTO answered each as reco
      - These are behaviour fixes outside item 343's rule, which still binds the refactors
        themselves. None changes the on-tape bytes a write generates, so the release stays the
        patch 2.4.1 (item 201).
+
+## Amendment, 2026-12-11 (night): what the plans for waves 2 to 4 found
+
+The plans for item 343's remaining waves (`/scratch/tapectl-d343/plans/`, three designs and a
+judge each, then a cross-check) raised one scope question and found further disagreements.
+Each was preserved by the refactors and brought to the CTO. The CTO answered all of them, and
+D1 to D9 were ruled more widely than recommended.
+
+345. **The mover moves down with the post-seal follow-through; P4, P5 and D1 to D9 are fixed
+     before home2's fresh start.** (2026-12-11.)
+     - **Candidate 6 takes a second library module.** The cartridge and volume mover
+       (`cli::location::move_volume` and the functions beside it, ADR-0011) moves down
+       unchanged into `crate::location`, re-exported from `cli::location`, so the post-seal
+       follow-through never calls up into the CLI. This amends item 343's "one module beside
+       `staging::release`".
+     - **#649: P4 and P5.** The write path's contact check refuses a File 0 that requires a
+       feature this tapectl does not know, by §1.2 rule 1, as every reader does (P4). A seal
+       this tapectl must not interpret gets one handling wherever it sits: the resume refuses
+       and names the seal's requirement (P5).
+     - **#650: D1 to D9, the contact bookkeeping.** After candidate 7, one pull request fixes
+       them in the runner:
+       - D1: every contact closes, then sweeps, so its counters measure the command.
+       - D2: compaction and rewrite take their own phase label.
+       - D3: phases are drained when no volume resolves.
+       - D4: the volume is named both on the contact and on its reading.
+       - D5: every contact records its open and sweep phases.
+       - D6: the no-backend note is made consistent with item 220.
+       - D7: verify's sweep trigger comes from its site.
+       - D8: a failed restore never closes its contact ok.
+       - D9: poll's inert contact stays the one documented exception.
+     - Like item 344's fixes, each has its failing test first, and none changes the on-tape
+       bytes a write generates: the release stays 2.4.1.
