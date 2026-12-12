@@ -2054,7 +2054,8 @@ fn write_and_follow(
     // cannot answer is an empty answer, never a failed write: the copy
     // stands (ADR-0012 2026-10-07 item 33).
     let ending = write::recorded_ending(conn, req.label).unwrap_or_default();
-    // The move as the operator typed it, then the release (post_seal's order).
+    // The move as asked (X under `--for-location X`, else `--move-to` as
+    // typed), then the release: post_seal's order.
     let post_seal::Followed { moved, release } = post_seal::follow(
         conn,
         config,
