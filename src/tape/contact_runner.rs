@@ -13,6 +13,7 @@ use std::cell::Cell;
 use rusqlite::Connection;
 
 use crate::config::{Config, LtoBackendConfig};
+use crate::db::busy::BusyPolicy;
 use crate::db::phase_timings;
 use crate::error::Result;
 use crate::progress;
@@ -20,7 +21,7 @@ use crate::tape::contact::{self, ContactGuard, ContactSite, ContactSlot, Medium,
 use crate::tape::log_pages::LogSource;
 use crate::tape::media_detect::Detected;
 
-pub(crate) use sweep::{collect_health_best_effort, record_health_and_drive, HealthProbe, Swept};
+pub(crate) use sweep::{collect_health_best_effort, HealthProbe, StrictSweep, Swept};
 
 // ── The slot family: init, write, resume, adopt-lost, erase ───────────────
 
@@ -386,6 +387,56 @@ impl<'c> OpenContact<'c> {
             }
             (Timings::None | Timings::Volume(_), _) => {}
         }
+    }
+}
+
+// ── The contact whose sweep is its work: drive poll ───────────────────────
+
+/// A contact whose row could not be written ([`ContactGuard::id`] is
+/// `None`): closed, and nothing read.
+pub(crate) struct Inert;
+
+impl<'c> OpenContact<'c> {
+    /// End a contact whose work IS its sweep (`drive poll`, issue #296), in
+    /// this order: refuse, reading nothing, when the contact row was not
+    /// written (`Err(Inert)`, the guard closed `failed`); `before`, with the
+    /// contact open (the MAM journal); ONE strict sweep of the drive —
+    /// `log_source`, or the backend's sg node and its INQUIRY — with the
+    /// site's injected identity or the drive's own, every row written under
+    /// `policy` and a failure returned, not warned ([`StrictSweep`]); then
+    /// `judge`, which words the close from what was recorded; then the
+    /// close. There is no second sweep, and no phases or timings.
+    ///
+    /// `log_source` is the caller's, as for
+    /// [`end_with_log_source`](OpenContact::end_with_log_source).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn end_with_the_sweep_as_work<'l, R>(
+        self,
+        conn: &Connection,
+        site: &ContactSite<'_>,
+        backend: &LtoBackendConfig,
+        policy: BusyPolicy,
+        log_source: Option<&'l std::cell::RefCell<dyn LogSource + 'l>>,
+        before: impl FnOnce(&ContactGuard<'c>),
+        judge: impl FnOnce(StrictSweep, &Connection) -> (Ending, R),
+    ) -> std::result::Result<R, Inert> {
+        let Some(contact_id) = self.guard.id() else {
+            self.guard.finish(contact::OUTCOME_FAILED, None);
+            return Err(Inert);
+        };
+        before(&self.guard);
+        let strict = sweep::strict_sweep(
+            conn,
+            policy,
+            contact_id,
+            site.operation(),
+            backend,
+            log_source,
+            site.injected_drive_identity().cloned(),
+        );
+        let (ending, judged) = judge(strict, conn);
+        self.guard.finish(ending.outcome, ending.detail.as_deref());
+        Ok(judged)
     }
 }
 
@@ -1964,5 +2015,83 @@ mod tests {
             Operation::ALL.len() - 1,
             "positive control: every operation but drive poll was swept"
         );
+    }
+
+    /// R12. A poll contact whose row could not be written is refused at
+    /// once (`Inert`): nothing is read from the drive, nothing journalled
+    /// or recorded, and neither the MAM journal step nor the judgement runs
+    /// — 0x2E may not survive its read, and a read now would land on no
+    /// contact. Positive control: the same contact on a catalog that takes
+    /// it reads every page once and is closed as judged.
+    #[test]
+    fn an_inert_poll_contact_is_closed_failed_and_reads_nothing() {
+        let config = runner_config();
+        let backend = &config.backends.lto[0];
+        let policy = crate::db::busy::BusyPolicy::DEFAULT;
+        for refuse in [true, false] {
+            let conn = crate::db::open_memory().unwrap();
+            if refuse {
+                conn.execute_batch(
+                    "CREATE TRIGGER runner_refuses BEFORE INSERT ON cartridge_contacts
+                     BEGIN SELECT RAISE(ABORT, 'the catalog refuses the contact'); END;",
+                )
+                .unwrap();
+            }
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            let identity = identity_with_serial(Some("RUN-POLL"));
+            let site =
+                ContactSite::new(&config, Operation::DrivePoll, RUN_DEVICE, Medium::NoBackend)
+                    .with_drive_identity(&identity);
+            let open = site.open_contact(&conn, None, Phases::NONE);
+            let (before, judged) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let r = open.end_with_the_sweep_as_work(
+                &conn,
+                &site,
+                backend,
+                policy,
+                Some(&src),
+                |_| before.set(before.get() + 1),
+                |strict, _| {
+                    judged.set(judged.get() + 1);
+                    assert!(strict.unrecorded.is_empty(), "{:?}", strict.unrecorded);
+                    (
+                        super::Ending {
+                            outcome: contact::OUTCOME_OK,
+                            detail: Some("judged".to_string()),
+                        },
+                        strict.contact_id,
+                    )
+                },
+            );
+            let pages: usize = src.borrow().reads.values().sum();
+            if refuse {
+                assert!(matches!(r, Err(super::Inert)));
+                assert_eq!((before.get(), judged.get(), pages), (0, 0, 0));
+                assert_eq!(count(&conn, "SELECT COUNT(*) FROM cartridge_contacts"), 0);
+                assert_eq!(count(&conn, "SELECT COUNT(*) FROM log_page_journal"), 0);
+                assert_eq!(count(&conn, "SELECT COUNT(*) FROM health_logs"), 0);
+            } else {
+                let cid = r.ok().expect("a recorded contact is swept");
+                assert_eq!((before.get(), judged.get()), (1, 1));
+                assert_each_page_read_once(&src.borrow().reads);
+                let (outcome, detail): (String, String) = conn
+                    .query_row(
+                        "SELECT outcome, detail FROM cartridge_contacts WHERE id = ?1",
+                        [cid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!((outcome.as_str(), detail.as_str()), ("ok", "judged"));
+                let (trigger, reading): (String, String) = conn
+                    .query_row(
+                        "SELECT (SELECT DISTINCT trigger FROM log_page_journal),
+                                (SELECT operation FROM health_logs WHERE contact_id = ?1)",
+                        [cid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!((trigger.as_str(), reading.as_str()), ("drive poll", "poll"));
+            }
+        }
     }
 }

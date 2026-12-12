@@ -7,7 +7,8 @@
 use rusqlite::Connection;
 use tracing::warn;
 
-use crate::config::Config;
+use crate::config::{Config, LtoBackendConfig};
+use crate::db::busy::{self, BusyPolicy};
 use crate::tape::contact::{self, Operation};
 use crate::tape::drive_identity;
 use crate::tape::health;
@@ -329,4 +330,133 @@ pub(crate) fn record_health_and_drive(
             None
         }
     }
+}
+
+/// What `drive poll`'s sweep — the sweep that is its work, not a step after
+/// it — read, and what of it could not be recorded.
+pub(crate) struct StrictSweep {
+    /// The contact the sweep was journalled against.
+    pub(crate) contact_id: i64,
+    pub(crate) sweep: log_pages::Sweep,
+    /// The serial of the drive that answered, when it gave one.
+    pub(crate) drive_serial: Option<String>,
+    /// One line per row that could not be written ([`record_strict`]).
+    pub(crate) unrecorded: Vec<String>,
+}
+
+/// `drive poll`'s sweep: the ONE log-page reader. An injected source stands
+/// in for the drive entirely, INQUIRY included; an injected identity stands
+/// in for the drive's. Then [`record_strict`] under `policy`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn strict_sweep<'l>(
+    conn: &Connection,
+    policy: BusyPolicy,
+    contact_id: i64,
+    trigger: Operation,
+    backend: &LtoBackendConfig,
+    log_source: Option<&'l std::cell::RefCell<dyn log_pages::LogSource + 'l>>,
+    identity: Option<drive_identity::DriveIdentity>,
+) -> StrictSweep {
+    let (sweep, header) = match log_source {
+        Some(source) => (log_pages::sweep(&mut *source.borrow_mut()), None),
+        None => (
+            log_pages::sweep(&mut log_pages::SgLogs::new(&backend.device_sg)),
+            log_pages::inquiry_header(&backend.device_sg),
+        ),
+    };
+    let identity = match identity {
+        Some(identity) => identity,
+        None => drive_identity::read_identity(backend),
+    };
+    let drive_serial = identity.serial.clone();
+    let unrecorded = record_strict(
+        conn,
+        policy,
+        contact_id,
+        trigger,
+        trigger.reading(),
+        backend,
+        &sweep,
+        header.as_deref(),
+        identity,
+    );
+    StrictSweep {
+        contact_id,
+        sweep,
+        drive_serial,
+        unrecorded,
+    }
+}
+
+/// Write the sweep to the catalog: every page's journal row, then the
+/// reading's `health_logs` row (kind `poll`, no volume), then the drive.
+/// Moved from `tape/poll.rs`'s `record` (ADR-0012 item 343); `trigger` and
+/// `reading` are the poll site's operation and its reading, which are
+/// `drive poll` and `poll`.
+/// The rows `volume::write::record_sweep_and_health` writes for a command's
+/// reading, but each journal and health INSERT waits out a busy catalog
+/// (`policy`), and a failure is RETURNED, one line each, not only warned: a
+/// command's sweep is bookkeeping beside its real work, and the poll's
+/// sweep is all of its work.
+#[allow(clippy::too_many_arguments)]
+fn record_strict(
+    conn: &Connection,
+    policy: BusyPolicy,
+    contact_id: i64,
+    trigger: Operation,
+    reading: health::Reading,
+    backend: &LtoBackendConfig,
+    sweep: &log_pages::Sweep,
+    header: Option<&str>,
+    mut identity: drive_identity::DriveIdentity,
+) -> Vec<String> {
+    let mut unrecorded = Vec::new();
+    let trigger = trigger.as_str();
+    for capture in &sweep.captures {
+        let row = log_pages::JournalRow::from_capture(
+            Some(contact_id),
+            trigger,
+            Some(&backend.device_tape),
+            capture,
+        );
+        if let Err(e) = busy::retry(policy, "a drive poll's log page", || {
+            Ok(log_pages::insert(conn, &row)?)
+        }) {
+            unrecorded.push(format!(
+                "page 0x{:02x}'s journal row ({e})",
+                capture.page_code
+            ));
+        }
+    }
+    let collected = sweep.health(header);
+    if let Some((counters, raw)) = &collected {
+        // The policy is the poll's own (injectable), applied once: not
+        // `health::record`, whose default budget would nest inside it.
+        if let Err(e) = health::record_with_policy(
+            policy,
+            conn,
+            None,
+            Some(contact_id),
+            None,
+            reading,
+            counters,
+            raw,
+        ) {
+            unrecorded.push(format!("the reading's health_logs row ({e})"));
+        }
+        identity.backfill_from_sg_logs_header(raw);
+    }
+    // The drive, best-effort as every reading's is: which drive answered is
+    // an addition to the record, and the contact already names it.
+    record_health_and_drive(
+        conn,
+        None,
+        Some(contact_id),
+        None,
+        reading,
+        None,
+        identity,
+        &backend.device_tape,
+    );
+    unrecorded
 }

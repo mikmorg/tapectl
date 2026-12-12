@@ -60,9 +60,9 @@ use crate::db::busy::{self, BusyPolicy};
 use crate::error::{Result, TapectlError};
 use crate::tape::alert_flags;
 use crate::tape::contact::{ContactSite, Medium, Operation, OUTCOME_FAILED, OUTCOME_OK};
-use crate::tape::drive_identity::{self, DriveIdentity};
-use crate::tape::health::{self, Reading};
-use crate::tape::log_pages::{self, LogSource};
+use crate::tape::contact_runner::{Ending, Inert, Phases};
+use crate::tape::drive_identity::DriveIdentity;
+use crate::tape::log_pages::LogSource;
 use crate::tape::mam::{self, MamRead};
 use crate::tape::mam_journal::Hook;
 
@@ -246,160 +246,84 @@ pub fn poll(
     if let Some(root) = probe.sysfs_root {
         site = site.with_sysfs_root(root);
     }
-    let guard = site.open(conn, None);
-    let Some(contact_id) = guard.id() else {
+    let open = site.open_contact(conn, None, Phases::NONE);
+    // The sweep: the ONE log-page reader. An injected source stands in for
+    // the drive entirely, INQUIRY included.
+    let swept = open.end_with_the_sweep_as_work(
+        conn,
+        &site,
+        backend,
+        policy,
+        probe.log_source,
+        |guard| guard.journal_mam(Operation::DrivePoll, Hook::DrivePoll, &mam_read.capture),
+        |strict, conn| {
+            // Judged only now, from what was journalled above.
+            let sweep = strict.sweep;
+            let pages_read = sweep.captures.iter().filter(|c| c.ok()).count();
+            let pages_failed = sweep.captures.len() - pages_read;
+            let counters = sweep.health(None).map(|(c, _)| c).unwrap_or_default();
+            let raised_alerts = sweep
+                .page(0x2e)
+                .map(|c| raised_tape_alerts(c.raw.as_deref(), c.decoded.as_deref()))
+                .unwrap_or_default();
+
+            let medium_serial = mam_read.info.serial.clone();
+            let (cartridge, volumes) = match medium_serial.as_deref() {
+                Some(serial) => cartridge_and_volumes(conn, serial),
+                None => (None, Vec::new()),
+            };
+
+            let report = PollReport {
+                backend: backend.name.clone(),
+                device_sg: backend.device_sg.clone(),
+                contact_id: Some(strict.contact_id),
+                drive_serial: strict.drive_serial,
+                medium_serial,
+                cartridge,
+                volumes,
+                pages_read,
+                pages_failed,
+                raised_alerts,
+                tape_alerts: counters.tape_alerts,
+                uncorrected: counters.total_uncorrected,
+                unrecorded: strict.unrecorded,
+            };
+            let detail = format!(
+                "{pages_read} page(s) read, {pages_failed} failed{}{}",
+                match report.problems() {
+                    p if p.is_empty() => String::new(),
+                    p => format!("; {}", p.join("; ")),
+                },
+                match report.unrecorded.len() {
+                    0 => String::new(),
+                    n => format!("; {n} row(s) not recorded"),
+                }
+            );
+            let outcome = if pages_read == 0 || !report.unrecorded.is_empty() {
+                OUTCOME_FAILED
+            } else {
+                OUTCOME_OK
+            };
+            (
+                Ending {
+                    outcome,
+                    detail: Some(detail),
+                },
+                report,
+            )
+        },
+    );
+    swept.map_err(|Inert| {
         // The INSERT failed although the write lock was taken above (the
         // catalog is read-only to this user, or filled in between): a page
         // read now would have no contact to land on, and 0x2E may not
         // survive its read.
-        guard.finish(OUTCOME_FAILED, None);
-        return Err(TapectlError::Other(format!(
+        TapectlError::Other(format!(
             "drive poll: its contact could not be recorded in the catalog (the warning above \
              says why), so nothing was read from {}",
             backend.device_sg
-        )));
-    };
-    guard.journal_mam(Operation::DrivePoll, Hook::DrivePoll, &mam_read.capture);
-
-    // The sweep: the ONE log-page reader. An injected source stands in for
-    // the drive entirely, INQUIRY included.
-    let (sweep, header) = match probe.log_source {
-        Some(source) => (log_pages::sweep(&mut *source.borrow_mut()), None),
-        None => (
-            log_pages::sweep(&mut log_pages::SgLogs::new(&backend.device_sg)),
-            log_pages::inquiry_header(&backend.device_sg),
-        ),
-    };
-    let identity = match probe.identity {
-        Some(identity) => identity,
-        None => drive_identity::read_identity(backend),
-    };
-    let drive_serial = identity.serial.clone();
-    let unrecorded = record(
-        conn,
-        policy,
-        contact_id,
-        backend,
-        &sweep,
-        header.as_deref(),
-        identity,
-    );
-
-    // Judged only now, from what was journalled above.
-    let pages_read = sweep.captures.iter().filter(|c| c.ok()).count();
-    let pages_failed = sweep.captures.len() - pages_read;
-    let counters = sweep.health(None).map(|(c, _)| c).unwrap_or_default();
-    let raised_alerts = sweep
-        .page(0x2e)
-        .map(|c| raised_tape_alerts(c.raw.as_deref(), c.decoded.as_deref()))
-        .unwrap_or_default();
-
-    let medium_serial = mam_read.info.serial.clone();
-    let (cartridge, volumes) = match medium_serial.as_deref() {
-        Some(serial) => cartridge_and_volumes(conn, serial),
-        None => (None, Vec::new()),
-    };
-
-    let report = PollReport {
-        backend: backend.name.clone(),
-        device_sg: backend.device_sg.clone(),
-        contact_id: Some(contact_id),
-        drive_serial,
-        medium_serial,
-        cartridge,
-        volumes,
-        pages_read,
-        pages_failed,
-        raised_alerts,
-        tape_alerts: counters.tape_alerts,
-        uncorrected: counters.total_uncorrected,
-        unrecorded,
-    };
-    let detail = format!(
-        "{pages_read} page(s) read, {pages_failed} failed{}{}",
-        match report.problems() {
-            p if p.is_empty() => String::new(),
-            p => format!("; {}", p.join("; ")),
-        },
-        match report.unrecorded.len() {
-            0 => String::new(),
-            n => format!("; {n} row(s) not recorded"),
-        }
-    );
-    let outcome = if pages_read == 0 || !report.unrecorded.is_empty() {
-        OUTCOME_FAILED
-    } else {
-        OUTCOME_OK
-    };
-    guard.finish(outcome, Some(&detail));
-    Ok(report)
-}
-
-/// Write the sweep to the catalog: every page's journal row, then the
-/// reading's `health_logs` row (kind `poll`, no volume), then the drive.
-/// The rows `volume::write::record_sweep_and_health` writes for a command's
-/// reading, but each journal and health INSERT waits out a busy catalog
-/// (`policy`), and a failure is RETURNED, one line each, not only warned: a
-/// command's sweep is bookkeeping beside its real work, and the poll's
-/// sweep is all of its work.
-fn record(
-    conn: &Connection,
-    policy: BusyPolicy,
-    contact_id: i64,
-    backend: &LtoBackendConfig,
-    sweep: &log_pages::Sweep,
-    header: Option<&str>,
-    mut identity: DriveIdentity,
-) -> Vec<String> {
-    let mut unrecorded = Vec::new();
-    let trigger = Operation::DrivePoll.as_str();
-    for capture in &sweep.captures {
-        let row = log_pages::JournalRow::from_capture(
-            Some(contact_id),
-            trigger,
-            Some(&backend.device_tape),
-            capture,
-        );
-        if let Err(e) = busy::retry(policy, "a drive poll's log page", || {
-            Ok(log_pages::insert(conn, &row)?)
-        }) {
-            unrecorded.push(format!(
-                "page 0x{:02x}'s journal row ({e})",
-                capture.page_code
-            ));
-        }
-    }
-    let collected = sweep.health(header);
-    if let Some((counters, raw)) = &collected {
-        // The policy is the poll's own (injectable), applied once: not
-        // `health::record`, whose default budget would nest inside it.
-        if let Err(e) = health::record_with_policy(
-            policy,
-            conn,
-            None,
-            Some(contact_id),
-            None,
-            Reading::Poll,
-            counters,
-            raw,
-        ) {
-            unrecorded.push(format!("the reading's health_logs row ({e})"));
-        }
-        identity.backfill_from_sg_logs_header(raw);
-    }
-    // The drive, best-effort as every reading's is: which drive answered is
-    // an addition to the record, and the contact already names it.
-    crate::tape::contact_runner::record_health_and_drive(
-        conn,
-        None,
-        Some(contact_id),
-        None,
-        Reading::Poll,
-        None,
-        identity,
-        &backend.device_tape,
-    );
-    unrecorded
+        ))
+    })
 }
 
 /// The registered cartridge `serial` names (its barcode), and the live
