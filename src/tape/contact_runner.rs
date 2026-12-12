@@ -17,6 +17,7 @@ use crate::db::phase_timings;
 use crate::error::Result;
 use crate::progress;
 use crate::tape::contact::{self, ContactGuard, ContactSite, ContactSlot, Medium, Operation};
+use crate::tape::log_pages::LogSource;
 use crate::tape::media_detect::Detected;
 
 pub(crate) use sweep::{collect_health_best_effort, record_health_and_drive, HealthProbe, Swept};
@@ -314,6 +315,37 @@ impl<'c> OpenContact<'c> {
         follow: &mut dyn Follow<T>,
         timings: Timings<'_>,
     ) {
+        let log_source = site.injected_log_source();
+        self.end_sweeping(conn, site, r, follow, timings, log_source);
+    }
+
+    /// [`end`](OpenContact::end) with the sweep's log pages read from
+    /// `log_source` instead of the site's. `drive eject` alone: its test
+    /// seam comes from its caller (`EjectProbe::log_source`), and a
+    /// `ContactSite` cannot carry it beside the eject's own borrows (the
+    /// `RefCell` holding it is invariant in its lifetime). `None` reads the
+    /// pages from the drive, as the site's `None` does.
+    pub(crate) fn end_with_log_source<'l, T>(
+        self,
+        conn: &Connection,
+        site: &ContactSite<'_>,
+        r: &mut Result<T>,
+        follow: &mut dyn Follow<T>,
+        timings: Timings<'_>,
+        log_source: Option<&'l std::cell::RefCell<dyn LogSource + 'l>>,
+    ) {
+        self.end_sweeping(conn, site, r, follow, timings, log_source);
+    }
+
+    fn end_sweeping<'l, T>(
+        self,
+        conn: &Connection,
+        site: &ContactSite<'_>,
+        r: &mut Result<T>,
+        follow: &mut dyn Follow<T>,
+        timings: Timings<'_>,
+        log_source: Option<&'l std::cell::RefCell<dyn LogSource + 'l>>,
+    ) {
         let contact_id = self.guard.id();
         let volume = self.volume.get();
         let ending = follow.ending(r);
@@ -333,7 +365,7 @@ impl<'c> OpenContact<'c> {
             site.operation().reading(),
             site.operation(),
             HealthProbe {
-                log_source: site.injected_log_source(),
+                log_source,
                 identity: site.injected_drive_identity(),
             },
         );
