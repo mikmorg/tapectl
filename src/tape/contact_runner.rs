@@ -1342,13 +1342,17 @@ mod tests {
         }
     }
 
-    /// R3. A slot contact is swept ONCE, on Ok and on Err alike, while it is
-    /// still OPEN (ADR-0013's write-path order: the st close counters take
-    /// in the sweep's LOG SENSE commands); each page is read once, the
-    /// reading names the contact, and the close comes after, from the
-    /// entry point's `finish_result`.
+    /// R3. A slot contact is CLOSED and then swept, ONCE, on Ok and on Err
+    /// alike (issue #650 D1, ADR-0012 item 345: one order for every
+    /// contact, so its st close counters and `closed_at` measure the
+    /// command, not the sweep's LOG SENSE commands): at the sweep's first
+    /// page read the contact already has its `closed_at`; the runner closed
+    /// it, worded by [`Ending::of`] (`finish_result`'s rule), so the entry
+    /// point's `finish_result` has nothing left to close and hands the
+    /// result back unchanged; each page is read once, and the reading names
+    /// the contact.
     #[test]
-    fn a_slot_contact_is_swept_once_while_still_open_on_ok_and_on_err() {
+    fn a_slot_contact_is_closed_then_swept_once_on_ok_and_on_err() {
         for ok in [true, false] {
             let conn = crate::db::open_memory().unwrap();
             let config = runner_config();
@@ -1371,21 +1375,28 @@ mod tests {
             );
             assert_eq!(
                 src.borrow().seen.map(|(open, _)| open),
-                Some(true),
-                "ok={ok}: swept with the contact still open"
+                Some(false),
+                "ok={ok}: closed before the sweep"
             );
             assert_each_page_read_once(&src.borrow().inner.reads);
-            let r = slot.finish_result(r);
-            assert_eq!(r.is_ok(), ok);
-            let (cid, closed, outcome): (i64, bool, String) = conn
+            let (cid, closed, outcome, detail): (i64, bool, Option<String>, Option<String>) = conn
                 .query_row(
-                    "SELECT id, closed_at IS NOT NULL, outcome FROM cartridge_contacts",
+                    "SELECT id, closed_at IS NOT NULL, outcome, detail FROM cartridge_contacts",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .unwrap();
-            assert!(closed, "ok={ok}: finish_result closes it");
-            assert_eq!(outcome, if ok { "ok" } else { "failed" });
+            assert!(closed, "ok={ok}: the runner closed it");
+            if ok {
+                assert_eq!((outcome.as_deref(), detail), (Some("ok"), None));
+            } else {
+                assert_eq!(
+                    (outcome.as_deref(), detail.as_deref()),
+                    (Some("failed"), Some("refused inside the contact"))
+                );
+            }
+            let r = slot.finish_result(r);
+            assert_eq!(r.is_ok(), ok, "the result comes back unchanged");
             assert_eq!(
                 count(&conn, "SELECT COUNT(*) FROM log_page_journal") as usize,
                 LISTED.len(),
