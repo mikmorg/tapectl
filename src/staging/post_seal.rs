@@ -96,6 +96,98 @@ impl From<bool> for StagingKeep {
     }
 }
 
+/// What the follow-through is asked to do once a copy is sealed and
+/// confirmed: the two things it reads, and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AfterSeal<'a> {
+    /// Where to move the volume, AS THE CALLER HOLDS IT: never trimmed here.
+    /// `volume write` and `collection run` pass the operator's text, `volume
+    /// resume` the move [`crate::volume::write::PostSeal`] kept (trimmed
+    /// there). The mover trims for its lookup and a [`MoveAfterWrite::Moved`]
+    /// names the place trimmed; a [`MoveAfterWrite::Failed`] and the command
+    /// that finishes it keep the text as given.
+    pub(crate) move_to: Option<&'a str>,
+    /// What staging keeps.
+    pub(crate) keep: StagingKeep,
+}
+
+impl AfterSeal<'static> {
+    /// No move, and `keep` kept: `volume rewrite`, and the proofs that
+    /// release after a write of their own.
+    pub(crate) fn keeping(keep: impl Into<StagingKeep>) -> Self {
+        AfterSeal {
+            move_to: None,
+            keep: keep.into(),
+        }
+    }
+}
+
+/// What a resume decided to keep ([`crate::volume::write::PostSeal`]):
+/// its move as it holds it, and the most it was asked to keep
+/// (`--keep-staging` over `--keep-staging-for-locations` over neither).
+impl<'a> From<&'a crate::volume::write::PostSeal> for AfterSeal<'a> {
+    fn from(post_seal: &'a crate::volume::write::PostSeal) -> Self {
+        let keep = if post_seal.keep_staging {
+            StagingKeep::All
+        } else if post_seal.keep_staging_for_locations {
+            StagingKeep::UntilEveryLocation
+        } else {
+            StagingKeep::Release
+        };
+        AfterSeal {
+            move_to: post_seal.move_to.as_deref(),
+            keep,
+        }
+    }
+}
+
+/// What the follow-through did: the move, and the staging release.
+#[derive(Debug)]
+pub(crate) struct Followed {
+    pub(crate) moved: MoveAfterWrite,
+    pub(crate) release: StagingRelease,
+}
+
+/// What follows a seal for `volume write`, `volume resume` and `volume
+/// rewrite`: the move asked for, then the release of the units `label`
+/// holds a completed write or a range of, by [`follow_with`]'s order.
+///
+/// Its caller runs it only once the write, resume or rewrite returned `Ok`
+/// (sealed AND confirmed, quick or full): it cannot tell. It never fails
+/// and never prints: a failed move is [`MoveAfterWrite::Failed`] and a
+/// failed release [`StagingRelease::Failed`], each a warning carrying the
+/// command that finishes it (ADR-0012 item 33), and the caller prints the
+/// release before the move. `keep == All` runs no release SQL. Run again,
+/// it is an "already there" move and the release judged again.
+pub(crate) fn follow(
+    conn: &Connection,
+    config: &Config,
+    label: &str,
+    after: AfterSeal<'_>,
+) -> Followed {
+    let (moved, release) = follow_with(conn, label, after.move_to, || {
+        release_staging_after_write(conn, config, label, after.keep)
+    });
+    Followed { moved, release }
+}
+
+/// The order of what follows a seal, written once: the move of `label` to
+/// `move_to` (none when `None`), then `release`, even after a failed move.
+/// The release judges the tape where it now sits: under
+/// `--keep-staging-for-locations` a tape counts at a place only once it is
+/// there (ADR-0012 item 150), and a move that failed left it where it was.
+/// [`follow`] is one release at this seam; `collection run`'s release of
+/// its batch's units (#248) is the other.
+pub(crate) fn follow_with<R>(
+    conn: &Connection,
+    label: &str,
+    move_to: Option<&str>,
+    release: impl FnOnce() -> R,
+) -> (MoveAfterWrite, R) {
+    let moved = move_after_write(conn, label, move_to);
+    (moved, release())
+}
+
 /// The release step of `volume write` / `volume resume`, run only after the
 /// write returned `Ok` — sealed and confirmed, quick or full — and after the
 /// tape was moved, if a move was asked: the per-location targets
@@ -182,5 +274,267 @@ pub(crate) fn move_after_write(
                 Some(&format!("tapectl volume move {label} --to {to}")),
             ),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use crate::staging::release::fixtures::*;
+    use rusqlite::params;
+
+    const NEW: &str = "V-NEW";
+
+    /// `home` and `offsite`, and `unit_id`'s `copies_at` `{"home":1,
+    /// "offsite":1}` (frozen: the fixture's units have no source).
+    fn two_targets(conn: &Connection, unit_id: i64) {
+        conn.execute_batch(
+            "INSERT INTO locations (name, kind) VALUES ('home', 'shelf');
+             INSERT INTO locations (name, kind) VALUES ('offsite', 'shelf');",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE units SET copies_at_frozen = '{\"home\":1,\"offsite\":1}' WHERE id = ?1",
+            params![unit_id],
+        )
+        .unwrap();
+    }
+
+    fn location_of(conn: &Connection, label: &str) -> Option<i64> {
+        conn.query_row(
+            "SELECT location_id FROM volumes WHERE label = ?1",
+            params![label],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn location_id(conn: &Connection, name: &str) -> i64 {
+        conn.query_row(
+            "SELECT id FROM locations WHERE name = ?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// A unit whose copy floor (2) and both targets would be met by one copy
+    /// on `home` and the new one, `V-NEW`, on `offsite`: the copy on `home`
+    /// is there already, `V-NEW` is sealed with a completed write and sits
+    /// nowhere yet.
+    fn one_copy_home_and_a_new_one(
+        conn: &Connection,
+        dir: &std::path::Path,
+    ) -> crate::staging::release::fixtures::Staged {
+        let alpha = unit(conn, tenant(conn), "testlib/alpha");
+        two_targets(conn, alpha);
+        let s = staged_version(conn, alpha, 1, "current", dir, 1);
+        conn.execute(
+            "UPDATE volumes SET location_id = (SELECT id FROM locations WHERE name = 'home')
+              WHERE label = ?1",
+            params![s.volumes[0]],
+        )
+        .unwrap();
+        add_write(conn, &s, NEW, "sealed", "completed");
+        s
+    }
+
+    /// The move runs before the release, so the release judges the tape at
+    /// the place it was sent: under `--keep-staging-for-locations` the new
+    /// copy counts at `offsite` only once it is there (ADR-0012 item 150).
+    /// The control is the same catalog with no move, whose unit is held for
+    /// `offsite`; with the order swapped the first case would read the same.
+    #[test]
+    fn the_move_runs_before_the_release() {
+        for move_to in [Some("offsite"), None] {
+            let conn = db::open_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let config = config(dir.path(), 2);
+            let s = one_copy_home_and_a_new_one(&conn, dir.path());
+
+            let followed = follow(
+                &conn,
+                &config,
+                NEW,
+                AfterSeal {
+                    move_to,
+                    keep: StagingKeep::UntilEveryLocation,
+                },
+            );
+            match move_to {
+                Some(_) => {
+                    assert!(
+                        matches!(&followed.moved, MoveAfterWrite::Moved { to, .. } if to == "offsite"),
+                        "{:?}",
+                        followed.moved
+                    );
+                    assert!(
+                        matches!(followed.release, StagingRelease::Released(_)),
+                        "{:?}",
+                        followed.release
+                    );
+                    assert_eq!(stage_set_status(&conn, s.stage_set_id), "cleaned");
+                }
+                None => {
+                    assert!(matches!(followed.moved, MoveAfterWrite::NotAsked));
+                    let StagingRelease::Retained { units, .. } = &followed.release else {
+                        panic!("held for offsite: {:?}", followed.release);
+                    };
+                    assert_eq!(units.len(), 1);
+                    let short: Vec<&str> =
+                        units[0].short_at.iter().map(|s| s.location.as_str()).collect();
+                    assert_eq!(short, ["offsite"]);
+                    assert_eq!(stage_set_status(&conn, s.stage_set_id), "staged");
+                }
+            }
+        }
+    }
+
+    /// `follow_with` hands its release a tape already moved: the closure
+    /// reads `V-NEW` at the destination. The control, with no move, reads
+    /// it where it was. This holds `collection run`'s order, whose release
+    /// is its own closure, with no source scan.
+    #[test]
+    fn follow_with_hands_the_release_a_moved_tape() {
+        for move_to in [Some("offsite"), None] {
+            let conn = db::open_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            one_copy_home_and_a_new_one(&conn, dir.path());
+            conn.execute(
+                "UPDATE volumes SET location_id = (SELECT id FROM locations WHERE name = 'home')
+                  WHERE label = ?1",
+                params![NEW],
+            )
+            .unwrap();
+
+            let (moved, seen) = follow_with(&conn, NEW, move_to, || location_of(&conn, NEW));
+            match move_to {
+                Some(_) => {
+                    assert!(matches!(moved, MoveAfterWrite::Moved { .. }), "{moved:?}");
+                    assert_eq!(seen, Some(location_id(&conn, "offsite")));
+                }
+                None => {
+                    assert!(matches!(moved, MoveAfterWrite::NotAsked));
+                    assert_eq!(seen, Some(location_id(&conn, "home")));
+                }
+            }
+        }
+    }
+
+    /// A move that fails keeps the destination as the caller gave it, in
+    /// the warning's finishing command too, and the release still runs,
+    /// judging the tape where it was left: still short at `offsite`.
+    #[test]
+    fn a_failed_move_keeps_the_text_as_given_and_still_releases() {
+        let conn = db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), 2);
+        let s = one_copy_home_and_a_new_one(&conn, dir.path());
+
+        let followed = follow(
+            &conn,
+            &config,
+            NEW,
+            AfterSeal {
+                move_to: Some(" nowhere "),
+                keep: StagingKeep::UntilEveryLocation,
+            },
+        );
+        let MoveAfterWrite::Failed { to, warning } = &followed.moved else {
+            panic!("no such location: {:?}", followed.moved);
+        };
+        assert_eq!(to, " nowhere ");
+        assert!(
+            warning.ends_with("To finish it: tapectl volume move V-NEW --to  nowhere "),
+            "{warning}"
+        );
+        assert_eq!(location_of(&conn, NEW), None, "the tape was left where it was");
+        let StagingRelease::Retained { units, .. } = &followed.release else {
+            panic!("the release ran: {:?}", followed.release);
+        };
+        assert_eq!(units[0].short_at[0].location, "offsite");
+        assert_eq!(stage_set_status(&conn, s.stage_set_id), "staged");
+    }
+
+    /// `--keep-staging` with no move asks the catalog nothing: on a
+    /// connection with no schema at all it is `NotAsked` and `Kept`. The
+    /// positive control is the default release on the same connection,
+    /// whose query fails.
+    #[test]
+    fn kept_runs_no_query() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let config = Config::default();
+
+        let kept = follow(&conn, &config, NEW, AfterSeal::keeping(true));
+        assert!(matches!(kept.moved, MoveAfterWrite::NotAsked));
+        assert!(matches!(kept.release, StagingRelease::Kept), "{:?}", kept.release);
+
+        let released = follow(&conn, &config, NEW, AfterSeal::keeping(false));
+        assert!(matches!(released.moved, MoveAfterWrite::NotAsked));
+        assert!(
+            matches!(released.release, StagingRelease::Failed(_)),
+            "the query ran: {:?}",
+            released.release
+        );
+    }
+
+    /// A volume that holds no completed write and no range has nothing to
+    /// judge, and the staged set it was planned for stays staged.
+    #[test]
+    fn a_volume_with_no_completed_write_is_nothing_written() {
+        let conn = db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), 1);
+        let alpha = unit(&conn, tenant(&conn), "testlib/alpha");
+        let s = staged_version(&conn, alpha, 1, "current", dir.path(), 0);
+        add_write(&conn, &s, NEW, "sealed", "failed");
+
+        let followed = follow(&conn, &config, NEW, AfterSeal::keeping(false));
+        assert!(matches!(followed.moved, MoveAfterWrite::NotAsked));
+        assert!(
+            matches!(followed.release, StagingRelease::NothingWritten),
+            "{:?}",
+            followed.release
+        );
+        assert_eq!(stage_set_status(&conn, s.stage_set_id), "staged");
+        assert!(s.file.exists());
+    }
+
+    /// What a resume kept becomes the follow-through's ask: `--keep-staging`
+    /// over `--keep-staging-for-locations` over neither, and the move as
+    /// the resume holds it, a padded one still padded.
+    #[test]
+    fn after_seal_from_post_seal_keeps_the_most_asked() {
+        for (keep_staging, keep_staging_for_locations, keep) in [
+            (true, true, StagingKeep::All),
+            (true, false, StagingKeep::All),
+            (false, true, StagingKeep::UntilEveryLocation),
+            (false, false, StagingKeep::Release),
+        ] {
+            let post_seal = crate::volume::write::PostSeal {
+                full_confirm: false,
+                move_to: Some(" offsite ".to_string()),
+                keep_staging,
+                keep_staging_for_locations,
+                recorded: None,
+            };
+            assert_eq!(
+                AfterSeal::from(&post_seal),
+                AfterSeal {
+                    move_to: Some(" offsite "),
+                    keep
+                },
+                "{keep_staging} {keep_staging_for_locations}"
+            );
+        }
+        let none = crate::volume::write::PostSeal {
+            full_confirm: true,
+            move_to: None,
+            keep_staging: false,
+            keep_staging_for_locations: false,
+            recorded: None,
+        };
+        assert_eq!(AfterSeal::from(&none), AfterSeal::keeping(false));
     }
 }
