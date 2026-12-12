@@ -1866,14 +1866,13 @@ mod tests {
     /// phases (issue #650 D5: no shape leaves either out), and its timings
     /// go where they say: recorded under the caller's label against the
     /// contact's volume, drained, left alone for an enclosing command, or
-    /// (`Own`) only the contact's own recorded or dropped, the phase an
-    /// enclosing command ended before it left where it was. (Issue #650 D3
+    /// (`Own`) only the contact's own dropped, the phase an enclosing
+    /// command ended before it left where it was. (Issue #650 D3
     /// took out the shape that left a volume-less contact's phases on the
     /// thread, read-slices' and compact-read's.)
     #[test]
     fn every_site_contact_takes_both_phases_and_its_timings_decide_where_they_go() {
         let config = runner_config();
-        let open_and_sweep = ["contact-open", "health-sweep"];
         let all = ["outer", "contact-open", "health-sweep"];
         /// (timings, has a volume, rows recorded, phases left after).
         type Case<'w> = (Timings<'w>, bool, &'w [&'w str], &'w [&'w str]);
@@ -1882,7 +1881,7 @@ mod tests {
             (Timings::VolumeOrDrain("L"), false, &[], &[]),
             (Timings::Drain, true, &[], &[]),
             (Timings::None, true, &[], &all),
-            (Timings::Own("L"), true, &open_and_sweep, &["outer"]),
+            (Timings::Own("L"), true, &[], &["outer"]),
             (Timings::Own("L"), false, &[], &["outer"]),
         ];
         for (i, (timings, has_volume, recorded, left)) in cases.into_iter().enumerate() {

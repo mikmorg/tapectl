@@ -23336,13 +23336,16 @@ mod tests {
             assert_eq!(once_each(&started), (1, 1), "volume identify: {started:?}");
         }
 
-        /// Issue #650 D5 (ADR-0012 item 345): `volume init` records its own
-        /// "contact-open" and "health-sweep" against the volume it made, and
-        /// only those: it also runs inside another command's work (`volume
-        /// write --init`, `collection run`, `volume rewrite`), and a phase
-        /// that command ended before the init stays for it to record.
+        /// Issue #650 D5 (ADR-0012 item 345): `volume init` takes its
+        /// "contact-open" and "health-sweep" phases into the session log and
+        /// records no phase_timings row, as before the fix: a row would give
+        /// a bare init a "Phase timings" section in `volume info`, and after
+        /// `volume write --init` (or `collection run`, `volume rewrite`) the
+        /// write's section would be headed "volume init". Its phases are
+        /// dropped at its end, and only its own: a phase the enclosing
+        /// command ended before the init stays for that command to record.
         #[test]
-        fn an_init_records_its_own_phases_against_its_volume_and_no_one_elses() {
+        fn an_init_records_no_phase_timings_and_leaves_the_enclosing_commands_phases() {
             use crate::tape::log_pages::tests::FixtureSource;
             let conn = crate::db::open_memory().unwrap();
             let tmp = tempfile::TempDir::new().unwrap();
@@ -23383,11 +23386,8 @@ mod tests {
                     .collect();
             assert_eq!(
                 rows,
-                [
-                    ("volume init".to_string(), "contact-open".to_string()),
-                    ("volume init".to_string(), "health-sweep".to_string()),
-                ],
-                "the init's own phases, against the volume it made"
+                Vec::<(String, String)>::new(),
+                "no phase_timings row, so volume info shows no timings"
             );
             let left: Vec<String> = crate::progress::drain()
                 .into_iter()
