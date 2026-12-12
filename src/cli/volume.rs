@@ -12,6 +12,7 @@ use crate::volume::write::{self, Initialized};
 pub(crate) use crate::staging::post_seal::{
     move_after_write, release_staging_after_write, MoveAfterWrite, StagingKeep, StagingRelease,
 };
+use crate::staging::post_seal::{self, AfterSeal};
 
 pub(crate) const DEFAULT_BLOCK_SIZE: usize = 512 * 1024; // 512 KB
 
@@ -1735,7 +1736,7 @@ fn for_location_json(
 /// writing is a warning about a copy that is already done, and one found
 /// first costs nothing. Only the two facts about the destination are asked
 /// (it exists; it is not a warehouse, which no physical cartridge can be
-/// moved into); the mover itself, [`move_after_write`], still decides the
+/// moved into); the mover itself, through [`post_seal::follow`], still decides the
 /// move and reports whatever else it finds as a warning.
 pub(crate) fn check_move_destination(conn: &Connection, location: &str) -> Result<()> {
     use rusqlite::OptionalExtension;
@@ -1994,7 +1995,8 @@ struct WriteDone {
 /// the cartridge had been swapped in between, and that is exactly the case
 /// the write's own File 0 check exists to refuse.
 ///
-/// The move runs before the staging release: under
+/// The move runs before the staging release ([`post_seal::follow`] owns
+/// that order, for every caller): under
 /// `--keep-staging-for-locations` the release waits for each unit's
 /// per-location targets, and a tape written for a place counts there only
 /// once it has been moved there (item 150), so judged before the move the
@@ -2055,8 +2057,16 @@ fn write_and_follow(
     // cannot answer is an empty answer, never a failed write: the copy
     // stands (ADR-0012 2026-10-07 item 33).
     let ending = write::recorded_ending(conn, req.label).unwrap_or_default();
-    let moved = move_after_write(conn, req.label, req.move_to);
-    let release = release_staging_after_write(conn, config, req.label, req.keep_staging);
+    // The move as the operator typed it, then the release (post_seal's order).
+    let post_seal::Followed { moved, release } = post_seal::follow(
+        conn,
+        config,
+        req.label,
+        AfterSeal {
+            move_to: req.move_to,
+            keep: req.keep_staging,
+        },
+    );
     // ADR-0012 item 216: the summary and the next command, read after the
     // move and the release so the next command judges the tape where it
     // now sits. Best-effort: the copy stands whatever these read.
@@ -2284,9 +2294,9 @@ pub(crate) struct ResumeDone {
 }
 
 /// What follows a resume that returned `Ok` — sealed and confirmed: the
-/// move, then the staging release, exactly as [`write_and_follow`] does
-/// them after a write (the release judges the tape where it now sits), from
-/// what the resume decided to keep
+/// move, then the staging release, by [`post_seal::follow`] exactly as
+/// [`write_and_follow`] does them after a write (the release judges the tape
+/// where it now sits), from what the resume decided to keep
 /// ([`write::PostSeal`]). Neither step can fail the resume: the copy stands.
 pub(crate) fn follow_resume(
     conn: &Connection,
@@ -2294,15 +2304,8 @@ pub(crate) fn follow_resume(
     label: &str,
     post_seal: write::PostSeal,
 ) -> ResumeDone {
-    let keep = if post_seal.keep_staging {
-        StagingKeep::All
-    } else if post_seal.keep_staging_for_locations {
-        StagingKeep::UntilEveryLocation
-    } else {
-        StagingKeep::Release
-    };
-    let moved = move_after_write(conn, label, post_seal.move_to.as_deref());
-    let release = release_staging_after_write(conn, config, label, keep);
+    let post_seal::Followed { moved, release } =
+        post_seal::follow(conn, config, label, AfterSeal::from(&post_seal));
     ResumeDone {
         post_seal,
         release,
@@ -6133,6 +6136,17 @@ mod tests {
         use crate::staging::release::fixtures::*;
         use crate::staging::release::CopyProgress;
 
+        /// The release a write or a resume makes once sealed, with no move:
+        /// [`post_seal::follow`]'s, as these tests have always called it.
+        fn release_staging_after_write(
+            conn: &Connection,
+            config: &Config,
+            label: &str,
+            keep: impl Into<StagingKeep>,
+        ) -> StagingRelease {
+            post_seal::follow(conn, config, label, AfterSeal::keeping(keep)).release
+        }
+
         /// `alpha` v1, `copies` completed writes, staged on disk; the first
         /// copy's volume label is the one "just written".
         fn written(copies: i64) -> (Connection, tempfile::TempDir, Staged) {
@@ -6509,8 +6523,9 @@ mod tests {
         /// inconclusive outcome returns at that `?` — and `--keep-staging`
         /// reaches it. For `volume write` that sequence lives in
         /// `write_and_follow` (issue #438): the init, then the write, and
-        /// only behind the write's `?` the `--move-to` move and the release
-        /// (in that order since 1.9.0).
+        /// only behind the write's `?` the follow-through, `post_seal::follow`
+        /// (the `--move-to` move, then the release, in that order since 1.9.0;
+        /// the order is post_seal's own and its tests hold it).
         #[test]
         fn both_arms_release_only_after_the_write_returns_ok() {
             const SRC: &str = include_str!("volume.rs");
@@ -6530,8 +6545,7 @@ mod tests {
                 "the Write arm runs its steps through write_and_follow"
             );
             assert!(
-                !arm.contains("release_staging_after_write(")
-                    && !arm.contains(" move_after_write("),
+                !arm.contains("post_seal::follow"),
                 "the arm itself releases and moves nothing: write_and_follow does, after the write"
             );
             let seq_start = SRC.find("fn write_and_follow(").unwrap();
@@ -6541,12 +6555,17 @@ mod tests {
             // The write's result is held while a failure after `--init` is
             // reported (issue #445), then returned through its own `?`.
             let question = call + seq[call..].find("written?;").expect("the write's own `?`");
-            let release = seq
-                .find("release_staging_after_write(conn, config, req.label, req.keep_staging)")
-                .expect("the release honours --keep-staging");
-            let moved = seq
-                .find("move_after_write(conn, req.label, req.move_to)")
-                .expect("the move is requested");
+            let follow = seq
+                .find("post_seal::follow(")
+                .expect("the move and the release follow the write");
+            assert!(
+                seq[follow..].contains("move_to: req.move_to,"),
+                "the move is the one asked, as typed"
+            );
+            assert!(
+                seq[follow..].contains("keep: req.keep_staging,"),
+                "the release honours --keep-staging"
+            );
             assert!(init < call, "the init comes before the write");
             let preflight = seq
                 .find("steps.preflight(req.label)?")
@@ -6556,17 +6575,10 @@ mod tests {
                 "the catalog-only pre-flight comes before the init (issue #445)"
             );
             assert!(
-                release > question && moved > question,
+                follow > question,
                 "the release and the move must come after the write's `?`, not before it"
             );
-            // `--keep-staging-for-locations` waits for per-location targets,
-            // and the tape counts at its new place only once moved there.
-            assert!(
-                moved < release,
-                "the move runs before the staging release, which judges the tape where it sits"
-            );
-            assert_eq!(seq.matches("release_staging_after_write(").count(), 1);
-            assert_eq!(seq.matches("move_after_write(").count(), 1);
+            assert_eq!(seq.matches("post_seal::follow(").count(), 1);
             assert!(
                 seq.contains("req.force && !req.init"),
                 "--force goes to the init only: the write after it is never forced"
@@ -6597,24 +6609,20 @@ mod tests {
                 "{arm}: the release and the move must come after the resume's `?`, not before it"
             );
             assert!(
-                !body.contains("release_staging_after_write(")
-                    && !body.contains(" move_after_write("),
+                !body.contains("post_seal::follow"),
                 "{arm}: the arm itself releases and moves nothing: follow_resume does"
             );
             let seq_start = SRC.find("fn follow_resume(").unwrap();
             let seq = &SRC[seq_start..seq_start + SRC[seq_start..].find("\n}\n").unwrap()];
-            let release = seq
-                .find("release_staging_after_write(conn, config, label, keep)")
-                .expect("the release honours what the resume keeps");
-            let moved = seq
-                .find("move_after_write(conn, label, post_seal.move_to.as_deref())")
-                .expect("the move is the one the resume kept or was told");
-            assert!(
-                moved < release,
-                "the move runs before the release, as after a write"
+            assert_eq!(
+                seq.matches("post_seal::follow(").count(),
+                1,
+                "follow_resume follows the seal through post_seal, once"
             );
-            assert_eq!(seq.matches("release_staging_after_write(").count(), 1);
-            assert_eq!(seq.matches("move_after_write(").count(), 1);
+            assert!(
+                seq.contains("AfterSeal::from(&post_seal)"),
+                "the move and the keep are the ones the resume kept or was told"
+            );
             // And nowhere else in the library: `collection run`, `quick-archive`
             // and `volume compact*` reach `volume_write` directly and have
             // their own release step, so a release inside it would double up.
@@ -6631,6 +6639,10 @@ mod tests {
             assert!(
                 !write_rs.contains("staging::release"),
                 "volume::write must not release staging itself"
+            );
+            assert!(
+                !write_rs.contains("post_seal::follow"),
+                "volume::write must not follow its own seal: the command does, after an `Ok`"
             );
         }
     }
