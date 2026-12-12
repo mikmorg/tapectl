@@ -3386,7 +3386,9 @@ pub(crate) fn volume_resume_contacted<'c>(
     // writing `'resume'` would have silently DROPPED the health row on every
     // resume, strictly worse than the mislabel. #295 threaded the word
     // through as a parameter so this became one literal; 021 dropped the
-    // CHECK, and this is that literal flipped. "Free TEXT so a new value
+    // CHECK, and that literal was flipped. It now lives in
+    // `Operation::reading()` (tape/contact.rs), which the contact runner
+    // asks for this site's `VolumeResume` (ADR-0012 item 343). "Free TEXT so a new value
     // costs no migration" was true only AFTER the migration that made it
     // free (the #295 hazard note).
     let result = contact.run(
@@ -6922,8 +6924,9 @@ fn close_verify_contact(
     // ONE post-command sweep per verify contact (ADR-0013: "every contact
     // takes one post-command sweep"), on EVERY outcome — `r` is a value
     // here, not a `?`, so a failed verify is swept exactly as a clean one.
-    // Post-command and attached by contact id, the guard having closed
-    // above. Best-effort throughout: nothing here can fail the verify.
+    // Post-command and attached by contact id: `OpenContact::end` closes the
+    // contact first (worded by `VerifyFollow::ending`), then sweeps.
+    // Best-effort throughout: nothing here can fail the verify.
     //
     // Issue #187: the ONE canonicalising resolver (`health_backend`), the
     // same one `volume write`/`volume resume` use, so a by-id `--device`
@@ -12762,11 +12765,35 @@ mod tests {
                 && verify_outer.contains("volume_verify_with_store("),
             "body extraction: volume_verify still reaches its seam and nothing else"
         );
+        // ADR-0012 item 343: the sweep's own functions are private to the
+        // contact runner, so a second sweep here could only be a second
+        // runner contact — its open, its one-contact run or its end. The
+        // spellings are live: the seam opens its contact with the first and
+        // `close_verify_contact` ends it with `.end(`.
+        let body_of = |f: &str| {
+            let start = prod.find(f).unwrap_or_else(|| panic!("no {f}"));
+            let end = prod[start..].find("\n}\n").unwrap() + start;
+            &prod[start..end]
+        };
         assert!(
-            !verify_outer.contains("collect_health_best_effort(")
-                && !verify_outer.contains("collect_and_record_health("),
-            "volume_verify must take no sweep of its own: the seam takes the one (issue #342)"
+            body_of("pub fn volume_verify_with_store(").contains("open_contact(")
+                && body_of("fn close_verify_contact(").contains(".end("),
+            "positive control: verify's one contact is opened in its seam and ended in \
+             close_verify_contact"
         );
+        for needle in [
+            "open_contact(",
+            ".run(",
+            ".end(",
+            "end_with_log_source(",
+            "end_with_the_sweep_as_work(",
+        ] {
+            assert!(
+                !verify_outer.contains(needle),
+                "volume_verify must take no contact or sweep of its own ({needle}): the seam \
+                 takes the one (issue #342)"
+            );
+        }
         // ADR-0012 item 343: every contact's sweep goes through the contact
         // runner, which passes the id of the guard it holds — the write
         // paths, init and erase through `ContactSlot::run`, verify (whose
@@ -12782,7 +12809,8 @@ mod tests {
     /// RECORDED under the two conditions its comment names and WARNED only
     /// when the drive has no `capacity_override` (the suppression travels
     /// into the row). Pinned on the source because the production probe
-    /// (`HealthProbe::default()`) asks the drive, so the wiring cannot be
+    /// (the contact runner's, `tape::contact_runner`) asks the drive, so
+    /// the wiring cannot be
     /// driven from a unit test; the module's own tests prove the
     /// computation, the events row and the suppression; the mhvtl gate's
     /// `feed_ratio_recorded` step proves the wiring on a real (virtual)
