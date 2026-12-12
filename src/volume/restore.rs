@@ -15,7 +15,7 @@ use crate::progress;
 use crate::staging::pack::Algorithm;
 use crate::store::Store;
 use crate::tape::contact::{self, ContactSite, Operation};
-use crate::tape::contact_runner::{Ending, Follow, OpenContact, Phases, Plain, Timings};
+use crate::tape::contact_runner::{Ending, Follow, OpenContact, Plain, Timings};
 use crate::volume::filetable::{self, Kind};
 use crate::volume::restore_record::{self, RestoreRecord, TarReport};
 
@@ -611,7 +611,7 @@ pub(crate) fn restore_unit_from_loaded_bay(
     site: ContactSite<'_>,
 ) -> Result<RestoreReport> {
     let started_at = restore_record::now_sqlite();
-    let open = site.open_contact(conn, None, Phases::BOTH);
+    let open = site.open_contact(conn, None);
     let kind = target.kind();
     let (found, primed) = match crate::volume::loaded::identify(conn, bay.store()) {
         Ok((found, peeked)) => (found, peeked.into_file0()),
@@ -1031,7 +1031,6 @@ pub fn restore_raw_volume_selected(
     site.run(
         conn,
         None,
-        Phases::BOTH,
         Timings::Drain,
         |_| {
             let phase = progress::phase("dump", None);
@@ -1257,7 +1256,7 @@ pub(crate) fn restore_unit_from_bay(
     // `volume_id` this command cannot resolve describes.
     let volume_id: Option<i64> = queries::volume_id(conn, volume_label)?;
     let started_at = restore_record::now_sqlite();
-    let open = site.open_contact(conn, volume_id, Phases::BOTH);
+    let open = site.open_contact(conn, volume_id);
     restore_unit_in_contact(
         conn,
         paths,
@@ -2338,7 +2337,7 @@ fn restore_units_from_loaded_bay(
     bay: &mut dyn Bay,
     site: ContactSite<'_>,
 ) -> Result<UnitsReport> {
-    let open = site.open_contact(conn, None, Phases::BOTH);
+    let open = site.open_contact(conn, None);
     let (found, primed) = match crate::volume::loaded::identify(conn, bay.store()) {
         Ok((found, peeked)) => (found, peeked.into_file0()),
         Err(e) => return refuse_loaded_contact(conn, open, &site, "volume", e),
@@ -2606,7 +2605,7 @@ fn restore_units_from_bay(
     site: ContactSite<'_>,
 ) -> Result<UnitsReport> {
     let volume_id: Option<i64> = queries::volume_id(conn, volume_label)?;
-    let open = site.open_contact(conn, volume_id, Phases::BOTH);
+    let open = site.open_contact(conn, volume_id);
     restore_units_in_contact(
         conn,
         paths,
@@ -3372,7 +3371,7 @@ mod tests {
     ) -> Result<Vec<u8>> {
         let conn = crate::db::open_memory().unwrap();
         let site = site(Operation::RestoreUnit);
-        let open = site.open_contact(&conn, None, Phases::SWEEP_ONLY);
+        let open = site.open_contact(&conn, None);
         let mut bay = FixedBay(store);
         let mut supply = Supply::start(&conn, &mut bay, open, None, "TEST", site);
         let r = supply.read_slice(wp, identities, None).and_then(|read| {

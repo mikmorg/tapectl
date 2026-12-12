@@ -75,7 +75,7 @@ use crate::error::{Result, TapectlError};
 use crate::policy::coverage;
 use crate::store::{EraseMode, SmallRead, Store, TapeStore};
 use crate::tape::contact::{ContactSlot, Operation};
-use crate::tape::contact_runner::AtRead;
+use crate::tape::contact_runner::{AtRead, Timings};
 use crate::tape::mam_journal::Hook;
 use crate::tape::media_detect::{self, Detected};
 use crate::volume::binding;
@@ -475,7 +475,7 @@ pub(crate) fn erase_with_showing<'c>(
             device,
             backend,
             volume_id: None,
-            timed: None,
+            timings: Timings::Own("cartridge erase"),
         },
         move || before,
         |guard, before| erase_in_contact(conn, device, opts, drive_gen, before, chip, guard, show),

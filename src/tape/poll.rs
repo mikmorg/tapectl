@@ -60,7 +60,7 @@ use crate::db::busy::{self, BusyPolicy};
 use crate::error::{Result, TapectlError};
 use crate::tape::alert_flags;
 use crate::tape::contact::{ContactSite, Medium, Operation, OUTCOME_FAILED, OUTCOME_OK};
-use crate::tape::contact_runner::{Ending, Inert, Phases};
+use crate::tape::contact_runner::{Ending, Inert};
 use crate::tape::drive_identity::DriveIdentity;
 use crate::tape::log_pages::LogSource;
 use crate::tape::mam::{self, MamRead};
@@ -246,7 +246,7 @@ pub fn poll(
     if let Some(root) = probe.sysfs_root {
         site = site.with_sysfs_root(root);
     }
-    let open = site.open_contact(conn, None, Phases::NONE);
+    let open = site.open_contact(conn, None);
     // The sweep: the ONE log-page reader. An injected source stands in for
     // the drive entirely, INQUIRY included.
     let swept = open.end_with_the_sweep_as_work(

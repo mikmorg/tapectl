@@ -30,7 +30,7 @@ use crate::config::{Config, LtoBackendConfig, TapectlPaths};
 use crate::error::{Result, TapectlError, EXIT_SUCCESS};
 use crate::staging::lock::{self, DriveLockState};
 use crate::tape::contact::{ContactSite, Medium, Operation, OUTCOME_FAILED, OUTCOME_OK};
-use crate::tape::contact_runner::{Ending, Follow, Phases, Timings};
+use crate::tape::contact_runner::{Ending, Follow, Timings};
 use crate::tape::drive_identity::{self, DriveIdentity};
 use crate::tape::ioctl::{self, CartridgeState, TapeNodeStatus};
 use crate::tape::lbp;
@@ -1855,7 +1855,7 @@ pub fn eject(
     if let Some(root) = probe.sysfs_root {
         site = site.with_sysfs_root(root);
     }
-    let open = site.open_contact(conn, None, Phases::NONE);
+    let open = site.open_contact(conn, None);
     report.contact_id = open.id();
     open.guard()
         .journal_mam(Operation::DriveEject, Hook::DriveEject, &mam_read.capture);
@@ -1876,7 +1876,10 @@ pub fn eject(
             what: &what,
             device,
         },
-        Timings::None,
+        // Its "contact-open" and "health-sweep" phases (issue #650 D5) name
+        // no catalog volume, so they are drained, never left for a later
+        // command to record under its own label (D3).
+        Timings::Drain,
         probe.log_source,
     );
     Ok(report)

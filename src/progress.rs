@@ -1186,6 +1186,31 @@ pub fn drain() -> Vec<PhaseTiming> {
     }
 }
 
+/// Where this thread's ended phases stand now: hand it to [`drain_from`]
+/// to take only the phases that end after this call. `0` with no session.
+pub fn finished_mark() -> usize {
+    match current() {
+        Some(r) => r.lock().finished.len(),
+        None => 0,
+    }
+}
+
+/// The phases ended on this thread's session since `mark` was taken
+/// ([`finished_mark`]), oldest first, leaving every one ended before it for
+/// an enclosing operation to [`drain`]: a contact run inside another
+/// command's work records its own phases and no one else's (issue #650
+/// D5). Empty with no session.
+pub fn drain_from(mark: usize) -> Vec<PhaseTiming> {
+    match current() {
+        Some(r) => {
+            let mut st = r.lock();
+            let at = mark.min(st.finished.len());
+            st.finished.split_off(at)
+        }
+        None => Vec::new(),
+    }
+}
+
 /// This thread's session id, when a session is open.
 pub fn session_id() -> Option<String> {
     current().map(|r| r.session_id.clone())

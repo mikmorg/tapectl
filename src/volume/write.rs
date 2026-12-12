@@ -13,7 +13,7 @@ use crate::policy::coverage;
 use crate::progress;
 use crate::staging;
 use crate::tape::contact::{self, ContactSite, ContactSlot, Medium, Operation};
-use crate::tape::contact_runner::{AtRead, Ending, OpenContact, Phases, Plain, Swept, Timings};
+use crate::tape::contact_runner::{AtRead, Ending, OpenContact, Plain, Swept, Timings};
 use crate::tape::feed_ratio;
 use crate::tape::mam_journal::MamReads;
 use crate::tape::media_detect::MediumDecision;
@@ -387,7 +387,7 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
             device,
             backend,
             volume_id: None,
-            timed: None,
+            timings: Timings::Own("volume init"),
         },
         || crate::tape::media_detect::detect(device, &backend.device_sg),
         |contact, det| {
@@ -1564,7 +1564,7 @@ pub(crate) fn volume_write_contacted<'c>(
             device,
             backend,
             volume_id: Some(volume_id),
-            timed: Some("volume write"),
+            timings: Timings::VolumeOrDrain("volume write"),
         },
         || crate::tape::media_detect::detect(device, &backend.device_sg),
         |contact, det| {
@@ -3402,7 +3402,7 @@ pub(crate) fn volume_resume_contacted<'c>(
             device,
             backend,
             volume_id: Some(volume_id),
-            timed: Some("volume resume"),
+            timings: Timings::VolumeOrDrain("volume resume"),
         },
         || crate::tape::media_detect::detect(device, &backend.device_sg),
         |_, det| {
@@ -3545,7 +3545,7 @@ fn volume_resume_adopt_lost_contacted<'c>(
             device,
             backend,
             volume_id: Some(volume_id),
-            timed: Some("volume resume"),
+            timings: Timings::VolumeOrDrain("volume resume"),
         },
         || crate::tape::media_detect::detect(device, &backend.device_sg),
         |_, det| adopt_lost_in_contact(conn, label, device, block_size, det, volume_id),
@@ -6838,7 +6838,7 @@ pub(crate) fn verify_loaded_with_store(
     tier: Tier,
     site: ContactSite<'_>,
 ) -> Result<(loaded::LoadedVolume, VerifyReport)> {
-    let open = site.open_contact(conn, None, Phases::BOTH);
+    let open = site.open_contact(conn, None);
     let (found, mut peeked) = match loaded::identify(conn, store) {
         Ok(identified) => identified,
         Err(e) => return refuse_verify_contact(conn, open, &site, None, tier, e),
@@ -6914,7 +6914,7 @@ pub fn volume_verify_with_store(
     tier: Tier,
     site: ContactSite<'_>,
 ) -> Result<VerifyReport> {
-    let open = site.open_contact(conn, Some(volume_id), Phases::BOTH);
+    let open = site.open_contact(conn, Some(volume_id));
     let mut r = verify_contacted(conn, store, label, volume_id, block_size, tier, &site);
     close_verify_contact(conn, open, &site, Some((volume_id, label)), tier, &mut r);
     r
@@ -7502,8 +7502,8 @@ pub fn volume_identify_corroborated(
     site.run(
         conn,
         None,
-        Phases::NONE,
-        Timings::None,
+        // Its phases (issue #650 D5) name no catalog volume: drained (D3).
+        Timings::Drain,
         |_| identify_contacted(conn, store, site.medium_serial()),
         &mut IdentifyFollow,
     )
@@ -7945,7 +7945,6 @@ pub fn read_slices(
     site.run(
         conn,
         from_vol_id,
-        Phases::BOTH,
         Timings::VolumeOrDrain("volume read-slices"),
         |_| {
             read_slices_contacted(
@@ -8357,7 +8356,6 @@ pub fn compact_read(
     site.run(
         conn,
         volume_id,
-        Phases::BOTH,
         Timings::VolumeOrDrain(site.operation().as_str()),
         |_| compact_read_contacted(conn, config, label, store, site.medium_serial()),
         &mut Plain,
@@ -23272,6 +23270,70 @@ mod tests {
             r.expect("positive control: the identify reads File 0");
             assert_eq!(contact_count(&conn), 1, "positive control: one contact");
             assert_eq!(once_each(&started), (1, 1), "volume identify: {started:?}");
+        }
+
+        /// Issue #650 D5 (ADR-0012 item 345): `volume init` records its own
+        /// "contact-open" and "health-sweep" against the volume it made, and
+        /// only those: it also runs inside another command's work (`volume
+        /// write --init`, `collection run`, `volume rewrite`), and a phase
+        /// that command ended before the init stays for it to record.
+        #[test]
+        fn an_init_records_its_own_phases_against_its_volume_and_no_one_elses() {
+            use crate::tape::log_pages::tests::FixtureSource;
+            let conn = crate::db::open_memory().unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = lto8_config(tmp.path());
+            config.backends.lto[0].generation = "LTO-6".into();
+            conn.execute(
+                "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status)
+                 VALUES ('MEM-INIT-OWN', 'LTO-6', 2500000000000, 'available')",
+                [],
+            )
+            .unwrap();
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            let mut slot = ContactSlot::empty()
+                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                .with_log_source(&src);
+            let mut store = crate::store::MemStore::new(512 * 1024);
+            let _capture = crate::progress::start_capture();
+            crate::progress::phase("outer", None).done();
+            let made = volume_init_contacted(
+                &conn,
+                &config,
+                "MI-OWN",
+                GENCHK_DEVICE,
+                512 * 1024,
+                false,
+                None,
+                Some("MEM-INIT-OWN"),
+                &mut slot,
+                ContactStore::Injected(&mut store),
+            )
+            .expect("positive control: the init succeeds")
+            .volume_id;
+            let rows: Vec<(String, String)> =
+                crate::db::phase_timings::latest_for_volume(&conn, made)
+                    .unwrap()
+                    .into_iter()
+                    .map(|p| (p.operation, p.phase))
+                    .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("volume init".to_string(), "contact-open".to_string()),
+                    ("volume init".to_string(), "health-sweep".to_string()),
+                ],
+                "the init's own phases, against the volume it made"
+            );
+            let left: Vec<String> = crate::progress::drain()
+                .into_iter()
+                .map(|p| p.phase)
+                .collect();
+            assert_eq!(
+                left,
+                ["outer"],
+                "the enclosing command's phase is left for it"
+            );
         }
 
         /// Issue #461: `volume init` takes the volume's session lock before

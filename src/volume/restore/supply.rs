@@ -118,7 +118,7 @@ use crate::progress;
 use crate::staging::pack::Algorithm;
 use crate::store::{Store, TapeStore};
 use crate::tape::contact::{self, ContactSite, Medium, Operation};
-use crate::tape::contact_runner::{Ending, Follow, OpenContact, Phases, Timings};
+use crate::tape::contact_runner::{Ending, Follow, OpenContact, Timings};
 use crate::tape::mam::MamInfo;
 use crate::tape::mam_journal::MamReads;
 use crate::util::{HashingWriter, TruncatingWriter};
@@ -1909,7 +1909,7 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
         let (guard, serial) =
             arrival.with_site(self.config, self.operation, &self.device, |site| {
                 (
-                    site.open_contact(self.conn, volume_id, Phases::SWEEP_ONLY),
+                    site.open_contact(self.conn, volume_id),
                     site.medium_serial().map(str::to_string),
                 )
             });
@@ -2309,7 +2309,7 @@ mod tests {
         Presence {
             volume_id: Some(volume_id),
             label: label.to_string(),
-            guard: Some(site.open_contact(conn, Some(volume_id), Phases::SWEEP_ONLY)),
+            guard: Some(site.open_contact(conn, Some(volume_id))),
             site: PresenceSite::Given(site),
             notes: notes.iter().map(|n| n.to_string()).collect(),
         }

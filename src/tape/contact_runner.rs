@@ -46,12 +46,15 @@ pub(crate) struct AtRead<'o> {
     /// row exists yet; its body records the one it makes) and `cartridge
     /// erase` (whose body records the one it erases).
     pub(crate) volume_id: Option<i64>,
-    /// `Some(label)`: the read, the open and the journal are the
-    /// "contact-open" phase, the sweep the "health-sweep" phase, and the
-    /// session's phases are recorded under `label` against `volume_id`
-    /// (when it is `Some`). `None`: no phase and no timings (init and erase
-    /// take none, as before).
-    pub(crate) timed: Option<&'static str>,
+    /// What the contact does with its session's phases once it has ended
+    /// (the read, the open and the journal are always its "contact-open"
+    /// phase and the sweep its "health-sweep" phase, issue #650 D5):
+    /// `volume write` and `volume resume` record theirs against their
+    /// volume ([`Timings::VolumeOrDrain`]); `volume init` and `cartridge
+    /// erase` record only their own against the volume they made or erased
+    /// ([`Timings::Own`]), since they also run inside another command's
+    /// work.
+    pub(crate) timings: Timings<'o>,
 }
 
 impl<'c> ContactSlot<'c> {
@@ -63,25 +66,24 @@ impl<'c> ContactSlot<'c> {
     ///
     /// The order, each step exactly once:
     ///
-    /// 1. \[timed\] the "contact-open" phase begins;
+    /// 1. the "contact-open" phase begins;
     /// 2. `read()`: nothing before it is a contact (a refusal above this
     ///    call leaves no row, no journal and no sweep);
     /// 3. the slot's test seams are taken BEFORE the open (issue #339);
     /// 4. the contact opens on that read, and the read is journalled under
     ///    the operation's own hook ([`Operation::own_read_hook`]);
-    /// 5. \[timed\] the phase ends; `body` runs;
+    /// 5. the phase ends; `body` runs;
     /// 6. the contact closes, worded by [`Ending::of`] (the rule
     ///    [`ContactSlot::finish_result`] has), so its st close counters and
     ///    `closed_at` measure the command, not the sweep (issue #650 D1,
     ///    ADR-0012 item 345: every contact closes, then sweeps);
-    /// 7. \[timed\] the "health-sweep" phase around ONE sweep of kind
+    /// 7. the "health-sweep" phase around ONE sweep of kind
     ///    [`Operation::reading`], the trigger the operation, naming this
     ///    contact and its volume as the body left it
     ///    ([`ContactGuard::record_volume`]; issue #650 D4: the row and the
     ///    reading never disagree);
     /// 8. `after_sweep(&r, contact id)`;
-    /// 9. \[timed, with a volume\] the phase timings, drained, against
-    ///    that volume.
+    /// 9. the phase timings, as `at.timings` says, against that volume.
     ///
     /// The entry point has nothing left to close. Nothing here can fail the
     /// command: only `body`'s result is returned, unchanged. A body that
@@ -95,7 +97,8 @@ impl<'c> ContactSlot<'c> {
         body: impl FnOnce(&ContactGuard<'c>, &Detected) -> Result<T>,
         after_sweep: impl FnOnce(&Result<T>, Option<i64>),
     ) -> Result<T> {
-        let phase = at.timed.map(|_| progress::phase("contact-open", None));
+        let mark = progress::finished_mark();
+        let phase = progress::phase("contact-open", None);
         let det = read();
         let injected_identity = self.injected_drive_identity();
         let probe = HealthProbe {
@@ -120,9 +123,7 @@ impl<'c> ContactSlot<'c> {
                 .expect("a slot contact's operation has its own read hook"),
             &det.capture,
         );
-        if let Some(phase) = phase {
-            phase.done();
-        }
+        phase.done();
 
         let r = body(guard, &det);
         let contact_id = guard.id();
@@ -132,7 +133,7 @@ impl<'c> ContactSlot<'c> {
             guard.finish(ending.outcome, ending.detail.as_deref());
         }
 
-        let phase = at.timed.map(|_| progress::phase("health-sweep", None));
+        let phase = progress::phase("health-sweep", None);
         collect_health_best_effort(
             conn,
             at.config,
@@ -144,13 +145,9 @@ impl<'c> ContactSlot<'c> {
             at.operation,
             probe,
         );
-        if let Some(phase) = phase {
-            phase.done();
-        }
+        phase.done();
         after_sweep(&r, contact_id);
-        if let (Some(label), Some(volume_id)) = (at.timed, volume) {
-            phase_timings::record_drained(conn, label, phase_timings::Subject::Volume(volume_id));
-        }
+        at.timings.end(conn, volume, mark);
         r
     }
 }
@@ -183,32 +180,6 @@ impl Ending {
 
 // ── The site family: every read path, eject, poll ─────────────────────────
 
-/// Which of the two phases a site contact takes (issue #386): the
-/// "contact-open" phase around its open, the "health-sweep" phase around
-/// its sweep. Each site keeps exactly the phases it took before the runner.
-#[derive(Clone, Copy)]
-pub(crate) struct Phases {
-    pub(crate) open: bool,
-    pub(crate) sweep: bool,
-}
-
-impl Phases {
-    pub(crate) const BOTH: Phases = Phases {
-        open: true,
-        sweep: true,
-    };
-    pub(crate) const NONE: Phases = Phases {
-        open: false,
-        sweep: false,
-    };
-    /// A cartridge swapped in mid-restore: its open is inside the restore's
-    /// own phases, its sweep is not.
-    pub(crate) const SWEEP_ONLY: Phases = Phases {
-        open: false,
-        sweep: true,
-    };
-}
-
 /// What a site contact does with its session's phases once it has ended
 /// (issue #386). The label is the caller's: a restore records its own as
 /// `restore <kind>`, and the one function behind `volume compact-read`,
@@ -226,6 +197,47 @@ pub(crate) enum Timings<'w> {
     VolumeOrDrain(&'w str),
     /// Always drained: a contact that names no catalog volume.
     Drain,
+    /// Only the phases this contact took, from its open on, recorded under
+    /// the label against the contact's volume, or dropped when it has none;
+    /// every phase an enclosing command ended before it is left for that
+    /// command to record (issue #650 D5). `volume init` and `cartridge
+    /// erase`, which also run inside another command's work (`volume write
+    /// --init`, `collection run`, `volume rewrite`), each record their own
+    /// "contact-open" and "health-sweep" so, and leave the rest where it
+    /// was.
+    Own(&'w str),
+}
+
+impl Timings<'_> {
+    /// Do what this says with the session's ended phases, for a contact
+    /// whose volume is `volume` and which opened at `mark`
+    /// ([`progress::finished_mark`]). Best-effort, like every timing.
+    fn end(self, conn: &Connection, volume: Option<i64>, mark: usize) {
+        match (self, volume) {
+            (Timings::VolumeOrDrain(label), Some(volume_id)) => {
+                phase_timings::record_drained(
+                    conn,
+                    label,
+                    phase_timings::Subject::Volume(volume_id),
+                );
+            }
+            (Timings::VolumeOrDrain(_) | Timings::Drain, _) => {
+                let _ = progress::drain();
+            }
+            (Timings::Own(label), Some(volume_id)) => {
+                phase_timings::record_drained_from(
+                    conn,
+                    label,
+                    phase_timings::Subject::Volume(volume_id),
+                    mark,
+                );
+            }
+            (Timings::Own(_), None) => {
+                let _ = progress::drain_from(mark);
+            }
+            (Timings::None, _) => {}
+        }
+    }
 }
 
 /// A command's part of a site contact besides its body: how the close is
@@ -256,27 +268,24 @@ impl<T> Follow<T> for Plain {}
 /// closed once and swept once.
 pub(crate) struct OpenContact<'c> {
     guard: ContactGuard<'c>,
-    sweep_phase: bool,
+    /// Where the session's ended phases stood at the open, for
+    /// [`Timings::Own`].
+    mark: usize,
 }
 
 impl ContactSite<'_> {
-    /// Open the contact this site describes (in the "contact-open" phase
-    /// when `phases.open`), remembering whether its sweep is a phase too.
+    /// Open the contact this site describes, in the "contact-open" phase
+    /// every contact takes (issue #650 D5).
     pub(crate) fn open_contact<'c>(
         &self,
         conn: &'c Connection,
         volume_id: Option<i64>,
-        phases: Phases,
     ) -> OpenContact<'c> {
-        let phase = phases.open.then(|| progress::phase("contact-open", None));
+        let mark = progress::finished_mark();
+        let phase = progress::phase("contact-open", None);
         let guard = self.open(conn, volume_id);
-        if let Some(phase) = phase {
-            phase.done();
-        }
-        OpenContact {
-            guard,
-            sweep_phase: phases.sweep,
-        }
+        phase.done();
+        OpenContact { guard, mark }
     }
 
     /// The one-contact shape: [`open_contact`](ContactSite::open_contact),
@@ -286,12 +295,11 @@ impl ContactSite<'_> {
         &self,
         conn: &'c Connection,
         volume_id: Option<i64>,
-        phases: Phases,
         timings: Timings<'_>,
         body: impl FnOnce(&ContactGuard<'c>) -> Result<T>,
         follow: &mut dyn Follow<T>,
     ) -> Result<T> {
-        let open = self.open_contact(conn, volume_id, phases);
+        let open = self.open_contact(conn, volume_id);
         let mut r = body(open.guard());
         open.end(conn, self, &mut r, follow, timings);
         r
@@ -319,7 +327,8 @@ impl<'c> OpenContact<'c> {
     /// \[the "health-sweep" phase around\] ONE sweep of kind
     /// [`Operation::reading`] of the site's operation, the trigger that
     /// operation, naming what `follow.names` says and this contact;
-    /// `follow.after_sweep`; the timings. A site contact closes BEFORE its
+    /// `follow.after_sweep`; the timings. Every contact takes its
+    /// "contact-open" and "health-sweep" phases (issue #650 D5). A site contact closes BEFORE its
     /// sweep (the read paths' order since issue #320), as a slot's does
     /// since issue #650 D1.
     ///
@@ -370,9 +379,7 @@ impl<'c> OpenContact<'c> {
         self.guard.finish(ending.outcome, ending.detail.as_deref());
         follow.after_close(contact_id, r);
         let (reading_volume, session_id) = follow.names(r, volume);
-        let phase = self
-            .sweep_phase
-            .then(|| progress::phase("health-sweep", None));
+        let phase = progress::phase("health-sweep", None);
         let swept = collect_health_best_effort(
             conn,
             site.config(),
@@ -387,23 +394,9 @@ impl<'c> OpenContact<'c> {
                 identity: site.injected_drive_identity(),
             },
         );
-        if let Some(phase) = phase {
-            phase.done();
-        }
+        phase.done();
         follow.after_sweep(contact_id, swept, r);
-        match (timings, volume) {
-            (Timings::VolumeOrDrain(label), Some(volume_id)) => {
-                phase_timings::record_drained(
-                    conn,
-                    label,
-                    phase_timings::Subject::Volume(volume_id),
-                );
-            }
-            (Timings::VolumeOrDrain(_) | Timings::Drain, _) => {
-                let _ = progress::drain();
-            }
-            (Timings::None, _) => {}
-        }
+        timings.end(conn, volume, self.mark);
     }
 }
 
@@ -422,7 +415,10 @@ impl<'c> OpenContact<'c> {
     /// site's injected identity or the drive's own, every row written under
     /// `policy` and a failure returned, not warned ([`StrictSweep`]); then
     /// `judge`, which words the close from what was recorded; then the
-    /// close. There is no second sweep, and no phases or timings.
+    /// close. There is no second sweep. The sweep is the contact's
+    /// "health-sweep" phase, as every contact's is (issue #650 D5), and a
+    /// poll names no volume, so its phases are drained at its end, inert
+    /// or not ([`Timings::Drain`]).
     ///
     /// The inert refusal is the runner's one documented exception (issue
     /// #650 D9, ADR-0012 item 345; the module doc): every other inert
@@ -444,9 +440,11 @@ impl<'c> OpenContact<'c> {
     ) -> std::result::Result<R, Inert> {
         let Some(contact_id) = self.guard.id() else {
             self.guard.finish(contact::OUTCOME_FAILED, None);
+            Timings::Drain.end(conn, None, self.mark);
             return Err(Inert);
         };
         before(&self.guard);
+        let phase = progress::phase("health-sweep", None);
         let strict = sweep::strict_sweep(
             conn,
             policy,
@@ -456,8 +454,10 @@ impl<'c> OpenContact<'c> {
             log_source,
             site.injected_drive_identity().cloned(),
         );
+        phase.done();
         let (ending, judged) = judge(strict, conn);
         self.guard.finish(ending.outcome, ending.detail.as_deref());
+        Timings::Drain.end(conn, None, self.mark);
         Ok(judged)
     }
 }
@@ -1259,7 +1259,7 @@ mod tests {
             device: RUN_DEVICE,
             backend: &config.backends.lto[0],
             volume_id,
-            timed: None,
+            timings: super::Timings::None,
         }
     }
 
@@ -1483,7 +1483,6 @@ mod tests {
             .run(
                 &conn,
                 None,
-                super::Phases::NONE,
                 super::Timings::None,
                 |guard| {
                     let cid = guard.id().unwrap();
@@ -1564,7 +1563,7 @@ mod tests {
         let r = slot.run(
             &conn,
             AtRead {
-                timed: Some("volume write"),
+                timings: super::Timings::VolumeOrDrain("volume write"),
                 ..at(&config, Operation::VolumeWrite, Some(vid))
             },
             || chip(1),
@@ -1612,7 +1611,7 @@ mod tests {
         );
     }
 
-    use super::{Follow, Phases, Plain, Timings};
+    use super::{Follow, Plain, Timings};
 
     /// A read-path site on [`runner_config`], its sweep answered by `src`.
     fn read_site<'a>(
@@ -1639,7 +1638,6 @@ mod tests {
             let r = site.run(
                 &conn,
                 Some(vid),
-                Phases::NONE,
                 Timings::None,
                 |guard| {
                     if ok {
@@ -1732,15 +1730,8 @@ mod tests {
         let src = std::cell::RefCell::new(ObservingSource::new(&conn));
         let site = read_site(&config, Operation::RestoreRawVolume, &src);
         let mut follow = Watching::new(&conn);
-        site.run(
-            &conn,
-            None,
-            Phases::NONE,
-            Timings::None,
-            |_| Ok(()),
-            &mut follow,
-        )
-        .unwrap();
+        site.run(&conn, None, Timings::None, |_| Ok(()), &mut follow)
+            .unwrap();
         let cid: i64 = conn
             .query_row("SELECT id FROM cartridge_contacts", [], |r| r.get(0))
             .unwrap();
@@ -1823,14 +1814,7 @@ mod tests {
         let named = volume(&conn, "RUN-NAMED");
         let src = std::cell::RefCell::new(FixtureSource::default());
         read_site(&config, Operation::RestoreUnit, &src)
-            .run(
-                &conn,
-                Some(named),
-                Phases::NONE,
-                Timings::None,
-                |_| Ok(()),
-                &mut Plain,
-            )
+            .run(&conn, Some(named), Timings::None, |_| Ok(()), &mut Plain)
             .unwrap();
         assert_eq!(
             (contact_volume(&conn), health(&conn)),
@@ -1842,7 +1826,7 @@ mod tests {
         let learned = volume(&conn, "RUN-LEARNED");
         let src = std::cell::RefCell::new(FixtureSource::default());
         let site = read_site(&config, Operation::RestoreVolume, &src);
-        let open = site.open_contact(&conn, None, Phases::NONE);
+        let open = site.open_contact(&conn, None);
         open.record_volume(learned);
         open.end(&conn, &site, &mut Ok(()), &mut Plain, Timings::None);
         assert_eq!(
@@ -1870,7 +1854,6 @@ mod tests {
             .run(
                 &conn,
                 Some(verified),
-                Phases::NONE,
                 Timings::None,
                 |_| Ok(()),
                 &mut Session(session),
@@ -1879,47 +1862,40 @@ mod tests {
         assert_eq!(health(&conn), (Some(verified), Some(session)));
     }
 
-    /// R8. A site contact takes exactly the phases its shape names, and its
-    /// timings go where they say: recorded under the caller's label against
-    /// the contact's volume, drained, or left alone for an enclosing
-    /// command. (Issue #650 D3 took out the shape that left a volume-less
-    /// contact's phases on the thread, read-slices' and compact-read's.)
+    /// R8. Every site contact takes its "contact-open" and "health-sweep"
+    /// phases (issue #650 D5: no shape leaves either out), and its timings
+    /// go where they say: recorded under the caller's label against the
+    /// contact's volume, drained, left alone for an enclosing command, or
+    /// (`Own`) only the contact's own recorded or dropped, the phase an
+    /// enclosing command ended before it left where it was. (Issue #650 D3
+    /// took out the shape that left a volume-less contact's phases on the
+    /// thread, read-slices' and compact-read's.)
     #[test]
-    fn the_shape_decides_the_phases_and_the_timings() {
+    fn every_site_contact_takes_both_phases_and_its_timings_decide_where_they_go() {
         let config = runner_config();
         let open_and_sweep = ["contact-open", "health-sweep"];
-        /// (phases, timings, has a volume, rows recorded, phases left after).
-        type Case<'w> = (Phases, Timings<'w>, bool, &'w [&'w str], &'w [&'w str]);
+        let all = ["outer", "contact-open", "health-sweep"];
+        /// (timings, has a volume, rows recorded, phases left after).
+        type Case<'w> = (Timings<'w>, bool, &'w [&'w str], &'w [&'w str]);
         let cases: [Case<'_>; 6] = [
-            (
-                Phases::BOTH,
-                Timings::VolumeOrDrain("L"),
-                true,
-                &open_and_sweep,
-                &[],
-            ),
-            (Phases::BOTH, Timings::VolumeOrDrain("L"), false, &[], &[]),
-            (Phases::BOTH, Timings::Drain, true, &[], &[]),
-            (Phases::BOTH, Timings::None, true, &[], &open_and_sweep),
-            (
-                Phases::SWEEP_ONLY,
-                Timings::VolumeOrDrain("L"),
-                true,
-                &["health-sweep"],
-                &[],
-            ),
-            (Phases::NONE, Timings::VolumeOrDrain("L"), true, &[], &[]),
+            (Timings::VolumeOrDrain("L"), true, &all, &[]),
+            (Timings::VolumeOrDrain("L"), false, &[], &[]),
+            (Timings::Drain, true, &[], &[]),
+            (Timings::None, true, &[], &all),
+            (Timings::Own("L"), true, &open_and_sweep, &["outer"]),
+            (Timings::Own("L"), false, &[], &["outer"]),
         ];
-        for (i, (phases, timings, has_volume, recorded, left)) in cases.into_iter().enumerate() {
+        for (i, (timings, has_volume, recorded, left)) in cases.into_iter().enumerate() {
             let conn = crate::db::open_memory().unwrap();
             let _capture = crate::progress::start_capture();
             let vid = volume(&conn, "RUN-PHASES");
+            // A phase an enclosing command ended before this contact.
+            crate::progress::phase("outer", None).done();
             let src = std::cell::RefCell::new(FixtureSource::default());
             read_site(&config, Operation::VolumeReadSlices, &src)
                 .run(
                     &conn,
                     has_volume.then_some(vid),
-                    phases,
                     timings,
                     |_| Ok(()),
                     &mut Plain,
@@ -1960,14 +1936,7 @@ mod tests {
             let src = std::cell::RefCell::new(ObservingSource::new(&conn));
             let mut follow = Watching::new(&conn);
             read_site(&config, Operation::VolumeVerify, &src)
-                .run(
-                    &conn,
-                    None,
-                    Phases::NONE,
-                    Timings::None,
-                    |_| Ok(()),
-                    &mut follow,
-                )
+                .run(&conn, None, Timings::None, |_| Ok(()), &mut follow)
                 .unwrap();
             assert_eq!(follow.after_sweep.map(|(s, _)| s), Some(swept));
             assert_eq!(count(&conn, "SELECT COUNT(*) FROM health_logs"), readings);
@@ -2010,14 +1979,7 @@ mod tests {
                 slot.finish_result(r).unwrap();
             } else {
                 read_site(&config, op, &src)
-                    .run(
-                        &conn,
-                        None,
-                        Phases::NONE,
-                        Timings::None,
-                        |_| Ok(()),
-                        &mut Plain,
-                    )
+                    .run(&conn, None, Timings::None, |_| Ok(()), &mut Plain)
                     .unwrap();
             }
             let triggers: Vec<String> = {
@@ -2068,7 +2030,7 @@ mod tests {
             let site =
                 ContactSite::new(&config, Operation::DrivePoll, RUN_DEVICE, Medium::NoBackend)
                     .with_drive_identity(&identity);
-            let open = site.open_contact(&conn, None, Phases::NONE);
+            let open = site.open_contact(&conn, None);
             let (before, judged) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
             let r = open.end_with_the_sweep_as_work(
                 &conn,

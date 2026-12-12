@@ -843,8 +843,8 @@ pub fn rebuild_from_store(
     site.run(
         conn,
         None,
-        crate::tape::contact_runner::Phases::NONE,
-        crate::tape::contact_runner::Timings::None,
+        // Its phases (issue #650 D5) name no catalog volume: drained (D3).
+        crate::tape::contact_runner::Timings::Drain,
         |guard| {
             let r = rebuild_contacted(
                 conn,

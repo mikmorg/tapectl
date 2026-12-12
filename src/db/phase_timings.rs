@@ -115,6 +115,17 @@ pub fn record_drained(conn: &Connection, operation: &str, subject: Subject) {
     }
 }
 
+/// [`record_drained`] for only the phases ended since `mark`
+/// ([`crate::progress::drain_from`]): a contact run inside another
+/// command's work records its own and leaves that command's (issue #650
+/// D5).
+pub fn record_drained_from(conn: &Connection, operation: &str, subject: Subject, mark: usize) {
+    let phases = crate::progress::drain_from(mark);
+    if let Err(e) = record(conn, operation, subject, &phases) {
+        tracing::warn!(error = %e, operation, "could not record the phase timings");
+    }
+}
+
 /// The phases of the most recent session recorded against `volume_id`, in
 /// order. Empty when none was recorded.
 pub fn latest_for_volume(conn: &Connection, volume_id: i64) -> Result<Vec<PhaseRow>> {
