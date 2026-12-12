@@ -2081,6 +2081,45 @@ mod tests {
         assert_eq!(contact(&conn).2, Some(c));
     }
 
+    /// Issue #650 D4 (ADR-0012 item 345): the volume an erase records on
+    /// its contact (item 341's RX-5 stamp) is the volume its health reading
+    /// names too.
+    #[test]
+    fn an_erase_names_its_volume_on_its_contact_and_its_reading() {
+        use crate::tape::log_pages::tests::FixtureSource;
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge(&conn, "L6-0001", SERIAL, "pending_erase");
+        let v = add_volume(&conn, "L6-0001", UUID, "retired");
+        mount(&conn, c, v);
+        let fake = sealed_tape("L6-0001");
+        let _drive = InjectedDrive::install(&fake);
+        let src = std::cell::RefCell::new(FixtureSource::default());
+        let mut slot = ContactSlot::empty()
+            .with_drive_identity(DriveIdentity {
+                serial: Some("HUJ808A5L4".into()),
+                ..DriveIdentity::default()
+            })
+            .with_log_source(&src);
+        let mut chip = || detected(Some(SERIAL));
+        let r = erase_with(
+            &conn,
+            &config(),
+            DEVICE,
+            opts(EraseMode::Short, Some("L6-0001"), false),
+            &mut slot,
+            &mut chip,
+        );
+        slot.finish_result(r).expect("a retired volume may be erased");
+        let contact: Option<i64> = conn
+            .query_row("SELECT volume_id FROM cartridge_contacts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(contact, Some(v), "positive control: the contact names it");
+        let reading: Option<i64> = conn
+            .query_row("SELECT volume_id FROM health_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reading, Some(v), "the reading names the volume erased");
+    }
+
     /// ADR-0012 item 331: the record step writes each status only over the
     /// status the cross-check read before the erase. A row another command
     /// changed in the meantime is not a reversal of the erase, which cannot
