@@ -29,11 +29,11 @@ use crate::cli::volume::StagingRelease;
 use crate::config::{Config, LtoBackendConfig, TapectlPaths};
 use crate::error::Result;
 use crate::store::{MemStore, Store};
-use crate::tape::contact::{ContactSite, ContactSlot, Medium, Operation};
+use crate::tape::contact::{ContactSite, Medium, Operation};
 use crate::volume::format::ParsedIndexEntry;
 use crate::volume::restore::repair_tests::tests::{Reply, TestBay};
 use crate::volume::restore::{RestoreOptions, RestoreReport, RestoreTarget};
-use crate::volume::write::{self, ContactStore, RecordedRange};
+use crate::volume::write::{self, RecordedRange};
 
 /// The tape's block size: small, so a fixture's slices are a few blocks.
 const BS: usize = 4096;
@@ -295,24 +295,22 @@ impl Home {
     fn try_write(&mut self, label: &str, warn: Warn) -> Result<StagingRelease> {
         let medium = self.tapes.remove(label).expect("the volume was made");
         let mut drive = Drive::new(&self.conn, label, medium, warn);
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_write_contacted(
+        let r = write::volume_write(
             &self.conn,
             &self.paths,
             &self.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            false,
-            false,
-            false,
-            true,
-            &mut slot,
-            ContactStore::Injected(&mut drive),
-            None,
+            write::WriteRequest::new(
+                label,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false,
+                    assume_yes: true,
+                },
+            ),
+            write::WriteDrive::over(DEVICE, BS, &mut drive),
         );
-        let r = slot.finish_result(r);
         self.tapes.insert(label.to_string(), drive.medium);
         r?;
         Ok(crate::cli::volume::release_staging_after_write(

@@ -11,7 +11,7 @@
 //! NOT reimplement the session").
 //!
 //! Every copy is a real tape write in production
-//! (`volume::write::volume_write_scoped` opens a real `TapeStore` device).
+//! (`volume::write::volume_write` opens a real `TapeStore` device).
 //! The two calls that touch the drive go through [`RunDrive`], so a test
 //! makes them on a medium in memory and drives the whole run (`collection
 //! run`'s tests in `cli::collection`); the mhvtl suites drive a device.
@@ -165,19 +165,22 @@ impl RunDrive for DeviceRunDrive<'_> {
         // own cartridge (or this run's `--init` just did it), so a contact
         // check refusal means the wrong cartridge is loaded, and must refuse
         // (issue #27).
-        crate::volume::write::volume_write_scoped(
+        crate::volume::write::volume_write(
             self.conn,
             self.paths,
             self.config,
-            label,
-            self.device,
-            self.block_size,
-            false,
-            false,
-            self.prewrite_hash,
-            full_confirm,
-            self.assume_yes,
-            scope,
+            crate::volume::write::WriteRequest {
+                label,
+                flags: crate::volume::write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: self.prewrite_hash,
+                    full_confirm,
+                    assume_yes: self.assume_yes,
+                },
+                scope,
+            },
+            crate::volume::write::WriteDrive::device(self.device, self.block_size),
         )
     }
 }

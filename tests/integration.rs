@@ -170,8 +170,8 @@ impl StagedHome {
     fn write(&self) -> tapectl::store::MemStore {
         use tapectl::cli::cartridge::CartridgeCommands;
         use tapectl::volume::write::{
-            volume_init, volume_write_over_store_for_tests, CartridgeNaming, InitRequest,
-            WriteDrive,
+            volume_init, volume_write, CartridgeNaming, InitRequest, WriteDrive, WriteFlags,
+            WriteRequest,
         };
 
         tapectl::cli::cartridge::run(
@@ -204,14 +204,21 @@ impl StagedHome {
             WriteDrive::over(MEM_DEVICE, MEM_BLOCK, &mut tape),
         )
         .unwrap();
-        volume_write_over_store_for_tests(
+        volume_write(
             &self.conn,
             &self.paths,
             &self.config,
-            "MEM001",
-            MEM_DEVICE,
-            MEM_BLOCK,
-            &mut tape,
+            WriteRequest::new(
+                "MEM001",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false,
+                    assume_yes: true,
+                },
+            ),
+            WriteDrive::over(MEM_DEVICE, MEM_BLOCK, &mut tape),
         )
         .unwrap();
         tape
@@ -1827,14 +1834,17 @@ fn test_volume_write_refuses_over_capacity() {
         &conn,
         &paths,
         &config,
-        "L6-CAP",
-        "/dev/null",
-        512 * 1024,
-        false,
-        false,
-        false,
-        false, // --full-confirm
-        true,
+        tapectl::volume::write::WriteRequest::new(
+            "L6-CAP",
+            tapectl::volume::write::WriteFlags {
+                force: false,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: false, // --full-confirm
+                assume_yes: true,
+            },
+        ),
+        tapectl::volume::write::WriteDrive::device("/dev/null", 512 * 1024),
     )
     .unwrap_err();
     let msg = format!("{err}");
@@ -1943,14 +1953,17 @@ fn test_volume_write_refuses_above_the_fill_ceiling_and_the_override_lifts_it() 
             &conn,
             &paths,
             config,
-            "L6-CEIL",
-            "/dev/null",
-            512 * 1024,
-            false,
-            false,
-            false,
-            false,
-            true,
+            tapectl::volume::write::WriteRequest::new(
+                "L6-CEIL",
+                tapectl::volume::write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false,
+                    assume_yes: true,
+                },
+            ),
+            tapectl::volume::write::WriteDrive::device("/dev/null", 512 * 1024),
         )
         .unwrap_err()
         .to_string()
@@ -2044,14 +2057,17 @@ fn test_volume_write_refuses_when_an_unresolved_write_session_already_exists() {
         &conn,
         &paths,
         &config,
-        "L6-BUSY",
-        "/dev/null",
-        512 * 1024,
-        false,
-        false,
-        false,
-        false, // --full-confirm
-        true,
+        tapectl::volume::write::WriteRequest::new(
+            "L6-BUSY",
+            tapectl::volume::write::WriteFlags {
+                force: false,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: false, // --full-confirm
+                assume_yes: true,
+            },
+        ),
+        tapectl::volume::write::WriteDrive::device("/dev/null", 512 * 1024),
     )
     .unwrap_err();
     let msg = format!("{err}");
@@ -2157,14 +2173,17 @@ fn test_volume_write_refuses_when_a_tenant_has_no_active_key() {
         &conn,
         &paths,
         &config,
-        "L6-NOKEY",
-        "/dev/null",
-        512 * 1024,
-        false,
-        false,
-        false,
-        false, // --full-confirm
-        true,
+        tapectl::volume::write::WriteRequest::new(
+            "L6-NOKEY",
+            tapectl::volume::write::WriteFlags {
+                force: false,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: false, // --full-confirm
+                assume_yes: true,
+            },
+        ),
+        tapectl::volume::write::WriteDrive::device("/dev/null", 512 * 1024),
     )
     .unwrap_err();
     let msg = format!("{err}");

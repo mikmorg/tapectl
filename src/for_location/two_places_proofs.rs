@@ -23,8 +23,7 @@ use crate::cli::location::LocationCommands;
 use crate::cli::volume::{StagingKeep, StagingRelease};
 use crate::config::LtoBackendConfig;
 use crate::store::MemStore;
-use crate::tape::contact::ContactSlot;
-use crate::volume::write::{self, ContactStore, StagedScope, WriteScope};
+use crate::volume::write::{self, StagedScope, WriteScope};
 
 const BS: usize = 4096;
 const DEVICE: &str = "/nonexistent/tapectl-two-places-nst";
@@ -201,24 +200,23 @@ impl Home {
             armed.syncs = medium.syncs;
             medium = armed;
         }
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_write_contacted(
+        let r = write::volume_write(
             &self.conn,
             &self.paths,
             &self.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            false,
-            false,
-            false,
-            true,
-            &mut slot,
-            ContactStore::Injected(&mut medium),
-            scope,
+            write::WriteRequest::new(
+                label,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false,
+                    assume_yes: true,
+                },
+            )
+            .scoped(scope),
+            write::WriteDrive::over(DEVICE, BS, &mut medium),
         );
-        let r = slot.finish_result(r);
         self.tapes.insert(label.to_string(), medium);
         r.unwrap_or_else(|e| panic!("volume write {label}: {e}"));
         self.release(label, keep)

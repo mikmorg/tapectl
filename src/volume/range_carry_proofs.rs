@@ -218,24 +218,24 @@ impl RewriteSteps for MemSteps<'_> {
         let mut tapes = self.tapes.borrow_mut();
         let medium = tapes.remove(label).expect("the destination was made");
         let mut drive = Drive::new(&self.h.conn, label, medium, self.dest_warn.get());
-        let mut slot = ContactSlot::empty();
-        let r = write::volume_write_contacted(
+        let r = write::volume_write(
             &self.h.conn,
             &self.h.paths,
             &self.h.config,
-            label,
-            DEVICE,
-            BS,
-            false,
-            false,
-            false,
-            true,
-            true,
-            &mut slot,
-            ContactStore::Injected(&mut drive),
-            only_stage_sets,
+            write::WriteRequest::new(
+                label,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: true,
+                    assume_yes: true,
+                },
+            )
+            // The bare `Option` (`None` is `StagedScope::Every`), not production's `rewrite_write_scope`.
+            .scoped(only_stage_sets),
+            write::WriteDrive::over(DEVICE, BS, &mut drive),
         );
-        let r = slot.finish_result(r);
         tapes.insert(label.to_string(), drive.medium);
         r
     }
@@ -262,24 +262,22 @@ fn write_full(h: &mut Home, label: &str, warn: Warn) {
 fn try_write_full(h: &mut Home, label: &str, warn: Warn) -> Result<()> {
     let medium = h.tapes.remove(label).expect("the volume was made");
     let mut drive = Drive::new(&h.conn, label, medium, warn);
-    let mut slot = ContactSlot::empty();
-    let r = write::volume_write_contacted(
+    let r = write::volume_write(
         &h.conn,
         &h.paths,
         &h.config,
-        label,
-        DEVICE,
-        BS,
-        false,
-        false,
-        false,
-        true,
-        true,
-        &mut slot,
-        ContactStore::Injected(&mut drive),
-        None,
+        write::WriteRequest::new(
+            label,
+            write::WriteFlags {
+                force: false,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: true,
+                assume_yes: true,
+            },
+        ),
+        write::WriteDrive::over(DEVICE, BS, &mut drive),
     );
-    let r = slot.finish_result(r);
     h.tapes.insert(label.to_string(), drive.medium);
     r
 }

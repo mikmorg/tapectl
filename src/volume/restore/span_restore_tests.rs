@@ -27,10 +27,9 @@ use super::{
 };
 use crate::error::Result;
 use crate::store::{MemStore, Store, TapeStore};
-use crate::tape::contact::ContactSlot;
 use crate::tape::fake::{FakeTape, Op};
 use crate::volume::filetable::{self, Kind, Row};
-use crate::volume::write::{self, ContactStore};
+use crate::volume::write;
 
 /// The slice size of every unit here: a member longer than it is a run.
 const SLICE: u64 = 64 * 1024;
@@ -111,24 +110,22 @@ fn write_warned(h: &mut Home, label: &str, warn: Warn) {
         label: label.to_string(),
         warn,
     };
-    let mut slot = ContactSlot::empty();
-    let r = write::volume_write_contacted(
+    let r = write::volume_write(
         &h.conn,
         &h.paths,
         &h.config,
-        label,
-        DEVICE,
-        BS,
-        false,
-        false,
-        false,
-        false,
-        true,
-        &mut slot,
-        ContactStore::Injected(&mut drive),
-        None,
+        write::WriteRequest::new(
+            label,
+            write::WriteFlags {
+                force: false,
+                allow_missing_escrow: false,
+                prewrite_hash: false,
+                full_confirm: false,
+                assume_yes: true,
+            },
+        ),
+        write::WriteDrive::over(DEVICE, BS, &mut drive),
     );
-    let r = slot.finish_result(r);
     h.tapes.insert(label.to_string(), drive.medium);
     r.unwrap_or_else(|e| panic!("volume write {label}: {e}"));
     crate::cli::volume::release_staging_after_write(&h.conn, &h.config, label, false);

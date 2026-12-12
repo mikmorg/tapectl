@@ -2062,25 +2062,28 @@ impl WriteSteps for DriveWriteSteps<'_> {
     }
 
     fn write(&self, label: &str, force: bool) -> Result<()> {
-        write::volume_write_scoped(
+        write::volume_write(
             self.conn,
             self.paths,
             self.config,
-            label,
-            self.device,
-            DEFAULT_BLOCK_SIZE,
-            force,
-            self.allow_missing_escrow,
-            self.prewrite_hash,
-            self.full_confirm,
-            self.assume_yes,
-            write::WriteScope {
-                staged: self.scope.clone(),
-                moved_to: self.moved_to.clone(),
-                for_location: self.for_location.clone(),
-                keep_staging: self.keep == StagingKeep::All,
-                keep_staging_for_locations: self.keep == StagingKeep::UntilEveryLocation,
+            write::WriteRequest {
+                label,
+                flags: write::WriteFlags {
+                    force,
+                    allow_missing_escrow: self.allow_missing_escrow,
+                    prewrite_hash: self.prewrite_hash,
+                    full_confirm: self.full_confirm,
+                    assume_yes: self.assume_yes,
+                },
+                scope: write::WriteScope {
+                    staged: self.scope.clone(),
+                    moved_to: self.moved_to.clone(),
+                    for_location: self.for_location.clone(),
+                    keep_staging: self.keep == StagingKeep::All,
+                    keep_staging_for_locations: self.keep == StagingKeep::UntilEveryLocation,
+                },
             },
+            write::WriteDrive::device(self.device, DEFAULT_BLOCK_SIZE),
         )
     }
 }
@@ -3592,12 +3595,14 @@ pub fn run(
                 paths,
                 config,
                 destination,
-                &device,
-                DEFAULT_BLOCK_SIZE,
-                *allow_missing_escrow,
-                *prewrite_hash,
-                *full_confirm,
-                yes,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: *allow_missing_escrow,
+                    prewrite_hash: *prewrite_hash,
+                    full_confirm: *full_confirm,
+                    assume_yes: yes,
+                },
+                write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
             )?;
             if json_output {
                 crate::render::print_json(
@@ -3722,12 +3727,14 @@ pub fn run(
                 // Issue #391: `--fill-ceiling` for step 2's write only.
                 &config.with_fill_ceiling(*fill_ceiling),
                 dest_label,
-                &device,
-                DEFAULT_BLOCK_SIZE,
-                *allow_missing_escrow,
-                *prewrite_hash,
-                *full_confirm,
-                yes,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: *allow_missing_escrow,
+                    prewrite_hash: *prewrite_hash,
+                    full_confirm: *full_confirm,
+                    assume_yes: yes,
+                },
+                write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
             )?;
             println!("  Write completed");
 
@@ -6742,7 +6749,7 @@ mod tests {
             );
             let drive = SRC.find("impl WriteSteps for DriveWriteSteps").unwrap();
             assert!(
-                SRC[drive..drive + 1500].contains("write::volume_write_scoped(")
+                SRC[drive..drive + 1500].contains("write::volume_write(")
                     && SRC[drive..drive + 1500].contains("write::volume_init("),
                 "DriveWriteSteps is the real init and the real write"
             );
@@ -6794,7 +6801,7 @@ mod tests {
                 .next()
                 .unwrap();
             assert!(
-                write_rs.contains("pub fn volume_write("),
+                write_rs.contains("pub fn volume_write<'c>("),
                 "positive control: the split kept volume::write's production code"
             );
             assert!(

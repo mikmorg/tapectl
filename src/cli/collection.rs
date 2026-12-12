@@ -2873,8 +2873,7 @@ mod run_tests {
     use crate::collection::batch::{RunConfirm, RunDrive};
     use crate::config::{CollectionConfig, LtoBackendConfig};
     use crate::store::MemStore;
-    use crate::tape::contact::ContactSlot;
-    use crate::volume::write::{self, ContactStore, Initialized, WriteScope};
+    use crate::volume::write::{self, Initialized, WriteScope};
     use std::cell::RefCell;
 
     /// The tape's block size: small, so a slice is a few blocks.
@@ -3029,24 +3028,23 @@ mod run_tests {
                 return Err(TapectlError::Other("the drive refused the write".into()));
             }
             let mut medium = self.medium.borrow_mut();
-            let mut slot = ContactSlot::empty();
-            let r = write::volume_write_contacted(
+            write::volume_write(
                 &self.home.conn,
                 &self.home.paths,
                 &self.home.config,
-                label,
-                DEVICE,
-                BS,
-                false,
-                false,
-                false,
-                full_confirm,
-                true,
-                &mut slot,
-                ContactStore::Injected(&mut *medium),
-                scope,
-            );
-            slot.finish_result(r)
+                write::WriteRequest::new(
+                    label,
+                    write::WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm,
+                        assume_yes: true,
+                    },
+                )
+                .scoped(scope),
+                write::WriteDrive::over(DEVICE, BS, &mut *medium),
+            )
         }
     }
 

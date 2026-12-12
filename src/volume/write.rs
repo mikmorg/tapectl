@@ -1123,6 +1123,13 @@ fn blocking_validation_errors(
         .partition(|e| !matches!(e, LayoutError::StageSetLacksEscrow { .. }))
 }
 
+/// `volume write <label>`: the staged sets `req.scope` names onto the
+/// volume, in one contact, returning `Ok` only once the volume is sealed and
+/// confirmed. It never releases staging and never moves the tape: those are
+/// the caller's, after this returns.
+///
+/// The flags (`req.flags`, all five read):
+///
 /// `assume_yes` answers the quiet-host pre-flight's question
 /// ([`crate::host_check::preflight`]) — the global `--yes` — and nothing
 /// else: no Tier-3 refusal and no contact check consults it.
@@ -1138,81 +1145,51 @@ fn blocking_validation_errors(
 /// 2026-10-06 item 1 (issue #387) — the confirm then reads File 3 and the
 /// seal ([`Tier::write_confirm`]), a passing one still seals, and the
 /// volume's full readback is left to `volume verify`.
-#[allow(clippy::too_many_arguments)] // conn/paths/config + label/device/block_size + force + allow_missing_escrow + prewrite_hash + full_confirm + assume_yes
-pub fn volume_write(
-    conn: &Connection,
+///
+/// The scope (`req.scope`, a [`WriteScope`]; [`WriteRequest::new`] gives
+/// [`StagedScope::Every`] and [`WriteRequest::scoped`] another):
+/// [`StagedScope::Every`] for every ordinary write, the selection being
+/// every `staged` set in the catalog ([`find_staged_data`]). `volume
+/// rewrite` passes the stage sets it staged and holds
+/// ([`StagedScope::Rewrite`]; issue #483, ADR-0012 2026-10-19 item 106): its
+/// new volume carries those slices and nothing else that happens to be
+/// staged (its `--with-staged` is [`StagedScope::RewriteWithStaged`]).
+/// `volume write --for-location X` passes [`StagedScope::ForLocation`]
+/// (#493, ADR-0012 item 151): the staged sets that still have need at X. The
+/// selection is narrowed everywhere the write looks at staging — the batch
+/// it plans, the whole-on-disk check, the keys and the pre-flight — so a
+/// staged set outside the scope can neither be written by it nor refuse it.
+///
+/// The scope also carries the location the tape is moved to once it is
+/// sealed and confirmed (`--for-location X`, `--move-to Y`): the
+/// copy-distinctness warning judges that place (#493, ADR-0012 2026-10-07
+/// item 26). A [`StagedScope`] or an `Option` converts to a scope that moves
+/// nothing, judged where the volume is.
+pub fn volume_write<'c>(
+    conn: &'c Connection,
     paths: &TapectlPaths,
     config: &Config,
-    label: &str,
-    device: &str,
-    block_size: usize,
-    force: bool,
-    allow_missing_escrow: bool,
-    prewrite_hash: bool,
-    full_confirm: bool,
-    assume_yes: bool,
-) -> Result<()> {
-    volume_write_scoped(
-        conn,
-        paths,
-        config,
-        label,
-        device,
-        block_size,
-        force,
-        allow_missing_escrow,
-        prewrite_hash,
-        full_confirm,
-        assume_yes,
-        None,
-    )
-}
-
-/// [`volume_write`], optionally writing only some of the staged sets.
-///
-/// `only_stage_sets` is a [`StagedScope`]: [`StagedScope::Every`] (`None`)
-/// for every ordinary write, the selection being every `staged` set in the
-/// catalog ([`find_staged_data`]). `volume rewrite` passes the stage sets it
-/// staged and holds (`Some`, [`StagedScope::Rewrite`]; issue #483, ADR-0012
-/// 2026-10-19 item 106): its new volume carries those slices and nothing else
-/// that happens to be staged (its `--with-staged` is `None`). `volume write
-/// --for-location X` passes [`StagedScope::ForLocation`] (#493, ADR-0012 item
-/// 151): the staged sets that still have need at X. The selection is narrowed
-/// everywhere the write looks at staging — the batch it plans, the
-/// whole-on-disk check, the keys and the pre-flight — so a staged set outside
-/// the scope can neither be written by it nor refuse it.
-///
-/// It is given as a [`WriteScope`], which also carries the location the tape
-/// is moved to once it is sealed and confirmed (`--for-location X`,
-/// `--move-to Y`): the copy-distinctness warning judges that place (#493,
-/// ADR-0012 2026-10-07 item 26). A [`StagedScope`] or an `Option` converts
-/// to a scope that moves nothing, judged where the volume is.
-#[allow(clippy::too_many_arguments)]
-pub fn volume_write_scoped(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    label: &str,
-    device: &str,
-    block_size: usize,
-    force: bool,
-    allow_missing_escrow: bool,
-    prewrite_hash: bool,
-    full_confirm: bool,
-    assume_yes: bool,
-    only_stage_sets: impl Into<WriteScope>,
+    req: WriteRequest<'_>,
+    drive: WriteDrive<'c, '_>,
 ) -> Result<()> {
     // ONE contact for the whole write, and the one `volume compact-write`,
     // `collection run` and `quick-archive` inherit — all three reach the
     // drive only through this function, so a guard of their own would
     // record one physical contact twice. See [`ContactSlot`] for why it
     // cannot simply be opened here; the contact runner opens and closes it.
-    let mut contact = ContactSlot::empty();
+    let (device, block_size, store, mut contact) = drive.into_parts();
+    let WriteFlags {
+        force,
+        allow_missing_escrow,
+        prewrite_hash,
+        full_confirm,
+        assume_yes,
+    } = req.flags;
     volume_write_contacted(
         conn,
         paths,
         config,
-        label,
+        req.label,
         device,
         block_size,
         force,
@@ -1221,13 +1198,13 @@ pub fn volume_write_scoped(
         full_confirm,
         assume_yes,
         &mut contact,
-        ContactStore::Device,
-        only_stage_sets,
+        store,
+        req.scope,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn volume_write_contacted<'c>(
+fn volume_write_contacted<'c>(
     conn: &'c Connection,
     // The tapectl home: where the write's plaintext `catalog.db` is built
     // (ADR-0012 2026-10-06 item 4), never under staging.
@@ -1244,7 +1221,7 @@ pub(crate) fn volume_write_contacted<'c>(
     contact: &mut ContactSlot<'c>,
     store: ContactStore<'_>,
     // `None` ([`StagedScope::Every`]): every staged set, moved nowhere. See
-    // [`volume_write_scoped`].
+    // [`volume_write`].
     only_stage_sets: impl Into<WriteScope>,
 ) -> Result<()> {
     let WriteScope {
@@ -2931,38 +2908,6 @@ fn volume_write_in_contact<'c>(
         eprintln!("{waiting}");
     }
     Ok(layout_snapshot)
-}
-
-/// Test seam for integration tests (tests/restore_memory.rs, #571): `volume write` over any
-/// Store. Production code goes through volume_write / volume_write_scoped.
-#[doc(hidden)]
-pub fn volume_write_over_store_for_tests(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    label: &str,
-    device: &str,
-    block_size: usize,
-    store: &mut dyn Store,
-) -> Result<()> {
-    let mut slot = ContactSlot::empty();
-    volume_write_contacted(
-        conn,
-        paths,
-        config,
-        label,
-        device,
-        block_size,
-        false,
-        false,
-        false,
-        false,
-        true,
-        &mut slot,
-        ContactStore::Injected(store),
-        None,
-    )
-    .map(|_| ())
 }
 
 /// Resume an interrupted write session for `label` — the cross-process half
@@ -8576,20 +8521,15 @@ fn unpromoted_set_line(
 
 /// Compact-write: write staged compaction slices to destination volume.
 /// Reuses the normal write pipeline — staged data from compact-read is
-/// treated the same as any other staged data. `assume_yes` answers
-/// `volume_write`'s quiet-host pre-flight.
-#[allow(clippy::too_many_arguments)]
-pub fn compact_write(
-    conn: &Connection,
+/// treated the same as any other staged data. `flags.assume_yes` answers
+/// `volume_write`'s quiet-host pre-flight; `flags.force` is cleared.
+pub fn compact_write<'c>(
+    conn: &'c Connection,
     paths: &TapectlPaths,
     config: &Config,
     dest_label: &str,
-    device: &str,
-    block_size: usize,
-    allow_missing_escrow: bool,
-    prewrite_hash: bool,
-    full_confirm: bool,
-    assume_yes: bool,
+    flags: WriteFlags,
+    drive: WriteDrive<'c, '_>,
 ) -> Result<()> {
     // The normal volume_write picks up all staged data. `force` is not
     // exposed here (out of scope for #27, which is narrowly about
@@ -8600,14 +8540,14 @@ pub fn compact_write(
         conn,
         paths,
         config,
-        dest_label,
-        device,
-        block_size,
-        false,
-        allow_missing_escrow,
-        prewrite_hash,
-        full_confirm,
-        assume_yes,
+        WriteRequest::new(
+            dest_label,
+            WriteFlags {
+                force: false,
+                ..flags
+            },
+        ),
+        drive,
     )
 }
 
@@ -9070,7 +9010,7 @@ pub(crate) fn write_catalog_preflight_in(
     Ok(())
 }
 
-/// Which staged sets a write takes ([`volume_write_scoped`]).
+/// Which staged sets a write takes ([`volume_write`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StagedScope {
     /// Every `staged` set: an ordinary `volume write`.
@@ -9132,7 +9072,7 @@ pub(crate) fn rewrite_write_scope(only: Option<&[i64]>) -> StagedScope {
     }
 }
 
-/// One write's scope ([`volume_write_scoped`]): the staged sets it takes and
+/// One write's scope ([`volume_write`]): the staged sets it takes and
 /// the location its tape is moved to once it is sealed and confirmed, when
 /// it is moved (#493).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15607,14 +15547,17 @@ mod tests {
             &conn,
             &paths,
             &config,
-            "FORCETEST",
-            "/nonexistent/tapectl-force-test-nst",
-            512 * 1024,
-            true,  // --force
-            false, // --allow-missing-escrow
-            false, // --prewrite-hash
-            false, // --full-confirm
-            true,  // --yes: the host pre-flight is not under test here
+            WriteRequest::new(
+                "FORCETEST",
+                WriteFlags {
+                    force: true,                 // --force
+                    allow_missing_escrow: false, // --allow-missing-escrow
+                    prewrite_hash: false,        // --prewrite-hash
+                    full_confirm: false,         // --full-confirm
+                    assume_yes: true, // --yes: the host pre-flight is not under test here
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-force-test-nst", 512 * 1024),
         )
         .expect_err("force must not bypass pre-write validation");
         let msg = err.to_string();
@@ -15701,14 +15644,17 @@ mod tests {
                 &conn,
                 &paths,
                 &config,
-                "L6-STATUS",
-                "/nonexistent/tapectl-write-target-test-nst",
-                512 * 1024,
-                false, // force
-                false, // allow_missing_escrow
-                false, // --prewrite-hash
-                false, // --full-confirm
-                true,  // --yes: the host pre-flight is not under test here
+                WriteRequest::new(
+                    "L6-STATUS",
+                    WriteFlags {
+                        force: false,                // force
+                        allow_missing_escrow: false, // allow_missing_escrow
+                        prewrite_hash: false,        // --prewrite-hash
+                        full_confirm: false,         // --full-confirm
+                        assume_yes: true, // --yes: the host pre-flight is not under test here
+                    },
+                ),
+                WriteDrive::device("/nonexistent/tapectl-write-target-test-nst", 512 * 1024),
             )
             .unwrap_err();
 
@@ -15804,14 +15750,20 @@ mod tests {
             &conn,
             &paths,
             &config,
-            "L6-QCOND",
-            "/nonexistent/tapectl-quarantined-condition-test-nst",
-            512 * 1024,
-            false, // force
-            false, // allow_missing_escrow
-            false, // --prewrite-hash
-            false, // --full-confirm
-            true,  // --yes: the host pre-flight is not under test here
+            WriteRequest::new(
+                "L6-QCOND",
+                WriteFlags {
+                    force: false,                // force
+                    allow_missing_escrow: false, // allow_missing_escrow
+                    prewrite_hash: false,        // --prewrite-hash
+                    full_confirm: false,         // --full-confirm
+                    assume_yes: true, // --yes: the host pre-flight is not under test here
+                },
+            ),
+            WriteDrive::device(
+                "/nonexistent/tapectl-quarantined-condition-test-nst",
+                512 * 1024,
+            ),
         )
         .unwrap_err();
 
@@ -15884,14 +15836,20 @@ mod tests {
             &conn,
             &paths,
             &Config::default(),
-            "L6-GATE",
-            "/nonexistent/tapectl-partial-stage-set-test-nst",
-            512 * 1024,
-            false, // force
-            false, // allow_missing_escrow
-            false, // --prewrite-hash
-            false, // --full-confirm
-            true,  // --yes
+            WriteRequest::new(
+                "L6-GATE",
+                WriteFlags {
+                    force: false,                // force
+                    allow_missing_escrow: false, // allow_missing_escrow
+                    prewrite_hash: false,        // --prewrite-hash
+                    full_confirm: false,         // --full-confirm
+                    assume_yes: true,            // --yes
+                },
+            ),
+            WriteDrive::device(
+                "/nonexistent/tapectl-partial-stage-set-test-nst",
+                512 * 1024,
+            ),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -15958,14 +15916,17 @@ mod tests {
             &conn,
             &paths,
             &Config::default(),
-            "L6-GATE",
-            "/nonexistent/tapectl-missing-slice-test-nst",
-            512 * 1024,
-            false,
-            false,
-            false,
-            false, // --full-confirm
-            true,
+            WriteRequest::new(
+                "L6-GATE",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: true,
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-missing-slice-test-nst", 512 * 1024),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -16047,14 +16008,20 @@ mod tests {
             &conn,
             &paths,
             &config,
-            "L6-REBUILT",
-            "/nonexistent/tapectl-rebuilt-write-target-test-nst",
-            512 * 1024,
-            false, // force
-            false, // allow_missing_escrow
-            false, // --prewrite-hash
-            false, // --full-confirm
-            true,  // --yes: the host pre-flight is not under test here
+            WriteRequest::new(
+                "L6-REBUILT",
+                WriteFlags {
+                    force: false,                // force
+                    allow_missing_escrow: false, // allow_missing_escrow
+                    prewrite_hash: false,        // --prewrite-hash
+                    full_confirm: false,         // --full-confirm
+                    assume_yes: true, // --yes: the host pre-flight is not under test here
+                },
+            ),
+            WriteDrive::device(
+                "/nonexistent/tapectl-rebuilt-write-target-test-nst",
+                512 * 1024,
+            ),
         )
         .unwrap_err();
 
@@ -16337,14 +16304,17 @@ mod tests {
             &conn,
             &paths,
             &config,
-            "L6-INIT",
-            "/nonexistent/tapectl-init-proceeds-test-nst",
-            512 * 1024,
-            false,
-            false,
-            false,
-            false, // --full-confirm
-            true,
+            WriteRequest::new(
+                "L6-INIT",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: true,
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-init-proceeds-test-nst", 512 * 1024),
         )
         .expect_err("no staged data exists, so this must fail at a LATER check");
 
@@ -16560,14 +16530,17 @@ mod tests {
             &conn,
             &paths,
             &config,
-            "L6-ANNOUNCE",
-            "/nonexistent/tapectl-announce-test-nst",
-            512 * 1024,
-            false,
-            false,
-            false,
-            false, // --full-confirm
-            true,
+            WriteRequest::new(
+                "L6-ANNOUNCE",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: true,
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-announce-test-nst", 512 * 1024),
         )
         .expect_err("no backend is configured, so this must fail at backend resolution");
 
@@ -16641,14 +16614,17 @@ mod tests {
             &conn,
             &paths,
             &Config::default(),
-            "L6-COPY2",
-            "/nonexistent/tapectl-distinct-test-nst",
-            512 * 1024,
-            false,
-            false,
-            false,
-            false,
-            true,
+            WriteRequest::new(
+                "L6-COPY2",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false,
+                    assume_yes: true,
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-distinct-test-nst", 512 * 1024),
         )
         .expect_err("a second copy on one cartridge must be refused");
         let msg = err.to_string();
@@ -16703,25 +16679,28 @@ mod tests {
         let paths = TapectlPaths::new(tmp.path().join("home"));
         let verdict = |moved_to: Option<&str>| {
             shared_place_log::take();
-            let err = volume_write_scoped(
+            let err = volume_write(
                 &conn,
                 &paths,
                 &Config::default(),
-                "L6-DEST",
-                "/nonexistent/tapectl-distinct-test-nst",
-                512 * 1024,
-                false,
-                false,
-                false,
-                false,
-                true,
-                WriteScope {
+                WriteRequest::new(
+                    "L6-DEST",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false,
+                        assume_yes: true,
+                    },
+                )
+                .scoped(WriteScope {
                     staged: StagedScope::Every,
                     moved_to: moved_to.map(str::to_string),
                     for_location: None,
                     keep_staging: false,
                     keep_staging_for_locations: false,
-                },
+                }),
+                WriteDrive::device("/nonexistent/tapectl-distinct-test-nst", 512 * 1024),
             )
             .expect_err("no backend is configured");
             assert!(matches!(err, TapectlError::Config(_)), "{err:?}");
@@ -17110,14 +17089,17 @@ mod tests {
             &conn,
             &paths,
             &Config::default(),
-            "L6-LIVE",
-            "/nonexistent/tapectl-write-live-test-nst",
-            512 * 1024,
-            true,
-            false,
-            false,
-            false, // --full-confirm
-            true,
+            WriteRequest::new(
+                "L6-LIVE",
+                WriteFlags {
+                    force: true,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: true,
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-write-live-test-nst", 512 * 1024),
         )
         .unwrap_err();
         assert!(
@@ -17406,14 +17388,17 @@ mod tests {
                 &conn,
                 &paths,
                 &config,
-                "L6-GENCHK",
-                "/nonexistent/tapectl-gencheck-nst",
-                512 * 1024,
-                force,
-                false,
-                false,
-                false, // --full-confirm
-                true,
+                WriteRequest::new(
+                    "L6-GENCHK",
+                    WriteFlags {
+                        force,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::device("/nonexistent/tapectl-gencheck-nst", 512 * 1024),
             )
             .unwrap_err();
             let msg = err.to_string();
@@ -17634,14 +17619,17 @@ mod tests {
             &conn,
             &paths,
             &config,
-            "L6-BOTH",
-            "/nonexistent/tapectl-order-test-nst",
-            512 * 1024,
-            false,
-            false,
-            false,
-            false, // --full-confirm
-            true,
+            WriteRequest::new(
+                "L6-BOTH",
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false,
+                    full_confirm: false, // --full-confirm
+                    assume_yes: true,
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-order-test-nst", 512 * 1024),
         )
         .unwrap_err();
 
@@ -19535,14 +19523,17 @@ mod tests {
                 &conn,
                 &paths,
                 &config,
-                "ORDERTEST",
-                "/nonexistent/tapectl-order-test-nst",
-                512 * 1024,
-                false, // --force
-                false, // --allow-missing-escrow
-                false, // --prewrite-hash
-                false, // --full-confirm
-                true,  // --yes: the host pre-flight is not under test here
+                WriteRequest::new(
+                    "ORDERTEST",
+                    WriteFlags {
+                        force: false,                // --force
+                        allow_missing_escrow: false, // --allow-missing-escrow
+                        prewrite_hash: false,        // --prewrite-hash
+                        full_confirm: false,         // --full-confirm
+                        assume_yes: true, // --yes: the host pre-flight is not under test here
+                    },
+                ),
+                WriteDrive::device("/nonexistent/tapectl-order-test-nst", 512 * 1024),
             )
             .expect_err("the escrow gap must refuse before the device is touched");
             assert!(
@@ -22176,14 +22167,17 @@ mod tests {
                 &conn,
                 &paths,
                 &config,
-                "WC-GEN",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                false, // --full-confirm
-                true,
+                WriteRequest::new(
+                    "WC-GEN",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::device(GENCHK_DEVICE, 512 * 1024),
             )
             .unwrap_err()
             .to_string();
@@ -22222,14 +22216,17 @@ mod tests {
                 &conn,
                 &paths,
                 &config,
-                "WC-SEALED",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                false, // --full-confirm
-                true,
+                WriteRequest::new(
+                    "WC-SEALED",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::device(GENCHK_DEVICE, 512 * 1024),
             )
             .unwrap_err();
             assert_eq!(
@@ -22268,12 +22265,14 @@ mod tests {
                 &paths,
                 &config,
                 "WC-COMPACT",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false, // --prewrite-hash
-                false, // --full-confirm
-                true,  // --yes: the host pre-flight is not under test here
+                WriteFlags {
+                    force: false,
+                    allow_missing_escrow: false,
+                    prewrite_hash: false, // --prewrite-hash
+                    full_confirm: false,  // --full-confirm
+                    assume_yes: true,     // --yes: the host pre-flight is not under test here
+                },
+                WriteDrive::device(GENCHK_DEVICE, 512 * 1024),
             )
             .unwrap_err();
 
@@ -22467,14 +22466,17 @@ mod tests {
                 &conn,
                 &paths,
                 &config,
-                "JW-GEN",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                false, // --full-confirm
-                true,
+                WriteRequest::new(
+                    "JW-GEN",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::device(GENCHK_DEVICE, 512 * 1024),
             )
             .unwrap_err();
             identify_like_the_cli(&conn, &config).unwrap();
@@ -23593,9 +23595,6 @@ mod tests {
             let (conn, config, volume_id) = swept_write_fixture("SW-FOREIGN", tmp.path());
             let paths = TapectlPaths::new(tmp.path().join("home"));
             let src = std::cell::RefCell::new(FixtureSource::default());
-            let mut slot = ContactSlot::empty()
-                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
-                .with_log_source(&src);
             // The loaded tape: File 0 names ANOTHER volume.
             let mut store = MemStore::new(512 * 1024);
             fw_put_file(
@@ -23604,23 +23603,25 @@ mod tests {
                 fw_id_thunk_bytes("WRONGVOL", "00000000-0000-0000-0000-000000000000", 8),
             );
 
-            let r = volume_write_contacted(
+            let r = volume_write(
                 &conn,
                 &paths,
                 &config,
-                "SW-FOREIGN",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                false, // --full-confirm
-                true,
-                &mut slot,
-                ContactStore::Injected(&mut store),
-                None,
+                WriteRequest::new(
+                    "SW-FOREIGN",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store)
+                    .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                    .with_log_source(&src),
             );
-            let err = slot.finish_result(r).unwrap_err().to_string();
+            let err = r.unwrap_err().to_string();
             assert!(
                 err.contains("WRONGVOL") && err.contains("SW-FOREIGN"),
                 "positive control: refused at the File 0 check, naming found and expected: {err}"
@@ -23689,26 +23690,25 @@ mod tests {
             let mut store = MemStore::new(512 * 1024);
             fw_put_file(&mut store, 0, file0);
             let r = {
-                let mut slot = ContactSlot::empty()
-                    .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
-                    .with_log_source(&src);
-                let r = volume_write_contacted(
+                volume_write(
                     &conn,
                     &paths,
                     &config,
-                    label,
-                    GENCHK_DEVICE,
-                    512 * 1024,
-                    force,
-                    false,
-                    false,
-                    false, // --full-confirm
-                    true,
-                    &mut slot,
-                    ContactStore::Injected(&mut store),
-                    None,
-                );
-                slot.finish_result(r).map_err(|e| e.to_string())
+                    WriteRequest::new(
+                        label,
+                        WriteFlags {
+                            force,
+                            allow_missing_escrow: false,
+                            prewrite_hash: false,
+                            full_confirm: false, // --full-confirm
+                            assume_yes: true,
+                        },
+                    ),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store)
+                        .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                        .with_log_source(&src),
+                )
+                .map_err(|e| e.to_string())
             };
             (conn, volume_id, store, r)
         }
@@ -23835,29 +23835,27 @@ mod tests {
             config.backends.lto[0].capacity_override = Some("2400G".into());
             let paths = TapectlPaths::new(tmp.path().join("home"));
             let src = std::cell::RefCell::new(FixtureSource::default());
-            let mut slot = ContactSlot::empty()
-                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
-                .with_log_source(&src);
             let mut store = MemStore::new(512 * 1024);
 
-            let r = volume_write_contacted(
+            volume_write(
                 &conn,
                 &paths,
                 &config,
-                "SW-DONE",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                false, // --full-confirm
-                true,
-                &mut slot,
-                ContactStore::Injected(&mut store),
-                None,
-            );
-            slot.finish_result(r)
-                .expect("a write to a blank MemStore completes");
+                WriteRequest::new(
+                    "SW-DONE",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store)
+                    .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                    .with_log_source(&src),
+            )
+            .expect("a write to a blank MemStore completes");
             let status: String = conn
                 .query_row(
                     "SELECT status FROM volumes WHERE id = ?1",
@@ -23948,29 +23946,28 @@ mod tests {
             let (conn, mut config, volume_id) = swept_write_fixture("SW-QUICK", tmp.path());
             config.backends.lto[0].capacity_override = Some("2400G".into());
             let paths = TapectlPaths::new(tmp.path().join("home"));
-            let mut slot = ContactSlot::empty();
             let mut store = ReadLog {
                 inner: MemStore::new(512 * 1024),
                 reads: Vec::new(),
             };
 
-            let r = volume_write_contacted(
+            volume_write(
                 &conn,
                 &paths,
                 &config,
-                "SW-QUICK",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                false, // --full-confirm
-                true,
-                &mut slot,
-                ContactStore::Injected(&mut store),
-                None,
-            );
-            slot.finish_result(r).expect("the write completes");
+                WriteRequest::new(
+                    "SW-QUICK",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
+            )
+            .expect("the write completes");
             let seal = store.inner.files.len() as u32 - 1;
             let (status, sessions): (String, Vec<(String, String)>) = (
                 conn.query_row(
@@ -24001,29 +23998,28 @@ mod tests {
             let (conn, mut config, volume_id) = swept_write_fixture("SW-FULL", tmp.path());
             config.backends.lto[0].capacity_override = Some("2400G".into());
             let paths = TapectlPaths::new(tmp.path().join("home"));
-            let mut slot = ContactSlot::empty();
             let mut store = ReadLog {
                 inner: MemStore::new(512 * 1024),
                 reads: Vec::new(),
             };
 
-            let r = volume_write_contacted(
+            volume_write(
                 &conn,
                 &paths,
                 &config,
-                "SW-FULL",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                true, // --full-confirm
-                true,
-                &mut slot,
-                ContactStore::Injected(&mut store),
-                None,
-            );
-            slot.finish_result(r).expect("the write completes");
+                WriteRequest::new(
+                    "SW-FULL",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: true, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
+            )
+            .expect("the write completes");
             let files = store.inner.files.len() as u32;
             let sessions: Vec<(String, String)> = conn
                 .prepare(
@@ -24068,29 +24064,28 @@ mod tests {
             let (conn, mut config, volume_id) = swept_write_fixture("SW-STOP", tmp.path());
             config.backends.lto[0].capacity_override = Some("2400G".into());
             let paths = TapectlPaths::new(tmp.path().join("home"));
-            let mut slot = ContactSlot::empty();
             let mut store = StopAfterFour {
                 inner: MemStore::new(512 * 1024),
             };
 
-            let r = volume_write_contacted(
+            let r = volume_write(
                 &conn,
                 &paths,
                 &config,
-                "SW-STOP",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                true, // --full-confirm
-                true,
-                &mut slot,
-                ContactStore::Injected(&mut store),
-                None,
+                WriteRequest::new(
+                    "SW-STOP",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: true, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
             );
             crate::signal::interrupt_this_thread(false);
-            let err = slot.finish_result(r).expect_err("the confirm stops");
+            let err = r.expect_err("the confirm stops");
             let msg = err.to_string();
             assert!(matches!(err, TapectlError::WriteInterrupted(_)), "{msg}");
             assert!(
@@ -24128,27 +24123,25 @@ mod tests {
             fs::create_dir_all(&staging).unwrap();
             config.staging.directory = staging.to_string_lossy().into_owned();
             let paths = TapectlPaths::new(tmp.path().join("home"));
-            let mut slot = ContactSlot::empty();
             let mut store = MemStore::new(512 * 1024);
 
-            let r = volume_write_contacted(
+            volume_write(
                 &conn,
                 &paths,
                 &config,
-                "SW-NODB",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                false, // --full-confirm
-                true,
-                &mut slot,
-                ContactStore::Injected(&mut store),
-                None,
-            );
-            slot.finish_result(r)
-                .expect("a write to a blank MemStore completes");
+                WriteRequest::new(
+                    "SW-NODB",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
+            )
+            .expect("a write to a blank MemStore completes");
             let status: String = conn
                 .query_row(
                     "SELECT status FROM volumes WHERE id = ?1",
@@ -24195,26 +24188,25 @@ mod tests {
         ) -> Result<()> {
             use crate::tape::log_pages::tests::FixtureSource;
             let src = std::cell::RefCell::new(FixtureSource::default());
-            let mut slot = ContactSlot::empty()
-                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
-                .with_log_source(&src);
-            let r = volume_write_contacted(
+            volume_write(
                 conn,
                 paths,
                 config,
-                label,
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                false, // --full-confirm
-                true,
-                &mut slot,
-                ContactStore::Injected(store),
-                None,
-            );
-            slot.finish_result(r).map(|_| ())
+                WriteRequest::new(
+                    label,
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store)
+                    .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                    .with_log_source(&src),
+            )
+            .map(|_| ())
         }
 
         /// Issue #401, through `volume write` itself: a write aborted by
@@ -24444,24 +24436,23 @@ mod tests {
             config.backends.lto[0].capacity_override = Some("2400G".into());
             prepare(&conn);
             let paths = TapectlPaths::new(tmp.path().join("home"));
-            let mut slot = ContactSlot::empty();
-            let r = volume_write_contacted(
+            let r = volume_write(
                 &conn,
                 &paths,
                 &config,
-                label,
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                prewrite_hash,
-                full_confirm,
-                true,
-                &mut slot,
-                ContactStore::Injected(store),
-                None,
+                WriteRequest::new(
+                    label,
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash,
+                        full_confirm,
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store),
             );
-            let r = slot.finish_result(r).map(|_| ());
+            let r = r.map(|_| ());
             let code = match &r {
                 Ok(()) => crate::error::EXIT_SUCCESS,
                 Err(e) => crate::error::ErrorContract::Write.exit_code(&clone_error(e).into()),
@@ -24567,24 +24558,23 @@ mod tests {
 
             let paths = TapectlPaths::new(tmp.path().join("home"));
             let mut store = MemStore::new(512 * 1024);
-            let mut slot = ContactSlot::empty();
-            let r = volume_write_contacted(
+            volume_write(
                 &conn,
                 &paths,
                 &config,
-                "IDX-1",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                false,
-                true,
-                &mut slot,
-                ContactStore::Injected(&mut store),
-                None,
-            );
-            slot.finish_result(r).expect("the write seals");
+                WriteRequest::new(
+                    "IDX-1",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false,
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
+            )
+            .expect("the write seals");
 
             // Staging holds no plaintext of the index: no tsv by name, no
             // header, no path. The positive controls: it holds the session
@@ -24763,25 +24753,24 @@ mod tests {
             let (conn, mut config, _) = swept_write_fixture("EX-4S", tmp.path());
             config.backends.lto[0].capacity_override = Some("2400G".into());
             let paths = TapectlPaths::new(tmp.path().join("home"));
-            let mut slot = ContactSlot::empty();
-            let r = volume_write_contacted(
+            let r = volume_write(
                 &conn,
                 &paths,
                 &config,
-                "EX-4S",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                true, // --full-confirm
-                true,
-                &mut slot,
-                ContactStore::Injected(&mut store),
-                None,
+                WriteRequest::new(
+                    "EX-4S",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: true, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
             );
             crate::signal::interrupt_this_thread(false);
-            let err = slot.finish_result(r).unwrap_err();
+            let err = r.unwrap_err();
             assert!(matches!(err, TapectlError::WriteInterrupted(_)), "{err:?}");
             assert_eq!(
                 crate::error::ErrorContract::Write.exit_code(&clone_error(&err).into()),
@@ -24833,24 +24822,23 @@ mod tests {
             let (conn, mut config, volume_id) = swept_write_fixture(label, tmp.path());
             config.backends.lto[0].capacity_override = Some("2400G".into());
             let paths = TapectlPaths::new(tmp.path().join("home"));
-            let mut slot = ContactSlot::empty();
-            let r = volume_write_contacted(
+            let r = volume_write(
                 &conn,
                 &paths,
                 &config,
-                label,
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                false,
-                true,
-                &mut slot,
-                ContactStore::Injected(store),
-                None,
+                WriteRequest::new(
+                    label,
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false,
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store),
             );
-            let r = slot.finish_result(r).map(|_| ());
+            let r = r.map(|_| ());
             let code = match &r {
                 Ok(()) => crate::error::EXIT_SUCCESS,
                 Err(e) => crate::error::ErrorContract::Write.exit_code(&clone_error(e).into()),
@@ -25284,28 +25272,26 @@ mod tests {
                 let (conn, mut config, volume_id) = swept_write_fixture("SW-PH", tmp.path());
                 config.backends.lto[0].capacity_override = Some("2400G".into());
                 let paths = TapectlPaths::new(tmp.path().join("home"));
-                let mut slot = ContactSlot::empty();
                 let mut store = MemStore::new(512 * 1024);
                 let session = crate::progress::start_capture();
 
-                let r = volume_write_contacted(
+                volume_write(
                     &conn,
                     &paths,
                     &config,
-                    "SW-PH",
-                    GENCHK_DEVICE,
-                    512 * 1024,
-                    false,
-                    false,
-                    prewrite_hash,
-                    false, // --full-confirm
-                    true,
-                    &mut slot,
-                    ContactStore::Injected(&mut store),
-                    None,
-                );
-                slot.finish_result(r)
-                    .expect("a write to a blank MemStore completes");
+                    WriteRequest::new(
+                        "SW-PH",
+                        WriteFlags {
+                            force: false,
+                            allow_missing_escrow: false,
+                            prewrite_hash,
+                            full_confirm: false, // --full-confirm
+                            assume_yes: true,
+                        },
+                    ),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
+                )
+                .expect("a write to a blank MemStore completes");
                 drop(session);
 
                 let rows = phase_timings::latest_for_volume(&conn, volume_id).unwrap();
@@ -25371,26 +25357,25 @@ mod tests {
             let mut bytes = fs::read(&slice_path).unwrap();
             bytes[0] ^= 0xFF;
             fs::write(&slice_path, bytes).unwrap();
-            let mut slot = ContactSlot::empty();
             let mut store = MemStore::new(512 * 1024);
             let session = crate::progress::start_capture();
-            let r = volume_write_contacted(
+            let r = volume_write(
                 &conn,
                 &paths,
                 &config,
-                "SW-PHX",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                false,
-                false, // --full-confirm
-                true,
-                &mut slot,
-                ContactStore::Injected(&mut store),
-                None,
+                WriteRequest::new(
+                    "SW-PHX",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false, // --full-confirm
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
             );
-            assert!(slot.finish_result(r).is_err());
+            assert!(r.is_err());
             drop(session);
             let rows = phase_timings::latest_for_volume(&conn, volume_id).unwrap();
             let summary: Vec<(&str, &str)> = rows
@@ -25427,26 +25412,25 @@ mod tests {
                 let mut bytes = fs::read(&slice_path).unwrap();
                 bytes[0] ^= 0xFF;
                 fs::write(&slice_path, bytes).unwrap();
-                let mut slot = ContactSlot::empty();
                 let mut store = MemStore::new(512 * 1024);
 
-                let r = volume_write_contacted(
+                let r = volume_write(
                     &conn,
                     &paths,
                     &config,
-                    "SW-ROT",
-                    GENCHK_DEVICE,
-                    512 * 1024,
-                    false,
-                    false,
-                    prewrite_hash,
-                    false, // --full-confirm
-                    true,
-                    &mut slot,
-                    ContactStore::Injected(&mut store),
-                    None,
+                    WriteRequest::new(
+                        "SW-ROT",
+                        WriteFlags {
+                            force: false,
+                            allow_missing_escrow: false,
+                            prewrite_hash,
+                            full_confirm: false, // --full-confirm
+                            assume_yes: true,
+                        },
+                    ),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
                 );
-                let err = slot.finish_result(r).unwrap_err().to_string();
+                let err = r.unwrap_err().to_string();
                 if prewrite_hash {
                     assert!(
                         err.contains("failed pre-write validation")
@@ -25483,28 +25467,27 @@ mod tests {
             let (conn, mut config, volume_id) = swept_write_fixture("SW-SIG", tmp.path());
             config.backends.lto[0].capacity_override = Some("2400G".into());
             let paths = TapectlPaths::new(tmp.path().join("home"));
-            let mut slot = ContactSlot::empty();
             let mut store = MemStore::new(512 * 1024);
 
             crate::signal::interrupt_this_thread(true);
-            let r = volume_write_contacted(
+            let r = volume_write(
                 &conn,
                 &paths,
                 &config,
-                "SW-SIG",
-                GENCHK_DEVICE,
-                512 * 1024,
-                false,
-                false,
-                true,
-                false,
-                true,
-                &mut slot,
-                ContactStore::Injected(&mut store),
-                None,
+                WriteRequest::new(
+                    "SW-SIG",
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: true,
+                        full_confirm: false,
+                        assume_yes: true,
+                    },
+                ),
+                WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
             );
             crate::signal::interrupt_this_thread(false);
-            let err = slot.finish_result(r).unwrap_err();
+            let err = r.unwrap_err();
             assert!(
                 matches!(&err, TapectlError::Interrupted(at)
                     if at.contains("full hash of the staged slices stopped")
@@ -25754,24 +25737,24 @@ mod tests {
                     .unwrap();
                 }
                 let paths = TapectlPaths::new(tmp.path().join("home"));
-                let mut slot = ContactSlot::empty();
-                let r = volume_write_contacted(
+                let r = volume_write(
                     &conn,
                     &paths,
                     &config,
-                    label,
-                    GENCHK_DEVICE,
-                    512 * 1024,
-                    false,
-                    false,
-                    false,
-                    full_confirm,
-                    true,
-                    &mut slot,
-                    ContactStore::Injected(store),
-                    scope,
+                    WriteRequest::new(
+                        label,
+                        WriteFlags {
+                            force: false,
+                            allow_missing_escrow: false,
+                            prewrite_hash: false,
+                            full_confirm,
+                            assume_yes: true,
+                        },
+                    )
+                    .scoped(scope),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store),
                 );
-                let r = slot.finish_result(r).map(|_| ());
+                let r = r.map(|_| ());
                 crate::signal::interrupt_this_thread(false);
                 Stopped {
                     r,
@@ -26033,24 +26016,24 @@ mod tests {
                 let (conn, mut config, _) = swept_write_fixture("RI-FIRST", tmp.path());
                 config.backends.lto[0].capacity_override = Some("2400G".into());
                 let paths = TapectlPaths::new(tmp.path().join("home"));
-                let mut slot = ContactSlot::empty();
-                let r = volume_write_contacted(
+                volume_write(
                     &conn,
                     &paths,
                     &config,
-                    "RI-FIRST",
-                    GENCHK_DEVICE,
-                    512 * 1024,
-                    false,
-                    false,
-                    false,
-                    true,
-                    true,
-                    &mut slot,
-                    ContactStore::Injected(&mut store),
-                    scope,
-                );
-                slot.finish_result(r).expect("the write seals and confirms");
+                    WriteRequest::new(
+                        "RI-FIRST",
+                        WriteFlags {
+                            force: false,
+                            allow_missing_escrow: false,
+                            prewrite_hash: false,
+                            full_confirm: true,
+                            assume_yes: true,
+                        },
+                    )
+                    .scoped(scope),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
+                )
+                .expect("the write seals and confirms");
                 assert_eq!(
                     store.seen_at_first_write,
                     Some(vec![WriteIntent {
@@ -26097,24 +26080,23 @@ mod tests {
                 fs::remove_file(&path).unwrap();
                 let paths = TapectlPaths::new(tmp.path().join("home"));
                 let write = |store: &mut MemStore| {
-                    let mut slot = ContactSlot::empty();
-                    let r = volume_write_contacted(
+                    volume_write(
                         &conn,
                         &paths,
                         &config,
-                        "L",
-                        GENCHK_DEVICE,
-                        512 * 1024,
-                        false,
-                        false,
-                        false,
-                        true,
-                        true,
-                        &mut slot,
-                        ContactStore::Injected(store),
-                        moving_to("vault"),
-                    );
-                    slot.finish_result(r)
+                        WriteRequest::new(
+                            "L",
+                            WriteFlags {
+                                force: false,
+                                allow_missing_escrow: false,
+                                prewrite_hash: false,
+                                full_confirm: true,
+                                assume_yes: true,
+                            },
+                        )
+                        .scoped(moving_to("vault")),
+                        WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store),
+                    )
                 };
                 write(&mut MemStore::new(512 * 1024)).expect_err("no slice on disk");
                 assert_eq!(
@@ -26177,24 +26159,23 @@ mod tests {
                         self.0.execute(src, len, sync)
                     }
                 }
-                let mut slot = ContactSlot::empty();
-                let again = volume_write_contacted(
+                let again = volume_write(
                     &s.conn,
                     &s.paths,
                     &s.config,
-                    "L",
-                    GENCHK_DEVICE,
-                    512 * 1024,
-                    false,
-                    false,
-                    false,
-                    true,
-                    true,
-                    &mut slot,
-                    ContactStore::Injected(&mut SameEnd(&mut store.inner)),
-                    moving_to("vault"),
+                    WriteRequest::new(
+                        "L",
+                        WriteFlags {
+                            force: false,
+                            allow_missing_escrow: false,
+                            prewrite_hash: false,
+                            full_confirm: true,
+                            assume_yes: true,
+                        },
+                    )
+                    .scoped(moving_to("vault")),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut SameEnd(&mut store.inner)),
                 );
-                let again = slot.finish_result(again);
                 assert!(
                     matches!(&again, Err(TapectlError::WriteAborted(m)) if m.contains("tape full")),
                     "the second plan meets the same end: {again:?}"
@@ -26211,25 +26192,24 @@ mod tests {
                     )
                     .unwrap();
                 let new_id = s.conn.last_insert_rowid();
-                let mut slot = ContactSlot::empty();
-                let r = volume_write_contacted(
+                volume_write(
                     &s.conn,
                     &s.paths,
                     &s.config,
-                    "NEW",
-                    GENCHK_DEVICE,
-                    512 * 1024,
-                    false,
-                    false,
-                    false,
-                    true,
-                    true,
-                    &mut slot,
-                    ContactStore::Injected(&mut MemStore::new(512 * 1024)),
-                    moving_to("vault"),
-                );
-                slot.finish_result(r)
-                    .expect("the staged units seal on another cartridge");
+                    WriteRequest::new(
+                        "NEW",
+                        WriteFlags {
+                            force: false,
+                            allow_missing_escrow: false,
+                            prewrite_hash: false,
+                            full_confirm: true,
+                            assume_yes: true,
+                        },
+                    )
+                    .scoped(moving_to("vault")),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut MemStore::new(512 * 1024)),
+                )
+                .expect("the staged units seal on another cartridge");
                 assert_eq!(verify_types_of(&s.conn, new_id), ["full"]);
             }
 
@@ -26310,24 +26290,24 @@ mod tests {
                         }
                     }
                     let mut store = ShortContent(MemStore::new(512 * 1024));
-                    let mut slot = ContactSlot::empty();
-                    let r = volume_write_contacted(
+                    let r = volume_write(
                         &conn,
                         &paths,
                         &config,
-                        "L",
-                        GENCHK_DEVICE,
-                        512 * 1024,
-                        false,
-                        false,
-                        false,
-                        true,
-                        true,
-                        &mut slot,
-                        ContactStore::Injected(&mut store),
-                        WriteScope::from(None::<&[i64]>),
+                        WriteRequest::new(
+                            "L",
+                            WriteFlags {
+                                force: false,
+                                allow_missing_escrow: false,
+                                prewrite_hash: false,
+                                full_confirm: true,
+                                assume_yes: true,
+                            },
+                        )
+                        .scoped(WriteScope::from(None::<&[i64]>)),
+                        WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
                     );
-                    let err = slot.finish_result(r).expect_err("inconclusive");
+                    let err = r.expect_err("inconclusive");
                     assert!(
                         matches!(err, TapectlError::ConfirmInconclusive(_)),
                         "{err:?}"
@@ -26431,27 +26411,24 @@ mod tests {
                     sql: sql(volume_id),
                     done: false,
                 };
-                let mut slot = ContactSlot::empty();
-                let r = volume_write_contacted(
+                let r = volume_write(
                     &conn,
                     &paths,
                     &config,
-                    "L",
-                    GENCHK_DEVICE,
-                    512 * 1024,
-                    false,
-                    false,
-                    false,
-                    true,
-                    true,
-                    &mut slot,
-                    ContactStore::Injected(&mut store),
-                    moving_to("vault"),
+                    WriteRequest::new(
+                        "L",
+                        WriteFlags {
+                            force: false,
+                            allow_missing_escrow: false,
+                            prewrite_hash: false,
+                            full_confirm: true,
+                            assume_yes: true,
+                        },
+                    )
+                    .scoped(moving_to("vault")),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
                 );
-                let err = slot
-                    .finish_result(r)
-                    .expect_err("the confirm's guard refuses")
-                    .to_string();
+                let err = r.expect_err("the confirm's guard refuses").to_string();
                 assert!(store.done, "the change ran under the confirm");
                 let inner = store.inner;
                 (conn, config, paths, volume_id, inner, err, tmp)
@@ -26603,24 +26580,23 @@ mod tests {
                         prepare(&conn, volume_id);
                     }
                     let paths = TapectlPaths::new(tmp.path().join("home"));
-                    let mut slot = ContactSlot::empty();
-                    let r = volume_write_contacted(
+                    let r = volume_write(
                         &conn,
                         &paths,
                         &config,
-                        "L",
-                        GENCHK_DEVICE,
-                        512 * 1024,
-                        false,
-                        false,
-                        false,
-                        true,
-                        true,
-                        &mut slot,
-                        ContactStore::Injected(&mut store),
-                        moving_to("vault"),
+                        WriteRequest::new(
+                            "L",
+                            WriteFlags {
+                                force: false,
+                                allow_missing_escrow: false,
+                                prewrite_hash: false,
+                                full_confirm: true,
+                                assume_yes: true,
+                            },
+                        )
+                        .scoped(moving_to("vault")),
+                        WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store),
                     );
-                    let r = slot.finish_result(r);
                     crate::signal::interrupt_this_thread(false);
                     let err = r.expect_err("the write stops").to_string();
                     assert_eq!(stopped_write(&conn, "L").unwrap(), state, "{err}");
@@ -26846,24 +26822,23 @@ mod tests {
                 force: bool,
                 full_confirm: bool,
             ) -> (Result<()>, i32) {
-                let mut slot = ContactSlot::empty();
-                let r = volume_write_contacted(
+                let r = volume_write(
                     &f.conn,
                     &f.paths,
                     &f.config,
-                    label,
-                    GENCHK_DEVICE,
-                    SBS,
-                    force,
-                    false,
-                    false,
-                    full_confirm,
-                    true,
-                    &mut slot,
-                    ContactStore::Injected(store),
-                    None,
+                    WriteRequest::new(
+                        label,
+                        WriteFlags {
+                            force,
+                            allow_missing_escrow: false,
+                            prewrite_hash: false,
+                            full_confirm,
+                            assume_yes: true,
+                        },
+                    ),
+                    WriteDrive::over(GENCHK_DEVICE, SBS, store),
                 );
-                let r = slot.finish_result(r).map(|_| ());
+                let r = r.map(|_| ());
                 let code = match &r {
                     Ok(()) => crate::error::EXIT_SUCCESS,
                     Err(e) => crate::error::ErrorContract::Write.exit_code(&clone_error(e).into()),
@@ -27628,25 +27603,24 @@ mod tests {
                     let scope =
                         rewrite_write_scope(if with_staged { None } else { Some(&own[..]) });
                     let mut store = MemStore::new(SBS);
-                    let mut slot = ContactSlot::empty();
-                    let r = volume_write_contacted(
+                    volume_write(
                         &f.conn,
                         &f.paths,
                         &f.config,
-                        "SE-R",
-                        GENCHK_DEVICE,
-                        SBS,
-                        false,
-                        false,
-                        false,
-                        false,
-                        true,
-                        &mut slot,
-                        ContactStore::Injected(&mut store),
-                        scope,
-                    );
-                    slot.finish_result(r)
-                        .expect("a plan under the ceiling is written");
+                        WriteRequest::new(
+                            "SE-R",
+                            WriteFlags {
+                                force: false,
+                                allow_missing_escrow: false,
+                                prewrite_hash: false,
+                                full_confirm: false,
+                                assume_yes: true,
+                            },
+                        )
+                        .scoped(scope),
+                        WriteDrive::over(GENCHK_DEVICE, SBS, &mut store),
+                    )
+                    .expect("a plan under the ceiling is written");
                     let rows = writes_of(&f, "SE-R");
                     assert_eq!(
                         rows[0],
@@ -27858,31 +27832,31 @@ mod tests {
                 }
 
                 /// [`write`], scoped to `only` as `volume rewrite` scopes it
-                /// (`volume_write_scoped`).
+                /// (`volume_write`'s `WriteRequest::scoped`).
                 fn write_scoped(
                     f: &Fixture,
                     label: &str,
                     store: &mut dyn Store,
                     only: Option<&[i64]>,
                 ) -> (Result<()>, i32) {
-                    let mut slot = ContactSlot::empty();
-                    let r = volume_write_contacted(
+                    let r = volume_write(
                         &f.conn,
                         &f.paths,
                         &f.config,
-                        label,
-                        GENCHK_DEVICE,
-                        SBS,
-                        false,
-                        false,
-                        false,
-                        false,
-                        true,
-                        &mut slot,
-                        ContactStore::Injected(store),
-                        only,
+                        WriteRequest::new(
+                            label,
+                            WriteFlags {
+                                force: false,
+                                allow_missing_escrow: false,
+                                prewrite_hash: false,
+                                full_confirm: false,
+                                assume_yes: true,
+                            },
+                        )
+                        .scoped(only),
+                        WriteDrive::over(GENCHK_DEVICE, SBS, store),
                     );
-                    let r = slot.finish_result(r).map(|_| ());
+                    let r = r.map(|_| ());
                     let code = match &r {
                         Ok(()) => crate::error::EXIT_SUCCESS,
                         Err(e) => {
@@ -28254,24 +28228,24 @@ mod tests {
                     let b = stage_set_of(&f, "b");
 
                     let mut store = ArmedAt::new(9, warning);
-                    let mut slot = ContactSlot::empty();
-                    let r = volume_write_contacted(
+                    volume_write(
                         &f.conn,
                         &f.paths,
                         &f.config,
-                        "SL-1",
-                        GENCHK_DEVICE,
-                        SBS,
-                        false,
-                        false,
-                        false,
-                        false,
-                        true,
-                        &mut slot,
-                        ContactStore::Injected(&mut store),
-                        StagedScope::ForLocation(vec![b]),
-                    );
-                    slot.finish_result(r).expect("a short seal is a success");
+                        WriteRequest::new(
+                            "SL-1",
+                            WriteFlags {
+                                force: false,
+                                allow_missing_escrow: false,
+                                prewrite_hash: false,
+                                full_confirm: false,
+                                assume_yes: true,
+                            },
+                        )
+                        .scoped(StagedScope::ForLocation(vec![b])),
+                        WriteDrive::over(GENCHK_DEVICE, SBS, &mut store),
+                    )
+                    .expect("a short seal is a success");
                     assert_eq!(writes_of(&f, "SL-1"), pairs(&[("b", "range")]));
                     let a_status: String = f
                         .conn
@@ -29216,14 +29190,17 @@ mod tests {
             conn,
             &paths,
             &Config::default(),
-            "L6-SEALED",
-            "/nonexistent/tapectl-seal-recorded-test-nst",
-            512 * 1024,
-            force,
-            false, // allow_missing_escrow
-            false, // --prewrite-hash
-            false, // --full-confirm
-            true,  // --yes: the host pre-flight is not under test here
+            WriteRequest::new(
+                "L6-SEALED",
+                WriteFlags {
+                    force,
+                    allow_missing_escrow: false, // allow_missing_escrow
+                    prewrite_hash: false,        // --prewrite-hash
+                    full_confirm: false,         // --full-confirm
+                    assume_yes: true, // --yes: the host pre-flight is not under test here
+                },
+            ),
+            WriteDrive::device("/nonexistent/tapectl-seal-recorded-test-nst", 512 * 1024),
         )
         .unwrap_err()
     }
@@ -31244,10 +31221,9 @@ mod layout_3_tables_tests {
 
     use crate::config::{Config, LtoBackendConfig, TapectlPaths};
     use crate::store::{MemStore, Store};
-    use crate::tape::contact::ContactSlot;
     use crate::volume::envelope;
     use crate::volume::format;
-    use crate::volume::write::{self, ContactStore};
+    use crate::volume::write;
 
     const BS: usize = 4096;
     const DEVICE: &str = "/nonexistent/tapectl-t46-nst";
@@ -31387,24 +31363,23 @@ mod layout_3_tables_tests {
 
         /// `volume write` of `label` onto `medium`.
         fn write(&self, label: &str, medium: &mut MemStore) -> crate::error::Result<()> {
-            let mut slot = ContactSlot::empty();
-            let r = write::volume_write_contacted(
+            write::volume_write(
                 &self.conn,
                 &self.paths,
                 &self.config,
-                label,
-                DEVICE,
-                BS,
-                false,
-                false,
-                false,
-                false,
-                true,
-                &mut slot,
-                ContactStore::Injected(medium),
-                None,
-            );
-            slot.finish_result(r).map(|_| ())
+                write::WriteRequest::new(
+                    label,
+                    write::WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm: false,
+                        assume_yes: true,
+                    },
+                ),
+                write::WriteDrive::over(DEVICE, BS, medium),
+            )
+            .map(|_| ())
         }
 
         fn identities(&self, tenant: &str) -> Vec<crate::crypto::identity::AnyIdentity> {

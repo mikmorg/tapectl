@@ -1261,22 +1261,25 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
     }
 
     fn write(&self, label: &str, only_stage_sets: Option<&[i64]>) -> Result<()> {
-        write::volume_write_scoped(
+        write::volume_write(
             self.conn,
             self.paths,
             self.config,
-            label,
-            self.device,
-            crate::cli::volume::DEFAULT_BLOCK_SIZE,
-            false,
-            self.allow_missing_escrow,
-            self.prewrite_hash,
-            true,
-            // The quiet-host question was asked once, at the start (see
-            // `host_preflight`); it is not asked again with the cartridge
-            // erased and the slices staged.
-            true,
-            write::rewrite_write_scope(only_stage_sets),
+            write::WriteRequest::new(
+                label,
+                write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: self.allow_missing_escrow,
+                    prewrite_hash: self.prewrite_hash,
+                    full_confirm: true,
+                    // The quiet-host question was asked once, at the start (see
+                    // `host_preflight`); it is not asked again with the cartridge
+                    // erased and the slices staged.
+                    assume_yes: true,
+                },
+            )
+            .scoped(write::rewrite_write_scope(only_stage_sets)),
+            write::WriteDrive::device(self.device, crate::cli::volume::DEFAULT_BLOCK_SIZE),
         )
     }
 
