@@ -388,7 +388,7 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
             device,
             backend,
             volume_id: None,
-            timings: Timings::Own("volume init"),
+            timings: Timings::DrainOwn,
         },
         || crate::tape::media_detect::detect(device, &backend.device_sg),
         |contact, det| {

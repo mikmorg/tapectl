@@ -51,9 +51,8 @@ pub(crate) struct AtRead<'o> {
     /// phase and the sweep its "health-sweep" phase, issue #650 D5):
     /// `volume write` and `volume resume` record theirs against their
     /// volume ([`Timings::VolumeOrDrain`]); `volume init` and `cartridge
-    /// erase` record only their own against the volume they made or erased
-    /// ([`Timings::Own`]), since they also run inside another command's
-    /// work.
+    /// erase` drain only their own and record none ([`Timings::DrainOwn`]),
+    /// since they also run inside another command's work.
     pub(crate) timings: Timings<'o>,
 }
 
@@ -197,15 +196,16 @@ pub(crate) enum Timings<'w> {
     VolumeOrDrain(&'w str),
     /// Always drained: a contact that names no catalog volume.
     Drain,
-    /// Only the phases this contact took, from its open on, recorded under
-    /// the label against the contact's volume, or dropped when it has none;
-    /// every phase an enclosing command ended before it is left for that
-    /// command to record (issue #650 D5). `volume init` and `cartridge
-    /// erase`, which also run inside another command's work (`volume write
-    /// --init`, `collection run`, `volume rewrite`), each record their own
-    /// "contact-open" and "health-sweep" so, and leave the rest where it
-    /// was.
-    Own(&'w str),
+    /// Only the phases this contact took, from its open on, drained (left
+    /// in the session log only); every phase an enclosing command ended
+    /// before it is left for that command to record (issue #650 D5).
+    /// `volume init` and `cartridge erase` record no phase timings, as
+    /// before they took phases: `volume info` heads a volume's latest
+    /// session with its first row's operation, so an init's rows would
+    /// head the write that follows it (`volume write --init`, `collection
+    /// run`, `volume rewrite`). Draining everything there would take that
+    /// command's own ended phases with them.
+    DrainOwn,
 }
 
 impl Timings<'_> {
@@ -224,15 +224,7 @@ impl Timings<'_> {
             (Timings::VolumeOrDrain(_) | Timings::Drain, _) => {
                 let _ = progress::drain();
             }
-            (Timings::Own(label), Some(volume_id)) => {
-                phase_timings::record_drained_from(
-                    conn,
-                    label,
-                    phase_timings::Subject::Volume(volume_id),
-                    mark,
-                );
-            }
-            (Timings::Own(_), None) => {
+            (Timings::DrainOwn, _) => {
                 let _ = progress::drain_from(mark);
             }
             (Timings::None, _) => {}
@@ -269,7 +261,7 @@ impl<T> Follow<T> for Plain {}
 pub(crate) struct OpenContact<'c> {
     guard: ContactGuard<'c>,
     /// Where the session's ended phases stood at the open, for
-    /// [`Timings::Own`].
+    /// [`Timings::DrainOwn`].
     mark: usize,
 }
 
@@ -1866,7 +1858,7 @@ mod tests {
     /// phases (issue #650 D5: no shape leaves either out), and its timings
     /// go where they say: recorded under the caller's label against the
     /// contact's volume, drained, left alone for an enclosing command, or
-    /// (`Own`) only the contact's own dropped, the phase an enclosing
+    /// (`DrainOwn`) only the contact's own drained, the phase an enclosing
     /// command ended before it left where it was. (Issue #650 D3
     /// took out the shape that left a volume-less contact's phases on the
     /// thread, read-slices' and compact-read's.)
@@ -1881,8 +1873,8 @@ mod tests {
             (Timings::VolumeOrDrain("L"), false, &[], &[]),
             (Timings::Drain, true, &[], &[]),
             (Timings::None, true, &[], &all),
-            (Timings::Own("L"), true, &[], &["outer"]),
-            (Timings::Own("L"), false, &[], &["outer"]),
+            (Timings::DrainOwn, true, &[], &["outer"]),
+            (Timings::DrainOwn, false, &[], &["outer"]),
         ];
         for (i, (timings, has_volume, recorded, left)) in cases.into_iter().enumerate() {
             let conn = crate::db::open_memory().unwrap();
