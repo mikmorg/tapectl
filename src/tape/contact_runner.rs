@@ -58,8 +58,9 @@ pub(crate) struct AtRead<'o> {
 impl<'c> ContactSlot<'c> {
     /// Run a slot contact: the one MAM read, the contact opened from it and
     /// that read journalled, the command's `body` inside the contact, then
-    /// the one post-command sweep — on every outcome the body had, since
-    /// each of its `?`s returns here — then `after_sweep` and the timings.
+    /// the close and the one post-command sweep — on every outcome the body
+    /// had, since each of its `?`s returns here — then `after_sweep` and the
+    /// timings.
     ///
     /// The order, each step exactly once:
     ///
@@ -70,18 +71,20 @@ impl<'c> ContactSlot<'c> {
     /// 4. the contact opens on that read, and the read is journalled under
     ///    the operation's own hook ([`Operation::own_read_hook`]);
     /// 5. \[timed\] the phase ends; `body` runs;
-    /// 6. \[timed\] the "health-sweep" phase around ONE sweep of kind
+    /// 6. the contact closes, worded by [`Ending::of`] (the rule
+    ///    [`ContactSlot::finish_result`] has), so its st close counters and
+    ///    `closed_at` measure the command, not the sweep (issue #650 D1,
+    ///    ADR-0012 item 345: every contact closes, then sweeps);
+    /// 7. \[timed\] the "health-sweep" phase around ONE sweep of kind
     ///    [`Operation::reading`], the trigger the operation, naming the
     ///    volume `reading_volume` gives and this contact;
-    /// 7. `after_sweep(&r, contact id)`;
-    /// 8. \[timed, with a volume\] the phase timings, drained.
+    /// 8. `after_sweep(&r, contact id)`;
+    /// 9. \[timed, with a volume\] the phase timings, drained.
     ///
-    /// It does NOT close the contact: the entry point's
-    /// [`ContactSlot::finish_result`] does, after this returns, so a slot
-    /// contact is swept while still open (its st close counters include the
-    /// sweep). Nothing here can fail the command: only `body`'s result is
-    /// returned, unchanged. A body that panics leaves its contact open and
-    /// unswept (ADR-0013: a command that is killed takes no sweep).
+    /// The entry point has nothing left to close. Nothing here can fail the
+    /// command: only `body`'s result is returned, unchanged. A body that
+    /// panics leaves its contact open and unswept (ADR-0013: a command that
+    /// is killed takes no sweep).
     pub(crate) fn run<T>(
         &mut self,
         conn: &'c Connection,
@@ -121,6 +124,11 @@ impl<'c> ContactSlot<'c> {
         }
 
         let r = body(guard, &det);
+        let contact_id = guard.id();
+        if let Some(guard) = self.take_opened() {
+            let ending = Ending::of(&r);
+            guard.finish(ending.outcome, ending.detail.as_deref());
+        }
 
         let phase = at.timed.map(|_| progress::phase("health-sweep", None));
         collect_health_best_effort(
@@ -128,7 +136,7 @@ impl<'c> ContactSlot<'c> {
             at.config,
             at.device,
             reading_volume(&r),
-            guard.id(),
+            contact_id,
             None,
             at.operation.reading(),
             at.operation,
@@ -137,7 +145,7 @@ impl<'c> ContactSlot<'c> {
         if let Some(phase) = phase {
             phase.done();
         }
-        after_sweep(&r, guard.id());
+        after_sweep(&r, contact_id);
         if let (Some(label), Some(volume_id)) = (at.timed, at.volume_id) {
             phase_timings::record_drained(conn, label, phase_timings::Subject::Volume(volume_id));
         }
@@ -315,7 +323,8 @@ impl<'c> OpenContact<'c> {
     /// [`Operation::reading`] of the site's operation, the trigger that
     /// operation, naming what `follow.names` says and this contact;
     /// `follow.after_sweep`; the timings. A site contact closes BEFORE its
-    /// sweep (the read paths' order since issue #320), unlike a slot's.
+    /// sweep (the read paths' order since issue #320), as a slot's does
+    /// since issue #650 D1.
     ///
     /// `site` must be the site the contact was opened with: its seams
     /// answer the sweep. Nothing here can fail the command.
@@ -1545,12 +1554,13 @@ mod tests {
         assert!(src.borrow().reads.is_empty(), "the drive was never swept");
     }
 
-    /// R17. A slot's after-sweep step (the write's feed ratio) runs inside
-    /// the contact, after its sweep — this contact's journal rows are there
-    /// and it is still open — and before its timings, which are then
-    /// recorded under the command's label: the open phase, then the sweep.
+    /// R17. A slot's after-sweep step (the write's feed ratio) runs after
+    /// its contact's close and sweep — this contact's journal rows are there
+    /// and it is closed (issue #650 D1) — and before its timings, which are
+    /// then recorded under the command's label: the open phase, then the
+    /// sweep.
     #[test]
-    fn a_slot_runs_its_after_sweep_inside_the_contact_and_before_its_timings() {
+    fn a_slot_runs_its_after_sweep_after_its_close_and_sweep_and_before_its_timings() {
         let conn = crate::db::open_memory().unwrap();
         let config = runner_config();
         let vid = volume(&conn, "RUN-TIMED");
@@ -1581,10 +1591,10 @@ mod tests {
                 assert_eq!(
                     count(
                         &conn,
-                        "SELECT COUNT(*) FROM cartridge_contacts WHERE closed_at IS NULL"
+                        "SELECT COUNT(*) FROM cartridge_contacts WHERE closed_at IS NOT NULL"
                     ),
                     1,
-                    "inside the contact"
+                    "after the close"
                 );
                 assert_eq!(
                     count(&conn, "SELECT COUNT(*) FROM phase_timings"),
@@ -2155,7 +2165,9 @@ mod tests {
     /// A guard's raw open and its close: only the runner and the guard's
     /// definer, `tape/contact.rs` (whose `ContactSite::open` and
     /// `ContactSlot::open` open the guard, and whose `finish_result`s close
-    /// it), may spell these.
+    /// it), may spell these. Since issue #650 D1 the slot family's close is
+    /// the runner's too (`ContactSlot::run` closes, then sweeps), so no
+    /// entry point spells `finish_result(` either.
     const GUARD_ONLY: &[&str] = &[
         "ContactGuard::open",
         "open_with_identity(",
@@ -2163,22 +2175,12 @@ mod tests {
         ".finish(contact::OUTCOME",
         ".finish(crate::tape::contact::OUTCOME",
         ".finish(OUTCOME_",
+        "finish_result(",
     ];
 
-    /// The slot family's close stays at its entry points on purpose (ADR-0012
-    /// item 343, as this refactor reads it: `ContactSlot::run` sweeps the
-    /// contact while it is still open, and the entry point's
-    /// `finish_result` closes it after): `volume_init_barcoded`,
-    /// `volume_write_scoped`, the two `_over_store_for_tests` seams and
-    /// `volume_resume_asked` in write.rs, `cartridge_erase_showing` in
-    /// erase.rs. Each file's count is exact, so a sixth close, or one gone,
-    /// fails the scan.
-    const FINISH_RESULT_AT: &[(&str, usize)] = &[("volume/write.rs", 5), ("volume/erase.rs", 1)];
-
     /// `file: needle` for every runner-only call outside the runner's two
-    /// files in `corpus` (`(path relative to src, production half)`), every
-    /// guard-only call outside those and `tape/contact.rs`, and every file
-    /// whose `finish_result(` count is not its entry points'.
+    /// files in `corpus` (`(path relative to src, production half)`), and
+    /// every guard-only call outside those and `tape/contact.rs`.
     fn stray_callers(corpus: &[(String, String)]) -> Vec<String> {
         let mut stray = Vec::new();
         for (path, prod) in corpus {
@@ -2197,16 +2199,6 @@ mod tests {
                 if prod.contains(needle) {
                     stray.push(format!("{path}: {needle}"));
                 }
-            }
-            let closes = prod.matches("finish_result(").count();
-            let allowed = FINISH_RESULT_AT
-                .iter()
-                .find(|(p, _)| p == path)
-                .map_or(0, |(_, n)| *n);
-            if closes != allowed {
-                stray.push(format!(
-                    "{path}: finish_result( {closes} times, its entry points {allowed}"
-                ));
             }
         }
         stray
@@ -2276,9 +2268,9 @@ mod tests {
     /// `ContactSlot::open` and `ContactGuard::open` stay `pub` library API,
     /// which src tests call; this holds production). A command reaches a
     /// contact through `ContactSlot::run`, `ContactSite::open_contact`/`run`
-    /// and `OpenContact::end`, which close it once and sweep it once; the
-    /// slot family alone is closed by its entry point's `finish_result`, at
-    /// the sites [`FINISH_RESULT_AT`] names.
+    /// and `OpenContact::end`, which close it once and then sweep it once
+    /// (issue #650 D1: the slot family too, whose entry points close
+    /// nothing).
     #[test]
     fn only_the_contact_runner_opens_closes_and_sweeps() {
         // The cut, both spellings, each on a file that has it.
@@ -2356,9 +2348,7 @@ mod tests {
                 "positive control: contact.rs, the definer, spells {needle}"
             );
         }
-        for (p, _) in FINISH_RESULT_AT {
-            runner(p);
-        }
+        runner("volume/erase.rs");
 
         let stray = stray_callers(&corpus);
         assert!(
@@ -2390,8 +2380,8 @@ mod tests {
                 "volume/stray.rs: .open(conn".to_string()
             ]
         );
-        // A raw guard open and its close are flagged outside the definer, and
-        // a `finish_result(` count that is not the entry points' is too.
+        // A raw guard open and its close are flagged outside the definer,
+        // an entry point's `finish_result(` among them.
         let guard = |path: &str, prod: &str| (path.to_string(), production_half(prod));
         let synthetic = vec![
             guard(
@@ -2411,8 +2401,9 @@ mod tests {
                 "volume/raw_guard.rs: ContactGuard::open".to_string(),
                 "volume/raw_guard.rs: open_with_identity(".to_string(),
                 "volume/raw_guard.rs: .finish(contact::OUTCOME".to_string(),
-                "volume/raw_guard.rs: finish_result( 1 times, its entry points 0".to_string(),
-                "volume/write.rs: finish_result( 1 times, its entry points 5".to_string(),
+                "volume/raw_guard.rs: finish_result(".to_string(),
+                "volume/erase.rs: finish_result(".to_string(),
+                "volume/write.rs: finish_result(".to_string(),
             ]
         );
     }

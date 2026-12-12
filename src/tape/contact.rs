@@ -548,10 +548,12 @@ impl<'a> ContactSite<'a> {
 /// records as a crash ([`ContactGuard::finish_result`]'s reason).
 ///
 /// The slot is the only arrangement where both hold: the entry point creates
-/// it [`empty`](ContactSlot::empty), hands it down, the inner function
-/// [`fill`](ContactSlot::fill)s it at the MAM read, and the entry point
-/// closes whatever is in it on the way out — including on the paths that
-/// never filled it, where closing nothing is exactly right.
+/// it [`empty`](ContactSlot::empty), hands it down, and the contact runner
+/// (`ContactSlot::run`, in `tape::contact_runner`) opens it at the MAM read
+/// and closes it once the command's body has returned, on every outcome,
+/// BEFORE the contact's sweep (issue #650 D1, ADR-0012 item 345). A path
+/// that never reached the read leaves the slot empty, and nothing is closed,
+/// which is exactly right.
 pub struct ContactSlot<'a> {
     guard: Option<ContactGuard<'a>>,
     /// The test seam [`ContactSite::with_drive_identity`] is for the read
@@ -634,8 +636,17 @@ impl<'a> ContactSlot<'a> {
         self.guard.insert(guard)
     }
 
-    /// Close whatever contact was made, returning the result unchanged.
-    /// A slot that was never opened closes nothing.
+    /// The contact this slot opened, taken out of it to be closed: the
+    /// contact runner closes a slot contact before its sweep (issue #650
+    /// D1). `None` when the slot was never opened, or was already taken.
+    pub(crate) fn take_opened(&mut self) -> Option<ContactGuard<'a>> {
+        self.guard.take()
+    }
+
+    /// Close whatever contact was opened by hand ([`open`](ContactSlot::open))
+    /// and is still in the slot, returning the result unchanged. A slot that
+    /// was never opened, or whose contact the runner already closed, closes
+    /// nothing.
     pub fn finish_result<T>(self, r: Result<T>) -> Result<T> {
         match self.guard {
             Some(guard) => guard.finish_result(r),
@@ -726,9 +737,9 @@ impl<'a> ContactGuard<'a> {
     ) -> ContactGuard<'a> {
         // The drive lock (issue #309; ADR-0012, 2026-10-07 item 29), held
         // from here until the process exits — past this contact's close,
-        // through the post-command health sweep a read path takes after it
-        // — so a `drive poll` never reads the log pages this command's own
-        // reading is owed. Waits briefly for a poll; never refuses.
+        // through the post-command health sweep every contact takes after it
+        // (issue #650 D1) — so a `drive poll` never reads the log pages this
+        // command's own reading is owed. Waits briefly for a poll; never refuses.
         crate::staging::lock::hold_drive_for_contact(conn, device);
         // Which drive (ADR-0013 §1, issue #314) — asked of the backend the
         // caller already resolved, never looked up again here. Only an

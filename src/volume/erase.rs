@@ -425,9 +425,10 @@ pub fn cartridge_erase_showing(
     let backend = crate::config::resolve_lto_backend(config, Some(device))?;
     let sg = backend.device_sg.clone();
     let mut chip = || media_detect::detect(device, &sg);
+    // The contact runner opens the contact at the chip read and closes it
+    // (issue #650 D1); a refusal above that read leaves the slot empty.
     let mut contact = ContactSlot::empty();
-    let r = erase_with_showing(conn, config, device, opts, &mut contact, &mut chip, show);
-    contact.finish_result(r)
+    erase_with_showing(conn, config, device, opts, &mut contact, &mut chip, show)
 }
 
 /// [`cartridge_erase`] with the chip and the contact's test seams injected.

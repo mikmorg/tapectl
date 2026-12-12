@@ -211,9 +211,10 @@ pub fn volume_init_barcoded(
 ) -> Result<Initialized> {
     // The contact cannot be opened here: every refusal above the MAM read
     // below — a label that already exists, no backend, an empty drive — is a
-    // command that never reached a cartridge. See [`ContactSlot`].
+    // command that never reached a cartridge. See [`ContactSlot`]: the
+    // contact runner opens it at the read and closes it (issue #650 D1).
     let mut contact = ContactSlot::empty();
-    let r = volume_init_contacted_barcoded(
+    volume_init_contacted_barcoded(
         conn,
         config,
         label,
@@ -225,8 +226,7 @@ pub fn volume_init_barcoded(
         barcode,
         &mut contact,
         ContactStore::Device,
-    );
-    contact.finish_result(r)
+    )
 }
 
 /// What [`volume_init`] made: the new volume's id, and the decision about the
@@ -1253,9 +1253,9 @@ pub fn volume_write_scoped(
     // `collection run` and `quick-archive` inherit — all three reach the
     // drive only through this function, so a guard of their own would
     // record one physical contact twice. See [`ContactSlot`] for why it
-    // cannot simply be opened here.
+    // cannot simply be opened here; the contact runner opens and closes it.
     let mut contact = ContactSlot::empty();
-    let r = volume_write_contacted(
+    volume_write_contacted(
         conn,
         paths,
         config,
@@ -1270,8 +1270,7 @@ pub fn volume_write_scoped(
         &mut contact,
         ContactStore::Device,
         only_stage_sets,
-    );
-    contact.finish_result(r)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2994,7 +2993,7 @@ pub fn volume_init_over_store_for_tests(
     store: &mut dyn Store,
 ) -> Result<()> {
     let mut slot = ContactSlot::empty();
-    let r = volume_init_contacted_barcoded(
+    volume_init_contacted_barcoded(
         conn,
         config,
         label,
@@ -3006,8 +3005,8 @@ pub fn volume_init_over_store_for_tests(
         None,
         &mut slot,
         ContactStore::Injected(store),
-    );
-    slot.finish_result(r).map(|_| ())
+    )
+    .map(|_| ())
 }
 
 /// Test seam for integration tests (tests/restore_memory.rs, #571): `volume write` over any
@@ -3023,7 +3022,7 @@ pub fn volume_write_over_store_for_tests(
     store: &mut dyn Store,
 ) -> Result<()> {
     let mut slot = ContactSlot::empty();
-    let r = volume_write_contacted(
+    volume_write_contacted(
         conn,
         paths,
         config,
@@ -3038,8 +3037,8 @@ pub fn volume_write_over_store_for_tests(
         &mut slot,
         ContactStore::Injected(store),
         None,
-    );
-    slot.finish_result(r).map(|_| ())
+    )
+    .map(|_| ())
 }
 
 /// Resume an interrupted write session for `label` — the cross-process half
@@ -3128,9 +3127,10 @@ pub fn volume_resume_asked(
 ) -> Result<PostSeal> {
     // See [`ContactSlot`]: resume refuses on the volume's status, on its
     // `writes` rows and on a missing backend long before it reads the MAM,
-    // and none of those refusals is a contact.
+    // and none of those refusals is a contact. The contact runner opens and
+    // closes it.
     let mut contact = ContactSlot::empty();
-    let r = volume_resume_contacted(
+    volume_resume_contacted(
         conn,
         paths,
         config,
@@ -3141,8 +3141,7 @@ pub fn volume_resume_asked(
         asked,
         &mut contact,
         ContactStore::Device,
-    );
-    contact.finish_result(r)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
