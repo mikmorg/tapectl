@@ -275,6 +275,64 @@ impl Operation {
         Operation::CartridgeErase,
         Operation::DriveEject,
     ];
+
+    /// The kind of reading (`health_logs.operation`, [`Reading`]) this
+    /// command's one post-command sweep records (ADR-0012 item 343): the
+    /// contact runner (`tape::contact_runner`) sweeps under it, so no call
+    /// site spells a `Reading` of its own. Exhaustive, with no wildcard: a
+    /// new operation does not compile until its reading is chosen here.
+    ///
+    /// Every read path is ONE kind, `restore` (issue #320): a reading's kind
+    /// says which way the tape was driven, and the exact command is already
+    /// on the contact and on every journal row.
+    ///
+    /// [`Reading`]: crate::tape::health::Reading
+    pub fn reading(self) -> crate::tape::health::Reading {
+        use crate::tape::health::Reading;
+        match self {
+            Operation::VolumeInit => Reading::Init,
+            Operation::VolumeWrite => Reading::Write,
+            Operation::VolumeResume => Reading::Resume,
+            Operation::VolumeVerify => Reading::Verify,
+            Operation::CartridgeErase => Reading::Erase,
+            Operation::DriveEject => Reading::Eject,
+            Operation::DrivePoll => Reading::Poll,
+            Operation::VolumeIdentify
+            | Operation::VolumeReadSlices
+            | Operation::VolumeCompactRead
+            | Operation::VolumeCompact
+            | Operation::VolumeRewrite
+            | Operation::RestoreUnit
+            | Operation::RestoreVolume
+            | Operation::RestoreRawVolume
+            | Operation::CatalogRebuild => Reading::Restore,
+        }
+    }
+
+    /// The `mam_journal.hook` of the one MAM read a slot contact (the write
+    /// paths and `cartridge erase`, [`ContactSlot`]) opens from: the
+    /// contact runner journals that read under it, right after the open.
+    /// `None` for every other operation, whose contact is a site's.
+    pub fn own_read_hook(self) -> Option<Hook> {
+        match self {
+            Operation::VolumeInit => Some(Hook::VolumeInit),
+            Operation::VolumeWrite => Some(Hook::VolumeWrite),
+            Operation::VolumeResume => Some(Hook::VolumeResume),
+            Operation::CartridgeErase => Some(Hook::CartridgeErase),
+            Operation::VolumeVerify
+            | Operation::VolumeIdentify
+            | Operation::VolumeReadSlices
+            | Operation::VolumeCompactRead
+            | Operation::VolumeCompact
+            | Operation::VolumeRewrite
+            | Operation::RestoreUnit
+            | Operation::RestoreVolume
+            | Operation::RestoreRawVolume
+            | Operation::CatalogRebuild
+            | Operation::DrivePoll
+            | Operation::DriveEject => None,
+        }
+    }
 }
 
 // ── What the caller already observed ──────────────────────────────────────
@@ -1246,6 +1304,54 @@ pub(crate) mod tests {
             "db fsck must be clean on a fresh catalog: {:?}",
             report.issues
         );
+    }
+
+    /// ADR-0012 item 343: the reading each command's one sweep records and
+    /// the hook each slot contact journals its read under, as one table by
+    /// value over [`Operation::ALL`] — a new operation changes this vector,
+    /// so it cannot slip in with a reading nobody chose. The pairs are
+    /// today's: what every call site spelled before the contact runner
+    /// took the spelling over.
+    #[test]
+    fn every_operation_has_its_reading_and_slot_operations_their_hook() {
+        use crate::tape::health::Reading;
+        let table: Vec<(&str, Reading, Option<Hook>)> = Operation::ALL
+            .iter()
+            .map(|op| (op.as_str(), op.reading(), op.own_read_hook()))
+            .collect();
+        assert_eq!(
+            table,
+            vec![
+                ("volume init", Reading::Init, Some(Hook::VolumeInit)),
+                ("volume write", Reading::Write, Some(Hook::VolumeWrite)),
+                ("volume resume", Reading::Resume, Some(Hook::VolumeResume)),
+                ("volume verify", Reading::Verify, None),
+                ("volume identify", Reading::Restore, None),
+                ("volume read-slices", Reading::Restore, None),
+                ("volume compact-read", Reading::Restore, None),
+                ("volume compact", Reading::Restore, None),
+                ("volume rewrite", Reading::Restore, None),
+                ("restore unit", Reading::Restore, None),
+                ("restore volume", Reading::Restore, None),
+                ("restore raw-volume", Reading::Restore, None),
+                ("catalog rebuild", Reading::Restore, None),
+                ("drive poll", Reading::Poll, None),
+                (
+                    "cartridge erase",
+                    Reading::Erase,
+                    Some(Hook::CartridgeErase)
+                ),
+                ("drive eject", Reading::Eject, None),
+            ],
+        );
+        // Every reading kind is some operation's: a kind no command records
+        // is the `read`/`clean` defect (ADR-0013 §4).
+        for reading in Reading::ALL {
+            assert!(
+                Operation::ALL.iter().any(|op| op.reading() == *reading),
+                "{reading:?} is no operation's reading"
+            );
+        }
     }
 
     /// The pinning test ADR-0013 §4 requires in place of a CHECK — and the
