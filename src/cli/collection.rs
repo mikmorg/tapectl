@@ -2164,8 +2164,8 @@ fn run_batch(
         let release = match report.release_warning {
             // Item 33: the copies are sealed and confirmed, so a failed
             // release is a warning and the run exits as before.
-            Some(warning) => crate::cli::volume::StagingRelease::Failed(warning),
-            None => crate::cli::volume::StagingRelease::of_outcome(
+            Some(warning) => crate::staging::post_seal::StagingRelease::Failed(warning),
+            None => crate::staging::post_seal::StagingRelease::of_outcome(
                 crate::staging::release::ReleaseOutcome {
                     cleaned: report.cleaned,
                     released_units: report.released_units,
@@ -2179,7 +2179,7 @@ fn run_batch(
         for line in out {
             println!("{line}");
         }
-        if let crate::cli::volume::StagingRelease::Failed(_) = release {
+        if let crate::staging::post_seal::StagingRelease::Failed(_) = release {
             for line in err {
                 eprintln!("{line}");
             }
@@ -2817,7 +2817,7 @@ mod checksum_mode_tests {
             release_warning: None,
             snapshot_path: None,
             snapshot_release_warning: None,
-            moved: crate::cli::volume::MoveAfterWrite::NotAsked,
+            moved: crate::staging::post_seal::MoveAfterWrite::NotAsked,
         };
         let stranded = stranded_paths(&report);
         assert_eq!(

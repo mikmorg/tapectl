@@ -1479,7 +1479,7 @@ pub struct RewriteReport {
     pub reclaimed_bytes: i64,
     pub resumed: bool,
     /// What happened to the staged slices after the full readback.
-    pub release: Option<crate::cli::volume::StagingRelease>,
+    pub release: Option<crate::staging::post_seal::StagingRelease>,
     /// Set when `--resume` found nothing left to write and closed the record
     /// instead: the staged slices were released because every one has a
     /// fully read back copy on another volume.
@@ -2379,12 +2379,15 @@ fn finish_from(
             "note": "the new volume is sealed and fully read back; the staged slices are no longer the only copy",
         }),
     )?;
-    report.release = Some(crate::cli::volume::release_staging_after_write(
-        conn,
-        config,
-        &destination,
-        keep_staging,
-    ));
+    report.release = Some(
+        crate::staging::post_seal::follow(
+            conn,
+            config,
+            &destination,
+            crate::staging::post_seal::AfterSeal::keeping(keep_staging),
+        )
+        .release,
+    );
     Ok(())
 }
 
@@ -4335,7 +4338,7 @@ mod tests {
         let report = rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap();
         assert!(matches!(
             report.release,
-            Some(crate::cli::volume::StagingRelease::Kept)
+            Some(crate::staging::post_seal::StagingRelease::Kept)
         ));
         assert_eq!(staged_files(&s.w.config).len(), 3);
         // The window is closed all the same: the hold lifted by the readback.
