@@ -2707,8 +2707,11 @@ fn restore_units_in_contact(
     let detail = (failed > 0)
         .then(|| TapectlError::Other(format!("{failed} of {} units not restored", units.len())));
     // The last cartridge's contact closes with the set's outcome and takes
-    // its one health reading; a swap closed the earlier ones.
-    supply.finish(detail.as_ref());
+    // its one health reading; a swap closed the earlier ones. A set with no
+    // unit failed still fails when its one corroboration did (an empty plan
+    // on the wrong tape), and its contact closes `failed` with that reason,
+    // never `ok` (issue #650 D8).
+    supply.finish(detail.as_ref().or(corroborated.as_ref().err()));
     if let Some(id) = volume_id {
         crate::db::phase_timings::record_drained(
             conn,
