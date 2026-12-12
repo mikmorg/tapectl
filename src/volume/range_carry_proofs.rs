@@ -7,8 +7,8 @@
 //! pieces: each tape is written by the real `volume write` over a
 //! [`MemStore`], each stage set by the real `stage create`. The rewrite runs
 //! the real [`rewrite::rewrite`] over [`MemSteps`], whose read, init and write
-//! are the real `compact_read`, `volume_init_contacted` and
-//! `volume_write_contacted` on a medium in memory, and whose erase leaves in
+//! are the real `compact_read`, `volume_init` and `volume_write` over a
+//! medium in memory (`WriteDrive::over`), and whose erase leaves in
 //! the catalog what `cartridge erase` leaves (the real erase needs a drive).
 //! No catalog row is made by hand.
 

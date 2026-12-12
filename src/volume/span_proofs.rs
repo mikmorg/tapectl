@@ -11,8 +11,8 @@
 //! dotfile as an operator edits it; `snapshot create` and `stage create` run
 //! the real tar and age. Each cartridge is registered and each volume made by
 //! the real `volume init` over a [`MemStore`], and each tape is written by the
-//! real `volume write` ([`write::volume_write_contacted`] with the store
-//! injected), followed by the release the CLI runs after it. The drive's
+//! real `volume write` ([`write::volume_write`] over
+//! [`write::WriteDrive::over`]), followed by the release the CLI runs after it. The drive's
 //! early warning is MemStore's own ([`MemStore::with_early_warning_after`]),
 //! armed where a test puts it ([`Warn`]). No catalog row is made by hand.
 

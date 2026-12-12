@@ -6,7 +6,7 @@
 //! unit is a folder registered by `unit init`, `snapshot create` and `stage
 //! create` run the real tar and age, each volume is made by the real `volume
 //! init` over a [`MemStore`], and each tape is written by the real `volume
-//! write` ([`write::volume_write_contacted`], the store injected) followed by
+//! write` ([`write::volume_write`] over [`write::WriteDrive::over`]) followed by
 //! the release the CLI runs after it. The shelves are `location add`'s and
 //! `volume move`'s. The only rows written by hand are a tape-only unit's
 //! status (where `unit mark-tape-only` needs a source that is gone).
