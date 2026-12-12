@@ -2005,10 +2005,9 @@ struct DriveWriteSteps<'a> {
     paths: &'a TapectlPaths,
     config: &'a Config,
     device: &'a str,
-    allow_missing_escrow: bool,
-    prewrite_hash: bool,
-    full_confirm: bool,
-    assume_yes: bool,
+    /// The write's flags, `force` false: [`WriteSteps::init`] and
+    /// [`WriteSteps::write`] each set it per call.
+    flags: write::WriteFlags,
     /// The staged sets the write takes: every one, or with `--for-location`
     /// those with need there (#493).
     scope: write::StagedScope,
@@ -2033,7 +2032,7 @@ impl WriteSteps for DriveWriteSteps<'_> {
             self.conn,
             self.config,
             label,
-            self.allow_missing_escrow,
+            self.flags.allow_missing_escrow,
             &self.scope,
         )
     }
@@ -2046,10 +2045,7 @@ impl WriteSteps for DriveWriteSteps<'_> {
                 label,
                 flags: write::WriteFlags {
                     force,
-                    allow_missing_escrow: false,
-                    prewrite_hash: false,
-                    full_confirm: false,
-                    assume_yes: false,
+                    ..self.flags
                 },
                 generation: None,
                 cartridge: write::CartridgeNaming {
@@ -2070,10 +2066,7 @@ impl WriteSteps for DriveWriteSteps<'_> {
                 label,
                 flags: write::WriteFlags {
                     force,
-                    allow_missing_escrow: self.allow_missing_escrow,
-                    prewrite_hash: self.prewrite_hash,
-                    full_confirm: self.full_confirm,
-                    assume_yes: self.assume_yes,
+                    ..self.flags
                 },
                 scope: write::WriteScope {
                     staged: self.scope.clone(),
@@ -2690,10 +2683,13 @@ pub fn run(
                 paths,
                 config,
                 device: &device,
-                allow_missing_escrow: *allow_missing_escrow,
-                prewrite_hash: *prewrite_hash,
-                full_confirm: *full_confirm,
-                assume_yes: yes,
+                flags: write::WriteFlags {
+                    force: false,
+                    allow_missing_escrow: *allow_missing_escrow,
+                    prewrite_hash: *prewrite_hash,
+                    full_confirm: *full_confirm,
+                    assume_yes: yes,
+                },
                 scope: match for_x_sets {
                     Some(ids) => write::StagedScope::ForLocation(ids),
                     None => write::StagedScope::Every,
@@ -7970,10 +7966,13 @@ mod tests {
                         paths: &paths,
                         config: &config,
                         device: "/nonexistent/tapectl-438-nst",
-                        allow_missing_escrow: false,
-                        prewrite_hash: false,
-                        full_confirm: true,
-                        assume_yes: true,
+                        flags: write::WriteFlags {
+                            force: false,
+                            allow_missing_escrow: false,
+                            prewrite_hash: false,
+                            full_confirm: true,
+                            assume_yes: true,
+                        },
                         scope: write::StagedScope::Every,
                         moved_to: Some("offsite".into()),
                         for_location: None,
