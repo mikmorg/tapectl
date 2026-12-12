@@ -1371,13 +1371,16 @@ Read error counter page  [0x3]
             drive_prod.len() < drive_full.len(),
             "positive control: drive.rs's test module was separated from its production half"
         );
-        // The fifth (ADR-0012 item 343): the contact runner, where the sweep
-        // moved from write.rs. Its sweep has no test module; the runner's
-        // own is cut the same way.
         // The sixth (ADR-0012 item 343): tape/contact.rs's production half,
         // whose `Operation::reading()` is the one place a command's reading
         // kind is chosen. Its test module is `pub(crate) mod tests`, cut on
-        // that spelling.
+        // that spelling. That match spells every kind, so since item 343
+        // half 2 below passes on it alone: what holds "every kind has a
+        // writer" is that every kind is some operation's reading (contact.rs's
+        // `every_operation_has_its_reading_and_slot_operations_their_hook`),
+        // every operation has a production writer (contact.rs's
+        // `the_operation_vocabulary_is_what_code_actually_writes`), and the
+        // runner sweeps every contact under its operation's reading.
         let contact_full = source_of("tape/contact.rs");
         let contact_prod = match contact_full.find("#[cfg(test)]\npub(crate) mod tests") {
             Some(i) => &contact_full[..i],
@@ -1387,6 +1390,9 @@ Read error counter page  [0x3]
             contact_prod.len() < contact_full.len(),
             "positive control: contact.rs's test module was separated from its production half"
         );
+        // The fifth (ADR-0012 item 343): the contact runner, where the sweep
+        // moved from write.rs. Its sweep has no test module; the runner's
+        // own is cut the same way.
         let sweep = source_of("tape/contact_runner/sweep.rs");
         let runner_full = source_of("tape/contact_runner.rs");
         let runner_prod = match runner_full.find("#[cfg(test)]\nmod tests") {

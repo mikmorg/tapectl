@@ -26,9 +26,11 @@ const LOG_TARGET: &str = "tapectl::volume::write";
 /// `operation` is the caller's own word for what it was doing, threaded
 /// through rather than hardcoded because several different commands land
 /// here. Issue #295 threaded it; migration 021 (issue #296) dropped the CHECK
-/// that had been forcing `volume resume` to call itself `write`, and the
-/// resume call site now passes [`health::Reading::Resume`]; `volume init`
-/// passes [`health::Reading::Init`] (issue #339).
+/// that had been forcing `volume resume` to call itself `write`. No call
+/// site passes it any more: the contact runner passes the site's or the
+/// slot's [`Operation::reading`] (contact.rs), which is
+/// [`health::Reading::Resume`] for `volume resume` and
+/// [`health::Reading::Init`] for `volume init` (issue #339; ADR-0012 item 343).
 ///
 /// `trigger` is the COMMAND, verbatim — the `cartridge_contacts.operation`
 /// vocabulary — which every `log_page_journal` row records (issue #298). A
@@ -45,8 +47,9 @@ const LOG_TARGET: &str = "tapectl::volume::write";
 /// sweep, no row, and never an error, so a restore cannot fail on its
 /// health reading.
 ///
-/// `probe` is the test seam (issue #320): [`HealthProbe::default`] — every
-/// production caller — asks the drive.
+/// `probe` is the test seam (issue #320): the contact runner builds it
+/// from the site's or the slot's injected log source and identity, and
+/// with neither (every production contact) it asks the drive.
 ///
 /// `session_id` names the `verification_sessions` row a reading belongs to
 /// (`volume verify`'s, issue #295), `None` everywhere else. The return says
@@ -393,8 +396,9 @@ pub(super) fn strict_sweep<'l>(
 /// Moved from `tape/poll.rs`'s `record` (ADR-0012 item 343); `trigger` and
 /// `reading` are the poll site's operation and its reading, which are
 /// `drive poll` and `poll`.
-/// The rows `volume::write::record_sweep_and_health` writes for a command's
-/// reading, but each journal and health INSERT waits out a busy catalog
+///
+/// The rows [`record_sweep_and_health`] (in this module) writes for a
+/// command's reading, but each journal and health INSERT waits out a busy catalog
 /// (`policy`), and a failure is RETURNED, one line each, not only warned: a
 /// command's sweep is bookkeeping beside its real work, and the poll's
 /// sweep is all of its work.
