@@ -362,8 +362,8 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
     // THE CONTACT BEGINS at the MAM read below (the contact runner opens it
     // there, journals that read and takes the one sweep): the read is the
     // first moment this command and a cartridge were in the same drive, and
-    // the contact's `volume_id` is NULL because no `volumes` row exists yet
-    // — `init` creates it below. Everything inside the body is inside the
+    // the contact opens with `volume_id` NULL because no `volumes` row exists
+    // yet — `init` creates it below. Everything inside the body is inside the
     // contact, including the six ADR-0010/ADR-0012 fact refusals, each of
     // which really did happen with a tape loaded.
     //
@@ -375,9 +375,9 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
     // `TapeStore` was dropped when that function returned, so the st close
     // (which writes the filemark that ends File 0) is INSIDE the swept
     // window — as it is for `volume write` and `volume resume` since issue
-    // #342 gave them this same shape. The reading names the volume when the
-    // init made one, and nothing when it refused — the contact itself names
-    // none either way, having opened before the row existed. Best-effort:
+    // #342 gave them this same shape. The contact and its reading both name
+    // the volume when the init made one (the body records it on the
+    // contact, issue #650 D4), and nothing when it refused. Best-effort:
     // nothing there can fail or refuse the init.
     contact.run(
         conn,
@@ -391,7 +391,7 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
         },
         || crate::tape::media_detect::detect(device, &backend.device_sg),
         |contact, det| {
-            volume_init_in_contact(
+            let made = volume_init_in_contact(
                 conn,
                 label,
                 device,
@@ -405,9 +405,14 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
                 det,
                 contact,
                 store,
-            )
+            );
+            // Issue #650 D4: the contact names the volume this init made,
+            // as its reading does; a refused init made none.
+            if let Ok(made) = &made {
+                contact.record_volume(made.volume_id);
+            }
+            made
         },
-        |r| r.as_ref().ok().map(|i| i.volume_id),
         |_, _| {},
     )
 }
@@ -1592,7 +1597,6 @@ pub(crate) fn volume_write_contacted<'c>(
                 store,
             )
         },
-        |_| Some(volume_id),
         |result, contact_id| {
             // Issue #338: native tape consumed per byte of data this write sent,
             // from the sweep above — read back from `log_page_journal` by contact
@@ -3421,7 +3425,6 @@ pub(crate) fn volume_resume_contacted<'c>(
                 store,
             )
         },
-        |_| Some(volume_id),
         |_, _| {},
     );
     result.map(|()| post_seal)
@@ -3546,7 +3549,6 @@ fn volume_resume_adopt_lost_contacted<'c>(
         },
         || crate::tape::media_detect::detect(device, &backend.device_sg),
         |_, det| adopt_lost_in_contact(conn, label, device, block_size, det, volume_id),
-        |_| Some(volume_id),
         |_, _| {},
     )
 }

@@ -685,6 +685,12 @@ pub struct ContactGuard<'a> {
     /// reading reads exactly the directory the open reading did (issue
     /// #301). `None` when the device has no usable basename.
     stats_dir: Option<PathBuf>,
+    /// The volume this contact is about, as opened or as learned
+    /// ([`record_volume`](ContactGuard::record_volume),
+    /// [`record_volume_required`](ContactGuard::record_volume_required)):
+    /// what the contact runner's reading and timings name, so the row and
+    /// the reading never disagree (issue #650 D4, ADR-0012 item 345).
+    volume: std::cell::Cell<Option<i64>>,
 }
 
 impl<'a> ContactGuard<'a> {
@@ -824,6 +830,7 @@ impl<'a> ContactGuard<'a> {
             operation,
             device: device.to_string(),
             stats_dir,
+            volume: std::cell::Cell::new(volume_id),
         }
     }
 
@@ -943,6 +950,8 @@ impl<'a> ContactGuard<'a> {
     /// not know has no volume to attach. Best-effort, like every contact
     /// write.
     pub fn record_volume(&self, volume_id: i64) {
+        // Known whether or not the row takes it (an inert guard has none).
+        self.volume.set(Some(volume_id));
         let Some(id) = self.id else {
             return;
         };
@@ -968,7 +977,14 @@ impl<'a> ContactGuard<'a> {
             "UPDATE cartridge_contacts SET volume_id = ?2 WHERE id = ?1",
             params![id, volume_id],
         )?;
+        self.volume.set(Some(volume_id));
         Ok(())
+    }
+
+    /// The volume this contact is about: the one it opened with, or the
+    /// last one recorded on it since. `None` when it names none.
+    pub(crate) fn volume(&self) -> Option<i64> {
+        self.volume.get()
     }
 
     /// [`journal_mam`](ContactGuard::journal_mam), but a failed INSERT is

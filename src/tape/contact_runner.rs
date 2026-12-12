@@ -17,8 +17,6 @@
 
 mod sweep;
 
-use std::cell::Cell;
-
 use rusqlite::Connection;
 
 use crate::config::{Config, LtoBackendConfig};
@@ -44,8 +42,9 @@ pub(crate) struct AtRead<'o> {
     pub(crate) operation: Operation,
     pub(crate) device: &'o str,
     pub(crate) backend: &'o LtoBackendConfig,
-    /// The contact ROW's volume: `None` for `volume init` (no row exists
-    /// yet) and `cartridge erase`.
+    /// The contact ROW's volume at its open: `None` for `volume init` (no
+    /// row exists yet; its body records the one it makes) and `cartridge
+    /// erase` (whose body records the one it erases).
     pub(crate) volume_id: Option<i64>,
     /// `Some(label)`: the read, the open and the journal are the
     /// "contact-open" phase, the sweep the "health-sweep" phase, and the
@@ -76,10 +75,13 @@ impl<'c> ContactSlot<'c> {
     ///    `closed_at` measure the command, not the sweep (issue #650 D1,
     ///    ADR-0012 item 345: every contact closes, then sweeps);
     /// 7. \[timed\] the "health-sweep" phase around ONE sweep of kind
-    ///    [`Operation::reading`], the trigger the operation, naming the
-    ///    volume `reading_volume` gives and this contact;
+    ///    [`Operation::reading`], the trigger the operation, naming this
+    ///    contact and its volume as the body left it
+    ///    ([`ContactGuard::record_volume`]; issue #650 D4: the row and the
+    ///    reading never disagree);
     /// 8. `after_sweep(&r, contact id)`;
-    /// 9. \[timed, with a volume\] the phase timings, drained.
+    /// 9. \[timed, with a volume\] the phase timings, drained, against
+    ///    that volume.
     ///
     /// The entry point has nothing left to close. Nothing here can fail the
     /// command: only `body`'s result is returned, unchanged. A body that
@@ -91,7 +93,6 @@ impl<'c> ContactSlot<'c> {
         at: AtRead<'_>,
         read: impl FnOnce() -> Detected,
         body: impl FnOnce(&ContactGuard<'c>, &Detected) -> Result<T>,
-        reading_volume: impl FnOnce(&Result<T>) -> Option<i64>,
         after_sweep: impl FnOnce(&Result<T>, Option<i64>),
     ) -> Result<T> {
         let phase = at.timed.map(|_| progress::phase("contact-open", None));
@@ -125,6 +126,7 @@ impl<'c> ContactSlot<'c> {
 
         let r = body(guard, &det);
         let contact_id = guard.id();
+        let volume = guard.volume();
         if let Some(guard) = self.take_opened() {
             let ending = Ending::of(&r);
             guard.finish(ending.outcome, ending.detail.as_deref());
@@ -135,7 +137,7 @@ impl<'c> ContactSlot<'c> {
             conn,
             at.config,
             at.device,
-            reading_volume(&r),
+            volume,
             contact_id,
             None,
             at.operation.reading(),
@@ -146,7 +148,7 @@ impl<'c> ContactSlot<'c> {
             phase.done();
         }
         after_sweep(&r, contact_id);
-        if let (Some(label), Some(volume_id)) = (at.timed, at.volume_id) {
+        if let (Some(label), Some(volume_id)) = (at.timed, volume) {
             phase_timings::record_drained(conn, label, phase_timings::Subject::Volume(volume_id));
         }
         r
@@ -254,9 +256,6 @@ impl<T> Follow<T> for Plain {}
 /// closed once and swept once.
 pub(crate) struct OpenContact<'c> {
     guard: ContactGuard<'c>,
-    /// The contact's volume, as opened or learned
-    /// ([`OpenContact::record_volume`]): the reading's and the timings'.
-    volume: Cell<Option<i64>>,
     sweep_phase: bool,
 }
 
@@ -276,7 +275,6 @@ impl ContactSite<'_> {
         }
         OpenContact {
             guard,
-            volume: Cell::new(volume_id),
             sweep_phase: phases.sweep,
         }
     }
@@ -310,11 +308,10 @@ impl<'c> OpenContact<'c> {
         self.guard.id()
     }
 
-    /// [`ContactGuard::record_volume`] — the same one UPDATE — and the
-    /// volume remembered for the reading and the timings.
+    /// [`ContactGuard::record_volume`] — the same one UPDATE — which the
+    /// guard remembers for the reading and the timings.
     pub(crate) fn record_volume(&self, volume_id: i64) {
         self.guard.record_volume(volume_id);
-        self.volume.set(Some(volume_id));
     }
 
     /// End the contact, on whatever outcome `r` is. The order, each step
@@ -368,7 +365,7 @@ impl<'c> OpenContact<'c> {
         log_source: Option<&'l std::cell::RefCell<dyn LogSource + 'l>>,
     ) {
         let contact_id = self.guard.id();
-        let volume = self.volume.get();
+        let volume = self.guard.volume();
         let ending = follow.ending(r);
         self.guard.finish(ending.outcome, ending.detail.as_deref());
         follow.after_close(contact_id, r);
@@ -1319,7 +1316,6 @@ mod tests {
                     assert_eq!(det.mam.load_count, Some(41), "the body has the one read");
                     Ok(guard.id())
                 },
-                |_| None,
                 |_, _| {},
             );
             let cid = slot.finish_result(r).unwrap().expect("a live contact");
@@ -1379,7 +1375,6 @@ mod tests {
                         Err(TapectlError::Other("refused inside the contact".into()))
                     }
                 },
-                |_| Some(vid),
                 |_, _| {},
             );
             assert_eq!(
@@ -1443,7 +1438,6 @@ mod tests {
                 at_open.set(drive_of_contact(&conn, cid));
                 Ok(cid)
             },
-            |_| None,
             |_, _| {},
         );
         let cid = slot.finish_result(r).unwrap();
@@ -1535,7 +1529,6 @@ mod tests {
                 at(&config, Operation::VolumeWrite, None),
                 || chip(1),
                 |_, _| -> Result<()> { panic!("killed inside the contact") },
-                |_| None,
                 |_, _| {},
             )
         }));
@@ -1576,7 +1569,6 @@ mod tests {
             },
             || chip(1),
             |guard, _| Ok(guard.id()),
-            |_| Some(vid),
             |r, contact_id| {
                 assert_eq!(r.as_ref().unwrap(), &contact_id);
                 let cid = contact_id.unwrap();
@@ -1765,14 +1757,14 @@ mod tests {
         );
     }
 
-    /// R7. The reading's volume is the command's fact: a slot names what
-    /// its `reading_volume` says (`volume init`: the volume it made, while
-    /// its contact names none; `cartridge erase`: none, while its contact
-    /// names the volume it erased); a site names its contact's volume, as
-    /// opened or as learned through `OpenContact::record_volume`; and a
-    /// follow-up may name a session (`volume verify`'s).
+    /// R7. The reading names the contact's volume, as opened or as learned
+    /// (issue #650 D4: the row and the reading never disagree): a slot's,
+    /// as `volume init` records the volume it made and `cartridge erase`
+    /// the volume it erases; a site's, as opened or as learned through
+    /// `OpenContact::record_volume`; and a follow-up may name a session
+    /// (`volume verify`'s).
     #[test]
-    fn the_reading_names_the_contacts_volume_unless_the_command_says_otherwise() {
+    fn the_reading_names_the_contacts_volume_as_opened_or_as_learned() {
         let health = |conn: &Connection| -> (Option<i64>, Option<i64>) {
             conn.query_row("SELECT volume_id, session_id FROM health_logs", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -1785,7 +1777,8 @@ mod tests {
         };
         let config = runner_config();
 
-        // Init: the contact names none, the reading the made volume.
+        // Init: the volume it made, recorded on the contact by its body,
+        // is named by the reading too.
         let conn = crate::db::open_memory().unwrap();
         let made = volume(&conn, "RUN-MADE");
         let src = std::cell::RefCell::new(FixtureSource::default());
@@ -1794,17 +1787,20 @@ mod tests {
             &conn,
             at(&config, Operation::VolumeInit, None),
             || chip(1),
-            |_, _| Ok(made),
-            |r| r.as_ref().ok().copied(),
+            |guard, _| {
+                guard.record_volume(made);
+                Ok(made)
+            },
             |_, _| {},
         );
         slot.finish_result(r).unwrap();
         assert_eq!(
             (contact_volume(&conn), health(&conn)),
-            (None, (Some(made), None))
+            (Some(made), (Some(made), None))
         );
 
-        // Erase: the contact names the volume, the reading none.
+        // Erase: the volume it stamps on the contact, named by the reading
+        // too.
         let conn = crate::db::open_memory().unwrap();
         let erased = volume(&conn, "RUN-ERASED");
         let src = std::cell::RefCell::new(FixtureSource::default());
@@ -1814,13 +1810,12 @@ mod tests {
             at(&config, Operation::CartridgeErase, None),
             || chip(1),
             |guard, _| guard.record_volume_required(erased),
-            |_| None,
             |_, _| {},
         );
         slot.finish_result(r).unwrap();
         assert_eq!(
             (contact_volume(&conn), health(&conn)),
-            (Some(erased), (None, None))
+            (Some(erased), (Some(erased), None))
         );
 
         // A site: the volume it opened with.
@@ -2010,8 +2005,7 @@ mod tests {
                     at(&config, op, None),
                     || chip(1),
                     |_, _| Ok(()),
-                    |_| None,
-                    |_, _| {},
+                        |_, _| {},
                 );
                 slot.finish_result(r).unwrap();
             } else {

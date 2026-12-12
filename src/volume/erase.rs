@@ -479,7 +479,6 @@ pub(crate) fn erase_with_showing<'c>(
         },
         move || before,
         |guard, before| erase_in_contact(conn, device, opts, drive_gen, before, chip, guard, show),
-        |_| None,
         |_, _| {},
     )
 }
