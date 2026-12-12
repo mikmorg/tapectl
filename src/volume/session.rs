@@ -562,7 +562,10 @@ pub enum ExecuteOutcome {
 /// own File-0 pointer, none of the three inferred (see
 /// `resume_reconfirm_eligible`). `seal()` must NEVER run on this path
 /// (sacred invariant 1) — the tape is already sealed; resume re-enters
-/// `confirm` directly on the `SealedPending` it already is.
+/// `confirm` directly on the `SealedPending` it already is. A seal this
+/// tapectl must not interpret, where File 0's identity and seal pointer
+/// match, is neither: the resume refuses with an error (#649 P5), as it does
+/// a matching File 0 stating such a requirement (#649 P4).
 pub enum ResumeOutcome {
     Ready(ReadyToSeal),
     Interrupted(InterruptedSession),
@@ -2329,6 +2332,18 @@ impl InterruptedSession {
         )
     }
 
+    /// The end of a resume's refusal that wrote nothing: the state the
+    /// session's rows are really in. An adopted `aborted` session (#280) is
+    /// not `interrupted`; its rows stay `aborted`.
+    fn nothing_written(&self) -> &'static str {
+        if self.adopted_from_aborted {
+            "Nothing was written; the session's `writes` rows stay `aborted` and the sealed \
+             cartridge is untouched."
+        } else {
+            "Nothing was written; the session stays `interrupted`."
+        }
+    }
+
     /// Resume the same session against the same tape —
     /// `docs/design/layout-session.md`'s Resume rule, verbatim: revalidate
     /// the Layout (staged slices present at their recorded size — full-hashed
@@ -2350,7 +2365,11 @@ impl InterruptedSession {
     /// — this is exactly what THIS session's own `seal()` left behind, and
     /// resume skips straight to re-entering `confirm` instead of
     /// quarantining. Any of the three failing keeps the original rule:
-    /// mismatch = divergence = quarantine, not overwrite.
+    /// mismatch = divergence = quarantine, not overwrite. A seal this
+    /// tapectl must not interpret (§1.2 rule 1), found where the first two
+    /// hold, is refused, naming its requirement: neither re-confirmed nor
+    /// quarantined (#649 P5). So is a matching File 0 that states such a
+    /// requirement, on a tape with no seal recorded (#649 P4).
     ///
     /// Caller note: this requires only that `self` carry a valid
     /// `BuiltLayout`, however it was sourced — either the same in-memory
@@ -2514,7 +2533,23 @@ impl InterruptedSession {
                         warning_in_data,
                     }));
                 }
-                // sealed_at is NULL: the seal is still genuinely owed.
+                // sealed_at is NULL: the seal is still genuinely owed, and
+                // what follows writes. #649 P4 (ADR-0012 item 345): a File 0
+                // whose identity matches but which states a feature this
+                // tapectl does not know (`volume-format-v3.md` §1.2 rule 1)
+                // is refused first, in the words every reader refuses it
+                // with; never written past, never quarantined. (`Blank` read
+                // no File 0, so there is nothing to ask.)
+                if let Some(file0) = facts.file0() {
+                    if let Err(why) =
+                        format::check_id_thunk_readable(&String::from_utf8_lossy(file0))
+                    {
+                        return Err(TapectlError::Other(format!(
+                            "volume resume: {why}. {}",
+                            self.nothing_written()
+                        )));
+                    }
+                }
                 // Fall through to the two-case cursor rule exactly as
                 // before.
             }
@@ -2664,8 +2699,8 @@ impl InterruptedSession {
                     // re-confirmed, never quarantined.
                     Reconfirm::Refuse(why) => {
                         return Err(TapectlError::Other(format!(
-                            "volume resume: {why}. Nothing was written; the session stays \
-                             `interrupted`."
+                            "volume resume: {why}. {}",
+                            self.nothing_written()
                         )));
                     }
                     Reconfirm::Quarantine => None,
