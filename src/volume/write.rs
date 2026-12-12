@@ -6120,6 +6120,10 @@ impl SealedHolder {
 /// And knowing `sealed` (ADR-0012 item 216): what this catalog holds of the
 /// sealed volume [`ContactOutcome::AlreadySealed`] found, which chooses the
 /// way on that refusal offers and nothing else.
+///
+/// Not the whole decision: before it, [`check_fresh_write_contact_on`]
+/// refuses a matching File 0 that §1.2 rule 1 refuses, which `--force`
+/// cannot override (#649 P4, ADR-0012 item 345).
 fn decide_fresh_write_contact_on(
     outcome: &ContactOutcome,
     label: &str,
@@ -6342,6 +6346,24 @@ fn check_fresh_write_contact_on(
     catalog: Option<&Connection>,
 ) -> Result<Option<binding::BlankProof>> {
     let (outcome, facts) = session::contact_report(store, label, volume_uuid, seal_position);
+    // #649 P4 (ADR-0012 item 345): a File 0 whose identity MATCHES, so the
+    // write would continue this tape, but which states a feature this
+    // tapectl does not know (`volume-format-v3.md` §1.2 rule 1), is refused
+    // first, in the words every reader refuses it with, and `--force` does
+    // not reach it. Only on a match (the CTO, 2026-12-12): a mismatched
+    // File 0 is overwritten, not continued, and an overwrite interprets
+    // nothing, so it stays `decide_fresh_write_contact_on`'s, `--force`
+    // included. The bytes are the ones the contact already read.
+    if matches!(outcome, ContactOutcome::Matches) {
+        if let Some(file0) = facts.file0() {
+            if let Err(why) = format::check_id_thunk_readable(&String::from_utf8_lossy(file0)) {
+                return Err(TapectlError::Other(format!(
+                    "refusing to write volume \"{label}\" (uuid {volume_uuid}): {why}. Nothing \
+                     was written, and --force cannot override this."
+                )));
+            }
+        }
+    }
     let sealed = match (&outcome, catalog) {
         (ContactOutcome::AlreadySealed { .. }, Some(conn)) => {
             SealedHolder::of(conn, facts.file0())?
@@ -23405,6 +23427,166 @@ mod tests {
 
             assert_one_write_sweep(&conn, cid, volume_id);
             assert_each_page_read_once(&src.borrow().reads);
+        }
+
+        /// File 0 as `fw_id_thunk_bytes` writes it, its `requires` naming
+        /// `feature` instead (`volume-format-v3.md` §1.2 rule 1).
+        fn file_zero_requiring(label: &str, uuid: &str, feature: &str) -> Vec<u8> {
+            let text = String::from_utf8(fw_id_thunk_bytes(label, uuid, 8)).unwrap();
+            let swapped = text.replacen(
+                "requires = [\"mlkem768x25519\"]",
+                &format!("requires = [\"{feature}\"]"),
+                1,
+            );
+            assert_ne!(swapped, text, "the fixture's File 0 states `requires`");
+            swapped.into_bytes()
+        }
+
+        /// One `volume write` of `label` (its catalog uuid `FW_UUID`) onto a
+        /// tape whose File 0 is `file0` and nothing else: the catalog, the
+        /// tape after, and what the write returned.
+        fn write_onto_file_zero(
+            label: &str,
+            file0: Vec<u8>,
+            force: bool,
+            tmp: &std::path::Path,
+        ) -> (Connection, i64, MemStore, std::result::Result<(), String>) {
+            use crate::tape::log_pages::tests::FixtureSource;
+            let (conn, mut config, volume_id) = swept_write_fixture(label, tmp);
+            config.backends.lto[0].capacity_override = Some("2400G".into());
+            conn.execute(
+                "UPDATE volumes SET uuid = ?1 WHERE id = ?2",
+                params![FW_UUID, volume_id],
+            )
+            .unwrap();
+            let paths = TapectlPaths::new(tmp.join("home"));
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            let mut store = MemStore::new(512 * 1024);
+            fw_put_file(&mut store, 0, file0);
+            let r = {
+                let mut slot = ContactSlot::empty()
+                    .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                    .with_log_source(&src);
+                let r = volume_write_contacted(
+                    &conn,
+                    &paths,
+                    &config,
+                    label,
+                    GENCHK_DEVICE,
+                    512 * 1024,
+                    force,
+                    false,
+                    false,
+                    false, // --full-confirm
+                    true,
+                    &mut slot,
+                    ContactStore::Injected(&mut store),
+                    None,
+                );
+                slot.finish_result(r).map_err(|e| e.to_string())
+            };
+            (conn, volume_id, store, r)
+        }
+
+        /// #649 P4 on the fresh write (ADR-0012 items 344 and 345): a File 0
+        /// whose identity MATCHES this volume, so the write would continue
+        /// this tape, but which states a feature this tapectl does not know
+        /// (`volume-format-v3.md` §1.2 rule 1), with no seal. The contact
+        /// reads it as `Matches` (asserted as the premise); every reader
+        /// refuses it first, and so must the write: in the readers' words
+        /// (`format::check_id_thunk_readable`), inside the write's refusal
+        /// frame, before anything is written, and `--force` does not reach
+        /// it.
+        #[test]
+        fn a_write_refuses_a_matching_file_zero_it_must_not_interpret_even_with_force() {
+            const LABEL: &str = "SW-P4";
+            let file0 = file_zero_requiring(LABEL, FW_UUID, "future-feature");
+            let why =
+                crate::volume::format::check_id_thunk_readable(&String::from_utf8_lossy(&file0))
+                    .unwrap_err()
+                    .to_string();
+            let mut premise = MemStore::new(512 * 1024);
+            fw_put_file(&mut premise, 0, file0.clone());
+            assert_eq!(
+                session::check_tape_contact(&mut premise, LABEL, FW_UUID, None),
+                ContactOutcome::Matches,
+                "premise: the contact alone reads this File 0 as a match"
+            );
+
+            for force in [false, true] {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let (conn, volume_id, store, r) =
+                    write_onto_file_zero(LABEL, file0.clone(), force, tmp.path());
+                let err = r.expect_err(&format!("force={force}: the write must refuse"));
+                assert_eq!(
+                    err,
+                    format!(
+                        "refusing to write volume \"{LABEL}\" (uuid {FW_UUID}): {why}. Nothing \
+                         was written, and --force cannot override this."
+                    ),
+                    "force={force}: the readers' words, verbatim, in the write's frame"
+                );
+                assert_eq!(
+                    store.files,
+                    vec![file0.clone()],
+                    "force={force}: nothing written; File 0 is all the tape holds, as it was"
+                );
+                let writes: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM writes", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(writes, 0, "force={force}: refused before `plan`");
+                let status: String = conn
+                    .query_row(
+                        "SELECT status FROM volumes WHERE id = ?1",
+                        params![volume_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(status, "initialized", "force={force}");
+            }
+        }
+
+        /// The other side of #649 P4's reach (CTO, 2026-12-12; ADR-0012 item
+        /// 345): File 0 names ANOTHER volume and states a feature this
+        /// tapectl does not know. The write would not continue that tape, it
+        /// would overwrite it, and an overwrite interprets nothing: without
+        /// `--force` it is the plain mismatch, and with it the write goes
+        /// ahead and seals, as before the fix. Green before and after.
+        #[test]
+        fn a_forced_write_still_overwrites_a_foreign_file_zero_it_must_not_interpret() {
+            const LABEL: &str = "SW-P4F";
+            let file0 = file_zero_requiring(
+                "WRONGVOL",
+                "00000000-0000-0000-0000-000000000000",
+                "future-feature",
+            );
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (_conn, _, store, r) =
+                write_onto_file_zero(LABEL, file0.clone(), false, tmp.path());
+            let err = r.expect_err("without --force a mismatch refuses");
+            assert!(
+                err.contains("identifies a DIFFERENT volume") && err.contains("WRONGVOL"),
+                "{err}"
+            );
+            assert_eq!(store.files, vec![file0.clone()], "nothing written");
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (conn, volume_id, store, r) = write_onto_file_zero(LABEL, file0, true, tmp.path());
+            r.expect("--force overwrites a foreign File 0, whatever it requires");
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM volumes WHERE id = ?1",
+                    params![volume_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "sealed");
+            let ours = String::from_utf8_lossy(&store.files[0]).into_owned();
+            assert!(
+                ours.contains(LABEL) && ours.contains(FW_UUID) && !ours.contains("WRONGVOL"),
+                "File 0 is now this volume's: {ours}"
+            );
         }
 
         /// Issue #342, the once-per-contact half for `volume write`: the
