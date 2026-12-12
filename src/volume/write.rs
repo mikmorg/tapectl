@@ -21333,6 +21333,55 @@ mod tests {
             assert_eq!(outcome.as_deref(), Some("failed"));
         }
 
+        /// Issue #650 D3 (ADR-0012 item 345): a read-slices or compact-read
+        /// whose label the catalog does not know has no volume to record its
+        /// phases against, so it drains them (left in the session log only),
+        /// as verify, raw-volume and the loaded-restore refusal drain theirs.
+        /// Left on the thread, a later command in the same process would
+        /// record them under its own label.
+        #[test]
+        fn a_read_whose_volume_does_not_resolve_drains_its_phases() {
+            for operation in [Operation::VolumeReadSlices, Operation::VolumeCompactRead] {
+                let conn = crate::db::open_memory().unwrap();
+                let data = b"phases of a read with no volume, repeated. ".repeat(4);
+                let mut store = mem_store_v2_tape("D3-UNKNOWN", &data, &data);
+                let tmp = tempfile::TempDir::new().unwrap();
+                let mut config = Config::default();
+                config.staging.directory = tmp.path().to_string_lossy().into_owned();
+                let _capture = crate::progress::start_capture();
+
+                let err = match operation {
+                    Operation::VolumeReadSlices => read_slices(
+                        &conn,
+                        &config,
+                        "D3-UNKNOWN",
+                        "d3-unit",
+                        None,
+                        &mut store,
+                        site(operation),
+                    )
+                    .map(|_| ()),
+                    _ => compact_read(&conn, &config, "D3-UNKNOWN", &mut store, site(operation))
+                        .map(|_| ()),
+                }
+                .unwrap_err();
+
+                assert!(
+                    matches!(err, TapectlError::VolumeNotFound(_)),
+                    "{operation:?}: {err}"
+                );
+                assert_eq!(contact_count(&conn), 1, "positive control: a contact");
+                let left: Vec<String> = crate::progress::drain()
+                    .into_iter()
+                    .map(|p| p.phase)
+                    .collect();
+                assert!(
+                    left.is_empty(),
+                    "{operation:?}: phases left for a later command to record: {left:?}"
+                );
+            }
+        }
+
         // ── issue #320: every read seam here takes ONE post-command health
         //    reading per contact; verify's seam takes none of its own ──
 
