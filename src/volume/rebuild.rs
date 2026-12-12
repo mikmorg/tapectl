@@ -843,8 +843,8 @@ pub fn rebuild_from_store(
     site.run(
         conn,
         None,
-        crate::tape::contact_runner::Phases::NONE,
-        crate::tape::contact_runner::Timings::None,
+        // Its phases (issue #650 D5) name no catalog volume: drained (D3).
+        crate::tape::contact_runner::Timings::Drain,
         |guard| {
             let r = rebuild_contacted(
                 conn,
@@ -4693,6 +4693,26 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap()
+        }
+
+        /// Issue #650 D5 (ADR-0012 item 345): every contact takes its
+        /// "contact-open" and "health-sweep" phases; `catalog rebuild` took
+        /// neither.
+        #[test]
+        fn a_rebuild_takes_its_open_and_sweep_phases() {
+            let mut t = short_tape::short_tape();
+            let fresh = crate::db::open_memory().unwrap();
+            let (_, started) = crate::progress::phases_started_in(|| rebuild_into(&fresh, &mut t));
+            let contacts: i64 = fresh
+                .query_row("SELECT COUNT(*) FROM cartridge_contacts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(contacts, 1, "positive control: one contact");
+            let n = |p: &str| started.iter().filter(|s| *s == p).count();
+            assert_eq!(
+                (n("contact-open"), n("health-sweep")),
+                (1, 1),
+                "catalog rebuild: {started:?}"
+            );
         }
 
         /// THE pin: a rebuild of a short tape gives the rows the write that

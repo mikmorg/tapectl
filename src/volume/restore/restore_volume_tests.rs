@@ -425,6 +425,51 @@ fn the_wrong_tape_refuses_the_set_after_one_file0_read() {
     assert!(all.iter().all(|r| r.outcome == "failed"), "{all:?}");
 }
 
+/// Issue #650 D8 (ADR-0012 item 345): a set with nothing planned, on the
+/// wrong tape. The one corroboration fails and so does the command; its
+/// contact closes `failed` with the corroboration's reason, never `ok`.
+#[test]
+fn an_empty_set_on_the_wrong_tape_closes_its_contact_failed() {
+    let mut h = three("MU-EMPTY");
+    h.volume("MU-EMPTY-OTHER");
+    let other = h.tapes["MU-EMPTY-OTHER"].files[0].clone();
+    h.tapes.get_mut("MU-EMPTY").unwrap().files[0] = other;
+    let (mut bay, reads) = spied_bay(&h, "MU-EMPTY");
+    let err = restore_units_from_bay(
+        &h.conn,
+        &h.paths,
+        &h.config,
+        "MU-EMPTY",
+        &[],
+        &RestoreOptions::default(),
+        false,
+        &mut bay,
+        volume_site(&h),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("wrong tape"), "{err}");
+    assert_eq!(
+        *reads.borrow(),
+        vec![0],
+        "positive control: File 0 was read"
+    );
+    let contacts = contact_rows(&h.conn);
+    assert_eq!(contacts.len(), 1, "{contacts:?}");
+    assert_eq!(
+        contacts[0].2.as_deref(),
+        Some("failed"),
+        "a restore that failed closed its contact: {contacts:?}"
+    );
+    assert!(
+        contacts[0]
+            .3
+            .as_deref()
+            .is_some_and(|d| d.contains("wrong tape")),
+        "the detail is the corroboration's reason: {contacts:?}"
+    );
+}
+
 /// A dry run plans the whole set -- the version and slices of each unit, in
 /// tape order -- and touches nothing: no drive, no contact, no row.
 #[test]

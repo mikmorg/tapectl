@@ -903,6 +903,29 @@ pub fn start_capture() -> SessionGuard {
     start_session(None, "capture", Display::Off, false)
 }
 
+/// Run `f` inside a session whose log is kept, and give back what `f`
+/// returned and the name of every phase it started, in order: the session
+/// log is the one trace a phase leaves once it is recorded or drained
+/// (issue #650 D5's tests).
+#[cfg(test)]
+pub(crate) fn phases_started_in<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let session = start_session(Some(dir.path()), "phases", Display::Off, false);
+    let log = session
+        .log_path()
+        .expect("a session given a log directory keeps a log")
+        .to_path_buf();
+    let out = f();
+    drop(session);
+    let text = std::fs::read_to_string(&log).unwrap();
+    let started = text
+        .lines()
+        .filter_map(|l| l.split_once("phase start: "))
+        .map(|(_, rest)| rest.split(" (").next().unwrap_or(rest).to_string())
+        .collect();
+    (out, started)
+}
+
 // --- phases ------------------------------------------------------------------
 
 /// An open phase. End it with [`Phase::done`]; dropped without that (an
@@ -1159,6 +1182,31 @@ pub fn note_if_slow(what: &str, took: Duration) {
 pub fn drain() -> Vec<PhaseTiming> {
     match current() {
         Some(r) => std::mem::take(&mut r.lock().finished),
+        None => Vec::new(),
+    }
+}
+
+/// Where this thread's ended phases stand now: hand it to [`drain_from`]
+/// to take only the phases that end after this call. `0` with no session.
+pub fn finished_mark() -> usize {
+    match current() {
+        Some(r) => r.lock().finished.len(),
+        None => 0,
+    }
+}
+
+/// The phases ended on this thread's session since `mark` was taken
+/// ([`finished_mark`]), oldest first, leaving every one ended before it for
+/// an enclosing operation to [`drain`]: a contact run inside another
+/// command's work records its own phases and no one else's (issue #650
+/// D5). Empty with no session.
+pub fn drain_from(mark: usize) -> Vec<PhaseTiming> {
+    match current() {
+        Some(r) => {
+            let mut st = r.lock();
+            let at = mark.min(st.finished.len());
+            st.finished.split_off(at)
+        }
         None => Vec::new(),
     }
 }

@@ -30,7 +30,7 @@ use crate::config::{Config, LtoBackendConfig, TapectlPaths};
 use crate::error::{Result, TapectlError, EXIT_SUCCESS};
 use crate::staging::lock::{self, DriveLockState};
 use crate::tape::contact::{ContactSite, Medium, Operation, OUTCOME_FAILED, OUTCOME_OK};
-use crate::tape::contact_runner::{Ending, Follow, Phases, Timings};
+use crate::tape::contact_runner::{Ending, Follow, Timings};
 use crate::tape::drive_identity::{self, DriveIdentity};
 use crate::tape::ioctl::{self, CartridgeState, TapeNodeStatus};
 use crate::tape::lbp;
@@ -1855,7 +1855,7 @@ pub fn eject(
     if let Some(root) = probe.sysfs_root {
         site = site.with_sysfs_root(root);
     }
-    let open = site.open_contact(conn, None, Phases::NONE);
+    let open = site.open_contact(conn, None);
     report.contact_id = open.id();
     open.guard()
         .journal_mam(Operation::DriveEject, Hook::DriveEject, &mam_read.capture);
@@ -1876,7 +1876,10 @@ pub fn eject(
             what: &what,
             device,
         },
-        Timings::None,
+        // Its "contact-open" and "health-sweep" phases (issue #650 D5) name
+        // no catalog volume, so they are drained, never left for a later
+        // command to record under its own label (D3).
+        Timings::Drain,
         probe.log_source,
     );
     Ok(report)
@@ -3577,6 +3580,23 @@ mod tests {
         .expect("the lock is obtainable under a temp home");
         let seen = std::mem::take(&mut *source.borrow_mut());
         (report, seen)
+    }
+
+    /// Issue #650 D5 (ADR-0012 item 345): every contact takes its
+    /// "contact-open" and "health-sweep" phases; `drive eject` took
+    /// neither.
+    #[test]
+    fn an_eject_takes_its_open_and_sweep_phases() {
+        let mut env = eject_env();
+        let ((report, _), started) =
+            crate::progress::phases_started_in(|| run_swept_eject(&mut env, Ok(())));
+        assert!(report.contact_id.is_some(), "positive control: a contact");
+        let n = |p: &str| started.iter().filter(|s| *s == p).count();
+        assert_eq!(
+            (n("contact-open"), n("health-sweep")),
+            (1, 1),
+            "drive eject: {started:?}"
+        );
     }
 
     /// ADR-0013 (2026-09-23 evening): every contact takes one post-command

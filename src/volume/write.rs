@@ -13,7 +13,7 @@ use crate::policy::coverage;
 use crate::progress;
 use crate::staging;
 use crate::tape::contact::{self, ContactSite, ContactSlot, Medium, Operation};
-use crate::tape::contact_runner::{AtRead, Ending, OpenContact, Phases, Plain, Swept, Timings};
+use crate::tape::contact_runner::{AtRead, Ending, OpenContact, Plain, Swept, Timings};
 use crate::tape::feed_ratio;
 use crate::tape::mam_journal::MamReads;
 use crate::tape::media_detect::MediumDecision;
@@ -211,9 +211,10 @@ pub fn volume_init_barcoded(
 ) -> Result<Initialized> {
     // The contact cannot be opened here: every refusal above the MAM read
     // below — a label that already exists, no backend, an empty drive — is a
-    // command that never reached a cartridge. See [`ContactSlot`].
+    // command that never reached a cartridge. See [`ContactSlot`]: the
+    // contact runner opens it at the read and closes it (issue #650 D1).
     let mut contact = ContactSlot::empty();
-    let r = volume_init_contacted_barcoded(
+    volume_init_contacted_barcoded(
         conn,
         config,
         label,
@@ -225,8 +226,7 @@ pub fn volume_init_barcoded(
         barcode,
         &mut contact,
         ContactStore::Device,
-    );
-    contact.finish_result(r)
+    )
 }
 
 /// What [`volume_init`] made: the new volume's id, and the decision about the
@@ -362,8 +362,8 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
     // THE CONTACT BEGINS at the MAM read below (the contact runner opens it
     // there, journals that read and takes the one sweep): the read is the
     // first moment this command and a cartridge were in the same drive, and
-    // the contact's `volume_id` is NULL because no `volumes` row exists yet
-    // — `init` creates it below. Everything inside the body is inside the
+    // the contact opens with `volume_id` NULL because no `volumes` row exists
+    // yet — `init` creates it below. Everything inside the body is inside the
     // contact, including the six ADR-0010/ADR-0012 fact refusals, each of
     // which really did happen with a tape loaded.
     //
@@ -373,11 +373,12 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
     // the `?`s inside `volume_init_in_contact` all return to the runner, so
     // a refusal after the MAM read is swept exactly as a success is. The
     // `TapeStore` was dropped when that function returned, so the st close
-    // (which writes the filemark that ends File 0) is INSIDE the swept
-    // window — as it is for `volume write` and `volume resume` since issue
-    // #342 gave them this same shape. The reading names the volume when the
-    // init made one, and nothing when it refused — the contact itself names
-    // none either way, having opened before the row existed. Best-effort:
+    // (which writes the filemark that ends File 0) comes before the
+    // contact's close, and the sweep after both (issue #650 D1) — as for
+    // `volume write` and `volume resume`, which issue #342 gave this same
+    // shape. The contact and its reading both name
+    // the volume when the init made one (the body records it on the
+    // contact, issue #650 D4), and nothing when it refused. Best-effort:
     // nothing there can fail or refuse the init.
     contact.run(
         conn,
@@ -387,11 +388,11 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
             device,
             backend,
             volume_id: None,
-            timed: None,
+            timings: Timings::DrainOwn,
         },
         || crate::tape::media_detect::detect(device, &backend.device_sg),
         |contact, det| {
-            volume_init_in_contact(
+            let made = volume_init_in_contact(
                 conn,
                 label,
                 device,
@@ -405,9 +406,14 @@ pub(crate) fn volume_init_contacted_barcoded<'c>(
                 det,
                 contact,
                 store,
-            )
+            );
+            // Issue #650 D4: the contact names the volume this init made,
+            // as its reading does; a refused init made none.
+            if let Ok(made) = &made {
+                contact.record_volume(made.volume_id);
+            }
+            made
         },
-        |r| r.as_ref().ok().map(|i| i.volume_id),
         |_, _| {},
     )
 }
@@ -1253,9 +1259,9 @@ pub fn volume_write_scoped(
     // `collection run` and `quick-archive` inherit — all three reach the
     // drive only through this function, so a guard of their own would
     // record one physical contact twice. See [`ContactSlot`] for why it
-    // cannot simply be opened here.
+    // cannot simply be opened here; the contact runner opens and closes it.
     let mut contact = ContactSlot::empty();
-    let r = volume_write_contacted(
+    volume_write_contacted(
         conn,
         paths,
         config,
@@ -1270,8 +1276,7 @@ pub fn volume_write_scoped(
         &mut contact,
         ContactStore::Device,
         only_stage_sets,
-    );
-    contact.finish_result(r)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1549,7 +1554,8 @@ pub(crate) fn volume_write_contacted<'c>(
     // `plan` or at `execute` is swept exactly as a completed one is, and a
     // refusal above the MAM read (no contact) sweeps nothing. The
     // `TapeStore` was dropped when that function returned, so the st close
-    // is inside the swept window, as it is for `volume init`. Best-effort:
+    // comes before the contact's close, and the sweep after both (issue
+    // #650 D1), as for `volume init`. Best-effort:
     // nothing there can fail or refuse the write. Then the feed ratio below,
     // and this session's phases, on every outcome the contact saw.
     let result = contact.run(
@@ -1560,7 +1566,7 @@ pub(crate) fn volume_write_contacted<'c>(
             device,
             backend,
             volume_id: Some(volume_id),
-            timed: Some("volume write"),
+            timings: Timings::VolumeOrDrain("volume write"),
         },
         || crate::tape::media_detect::detect(device, &backend.device_sg),
         |contact, det| {
@@ -1593,7 +1599,6 @@ pub(crate) fn volume_write_contacted<'c>(
                 store,
             )
         },
-        |_| Some(volume_id),
         |result, contact_id| {
             // Issue #338: native tape consumed per byte of data this write sent,
             // from the sweep above — read back from `log_page_journal` by contact
@@ -2994,7 +2999,7 @@ pub fn volume_init_over_store_for_tests(
     store: &mut dyn Store,
 ) -> Result<()> {
     let mut slot = ContactSlot::empty();
-    let r = volume_init_contacted_barcoded(
+    volume_init_contacted_barcoded(
         conn,
         config,
         label,
@@ -3006,8 +3011,8 @@ pub fn volume_init_over_store_for_tests(
         None,
         &mut slot,
         ContactStore::Injected(store),
-    );
-    slot.finish_result(r).map(|_| ())
+    )
+    .map(|_| ())
 }
 
 /// Test seam for integration tests (tests/restore_memory.rs, #571): `volume write` over any
@@ -3023,7 +3028,7 @@ pub fn volume_write_over_store_for_tests(
     store: &mut dyn Store,
 ) -> Result<()> {
     let mut slot = ContactSlot::empty();
-    let r = volume_write_contacted(
+    volume_write_contacted(
         conn,
         paths,
         config,
@@ -3038,8 +3043,8 @@ pub fn volume_write_over_store_for_tests(
         &mut slot,
         ContactStore::Injected(store),
         None,
-    );
-    slot.finish_result(r).map(|_| ())
+    )
+    .map(|_| ())
 }
 
 /// Resume an interrupted write session for `label` — the cross-process half
@@ -3128,9 +3133,10 @@ pub fn volume_resume_asked(
 ) -> Result<PostSeal> {
     // See [`ContactSlot`]: resume refuses on the volume's status, on its
     // `writes` rows and on a missing backend long before it reads the MAM,
-    // and none of those refusals is a contact.
+    // and none of those refusals is a contact. The contact runner opens and
+    // closes it.
     let mut contact = ContactSlot::empty();
-    let r = volume_resume_contacted(
+    volume_resume_contacted(
         conn,
         paths,
         config,
@@ -3141,8 +3147,7 @@ pub fn volume_resume_asked(
         asked,
         &mut contact,
         ContactStore::Device,
-    );
-    contact.finish_result(r)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3399,7 +3404,7 @@ pub(crate) fn volume_resume_contacted<'c>(
             device,
             backend,
             volume_id: Some(volume_id),
-            timed: Some("volume resume"),
+            timings: Timings::VolumeOrDrain("volume resume"),
         },
         || crate::tape::media_detect::detect(device, &backend.device_sg),
         |_, det| {
@@ -3422,7 +3427,6 @@ pub(crate) fn volume_resume_contacted<'c>(
                 store,
             )
         },
-        |_| Some(volume_id),
         |_, _| {},
     );
     result.map(|()| post_seal)
@@ -3543,11 +3547,10 @@ fn volume_resume_adopt_lost_contacted<'c>(
             device,
             backend,
             volume_id: Some(volume_id),
-            timed: Some("volume resume"),
+            timings: Timings::VolumeOrDrain("volume resume"),
         },
         || crate::tape::media_detect::detect(device, &backend.device_sg),
         |_, det| adopt_lost_in_contact(conn, label, device, block_size, det, volume_id),
-        |_| Some(volume_id),
         |_, _| {},
     )
 }
@@ -6837,7 +6840,7 @@ pub(crate) fn verify_loaded_with_store(
     tier: Tier,
     site: ContactSite<'_>,
 ) -> Result<(loaded::LoadedVolume, VerifyReport)> {
-    let open = site.open_contact(conn, None, Phases::BOTH);
+    let open = site.open_contact(conn, None);
     let (found, mut peeked) = match loaded::identify(conn, store) {
         Ok(identified) => identified,
         Err(e) => return refuse_verify_contact(conn, open, &site, None, tier, e),
@@ -6913,7 +6916,7 @@ pub fn volume_verify_with_store(
     tier: Tier,
     site: ContactSite<'_>,
 ) -> Result<VerifyReport> {
-    let open = site.open_contact(conn, Some(volume_id), Phases::BOTH);
+    let open = site.open_contact(conn, Some(volume_id));
     let mut r = verify_contacted(conn, store, label, volume_id, block_size, tier, &site);
     close_verify_contact(conn, open, &site, Some((volume_id, label)), tier, &mut r);
     r
@@ -6945,7 +6948,9 @@ fn close_verify_contact(
     // takes one post-command sweep"), on EVERY outcome — `r` is a value
     // here, not a `?`, so a failed verify is swept exactly as a clean one.
     // Post-command and attached by contact id: `OpenContact::end` closes the
-    // contact first (worded by `VerifyFollow::ending`), then sweeps.
+    // contact first (worded by `VerifyFollow::ending`), then sweeps. The
+    // sweep's trigger and its kind of reading are the site's operation's,
+    // as on every read path; verify spells neither (issue #650 D7).
     // Best-effort throughout: nothing here can fail the verify.
     //
     // Issue #187: the ONE canonicalising resolver (`health_backend`), the
@@ -7501,8 +7506,8 @@ pub fn volume_identify_corroborated(
     site.run(
         conn,
         None,
-        Phases::NONE,
-        Timings::None,
+        // Its phases (issue #650 D5) name no catalog volume: drained (D3).
+        Timings::Drain,
         |_| identify_contacted(conn, store, site.medium_serial()),
         &mut IdentifyFollow,
     )
@@ -7938,12 +7943,13 @@ pub fn read_slices(
     // resolves — which is exactly why `volume_id` is nullable.
     let from_vol_id: Option<i64> = queries::volume_id(conn, from_label)?;
     // The post-command health reading (issue #320), on every outcome, and
-    // (issue #386) this read's phases, recorded when the volume resolved.
+    // (issue #386) this read's phases, recorded when the volume resolved and
+    // drained when it did not (issue #650 D3), never left for a later
+    // command in this process to record under its own label.
     site.run(
         conn,
         from_vol_id,
-        Phases::BOTH,
-        Timings::Volume("volume read-slices"),
+        Timings::VolumeOrDrain("volume read-slices"),
         |_| {
             read_slices_contacted(
                 conn,
@@ -8347,13 +8353,14 @@ pub fn compact_read(
     // The post-command health reading (issue #320), on every outcome — for
     // `volume compact` this is step 1's contact; step 2's write contact
     // takes its own through `volume_write`. Issue #386: this read's phases,
-    // on every outcome, recorded when the volume resolved — as "volume
-    // compact-read" whichever command this contact is.
+    // on every outcome, recorded when the volume resolved — under the
+    // command this contact is, as its row names it (`volume compact-read`,
+    // `volume compact`, `volume rewrite`; issue #650 D2) — and drained when
+    // it did not (issue #650 D3).
     site.run(
         conn,
         volume_id,
-        Phases::BOTH,
-        Timings::Volume("volume compact-read"),
+        Timings::VolumeOrDrain(site.operation().as_str()),
         |_| compact_read_contacted(conn, config, label, store, site.medium_serial()),
         &mut Plain,
     )
@@ -21311,6 +21318,51 @@ mod tests {
             }
         }
 
+        /// Issue #650 D2 (ADR-0012 item 345): the phases a compact-read
+        /// records go under the command its contact is, as the contact row
+        /// does: `volume compact` and `volume rewrite` record theirs as
+        /// themselves, not as "volume compact-read".
+        #[test]
+        fn compact_read_records_its_phases_under_the_command_its_site_carries() {
+            for (operation, expected) in [
+                (Operation::VolumeCompactRead, "volume compact-read"),
+                (Operation::VolumeCompact, "volume compact"),
+                (Operation::VolumeRewrite, "volume rewrite"),
+            ] {
+                let conn = crate::db::open_memory().unwrap();
+                let data = b"compact-read phase label fixture, repeated. ".repeat(4);
+                seed_one_slice_fixture(
+                    &conn,
+                    "CRP-OK",
+                    "crp-unit",
+                    4,
+                    &data,
+                    "completed",
+                    "current",
+                );
+                let v = volume_id(&conn, "CRP-OK");
+                let mut store = mem_store_v2_tape("CRP-OK", &data, &data);
+                let tmp = tempfile::TempDir::new().unwrap();
+                let mut config = Config::default();
+                config.staging.directory = tmp.path().to_string_lossy().into_owned();
+                let _capture = crate::progress::start_capture();
+
+                compact_read(&conn, &config, "CRP-OK", &mut store, site(operation)).unwrap();
+
+                let labels: std::collections::BTreeSet<String> =
+                    crate::db::phase_timings::latest_for_volume(&conn, v)
+                        .unwrap()
+                        .into_iter()
+                        .map(|p| p.operation)
+                        .collect();
+                assert_eq!(
+                    labels,
+                    std::collections::BTreeSet::from([expected.to_string()]),
+                    "{operation:?}: the phases are recorded, under the contact's own command"
+                );
+            }
+        }
+
         #[test]
         fn compact_read_refused_for_the_wrong_tape_still_records_its_contact() {
             let conn = crate::db::open_memory().unwrap();
@@ -21331,6 +21383,55 @@ mod tests {
             let (operation, outcome, _) = only_contact(&conn);
             assert_eq!(operation, "volume compact-read");
             assert_eq!(outcome.as_deref(), Some("failed"));
+        }
+
+        /// Issue #650 D3 (ADR-0012 item 345): a read-slices or compact-read
+        /// whose label the catalog does not know has no volume to record its
+        /// phases against, so it drains them (left in the session log only),
+        /// as verify, raw-volume and the loaded-restore refusal drain theirs.
+        /// Left on the thread, a later command in the same process would
+        /// record them under its own label.
+        #[test]
+        fn a_read_whose_volume_does_not_resolve_drains_its_phases() {
+            for operation in [Operation::VolumeReadSlices, Operation::VolumeCompactRead] {
+                let conn = crate::db::open_memory().unwrap();
+                let data = b"phases of a read with no volume, repeated. ".repeat(4);
+                let mut store = mem_store_v2_tape("D3-UNKNOWN", &data, &data);
+                let tmp = tempfile::TempDir::new().unwrap();
+                let mut config = Config::default();
+                config.staging.directory = tmp.path().to_string_lossy().into_owned();
+                let _capture = crate::progress::start_capture();
+
+                let err = match operation {
+                    Operation::VolumeReadSlices => read_slices(
+                        &conn,
+                        &config,
+                        "D3-UNKNOWN",
+                        "d3-unit",
+                        None,
+                        &mut store,
+                        site(operation),
+                    )
+                    .map(|_| ()),
+                    _ => compact_read(&conn, &config, "D3-UNKNOWN", &mut store, site(operation))
+                        .map(|_| ()),
+                }
+                .unwrap_err();
+
+                assert!(
+                    matches!(err, TapectlError::VolumeNotFound(_)),
+                    "{operation:?}: {err}"
+                );
+                assert_eq!(contact_count(&conn), 1, "positive control: a contact");
+                let left: Vec<String> = crate::progress::drain()
+                    .into_iter()
+                    .map(|p| p.phase)
+                    .collect();
+                assert!(
+                    left.is_empty(),
+                    "{operation:?}: phases left for a later command to record: {left:?}"
+                );
+            }
         }
 
         // ── issue #320: every read seam here takes ONE post-command health
@@ -21880,6 +21981,66 @@ mod tests {
 
             assert_one_verify_sweep(&conn, cid, v, None);
             assert_each_page_read_once(&src.borrow().reads);
+        }
+
+        /// Issue #650 D7 (ADR-0012 item 345): verify's sweep takes its
+        /// trigger (`log_page_journal.trigger`) and its kind of reading
+        /// (`health_logs.operation`) from its site, as every other read
+        /// path does, and spells neither itself. It once hard-coded both
+        /// ("volume verify", `Reading::Verify`). Every caller passes a
+        /// `VolumeVerify` site, so no production path or test could tell
+        /// the two apart. This one runs verify's own seam on a site of
+        /// another operation as well, which only a sweep that reads its
+        /// site gets right.
+        #[test]
+        fn a_verify_sweeps_under_its_sites_trigger_and_reading() {
+            use crate::tape::log_pages::tests::FixtureSource;
+            for op in [Operation::VolumeVerify, Operation::RestoreUnit] {
+                let conn = crate::db::open_memory().unwrap();
+                let data = b"verify seam health fixture bytes. ".repeat(4);
+                seed_one_slice_fixture(
+                    &conn,
+                    "VST-VOL",
+                    "vst-unit",
+                    4,
+                    &data,
+                    "completed",
+                    "staged",
+                );
+                let v = volume_id(&conn, "VST-VOL");
+                let mut store = MemStore::new(4096);
+                let tmp = tempfile::TempDir::new().unwrap();
+                let config = swept_config(tmp.path());
+                let src = std::cell::RefCell::new(FixtureSource::default());
+                let identity = identity_with_serial(Some("XYZZY_A1"));
+                let _ = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "VST-VOL",
+                    v,
+                    4096,
+                    Tier::Integrity,
+                    ContactSite::new(&config, op, TEST_DEVICE, Medium::NoBackend)
+                        .with_drive_identity(&identity)
+                        .with_log_source(&src),
+                );
+                let triggers: Vec<String> = conn
+                    .prepare("SELECT DISTINCT trigger FROM log_page_journal")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                assert_eq!(triggers, [op.as_str()], "{op:?}: the trigger is the site's");
+                let reading: String = conn
+                    .query_row("SELECT operation FROM health_logs", [], |r| r.get(0))
+                    .unwrap_or_else(|e| panic!("{op:?}: one reading: {e}"));
+                assert_eq!(
+                    reading,
+                    op.reading().as_str(),
+                    "{op:?}: the reading is the site's"
+                );
+            }
         }
 
         /// A verify with no label that is refused after File 0 (a tape the
@@ -23065,6 +23226,178 @@ mod tests {
             // And then the one sweep, attributed to it.
             assert_one_init_sweep(&conn, cid, Some(volume_id));
             assert_each_page_read_once(&src.borrow().reads);
+        }
+
+        /// Issue #650 D4 (ADR-0012 item 345): the volume an init made is
+        /// named on its contact row, as its health reading names it. The
+        /// contact opens before the row exists, so it learns the volume
+        /// when the init makes it.
+        #[test]
+        fn an_init_names_the_volume_it_made_on_its_contact_and_its_reading() {
+            use crate::tape::log_pages::tests::FixtureSource;
+            let conn = crate::db::open_memory().unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = lto8_config(tmp.path());
+            config.backends.lto[0].generation = "LTO-6".into();
+            conn.execute(
+                "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status)
+                 VALUES ('MEM-INIT-D4', 'LTO-6', 2500000000000, 'available')",
+                [],
+            )
+            .unwrap();
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            let mut slot = ContactSlot::empty()
+                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                .with_log_source(&src);
+            let mut store = crate::store::MemStore::new(512 * 1024);
+            let r = volume_init_contacted(
+                &conn,
+                &config,
+                "MI-D4",
+                GENCHK_DEVICE,
+                512 * 1024,
+                false,
+                None,
+                Some("MEM-INIT-D4"),
+                &mut slot,
+                ContactStore::Injected(&mut store),
+            );
+            let made = slot.finish_result(r).expect("init succeeds").volume_id;
+            let reading: Option<i64> = conn
+                .query_row("SELECT volume_id FROM health_logs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                reading,
+                Some(made),
+                "positive control: the reading names it"
+            );
+            let contact: Option<i64> = conn
+                .query_row("SELECT volume_id FROM cartridge_contacts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(contact, Some(made), "the contact names the volume it made");
+        }
+
+        /// Issue #650 D5 (ADR-0012 item 345): every contact takes its
+        /// "contact-open" and "health-sweep" phases. `volume init` and
+        /// `volume identify` took neither.
+        #[test]
+        fn an_init_and_an_identify_take_their_open_and_sweep_phases() {
+            use crate::tape::log_pages::tests::FixtureSource;
+            let once_each = |started: &[String]| {
+                let n = |p: &str| started.iter().filter(|s| *s == p).count();
+                (n("contact-open"), n("health-sweep"))
+            };
+
+            let conn = crate::db::open_memory().unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = lto8_config(tmp.path());
+            config.backends.lto[0].generation = "LTO-6".into();
+            conn.execute(
+                "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status)
+                 VALUES ('MEM-INIT-D5', 'LTO-6', 2500000000000, 'available')",
+                [],
+            )
+            .unwrap();
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            let mut slot = ContactSlot::empty()
+                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                .with_log_source(&src);
+            let mut store = crate::store::MemStore::new(512 * 1024);
+            let (r, started) = crate::progress::phases_started_in(|| {
+                let r = volume_init_contacted(
+                    &conn,
+                    &config,
+                    "MI-D5",
+                    GENCHK_DEVICE,
+                    512 * 1024,
+                    false,
+                    None,
+                    Some("MEM-INIT-D5"),
+                    &mut slot,
+                    ContactStore::Injected(&mut store),
+                );
+                slot.finish_result(r)
+            });
+            r.expect("positive control: the init succeeds");
+            assert_eq!(once_each(&started), (1, 1), "volume init: {started:?}");
+
+            let conn = crate::db::open_memory().unwrap();
+            let data = b"x".repeat(16);
+            let mut store = mem_store_v2_tape("ID-D5", &data, &data);
+            let (r, started) = crate::progress::phases_started_in(|| {
+                volume_identify_corroborated(
+                    &conn,
+                    &mut store,
+                    site_observed(Operation::VolumeIdentify, &mam_serial("SER-ANY")),
+                )
+            });
+            r.expect("positive control: the identify reads File 0");
+            assert_eq!(contact_count(&conn), 1, "positive control: one contact");
+            assert_eq!(once_each(&started), (1, 1), "volume identify: {started:?}");
+        }
+
+        /// Issue #650 D5 (ADR-0012 item 345): `volume init` takes its
+        /// "contact-open" and "health-sweep" phases into the session log and
+        /// records no phase_timings row, as before the fix: a row would give
+        /// a bare init a "Phase timings" section in `volume info`, and after
+        /// `volume write --init` (or `collection run`, `volume rewrite`) the
+        /// write's section would be headed "volume init". Its phases are
+        /// dropped at its end, and only its own: a phase the enclosing
+        /// command ended before the init stays for that command to record.
+        #[test]
+        fn an_init_records_no_phase_timings_and_leaves_the_enclosing_commands_phases() {
+            use crate::tape::log_pages::tests::FixtureSource;
+            let conn = crate::db::open_memory().unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = lto8_config(tmp.path());
+            config.backends.lto[0].generation = "LTO-6".into();
+            conn.execute(
+                "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status)
+                 VALUES ('MEM-INIT-OWN', 'LTO-6', 2500000000000, 'available')",
+                [],
+            )
+            .unwrap();
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            let mut slot = ContactSlot::empty()
+                .with_drive_identity(identity_with_serial(Some("XYZZY_A1")))
+                .with_log_source(&src);
+            let mut store = crate::store::MemStore::new(512 * 1024);
+            let _capture = crate::progress::start_capture();
+            crate::progress::phase("outer", None).done();
+            let made = volume_init_contacted(
+                &conn,
+                &config,
+                "MI-OWN",
+                GENCHK_DEVICE,
+                512 * 1024,
+                false,
+                None,
+                Some("MEM-INIT-OWN"),
+                &mut slot,
+                ContactStore::Injected(&mut store),
+            )
+            .expect("positive control: the init succeeds")
+            .volume_id;
+            let rows: Vec<(String, String)> =
+                crate::db::phase_timings::latest_for_volume(&conn, made)
+                    .unwrap()
+                    .into_iter()
+                    .map(|p| (p.operation, p.phase))
+                    .collect();
+            assert_eq!(
+                rows,
+                Vec::<(String, String)>::new(),
+                "no phase_timings row, so volume info shows no timings"
+            );
+            let left: Vec<String> = crate::progress::drain()
+                .into_iter()
+                .map(|p| p.phase)
+                .collect();
+            assert_eq!(
+                left,
+                ["outer"],
+                "the enclosing command's phase is left for it"
+            );
         }
 
         /// Issue #461: `volume init` takes the volume's session lock before
