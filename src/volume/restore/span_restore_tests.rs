@@ -128,7 +128,12 @@ fn write_warned(h: &mut Home, label: &str, warn: Warn) {
     );
     h.tapes.insert(label.to_string(), drive.medium);
     r.unwrap_or_else(|e| panic!("volume write {label}: {e}"));
-    crate::cli::volume::release_staging_after_write(&h.conn, &h.config, label, false);
+    crate::staging::post_seal::follow(
+        &h.conn,
+        &h.config,
+        label,
+        crate::staging::post_seal::AfterSeal::keeping(false),
+    );
 }
 
 // ── the units and the tapes ──
@@ -885,7 +890,12 @@ fn a_range_is_a_source_for_the_files_it_holds_whole_and_for_no_other() {
     // The first staging is released (its copy floor, for the moment, is 1),
     // and the version is staged again, cut at another size.
     h.config.defaults.min_copies = 1;
-    crate::cli::volume::release_staging_after_write(&h.conn, &h.config, A, false);
+    crate::staging::post_seal::follow(
+        &h.conn,
+        &h.config,
+        A,
+        crate::staging::post_seal::AfterSeal::keeping(false),
+    );
     h.config.defaults.min_copies = 2;
     h.config.defaults.slice_size = "40K".into();
     let snapshot: i64 = h

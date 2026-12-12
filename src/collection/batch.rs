@@ -107,7 +107,7 @@ pub struct BatchExecutionReport {
     /// What `--move-to` did once the copy was sealed and confirmed
     /// (ADR-0012 item 210): `volume write --move-to`'s own step, before the
     /// release.
-    pub(crate) moved: crate::cli::volume::MoveAfterWrite,
+    pub(crate) moved: crate::staging::post_seal::MoveAfterWrite,
 }
 
 /// The two calls of a `collection run` that touch the drive, as a seam (as
@@ -288,7 +288,7 @@ pub fn execute_batch_with(
 /// session's intent, so a `volume resume` of an interrupted copy keeps it
 /// (ADR-0012 item 215), and once the copies are sealed and confirmed the
 /// last is moved there by `volume write --move-to`'s own step
-/// ([`crate::cli::volume::move_after_write`]), before the release, as
+/// ([`crate::staging::post_seal::follow_with`]), before the release, as
 /// `volume write` does it: what follows judges the tape where it now sits.
 /// A move that fails is a warning in the report; the copy stands.
 ///
@@ -455,18 +455,18 @@ pub fn execute_batch_rounds(
     }
 
     // `--move-to`, once every copy is sealed and confirmed, before the
-    // release, as `volume write --move-to` does it (ADR-0012 item 210).
-    let moved = crate::cli::volume::move_after_write(
-        conn,
-        copy_labels.last().map(String::as_str).unwrap_or("?"),
-        move_to,
-    );
-
+    // release, as `volume write --move-to` does it (ADR-0012 item 210):
+    // post_seal's order, the move as typed.
+    //
     // Release staging only when this batch's copy just sealed is enough —
     // see `release_if_covered`'s own doc comment for the gate and the #248
     // scoping it applies.
-    let (released, release_warning) =
-        release_after_copies(conn, config, &released_batch, copy_labels);
+    let (moved, (released, release_warning)) = crate::staging::post_seal::follow_with(
+        conn,
+        copy_labels.last().map(String::as_str).unwrap_or("?"),
+        move_to,
+        || release_after_copies(conn, config, &released_batch, copy_labels),
+    );
 
     Ok(BatchExecutionReport {
         units_staged: staged.units_staged,

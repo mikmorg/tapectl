@@ -25,9 +25,9 @@ use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 use crate::cli::cartridge::CartridgeCommands;
-use crate::cli::volume::StagingRelease;
 use crate::config::{Config, LtoBackendConfig, TapectlPaths};
 use crate::error::Result;
+use crate::staging::post_seal::{AfterSeal, StagingRelease};
 use crate::store::{MemStore, Store};
 use crate::tape::contact::{ContactSite, Medium, Operation};
 use crate::volume::format::ParsedIndexEntry;
@@ -313,12 +313,13 @@ impl Home {
         );
         self.tapes.insert(label.to_string(), drive.medium);
         r?;
-        Ok(crate::cli::volume::release_staging_after_write(
+        Ok(crate::staging::post_seal::follow(
             &self.conn,
             &self.config,
             label,
-            false,
-        ))
+            AfterSeal::keeping(false),
+        )
+        .release)
     }
 
     fn files(&self, label: &str) -> &[Vec<u8>] {

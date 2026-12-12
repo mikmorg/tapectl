@@ -279,7 +279,12 @@ impl Home {
         );
         self.tapes.insert(label.to_string(), medium);
         r.unwrap_or_else(|e| panic!("volume write {label}: {e}"));
-        crate::cli::volume::release_staging_after_write(&self.conn, &self.config, label, false);
+        crate::staging::post_seal::follow(
+            &self.conn,
+            &self.config,
+            label,
+            crate::staging::post_seal::AfterSeal::keeping(false),
+        );
     }
 
     /// The stage set of `unit`'s version `version`, the latest staged.

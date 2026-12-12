@@ -6,6 +6,7 @@ mod files;
 pub mod jobs;
 pub mod lock;
 pub(crate) mod pack;
+pub mod post_seal;
 pub(crate) use files::packed_bound;
 pub(crate) use files::SLICE_SUFFIX;
 #[cfg(test)]

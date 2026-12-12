@@ -856,7 +856,7 @@ pub fn run(
             let barcode = named(conn, barcode)?;
             let barcode = barcode.as_str();
             // Issue #230: `--dry-run` is global and was silently ignored
-            // here — the move committed. `move_together` now honours it and
+            // here — the move committed. `crate::location::move_together` now honours it and
             // returns the outcome it WOULD have written, so the dry branch
             // has the same facts to print as the real one: which cartridge,
             // which destination, and every volume that would travel with

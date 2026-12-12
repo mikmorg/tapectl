@@ -1663,7 +1663,7 @@ pub(crate) fn mount_and_record(
     // written to a cartridge on the offsite shelf would otherwise be recorded
     // nowhere at all -- `catalog locate` would have no answer for the very
     // tape whose place the catalog knows. Inherit it, the same way
-    // `move_together` records one, so the guarantee holds for every writer
+    // `crate::location::move_together` records one, so the guarantee holds for every writer
     // rather than for two of the three.
     let cart_loc: Option<i64> = conn.query_row(
         "SELECT location_id FROM cartridges WHERE id = ?1",

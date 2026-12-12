@@ -1883,7 +1883,7 @@ fn escrow_kit_findings(conn: &Connection) -> Result<Vec<AuditFinding>> {
     // Issue #448 item 5: the kit also lists WHERE the sealed volumes are
     // (COVER.txt's places, and the locations inside catalog.db.age), so a
     // `volume move` or `cartridge move` after the kit leaves it wrong with no
-    // sign. The movers (`cli::location::move_together`) write one `moved`
+    // sign. The movers (`crate::location::move_together`) write one `moved`
     // event per volume and per cartridge, field `location`, in the same
     // transaction as the move; a cartridge's event is attributed to the sealed
     // volumes on it, and a volume moved by both counts once. Only volumes that
