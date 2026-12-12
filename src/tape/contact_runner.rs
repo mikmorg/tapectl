@@ -21,7 +21,8 @@ use crate::tape::contact::{self, ContactGuard, ContactSite, ContactSlot, Medium,
 use crate::tape::log_pages::LogSource;
 use crate::tape::media_detect::Detected;
 
-pub(crate) use sweep::{collect_health_best_effort, HealthProbe, StrictSweep, Swept};
+use sweep::{collect_health_best_effort, HealthProbe};
+pub(crate) use sweep::{StrictSweep, Swept};
 
 // ── The slot family: init, write, resume, adopt-lost, erase ───────────────
 
@@ -2093,5 +2094,225 @@ mod tests {
                 assert_eq!((trigger.as_str(), reading.as_str()), ("drive poll", "poll"));
             }
         }
+    }
+
+    /// The production half of a source file for the scans below: cut at
+    /// its test module, spelled either way this crate spells it
+    /// (`mod tests`, `pub(crate) mod tests`), comment lines dropped (a doc
+    /// may name what it describes).
+    fn production_half(src: &str) -> String {
+        let cut = [
+            "#[cfg(test)]\nmod tests",
+            "#[cfg(test)]\npub(crate) mod tests",
+        ]
+        .iter()
+        .filter_map(|c| src.find(c))
+        .min()
+        .unwrap_or(src.len());
+        src[..cut]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The calls only the contact runner may make: the sweep and the health
+    /// record, the site's open and the slot's open.
+    const RUNNER_ONLY: &[&str] = &[
+        "log_pages::sweep(",
+        "log_pages::record_sweep(",
+        "health::record(",
+        "health::record_with_policy(",
+        "site.open(",
+        "ContactSite::open(",
+        ".open(conn",
+        "ContactSlot::open(",
+        "slot.open(",
+        "contact.open(",
+    ];
+
+    /// `file: needle` for every runner-only call outside the runner's two
+    /// files in `corpus` (`(path relative to src, production half)`).
+    fn stray_callers(corpus: &[(String, String)]) -> Vec<String> {
+        let mut stray = Vec::new();
+        for (path, prod) in corpus {
+            if path == "tape/contact_runner.rs" || path.starts_with("tape/contact_runner/") {
+                continue;
+            }
+            for needle in RUNNER_ONLY {
+                if prod.contains(needle) {
+                    stray.push(format!("{path}: {needle}"));
+                }
+            }
+        }
+        stray
+    }
+
+    /// Every `.rs` file under `src`, as `(path relative to src, production
+    /// half)`.
+    fn production_corpus() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out = Vec::new();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let rel = path.strip_prefix(&root).unwrap().display().to_string();
+                    let src = std::fs::read_to_string(&path).unwrap();
+                    out.push((rel, production_half(&src)));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// R13 (ADR-0012 item 343). Only the contact runner opens a contact,
+    /// sweeps the drive and records its health: no production code outside
+    /// `tape/contact_runner.rs` and `tape/contact_runner/` calls the
+    /// log-page sweep, the health record, a site's open or a slot's open
+    /// (`ContactSite::open`, `ContactSlot::open` and `ContactGuard::open`
+    /// stay `pub` library API, which src tests call; this holds
+    /// production). A command reaches a contact through `ContactSlot::run`,
+    /// `ContactSite::open_contact`/`run` and `OpenContact::end`, which close
+    /// it once and sweep it once.
+    #[test]
+    fn only_the_contact_runner_opens_closes_and_sweeps() {
+        // The cut, both spellings, each on a file that has it.
+        for (file, src) in [
+            ("tape/contact.rs", include_str!("contact.rs")),
+            ("volume/write.rs", include_str!("../volume/write.rs")),
+        ] {
+            assert!(
+                production_half(src).len() < src.len() / 2,
+                "positive control: {file}'s test module was cut off"
+            );
+        }
+        assert!(include_str!("contact.rs").contains("#[cfg(test)]\npub(crate) mod tests"));
+        assert!(include_str!("../volume/write.rs").contains("#[cfg(test)]\nmod tests"));
+
+        let corpus = production_corpus();
+        // Positive control: it read every file, the runner's included, and
+        // the needles are live there.
+        let runner = |p: &str| {
+            corpus
+                .iter()
+                .find(|(path, _)| path == p)
+                .map(|(_, prod)| prod.as_str())
+                .unwrap_or_else(|| panic!("positive control: {p} was read"))
+        };
+        assert!(
+            corpus.len() > 100,
+            "positive control: {} files",
+            corpus.len()
+        );
+        for p in [
+            "volume/write.rs",
+            "volume/restore.rs",
+            "cli/drive.rs",
+            "tape/poll.rs",
+        ] {
+            runner(p);
+        }
+        let sweep = runner("tape/contact_runner/sweep.rs");
+        for needle in [
+            "log_pages::sweep(",
+            "log_pages::record_sweep(",
+            "health::record(",
+            "health::record_with_policy(",
+        ] {
+            assert!(
+                sweep.contains(needle),
+                "positive control: the runner calls {needle}"
+            );
+        }
+        let run = runner("tape/contact_runner.rs");
+        assert!(
+            run.contains("self.open(conn"),
+            "positive control: the runner opens"
+        );
+
+        let stray = stray_callers(&corpus);
+        assert!(
+            stray.is_empty(),
+            "only the contact runner (`tape::contact_runner`) opens a contact or sweeps \
+             the drive; reach it through ContactSlot::run, ContactSite::open_contact/run \
+             and OpenContact::end:\n{}",
+            stray.join("\n")
+        );
+
+        // The scan flags a stray caller, in code but not in a comment, and
+        // only outside the runner.
+        let synthetic = vec![
+            (
+                "volume/stray.rs".to_string(),
+                production_half(
+                    "fn f() {\n    // site.open(conn, None) in a comment\n    let g = site.open(conn, None);\n}\n#[cfg(test)]\nmod tests {\n    fn t() { log_pages::sweep(&mut s); }\n}\n",
+                ),
+            ),
+            (
+                "tape/contact_runner/sweep.rs".to_string(),
+                "log_pages::sweep(&mut s);".to_string(),
+            ),
+        ];
+        assert_eq!(
+            stray_callers(&synthetic),
+            vec![
+                "volume/stray.rs: site.open(".to_string(),
+                "volume/stray.rs: .open(conn".to_string()
+            ]
+        );
+    }
+
+    /// R14 (ADR-0012 item 343). The contact runner names no operation: the
+    /// reading, the trigger and a slot's own read hook come from the site's
+    /// or the slot's operation (`Operation::reading`, `own_read_hook` and
+    /// `as_str`, contact.rs's exhaustive matches), never from a variant
+    /// spelled in the runner. So contact.rs's operation-vocabulary scan
+    /// stays the one place an operation is named for the record.
+    #[test]
+    fn the_runner_names_no_operation() {
+        const RUNNER: &str = include_str!("contact_runner.rs");
+        const SWEEP: &str = include_str!("contact_runner/sweep.rs");
+        let runner = production_half(RUNNER);
+        assert!(
+            runner.len() < RUNNER.len() / 2,
+            "positive control: contact_runner.rs's tests were cut off"
+        );
+        let sweep = production_half(SWEEP);
+        let variant = |src: &str| -> Vec<String> {
+            src.match_indices("Operation::")
+                .filter(|(at, _)| {
+                    src[at + "Operation::".len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase())
+                })
+                .map(|(at, _)| src[at..(at + 40).min(src.len())].to_string())
+                .collect()
+        };
+        for (file, prod) in [
+            ("contact_runner.rs", &runner),
+            ("contact_runner/sweep.rs", &sweep),
+        ] {
+            assert!(
+                prod.contains("Operation"),
+                "positive control: {file} was read, and it does take an operation"
+            );
+            assert_eq!(
+                variant(prod),
+                Vec::<String>::new(),
+                "{file} names an operation"
+            );
+        }
+        // The check catches a spelled variant, and not a method on the type.
+        assert_eq!(
+            variant("let t = Operation::DrivePoll.as_str(); Operation::ALL;").len(),
+            2
+        );
+        assert!(variant("op.reading(); Operation::reading(op)").is_empty());
     }
 }

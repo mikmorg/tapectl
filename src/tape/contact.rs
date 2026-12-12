@@ -64,8 +64,9 @@
 //! # Recording a contact can never refuse a command
 //!
 //! [`ContactGuard::open`] is infallible: a database error yields an inert
-//! guard that warns and writes nothing, exactly the discipline
-//! `collect_health_best_effort` follows for health collection. Bookkeeping
+//! guard that warns and writes nothing, exactly the discipline the contact
+//! runner's sweep follows for health collection
+//! ([`crate::tape::contact_runner`]). Bookkeeping
 //! must not become a new way for a tape operation to fail. The positive
 //! controls in this module's tests are what prove the guard is *not* inert in
 //! the normal case — a test asserting only "no error" could not tell

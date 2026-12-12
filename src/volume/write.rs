@@ -22929,10 +22929,11 @@ mod tests {
         /// rows and zero `health_logs` rows: the 2026-09-23 real-drive
         /// rehearsal recorded exactly that for every init contact.
         ///
-        /// Negative control (run by hand, not committed): delete the
-        /// `collect_health_best_effort(` call at the end of
-        /// `volume_init_contacted` and this fails at the journal assertion
-        /// with an empty list — which is what reverts the ruling.
+        /// Negative control (run by hand, not committed): delete the sweep
+        /// from `ContactSlot::run` (`tape::contact_runner`, which
+        /// `volume_init_contacted` runs its contact through, ADR-0012 item
+        /// 343) and this fails at the journal assertion with an empty list —
+        /// which is what reverts the ruling.
         #[test]
         fn an_init_on_memstore_sweeps_once_after_file_zero() {
             use crate::tape::log_pages::tests::{assert_each_page_read_once, FixtureSource};
@@ -23288,10 +23289,10 @@ mod tests {
         /// check, above its sweep, so this outcome left zero
         /// `log_page_journal` rows and zero `health_logs` rows.
         ///
-        /// Negative control (run by hand, not committed): move the
-        /// `collect_health_best_effort(` call back inside
-        /// `volume_write_in_contact` below `finish_session` and this fails
-        /// at the journal assertion with an empty list.
+        /// Negative control (run by hand, not committed): make
+        /// `ContactSlot::run` (`tape::contact_runner`, ADR-0012 item 343)
+        /// sweep only when its body returns `Ok` and this fails at the
+        /// journal assertion with an empty list.
         #[test]
         fn a_write_refused_at_file_zero_by_a_foreign_identity_is_swept_once() {
             use crate::tape::log_pages::tests::{assert_each_page_read_once, FixtureSource};
@@ -23370,8 +23371,9 @@ mod tests {
         /// printing.
         ///
         /// Negative control (run by hand, not committed): add a second
-        /// `collect_health_best_effort(` call in `volume_write_contacted`
-        /// and the journal assertion fails with every page twice.
+        /// `collect_health_best_effort(` call in `ContactSlot::run`
+        /// (`tape::contact_runner`, ADR-0012 item 343) and the journal
+        /// assertion fails with every page twice.
         #[test]
         fn a_completed_write_on_memstore_is_swept_once_and_then_rated() {
             use crate::tape::log_pages::tests::{assert_each_page_read_once, FixtureSource};

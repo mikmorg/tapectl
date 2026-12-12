@@ -54,7 +54,7 @@ const LOG_TARGET: &str = "tapectl::volume::write";
 /// was all there was ([`Swept::Unattributed`]): the contact runner's
 /// after-sweep steps are told which (ADR-0012 item 343).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn collect_health_best_effort(
+pub(super) fn collect_health_best_effort(
     conn: &Connection,
     config: &Config,
     device: &str,
@@ -97,7 +97,7 @@ pub(crate) enum Swept {
 /// read-slices`, `volume verify`), which run with no config by design (the
 /// DR machine with keys and no `drive add`, ADR-0005). An heir saw it twice,
 /// as a raw tracing line, on a restore that needed nothing from it.
-pub(crate) fn note_unattributed(reading: health::Reading, unattributed: &str) {
+pub(super) fn note_unattributed(reading: health::Reading, unattributed: &str) {
     if unattributed_is_debug(reading) {
         tracing::debug!(target: LOG_TARGET, "{unattributed}");
     } else {
@@ -124,7 +124,7 @@ pub(super) fn unattributed_is_debug(reading: health::Reading) -> bool {
 /// source is borrowed for the whole contact. One shared lifetime would
 /// force the local to outlive the contact, which it cannot.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct HealthProbe<'l, 'i> {
+pub(super) struct HealthProbe<'l, 'i> {
     pub log_source: Option<&'l std::cell::RefCell<dyn log_pages::LogSource + 'l>>,
     pub identity: Option<&'i drive_identity::DriveIdentity>,
 }
@@ -137,7 +137,7 @@ pub(crate) struct HealthProbe<'l, 'i> {
 /// rather than logged here so the "looked and matched nothing" case is
 /// assertable by value, distinct from "never looked" — the shape issues
 /// #282/#284/#285/#293 were all bitten by.
-pub(crate) fn health_backend<'a>(
+pub(super) fn health_backend<'a>(
     config: &'a Config,
     device: &str,
 ) -> std::result::Result<&'a crate::config::LtoBackendConfig, String> {
@@ -180,7 +180,7 @@ pub(crate) fn health_backend<'a>(
 /// are parsed from its offline decode, and the identity comes from sysfs /
 /// VPD 0x80 and an INQUIRY — never from a second `sg_logs` run.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn collect_and_record_health(
+pub(super) fn collect_and_record_health(
     conn: &Connection,
     bk: &crate::config::LtoBackendConfig,
     volume_id: Option<i64>,
@@ -222,7 +222,7 @@ pub(crate) fn collect_and_record_health(
 
 /// Where a health reading was taken — the facts about the CALLER a sweep's
 /// rows and its `health_logs` row are attributed with.
-pub(crate) struct HealthSite<'a> {
+pub(super) struct HealthSite<'a> {
     pub volume_id: Option<i64>,
     pub contact_id: Option<i64>,
     pub session_id: Option<i64>,
@@ -239,7 +239,7 @@ pub(crate) struct HealthSite<'a> {
 ///
 /// When the sweep read no health page there is no reading to record — the
 /// journal rows are still written, and the drive still attaches.
-pub(crate) fn record_sweep_and_health(
+pub(super) fn record_sweep_and_health(
     conn: &Connection,
     site: HealthSite<'_>,
     sweep: &log_pages::Sweep,
@@ -292,7 +292,7 @@ pub(crate) fn record_sweep_and_health(
 /// Returns the `drives.id` attached, if any. Best-effort throughout: every
 /// failure is a warning, never an error.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_health_and_drive(
+pub(super) fn record_health_and_drive(
     conn: &Connection,
     volume_id: Option<i64>,
     contact_id: Option<i64>,
@@ -348,7 +348,7 @@ pub(crate) struct StrictSweep {
 /// in for the drive entirely, INQUIRY included; an injected identity stands
 /// in for the drive's. Then [`record_strict`] under `policy`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn strict_sweep<'l>(
+pub(super) fn strict_sweep<'l>(
     conn: &Connection,
     policy: BusyPolicy,
     contact_id: i64,
