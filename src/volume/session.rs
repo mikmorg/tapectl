@@ -7800,9 +7800,7 @@ mod tests {
         };
         assert_eq!(
             err,
-            format!(
-                "volume resume: {why}. Nothing was written; the session stays `interrupted`."
-            ),
+            format!("volume resume: {why}. Nothing was written; the session stays `interrupted`."),
             "the readers' words, verbatim, in resume's frame"
         );
 
@@ -7993,9 +7991,7 @@ mod tests {
         };
         assert_eq!(
             err,
-            format!(
-                "volume resume: {why}. Nothing was written; the session stays `interrupted`."
-            ),
+            format!("volume resume: {why}. Nothing was written; the session stays `interrupted`."),
             "the readers' words, verbatim, in resume's frame"
         );
 
@@ -10685,7 +10681,10 @@ mod tests {
                     panic!("expected the resume to refuse, got Confirming")
                 }
                 Ok(ResumeOutcome::Quarantined(q)) => {
-                    panic!("expected the resume to refuse, got Quarantined: {:?}", q.reason)
+                    panic!(
+                        "expected the resume to refuse, got Quarantined: {:?}",
+                        q.reason
+                    )
                 }
                 Ok(_) => panic!("expected the resume to refuse"),
             };
