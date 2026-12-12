@@ -1776,7 +1776,7 @@ pub(crate) enum MoveAfterWrite {
 /// The move step of `volume write --move-to`, run only after the write
 /// returned `Ok` — sealed and confirmed, quick or full. The one mover
 /// `volume move` and `cartridge move` share
-/// ([`crate::cli::location::move_volume`]), so the shelf and the catalog
+/// ([`crate::location::move_volume`]), so the shelf and the catalog
 /// cannot drift (ADR-0011). Never fails the write: an error becomes
 /// [`MoveAfterWrite::Failed`].
 pub(crate) fn move_after_write(
@@ -3205,7 +3205,7 @@ pub fn run(
             // Issue #230: the global `--dry-run` reached this function and
             // this arm never read it, so a dry run committed the move.
             // `move_volume` honours it inside the one shared mover
-            // (`cli::location::move_together`), which is also why
+            // (`crate::location::move_together`), which is also why
             // `cartridge move` needed no second gate of its own. The dry
             // branch prints the outcome that WOULD have been written; the
             // real branch below is byte-for-byte what it always was.

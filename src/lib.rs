@@ -41,6 +41,7 @@ pub mod unit;
 
 pub mod collection;
 pub mod for_location;
+pub mod location;
 pub mod staging;
 pub mod tape;
 pub mod tar;
