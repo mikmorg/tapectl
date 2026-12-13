@@ -67,8 +67,9 @@ fn main() {
     // argument.
     //
     // A resolution ERROR is deliberately not reported from here: `run`
-    // resolves again and reports it through the single `exit_with_error`
-    // path below, so there is exactly one place a bad `TAPECTL_HOME` or an
+    // resolves again and reports it through the single error path below
+    // (`render_error`, then `error::exit_reporting_with`), so there is
+    // exactly one place a bad `TAPECTL_HOME` or an
     // unset `HOME` is explained. Peeking just falls back to the defaults.
     let resolved = startup::resolve(cli.home.as_deref(), cli.config.as_deref()).ok();
     let logging = resolved

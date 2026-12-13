@@ -623,8 +623,9 @@ fn no_collections(json_output: bool) {
 /// per-unit fault the command already worked around — every OTHER unit
 /// still ran — so it is a warning, not a hard error. `EXIT_ERROR` stays
 /// reserved for a genuine collection-wide failure (a bad root, a DB error)
-/// that still propagates as `Err` and is handled by `main.rs`'s
-/// `exit_with_error`, exactly as `db fsck`'s "the integrity check itself
+/// that still propagates as `Err` and is handled by `main.rs`'s one error
+/// path (`render_error`, then `error::exit_reporting_with`), exactly as `db
+/// fsck`'s "the integrity check itself
 /// failing is a violation, full stop" reasons about its own 1-vs-2 split.
 fn refused_exit_code(any_refused: bool) -> i32 {
     if any_refused {

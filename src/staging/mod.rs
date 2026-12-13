@@ -1923,7 +1923,7 @@ fn get_unit_for_snapshot(conn: &Connection, snapshot: &models::Snapshot) -> Resu
 ///
 /// A bare `?` on an `io::Error` becomes `TapectlError::Io`, whose `#[from]`
 /// makes the io error its `source()` as well as its Display — and
-/// `error::exit_with_error` prints the whole chain (`{:#}`), so the operator
+/// `error::render` prints the whole chain (`{:#}`) for `main`, so the operator
 /// saw `Permission denied (os error 13): Permission denied (os error 13)`:
 /// the same text twice and no path. `Other` carries no source, so the io
 /// text appears exactly once, after the path it happened to.
@@ -4576,7 +4576,7 @@ mod tests {
         );
     }
 
-    /// Render an error exactly as `error::exit_with_error` does for the
+    /// Render an error as `error::render` does for the
     /// operator: `{:#}` on the anyhow error, which walks the `source()`
     /// chain. Asserting on `err.to_string()` alone would never see issue
     /// #354's doubled io text — that is the outer Display only.
