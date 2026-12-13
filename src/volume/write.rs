@@ -1149,13 +1149,6 @@ pub fn volume_write<'c>(
     // record one physical contact twice. See [`ContactSlot`] for why it
     // cannot simply be opened here; the contact runner opens and closes it.
     let (device, block_size, store, mut contact) = drive.into_parts();
-    let WriteFlags {
-        force,
-        allow_missing_escrow,
-        prewrite_hash,
-        full_confirm,
-        assume_yes,
-    } = req.flags;
     volume_write_contacted(
         conn,
         paths,
@@ -1163,11 +1156,7 @@ pub fn volume_write<'c>(
         req.label,
         device,
         block_size,
-        force,
-        allow_missing_escrow,
-        prewrite_hash,
-        full_confirm,
-        assume_yes,
+        req.flags,
         &mut contact,
         store,
         req.scope,
@@ -1184,17 +1173,21 @@ fn volume_write_contacted<'c>(
     label: &str,
     device: &str,
     block_size: usize,
-    force: bool,
-    allow_missing_escrow: bool,
-    prewrite_hash: bool,
-    full_confirm: bool,
-    assume_yes: bool,
+    // The request's flags, all five read here (see [`volume_write`]).
+    flags: WriteFlags,
     contact: &mut ContactSlot<'c>,
     store: ContactStore<'_>,
     // `None` ([`StagedScope::Every`]): every staged set, moved nowhere. See
     // [`volume_write`].
     only_stage_sets: impl Into<WriteScope>,
 ) -> Result<()> {
+    let WriteFlags {
+        force,
+        allow_missing_escrow,
+        prewrite_hash,
+        full_confirm,
+        assume_yes,
+    } = flags;
     let WriteScope {
         staged: scope,
         moved_to,
@@ -22985,7 +22978,7 @@ mod tests {
                 &config,
                 &lib,
                 &batch,
-                &["WC-COLL".to_string()],
+                "WC-COLL",
                 GENCHK_DEVICE,
                 512 * 1024,
                 false, // --prewrite-hash
