@@ -355,7 +355,7 @@ answers a prompt.
 
 | Command | Tier-2 prompt answered by |
 |---|---|
-| `volume write` (quiet-host pre-flight) | `--yes` |
+| `volume write`, `volume resume`, `volume rewrite` (quiet-host pre-flight) | `--yes` |
 | `stage create`, `collection run`, `quick-archive` (a staging directory that may be too small) | `--yes` |
 | `volume retire`, `volume abort` | `--yes` |
 | `volume compact-finish`, and step 3 of `volume compact` | `--yes` or `--force` |
@@ -1745,7 +1745,9 @@ to.
 A drive fed more slowly than it streams stops and restarts, which wastes tape.
 A process killed for memory mid-write costs the whole session. So before
 `volume write` touches the drive, it runs the same check as
-[`tapectl host check`](cli/host.md#tapectl-host-check). A quiet host is never
+[`tapectl host check`](cli/host.md#tapectl-host-check) (so does `volume
+resume`, its error naming `volume resume "<label>"`, and `volume rewrite`, once
+per run). A quiet host is never
 asked anything. When something trips, you get a Tier-2 prompt with the
 findings as its facts. In a non-interactive session without `--yes`, the
 write refuses:

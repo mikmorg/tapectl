@@ -555,7 +555,7 @@ printed, whatever `level` says.
 ### `[host_check]`
 
 The quiet-host check. `tapectl host check` runs it on demand, and `volume write`
-runs it before every write. An LTO drive that is fed too slowly stops and restarts,
+runs it before every write (`volume resume` and `volume rewrite` before theirs). An LTO drive that is fed too slowly stops and restarts,
 which wears it and uses more tape. A process killed for lack of memory in the middle
 of a write loses that write session. When a limit is exceeded, tapectl **warns and
 asks for confirmation**. It never refuses. `--yes` answers the question, and a
