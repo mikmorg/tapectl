@@ -1,15 +1,21 @@
-# Handoff: tapectl 2.4.0 on home2, and what only you can do
+# Handoff: tapectl 2.4.1 on home2, and what only you can do
 
-> **Wait for the tag.** These steps are for `v2.4.0`. Until the coordinator tags it and says
-> so, do not run them on home2. On 2026-12-07 the CTO required everything tapectl writes to
-> be post-quantum (ADR-0012 items 336 and 337): that is 2.2.0. On 2026-12-08 the CTO put the
-> fixes of the review of 2.2.0 ahead of home2 (item 339): that is 2.3.0. On 2026-12-09 the CTO
-> put the fixes of the review of 2.3.0 ahead of home2 too (item 341): home2's first install is
-> 2.4.0, a fresh start with a NEW post-quantum escrow paper. `v2.1.1`, `v2.2.0` and `v2.3.0`
-> are tagged as tested releases that no host installs.
+> **Wait for the tag.** These steps are for `v2.4.1`, which is not tagged yet. Until the
+> coordinator tags it and says so, do not run them on home2. On 2026-12-07 the CTO required
+> everything tapectl writes to be post-quantum (ADR-0012 items 336 and 337): that is 2.2.0. On
+> 2026-12-08 the CTO put the fixes of the review of 2.2.0 ahead of home2 (item 339): that is
+> 2.3.0. On 2026-12-09 the CTO put the fixes of the review of 2.3.0 ahead of home2 too (item
+> 341): that is 2.4.0. On 2026-12-10 and 2026-12-13 the CTO put item 343's deepenings, #636's
+> fix and the review rounds' fixes ahead of home2 as well (items 343, 346 and 347): home2's
+> first install is the next release, 2.4.1, a fresh start with a NEW post-quantum escrow
+> paper. If #636's root cause changes the bytes a write generates, that release is 2.5.0
+> instead (item 346): then read `2.5.0` for `2.4.1` throughout. `v2.1.1`, `v2.2.0`, `v2.3.0`
+> and `v2.4.0` are tagged as tested releases that no host installs, and the tag does not lift
+> home2's hold: the CTO lifts it separately.
 
-Rewritten for tapectl 2.0.0 (Layout Version 3), brought to 2.1.1, 2.2.0, 2.3.0 and then 2.4.0,
-the release the production run is done with (ADR-0012 items 324, 333, 336, 337, 339 and 341). The earlier versions, which carried the
+Rewritten for tapectl 2.0.0 (Layout Version 3), brought to 2.1.1, 2.2.0, 2.3.0, 2.4.0 and then
+2.4.1, the release the production run is done with (ADR-0012 items 324, 333, 336, 337, 339,
+341, 343, 346 and 347). The earlier versions, which carried the
 1.x installs and upgrades of home2 (the fresh start on 1.1.0, the in-place upgrades to 1.5.0
 and 1.8.0, and the fresh start on 1.8.1), are in git history (`git log -- docs/handoff.md`),
 and what each run did is in `docs/runs/`. The file answers one question: **which remaining
@@ -18,8 +24,9 @@ work needs a person, and which does not?** What 2.0.0 changes is in
 [releases/2.1.0.md](releases/2.1.0.md), what 2.1.1 changes after that in
 [releases/2.1.1.md](releases/2.1.1.md), what 2.2.0 changes after that (post-quantum keys) in
 [releases/2.2.0.md](releases/2.2.0.md), what 2.3.0 changes after that (the review's fixes) in
-[releases/2.3.0.md](releases/2.3.0.md), and what 2.4.0 changes last (the second review's
-fixes) in [releases/2.4.0.md](releases/2.4.0.md); what each step creates on the host is in
+[releases/2.3.0.md](releases/2.3.0.md), what 2.4.0 changes after that (the second review's
+fixes) in [releases/2.4.0.md](releases/2.4.0.md), and what 2.4.1 changes last in its release
+notes, written when it is tagged; what each step creates on the host is in
 [install.md](install.md).
 
 ## History: the 1.x steps
@@ -42,12 +49,12 @@ ADR-0014 gathers the rulings). Production is **home2**
 run below passes, **the cartridges L6-0001 and L6-0002 and home2's catalog are test articles**
 (items 235 to 238): they hold Layout 2 volumes of `keepsake` written by 1.9.2, and home2 runs
 1.9.2. **There is no upgrade from 1.x** (item 258): 2.x reaches home2 by a fresh start (item
-244), with 2.4.0 (items 336, 337, 339 and 341), and the order of the acceptance run is item 268. Production is
+244), with 2.4.1 (items 336, 337, 339, 341, 343, 346 and 347), and the order of the acceptance run is item 268. Production is
 gated on the whole of the build, the drill and the reads (items 248 and 262); the real-drive
 runs are the operator's, and `docs/design/v3-implementation-plan.md` (Stage 7) is the plan
 this file carries out on home2.
 
-## The release: 2.4.0
+## The release: 2.4.1
 
 On 2026-11-30 the CTO held the production run for 2.1.0 (ADR-0012 item 324): 2.1.0 carries
 RESTORE.sh's last fixes, so that the production cartridges carry the fixed script. `v2.1.0` was
@@ -65,14 +72,18 @@ fixes ([releases/2.3.0.md](releases/2.3.0.md)). On 2026-12-09 the CTO put the fi
 review of 2.3.0 ahead of home2 as well (item 341): 2.4.0 carries 2.3.0 with step 13 offering
 `cartridge erase` for the Layout 2 tapes, the heir's and the kit's fixes, the escrow box's
 check from stdin and the decompressors checked at step 2
-([releases/2.4.0.md](releases/2.4.0.md)). Steps 2 to 4 are done with `v2.4.0`. `v2.0.0`,
-`v2.1.0`, `v2.1.1`, `v2.2.0` and `v2.3.0` stay tagged and released; home2 installs none of them.
+([releases/2.4.0.md](releases/2.4.0.md)). `v2.4.0` was tagged and is installed nowhere: on
+2026-12-10 the CTO put item 343's six deepenings and #636's fix ahead of home2 as the patch
+2.4.1 (item 343), and on 2026-12-13 the review loop's fixes with them (items 346 and 347);
+2.4.1 becomes 2.5.0 only if a fix changes the bytes a write generates (item 346). Steps 2 to 4
+are done with `v2.4.1`. `v2.0.0`, `v2.1.0`, `v2.1.1`, `v2.2.0`, `v2.3.0` and `v2.4.0` stay
+tagged and released; home2 installs none of them.
 
 ## Who does what
 
 | | Step | Who |
 |---|---|---|
-| 1 | Tag `v2.4.0`, once the pull request from `r240` is merged and its whole chain has passed; CI builds the static binary and proves it runs without AVX. (`v2.3.0` was tagged on 2026-12-09 and is never installed, item 341; `v2.2.0` was tagged on 2026-12-08 and is never installed, item 339; `v2.1.1` was tagged on 2026-12-07 and is never installed, item 336; `v2.1.0` on 2026-12-01, item 328; `v2.0.0` on 2026-11-30, item 322) | the coordinator |
+| 1 | Tag `v2.4.1`, once the review loop has come back clean and the one release chain has passed (item 346); CI builds the static binary and proves it runs without AVX. The CTO then lifts home2's hold, separately. (`v2.4.0` was tagged on 2026-12-10 and is never installed, items 343 and 346; `v2.3.0` was tagged on 2026-12-09 and is never installed, item 341; `v2.2.0` was tagged on 2026-12-08 and is never installed, item 339; `v2.1.1` was tagged on 2026-12-07 and is never installed, item 336; `v2.1.0` on 2026-12-01, item 328; `v2.0.0` on 2026-11-30, item 322) | the coordinator |
 | 2 | The fresh start on home2: the host's tar, the old state aside, `first-run.sh` | **you** (sudo, the escrow paper, the cartridges) |
 | 3 | Erase L6-0001 and L6-0002 with the typed label, and write both at real scale | **you** |
 | 4 | The drill: a whole-tape restore at real scale with the Heir Kit's keys, and File 1's steps on a real cartridge; record it | **you** |
@@ -80,8 +91,8 @@ check from stdin and the decompressors checked at step 2
 
 ## Before you start
 
-- **Work inside tmux, on home2, with `v2.4.0` checked out.** `git fetch --tags && git checkout
-  v2.4.0`; `git describe --tags` must read `v2.4.0`.
+- **Work inside tmux, on home2, with `v2.4.1` checked out.** `git fetch --tags && git checkout
+  v2.4.1`; `git describe --tags` must read `v2.4.1`.
 - **A new escrow paper.** The old escrow identity is X25519, and 2.2.0 writes to none (item
   336): step 7 mints a NEW post-quantum escrow. Take the old key out of the local profile
   first, or step 7 refuses it by name:
@@ -156,7 +167,7 @@ escrow identity, its secret prints there once.
    sudo find "$D" -name .tapectl-unit.toml -delete
    ```
 
-5. **Install 2.4.0 and build the new home:**
+5. **Install 2.4.1 and build the new home:**
 
    ```bash
    scripts/first-run.sh --profile contrib/hosts/home2.profile --mint-escrow --to 12
@@ -164,8 +175,8 @@ escrow identity, its secret prints there once.
 
    - **step 2** checks the tar against the floor and refuses an older one, and requires age
      1.3 (installing the pinned v1.3.2, as above);
-   - **step 3** builds the release binary from the `v2.4.0` checkout and installs it;
-     `tapectl --version` reads `tapectl 2.4.0 (v2.4.0, <date>)`;
+   - **step 3** builds the release binary from the `v2.4.1` checkout and installs it;
+     `tapectl --version` reads `tapectl 2.4.1 (v2.4.1, <date>)`;
    - **step 5** creates the service user's home, **step 7** mints the new post-quantum escrow
      (write its secret on the paper now; never run this step under `script` or `tee`) and the
      new operator key, writes `[tar] binary`, and with `OPS_GROUP` writes `[ops] group` again;
@@ -252,7 +263,7 @@ tape as soon as the first one reads back.
    ```
 
    Copy 2's step 13 regenerated the Heir Kit with both tapes in its catalog. It holds a copy
-   of the installed binary, `tapectl-2.4.0`, which needs this host's C library, and the
+   of the installed binary, `tapectl-2.4.1`, which needs this host's C library, and the
    static `age` and `age-keygen` v1.3.2 the tapes need. Add the release's static build
    (`key escrow-kit … --static-binary FILE`; step 9 does not pass that flag) only once it has
    opened a catalog on home2. The release builds up to 2.2.0 die on a CPU without AVX, home2's
@@ -262,12 +273,12 @@ tape as soon as the first one reads back.
 
    ```bash
    D="$(mktemp -d)" && chmod 0755 "$D"            # 0755: the service user reads the file
-   U=https://github.com/mikmorg/tapectl/releases/download/v2.4.0
-   curl -fL -o "$D/tapectl-2.4.0-x86_64-linux-musl" "$U/tapectl-2.4.0-x86_64-linux-musl"
+   U=https://github.com/mikmorg/tapectl/releases/download/v2.4.1
+   curl -fL -o "$D/tapectl-2.4.1-x86_64-linux-musl" "$U/tapectl-2.4.1-x86_64-linux-musl"
    curl -fL -o "$D/SHA256SUMS" "$U/SHA256SUMS"
-   (cd "$D" && sha256sum -c SHA256SUMS)             # tapectl-2.4.0-x86_64-linux-musl: OK
-   chmod 0755 "$D/tapectl-2.4.0-x86_64-linux-musl"
-   "$D/tapectl-2.4.0-x86_64-linux-musl" --home "$(mktemp -d)" init --operator probe --no-escrow
+   (cd "$D" && sha256sum -c SHA256SUMS)             # tapectl-2.4.1-x86_64-linux-musl: OK
+   chmod 0755 "$D/tapectl-2.4.1-x86_64-linux-musl"
+   "$D/tapectl-2.4.1-x86_64-linux-musl" --home "$(mktemp -d)" init --operator probe --no-escrow
    ```
 
    The last line must succeed (the kit makes the same check and refuses a build that fails
@@ -278,7 +289,7 @@ tape as soon as the first one reads back.
 
    ```bash
    sudo chown -R tapectl ~/tapectl-heir-kit
-   tapectl-op key escrow-kit ~/tapectl-heir-kit --static-binary "$D/tapectl-2.4.0-x86_64-linux-musl"
+   tapectl-op key escrow-kit ~/tapectl-heir-kit --static-binary "$D/tapectl-2.4.1-x86_64-linux-musl"
    sudo chown -R "$USER" ~/tapectl-heir-kit
    ```
 
@@ -339,8 +350,10 @@ Send the coordinator the session's output (step 7's excepted) for the run record
   (the standard is not lowered to home2's toolchain: home2 gets a tar that meets the floor),
   281 (the design is not sized to `keepsake`), 288 and 289 (every unit continues at the
   early warning, and the queue is filled to it), and 336 and 337 (everything written is
-  post-quantum, and 2.2.0 is a fresh start), 339 (the review's fixes come first: 2.3.0), and
-  341 (the second review's fixes come first too: 2.4.0).
+  post-quantum, and 2.2.0 is a fresh start), 339 (the review's fixes come first: 2.3.0),
+  341 (the second review's fixes come first too: 2.4.0), and 343, 346 and 347 (the
+  deepenings, #636's fix and the review loop's fixes come first as well: 2.4.1, or 2.5.0 if
+  the bytes a write generates change).
 - The process rules: `.claude/skills/unattended-run/SKILL.md` and the autopilot policy block.
 
 ## Records
@@ -352,7 +365,8 @@ Send the coordinator the session's output (step 7's excepted) for the run record
 | What 2.1.1 changes after that | [releases/2.1.1.md](releases/2.1.1.md) |
 | What 2.2.0 changes after that (post-quantum keys) | [releases/2.2.0.md](releases/2.2.0.md) |
 | What 2.3.0 changes after that (the review's fixes) | [releases/2.3.0.md](releases/2.3.0.md) |
-| What 2.4.0 changes last (the second review's fixes; the production release) | [releases/2.4.0.md](releases/2.4.0.md) |
+| What 2.4.0 changes after that (the second review's fixes) | [releases/2.4.0.md](releases/2.4.0.md) |
+| What 2.4.1 changes last (the deepenings and the review loop's fixes; the production release) | its release notes, `docs/releases/2.4.1.md`, written at the tag |
 | The format, byte by byte | `docs/design/volume-format-v3.md` |
 | The build, task by task, and the acceptance run | `docs/design/v3-implementation-plan.md` (Stage 7) |
 | The coordinator's own entry | `docs/coordinator-handoff.md` |
