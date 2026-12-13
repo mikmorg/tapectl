@@ -3859,7 +3859,7 @@ fn run_deposit(
     dry_run: bool,
 ) -> Result<()> {
     use crate::error::TapectlError;
-    use rusqlite::params;
+    use rusqlite::{params, OptionalExtension};
 
     match command {
         DepositCommands::Add {
@@ -3890,15 +3890,20 @@ fn run_deposit(
                     params![label],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
-                .map_err(|_| TapectlError::VolumeNotFound(label.clone()))?;
+                .optional()?
+                .ok_or_else(|| TapectlError::VolumeNotFound(label.clone()))?;
 
+            // T8: trimmed as `volume move`'s destination is (#231), and only
+            // "no row" is "not found"; any other error is the catalog's.
+            let to = to.trim();
             let (loc_id, kind): (i64, String) = conn
                 .query_row(
                     "SELECT id, kind FROM locations WHERE name = ?1",
                     params![to],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .map_err(|_| TapectlError::Other(format!("location \"{to}\" not found")))?;
+                .optional()?
+                .ok_or_else(|| TapectlError::Other(format!("location \"{to}\" not found")))?;
 
             if kind != "warehouse" {
                 return Err(TapectlError::Other(format!(
@@ -8659,6 +8664,43 @@ mod tests {
                 true,
                 false,
             )
+        }
+
+        /// T8 (review round 1, ADR-0012 item 347 Q14): a catalog error in
+        /// the volume or location lookup is that error, never "not found";
+        /// and `--to` is trimmed as `volume move`'s destination is (#231).
+        #[test]
+        fn t8_a_lookup_error_is_not_not_found_and_to_is_trimmed() {
+            let conn = fixture();
+            add(&conn, "L6-0003", "glacier ").expect("a trailing space names the same warehouse");
+
+            let conn = fixture();
+            conn.execute_batch("ALTER TABLE locations RENAME TO locations_gone")
+                .unwrap();
+            let err = add(&conn, "L6-0003", "glacier").unwrap_err();
+            assert!(
+                matches!(err, crate::error::TapectlError::Database(_)),
+                "{err:?}"
+            );
+
+            let conn = fixture();
+            conn.execute_batch("ALTER TABLE volumes RENAME TO volumes_gone")
+                .unwrap();
+            let err = add(&conn, "L6-0003", "glacier").unwrap_err();
+            assert!(
+                matches!(err, crate::error::TapectlError::Database(_)),
+                "{err:?}"
+            );
+
+            // Positive control: an unknown volume and an unknown location
+            // are still "not found".
+            let conn = fixture();
+            assert!(matches!(
+                add(&conn, "NO-SUCH", "glacier").unwrap_err(),
+                crate::error::TapectlError::VolumeNotFound(_)
+            ));
+            let err = add(&conn, "L6-0003", "nowhere").unwrap_err().to_string();
+            assert!(err.contains("location \"nowhere\" not found"), "{err}");
         }
 
         #[test]
