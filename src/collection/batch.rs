@@ -301,9 +301,8 @@ pub fn execute_batch_with(
 /// later batch's own `volume_write` call would pick up this batch's still-
 /// staged (because-not-yet-fully-sealed) data too. Stopping here, with
 /// nothing cleaned, keeps that entanglement from ever happening; the
-/// operator investigates the `writes`/`write_positions` rows for the failed
-/// copy before retrying (same posture `volume_write` already takes for an
-/// unresolved session — see its own doc comment).
+/// operator resolves the failed copy's session before retrying, as
+/// `volume_write`'s refusal of an unresolved session says.
 ///
 /// Release (the last step) calls the existing GC guard
 /// (`staging::clean::clean_staging`, non-force) — but **only for the units

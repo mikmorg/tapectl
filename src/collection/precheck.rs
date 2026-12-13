@@ -111,6 +111,33 @@ mod tests {
         }
     }
 
+    /// W5's sibling, W6 (review round 1, ADR-0012 item 347 Q14): a session
+    /// that was planned and never started is cleared by `volume abort` and
+    /// written again, which is what `volume resume` itself says of it; the
+    /// refusal names that, not a resume. An open session (`in_progress`,
+    /// `interrupted`) keeps the resume. Neither sends the operator to the
+    /// raw `writes`/`write_positions` rows.
+    #[test]
+    fn a_planned_session_is_refused_with_abort_then_write() {
+        let (conn, volume_id) = catalog("planned", false);
+        let msg = refusal(&conn, "L1", volume_id).unwrap().unwrap();
+        assert!(msg.contains("unresolved write session"), "{msg}");
+        assert!(msg.contains("`tapectl volume abort L1`"), "{msg}");
+        assert!(msg.contains("`tapectl volume write L1`"), "{msg}");
+        assert!(!msg.contains("volume resume"), "{msg}");
+        for status in ["planned", "in_progress", "interrupted"] {
+            let (conn, volume_id) = catalog(status, false);
+            let msg = refusal(&conn, "L1", volume_id).unwrap().unwrap();
+            assert!(!msg.contains("write_positions"), "{status}: {msg}");
+            if status != "planned" {
+                assert!(
+                    msg.contains("`tapectl volume resume L1`"),
+                    "{status}: {msg}"
+                );
+            }
+        }
+    }
+
     /// The positive control for the test above: a resolved, unsealed volume
     /// is no refusal of this module's, and `volume write` does not name
     /// either of them for it.

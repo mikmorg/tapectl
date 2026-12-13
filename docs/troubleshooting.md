@@ -1941,8 +1941,8 @@ only for copying a dying pre-escrow tape forward. See
 ### An unfinished write session
 
 ```text
-error: volume "<label>" already has an unresolved write session (status planned/in_progress/interrupted). If it
-was interrupted, reload the same cartridge and run `tapectl volume resume <label>` — ...
+error: volume "<label>" already has an unresolved write session (status in_progress/interrupted). If it was
+interrupted, reload the same cartridge and run `tapectl volume resume <label>` — ...
 ```
 
 An earlier write stopped part-way. A fresh write would not match what is
@@ -1951,6 +1951,12 @@ already on the tape, so the session is resumed, never rewritten:
 ```bash
 tapectl volume resume L6-0003
 ```
+
+A session that was planned and never started is refused in its own words:
+``already has an unresolved write session that was planned and never
+started, so nothing reached the tape and there is nothing to resume``. Clear
+it with `tapectl volume abort <label>` and run `tapectl volume write <label>`
+again.
 
 `volume resume` explains itself when there is nothing it can pick up:
 

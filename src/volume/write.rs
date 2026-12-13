@@ -5729,9 +5729,10 @@ fn describe_file0_identity(found: Option<&super::format::IdThunkIdentity>) -> St
 }
 
 /// The catalog-only refusals a fresh write makes before any backend, MAM or
-/// drive is touched, in this order: an unresolved write session
-/// (`planned`/`in_progress`/`interrupted`: a retry is `volume resume`'s job,
-/// never a fresh write), then a recorded seal (`volumes.sealed_at`, ADR-0003,
+/// drive is touched, in this order: an unresolved write session (an
+/// `in_progress`/`interrupted` one is `volume resume`'s job, never a fresh
+/// write; a `planned` one is cleared by `volume abort`, then written again),
+/// then a recorded seal (`volumes.sealed_at`, ADR-0003,
 /// absolute). `None` lets the volume through to the tape's own checks. Shared
 /// by `volume_write` and `collection::plan::destination_budget` (#475), so
 /// `collection run` refuses before it stages a batch, in the same words.
@@ -5740,18 +5741,29 @@ pub(crate) fn precontact_refusal(
     label: &str,
     volume_id: i64,
 ) -> Result<Option<String>> {
-    let unresolved: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM writes WHERE volume_id = ?1 AND status IN ('planned','in_progress','interrupted')",
+    // W6 (ADR-0012 item 347): a session only `planned` never started, so
+    // `volume resume` has nothing to continue and says to abort and write
+    // again (`nothing_to_resume`); the refusal says so at once. An open one
+    // (`in_progress`, `interrupted`) is resumed, as `stopped_write` judges.
+    let (unresolved, open): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(status <> 'planned'), 0) FROM writes
+         WHERE volume_id = ?1 AND status IN ('planned','in_progress','interrupted')",
         params![volume_id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    if unresolved > 0 && open == 0 {
+        return Ok(Some(format!(
+            "volume \"{label}\" already has an unresolved write session that was planned and \
+             never started, so nothing reached the tape and there is nothing to resume. Clear \
+             it with `tapectl volume abort {label}` and run `tapectl volume write {label}` again."
+        )));
+    }
     if unresolved > 0 {
         return Ok(Some(format!(
             "volume \"{label}\" already has an unresolved write session \
-             (status planned/in_progress/interrupted). If it was interrupted, reload the \
+             (status in_progress/interrupted). If it was interrupted, reload the \
              same cartridge and run `tapectl volume resume {label}` — it continues that \
-             session from its frozen staging files rather than rebuilding it. Otherwise \
-             inspect the `writes`/`write_positions` rows for volume_id {volume_id}."
+             session from its frozen staging files rather than rebuilding it."
         )));
     }
     // Issue #330: the seal is RECORDED, not inferred (ADR-0012's 2026-09-21

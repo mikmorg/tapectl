@@ -2429,7 +2429,8 @@ compression = "bogus"
     /// write session, and a `collection run --label L` retried after an
     /// interrupted write used to plan, stage for hours, and only then be told
     /// to run `volume resume`. Refused at plan time now, with that remedy --
-    /// for each of the three unresolved statuses. The positive control: the
+    /// for each of the three unresolved statuses (a `planned` one's remedy is
+    /// `volume abort` then the write again, W6). The positive control: the
     /// same session `aborted` is resolved, and the destination plans.
     #[test]
     fn run_refuses_a_destination_with_an_unresolved_write_session_before_staging() {
@@ -2437,9 +2438,15 @@ compression = "bogus"
         for status in ["planned", "in_progress", "interrupted"] {
             let conn = volume_with_session(status, false);
             let msg = run_one(&conn, &lib).unwrap_err().to_string();
+            // W6 (ADR-0012 item 347): a session only planned never started,
+            // so its remedy is `volume abort`, then the write again.
+            let remedy = if status == "planned" {
+                "`tapectl volume abort L1`"
+            } else {
+                "`tapectl volume resume L1`"
+            };
             assert!(
-                msg.contains("unresolved write session")
-                    && msg.contains("`tapectl volume resume L1`"),
+                msg.contains("unresolved write session") && msg.contains(remedy),
                 "{status}: {msg}"
             );
         }
