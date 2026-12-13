@@ -1086,9 +1086,10 @@ impl SealLocation {
 ///    whole files ([`Store::files_on_medium`]: st's file count at END OF
 ///    DATA, a file with no filemark after it not counted) and the seal is
 ///    the last, `N - 1`: read it. `N = 0` is [`SealLocation::Absent`].
-/// 3. A failed read with no END OF DATA shown at or before `planned`, or a
-///    medium that ends there but cannot be counted, is
-///    [`SealLocation::Unreadable`] — never absent (#460).
+/// 3. A failed read with no END OF DATA shown at or before `planned`, an
+///    empty read whose END OF DATA question itself fails, or a medium that
+///    ends there but cannot be counted, is [`SealLocation::Unreadable`] —
+///    never absent (#460), and never a filemark-only file.
 ///
 /// It moves the head only by the store's own reads: on a tape, rewinds and
 /// spaces over filemarks. Never READ POSITION or LOCATE.
@@ -1100,16 +1101,25 @@ pub fn locate_seal(store: &mut dyn Store, planned: u32) -> SealLocation {
                 bytes,
             }
         }
-        Ok(SmallRead::Bytes(empty)) => {
-            if !store.eod_at_or_before(planned).unwrap_or(false) {
-                // A filemark-only file, not the end of the medium.
+        Ok(SmallRead::Bytes(empty)) => match store.eod_at_or_before(planned) {
+            // A filemark-only file, not the end of the medium.
+            Ok(false) => {
                 return SealLocation::File {
                     position: planned,
                     bytes: empty,
-                };
+                }
             }
-            None
-        }
+            Ok(true) => None,
+            // Could not tell which: never read as either (#460, T9).
+            Err(e) => {
+                return SealLocation::Unreadable {
+                    position: planned,
+                    error: format!(
+                        "read nothing, and whether the medium ends there could not be told: {e}"
+                    ),
+                }
+            }
+        },
         Ok(SmallRead::Oversized) => return SealLocation::Oversized { position: planned },
         Err(e) => {
             if !store.eod_at_or_before(planned).unwrap_or(false) {
@@ -3926,6 +3936,36 @@ mod tests {
     fn locate_seal_tells_an_empty_file_from_the_end_of_data() {
         let mut files: Vec<Vec<u8>> = (0..5).map(nth_file).collect();
         files[3].clear();
+        let fake = crate::tape::fake::FakeTape::with_files(files, 4096);
+        let mut tape = TapeStore::from_ops(fake.boxed(), 0).unwrap();
+        assert_eq!(
+            locate_seal(&mut tape, 3),
+            SealLocation::File {
+                position: 3,
+                bytes: Vec::new()
+            }
+        );
+    }
+
+    /// T9 (review round 1, ADR-0012 item 347 Q14): an empty read at the
+    /// planned position whose END OF DATA probe then fails is unreadable, as
+    /// a failed read with the same failed probe is (#460) — never the
+    /// definite "a filemark-only file" an `unwrap_or(false)` made of it.
+    /// Positive control: the same tape with a probe that answers is that
+    /// filemark-only file.
+    #[test]
+    fn t9_locate_seal_reads_a_failed_probe_after_an_empty_read_as_unreadable() {
+        let mut files: Vec<Vec<u8>> = (0..5).map(nth_file).collect();
+        files[3].clear();
+        let fake = crate::tape::fake::FakeTape::with_files(files.clone(), 4096);
+        fake.state().position_fails = true;
+        let mut tape = TapeStore::from_ops(fake.boxed(), 0).unwrap();
+        let got = locate_seal(&mut tape, 3);
+        assert!(
+            matches!(got, SealLocation::Unreadable { position: 3, .. }),
+            "{got:?}"
+        );
+
         let fake = crate::tape::fake::FakeTape::with_files(files, 4096);
         let mut tape = TapeStore::from_ops(fake.boxed(), 0).unwrap();
         assert_eq!(
