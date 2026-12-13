@@ -47,13 +47,14 @@
 //!
 //! **A tape that ended early is read by its seal** (#420; `volume-format-v3.md`
 //! §1.2 rule 6, §5.2). The seal is located as the last file when the medium
-//! ends before File 0's pointer ([`locate_and_judge_seal`]). Its `ended_after`
-//! K is recorded on an inserted volume row, and every block is split by its
-//! positions and the seal (§5.3, ADR-0012 item 288): a staging with every
-//! slice at or before K is `completed`, one with some of them is a `range`,
-//! one with none gets no `writes` row (it was planned and not written, and
-//! its slices stay staged), positions after K are `pending`, and nothing
-//! after K is read. A full seal rebuilds as before.
+//! ends before File 0's pointer (the tape map's
+//! [`locate_and_judge_seal`](crate::volume::tape_map::locate_and_judge_seal)).
+//! Its `ended_after` K is recorded on an inserted volume row, and every block
+//! is split by its positions and the seal (§5.3, ADR-0012 item 288): a
+//! staging with every slice at or before K is `completed`, one with some of
+//! them is a `range`, one with none gets no `writes` row (it was planned and
+//! not written, and its slices stay staged), positions after K are
+//! `pending`, and nothing after K is read. A full seal rebuilds as before.
 //!
 //! **It inserts only what is missing, and never edits what it finds.** Run it
 //! over ten cartridges in any order, twice, and the result is the same
@@ -2091,9 +2092,8 @@ fn unreadable_seal_row_unchanged(
     )?)
 }
 
-// The seal's judgement is the tape map's (ADR-0012 item 343): named here
-// too for `adopt_lost` and this module's own readers.
-pub(crate) use crate::volume::tape_map::{locate_and_judge_seal, LocatedSeal};
+// The seal's judgement is the tape map's (ADR-0012 item 343).
+use crate::volume::tape_map::LocatedSeal;
 
 /// What the tape says about when it was written: File 0's provenance (already
 /// in hand) and the seal marker's `sealed_at`, which only a seal that bound
@@ -4622,6 +4622,7 @@ mod tests {
         use crate::store::{MemStore, Store};
         use crate::tape::contact::{ContactSite, Medium, Operation};
         use crate::volume::restore::short_tape::{self, ShortTape, LABEL};
+        use crate::volume::tape_map::locate_and_judge_seal;
 
         fn cfg() -> &'static crate::config::Config {
             static CFG: std::sync::OnceLock<crate::config::Config> = std::sync::OnceLock::new();
