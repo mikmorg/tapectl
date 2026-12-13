@@ -3253,6 +3253,57 @@ mod run_tests {
         untouched(&drive);
     }
 
+    /// W8 (ADR-0012 item 347, Q25): the run writes every staged set
+    /// (`StagedScope::Every`), so its release judges every unit the tape
+    /// took, as `volume write` does through `post_seal`: a unit staged by
+    /// hand outside the collection rides onto the tape, meets its one-copy
+    /// floor there, and its staging is released with the batch's.
+    #[test]
+    fn a_run_releases_every_unit_the_tape_took_not_only_its_batch() {
+        let h = home(1);
+        let extra = h._tmp.path().join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::write(extra.join("f.txt"), "extra content").unwrap();
+        crate::unit::init_unit(
+            &h.conn,
+            &h.paths,
+            extra.to_str().unwrap(),
+            "media",
+            Some("extra"),
+            &[],
+            None,
+        )
+        .unwrap();
+        let snap = crate::staging::snapshot_create_detailed(&h.conn, "extra", &h.config).unwrap();
+        crate::staging::stage_create(&h.conn, &h.paths, &h.config, snap.snapshot_id, true).unwrap();
+
+        let drive = MemDrive::new(&h);
+        let code = run(&h, &drive, &request("RUN1", true, None), false).unwrap();
+        assert_eq!(code, 0);
+        let on_tape = |unit: &str| -> i64 {
+            one(
+                &h.conn,
+                &format!(
+                    "SELECT COUNT(*) FROM writes w JOIN volumes v ON v.id = w.volume_id
+                       JOIN stage_sets ss ON ss.id = w.stage_set_id
+                       JOIN snapshots sn ON sn.id = ss.snapshot_id
+                       JOIN units u ON u.id = sn.unit_id
+                      WHERE v.label = 'RUN1' AND w.status = 'completed' AND u.name = '{unit}'"
+                ),
+            )
+        };
+        assert_eq!(on_tape("extra"), 1, "the hand-staged set rode onto the tape");
+        assert_eq!(
+            count(
+                &h.conn,
+                "SELECT COUNT(*) FROM stage_sets WHERE status = 'staged'"
+            ),
+            0,
+            "every unit the tape took met its one-copy floor and was released, \
+             the hand-staged one included"
+        );
+    }
+
     /// U4 (ADR-0012 item 347, Q14): `--init` on a cartridge whose File 0 is
     /// EMPTY is refused as `volume init` refuses it, but `collection run`
     /// has no `--force`, so the refusal names the way on that parses:
