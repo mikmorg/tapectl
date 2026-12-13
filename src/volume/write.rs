@@ -1304,22 +1304,6 @@ fn volume_write_contacted<'c>(
         return Err(TapectlError::Other(refusal));
     }
 
-    // Issue #330: the seal is RECORDED, not inferred (ADR-0012's 2026-09-21
-    // amendment). A session that sealed and then ended `aborted` (confirm
-    // Inconclusive on an unreadable seal marker, then `volume abort`) leaves
-    // this row `initialized` with no completed write and no unresolved
-    // session, so every check above passes -- and at contact the tape's own
-    // seal probes do not parse either, so `check_tape_contact` answers
-    // `Matches` and the write would start again from BOT over a sealed
-    // volume. ADR-0003 forbids that and no flag reaches it: like
-    // `AlreadySealed`, this is an absolute refusal (ADR-0008 Tier 3 in
-    // kind -- `--force` is not consulted), not a consent tier. Placed after
-    // the unresolved-session check so an `interrupted` sealed session still
-    // gets that check's resume advice, and before any backend, MAM or
-    // drive is touched.
-    // (Made by `precontact_refusal` above, after the unresolved-session
-    // check, in that order.)
-
     // The write's staged-data facts, from the catalog and the disk alone
     // (issues #402, #445): shared with `volume write --init`, which asks
     // them BEFORE it initialises a cartridge ([`write_catalog_preflight_in`]).
@@ -2997,7 +2981,7 @@ pub fn volume_resume<'c>(
 #[allow(clippy::too_many_arguments)]
 fn volume_resume_contacted<'c>(
     conn: &'c Connection,
-    // See `volume_write`'s `_paths` for why this is unused but kept.
+    // Unused: kept in the write family's shape for now (#662 item 4).
     _paths: &TapectlPaths,
     config: &Config,
     label: &str,
@@ -5757,6 +5741,18 @@ pub(crate) fn precontact_refusal(
              inspect the `writes`/`write_positions` rows for volume_id {volume_id}."
         )));
     }
+    // Issue #330: the seal is RECORDED, not inferred (ADR-0012's 2026-09-21
+    // amendment). A session that sealed and then ended `aborted` (confirm
+    // Inconclusive on an unreadable seal marker, then `volume abort`) leaves
+    // the row `initialized` with no completed write and no unresolved
+    // session, so every check before this one passes -- and at contact the
+    // tape's own seal probes do not parse either, so `check_tape_contact`
+    // answers `Matches` and the write would start again from BOT over a
+    // sealed volume. ADR-0003 forbids that and no flag reaches it: like
+    // `AlreadySealed`, this is an absolute refusal (ADR-0008 Tier 3 in
+    // kind -- `--force` is not consulted), not a consent tier. After the
+    // unresolved-session check so an `interrupted` sealed session still
+    // gets that check's resume advice.
     let seal_recorded: bool = conn.query_row(
         "SELECT sealed_at IS NOT NULL FROM volumes WHERE id = ?1",
         params![volume_id],
@@ -8633,8 +8629,8 @@ pub fn compact_write<'c>(
     // The normal volume_write picks up all staged data. `force` is not
     // exposed here (out of scope for #27, which is narrowly about
     // `VolumeCommands::Init`/`Write`) — a compaction destination that fails
-    // contact discipline hard-refuses, same as `quick-archive`/`collection
-    // run` below.
+    // contact discipline hard-refuses, same as `quick-archive` and
+    // `collection run`, which pass `force: false` too.
     volume_write(
         conn,
         paths,
