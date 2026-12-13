@@ -10,7 +10,7 @@ The home and why it was chosen, what is running, the units by state, the volumes
 
 An account in the home's `[ops] group` reads the session logs but not the catalog: it is shown the home and the sessions, and is told that the overview needs the service user (`tapectl-op status`).
 
-Exit status: 0 = shown (the catalog read, or an `[ops] group` account shown its part); 2 = the catalog could not be read (not initialized, damaged or busy), said on stderr after the home and the sessions.
+Exit status: 0 = shown (the catalog read, or an `[ops] group` account shown its part); 2 = the catalog could not be read (not initialized or damaged); 75 = the catalog was busy, run it again. Either failure is said on stderr after the home and the sessions.
 
 ```text
 tapectl status [OPTIONS]

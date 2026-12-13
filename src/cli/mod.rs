@@ -513,8 +513,9 @@ pub enum Commands {
     /// the overview needs the service user (`tapectl-op status`).
     ///
     /// Exit status: 0 = shown (the catalog read, or an `[ops] group` account
-    /// shown its part); 2 = the catalog could not be read (not initialized,
-    /// damaged or busy), said on stderr after the home and the sessions.
+    /// shown its part); 2 = the catalog could not be read (not initialized
+    /// or damaged); 75 = the catalog was busy, run it again. Either failure
+    /// is said on stderr after the home and the sessions.
     #[command(after_long_help = "\
 Examples:
   # Where things stand, and the next command

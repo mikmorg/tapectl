@@ -19,7 +19,8 @@
 //! overview needs the service user, and exits 0, because that is all such
 //! an account is meant to see (the 1.9.0 coordinator's OQ9). It exits 2 only
 //! when the catalog cannot be read for a reason nobody designed: missing
-//! (not initialized), corrupt, or busy (OQ6). Every session writes its
+//! (not initialized) or corrupt (OQ6); a busy one is 75, "run it again", as
+//! for every command that opens the catalog (finding U6). Every session writes its
 //! progress line to its log once per interval (`progress::DEFAULT_INTERVAL`),
 //! whatever its display, so the newest `progress:` line is never more than
 //! that old.
@@ -30,7 +31,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::config::Config;
-use crate::error::{Result, TapectlError, EXIT_ERROR, EXIT_SUCCESS};
+use crate::error::{Result, TapectlError, EXIT_CATALOG_BUSY, EXIT_ERROR, EXIT_SUCCESS};
 use crate::startup::Startup;
 
 /// One session, as its log tells it.
@@ -444,17 +445,42 @@ pub enum Overview {
     /// This account may not open the catalog (an `[ops] group` member): the
     /// designed view, exit 0.
     NeedsServiceUser,
-    /// The catalog could not be read (missing, corrupt, busy, a config that
-    /// does not load): why, exit 2.
+    /// The catalog could not be read (missing, corrupt, a config that does
+    /// not load): why, exit 2.
     Unreadable(String),
+    /// Another tapectl process held the catalog too long: why, exit 75, the
+    /// exit table's "run it again" (finding U6).
+    Busy(String),
 }
 
 impl Overview {
+    /// The overview when opening or reading the catalog failed with `e`,
+    /// said after `what`.
+    fn catalog_error(what: &str, e: &TapectlError) -> Overview {
+        let why = format!("{what}: {e}");
+        if crate::db::busy::is_busy_error(e) {
+            Overview::Busy(why)
+        } else {
+            Overview::Unreadable(why)
+        }
+    }
+
+    /// Why the catalog was not read, when it was not: said on stderr as an
+    /// error, and as the JSON's `error`.
+    fn error(&self) -> Option<&str> {
+        match self {
+            Overview::Unreadable(why) | Overview::Busy(why) => Some(why),
+            Overview::Read(_) | Overview::NeedsServiceUser => None,
+        }
+    }
+
     /// OQ6: 0 when `status` read the catalog, or showed the view an account
-    /// without it is meant to have; 2 when it could not read it.
+    /// without it is meant to have; 75 when it was busy (the exit table's
+    /// row, U6); 2 when it could not read it otherwise.
     pub fn exit_code(&self) -> i32 {
         match self {
             Overview::Read(_) | Overview::NeedsServiceUser => EXIT_SUCCESS,
+            Overview::Busy(_) => EXIT_CATALOG_BUSY,
             Overview::Unreadable(_) => EXIT_ERROR,
         }
     }
@@ -873,11 +899,11 @@ pub fn overview(startup: &Startup) -> Overview {
     };
     let conn = match crate::db::open(&paths.db_file) {
         Ok(c) => c,
-        Err(e) => return Overview::Unreadable(format!("failed to open the catalog: {e}")),
+        Err(e) => return Overview::catalog_error("failed to open the catalog", &e),
     };
     match gather(&conn, &config) {
         Ok(screen) => Overview::Read(Box::new(screen)),
-        Err(e) => Overview::Unreadable(format!("cannot read the catalog: {e}")),
+        Err(e) => Overview::catalog_error("cannot read the catalog", &e),
     }
 }
 
@@ -887,7 +913,7 @@ pub fn render_overview(overview: &Overview) -> String {
         Overview::Read(screen) => screen,
         Overview::NeedsServiceUser => return format!("{NEEDS_SERVICE_USER}\n"),
         // Said on stderr, as an error.
-        Overview::Unreadable(_) => return String::new(),
+        Overview::Unreadable(_) | Overview::Busy(_) => return String::new(),
     };
     use crate::render::plural;
     let mut out = format!("units: {} active\n", screen.active);
@@ -1055,10 +1081,10 @@ pub fn overview_json(
         Overview::NeedsServiceUser => doc["note"] = serde_json::json!(NEEDS_SERVICE_USER),
         // The JSON error every command prints under `--json` (ADR-0012 item
         // 212), its two keys beside what `status` could show.
-        Overview::Unreadable(why) => {
+        Overview::Unreadable(why) | Overview::Busy(why) => {
             if let (Some(doc), serde_json::Value::Object(error)) = (
                 doc.as_object_mut(),
-                crate::render::json_error(why, EXIT_ERROR),
+                crate::render::json_error(why, overview.exit_code()),
             ) {
                 doc.extend(error);
             }
@@ -1093,7 +1119,7 @@ pub fn run(startup: &Startup, last: usize, json_output: bool) -> Result<i32> {
     }
     // The error line goes to stderr under `--json` too, as every command's
     // does (`error::exit_reporting_with`): a script reading stderr sees it.
-    if let Overview::Unreadable(why) = &overview {
+    if let Some(why) = overview.error() {
         eprintln!("error: {why}");
     }
     Ok(overview.exit_code())
@@ -1744,6 +1770,43 @@ mod tests {
         assert_eq!(json["home_source"], "home_flag");
         assert_eq!(json["exit_code"], EXIT_ERROR);
         assert!(json["units"].is_null() && json["next"].is_null(), "{json}");
+    }
+
+    /// U6 (ADR-0012 item 347, Q14): a busy catalog is the exit table's 75,
+    /// "run it again", in the exit status and the JSON's `exit_code`, as for
+    /// every other command that opens the catalog; any other failure to
+    /// open or read it stays 2.
+    #[test]
+    fn a_busy_catalog_exits_75_and_any_other_failure_2() {
+        let home = tempfile::tempdir().unwrap();
+        let startup = startup_at(home.path());
+        let sqlite_busy = || {
+            TapectlError::Database(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))
+        };
+        for busy in [
+            sqlite_busy(),
+            TapectlError::CatalogBusy("the catalog was busy".into()),
+        ] {
+            let o = Overview::catalog_error("cannot read the catalog", &busy);
+            assert_eq!(o.exit_code(), crate::error::EXIT_CATALOG_BUSY, "{o:?}");
+            let json = overview_json(&startup, &[], &o);
+            assert_eq!(json["exit_code"], crate::error::EXIT_CATALOG_BUSY, "{json}");
+            assert!(
+                json["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("cannot read the catalog: "),
+                "{json}"
+            );
+            assert_eq!(render_overview(&o), "", "said on stderr, as an error");
+        }
+        let corrupt = TapectlError::Other("file is not a database".into());
+        let o = Overview::catalog_error("failed to open the catalog", &corrupt);
+        assert_eq!(o.exit_code(), EXIT_ERROR, "{o:?}");
+        assert_eq!(overview_json(&startup, &[], &o)["exit_code"], EXIT_ERROR);
     }
 
     /// OQ9: an account that may not open the catalog is shown its part and

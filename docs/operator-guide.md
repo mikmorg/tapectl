@@ -391,8 +391,9 @@ From the top:
   do`.
 
 `--json` gives the same as one document, with the next commands under `next`.
-`status` exits 0 when it read the catalog and 2 when it could not (not
-initialized, damaged or busy), said on stderr after the home and the sessions.
+`status` exits 0 when it read the catalog, 2 when it could not (not
+initialized or damaged) and 75 when the catalog was busy (run it again), each
+failure said on stderr after the home and the sessions.
 An account in the home's `[ops] group` reads the session logs but not the
 catalog: it is shown the home and the sessions, and told `the overview needs
 the service user: tapectl-op status`
