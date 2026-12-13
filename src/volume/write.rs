@@ -3478,9 +3478,9 @@ fn adopt_lost_in_contact(
 ///
 /// It never contacts the tape (hence no device argument): the cartridge is
 /// left exactly as the interrupted session left it — physically unharmed;
-/// unsealed and reusable after an erase in the drive plus `cartridge
-/// mark-erased`,
-/// or, when its seal is recorded (an Inconclusive confirm), sealed. Only the
+/// unsealed, so a later `volume write` of the same label writes the volume
+/// again from the beginning and replaces the aborted attempt (#401), or,
+/// when its seal is recorded (an Inconclusive confirm), sealed. Only the
 /// `writes` rows move. `aborted` is not "never resumable" since ADR-0012's
 /// 2026-09-23 amendment (#280): a session whose seal is recorded is adopted
 /// by `volume resume` once a clean full verify is recorded after the abort.
@@ -3630,6 +3630,14 @@ fn abort_seal(conn: &Connection, volume_id: i64) -> Result<AbortSeal> {
     })
 }
 
+/// The staged slices of an aborted session, pinned by its row (issue #325):
+/// [`abort_consent_facts`]' staging fact for both shapes with no re-confirm.
+const STAGING_PINNED_BY_THE_ABORT: &str =
+    "The staged slices stay pinned on disk; because this session's `writes` row becomes \
+     ABORTED, plain `tapectl stage clean` will not release them — use `tapectl stage \
+     clean --force`. Writing them to another volume does not change that: the aborted row \
+     still blocks a plain clean.";
+
 /// What `volume abort` prints once the session is aborted (issues #324,
 /// #331): `seal` is [`volume_abort`]'s return value. The three shapes say
 /// the same thing [`abort_consent_facts`] does.
@@ -3650,8 +3658,9 @@ pub fn abort_done_message(label: &str, seal: &AbortSeal) -> String {
         ),
         AbortSeal::Unsealed => format!(
             "volume \"{label}\" write session aborted — the session can no longer be \
-             resumed. The cartridge is unsealed and unharmed; the staged slices stay pinned \
-             until `tapectl stage clean --force`."
+             resumed. The cartridge is unsealed and unharmed: `tapectl volume write {label}` \
+             writes this volume again from the beginning, replacing the aborted attempt. The \
+             staged slices stay pinned until that write or `tapectl stage clean --force`."
         ),
     }
 }
@@ -3677,34 +3686,38 @@ pub(crate) fn abort_consent_facts(
             "The cartridge is NOT touched by this command. Its seal was recorded, so this \
              volume is never written again (ADR-0003); the catalog holds it as `{status}`."
         ),
-        AbortSeal::Unsealed => "The cartridge is NOT touched: it is left unsealed and \
-             physically unharmed, so it can be erased in the drive and reused (`cartridge \
-             mark-erased`). Never degauss an LTO cartridge: that destroys its servo tracks."
-            .to_string(),
+        AbortSeal::Unsealed => format!(
+            "The cartridge is NOT touched: it is left unsealed and physically unharmed. \
+             `tapectl volume write {label}` writes this volume again from the beginning and \
+             replaces the aborted attempt (#401). Erasing it in the drive and `cartridge \
+             mark-erased` is the way to give the cartridge up instead. Never degauss an LTO \
+             cartridge: that destroys its servo tracks."
+        ),
     };
 
     // Issue #324: a recorded seal makes this session adoptable later
     // (ADR-0012, 2026-09-23), and that re-confirm revalidates against the
     // frozen staged files — so advising their release, unqualified, would
     // take back the resume the fact above promises.
-    let staging_fact = if *seal == AbortSeal::SealedReconfirmable {
-        format!(
+    let staging_fact = match seal {
+        AbortSeal::SealedReconfirmable => format!(
             "The staged slices stay pinned on disk — keep staging if you intend to verify and \
              resume: after a clean full verify (`tapectl volume verify {label}`), `tapectl \
              volume resume {label}` re-confirms this sealed tape against those frozen staged \
              files. Releasing them (`tapectl stage clean --force`; plain `tapectl stage \
              clean` will not) forfeits that re-confirmation."
-        )
-    } else {
+        ),
         // Issue #325: writing the slices to another volume adds a
         // `completed` row but leaves this ABORTED one, which still blocks a
         // plain clean (`staging::clean`'s default guard) — so it is not a
         // way to release them, and must not read like one.
-        "The staged slices stay pinned on disk; because this session's `writes` row becomes \
-         ABORTED, plain `tapectl stage clean` will not release them — use `tapectl stage \
-         clean --force`. Writing them to another volume does not change that: the aborted row \
-         still blocks a plain clean."
-            .to_string()
+        AbortSeal::SealedNotReconfirmable { .. } => STAGING_PINNED_BY_THE_ABORT.to_string(),
+        // #401: writing THIS volume again deletes the aborted rows, so that
+        // write lifts the pin; writing them elsewhere does not.
+        AbortSeal::Unsealed => format!(
+            "{STAGING_PINNED_BY_THE_ABORT} Writing this volume again (`tapectl volume write \
+             {label}`) replaces this session's rows, which lifts that block."
+        ),
     };
 
     vec![
@@ -30109,6 +30122,42 @@ mod tests {
             facts.contains("Writing them to another volume does not change that"),
             "{facts}"
         );
+    }
+
+    /// W5 (review round 1, ADR-0012 item 347 Q14): an unsealed session's
+    /// abort names `volume write` of the same label as the way to write the
+    /// volume again (#401: the next write replaces the abandoned attempt),
+    /// and says that write lifts the aborted row's pin on the staged slices.
+    /// Erasing the cartridge is named only as the way to give it up. Neither
+    /// sealed shape names a write: a sealed volume is never written again.
+    #[test]
+    fn abort_texts_for_an_unsealed_session_name_volume_write_of_the_label() {
+        let facts =
+            abort_consent_facts("L6-0001", &["interrupted"], 3, &AbortSeal::Unsealed).join("\n");
+        let done = abort_done_message("L6-0001", &AbortSeal::Unsealed);
+        for text in [&facts, &done] {
+            assert!(text.contains("`tapectl volume write L6-0001`"), "{text}");
+        }
+        assert!(
+            facts.contains("to give the cartridge up"),
+            "erase and mark-erased are the way to give the cartridge up: {facts}"
+        );
+        assert!(
+            facts.contains("Writing this volume again"),
+            "a write of the same volume clears the pin: {facts}"
+        );
+        for seal in [
+            AbortSeal::SealedReconfirmable,
+            AbortSeal::SealedNotReconfirmable {
+                status: "retired".into(),
+            },
+        ] {
+            let facts = abort_consent_facts("L6-0001", &["interrupted"], 3, &seal).join("\n");
+            let done = abort_done_message("L6-0001", &seal);
+            for text in [&facts, &done] {
+                assert!(!text.contains("volume write"), "{seal:?}: {text}");
+            }
+        }
     }
 
     #[test]
