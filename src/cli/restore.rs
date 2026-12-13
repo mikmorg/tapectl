@@ -748,20 +748,28 @@ pub fn run(
             // unit the volume holds a written slice of, a unit of which the
             // tape holds only a range included (it is read across
             // cartridges); none is named and left out.
+            let failed = report.failed();
+            let not_restored = (failed > 0).then(|| {
+                TapectlError::Other(format!(
+                    "{failed} of {} not restored from {}",
+                    crate::render::plural(report.units.len() as i64, "unit", "units"),
+                    report.volume_label
+                ))
+            });
             if json_output {
+                // One document (ADR-0012 item 212, U3): a unit not restored
+                // makes the report the error's own document.
+                if let Some(e) = not_restored {
+                    return Err(TapectlError::with_json(units_report_json(&report), e));
+                }
                 crate::render::print_json(&units_report_json(&report));
             } else {
                 for line in units_report_lines(&report) {
                     println!("{line}");
                 }
             }
-            let failed = report.failed();
-            if failed > 0 {
-                return Err(TapectlError::Other(format!(
-                    "{failed} of {} not restored from {}",
-                    crate::render::plural(report.units.len() as i64, "unit", "units"),
-                    report.volume_label
-                )));
+            if let Some(e) = not_restored {
+                return Err(e);
             }
         }
 

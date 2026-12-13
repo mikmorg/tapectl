@@ -1566,6 +1566,50 @@ fn a_restore_dry_run_needs_no_configured_drive() {
     assert!(!root.path().join("out").exists());
 }
 
+/// U3 (review round 1, ADR-0012 item 212): `restore volume --json` with a
+/// unit not restored prints ONE document, the per-unit report with `error`
+/// and `exit_code` beside it, not the report and then an error document. A
+/// dry run whose unit's destination is not empty lists that unit as failed.
+#[test]
+fn restore_volume_json_with_a_failed_unit_prints_one_document() {
+    let (home, root) = home_with_one_written_unit();
+    let dest = root.path().join("out");
+    std::fs::create_dir_all(dest.join("u1")).unwrap();
+    std::fs::write(dest.join("u1").join("already-here"), b"x").unwrap();
+    let out = run_tapectl(
+        home.path(),
+        &[
+            "--json",
+            "--dry-run",
+            "restore",
+            "volume",
+            "L6-0001",
+            "--to",
+            dest.to_str().unwrap(),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    let docs: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {stdout}"));
+    assert_eq!(docs.len(), 1, "one document on stdout: {stdout}");
+    let doc = &docs[0];
+    assert!(doc["units"].is_array(), "{doc}");
+    assert!(
+        doc["units"][0]["error"].is_string(),
+        "the unit's own error: {doc}"
+    );
+    assert!(
+        doc["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("not restored")),
+        "{doc}"
+    );
+    assert_eq!(doc["exit_code"], 2, "{doc}");
+}
+
 // ---------------------------------------------------------------------------
 // Issue #247 — the ten leaves fenced off from #241 (`src/cli/operations.rs`
 // and `src/cli/db.rs`, both assigned to the concurrently-running issue #233).
