@@ -523,16 +523,35 @@ impl CartridgeTrend {
     /// recorded before #495 ([`TrendPoint::recorded_before_fix`]): their
     /// rates are in another unit.
     pub fn rising(&self, factor: f64) -> Option<Rise> {
+        let (previous, newest) = self.compared()?;
+        let (previous, newest) = (previous.corrected_per_gib?, newest.corrected_per_gib?);
+        (newest > previous * factor && newest > RISE_FLOOR_PER_GIB)
+            .then_some(Rise { previous, newest })
+    }
+
+    /// The two points [`Self::rising`] compares, `(previous, newest)`: the
+    /// two newest judged points that have a rate.
+    fn compared(&self) -> Option<(&TrendPoint, &TrendPoint)> {
         let mut rated = self
             .points
             .iter()
-            .filter(|p| p.judged())
-            .filter_map(|p| p.corrected_per_gib)
+            .filter(|p| p.judged() && p.corrected_per_gib.is_some())
             .rev();
         let newest = rated.next()?;
         let previous = rated.next()?;
-        (newest > previous * factor && newest > RISE_FLOOR_PER_GIB)
-            .then_some(Rise { previous, newest })
+        Some((previous, newest))
+    }
+
+    /// The drives of the two points [`Self::rising`] compares, `(previous,
+    /// newest)`, when both name one and they differ (T6, ADR-0012 item 347
+    /// Q23): a corrected-error rate depends on the drive's heads as much as
+    /// on the cartridge, so such a rise is not judged as the cartridge's.
+    pub fn drives_differ(&self) -> Option<(String, String)> {
+        let (previous, newest) = self.compared()?;
+        match (&previous.drive_serial, &newest.drive_serial) {
+            (Some(a), Some(b)) if a != b => Some((a.clone(), b.clone())),
+            _ => None,
+        }
     }
 
     /// `0.012 -> 0.030 -> 0.950 corrected/GiB over 3 verifies (uncorrected 0, 0, 1)`
@@ -667,18 +686,33 @@ pub fn trends(conn: &Connection) -> Result<Vec<CartridgeTrend>> {
 
 /// The sentence a flagged cartridge is reported with, in `audit` and
 /// `report health` alike.
+///
+/// When the two verifies ran on different drives
+/// ([`CartridgeTrend::drives_differ`]), the rise is not judged as the
+/// cartridge's: the sentence names both drives and asks for a verify again
+/// in the first (T6, ADR-0012 item 347 Q23).
 pub fn rise_message(trend: &CartridgeTrend, rise: Rise, factor: f64) -> String {
-    format!(
+    let rose = format!(
         "corrected read errors per GiB rose from {:.3} to {:.3} between its last two verifies, \
          more than the {}x rise factor (`[health] read_error_rise_factor`, provisional) and \
-         above the floor of {} per GiB: {}. The data still verified; the drive's error \
-         correction is working harder. Copy it to a fresh cartridge while it reads",
+         above the floor of {} per GiB: {}.",
         rise.previous,
         rise.newest,
         factor,
         RISE_FLOOR_PER_GIB,
         trend.render(),
-    )
+    );
+    match trend.drives_differ() {
+        None => format!(
+            "{rose} The data still verified; the drive's error correction is working harder. \
+             Copy it to a fresh cartridge while it reads"
+        ),
+        Some((first, second)) => format!(
+            "{rose} But the two verifies ran in different drives, {first} then {second}, and a \
+             drive's heads move this rate as much as the cartridge does: verify it again in \
+             drive {first} before judging the cartridge"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -977,6 +1011,56 @@ pub(crate) mod tests {
         CartridgeTrend {
             cartridge: "C1".into(),
             points: rates.iter().map(|r| point(*r)).collect(),
+        }
+    }
+
+    /// T6 (review round 1, ADR-0012 item 347 Q23): a rise between two
+    /// verifies taken on DIFFERENT drives is not judged as the cartridge's:
+    /// the message names both drives and asks for a verify again on the
+    /// first, never "copy it to a fresh cartridge". The same drive, or a
+    /// point that names none, reads as before.
+    #[test]
+    fn t6_a_rise_across_two_drives_names_both_and_asks_for_a_verify_on_the_first() {
+        let on = |drive: Option<&str>, rate: f64| TrendPoint {
+            drive_serial: drive.map(str::to_string),
+            ..point(Some(rate))
+        };
+        let across = CartridgeTrend {
+            cartridge: "C1".into(),
+            points: vec![on(Some("HP-HOME"), 0.4), on(Some("LENT-1"), 1.3)],
+        };
+        let rise = across
+            .rising(2.0)
+            .expect("a rise past the factor and floor");
+        let m = rise_message(&across, rise, 2.0);
+        assert!(
+            m.contains("HP-HOME")
+                && m.contains("LENT-1")
+                && m.contains("verify it again in drive HP-HOME")
+                && !m.contains("Copy it to a fresh cartridge"),
+            "{m}"
+        );
+        assert_eq!(
+            across.drives_differ(),
+            Some(("HP-HOME".to_string(), "LENT-1".to_string()))
+        );
+
+        for same in [
+            vec![on(Some("HP-HOME"), 0.4), on(Some("HP-HOME"), 1.3)],
+            vec![on(None, 0.4), on(Some("HP-HOME"), 1.3)],
+        ] {
+            let t = CartridgeTrend {
+                cartridge: "C1".into(),
+                points: same,
+            };
+            let rise = t.rising(2.0).unwrap();
+            assert!(
+                rise_message(&t, rise, 2.0)
+                    .ends_with("Copy it to a fresh cartridge while it reads"),
+                "{}",
+                rise_message(&t, rise, 2.0)
+            );
+            assert_eq!(t.drives_differ(), None);
         }
     }
 

@@ -2064,12 +2064,20 @@ fn read_error_trend_findings(conn: &Connection, factor: f64) -> Result<Vec<Audit
                 // as that volume by the write itself (`--init`, ADR-0012
                 // 2026-10-15 item 59) or by `volume init` first, which a
                 // cartridge needing `--generation` or `--cartridge` must do.
-                action: format!(
-                    "tapectl volume read-slices <UNIT> --from {volume} for each unit on \
-                     it, then load a fresh cartridge and run tapectl volume write <NEW_LABEL> \
-                     --init (or tapectl volume init <NEW_LABEL> first, if the cartridge needs \
-                     --generation or --cartridge)"
-                ),
+                // T6 (item 347 Q23): a rise across two drives is not the
+                // cartridge's; its fix is a verify again in the first drive.
+                action: match t.drives_differ() {
+                    Some((first, _)) => format!(
+                        "load the cartridge in drive {first} and run tapectl volume verify \
+                         {volume}"
+                    ),
+                    None => format!(
+                        "tapectl volume read-slices <UNIT> --from {volume} for each unit on \
+                         it, then load a fresh cartridge and run tapectl volume write \
+                         <NEW_LABEL> --init (or tapectl volume init <NEW_LABEL> first, if the \
+                         cartridge needs --generation or --cartridge)"
+                    ),
+                },
             })
         })
         .collect())
@@ -7329,6 +7337,43 @@ mod tests {
                 action.matches("volume write <NEW_LABEL> --init").count(),
                 "every write of the new label carries --init: {action}"
             );
+        }
+
+        /// T6 (review round 1, ADR-0012 item 347 Q23): a rise between
+        /// verifies on two different drives is still a warning (the same
+        /// check, the same exit), but its action is a verify again in the
+        /// first drive — a command the CLI accepts — not a copy to a fresh
+        /// cartridge.
+        #[test]
+        fn t6_a_rise_across_drives_asks_for_a_verify_in_the_first_drive() {
+            use clap::Parser;
+            let conn = crate::db::open_memory().unwrap();
+            read_errors::tests::seed_verifies(&conn, "C-RISE", &[1, 5]);
+            conn.execute(
+                "UPDATE events SET details = json_set(details, '$.drive_serial', 'LENT-1')
+                  WHERE id = (SELECT MAX(id) FROM events WHERE action = ?1)",
+                [read_errors::EVENT_ACTION],
+            )
+            .unwrap();
+            let findings =
+                read_error_trend_findings(&conn, read_errors::DEFAULT_RISE_FACTOR).unwrap();
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let f = &findings[0];
+            assert_eq!(f.check, "read_error_trend");
+            assert!(
+                f.message.contains("SEED-HP") && f.message.contains("LENT-1"),
+                "{}",
+                f.message
+            );
+            assert!(
+                f.action.contains("SEED-HP")
+                    && f.action.contains("tapectl volume verify V-C-RISE")
+                    && !f.action.contains("read-slices"),
+                "{}",
+                f.action
+            );
+            let argv: Vec<&str> = "tapectl volume verify V-C-RISE".split(' ').collect();
+            crate::cli::Cli::try_parse_from(&argv).unwrap();
         }
 
         /// The review of #421: once the operator has done what the warning

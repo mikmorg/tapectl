@@ -3267,7 +3267,10 @@ once home2's verifies show what a healthy cartridge looks like. The floor of 1
 per GiB is fixed (ADR-0012, 2026-10-07): from a verify that corrected nothing,
 any later figure is a rise past every factor, so without it a cartridge's first
 corrected error would be an alarm. A cartridge going from 0 to 0.5 per GiB is
-not flagged; one going from 0 to 2 per GiB is.
+not flagged; one going from 0 to 2 per GiB is. When the two verifies ran in
+different drives, the rise is not judged as the cartridge's (a drive's heads
+move the rate as much as the cartridge does): the warning names both drives and
+asks for a verify again in the first, instead of a copy to a fresh cartridge.
 
 ```toml
 [health]
