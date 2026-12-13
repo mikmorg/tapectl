@@ -1295,7 +1295,9 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
                 label,
                 write::WriteFlags {
                     force: false,
-                    allow_missing_escrow: false,
+                    // The waiver the write recorded applies whatever this
+                    // says; one this invocation was given applies too (W1).
+                    allow_missing_escrow: self.allow_missing_escrow,
                     prewrite_hash: self.prewrite_hash,
                     full_confirm: true,
                     // As in `write`: asked once in this invocation, not again.
@@ -4369,6 +4371,29 @@ mod tests {
             );
             assert!(!body.contains("assume_yes: false"), "{f}: {body}");
         }
+    }
+
+    /// W1, ADR-0012 item 347 (Q15): `--allow-missing-escrow` reaches every
+    /// step of the drive's that validates a write, the rehearsal, the write
+    /// and the resumed write alike: none of them hard-codes the waiver off.
+    #[test]
+    fn the_drive_steps_pass_allow_missing_escrow_to_every_write_they_run() {
+        const SRC: &str = include_str!("rewrite.rs");
+        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(
+            prod.len() < SRC.len(),
+            "positive control: split found tests"
+        );
+        let impl_at = prod
+            .find("impl RewriteSteps for DriveRewriteSteps<'_> {")
+            .expect("the drive's steps");
+        let steps = &prod[impl_at..impl_at + prod[impl_at..].find("\n}\n").unwrap()];
+        assert_eq!(
+            steps.matches("self.allow_missing_escrow").count(),
+            3,
+            "the rehearsal, the write and the resumed write: {steps}"
+        );
+        assert!(!steps.contains("allow_missing_escrow: false"), "{steps}");
     }
 
     #[test]

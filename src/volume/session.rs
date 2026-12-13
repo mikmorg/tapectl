@@ -624,13 +624,16 @@ pub const WRITE_INTENT_FILE: &str = "write-intent.json";
 
 /// What a write asked for once its tape is sealed (ADR-0012 item 215):
 /// `volume write`'s `--full-confirm`, `--move-to`, `--for-location`,
-/// `--keep-staging` and `--keep-staging-for-locations`. The write records it
-/// in its session directory before any byte reaches the tape
+/// `--keep-staging` and `--keep-staging-for-locations`; and the one waiver
+/// its validation took, `--allow-missing-escrow` (W1, ADR-0012 item 347
+/// Q15), which a resume's revalidation applies as the write did. The write
+/// records it in its session directory before any byte reaches the tape
 /// ([`Self::record`]), so a stop at any point leaves it, and `volume resume`
 /// reads it back ([`InterruptedSession::recorded_intent`]) and keeps it.
 ///
 /// Missing keys read as off (`serde(default)`), so the record can gain a key
-/// without a resume misreading an older one.
+/// without a resume misreading an older one; the waiver is written only when
+/// it is on, so a record without it is the bytes it always was.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct WriteIntent {
@@ -647,6 +650,12 @@ pub struct WriteIntent {
     /// `--keep-staging-for-locations`: the staging is released only once
     /// every per-location copy target is met.
     pub keep_staging_for_locations: bool,
+    /// `--allow-missing-escrow`: a staged set the escrow key cannot open is
+    /// written anyway (`docs/design-errata.md` §2.16, ADR-0005). Not a
+    /// post-seal step: the resume's revalidation waives what the write's
+    /// validation waived.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_missing_escrow: bool,
 }
 
 impl WriteIntent {
@@ -691,8 +700,8 @@ impl WriteIntent {
 
     /// The flags this intent stands for, as `volume write` takes them, in
     /// one order: `--full-confirm`, then `--for-location X` or `--move-to
-    /// Y`, then the staging flag. Empty when it asks for nothing a bare
-    /// `volume resume` would not do.
+    /// Y`, then the staging flag, then `--allow-missing-escrow`. Empty when
+    /// it asks for nothing a bare `volume resume` would not do.
     pub fn flags(&self) -> Vec<String> {
         let mut flags = Vec::new();
         if self.full_confirm {
@@ -712,6 +721,9 @@ impl WriteIntent {
         }
         if self.keep_staging_for_locations {
             flags.push("--keep-staging-for-locations".to_string());
+        }
+        if self.allow_missing_escrow {
+            flags.push("--allow-missing-escrow".to_string());
         }
         flags
     }

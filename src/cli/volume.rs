@@ -2543,6 +2543,7 @@ pub fn run(
                         for_location: steps.for_location.clone(),
                         keep_staging: keep == StagingKeep::All,
                         keep_staging_for_locations: keep == StagingKeep::UntilEveryLocation,
+                        allow_missing_escrow: *allow_missing_escrow,
                     }
                     .flags(),
                 },
