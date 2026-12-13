@@ -2041,19 +2041,52 @@ fn check_read_error_trend(ctx: &Ctx<'_>) -> Result<Findings> {
 }
 
 /// Issue #421: one warning per cartridge whose corrected read errors per
-/// GiB rose past `factor` between its last two recorded verifies. A
-/// warning, never a violation: the data still verified (ADR-0004's
+/// GiB rose past `factor` between its last two recorded verifies in the
+/// same drive, or, with no earlier verify in the newest one's drive, across
+/// two drives (T6, item 347 Q23). A warning, never a violation: the data still verified (ADR-0004's
 /// advisory audit), and the factor is provisional (ADR-0012 item 12).
 fn read_error_trend_findings(conn: &Connection, factor: f64) -> Result<Vec<AuditFinding>> {
     Ok(crate::tape::read_errors::trends(conn)?
         .into_iter()
         .filter_map(|t| {
-            let rise = t.rising(factor)?;
             let volume = t
                 .points
                 .last()
                 .map(|p| p.volume.clone())
                 .unwrap_or_default();
+            // T6 (item 347 Q23): the trend compares only verifies in the
+            // same drive. A rise from a verify in another drive, with none
+            // earlier in the newest one's, is not the cartridge's: still a
+            // warning (the same check, the same exit), its fix a verify
+            // again in the first drive.
+            let (message, action) = match t.rising(factor) {
+                Some(rise) => (
+                    crate::tape::read_errors::rise_message(&t, rise, factor),
+                    // #468 item 4: `volume write` of a label no `volume init`
+                    // made is `VolumeNotFound`, so the fresh cartridge is
+                    // initialised as that volume by the write itself
+                    // (`--init`, ADR-0012 2026-10-15 item 59) or by `volume
+                    // init` first, which a cartridge needing `--generation`
+                    // or `--cartridge` must do.
+                    format!(
+                        "tapectl volume read-slices <UNIT> --from {volume} for each unit on \
+                         it, then load a fresh cartridge and run tapectl volume write \
+                         <NEW_LABEL> --init (or tapectl volume init <NEW_LABEL> first, if the \
+                         cartridge needs --generation or --cartridge)"
+                    ),
+                ),
+                None => {
+                    let across = t.across_drives(factor)?;
+                    (
+                        crate::tape::read_errors::across_drives_message(&t, &across, factor),
+                        format!(
+                            "load the cartridge in drive {} and run tapectl volume verify \
+                             {volume}",
+                            across.first
+                        ),
+                    )
+                }
+            };
             Some(AuditFinding {
                 unit: if t.cartridge.starts_with("volume:") {
                     t.cartridge.clone()
@@ -2061,26 +2094,8 @@ fn read_error_trend_findings(conn: &Connection, factor: f64) -> Result<Vec<Audit
                     format!("cartridge:{}", t.cartridge)
                 },
                 check: "read_error_trend".into(),
-                message: crate::tape::read_errors::rise_message(&t, rise, factor),
-                // #468 item 4: `volume write` of a label no `volume init` made
-                // is `VolumeNotFound`, so the fresh cartridge is initialised
-                // as that volume by the write itself (`--init`, ADR-0012
-                // 2026-10-15 item 59) or by `volume init` first, which a
-                // cartridge needing `--generation` or `--cartridge` must do.
-                // T6 (item 347 Q23): a rise across two drives is not the
-                // cartridge's; its fix is a verify again in the first drive.
-                action: match t.drives_differ() {
-                    Some((first, _)) => format!(
-                        "load the cartridge in drive {first} and run tapectl volume verify \
-                         {volume}"
-                    ),
-                    None => format!(
-                        "tapectl volume read-slices <UNIT> --from {volume} for each unit on \
-                         it, then load a fresh cartridge and run tapectl volume write \
-                         <NEW_LABEL> --init (or tapectl volume init <NEW_LABEL> first, if the \
-                         cartridge needs --generation or --cartridge)"
-                    ),
-                },
+                message,
+                action,
             })
         })
         .collect())
@@ -7510,6 +7525,41 @@ mod tests {
             );
             let argv: Vec<&str> = "tapectl volume verify V-C-RISE".split(' ').collect();
             crate::cli::Cli::try_parse_from(&argv).unwrap();
+        }
+
+        /// T6, the review of the first fix (item 347 Q23: the trend compares
+        /// only points taken on the same drive): verifies in SEED-HP, then
+        /// LENT-1, then SEED-HP again are a rise in SEED-HP, 1 to 5 per GiB.
+        /// The warning's action is the copy, and it never asks for a verify
+        /// in LENT-1.
+        #[test]
+        fn t6_a_rise_back_in_the_first_drive_is_the_cartridges_and_asks_for_the_copy() {
+            let conn = crate::db::open_memory().unwrap();
+            read_errors::tests::seed_verifies(&conn, "C-ABA", &[1, 1, 5]);
+            conn.execute(
+                "UPDATE events SET details = json_set(details, '$.drive_serial', 'LENT-1')
+                  WHERE id = (SELECT id FROM events WHERE action = ?1
+                               ORDER BY id LIMIT 1 OFFSET 1)",
+                [read_errors::EVENT_ACTION],
+            )
+            .unwrap();
+            let findings =
+                read_error_trend_findings(&conn, read_errors::DEFAULT_RISE_FACTOR).unwrap();
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let f = &findings[0];
+            assert_eq!(f.check, "read_error_trend");
+            assert!(
+                f.message.contains("rose from 1.000 to 5.000")
+                    && f.message.contains("in drive SEED-HP")
+                    && !f.message.contains("LENT-1 then"),
+                "{}",
+                f.message
+            );
+            assert!(
+                f.action.contains("read-slices") && !f.action.contains("LENT-1"),
+                "{}",
+                f.action
+            );
         }
 
         /// The review of #421: once the operator has done what the warning

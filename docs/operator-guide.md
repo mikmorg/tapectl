@@ -3270,10 +3270,14 @@ once home2's verifies show what a healthy cartridge looks like. The floor of 1
 per GiB is fixed (ADR-0012, 2026-10-07): from a verify that corrected nothing,
 any later figure is a rise past every factor, so without it a cartridge's first
 corrected error would be an alarm. A cartridge going from 0 to 0.5 per GiB is
-not flagged; one going from 0 to 2 per GiB is. When the two verifies ran in
-different drives, the rise is not judged as the cartridge's (a drive's heads
-move the rate as much as the cartridge does): the warning names both drives and
-asks for a verify again in the first, instead of a copy to a fresh cartridge.
+not flagged; one going from 0 to 2 per GiB is. A verify is compared only with
+the last one read in the same drive (a drive's heads move the rate as much as
+the cartridge does), passing over any verify in another drive between them.
+When no earlier verify was read in the newest one's drive, a rise from the
+verify before it, in another drive, is not judged as the cartridge's: the
+warning names both drives and asks for a verify again in the first, instead of
+a copy to a fresh cartridge, and `report cartridge-health` shows it as a note,
+not a reason for ATTENTION.
 
 ```toml
 [health]
@@ -3283,7 +3287,8 @@ read_error_rise_factor = 2.0
 `report health --json` carries the same figures: an object whose
 `read_error_trends` holds one entry per cartridge (its verifies, oldest first,
 in `points`, and `rising` set — with the line above as its `message` — when it
-is flagged), beside the `read_error_rise_factor` and
+is flagged, or `across_drives` set, naming `first_drive` and `second_drive`,
+for a rise across two drives), beside the `read_error_rise_factor` and
 `read_error_rise_floor_per_gib` it was judged against and the health readings
 under `readings`. (Before the trends joined it, the document
 was the readings array alone.)

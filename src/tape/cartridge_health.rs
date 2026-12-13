@@ -145,6 +145,10 @@ pub struct CartridgeHealth {
     pub session_quarantines: Vec<String>,
     /// The read-error trend's rise message, when its rate is rising.
     pub read_errors_rising: Option<String>,
+    /// The read-error trend's message when its rate rose across two drives
+    /// (T6, ADR-0012 item 347 Q23): the drives', not the cartridge's. A
+    /// note, never a reason.
+    pub read_errors_across_drives: Option<String>,
     pub verdict: Verdict,
 }
 
@@ -169,6 +173,9 @@ pub struct Unattributed {
     /// Rising read-error trends keyed to no cartridge: `(trend key — the
     /// volume, as `volume:<label>` — , rise message)`.
     pub read_errors_rising: Vec<(String, String)>,
+    /// Read-error rises across two drives keyed to no cartridge (T6, item
+    /// 347 Q23): `(trend key, message)`, as `read_errors_rising`.
+    pub read_errors_across_drives: Vec<(String, String)>,
 }
 
 impl Unattributed {
@@ -176,6 +183,7 @@ impl Unattributed {
         self.readings.is_empty()
             && self.medium_alerts.is_empty()
             && self.read_errors_rising.is_empty()
+            && self.read_errors_across_drives.is_empty()
     }
 }
 
@@ -285,17 +293,19 @@ pub fn fleet(conn: &Connection, rise_factor: f64) -> Result<Fleet> {
             }
         }
     }
-    let mut rising: BTreeMap<String, String> = crate::tape::read_errors::trends(conn)?
-        .iter()
-        .filter_map(|t| {
-            t.rising(rise_factor).map(|rise| {
-                (
-                    t.cartridge.clone(),
-                    crate::tape::read_errors::rise_message(t, rise, rise_factor),
-                )
-            })
-        })
-        .collect();
+    // T6 (item 347 Q23): a rise across two drives is not the cartridge's,
+    // so it is kept apart from `rising` and is never a reason.
+    let mut rising: BTreeMap<String, String> = BTreeMap::new();
+    let mut across: BTreeMap<String, String> = BTreeMap::new();
+    for t in crate::tape::read_errors::trends(conn)? {
+        if let Some(rise) = t.rising(rise_factor) {
+            let msg = crate::tape::read_errors::rise_message(&t, rise, rise_factor);
+            rising.insert(t.cartridge, msg);
+        } else if let Some(a) = t.across_drives(rise_factor) {
+            let msg = crate::tape::read_errors::across_drives_message(&t, &a, rise_factor);
+            across.insert(t.cartridge, msg);
+        }
+    }
 
     let mut out = Vec::with_capacity(base.len());
     for (id, barcode, status, loads, last_bind, contacts, verifies, verifies_passed) in base {
@@ -306,6 +316,7 @@ pub fn fleet(conn: &Connection, rise_factor: f64) -> Result<Fleet> {
             last_contact: last_contact(conn, id)?,
             unproven_failed_verifies: unproven_failed_verifies(conn, id, &medium_quarantines)?,
             read_errors_rising: rising.remove(&barcode),
+            read_errors_across_drives: across.remove(&barcode),
             barcode,
             status,
             loads,
@@ -334,6 +345,7 @@ pub fn fleet(conn: &Connection, rise_factor: f64) -> Result<Fleet> {
     // What no registered cartridge took: a trend keyed to a volume (its
     // verify's contact identified no cartridge).
     unattributed.read_errors_rising = rising.into_iter().collect();
+    unattributed.read_errors_across_drives = across.into_iter().collect();
     Ok(Fleet {
         cartridges: out,
         unattributed,
@@ -545,6 +557,9 @@ pub fn render(h: &CartridgeHealth) -> Vec<String> {
              or cleaning flag, the drive's, not the cartridge's"
         ));
     }
+    if let Some(msg) = &h.read_errors_across_drives {
+        lines.push(format!("    note: {msg}"));
+    }
     for label in &h.session_quarantines {
         lines.push(format!(
             "    note: volume {label} is quarantined by a write-session finding, not by \
@@ -579,10 +594,14 @@ pub fn render_unattributed(u: &Unattributed) -> Vec<String> {
     let mut lines = vec![format!(
         "unattributed — evidence whose contact identified no registered cartridge \
          (a tape written before 2026-09-13, or never bound): {} reading(s), {} medium \
-         TapeAlert sighting(s), {} rising read-error trend(s)",
+         TapeAlert sighting(s), {} rising read-error trend(s){}",
         u.readings.len(),
         u.medium_alerts.len(),
-        u.read_errors_rising.len()
+        u.read_errors_rising.len(),
+        match u.read_errors_across_drives.len() {
+            0 => String::new(),
+            n => format!(", {n} read-error rise(s) across two drives"),
+        }
     )];
     // Readings, one line per volume: how many, which contacts, the worst
     // uncorrected count and how many raised a TapeAlert.
@@ -640,6 +659,9 @@ pub fn render_unattributed(u: &Unattributed) -> Vec<String> {
     for (key, msg) in &u.read_errors_rising {
         lines.push(format!("    read errors rising: {key}: {msg}"));
     }
+    for (key, msg) in &u.read_errors_across_drives {
+        lines.push(format!("    read errors across two drives: {key}: {msg}"));
+    }
     lines
 }
 
@@ -676,6 +698,9 @@ pub fn fleet_json(f: &Fleet) -> serde_json::Value {
                 "trend": k,
                 "message": m,
             })).collect::<Vec<_>>(),
+            "read_errors_across_drives": u.read_errors_across_drives.iter().map(|(k, m)| {
+                serde_json::json!({"trend": k, "message": m})
+            }).collect::<Vec<_>>(),
         },
     })
 }
@@ -713,6 +738,7 @@ pub fn to_json(h: &CartridgeHealth) -> serde_json::Value {
         "medium_quarantines": h.medium_quarantines,
         "session_quarantines": h.session_quarantines,
         "read_errors_rising": h.read_errors_rising,
+        "read_errors_across_drives": h.read_errors_across_drives,
     })
 }
 
@@ -994,6 +1020,46 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// T6 (review round 1, ADR-0012 item 347 Q23: health judges the drive
+    /// apart from the cartridge): a rise from a verify in SEED-HP to one in
+    /// LENT-1, with no earlier verify in LENT-1, is not the cartridge's rise.
+    /// It is no reason to rank the cartridge ATTENTION; it is a note that
+    /// names both drives and asks for a verify again in the first, in the
+    /// text and the JSON.
+    #[test]
+    fn t6_a_rise_across_two_drives_is_a_note_not_a_reason() {
+        use crate::tape::read_errors::{self, tests::seed_verifies};
+        let conn = crate::db::open_memory().unwrap();
+        seed_verifies(&conn, "C-X", &[1, 5]);
+        conn.execute(
+            "UPDATE events SET details = json_set(details, '$.drive_serial', 'LENT-1')
+              WHERE id = (SELECT MAX(id) FROM events WHERE action = ?1)",
+            [read_errors::EVENT_ACTION],
+        )
+        .unwrap();
+        let f = fleet(&conn, 2.0).unwrap();
+        let h = f
+            .cartridges
+            .iter()
+            .find(|h| h.barcode == "C-X")
+            .expect("C-X is registered");
+        assert_ne!(h.verdict.as_str(), "attention", "{:?}", h.verdict);
+        assert_eq!(h.read_errors_rising, None);
+        let note = h
+            .read_errors_across_drives
+            .as_deref()
+            .expect("the advisory is kept as a note");
+        assert!(
+            note.contains("SEED-HP then LENT-1")
+                && note.contains("verify it again in drive SEED-HP"),
+            "{note}"
+        );
+        let text = render(h).join("\n");
+        assert!(text.contains("    note: ") && text.contains(note), "{text}");
+        assert_eq!(to_json(h)["read_errors_across_drives"].as_str(), Some(note));
+        assert_eq!(to_json(h)["read_errors_rising"], serde_json::Value::Null);
     }
 
     /// Nothing unattributed still says so: the section is never absent.
