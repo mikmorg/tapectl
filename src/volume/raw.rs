@@ -470,7 +470,8 @@ pub fn restore_raw_selected(
             // below does; item 347 R8's dump-past covers a tape file that
             // did not read, not this.
             if sink_failed {
-                return Err(dump_stopped(e, entry, read_bytes, &path));
+                let e = dump_stopped(e, entry, read_bytes, &path);
+                return Err(with_what_went_before(e, &damage, &not_read));
             }
             if !(r2 && store.eod_at_or_before(entry.position as u32)?) {
                 damage.push(not_kept(&e, entry, read_bytes, &path));
@@ -499,7 +500,7 @@ pub fn restore_raw_selected(
         if let Err(e) = kept {
             let _ = fs::remove_file(&partial);
             let _ = fs::remove_file(&path);
-            return Err(e);
+            return Err(with_what_went_before(e, &damage, &not_read));
         }
 
         let verified = entry.sha256_encrypted.as_deref().map(|expected| {
@@ -739,7 +740,7 @@ fn dump_stopped(
 ) -> TapectlError {
     let what = format!(
         "file {} ({}) failed after {read_bytes} bytes; the cut-short dump was not kept \
-         ({} was not written), and the files before it are dumped",
+         ({} was not written), and the files before it that read are dumped",
         entry.position,
         entry.type_label,
         path.display()
@@ -747,6 +748,31 @@ fn dump_stopped(
     match e {
         TapectlError::TapeIo(m) => TapectlError::TapeIo(format!("{m}: {what}")),
         other => TapectlError::Other(format!("{other}: {what}")),
+    }
+}
+
+/// An error that stops a dump part-way, with what the dump had found before
+/// it: the damage so far, and the `--positions` that tries again the files
+/// that did not read (item 347 R8), which the run's ending would have named.
+fn with_what_went_before(
+    e: TapectlError,
+    damage: &[String],
+    not_read: &[(i32, String)],
+) -> TapectlError {
+    if damage.is_empty() && not_read.is_empty() {
+        return e;
+    }
+    let mut before: String = damage.iter().map(|d| format!("; DAMAGED: {d}")).collect();
+    if !not_read.is_empty() {
+        let list: Vec<String> = not_read.iter().map(|(p, _)| p.to_string()).collect();
+        before.push_str(&format!(
+            "; to try the files that did not read again: `--positions {}`",
+            list.join(",")
+        ));
+    }
+    match e {
+        TapectlError::TapeIo(m) => TapectlError::TapeIo(format!("{m}{before}")),
+        other => TapectlError::Other(format!("{other}{before}")),
     }
 }
 
@@ -1228,6 +1254,47 @@ pub(crate) mod tests {
                 "0003_front_index.bin",
             ],
             "the dump went on past the destination's fault"
+        );
+    }
+
+    /// The stop above, after an earlier file did not read (item 347 R8):
+    /// the stop's error does not claim every file before it is dumped, and
+    /// it still names the file not dumped and the `--positions` that tries
+    /// it again, which the run's ending would otherwise have said.
+    #[test]
+    fn a_destination_fault_after_an_unreadable_file_still_names_it() {
+        let data = b"a data slice for a destination that is full. ".repeat(2048);
+        let mut store = FailsPartWay {
+            inner: build_synthetic_tape("RAWFULL2", &data),
+            at: 2,
+            given: 10,
+        };
+        let tmp = TempDir::new().unwrap();
+        std::os::unix::fs::symlink("/dev/full", tmp.path().join("0004_data_slice.bin.partial"))
+            .unwrap();
+
+        let err = restore_raw(&mut store, tmp.path(), None)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("os error 28"), "{err}");
+        assert!(!err.contains("the files before it are dumped"), "{err}");
+        assert!(
+            err.contains("the files before it that read are dumped"),
+            "{err}"
+        );
+        assert!(
+            err.contains("DAMAGED: file 2 (restore_sh) did not read"),
+            "{err}"
+        );
+        assert!(err.contains("--positions 2`"), "{err}");
+        assert_eq!(
+            names_in(tmp.path()),
+            [
+                "0000_id_thunk.bin",
+                "0001_system_guide.bin",
+                "0003_front_index.bin",
+            ]
         );
     }
 

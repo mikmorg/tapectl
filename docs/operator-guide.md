@@ -2493,10 +2493,10 @@ can carry its own hash — so `2` is the correct number, not a warning. A file
 that does not read is listed and the dump goes on to the next; the command then
 fails, naming the `--positions` command that tries the files not dumped again. A
 destination that will not take the bytes (a full or failing `--to`) is no fault
-of the tape's: it stops the dump, and the files before it stay dumped. A
-`DAMAGED` line (`damage` under `--json`) says what a damaged tape did not give
-and what the dump read instead; the command then exits 1, not 0, though every
-file it names was dumped and checked.
+of the tape's: it stops the dump, and the files before it that read stay
+dumped. A `DAMAGED` line (`damage` under `--json`) says what a damaged tape did
+not give and what the dump read instead; the command then exits 1, not 0, though
+every file it names was dumped and checked.
 
 Files land named `{position:04}_{type}.bin`, e.g.:
 
