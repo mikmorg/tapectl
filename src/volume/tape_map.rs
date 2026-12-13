@@ -1,17 +1,32 @@
-//! One tape map (ADR-0012 item 343, candidate 2): File 0, the front index and
+//! One tape map (ADR-0012 items 343 and 344): File 0, the front index and
 //! the seal marker, read over the [`Store`] trait and judged by
-//! `volume-format-v3.md` §1.2, in one place, for five readers that learn a
+//! `volume-format-v3.md` §1.2, in one place, for every reader that learns a
 //! volume's map from the tape itself: `restore raw-volume`
 //! ([`crate::volume::raw`]), `catalog rebuild` ([`crate::volume::rebuild`]),
 //! `cartridge erase` ([`crate::volume::erase`]), each read contact's File 0
-//! facts ([`crate::volume::binding`]) and the loaded tape's lookup
-//! ([`crate::volume::loaded`]). RESTORE.sh keeps its own reader. Not yet
-//! moved onto it: the write path's contact check (`session::contact_report`,
-//! with its own spelling of rule 6, `ContactFacts::accepts`), `volume
-//! write`'s and `volume verify`'s own reads of File 0, File 3 and the seal
-//! (`write.rs`; verify's contact, `seal_names`, asks the map's [`accepts`],
-//! #644), and the adoption of a lost write's reads of File 0 and File 3
-//! (`adopt_lost`; its seal judgement is the map's).
+//! facts ([`crate::volume::binding`]), the loaded tape's lookup
+//! ([`crate::volume::loaded`]), the write path's contact check
+//! (`session::contact_report`), `volume verify` and `volume identify`
+//! (`write.rs`), and the adoption of a lost write
+//! ([`crate::volume::adopt_lost`]). RESTORE.sh keeps its own reader.
+//! `tests/tape_map_owns_its_reads.rs` holds it: no module above the store
+//! but this one makes a bounded small-file read, finds a seal, parses a
+//! front index it read, or asks rule 6's short-seal test.
+//!
+//! **What stays off the map**, by name:
+//! - `Store::confirm`'s chain walk (`volume-format-v3.md` §6) reads the seal
+//!   and File 3 itself, in `store.rs`, below the map: it reads at the
+//!   catalog's known ending and asks no rule 6 acceptance.
+//! - `build.rs`'s check of the front index it generated, on the staging
+//!   disk, before a write: no tape read.
+//! - Parses of seal bytes already in hand (the write path's record of a seal
+//!   found at a resume, `cartridge erase`'s report of a sealed tape): not
+//!   reads, and not rule 6.
+//! - Parses of File 0's text (binding, rebuild, erase, the write path's
+//!   contact): the map moves reads, not File 0's grammar. The write path's
+//!   contact and the adoption of a lost write read File 0 through the map
+//!   ([`read_file0_small`], [`read_file0`]) and keep their own parse order:
+//!   neither asks [`File0::judge`].
 //!
 //! **The map judges; each command keeps its own words.** What a piece found
 //! comes back typed (a read error, a parse error, where rule 6 found the
@@ -39,7 +54,9 @@
 //!   and judged against the front index ([`SealFind::judge`]). A damaged
 //!   File 0's seal is found by File 3's plan ([`seal_by_front_index_plan`]),
 //!   and a File 0 whose pointer disagrees with File 3's plan has its seal
-//!   looked for at both ([`judge_seal_by_both_plans`]).
+//!   looked for at both ([`judge_seal_by_both_plans`]). On a medium the
+//!   caller has proved blank at BOT, the seal is one bounded read at the
+//!   plan ([`find_seal_on_a_blank_medium`]): the write path's contact.
 
 use crate::error::Result;
 use crate::store::{self, SealLocation, SmallRead, Store};
