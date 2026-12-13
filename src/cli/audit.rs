@@ -2287,21 +2287,27 @@ fn volume_verify_age_findings(
 }
 
 // TAPE ALERT (#308). One warning per live volume whose cartridge raised a
-// TapeAlert no passed full verify STARTED after; the rules are in
-// `policy::tape_alerts`. A warning, never a violation (ADR-0004): the flags
-// may be the drive's ("clean me"), and the copy still counts.
+// medium or unclassed TapeAlert no passed full verify STARTED after, and one
+// per drive for its cleaning and drive flags (T5, ADR-0012 item 347 Q23),
+// whose fix is the class's verdict; the rules are in `policy::tape_alerts`.
+// A warning, never a violation (ADR-0004): the copy still counts.
 fn check_tape_alert(ctx: &Ctx<'_>) -> Result<Findings> {
+    let raised = crate::policy::tape_alerts::raised(ctx.conn)?;
+    let drives = raised.drives.iter().map(|d| AuditFinding {
+        unit: d.unit(),
+        check: "tape_alert".into(),
+        message: d.message(),
+        action: d.action(),
+    });
+    let volumes = raised.volumes.iter().map(|v| AuditFinding {
+        unit: format!("volume:{}", v.label),
+        check: "tape_alert".into(),
+        message: v.message(),
+        action: format!("tapectl volume verify {}", v.label),
+    });
     Ok(Findings {
         violations: Vec::new(),
-        warnings: crate::policy::tape_alerts::on_live_volumes(ctx.conn)?
-            .into_iter()
-            .map(|v| AuditFinding {
-                unit: format!("volume:{}", v.label),
-                check: "tape_alert".into(),
-                message: v.message(),
-                action: format!("tapectl volume verify {}", v.label),
-            })
-            .collect(),
+        warnings: drives.chain(volumes).collect(),
     })
 }
 
@@ -6759,10 +6765,12 @@ mod tests {
     }
 
     /// Issue #430: a raised "Cleaning required" on a live volume's
-    /// cartridge is a WARNING, as every TapeAlert is — never a violation —
-    /// and its message names the action (`clean the drive`) beside the flag.
-    /// The fix column is still `volume verify`: a passed full readback is
-    /// what answers an alert, whichever flag it was.
+    /// cartridge is a WARNING, as every TapeAlert is — never a violation.
+    /// T5 (review round 1, ADR-0012 item 347 Q23): it is about the drive,
+    /// so it is one finding about the drive, `drive:<serial>` (`unknown` for
+    /// a health row with no contact, as here), whose fix is the class's
+    /// verdict — "clean the drive" — not a verify of the volume, which is
+    /// not named.
     #[test]
     fn audit_warns_of_a_cleaning_alert_and_names_the_action() {
         let conn = crate::db::open_memory().unwrap();
@@ -6801,14 +6809,123 @@ mod tests {
             .filter(|f| f.check == "tape_alert")
             .collect();
         assert_eq!(found.len(), 1, "{warnings:?}");
-        assert_eq!(found[0].unit, "volume:C-LIVE");
-        assert_eq!(found[0].action, "tapectl volume verify C-LIVE");
+        assert_eq!(found[0].unit, "drive:unknown");
+        assert_eq!(
+            found[0].action,
+            "clean the drive: nothing is wrong with the data"
+        );
         assert!(
-            found[0].message.contains(
-                "20 Cleaning required => clean the drive: nothing is wrong with the data"
-            ),
+            found[0].message.contains("20 Cleaning required"),
             "{}",
             found[0].message
+        );
+    }
+
+    /// T5 (review round 1, ADR-0012 item 347 Q23): one sighting with a
+    /// medium flag, a cleaning flag and a drive flag, on a cartridge holding
+    /// two live volumes, read in drive HUJ808A5L4. The medium flag stays a
+    /// finding about each volume, fixed by its verify; the cleaning and
+    /// drive flags are ONE finding about the drive, whatever the volumes,
+    /// whose fix is the class verdicts, worst first. Still warnings.
+    #[test]
+    fn t5_drive_and_cleaning_flags_are_one_finding_about_the_drive() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO drives (serial, vendor, model) VALUES ('HUJ808A5L4', 'HP', 'Ultrium 6')",
+            [],
+        )
+        .unwrap();
+        let drive = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO cartridges (barcode, media_type, serial_number, nominal_capacity)
+             VALUES ('CART08L6', 'LTO-6', 'SERIAL08', 2500000000000)",
+            [],
+        )
+        .unwrap();
+        let cartridge = conn.last_insert_rowid();
+        for label in ["T5-A", "T5-B"] {
+            conn.execute(
+                "INSERT INTO volumes (label, backend_type, backend_name, media_type, \
+                 capacity_bytes, status, observed_condition)
+                 VALUES (?1, 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed', 'ok')",
+                params![label],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cartridge_volumes (cartridge_id, volume_id) VALUES (?1, ?2)",
+                params![cartridge, conn.last_insert_rowid()],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO cartridge_contacts (cartridge_id, drive_id, operation, device)
+             VALUES (?1, ?2, 'drive poll', '/dev/nst0')",
+            params![cartridge, drive],
+        )
+        .unwrap();
+        let contact = conn.last_insert_rowid();
+        let mut decoded = String::from("Tape alert page (ssc-3) [0x2e]\n");
+        for n in 1..=64u8 {
+            let name = match n {
+                4 => "Media".to_string(),
+                20 => "Cleaning required".to_string(),
+                36 => "Drive temperature".to_string(),
+                _ => format!("Flag {n}"),
+            };
+            decoded.push_str(&format!(
+                "  {name}: {}\n",
+                u8::from(matches!(n, 4 | 20 | 36))
+            ));
+        }
+        conn.execute(
+            "INSERT INTO log_page_journal (captured_at, contact_id, device_sg, trigger, page_code,
+                                           ok, tool_argv, decoded, tapectl_version)
+             VALUES ('2026-10-05 06:30:00', ?1, '/dev/sg0', 'drive poll', 46, 1, '[]', ?2, 't')",
+            params![contact, decoded],
+        )
+        .unwrap();
+
+        let (violations, warnings) = collect_findings(&conn, &Config::default(), None).unwrap();
+        assert!(violations.iter().all(|f| f.check != "tape_alert"));
+        let found: Vec<&AuditFinding> = warnings
+            .iter()
+            .filter(|f| f.check == "tape_alert")
+            .collect();
+        let units: Vec<&str> = found.iter().map(|f| f.unit.as_str()).collect();
+        assert_eq!(
+            units,
+            ["drive:HUJ808A5L4", "volume:T5-A", "volume:T5-B"],
+            "{found:#?}"
+        );
+        for v in &found[1..] {
+            assert!(v.message.contains("4 Media"), "{}", v.message);
+            assert!(
+                !v.message.contains("Cleaning") && !v.message.contains("Drive temperature"),
+                "{}",
+                v.message
+            );
+            assert!(
+                v.action.starts_with("tapectl volume verify T5-"),
+                "{}",
+                v.action
+            );
+        }
+        let d = found[0];
+        assert!(
+            d.message.contains("20 Cleaning required")
+                && d.message.contains("36 Drive temperature")
+                && d.message.contains("CART08L6")
+                && !d.message.contains("4 Media"),
+            "{}",
+            d.message
+        );
+        assert_eq!(
+            d.action,
+            format!(
+                "{}; {}",
+                crate::tape::alert_flags::AlertClass::Drive.verdict(),
+                crate::tape::alert_flags::AlertClass::Cleaning.verdict()
+            )
         );
     }
 

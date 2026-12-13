@@ -3095,7 +3095,10 @@ audit sees the same alerts from the catalog: `tape_alert` warns (exit 1) for
 each live volume whose cartridge raised one not before the volume's last
 passed full verify started, and names the flags; the remedy is `tapectl volume verify
 <label>`, which either passes (the warning goes) or quarantines the volume
-(and the copy checks take over).
+(and the copy checks take over). A cleaning or drive flag is about the drive,
+not the volume: it is one warning about the drive (`drive:<serial>`), whose
+remedy is what the flag asks (clean the drive; replace the cleaning cartridge;
+stop writing on a failing drive).
 
 The timer runs daily at 06:30 (30 minutes' jitter, `Persistent=true`): a poll
 costs seconds and no tape motion, and a drive idle for months is the one whose
