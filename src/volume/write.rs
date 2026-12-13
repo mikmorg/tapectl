@@ -17438,8 +17438,8 @@ mod tests {
         )
         .unwrap();
         let volume_id = conn.last_insert_rowid();
-        // `session_dir` left NULL on purpose: `rehydrate` treats that as
-        // "predates migration 006 / cannot be resumed", which is a
+        // `session_dir` left NULL on purpose: `rehydrate` refuses that as
+        // "no recorded session directory / cannot be resumed", which is a
         // downstream failure distinct from the write-target guard -- the
         // point of this test is which check reaches it first.
         conn.execute(

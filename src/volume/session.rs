@@ -2100,9 +2100,9 @@ impl InterruptedSession {
     /// [`Self::load`]'s refusal when one volume's `writes` rows in `status`
     /// name more than one session directory. The directories are listed
     /// plainly, comma-separated — Rust's `{:?}` of the Vec until issue #357.
-    fn session_dirs_disagree(volume_id: i64, status: &str, dirs: &[&str]) -> TapectlError {
+    fn session_dirs_disagree(label: &str, status: &str, dirs: &[&str]) -> TapectlError {
         TapectlError::Other(format!(
-            "volume {volume_id}: its {status} `writes` rows name {} different session \
+            "volume \"{label}\": its {status} `writes` rows name {} different session \
              directories ({}) — these are not one write session, and resuming would \
              mix frozen files from different builds. Resolve by hand before retrying.",
             dirs.len(),
@@ -2165,6 +2165,19 @@ impl InterruptedSession {
         ))))
     }
 
+    /// `volume_id`'s label, for [`Self::load`]'s refusals before the frozen
+    /// Layout (which carries it) is read: asked only on those paths, so a
+    /// session that loads asks nothing more. A catalog that cannot answer
+    /// gives the volume's id.
+    fn label_for_refusal(conn: &Connection, volume_id: i64) -> String {
+        conn.query_row(
+            "SELECT label FROM volumes WHERE id = ?1",
+            params![volume_id],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| format!("id {volume_id}"))
+    }
+
     /// The shared loader behind [`Self::rehydrate`] and
     /// [`Self::adopt_aborted`]: every `writes` row of `volume_id` in
     /// `status`, their one shared session directory, and the frozen Layout
@@ -2196,12 +2209,12 @@ impl InterruptedSession {
             .iter()
             .map(|(id, _, dir)| {
                 dir.as_deref().ok_or_else(|| {
+                    let label = Self::label_for_refusal(conn, volume_id);
                     TapectlError::Other(format!(
-                        "volume {volume_id}: {status} write {id} has no recorded session \
-                         directory (it predates migration 006). The frozen staging files are \
-                         the rewrite source; without them this session cannot be resumed, only \
-                         aborted — mark its `writes` rows aborted and start a fresh write to a \
-                         blank cartridge."
+                        "volume \"{label}\": {status} write {id} has no recorded session \
+                         directory. The frozen staging files are the rewrite source; without \
+                         them {}",
+                        without_frozen_files(&label, status)
                     ))
                 })
             })
@@ -2209,23 +2222,30 @@ impl InterruptedSession {
         dirs.sort_unstable();
         dirs.dedup();
         if dirs.len() > 1 {
-            return Err(Self::session_dirs_disagree(volume_id, status, &dirs));
+            return Err(Self::session_dirs_disagree(
+                &Self::label_for_refusal(conn, volume_id),
+                status,
+                &dirs,
+            ));
         }
         let session_dir = Path::new(dirs[0]).to_path_buf();
 
         let sidecar = session_dir.join(super::build::LAYOUT_SIDECAR);
         let json = std::fs::read(&sidecar).map_err(|e| {
+            let label = Self::label_for_refusal(conn, volume_id);
             TapectlError::Other(format!(
-                "volume {volume_id}: cannot read the frozen layout at {}: {e}. The frozen \
-                 staging files are the rewrite source; without them this session cannot be \
-                 resumed, only aborted (the Layout cannot be rebuilt — its ID thunk embeds a \
-                 `created_at` and a MAM load count that no longer exist).",
-                sidecar.display()
+                "volume \"{label}\": cannot read the frozen layout at {}: {e}. The frozen \
+                 staging files are the rewrite source, and the Layout cannot be rebuilt (its \
+                 ID thunk embeds a `created_at` and a MAM load count that no longer exist); \
+                 without them {}",
+                sidecar.display(),
+                without_frozen_files(&label, status)
             ))
         })?;
         let layout: super::layout_model::Layout = serde_json::from_slice(&json).map_err(|e| {
             TapectlError::Other(format!(
-                "volume {volume_id}: the frozen layout at {} is unparseable: {e}",
+                "volume \"{}\": the frozen layout at {} is unparseable: {e}",
+                Self::label_for_refusal(conn, volume_id),
                 sidecar.display()
             ))
         })?;
@@ -2420,9 +2440,10 @@ impl InterruptedSession {
                      {detail}. Re-entering confirm on the recorded seal needs this session's \
                      frozen staging files and keys present; fix the cause (an unmounted staging \
                      filesystem or a temporarily absent key are indistinguishable here from \
-                     permanent loss) and run `tapectl volume resume` again. If the inputs are \
-                     genuinely gone, this volume cannot be re-confirmed; copy its data to \
-                     another volume if it must count as a copy."
+                     permanent loss) and run `tapectl volume resume {}` again. If the inputs \
+                     are genuinely gone, this volume cannot be re-confirmed; copy its data to \
+                     another volume if it must count as a copy.",
+                    self.built.layout.label
                 )));
             }
             return Err(TapectlError::Other(format!(
@@ -2430,9 +2451,10 @@ impl InterruptedSession {
                  left untouched in the `interrupted` state — the cartridge is unharmed. Causes: \
                  {detail}. Fix the cause (a staging filesystem that is not mounted, or a key \
                  that is temporarily absent, are both transient and are indistinguishable here \
-                 from permanent loss) and run `tapectl volume resume` again; or, if the inputs \
-                 are genuinely gone, abandon the session deliberately with \
-                 `tapectl volume abort`."
+                 from permanent loss) and run `tapectl volume resume {label}` again; or, if the \
+                 inputs are genuinely gone, abandon the session deliberately with \
+                 `tapectl volume abort {label}`.",
+                label = self.built.layout.label
             )));
         }
 
@@ -2736,10 +2758,10 @@ impl InterruptedSession {
         // immutable.
         if self.adopted_from_aborted {
             return Err(TapectlError::Other(format!(
-                "volume resume: volume {} was adopted from an aborted session because its seal \
-                 is recorded, but the catalog no longer records that seal. Refusing to write: \
-                 a sealed tape is never rewritten (ADR-0003). Nothing was written.",
-                self.volume_id
+                "volume resume: volume \"{}\" was adopted from an aborted session because its \
+                 seal is recorded, but the catalog no longer records that seal. Refusing to \
+                 write: a sealed tape is never rewritten (ADR-0003). Nothing was written.",
+                self.built.layout.label
             )));
         }
 
@@ -4240,6 +4262,22 @@ impl SealedPending {
     /// `Inconclusive` outcome.
     pub(crate) fn mark_interrupted(&self, conn: &Connection) -> Result<()> {
         mark_writes(conn, &self.write_ids, "interrupted")
+    }
+}
+
+/// What a session whose frozen staging files are gone can still be, for
+/// [`InterruptedSession::load`]'s refusals (W13, ADR-0012 item 347): an
+/// `interrupted` one is abandoned by `volume abort`, whose own texts name
+/// the way on (a write of the volume again, or none when its seal is
+/// recorded: #280, ADR-0003); an adopted `aborted` one, which `volume abort`
+/// refuses, cannot be re-confirmed.
+fn without_frozen_files(label: &str, status: &str) -> String {
+    if status == "aborted" {
+        "this aborted session cannot be re-confirmed; copy its data to another volume if it \
+         must count as a copy."
+            .to_string()
+    } else {
+        format!("this session cannot be resumed, only abandoned: `tapectl volume abort {label}`.")
     }
 }
 
@@ -6508,6 +6546,100 @@ mod tests {
             "{errs:?}"
         );
         assert!(store.files.is_empty(), "nothing written to the store");
+    }
+
+    /// W13 (review round 1, ADR-0012 item 347 Q14): the resume's own
+    /// refusals name the volume by its label, as every other write message
+    /// does, and the commands they suggest carry it, so a pasted command
+    /// parses. The missing-session-directory refusal names `volume abort`
+    /// of the label, not a hand edit of `writes` rows or a migration a 2.x
+    /// catalog cannot predate (`plan` always records the directory).
+    #[test]
+    fn resume_refusals_name_the_volume_by_its_label() {
+        let f = make_fixture();
+        let mut store = MemStore::new(BS as usize);
+        let validated = f
+            .built
+            .into_validated(&f.keys, SliceCheck::Size, &mut store)
+            .unwrap();
+        let planned = validated.plan(&f.conn, f.volume_id, &f.units).unwrap();
+        let interrupted = match planned
+            .execute_checking(&f.conn, &mut store, || true)
+            .unwrap()
+        {
+            ExecuteOutcome::Interrupted(i) => i,
+            _ => panic!("expected Interrupted"),
+        };
+        let frozen = interrupted
+            .built
+            .layout
+            .entries
+            .iter()
+            .find_map(|e| match (&e.kind, &e.source) {
+                (ZoneKind::SystemGuide, ContentSource::Materialized(p)) => Some(p.clone()),
+                _ => None,
+            })
+            .expect("fixture materializes the system guide");
+        rot_in_place(&frozen);
+        let msg = match interrupted.resume_checking(
+            &f.conn,
+            &f.keys,
+            SliceCheck::Size,
+            &mut store,
+            || false,
+        ) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("a tampered frozen zone must fail resume's revalidation"),
+        };
+        assert!(msg.contains("revalidation failed"), "{msg}");
+        assert!(
+            msg.contains("run `tapectl volume resume SESSTEST` again"),
+            "{msg}"
+        );
+        assert!(msg.contains("`tapectl volume abort SESSTEST`"), "{msg}");
+
+        let load_refusal = || match InterruptedSession::rehydrate(&f.conn, f.volume_id) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("the session must be refused"),
+        };
+        f.conn
+            .execute(
+                "UPDATE writes SET session_dir = '/nonexistent/tapectl-w13-session'
+                 WHERE volume_id = ?1",
+                params![f.volume_id],
+            )
+            .unwrap();
+        let msg = load_refusal();
+        assert!(
+            msg.starts_with("volume \"SESSTEST\": cannot read the frozen layout"),
+            "{msg}"
+        );
+        f.conn
+            .execute(
+                "UPDATE writes SET session_dir = NULL WHERE volume_id = ?1",
+                params![f.volume_id],
+            )
+            .unwrap();
+        let msg = load_refusal();
+        assert!(msg.starts_with("volume \"SESSTEST\": "), "{msg}");
+        assert!(msg.contains("no recorded session directory"), "{msg}");
+        assert!(msg.contains("`tapectl volume abort SESSTEST`"), "{msg}");
+        assert!(!msg.contains("migration"), "{msg}");
+        assert!(!msg.contains("mark its `writes` rows"), "{msg}");
+
+        // An `interrupted` session can have its seal recorded (#280: an
+        // Inconclusive confirm). After its abort the volume is never written
+        // again (ADR-0003), so the refusal names the abort alone, whose own
+        // texts name the way on by the seal.
+        f.conn
+            .execute(
+                "UPDATE volumes SET sealed_at = datetime('now') WHERE id = ?1",
+                params![f.volume_id],
+            )
+            .unwrap();
+        let msg = load_refusal();
+        assert!(msg.contains("`tapectl volume abort SESSTEST`"), "{msg}");
+        assert!(!msg.contains("volume write"), "{msg}");
     }
 
     /// Resume without `--prewrite-hash` still re-hashes the frozen generated
@@ -10934,7 +11066,7 @@ mod tests {
     #[test]
     fn session_dirs_disagree_lists_the_directories_in_words() {
         let msg = InterruptedSession::session_dirs_disagree(
-            7,
+            "L6-0007",
             "interrupted",
             &["/scratch/session-a", "/scratch/session-b"],
         )
