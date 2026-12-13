@@ -1983,12 +1983,6 @@ impl PlannedSession {
 }
 
 impl InterruptedSession {
-    /// The Layout this session will resume against. Exposed because the CLI
-    /// orchestrator (`write::volume_resume`) needs it BEFORE `resume`
-    /// consumes `self`: the tenant-envelope entries are where a restarted
-    /// process learns which tenants' keys to require (there is no staged
-    /// batch to derive them from), and the post-confirm bookkeeping needs the
-    /// slice entries.
     /// Why execution stopped, when it was not an interrupt (issue #408): a
     /// staged file that could not be read, or a drive error other than a
     /// full medium. `None` for SIGINT.
@@ -2006,6 +2000,12 @@ impl InterruptedSession {
         }
     }
 
+    /// The Layout this session will resume against. Exposed because the CLI
+    /// orchestrator (`write::volume_resume`) needs it BEFORE `resume`
+    /// consumes `self`: the tenant-envelope entries are where a restarted
+    /// process learns which tenants' keys to require (there is no staged
+    /// batch to derive them from), and the post-confirm bookkeeping needs the
+    /// slice entries.
     pub fn layout(&self) -> &super::layout_model::Layout {
         &self.built.layout
     }
@@ -2825,9 +2825,10 @@ impl InterruptedSession {
             self.write_ids,
             self.slice_write_id,
             start_index,
-            // A resume never parks: `start_index` is non-zero on any real
-            // resume, and the hook is scoped to the fresh beginning-of-tape
-            // execute it exists to make reachable.
+            // The park hook fires only at `start_index` 0: a resume that
+            // continues past a written slice never parks, but one whose
+            // session wrote no slice yet starts at 0 and parks like a fresh
+            // execute when the test variable is set. A test hook only.
             &mut is_interrupted,
             park_marker_from_env(),
             self.post_warning_bytes,
@@ -4244,21 +4245,6 @@ impl SealedPending {
 
 // ── shared execute loop ──
 
-/// The shared per-entry execute loop (§9's `execute`): both a fresh
-/// `PlannedSession::execute` (`start_index = 0`) and a resumed
-/// `InterruptedSession::resume` (`start_index` from the two-case cursor
-/// rule) funnel through this, so there is exactly one implementation of
-/// "stream an entry, update its cursor row." Never includes the seal marker
-/// entry — that is `ReadyToSeal::seal`'s job alone (sacred invariant 1).
-///
-/// Status: cycles 1-3 landed (happy path; tri-layer L2 hash verification
-/// with a clean abort on mismatch; a `store.execute` error is caught, never
-/// a hard `Err` out of the whole session — a full medium is the same clean
-/// abort, any other failure an `interrupted` session, issue #408). Still
-/// pending: cycle 4's `is_interrupted` check (currently unused — accepted
-/// but not called, since the public `execute_checking`/`resume_checking`
-/// signatures are already the final ones the four behaviors need).
-#[allow(clippy::too_many_arguments)]
 /// The ONE place the park hook's environment variable is read (issue #113).
 ///
 /// Deliberately a boundary function rather than a lookup inside `run_entries`:
@@ -4271,7 +4257,20 @@ fn park_marker_from_env() -> Option<String> {
     std::env::var("TAPECTL_TEST_PAUSE_AFTER_PLAN").ok()
 }
 
-// Nine parameters, one over clippy's threshold. Grouping them into a struct
+/// The shared per-entry execute loop (§9's `execute`): both a fresh
+/// `PlannedSession::execute` (`start_index = 0`) and a resumed
+/// `InterruptedSession::resume` (`start_index` from the two-case cursor
+/// rule) funnel through this, so there is exactly one implementation of
+/// "stream an entry, update its cursor row." Never includes the seal marker
+/// entry — that is `ReadyToSeal::seal`'s job alone (sacred invariant 1).
+///
+/// Tri-layer L2 hash verification aborts cleanly on a mismatch; a
+/// `store.execute` error is caught, never a hard `Err` out of the whole
+/// session — a full medium is the same clean abort, any other failure an
+/// `interrupted` session (issue #408); `is_interrupted` is asked before each
+/// entry and while parked.
+//
+// Ten parameters, over clippy's threshold. Grouping them into a struct
 // would be churn for its own sake: this is a private function with exactly
 // two call sites, and every argument is already a distinct piece of session
 // state that the typestate deliberately keeps separate. Same allow the audit
