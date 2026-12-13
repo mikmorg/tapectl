@@ -95,8 +95,10 @@ pub enum RestoreCommands {
         ///
         /// Every member is still hashed against the file table as it is
         /// handed to tar. The check on disk is a second read of what was
-        /// restored: it is what proves tar made each file whole, since tar's
-        /// exit status is never the verdict
+        /// restored: it is what proves tar made each file whole, and while
+        /// it runs tar's exit status is never the verdict. Without it nothing
+        /// says what tar made, so a tar that ends with a status other than 0
+        /// makes the restore INCOMPLETE
         #[arg(long)]
         no_file_check: bool,
         /// An age identity file (a secret key) to decrypt with, in this command only.
@@ -265,7 +267,9 @@ pub enum RestoreCommands {
         /// Do not hash the restored file on disk once tar has ended.
         ///
         /// The member is still hashed against the file table as it is handed
-        /// to tar. The check on disk is a second read of what was restored
+        /// to tar. The check on disk is a second read of what was restored.
+        /// Without it nothing says what tar made, so a tar that ends with a
+        /// status other than 0 makes the restore INCOMPLETE
         #[arg(long)]
         no_file_check: bool,
         /// An age identity file (a secret key) to decrypt with, in this command only.

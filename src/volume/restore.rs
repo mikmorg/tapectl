@@ -1961,6 +1961,17 @@ fn restore_planned(
     };
     let filled = fill::finish(&ctx, supply, &ex)?;
     trace.filled = filled.files;
+    // Item 301, for tapectl too (item 347 R1): `--no-file-check` skips the
+    // check on disk, not tar's own report of failure. With no check, tar's
+    // exit status is the only word on what it made.
+    if options.no_file_check && outcome.tar_failed {
+        return Err(tar_failed_unchecked(
+            unit_name,
+            version,
+            target.destination(),
+            &trace.tar_said,
+        ));
+    }
     // The destination's own root, last: the repair's hidden directory and
     // the files it installed have moved the root's times, and the restore
     // is whole (ADR-0012 item 303). The first run's root member, or, when
@@ -1984,6 +1995,33 @@ fn restore_planned(
         trace.placed = true;
     }
     Ok(())
+}
+
+/// The end of a restore under `--no-file-check` whose tar ended with a
+/// status other than 0 (ADR-0012 items 301 and 347 R1): INCOMPLETE, in
+/// RESTORE.sh's words, with what tar said.
+fn tar_failed_unchecked(
+    unit_name: &str,
+    version: i64,
+    destination: &str,
+    tar_said: &[String],
+) -> TapectlError {
+    const SHOWN: usize = 10;
+    let mut lines = vec![format!(
+        "restore of unit \"{unit_name}\" v{version} into {destination} is INCOMPLETE: tar \
+         ended with a status other than 0, and --no-file-check runs no check to say what it \
+         restored. Run again without --no-file-check to learn which files are whole."
+    )];
+    for line in tar_said.iter().take(SHOWN) {
+        lines.push(format!("  tar: {line}"));
+    }
+    if tar_said.len() > SHOWN {
+        lines.push(format!(
+            "  ... and {} more line(s) from tar (all are in the session log)",
+            tar_said.len() - SHOWN
+        ));
+    }
+    TapectlError::Other(lines.join("\n"))
 }
 
 /// A writer that, once its inner writer fails, discards everything after

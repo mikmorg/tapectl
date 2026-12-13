@@ -99,6 +99,10 @@ pub(super) struct Outcome {
     pub restored: usize,
     /// tar's own complaints, repeated (invariant 6: not the verdict).
     pub tar_said: Vec<String>,
+    /// A tar run ended with a status other than 0 (or on a signal). Not the
+    /// verdict while the check on disk runs; without it (`--no-file-check`)
+    /// it is the only word on what tar made (ADR-0012 items 301 and 347 R1).
+    pub tar_failed: bool,
     /// The root member's bytes as they were fed to tar, when the job asked
     /// for them (`root_metadata`), the root stands and tar ended clean:
     /// [`apply_root`] gives them to the destination once everything else,
@@ -748,7 +752,8 @@ pub(super) fn run(
     // The root member's bytes go back to the caller, which applies them last
     // (after any repair, whose own writes move the root's times): only when
     // tar ended clean (ADR-0012 item 303).
-    let root = if reading.runs.iter().all(|r| r.exit_code == Some(0)) && !lost.contains_key(".") {
+    let tar_failed = reading.runs.iter().any(|r| r.exit_code != Some(0));
+    let root = if !tar_failed && !lost.contains_key(".") {
         reading.root.take()
     } else {
         None
@@ -757,6 +762,7 @@ pub(super) fn run(
         lost,
         restored,
         tar_said,
+        tar_failed,
         root,
     })
 }
