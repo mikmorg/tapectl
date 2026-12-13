@@ -365,43 +365,47 @@ pub fn execute_batch_rounds(
     }
 
     // Stage once: snapshot + stage every unit in this batch, in the
-    // batch's own (name-ordered) sequence — from a snapshot of the root when
-    // the collection has a `snapshot_command` (see [`stage_batch`]), released
-    // before any tape is touched.
-    let mut staged = stage_batch(conn, paths, config, lib, batch, assume_yes)?;
-
+    // batch's own (name-ordered) sequence — from ONE snapshot of the root
+    // when the collection has a `snapshot_command` (see [`stage_batch`]),
+    // held across the rounds below and released after the last, before any
+    // tape is touched (finding W4, ADR-0012 item 347 Q19).
+    //
     // ADR-0012 item 289: the plan is asked of the staged bytes, and while it
     // has no set that passes its bound and a pending unit remains, the next
     // unit is staged and the plan asked again. The run then writes once.
-    let mut rounds_staged: Vec<String> = Vec::new();
-    if let Some(rounds) = rounds {
-        let budget = rounds.room.budget();
-        for next in rounds.following {
-            let total = super::plan::already_staged_on_tape_bytes(conn)?;
-            let plan = budget.place(
-                0,
-                &[PlanItem {
-                    class: PlanClass::Queued,
-                    bytes: total,
-                }],
-            );
-            if plan.tail().is_some() {
-                break;
+    let staged = holding_snapshot(lib, |view| {
+        let mut units_staged = stage_units(conn, paths, config, batch, assume_yes, view)?;
+        let mut rounds_staged: Vec<String> = Vec::new();
+        if let Some(rounds) = rounds {
+            let budget = rounds.room.budget();
+            for next in rounds.following {
+                let total = super::plan::already_staged_on_tape_bytes(conn)?;
+                let plan = budget.place(
+                    0,
+                    &[PlanItem {
+                        class: PlanClass::Queued,
+                        bytes: total,
+                    }],
+                );
+                if plan.tail().is_some() {
+                    break;
+                }
+                let one = Batch {
+                    units: vec![next.clone()],
+                    total_bytes: next.size_bytes,
+                    padded_bytes: next.size_bytes,
+                };
+                let more = stage_units(conn, paths, config, &one, assume_yes, view)?;
+                if more > 0 {
+                    rounds_staged.push(next.name.clone());
+                }
+                units_staged += more;
             }
-            let one = Batch {
-                units: vec![next.clone()],
-                total_bytes: next.size_bytes,
-                padded_bytes: next.size_bytes,
-            };
-            let more = stage_batch(conn, paths, config, lib, &one, assume_yes)?;
-            if more.units_staged > 0 {
-                rounds_staged.push(next.name.clone());
-            }
-            staged.units_staged += more.units_staged;
-            staged.snapshot_path = staged.snapshot_path.or(more.snapshot_path);
-            staged.release_warning = staged.release_warning.or(more.release_warning);
         }
-    }
+        Ok((units_staged, rounds_staged))
+    })?;
+    let (units_staged, rounds_staged) = staged.staged;
+
     // Session per copy — sequential, abort-on-first-failure (see doc
     // comment above). Never forced: each `label` is "already `volume
     // init`'d on its own cartridge" (`CollectionCommands::Run`'s own doc
@@ -436,7 +440,7 @@ pub fn execute_batch_rounds(
     );
 
     Ok(BatchExecutionReport {
-        units_staged: staged.units_staged,
+        units_staged,
         rounds_staged,
         copies_written: copy_labels.len(),
         cleaned: released.cleaned,
@@ -451,6 +455,7 @@ pub fn execute_batch_rounds(
 }
 
 /// What [`stage_batch`] did.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct StagedBatch {
     /// How many units had `stage_create` called for them.
@@ -470,8 +475,10 @@ pub(crate) struct StagedBatch {
 /// A `snapshot_command` that fails refuses the run before any unit is read,
 /// and nothing is released: nothing was taken. The release runs here, before
 /// `execute_batch` touches a tape, so a snapshot is held for the staging and
-/// not for the hours of writing after it. `execute_batch` cannot be driven
-/// without a drive; this can, so it is where the hook is tested.
+/// not for the hours of writing after it. `execute_batch` stages its batch
+/// and its rounds under one [`holding_snapshot`] (finding W4); this is that
+/// call for a batch alone, with no drive, so it is where the hook is tested.
+#[cfg(test)]
 pub(crate) fn stage_batch(
     conn: &Connection,
     paths: &TapectlPaths,
@@ -480,6 +487,36 @@ pub(crate) fn stage_batch(
     batch: &Batch,
     assume_yes: bool,
 ) -> Result<StagedBatch> {
+    let held = holding_snapshot(lib, |view| {
+        stage_units(conn, paths, config, batch, assume_yes, view)
+    })?;
+    Ok(StagedBatch {
+        units_staged: held.staged,
+        snapshot_path: held.snapshot_path,
+        release_warning: held.release_warning,
+    })
+}
+
+/// What [`holding_snapshot`]'s staging returned, and the snapshot it read.
+struct UnderSnapshot<T> {
+    staged: T,
+    /// The snapshot the run read, when the collection has a `snapshot_command`.
+    snapshot_path: Option<String>,
+    /// The `release_command`'s failure, if it failed (already said on stderr).
+    release_warning: Option<String>,
+}
+
+/// Run `stage` once, under ONE snapshot of the collection's root when it has
+/// a `snapshot_command` (item 75): taken first, announced, handed to `stage`
+/// as the view every unit is read from, and released once `stage` returns,
+/// whether it succeeded or not. A run's every round stages inside one call
+/// (finding W4), so a run takes one snapshot and releases it once. A
+/// `snapshot_command` that fails refuses before `stage` runs: nothing was
+/// snapshotted or staged.
+fn holding_snapshot<T>(
+    lib: &CollectionConfig,
+    stage: impl FnOnce(Option<&SourceView>) -> Result<T>,
+) -> Result<UnderSnapshot<T>> {
     let held = super::hook::take_snapshot(lib)?;
     if let Some(held) = &held {
         crate::progress::stderr_println(&format!(
@@ -490,13 +527,13 @@ pub(crate) fn stage_batch(
         ));
     }
     let view = held.as_ref().map(super::hook::Held::view);
-    let staged = stage_units(conn, paths, config, batch, assume_yes, view.as_ref());
+    let staged = stage(view.as_ref());
     let snapshot_path = held
         .as_ref()
         .map(|h| h.snapshot_path().display().to_string());
     let release_warning = held.and_then(super::hook::Held::release);
-    Ok(StagedBatch {
-        units_staged: staged?,
+    Ok(UnderSnapshot {
+        staged: staged?,
         snapshot_path,
         release_warning,
     })
@@ -1897,6 +1934,72 @@ mod tests {
             lines,
             format!("coll|{}|{}\n", w.root.display(), snapshot.display())
         );
+    }
+
+    /// W4 (ADR-0012 item 347, Q19): a run takes ONE snapshot, holds it
+    /// across its rounds (item 289) and releases it after the last, before
+    /// any tape is written. The batch is `alpha`; the round stages `beta`
+    /// from the same snapshot. A round that fails still releases the one
+    /// snapshot, once: here the round's unit is not in the catalog.
+    #[test]
+    fn a_run_takes_one_snapshot_for_all_its_rounds() {
+        /// A drive whose writes do nothing: the staging is what is tested.
+        struct NoTape;
+        impl RunDrive for NoTape {
+            fn init(&self, _: &str) -> Result<crate::volume::write::Initialized> {
+                unreachable!("no --init here")
+            }
+            fn write(&self, _: &str, _: bool, _: crate::volume::write::WriteScope) -> Result<()> {
+                Ok(())
+            }
+        }
+        let lines = |path: &std::path::Path| {
+            std::fs::read_to_string(path)
+                .map(|t| t.lines().count())
+                .unwrap_or(0)
+        };
+        for (following, rounds_ok) in [("beta", true), ("ghost", false)] {
+            let w = HookWorld::new();
+            let taken = w.snaps.path().join("taken.log");
+            let (release, releases) = w.recording_release();
+            let lib = w.lib(
+                &format!("echo taken >> '{}' &&", taken.display()),
+                Some(&release),
+            );
+            let after = [PendingUnit {
+                name: following.into(),
+                size_bytes: 10,
+            }];
+            let ran = execute_batch_rounds(
+                &w.conn,
+                &w.paths,
+                &w.config,
+                &lib,
+                &one_unit_batch("alpha"),
+                &["V-ROUNDS".to_string()],
+                &NoTape,
+                RunConfirm::Quick,
+                None,
+                true,
+                Some(Rounds {
+                    room: BatchRoom {
+                        fill: 1 << 40,
+                        bound: None,
+                    },
+                    following: &after,
+                }),
+            );
+            match ran {
+                Ok(report) => {
+                    assert!(rounds_ok);
+                    assert_eq!(report.rounds_staged, ["beta"]);
+                    assert_eq!(report.units_staged, 2);
+                }
+                Err(e) => assert!(!rounds_ok, "{e}"),
+            }
+            assert_eq!(lines(&taken), 1, "{following:?}: one snapshot per run");
+            assert_eq!(lines(&releases), 1, "{following:?}: released once");
+        }
     }
 
     /// ...and when the stage is refused (here at the staging-space question,
