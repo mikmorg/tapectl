@@ -497,7 +497,14 @@ pub fn run(
                 _ => None,
             };
             let from = only_holder.as_ref().or(from.as_ref());
-            let device = crate::cli::read_device(config, device.as_deref())?;
+            // A dry run opens no drive, so it needs none configured (U5,
+            // ADR-0012 item 347 Q14): its branch returns before the device
+            // is read.
+            let device = if *dry_run {
+                String::new()
+            } else {
+                crate::cli::read_device(config, device.as_deref())?
+            };
             let options = volume::restore::RestoreOptions {
                 scratch: scratch.as_ref().map(std::path::PathBuf::from),
                 overwrite: *overwrite,
@@ -683,7 +690,13 @@ pub fn run(
             };
             let report = match label {
                 Some(label) => {
-                    let device = crate::cli::read_device(config, device.as_deref())?;
+                    // A dry run opens no drive, so it needs none configured
+                    // (U5): `restore_set` returns before the device is read.
+                    let device = if *dry_run {
+                        String::new()
+                    } else {
+                        crate::cli::read_device(config, device.as_deref())?
+                    };
                     if units.is_empty() {
                         // Every unit the volume holds (#573): one that cannot
                         // be planned is listed as failed, the rest restored.

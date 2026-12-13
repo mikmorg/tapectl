@@ -1440,12 +1440,10 @@ fn home_with_one_written_unit() -> (TempDir, TempDir) {
 fn restore_unit_dry_run_reports_a_preview_via_the_shared_arg_id() {
     let (home, root) = home_with_one_written_unit();
 
-    // `--device` is required here for a reason unrelated to this test:
-    // `restore` resolves its device LENIENTLY (`cli::read_device`, ADR-0005's
-    // DR path) but still needs SOME value when no `[[backends.lto]]` is
-    // configured, which this home never does (this suite must never touch
-    // `/dev/nst*`). The value need not exist — `restore_unit`'s dry branch
-    // returns before any device is opened.
+    // `--device` is given, though a dry run needs none (U5:
+    // `a_restore_dry_run_needs_no_configured_drive`). The value need not
+    // exist — `restore_unit`'s dry branch returns before any device is
+    // opened.
     //
     // The GLOBAL flag in front position — the spelling clap accepts
     // because `--dry-run` is `global = true`, same as the `collection
@@ -1527,6 +1525,45 @@ fn restore_volume_dry_run_reports_a_preview_via_the_shared_arg_id() {
         .query_row("SELECT COUNT(*) FROM cartridge_contacts", [], |r| r.get(0))
         .unwrap();
     assert_eq!((restores, contacts), (0, 0), "--dry-run touched the record");
+}
+
+/// U5 (review round 1, ADR-0012 item 347 Q14): a dry run opens no drive, so
+/// it needs none configured. The DR machine of ADR-0005 (keys and a rebuilt
+/// catalog, no `drive add` yet) previews `restore unit` and `restore volume`
+/// with no `--device`; this home configures no `[[backends.lto]]`.
+#[test]
+fn a_restore_dry_run_needs_no_configured_drive() {
+    let (home, root) = home_with_one_written_unit();
+    let dest = root.path().join("out");
+    let dest = dest.to_str().unwrap();
+    let unit = ok(
+        home.path(),
+        &[
+            "--dry-run",
+            "restore",
+            "unit",
+            "u1",
+            "--from",
+            "L6-0001",
+            "--to",
+            dest,
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&unit.stdout).contains("would restore"),
+        "{}",
+        String::from_utf8_lossy(&unit.stdout)
+    );
+    let volume = ok(
+        home.path(),
+        &["--dry-run", "restore", "volume", "L6-0001", "--to", dest],
+    );
+    assert!(
+        String::from_utf8_lossy(&volume.stdout).contains("would restore \"u1\" v1 (1 slice)"),
+        "{}",
+        String::from_utf8_lossy(&volume.stdout)
+    );
+    assert!(!root.path().join("out").exists());
 }
 
 // ---------------------------------------------------------------------------
