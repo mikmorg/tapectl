@@ -610,6 +610,7 @@ fn read_plan(
         tape_map::FrontIndexRead::Inconsistent {
             position,
             violations,
+            ..
         } => damage.push(tape_map::not_consistent(position, &violations)),
         tape_map::FrontIndexRead::Unreadable(e) => {
             damage.push(format!(

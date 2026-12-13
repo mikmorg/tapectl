@@ -977,6 +977,7 @@ fn rebuild_contacted(
         tape_map::FrontIndexRead::Inconsistent {
             position,
             violations,
+            ..
         } => {
             return Err(TapectlError::Other(format!(
                 "{}. catalog rebuild reads the tape's envelopes by its front index and does not \

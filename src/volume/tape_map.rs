@@ -146,6 +146,10 @@ pub(crate) enum FrontIndexRead {
     Inconsistent {
         position: u32,
         violations: Vec<format::ConsistencyViolation>,
+        /// Where its `seal_marker` entry plans the seal ([`seal_plan`]):
+        /// still where to look for the seal when File 0 is damaged (DI-8),
+        /// since the seal, accepted by rule 6, is the evidence, not File 3.
+        seal_plan: Option<u32>,
     },
 }
 
@@ -169,15 +173,12 @@ impl FrontIndexRead {
             Self::Inconsistent {
                 position,
                 violations,
+                ..
             } => Err(crate::error::TapectlError::Other(not_consistent(
                 position,
                 &violations,
             ))),
         }
-    }
-
-    pub(crate) fn ok(self) -> Option<FrontIndex> {
-        self.into_result().ok()
     }
 }
 
@@ -195,6 +196,7 @@ pub(crate) fn read_front_index(store: &mut dyn Store, position: u32) -> FrontInd
                 return FrontIndexRead::Inconsistent {
                     position,
                     violations,
+                    seal_plan: seal_plan(&doc.files),
                 };
             }
             FrontIndexRead::Read(FrontIndex {
@@ -511,9 +513,14 @@ fn judge_located_seal(
 /// there. Reads File 3, then the seal; files are found by spacing filemarks,
 /// never by READ POSITION.
 pub(crate) fn seal_by_front_index_plan(store: &mut dyn Store) -> Option<(u32, format::ParsedSeal)> {
-    let planned = read_front_index(store, FRONT_INDEX_POSITION)
-        .ok()?
-        .seal_plan()?;
+    // An inconsistent File 3 is no plan to read a tape by (item 347 R3), but
+    // its `seal_marker` entry still says where to look: what names the tape
+    // is the seal found there, accepted by rule 6.
+    let planned = match read_front_index(store, FRONT_INDEX_POSITION) {
+        FrontIndexRead::Read(fi) => fi.seal_plan(),
+        FrontIndexRead::Inconsistent { seal_plan, .. } => seal_plan,
+        FrontIndexRead::Unparsed(_) | FrontIndexRead::Unreadable(_) => None,
+    }?;
     find_seal(store, planned).accepted()
 }
 
@@ -870,10 +877,13 @@ pub(crate) mod tests {
     /// front index that parses, no longer one whose positions run with no
     /// gap.
     pub(crate) fn front_index_without_entry(t: &mut ShortTape, position: i32) -> Vec<u8> {
-        let text = String::from_utf8(
-            format::without_nul_padding(&file(&mut t.store, FRONT_INDEX_POSITION)).to_vec(),
-        )
-        .unwrap();
+        without_entry(&file(&mut t.store, FRONT_INDEX_POSITION), position)
+    }
+
+    /// The front index `bytes` (padded or not) with the `[[files]]` entry at
+    /// `position` taken out ([`front_index_without_entry`]'s cut).
+    pub(crate) fn without_entry(bytes: &[u8], position: i32) -> Vec<u8> {
+        let text = String::from_utf8(format::without_nul_padding(bytes).to_vec()).unwrap();
         let mut blocks: Vec<&str> = text.split("\n[[files]]").collect();
         let before = blocks.len();
         blocks.retain(|b| {
@@ -904,6 +914,7 @@ pub(crate) mod tests {
         let FrontIndexRead::Inconsistent {
             position,
             violations,
+            ..
         } = &read
         else {
             panic!("a front index with a gap was taken: {read:?}");
