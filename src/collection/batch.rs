@@ -335,13 +335,12 @@ pub fn execute_batch_with(
 /// amending #440's all-or-nothing) — see [`crate::staging::release`].
 ///
 /// The gate-and-release decision itself lives in [`release_if_covered`]
-/// (extracted from this function, issue #284): `volume_write` above has no
-/// store injection and so cannot complete without a real tape drive, which
-/// meant nothing after it could be driven by an ungated test either — a
-/// prior regression test for this exact scope narrowing hand-copied this
+/// (extracted from this function, issue #284): `volume_write` had no store
+/// injection then, so nothing after it could be driven by an ungated test —
+/// a prior regression test for this exact scope narrowing hand-copied this
 /// tail instead of calling this function, and so silently stopped testing
-/// it. `release_if_covered` is now the one place the scope decision is
-/// made, callable directly by a test; `execute_batch_still_delegates_
+/// it. `release_if_covered` is the one place the scope decision is made,
+/// callable directly by a test; `execute_batch_still_delegates_
 /// release_to_the_scoped_helper` pins that this function still calls it.
 ///
 /// `assume_yes` is the global `--yes`: it answers `volume_write`'s
@@ -690,12 +689,10 @@ fn release_after_copies(
 
 /// The release decision for one batch, extracted out of [`execute_batch`]
 /// (issue #284) so it can be driven by a test without `execute_batch`'s
-/// device-bound write loop ahead of it — `volume::write::volume_write` has
-/// no store injection (see its own doc comment) and so cannot complete
-/// without a real tape drive, which this workspace's guardrails forbid.
-/// Before this extraction, a regression test for the #248 scoping hand-copied
-/// this tail instead of calling it, so a revert of the scope back to
-/// `CleanScope::Whole` would have gone undetected.
+/// write loop ahead of it (`volume::write::volume_write` had no store
+/// injection then). Before this extraction, a regression test for the #248
+/// scoping hand-copied this tail instead of calling it, so a revert of the
+/// scope back to `CleanScope::Whole` would have gone undetected.
 ///
 /// The rule itself — release each unit that now meets its copy floor,
 /// scoped to exactly those units (issues #229, #248; ADR-0012 item 217) —
@@ -722,8 +719,8 @@ fn release_if_covered(conn: &Connection, config: &Config, batch: &Batch) -> Resu
 /// This is a lookup, not a decision: it says which stage_sets
 /// `clean_staging` is allowed to consider, never whether any of them may
 /// actually be released — that call is
-/// [`crate::staging::release::under_copied_units`], made on the same ids
-/// by [`release_if_covered`] immediately before the release.
+/// [`crate::staging::release::release_if_covered`]'s, made on the same ids
+/// by [`release_if_covered`].
 fn batch_unit_ids(conn: &Connection, batch: &Batch) -> Result<Vec<i64>> {
     let mut ids = Vec::with_capacity(batch.units.len());
     for u in &batch.units {
@@ -744,9 +741,9 @@ mod tests {
     use super::*;
     use crate::collection::selector::PendingUnit;
 
-    /// The batch's units judged against their own `min_copies` — the shared
-    /// derivation ([`crate::staging::release::under_copied_units`]) over the
-    /// batch's unit ids, which is what `release_if_covered` asks.
+    /// The batch's units judged against their own copy floor — the shared
+    /// derivation ([`crate::staging::release::under_copied_units`], the
+    /// judgement `release_if_covered` makes) over the batch's unit ids.
     fn under_copied_units(
         conn: &Connection,
         config: &Config,
