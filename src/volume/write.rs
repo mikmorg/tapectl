@@ -9768,23 +9768,18 @@ fn announce_staged_selection(label: &str, units: &[BuildUnit]) {
     eprint!("{}", render_staged_selection(label, units));
 }
 
-/// The units `volume write` would put on a tape (every staged set, in its
-/// order, each refused as the write refuses it before contact: #402's check
-/// and item 265's), as `build` takes them, planned as a write plans a batch
-/// under the default configuration. Public for the keyless acceptance suite
-/// (`tests/format_v3.rs`), which builds a tape from the real staging as
-/// `volume write` does: with these, [`generate_tables`], the index and the
-/// on-tape `catalog.db`.
-pub fn staged_build_units(conn: &Connection) -> Result<Vec<BuildUnit>> {
-    Ok(checked_staged_units(conn, &Config::default(), None)?.units)
-}
-
-/// The units `volume write` would put on a tape under `config`, as a real
-/// write plans them: a set that has a range on an earlier tape gets the run
-/// of slices it still owes, from the `range` rows earlier tapes' confirms
-/// recorded. Public for the heir's suite (`tests/heir_restore.rs`), which
-/// writes a unit across cartridges with tapectl's own planner (T4.12).
-pub fn staged_build_units_spanning(conn: &Connection, config: &Config) -> Result<Vec<BuildUnit>> {
+/// The units `volume write` would put on a tape under `config` (every
+/// staged set, in its order, each refused as the write refuses it before
+/// contact: #402's check and item 265's), as `build` takes them, planned as
+/// a real write plans a batch: a set that has a range on an earlier tape
+/// gets the run of slices it still owes, from the `range` rows earlier
+/// tapes' confirms recorded. Public for the integration suites that build a
+/// tape from the real staging as `volume write` does: the keyless
+/// acceptance suite (`tests/format_v3.rs`), with these, [`generate_tables`],
+/// the index and the on-tape `catalog.db`; and the heir's suite
+/// (`tests/heir_restore.rs`), which writes a unit across cartridges with
+/// tapectl's own planner (T4.12).
+pub fn staged_build_units(conn: &Connection, config: &Config) -> Result<Vec<BuildUnit>> {
     Ok(checked_staged_units(conn, config, None)?.units)
 }
 

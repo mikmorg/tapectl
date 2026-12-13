@@ -6520,7 +6520,7 @@ mod tables {
         uuid: &str,
         strip_tables: bool,
     ) -> (Layout, MemStore) {
-        let units = write::staged_build_units(conn).expect("the staged selection");
+        let units = write::staged_build_units(conn, cfg()).expect("the staged selection");
         let ids: Vec<i64> = units.iter().map(|u| u.stage_set_id).collect();
         let work = tempfile::tempdir().unwrap();
         let index = index::generate_files(
@@ -6933,7 +6933,7 @@ mod tables {
 
         let staging = tempfile::tempdir().unwrap();
         stage_again(&dr, &mut store, "T49-A", staging.path());
-        let refusal = write::staged_build_units(&dr)
+        let refusal = write::staged_build_units(&dr, cfg())
             .expect_err("a unit with no table is refused")
             .to_string();
         assert!(

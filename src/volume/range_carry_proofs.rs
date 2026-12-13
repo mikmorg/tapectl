@@ -54,7 +54,7 @@ type Planned = (String, Vec<(String, i64)>);
 
 /// What a write would plan now, `(unit, slice number)` in plan order.
 fn planned_now(h: &Home) -> Vec<(String, i64)> {
-    write::staged_build_units_spanning(&h.conn, &h.config)
+    write::staged_build_units(&h.conn, &h.config)
         .map(|units| {
             units
                 .iter()

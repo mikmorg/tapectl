@@ -6030,7 +6030,7 @@ fn an_existing_folder_named_with_a_backslash_is_not_refused_as_an_existing_file(
 // ---- a unit across cartridges (the plan's T4.12) ----
 //
 // The tapes are written by tapectl's own pieces with the planner's selection
-// (`staged_build_units_spanning`): the big unit has eight slices of 64 KiB,
+// (`staged_build_units` under the run's config): the big unit has eight slices of 64 KiB,
 // and its 150,000-byte file is a run of slices 2 to 4. `Span` gives each tape
 // of a series the slice the drive's early warning comes in.
 
