@@ -144,6 +144,8 @@ are left as, so a script knows what to do next without parsing the message:
 `volume rewrite` uses the same table: a refusal in its preflight, the staged-slice re-read, the
 capacity rehearsal or the consent exits 2 with the tape untouched; once the source is retired or
 its cartridge erased, a stop exits **4** and `tapectl volume rewrite --resume NEW` finishes it.
+A `--resume` with the erase still to run rehearses the write again first (with the flags it is
+given, `--allow-missing-escrow` included), and a refusal there leaves the cartridge unerased.
 
 `collection run` writes one copy per run, and exits with the worst outcome
 among its copies, in the order 6, 5, 4, 3, 2, 0: a run with any copy

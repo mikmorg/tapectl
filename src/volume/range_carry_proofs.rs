@@ -36,6 +36,9 @@ struct MemSteps<'a> {
     log: RefCell<Vec<String>>,
     /// The write step fails once, touching nothing (a window left open).
     fail_write: Cell<bool>,
+    /// The erase step fails once, touching nothing (the source retired, its
+    /// cartridge not yet erased).
+    fail_erase: Cell<bool>,
     /// When the early warning comes on the destination's write.
     dest_warn: Cell<Warn>,
     /// `(step, slices planned)` at the rehearsal and at the write: what
@@ -74,6 +77,7 @@ impl<'a> MemSteps<'a> {
             source: source.to_string(),
             log: RefCell::new(Vec::new()),
             fail_write: Cell::new(false),
+            fail_erase: Cell::new(false),
             dest_warn: Cell::new(Warn::Never),
             planned: RefCell::new(Vec::new()),
             allow_missing_escrow: Cell::new(false),
@@ -86,6 +90,10 @@ impl<'a> MemSteps<'a> {
 }
 
 impl RewriteSteps for MemSteps<'_> {
+    fn device(&self) -> &str {
+        DEVICE
+    }
+
     fn host_preflight(&self, _what: &str) -> Result<()> {
         Ok(())
     }
@@ -137,6 +145,11 @@ impl RewriteSteps for MemSteps<'_> {
 
     fn erase(&self, _confirm_label: &str, _cartridge_serial: Option<&str>) -> Result<EraseReport> {
         self.log.borrow_mut().push("erase".into());
+        if self.fail_erase.replace(false) {
+            return Err(crate::error::TapectlError::Other(
+                "the erase stopped".into(),
+            ));
+        }
         let c = &self.h.conn;
         assert!(
             crate::policy::coverage::is_given_up(c, volume_id(c, &self.source))?,
@@ -515,6 +528,59 @@ fn a_rewrite_told_allow_missing_escrow_erases_only_what_its_write_then_takes() {
             assert_eq!(volume_status(&h.conn, R1[0]), "sealed");
         }
     }
+}
+
+/// The rule W1 left (ADR-0012 item 347, Q15) holds on `--resume` too:
+/// `volume rewrite` never erases until the write it will run has passed every
+/// check that write runs. A rewrite told `--allow-missing-escrow` stops after
+/// it retired its source and before its erase. Resumed without the flag, the
+/// write it would run refuses the escrow gap, so the resume rehearses that
+/// write first and refuses BEFORE the erase, the source's tape untouched.
+/// Resumed with the flag, it rehearses, erases and closes.
+#[test]
+fn a_resumed_rewrite_rehearses_its_write_before_it_erases() {
+    let mut h = range_only_home();
+    h.conn
+        .execute("UPDATE stage_sets SET key_fingerprints = NULL", [])
+        .unwrap();
+    let steps = MemSteps::new(&mut h, R1[0]);
+    steps.allow_missing_escrow.set(true);
+    steps.fail_erase.set(true);
+    let stopped = rewrite::rewrite(
+        &steps.h.conn,
+        &steps.h.config,
+        &steps,
+        &options(R1[0], "RNG-T1R"),
+    );
+    assert!(stopped.is_err(), "the erase stopped it");
+    assert_eq!(*steps.log.borrow(), ["read", "write_preflight", "erase"]);
+    assert_eq!(volume_status(&steps.h.conn, R1[0]), "retired");
+
+    steps.allow_missing_escrow.set(false);
+    steps.log.borrow_mut().clear();
+    let msg = rewrite::resume(&steps.h.conn, &steps.h.config, &steps, "RNG-T1R", false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        msg.contains("without the current escrow recipient"),
+        "{msg}"
+    );
+    assert_eq!(
+        *steps.log.borrow(),
+        ["write_preflight"],
+        "refused before the erase: {msg}"
+    );
+    assert_eq!(volume_status(&steps.h.conn, R1[0]), "retired");
+
+    steps.allow_missing_escrow.set(true);
+    steps.log.borrow_mut().clear();
+    rewrite::resume(&steps.h.conn, &steps.h.config, &steps, "RNG-T1R", false)
+        .unwrap_or_else(|e| panic!("the waived resume closes: {e}\n{:?}", steps.log));
+    assert_eq!(
+        *steps.log.borrow(),
+        ["write_preflight", "erase", "init RNG-T1R", "write RNG-T1R"]
+    );
+    assert_eq!(volume_status(&steps.h.conn, "RNG-T1R"), "sealed");
 }
 
 /// The consent for a source holding only a range names the version, the

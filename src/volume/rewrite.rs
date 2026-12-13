@@ -554,6 +554,47 @@ pub(crate) fn preflight(
     Ok(plan)
 }
 
+/// The drive `device` names, refused if it cannot write the source's
+/// generation `media_type` (ADR-0010; no flag reaches it), and the capacity
+/// the new volume is planned against. That capacity is the one `volume init`
+/// will decide for this cartridge (ADR-0010 decision 3: the drive's
+/// override, else the cartridge row, else the generation table). The same
+/// cartridge and the same config decide what the source's init decided; if
+/// either has since said less, the lesser figure is the one the new volume
+/// gets, and the one planned against. Asked by [`plan`] and by a
+/// `--resume`'s rehearsal ([`rehearse_at_resume`]), which may run on another
+/// drive.
+fn destination_medium<'c>(
+    config: &'c Config,
+    device: &str,
+    media_type: Option<&str>,
+    cartridge_nominal: i64,
+    capacity: i64,
+) -> Result<(&'c crate::config::LtoBackendConfig, i64)> {
+    let backend = crate::config::resolve_lto_backend(config, Some(device))?;
+    let generation = media_type.and_then(crate::media::Generation::parse);
+    if let Some(generation) = generation {
+        crate::tape::media_detect::check_drive_can_write(backend, generation)?;
+    }
+    let planned_capacity = match generation {
+        Some(generation) => {
+            let override_bytes = match &backend.capacity_override {
+                Some(v) => Some(crate::media::parse_capacity_to_bytes(v)? as u64),
+                None => None,
+            };
+            let decided = crate::media::resolve_capacity(
+                override_bytes,
+                (cartridge_nominal > 0).then_some(cartridge_nominal as u64),
+                generation,
+            )
+            .0 as i64;
+            decided.min(capacity)
+        }
+        None => capacity,
+    };
+    Ok((backend, planned_capacity))
+}
+
 /// [`preflight`] without the consent check: what the catalog says about this
 /// rewrite, for `--dry-run` to show and for [`preflight`] to refuse on.
 pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>) -> Result<Plan> {
@@ -691,36 +732,15 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
         )));
     }
 
-    // The drive can write this cartridge's generation (ADR-0010; no flag
-    // reaches it), and what is live fits one tape.
-    let backend = crate::config::resolve_lto_backend(config, Some(opts.device))?;
-    let generation = media_type
-        .as_deref()
-        .and_then(crate::media::Generation::parse);
-    if let Some(generation) = generation {
-        crate::tape::media_detect::check_drive_can_write(backend, generation)?;
-    }
-    // The capacity `volume init` will decide for this cartridge (ADR-0010
-    // decision 3: the drive's override, else the cartridge row, else the
-    // generation table). The same cartridge and the same config decide what
-    // the source's init decided; if either has since said less, the lesser
-    // figure is the one the new volume gets, and the one planned against.
-    let planned_capacity = match generation {
-        Some(generation) => {
-            let override_bytes = match &backend.capacity_override {
-                Some(v) => Some(crate::media::parse_capacity_to_bytes(v)? as u64),
-                None => None,
-            };
-            let decided = crate::media::resolve_capacity(
-                override_bytes,
-                (cartridge_nominal > 0).then_some(cartridge_nominal as u64),
-                generation,
-            )
-            .0 as i64;
-            decided.min(capacity)
-        }
-        None => capacity,
-    };
+    // The drive can write this cartridge's generation, and the capacity the
+    // new volume is planned against; then what is live fits one tape.
+    let (backend, planned_capacity) = destination_medium(
+        config,
+        opts.device,
+        media_type.as_deref(),
+        cartridge_nominal,
+        capacity,
+    )?;
 
     let slices = write::live_recovery_slices(conn, source_id)?;
     if slices.is_empty() {
@@ -1163,6 +1183,9 @@ pub trait RewriteSteps {
     fn resume_write(&self, label: &str) -> Result<()>;
     /// The chip serial of the cartridge in the drive, if it can be read.
     fn chip_serial(&self) -> Option<String>;
+    /// The drive the rewrite runs on (`--device`): a `--resume`'s rehearsal
+    /// plans against its backend, as a fresh rewrite's plan does.
+    fn device(&self) -> &str;
 }
 
 /// [`RewriteSteps`] on the real drive.
@@ -1314,6 +1337,10 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
         crate::tape::media_detect::detect(self.device, &backend.device_sg)
             .mam
             .serial
+    }
+
+    fn device(&self) -> &str {
+        self.device
     }
 }
 
@@ -1953,6 +1980,34 @@ pub fn resume(
             return Ok(report);
         }
     }
+    // W1 (ADR-0012 item 347, Q15): an erase still to come is preceded by
+    // the rehearsal of the write after it, from the catalog and the disk
+    // alone; a refusal leaves the cartridge unerased and the record where it
+    // stopped. Before the quiet-host question, as the write's own refusals
+    // are: a resume refused for its own reason is not asked about the host.
+    if erase_to_come(conn, &pending)? {
+        if let Err(e) = rehearse_at_resume(conn, config, steps, &pending) {
+            let _ = record_step(
+                conn,
+                pending.source_id,
+                &pending.source,
+                "rewrite_stopped",
+                serde_json::json!({"destination": destination, "error": e.to_string()}),
+            );
+            return Err(stopped(
+                TapectlError::Other(format!(
+                    "volume rewrite --resume refused before the erase: {e}. The cartridge was \
+                     not erased: \"{}\" stays retired and its tape is untouched.",
+                    pending.source
+                )),
+                // As a stopped erase: the source is already retired, so
+                // "refused, nothing changed" (exit 2) would be untrue; the
+                // resume is the remedy (exit 4).
+                true,
+                &resume_note(destination, true),
+            ));
+        }
+    }
     // W7 (ADR-0012 item 347, Q24): the quiet-host question a fresh rewrite
     // asks before its read, asked here before the erase, the init or the
     // write `finish_from` may run, and answered by `--yes`. Once: the write
@@ -2162,6 +2217,72 @@ fn short_at_the_destination(
 /// fresh rewrite right after it retired the source and by `--resume` from
 /// wherever it stopped; every step first asks the catalog whether it was
 /// already done.
+/// Whether [`finish_from`] has the source's erase still to run: the source
+/// is not erased, no destination volume exists, and the record has not
+/// passed its erase.
+fn erase_to_come(conn: &Connection, pending: &Pending) -> Result<bool> {
+    let source_status: String = conn.query_row(
+        "SELECT status FROM volumes WHERE id = ?1",
+        params![pending.source_id],
+        |r| r.get(0),
+    )?;
+    let dest = destination_facts(conn, &pending.destination, &pending.stage_set_ids)?;
+    Ok(!(source_status == "erased" || dest.is_some() || pending.state >= State::Erased))
+}
+
+/// A `--resume` whose erase is still to come rehearses the write it will run
+/// after it, as a fresh rewrite rehearses it before it retires anything (W1,
+/// ADR-0012 item 347 Q15: `volume rewrite` never erases until the write it
+/// will run has passed every check that write runs). This invocation may be
+/// told other flags (`--allow-missing-escrow`), run on another drive, or
+/// find staging changed since, so the first run's rehearsal does not stand
+/// for it. The destination is the one the first run planned: the source's
+/// generation, and the capacity [`destination_medium`] decides on the
+/// cartridge the rewrite recorded.
+fn rehearse_at_resume(
+    conn: &Connection,
+    config: &Config,
+    steps: &dyn RewriteSteps,
+    pending: &Pending,
+) -> Result<()> {
+    let (media_type, capacity): (Option<String>, i64) = conn.query_row(
+        "SELECT media_type, capacity_bytes FROM volumes WHERE id = ?1",
+        params![pending.source_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (cartridge_nominal, manufacturer): (i64, Option<String>) = match &pending.cartridge_serial {
+        Some(serial) => conn
+            .query_row(
+                "SELECT nominal_capacity, manufacturer FROM cartridges WHERE serial_number = ?1",
+                params![serial],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, None)),
+        None => (0, None),
+    };
+    let (backend, planned_capacity) = destination_medium(
+        config,
+        steps.device(),
+        media_type.as_deref(),
+        cartridge_nominal,
+        capacity,
+    )?;
+    let expected = ExpectedVolume {
+        label: pending.destination.clone(),
+        media_type: media_type.unwrap_or_else(|| backend.generation.clone()),
+        capacity_bytes: planned_capacity,
+        cartridge_serial: pending.cartridge_serial.clone().unwrap_or_default(),
+        manufacturer: manufacturer.unwrap_or_default(),
+    };
+    let only = if pending.with_staged {
+        None
+    } else {
+        Some(pending.stage_set_ids.as_slice())
+    };
+    steps.write_preflight(&expected, only).map(|_| ())
+}
+
 fn finish_from(
     conn: &Connection,
     config: &Config,
@@ -2179,13 +2300,7 @@ fn finish_from(
     let window_phase = progress::phase("rewrite-window", None);
 
     // ── erase ──
-    let source_status: String = conn.query_row(
-        "SELECT status FROM volumes WHERE id = ?1",
-        params![pending.source_id],
-        |r| r.get(0),
-    )?;
-    let dest = destination_facts(conn, &destination, &scope)?;
-    let erase_done = source_status == "erased" || dest.is_some() || pending.state >= State::Erased;
+    let erase_done = !erase_to_come(conn, &pending)?;
     if !erase_done {
         // A resume may find another cartridge in the drive; the erase checks
         // the tape's File 0 label against the source's, and the chip is
@@ -2814,6 +2929,10 @@ mod tests {
     }
 
     impl RewriteSteps for Fake<'_> {
+        fn device(&self) -> &str {
+            DEVICE
+        }
+
         fn host_preflight(&self, what: &str) -> Result<()> {
             self.asked.borrow_mut().push(format!("host {what}"));
             if self.fail_host.get() {
@@ -4331,12 +4450,77 @@ mod tests {
         assert!(report.resumed);
         assert_eq!(
             *fake.asked.borrow(),
-            ["host volume rewrite --resume \"NEW\""],
+            [
+                // W1 (item 347, Q15): the write after the erase, rehearsed first.
+                "write_preflight NEW scoped LTO-6 100000000",
+                "host volume rewrite --resume \"NEW\""
+            ],
             "the quiet-host question once, before the erase"
         );
         assert_eq!(
             &fake.calls()[before.len()..],
             ["erase SRC", "init NEW", "write NEW"]
+        );
+        assert_eq!(volume_status(&s.w.conn, "NEW"), "sealed");
+    }
+
+    /// W1, ADR-0012 item 347 (Q15): a `--resume` whose erase is still to
+    /// come rehearses the write after it, and a refusal there leaves the
+    /// cartridge unerased, the source retired and the record where it
+    /// stopped; nothing touches the drive and the host is not asked. A resume
+    /// past its erase has nothing to rehearse for: its write runs.
+    #[test]
+    fn a_resumed_rewrite_refused_at_its_rehearsal_erases_nothing() {
+        let s = scene(1);
+        let fake = Fake::new(&s);
+        fake.fail_erase.set(true);
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+        fake.fail_erase.set(false);
+        fake.asked.borrow_mut().clear();
+
+        fake.fail_write_preflight.set(true);
+        let before = fake.calls();
+        let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
+        assert!(
+            matches!(err, TapectlError::WriteInterrupted(_)),
+            "exit 4, as every stop once the source is retired: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with(
+                "volume rewrite --resume refused before the erase: refusing to write: these \
+                 staged sets are not whole on disk. The cartridge was not erased: \"SRC\" \
+                 stays retired and its tape is untouched."
+            ),
+            "{msg}"
+        );
+        assert!(msg.contains("tapectl volume rewrite --resume NEW"), "{msg}");
+        assert_eq!(fake.calls(), before, "nothing touched the drive");
+        assert_eq!(
+            *fake.asked.borrow(),
+            ["write_preflight NEW scoped LTO-6 100000000"]
+        );
+        assert_eq!(
+            scalar::<String>(&s.w.conn, "SELECT state FROM pending_rewrites"),
+            "retired"
+        );
+        assert_eq!(volume_status(&s.w.conn, "SRC"), "retired");
+
+        // Past the erase, nothing is rehearsed: the write runs (and here
+        // stops, so the record waits at its init).
+        fake.fail_write_preflight.set(false);
+        fake.fail_write.set(true);
+        resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
+        assert_eq!(volume_status(&s.w.conn, "SRC"), "erased");
+        fake.fail_write.set(false);
+        fake.fail_write_preflight.set(true);
+        fake.asked.borrow_mut().clear();
+        resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap();
+        assert_eq!(
+            *fake.asked.borrow(),
+            ["host volume rewrite --resume \"NEW\""]
         );
         assert_eq!(volume_status(&s.w.conn, "NEW"), "sealed");
     }
@@ -5045,6 +5229,9 @@ mod tests {
     }
 
     impl RewriteSteps for RealEraseAndInit<'_> {
+        fn device(&self) -> &str {
+            self.fake.device()
+        }
         fn host_preflight(&self, what: &str) -> Result<()> {
             self.fake.host_preflight(what)
         }
