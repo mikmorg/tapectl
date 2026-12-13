@@ -3292,7 +3292,11 @@ mod run_tests {
                 ),
             )
         };
-        assert_eq!(on_tape("extra"), 1, "the hand-staged set rode onto the tape");
+        assert_eq!(
+            on_tape("extra"),
+            1,
+            "the hand-staged set rode onto the tape"
+        );
         assert_eq!(
             count(
                 &h.conn,

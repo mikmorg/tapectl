@@ -1215,10 +1215,7 @@ mod tests {
             under_copied.is_empty(),
             "alpha alone must look fully covered to its own batch's gate: {under_copied:?}"
         );
-        assert!(
-            cleaned.is_some(),
-            "alpha is fully covered and must release"
-        );
+        assert!(cleaned.is_some(), "alpha is fully covered and must release");
 
         assert!(
             !alpha_staged_file.exists(),
