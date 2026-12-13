@@ -7558,6 +7558,20 @@ impl RecoverySlice {
         })
     }
 
+    /// The tape file the catalog records this slice at, on volume `label`:
+    /// a position that is not a file number is a damaged catalog row,
+    /// refused by name (R9), never read as file 0.
+    fn file(&self, label: &str) -> Result<u32> {
+        self.position.parse().map_err(|_| {
+            TapectlError::Other(format!(
+                "the catalog records a slice of stage set {} (stage slice {}) at tape position \
+                 \"{}\" on {label}, which is not a file number: the catalog row is damaged. \
+                 Nothing was read from the tape",
+                self.stage_set_id, self.slice_id, self.position
+            ))
+        })
+    }
+
     /// The hashes the slice may legitimately read back as: what the volume
     /// recorded for the position, or what staging recorded for the file.
     fn expected_hashes(&self) -> [&str; 2] {
@@ -8028,13 +8042,17 @@ fn read_recovery_slices(
         skipped_sets: Default::default(),
         versions: Default::default(),
     };
+    // Every position is a file number before the tape is read (R9).
+    let files = slices
+        .iter()
+        .map(|s| s.file(label))
+        .collect::<Result<Vec<u32>>>()?;
     let phase = progress::phase(
         "read",
         Some(slices.iter().map(|s| s.encrypted_bytes.max(0) as u64).sum()),
     );
     let slice_count = slices.len();
-    for slice in slices {
-        let pos: u32 = slice.position.parse().unwrap_or(0);
+    for (slice, &pos) in slices.iter().zip(&files) {
         let done = tally.slices_read + tally.slices_skipped;
         phase.item(match on_mismatch {
             OnMismatch::Stop { unit_name, .. } => {
@@ -14315,6 +14333,55 @@ mod tests {
             site(Operation::VolumeReadSlices),
         )
         .unwrap();
+    }
+
+    /// R9 (review round 1, ADR-0012 item 347 Q14): a catalog position that
+    /// is not a file number is refused by name before any slice is read
+    /// (File 0's corroboration has read the tape's identity by then),
+    /// never read as file 0 (the ID thunk) and reported as a checksum
+    /// mismatch at position 0.
+    #[test]
+    fn read_slices_refuses_a_catalog_position_that_is_not_a_file_number() {
+        struct Counting {
+            inner: MemStore,
+            reads: Vec<u32>,
+        }
+        impl Store for Counting {
+            crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
+            fn read_file(&mut self, position: u32, sink: &mut dyn std::io::Write) -> Result<u64> {
+                self.reads.push(position);
+                self.inner.read_file(position, sink)
+            }
+        }
+        let conn = crate::db::open_memory().unwrap();
+        let data = b"a slice whose catalog position is damaged. ".repeat(10);
+        let slice_id =
+            seed_one_slice_fixture(&conn, "RSPOS", "rs-pos", 4, &data, "completed", "staged");
+        conn.execute("UPDATE write_positions SET position = '12a'", [])
+            .unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = staging_config(tmp.path());
+        let mut store = Counting {
+            inner: mem_store_with_slice_at(4, &data),
+            reads: Vec::new(),
+        };
+        let err = read_slices(
+            &conn,
+            &config,
+            "RSPOS",
+            "rs-pos",
+            None,
+            &mut store,
+            site(Operation::VolumeReadSlices),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("\"12a\""), "{err}");
+        assert!(err.contains("not a file number"), "{err}");
+        // File 0 is read once, to corroborate the tape before the catalog's
+        // slices are looked up (#193); no slice is read.
+        assert_eq!(store.reads, [0], "a slice was read: {:?}", store.reads);
+        assert_eq!(slice_staging_path(&conn, slice_id), None);
     }
 
     /// SIMPLIFY-1 (ADR-0012 item 339, RV-6): `volume compact-read`, and
