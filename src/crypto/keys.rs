@@ -665,9 +665,17 @@ pub fn generate_and_save(
     let kp = generate_keypair();
     let (pub_path, key_path) = key_paths(keys_dir, tenant_name, alias);
 
-    if pub_path.exists() || key_path.exists() {
+    // T3: the refusal names the file in the way, so the operator can see
+    // what to move.
+    let in_the_way: Vec<String> = [&pub_path, &key_path]
+        .into_iter()
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .collect();
+    if !in_the_way.is_empty() {
         return Err(TapectlError::KeyAlreadyExists(format!(
-            "{tenant_name}-{alias}"
+            "{tenant_name}-{alias} ({})",
+            in_the_way.join(", ")
         )));
     }
 
