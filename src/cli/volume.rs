@@ -1486,6 +1486,32 @@ fn identify_loaded_tape_read(
 /// facts the catalog records, and the `note`/`contradiction` the human form
 /// prints on stderr. The tape's own account is never withheld: a
 /// contradiction is in the object, and the exit status says it too.
+/// The error `volume identify` ends with when the loaded tape contradicts
+/// the catalog: exit 2, after the tape's own account was printed.
+fn identify_contradiction() -> TapectlError {
+    TapectlError::Other(
+        "the loaded tape and the catalog disagree (above); the tape's own \
+         identity is printed unchanged"
+            .to_string(),
+    )
+}
+
+/// `volume identify --json`'s one document ([`identify_json`]), or, when the
+/// tape contradicts the catalog, the contradiction error carrying that
+/// document, so `main` prints it once with `error` and `exit_code` beside its
+/// keys (ADR-0012 items 212 and 220, finding U2).
+fn identify_json_outcome(
+    conn: &Connection,
+    id: &write::Identified,
+    chip_serial: Option<&str>,
+) -> Result<serde_json::Value> {
+    let doc = identify_json(conn, id, chip_serial)?;
+    match id.contradiction {
+        None => Ok(doc),
+        Some(_) => Err(TapectlError::with_json(doc, identify_contradiction())),
+    }
+}
+
 fn identify_json(
     conn: &Connection,
     id: &write::Identified,
@@ -2996,8 +3022,14 @@ pub fn run(
             let (id, chip_serial) = identify_loaded_tape_read(conn, config, &device)?;
             if json_output {
                 // ADR-0012 item 220: one object, the note and any
-                // contradiction in it; the exit status below is unchanged.
-                crate::render::print_json(&identify_json(conn, &id, chip_serial.as_deref())?);
+                // contradiction in it; the exit status is unchanged. A
+                // contradiction is an error carrying that object, so `main`
+                // prints ONE document (item 212, finding U2).
+                crate::render::print_json(&identify_json_outcome(
+                    conn,
+                    &id,
+                    chip_serial.as_deref(),
+                )?);
             } else {
                 // The tape's own account FIRST, always — see `Identified`. A
                 // contradiction is reported after it and through the exit
@@ -3015,14 +3047,8 @@ pub fn run(
                 }
             }
             if let Some(why) = id.contradiction {
-                if !json_output {
-                    eprintln!("\nwarning: this tape contradicts the catalog.\n{why}");
-                }
-                return Err(TapectlError::Other(
-                    "the loaded tape and the catalog disagree (above); the tape's own \
-                     identity is printed unchanged"
-                        .to_string(),
-                ));
+                eprintln!("\nwarning: this tape contradicts the catalog.\n{why}");
+                return Err(identify_contradiction().into());
             }
         }
 
@@ -5814,6 +5840,44 @@ mod tests {
                 "uuid"
             ]
         );
+    }
+
+    /// U2 (ADR-0012 items 212 and 347): `volume identify --json` on a tape
+    /// that contradicts the catalog is ONE document. The contradiction error
+    /// carries the identify object, so `main` merges `error` and `exit_code`
+    /// into it rather than printing a second document; the exit code is the
+    /// contradiction's own. Positive control: no contradiction, no error.
+    #[test]
+    fn identify_json_with_a_contradiction_is_one_document() {
+        let conn = crate::db::open_memory().unwrap();
+        let id = write::Identified {
+            text: "[volume]\nlabel = \"L6-0001\"\n".into(),
+            contradiction: Some("File 0 names another volume".into()),
+            catalog_note: None,
+        };
+        let err = anyhow::Error::from(identify_json_outcome(&conn, &id, None).unwrap_err());
+        let payload = crate::error::json_payload(&err)
+            .expect("the contradiction carries the identify document: one document on stdout");
+        assert_eq!(payload["contradiction"], "File 0 names another volume");
+        assert_eq!(payload["file0"], id.text.as_str());
+        let doc = crate::error::json_error_document(
+            &format!("{err:#}"),
+            crate::error::EXIT_ERROR,
+            Some(payload),
+        );
+        assert_eq!(doc["contradiction"], "File 0 names another volume");
+        assert_eq!(doc["exit_code"], crate::error::EXIT_ERROR);
+        assert!(doc["error"]
+            .as_str()
+            .unwrap()
+            .contains("the loaded tape and the catalog disagree"));
+
+        let quiet = write::Identified {
+            contradiction: None,
+            ..id
+        };
+        let doc = identify_json_outcome(&conn, &quiet, None).unwrap();
+        assert!(doc["contradiction"].is_null(), "{doc}");
     }
 
     /// #420 (`volume-format-v3.md` §6 step 3): when the seal and the catalog
