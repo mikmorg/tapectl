@@ -608,8 +608,6 @@ pub fn run(
     Ok(())
 }
 
-/// `key escrow-kit --json`'s object: each file the kit holds, with what the
-/// command reports of it.
 /// Whether `key rotate`'s serial `seq` is already used for `tenant`: a key
 /// file of either half of its pair in `keys_dir`, or a catalog alias (T3).
 fn rotation_serial_taken(
@@ -631,6 +629,8 @@ fn rotation_serial_taken(
     Ok(false)
 }
 
+/// `key escrow-kit --json`'s object: each file the kit holds, with what the
+/// command reports of it.
 fn escrow_kit_json(report: &crate::crypto::escrow_kit::KitReport) -> serde_json::Value {
     serde_json::json!({
         "out_dir": report.out_dir,
