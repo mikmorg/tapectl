@@ -1902,8 +1902,10 @@ if [ -z "$SD" ] || ! svc_test -d "$SD" || ! svc_test -w "$SD"; then
 fi
 ask SD_NEW "staging directory (needs space for a full tape's slices)" "$SD_DEF"
 if [ "$SD_NEW" != "$SD" ]; then
-  as_svc sed -i "/^\[staging\]/,/^\[/{s|^directory *= *\".*\"|directory = \"$SD_NEW\"|}" "$CFG"
-  as_svc grep -q "^directory = \"$SD_NEW\"" "$CFG" || die "could not rewrite staging.directory in $CFG — edit it by hand"
+  # `config set`, as for the keys below: it validates, keeps comments and
+  # replaces the file atomically, and a path may hold any character (U11).
+  run tc config set staging.directory "$SD_NEW" \
+    || die "could not set staging.directory = $SD_NEW in $CFG — edit it by hand"
 fi
 staging_ready "$SD_NEW"
 run as_svc df -h "$SD_NEW"
@@ -1929,8 +1931,7 @@ if [ -n "$TAR_BIN" ]; then
   # (sudo's secure_path, a systemd unit) happens to have.
   CUR_TAR="$(as_svc sed -n '/^\[tar\]/,/^\[/{s/^binary *= *"\(.*\)"/\1/p}' "$CFG" | head -1)"
   if [ "$CUR_TAR" != "$TAR_BIN" ]; then
-    as_svc sed -i "/^\[tar\]/,/^\[/{s|^binary *= *\".*\"|binary = \"$TAR_BIN\"|}" "$CFG"
-    as_svc grep -q "^binary = \"$TAR_BIN\"" "$CFG" || die "could not set [tar] binary in $CFG — edit it by hand"
+    run tc config set tar.binary "$TAR_BIN" || die "could not set [tar] binary in $CFG — edit it by hand"
   fi
   run tc config check || true
   ok "tar: $TAR_BIN"
@@ -1955,11 +1956,12 @@ EOF
     for m in "$SVC_USER" "$USER"; do
       svc_in_group "$m" "$OPS_GROUP" || { confirm "sudo usermod -aG $OPS_GROUP $m ?" && run sudo usermod -aG "$OPS_GROUP" "$m"; }
     done
-    if as_svc grep -qE '^\[ops\]' "$CFG"; then ok "[ops] is already in config.toml"
-    else
-      printf '\n[ops]\ngroup = "%s"\n' "$OPS_GROUP" | as_svc tee -a "$CFG" >/dev/null
-      tc config show >/dev/null 2>&1 || die "config.toml does not load after adding [ops] — read: tapectl config check"
-    fi
+    # `config set`, never a hand edit (U11): an [ops] table that names
+    # another group is set to the profile's, which both accounts were just
+    # put in, rather than reported as already there.
+    run tc config set ops.group "$OPS_GROUP" \
+      || die "could not set [ops] group = $OPS_GROUP in $CFG — read: tapectl config check"
+    ok "[ops] group = $OPS_GROUP"
     # Any tapectl command run as the service user applies the modes; this one
     # also reports them.
     run tc config check || true
@@ -2283,14 +2285,12 @@ EOF
       # watch_roots and registers what it finds.
       if [ -f "$UP/.tapectl-unit.toml" ]; then
         note "$UP already carries a .tapectl-unit.toml — adopting it instead of re-creating"
-        WR="$(as_svc sed -n 's/^watch_roots *= *//p' "$CFG" | head -1)"
-        if [ -z "$WR" ] || [ "$WR" = "[]" ]; then
-          as_svc sed -i "s|^watch_roots *= *\[\]|watch_roots = [\"$UP\"]|" "$CFG" \
+        # `config add`, never a hand edit (U11): it adds the key when the
+        # config has no watch_roots line, and fails loudly. It does not
+        # deduplicate, so a root already listed is not added again.
+        if ! tc config get discovery.watch_roots 2>/dev/null | grep -F "\"$UP\"" >/dev/null; then
+          run tc config add discovery.watch_roots "$UP" \
             || note "could not add $UP to watch_roots — add it by hand and run: tapectl unit discover"
-        elif ! printf '%s' "$WR" | grep -F "\"$UP\"" >/dev/null; then
-          # a second adopted unit: append inside the existing list
-          as_svc sed -i "s|^\(watch_roots *= *\[.*\)\]|\1, \"$UP\"]|" "$CFG" \
-            || note "could not append $UP to watch_roots — add it by hand and run: tapectl unit discover"
         fi
         run tc unit discover || note "(unit discover found nothing — check watch_roots in $CFG)"
       else

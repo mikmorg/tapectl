@@ -1187,6 +1187,66 @@ fn step_7_never_makes_a_staging_directory_under_a_missing_parent() {
     );
 }
 
+/// U11 (ADR-0012 item 347, Q14): step 7 writes `staging.directory` and `[tar]
+/// binary` through `config set`, as it writes its neighbours, not with a
+/// `sed` whose `|` delimiter and `&` broke on a path holding either. Here both
+/// paths hold both; each lands in config.toml as given.
+#[test]
+fn step_7_writes_staging_and_tar_through_config_set() {
+    let rig = Rig::new();
+    let home = initialised_home(&rig);
+    let odd = rig.p("a&b|c");
+    let staging = odd.join("tapectl-staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let real_tar = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v tar"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let tar = odd.join("tar");
+    std::os::unix::fs::symlink(real_tar.trim(), &tar).unwrap();
+    let profile = rig.profile(
+        "p.profile",
+        &format!(
+            "STAGING_DIR='{}'\nTAR_BIN='{}'\n",
+            staging.display(),
+            tar.display()
+        ),
+    );
+    let path = sudo_stub_path(&rig);
+    let o = rig
+        .command(&[
+            "--profile",
+            profile.to_str().unwrap(),
+            "--auto",
+            "--from",
+            "7",
+            "--to",
+            "7",
+            "--tapectl",
+            env!("CARGO_BIN_EXE_tapectl"),
+            "--home",
+            home.to_str().unwrap(),
+        ])
+        .env("PATH", &path)
+        .output()
+        .expect("spawn first-run.sh");
+    let out = ok(&o);
+    assert!(
+        out.contains(&format!("staging at {}", staging.display())),
+        "{out}"
+    );
+    let get = |key: &str| -> serde_json::Value {
+        let doc = tapectl_at(&rig, &home, &["--json", "config", "get", key]);
+        serde_json::from_str::<serde_json::Value>(&doc).unwrap()["value"].clone()
+    };
+    assert_eq!(get("staging.directory"), staging.display().to_string());
+    assert_eq!(get("tar.binary"), tar.display().to_string());
+}
+
 /// ADR-0012 item 214 (W4-B): step 8 reads the drive's `post_warning_bytes`
 /// with `config get` (`{key, value, source}`), and `config show --json` only
 /// to find the drive's name. A wrapper `tapectl` records every call.
