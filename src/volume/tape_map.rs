@@ -133,8 +133,12 @@ pub(crate) fn seal_plan(entries: &[format::ParsedIndexEntry]) -> Option<u32> {
 #[derive(Debug)]
 pub(crate) enum FrontIndexRead {
     Read(FrontIndex),
-    /// It read and does not parse: the parse error.
-    Unparsed(crate::error::TapectlError),
+    /// It read and does not parse: the parse error, and the bytes as read
+    /// (block padding included).
+    Unparsed {
+        error: crate::error::TapectlError,
+        bytes: Vec<u8>,
+    },
     /// It did not read (an oversized file among the failures, named as no
     /// tapectl front index): the read's error.
     Unreadable(crate::error::TapectlError),
@@ -145,7 +149,7 @@ impl FrontIndexRead {
     pub(crate) fn into_result(self) -> Result<FrontIndex> {
         match self {
             Self::Read(fi) => Ok(fi),
-            Self::Unparsed(e) | Self::Unreadable(e) => Err(e),
+            Self::Unparsed { error, .. } | Self::Unreadable(error) => Err(error),
         }
     }
 
@@ -160,13 +164,14 @@ pub(crate) fn read_front_index(store: &mut dyn Store, position: u32) -> FrontInd
         Ok(bytes) => bytes,
         Err(e) => return FrontIndexRead::Unreadable(e),
     };
-    match format::parse_front_index_document(&String::from_utf8_lossy(&bytes)) {
+    let parsed = format::parse_front_index_document(&String::from_utf8_lossy(&bytes));
+    match parsed {
         Ok(doc) => FrontIndexRead::Read(FrontIndex {
             position,
             bytes,
             doc,
         }),
-        Err(e) => FrontIndexRead::Unparsed(e),
+        Err(error) => FrontIndexRead::Unparsed { error, bytes },
     }
 }
 
@@ -701,7 +706,7 @@ mod tests {
         t.store.files[3] = b"no front index here".to_vec();
         assert!(matches!(
             read_front_index(&mut t.store, FRONT_INDEX_POSITION),
-            FrontIndexRead::Unparsed(_)
+            FrontIndexRead::Unparsed { .. }
         ));
         let (position, seal) = find_seal(&mut t.store, t.planned_seal).parsed().unwrap();
         assert_eq!(position, t.planned_seal);
@@ -832,7 +837,7 @@ mod tests {
         assert_ne!(edited, text, "premise: the edit changed File 3");
         t.store.files[FRONT_INDEX_POSITION as usize] = edited.into_bytes();
         let e = match read_front_index(&mut t.store, FRONT_INDEX_POSITION) {
-            FrontIndexRead::Unparsed(e) => e.to_string(),
+            FrontIndexRead::Unparsed { error: e, .. } => e.to_string(),
             other => panic!("a second seal_marker entry was taken: {other:?}"),
         };
         assert!(e.contains("second seal_marker entry"), "{e}");
