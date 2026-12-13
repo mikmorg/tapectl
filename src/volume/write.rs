@@ -1638,15 +1638,33 @@ fn span_plan_notices(label: &str, plan: &SpanPlan, units: &[BuildUnit]) -> Vec<S
             slice_run(cut.first, cut.last),
         ));
     }
-    if let Some(waiting) = waiting_notice(label, &plan.deferred) {
+    if let Some(waiting) = waiting_preview(label, &plan.deferred) {
         notices.push(waiting);
     }
     notices
 }
 
-/// The units a tape's plan left for a later tape, named (ADR-0012 items 288
-/// and 289): not on this tape, still staged, and written by the next `volume
-/// write` onto another cartridge. `None` when none waits.
+/// The units a tape's plan leaves for a later tape, named before the tape
+/// moves, as what the write will do (W15, ADR-0012 item 347): the closing
+/// [`waiting_notice`] says the same once the write is done, in other words.
+/// `None` when none waits.
+fn waiting_preview(label: &str, deferred: &[BuildUnit]) -> Option<String> {
+    (!deferred.is_empty()).then(|| {
+        let one = deferred.len() == 1;
+        format!(
+            "volume \"{label}\": {} will wait for the next tape: the plan ends before {}, so \
+             this write leaves {} staged (ADR-0012 items 288 and 289)",
+            unit_names(deferred),
+            if one { "it" } else { "them" },
+            if one { "it" } else { "them" },
+        )
+    })
+}
+
+/// The units a tape's plan left for a later tape, named once the write is
+/// done (ADR-0012 items 288 and 289): not on this tape, still staged, and
+/// written by the next `volume write` onto another cartridge. `None` when
+/// none waits.
 fn waiting_notice(label: &str, deferred: &[BuildUnit]) -> Option<String> {
     (!deferred.is_empty()).then(|| {
         let one = deferred.len() == 1;
@@ -29962,10 +29980,39 @@ mod tests {
                     vec![unit("a", &[1]), unit("b", &[1, 2, 3]), unit("c", &[1])]
                 }
 
+                /// W15 (review round 1, ADR-0012 item 347 Q14): the units that
+                /// wait are named before the tape moves, as what the plan will
+                /// do, and once the write is done, as what it did; the two
+                /// lines are not the same sentence printed twice.
+                #[test]
+                fn the_waiting_units_preview_is_not_the_closing_notice_again() {
+                    let units = plan_units();
+                    let plan = SpanPlan {
+                        placement: Placement {
+                            order: vec![0, 1],
+                            placed: vec![Placed::Committed, Placed::Committed],
+                            tail_room: None,
+                        },
+                        deferred: vec![units[2].clone()],
+                        stops_short: Vec::new(),
+                    };
+                    let notices = span_plan_notices("SN-0", &plan, &units[..2]);
+                    let closing = waiting_notice("SN-0", &plan.deferred).unwrap();
+                    assert_eq!(notices.len(), 1, "{notices:?}");
+                    assert_ne!(notices[0], closing, "printed twice, word for word");
+                    assert!(
+                        notices[0].starts_with(
+                            "volume \"SN-0\": \"c\" v1 will wait for the next tape: the plan \
+                             ends before it"
+                        ),
+                        "{notices:?}"
+                    );
+                }
+
                 /// The notices a tape's plan prints before the tape moves name
                 /// the unit planned past the fill ceiling, to its end, and the
-                /// units that wait for the next tape; and the write names
-                /// those again when it is done.
+                /// units that wait for the next tape; the write names those
+                /// again, in its closing words, when it is done (W15).
                 #[test]
                 fn a_plans_notices_name_the_tail_and_the_units_that_wait() {
                     let units = plan_units();
@@ -29987,13 +30034,20 @@ mod tests {
                         ),
                         "{notices:?}"
                     );
-                    assert_eq!(notices[1], waiting_notice("SN-0", &plan.deferred).unwrap());
+                    assert_eq!(notices[1], waiting_preview("SN-0", &plan.deferred).unwrap());
                     assert!(
                         notices[1].starts_with(
-                            "volume \"SN-0\": \"c\" v1 planned and not written: the plan ends \
-                             before it"
+                            "volume \"SN-0\": \"c\" v1 will wait for the next tape: the plan \
+                             ends before it"
                         ),
                         "{notices:?}"
+                    );
+                    assert!(
+                        waiting_notice("SN-0", &plan.deferred).unwrap().starts_with(
+                            "volume \"SN-0\": \"c\" v1 planned and not written: the plan \
+                                 ends before it"
+                        ),
+                        "the closing notice keeps its words"
                     );
 
                     // A drive with no post_warning_bytes plans the tail only up
