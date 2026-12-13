@@ -562,6 +562,12 @@ fn read_plan(
         tape_map::FrontIndexRead::Unparsed(e) => {
             damage.push(format!("the front index (file 3) does not parse: {e}"))
         }
+        // Item 347 R3: as RESTORE.sh's rung 1, an inconsistent File 3 is no
+        // plan; it still read, so it is dumped by the seal's copy.
+        tape_map::FrontIndexRead::Inconsistent {
+            position,
+            violations,
+        } => damage.push(tape_map::not_consistent(position, &violations)),
         tape_map::FrontIndexRead::Unreadable(e) => {
             damage.push(format!(
                 "the front index (file 3) did not read, and is not dumped: {e}"
@@ -762,30 +768,38 @@ pub(crate) mod tests {
     /// assertions.
     pub(crate) fn build_synthetic_tape(label: &str, data_bytes: &[u8]) -> MemStore {
         let data_hash = sha256_hex(data_bytes);
-        // The id_thunk/guide/restore_sh entries deliberately carry no
-        // size/hash in this fixture — they're not what these tests are
-        // exercising, and the front index's real self-consistency rule
-        // (format §3) only requires size+hash for content files anyway, not
-        // for these three. Only the data slice's hash matters here.
+        let params = IdThunkV2Params {
+            label,
+            uuid: "11111111-2222-3333-4444-555555555555",
+            media_type: "LTO-6",
+            tapectl_version: "0.2.0",
+            nominal_capacity: 1_000_000,
+            mam_capacity: 900_000,
+            total_files: 6,
+            mam_manufacturer: "IBM",
+            mam_serial: "SERIAL1",
+            mam_length: 1,
+            mam_loads: 1,
+            created_at: "2026-07-22T20:09:00Z",
+            cartridge_identity_source: None,
+        };
+        let id_thunk_text = generate_id_thunk_v2(&params);
+        let guide = b"guide";
+        let restore_sh = b"restore-sh";
+        // Every entry but the front index's own and the seal's carries its
+        // size and hash, as the self-consistency rules ask of a front index
+        // (`format::validate_consistency`); a reader takes no other as its
+        // plan (item 347 R3).
+        let content = |position: i32, type_label: &'static str, bytes: &[u8]| FrontIndexFile {
+            position,
+            type_label,
+            size_bytes: Some(bytes.len() as u64),
+            sha256_encrypted: Some(sha256_hex(bytes)),
+        };
         let files = vec![
-            FrontIndexFile {
-                position: 0,
-                type_label: "id_thunk",
-                size_bytes: None,
-                sha256_encrypted: None,
-            },
-            FrontIndexFile {
-                position: 1,
-                type_label: "system_guide",
-                size_bytes: None,
-                sha256_encrypted: None,
-            },
-            FrontIndexFile {
-                position: 2,
-                type_label: "restore_sh",
-                size_bytes: None,
-                sha256_encrypted: None,
-            },
+            content(0, "id_thunk", id_thunk_text.as_bytes()),
+            content(1, "system_guide", guide),
+            content(2, "restore_sh", restore_sh),
             FrontIndexFile {
                 position: 3,
                 type_label: "front_index",
@@ -807,23 +821,6 @@ pub(crate) mod tests {
         ];
 
         let front_index_text = generate_front_index(label, &files);
-
-        let params = IdThunkV2Params {
-            label,
-            uuid: "11111111-2222-3333-4444-555555555555",
-            media_type: "LTO-6",
-            tapectl_version: "0.2.0",
-            nominal_capacity: 1_000_000,
-            mam_capacity: 900_000,
-            total_files: 6,
-            mam_manufacturer: "IBM",
-            mam_serial: "SERIAL1",
-            mam_length: 1,
-            mam_loads: 1,
-            created_at: "2026-07-22T20:09:00Z",
-            cartridge_identity_source: None,
-        };
-        let id_thunk_text = generate_id_thunk_v2(&params);
         let seal_text = generate_seal_marker(label, files.len() as i32, "unused", &files);
 
         let block_size = 512;
@@ -837,12 +834,10 @@ pub(crate) mod tests {
             )
             .unwrap();
         // Position 1: guide (dummy)
-        let guide = b"guide";
         store
             .execute(&mut &guide[..], guide.len() as u64, false)
             .unwrap();
         // Position 2: restore.sh (dummy)
-        let restore_sh = b"restore-sh";
         store
             .execute(&mut &restore_sh[..], restore_sh.len() as u64, false)
             .unwrap();
@@ -1386,7 +1381,19 @@ pub(crate) mod tests {
             let report = restore_raw(&mut store, tmp.path(), Some("RAWDMG"))
                 .unwrap_or_else(|e| panic!("a damaged File 0 stopped the dump: {e}"));
             assert_eq!(report.files_dumped, 6, "{:?}", report.files);
-            assert!(report.all_verified(), "{:?}", report.files);
+            // File 3 carries File 0's hash: the damaged File 0 is the one
+            // mismatch, every other file verifies.
+            assert_eq!(
+                report
+                    .files
+                    .iter()
+                    .filter(|f| f.verified == Some(false))
+                    .map(|f| f.position)
+                    .collect::<Vec<_>>(),
+                [0],
+                "{:?}",
+                report.files
+            );
             assert_eq!(
                 fs::read(tmp.path().join("0004_data_slice.bin")).unwrap(),
                 data
@@ -1502,6 +1509,46 @@ pub(crate) mod tests {
             assert!(err.contains("--only restore_sh"), "{err}");
             assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
         }
+    }
+
+    /// Item 347 R3: a front index that parses but is not consistent (an
+    /// entry gone, so its positions have a gap) is no plan, as RESTORE.sh's
+    /// rung 1 holds it: the dump goes by the seal marker's own copy, says
+    /// why, and reads the file File 3 left out.
+    #[test]
+    fn an_inconsistent_front_index_dumps_by_the_seals_copy_and_says_so() {
+        use crate::volume::restore::short_tape::{self, LABEL};
+        let mut t = short_tape::full_tape();
+        let planned = t.planned_seal as usize;
+        let first_slice = tape_map::read_front_index(&mut t.store, FRONT_INDEX_POSITION)
+            .into_result()
+            .unwrap()
+            .doc
+            .files
+            .iter()
+            .find(|e| e.type_label == "data_slice")
+            .unwrap()
+            .position;
+        t.store.files[FRONT_INDEX_POSITION as usize] =
+            tape_map::tests::front_index_without_entry(&mut t, first_slice);
+        let tmp = TempDir::new().unwrap();
+        let report = restore_raw(&mut t.store, tmp.path(), Some(LABEL))
+            .unwrap_or_else(|e| panic!("an inconsistent front index stopped the dump: {e}"));
+        assert_eq!(report.files_dumped, planned + 1, "{:?}", report.files);
+        assert!(
+            report.files.iter().any(|f| f.position == first_slice),
+            "the file File 3 left out is dumped: {:?}",
+            report.files
+        );
+        let text = ending_lines(&report).join("\n");
+        assert!(
+            text.contains("DAMAGED: the front index (file 3) is not consistent"),
+            "{text}"
+        );
+        assert!(
+            text.contains("the seal marker's own copy of the front index"),
+            "{text}"
+        );
     }
 
     /// #644 (ADR-0012 item 344): `restore raw-volume` judges a tape's seal as

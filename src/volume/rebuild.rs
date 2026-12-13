@@ -972,7 +972,22 @@ fn rebuild_contacted(
         None => false,
     };
 
-    let fi = tape_map::read_front_index(store, pointers.front_index as u32).into_result()?;
+    let fi = match tape_map::read_front_index(store, pointers.front_index as u32) {
+        // Item 347 R3: refused by name, as an unreadable File 3 is.
+        tape_map::FrontIndexRead::Inconsistent {
+            position,
+            violations,
+        } => {
+            return Err(TapectlError::Other(format!(
+                "{}. catalog rebuild reads the tape's envelopes by its front index and does not \
+                 read an inconsistent one. `tapectl restore raw-volume` \
+                 dumps the tape by the seal marker's own copy of the front index, and \
+                 RESTORE.sh (tape file 2) restores by it",
+                tape_map::not_consistent(position, &violations)
+            )))
+        }
+        read => read.into_result()?,
+    };
     let entries = &fi.doc.files;
 
     let EnvelopeWalk { opened, unreadable } =
@@ -4822,6 +4837,55 @@ mod tests {
             assert_eq!(positions.len(), 6);
             assert_eq!(volume_ending(&fresh), ("sealed".to_string(), None, 6));
             assert_eq!(rows_and_positions(&t.conn), (writes, positions));
+        }
+
+        /// Item 347 R3: a front index that parses and is not consistent (an
+        /// entry gone, a gap in its positions) is refused by name before
+        /// anything is recorded, naming the readers that go by the seal's
+        /// copy, as an unreadable one is refused.
+        #[test]
+        fn a_rebuild_refuses_an_inconsistent_front_index_by_name() {
+            let mut t = short_tape::full_tape();
+            let first_slice = crate::volume::tape_map::read_front_index(&mut t.store, 3)
+                .into_result()
+                .unwrap()
+                .doc
+                .files
+                .iter()
+                .find(|e| e.type_label == "data_slice")
+                .unwrap()
+                .position;
+            t.store.files[3] =
+                crate::volume::tape_map::tests::front_index_without_entry(&mut t, first_slice);
+            let fresh = crate::db::open_memory().unwrap();
+            let scratch = tempfile::tempdir().unwrap();
+            let err = rebuild_from_store(
+                &fresh,
+                &mut t.store,
+                std::slice::from_ref(&t.operator),
+                Some(LABEL),
+                "recovered",
+                Some("lto0"),
+                scratch.path(),
+                "memstore",
+                ContactSite::new(
+                    cfg(),
+                    Operation::CatalogRebuild,
+                    "memstore",
+                    Medium::NoBackend,
+                ),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("the front index (file 3) is not consistent"),
+                "{err}"
+            );
+            assert!(err.contains("restore raw-volume"), "{err}");
+            let volumes: i64 = fresh
+                .query_row("SELECT COUNT(*) FROM volumes", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(volumes, 0, "nothing recorded");
         }
 
         /// R3 for attestation: the escrow key is asked of each unit's first
