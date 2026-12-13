@@ -5777,6 +5777,12 @@ fn seal_recorded_refusal(conn: &Connection, label: &str, volume_id: i64) -> Resu
     Ok(msg)
 }
 
+/// The tail of each fresh-write contact refusal that `--force` overrides (a
+/// File 0 naming another volume, an EMPTY one, an unreadable one not
+/// provably blank). One literal, so `collection run --init`, which has no
+/// `--force`, can name its own way on in its place (finding U4).
+pub(crate) const RERUN_WITH_FORCE: &str = "re-run with --force.";
+
 /// How a cartridge is erased for reuse BY HAND — the one wording every message
 /// that names the step uses (issue #417), with [`NEVER_DEGAUSS`] beside it,
 /// and always after `tapectl cartridge erase`, which is the better way: it
@@ -6019,7 +6025,7 @@ fn decide_fresh_write_contact_on(
                      a drive that needs cleaning) and for a tape written in another block size, \
                      so tapectl will not take it as consent to write (ADR-0003). Check the drive \
                      and the cartridge and try again. If you know what this cartridge holds and \
-                     are deliberately overwriting it, re-run with --force."
+                     are deliberately overwriting it, {RERUN_WITH_FORCE}"
                 )))
             }
         }
@@ -6079,8 +6085,8 @@ fn decide_fresh_write_contact_on(
                     "refusing to write volume \"{label}\" (uuid {volume_uuid}): the loaded \
                      cartridge's File 0 already identifies a DIFFERENT volume ({found_desc}) — \
                      this looks like the wrong physical cartridge. Verify the correct tape is \
-                     loaded, or if you are deliberately overwriting this cartridge, re-run with \
-                     --force."
+                     loaded, or if you are deliberately overwriting this cartridge, \
+                     {RERUN_WITH_FORCE}"
                 )))
             }
         }
@@ -6109,8 +6115,8 @@ fn decide_fresh_write_contact_on(
                      no bytes before it, not a tapectl ID thunk. That identifies no volume, but \
                      it is not a blank tape either: something wrote that filemark, and tapectl \
                      only writes to a cartridge it can prove is blank or its own. If you know \
-                     what this cartridge holds and are deliberately overwriting it, re-run with \
-                     --force."
+                     what this cartridge holds and are deliberately overwriting it, \
+                     {RERUN_WITH_FORCE}"
                 )))
             }
         }

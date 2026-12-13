@@ -1608,6 +1608,25 @@ pub(crate) struct RunRequest<'a> {
     pub policy_aware: bool,
 }
 
+/// `--init`'s refusal, under `collection run`: a contact refusal `--force`
+/// overrides ends "re-run with --force", but `collection run` has no
+/// `--force` (finding U4, ADR-0012 item 347). That tail becomes the way on
+/// that parses: `volume init LABEL --force` on its own, then the run again
+/// without `--init`. Every other error passes unchanged.
+fn init_refusal_under_run(err: TapectlError, collection: &str, label: &str) -> TapectlError {
+    match err {
+        TapectlError::Other(msg) if msg.ends_with(crate::volume::write::RERUN_WITH_FORCE) => {
+            let head = &msg[..msg.len() - crate::volume::write::RERUN_WITH_FORCE.len()];
+            TapectlError::Other(format!(
+                "{head}initialize it on its own, `tapectl volume init {label} --force`, and then \
+                 run `tapectl collection run {collection} --label {label}` with this run's other \
+                 flags and without --init: `collection run` has no --force."
+            ))
+        }
+        other => other,
+    }
+}
+
 /// `collection run`: the collection, then `--move-to`'s destination, checked
 /// before anything is read or staged; with `--init` the batch planned against
 /// the drive's generation to see that it exists, then the destination
@@ -1727,7 +1746,9 @@ fn cmd_run(
         );
         return Ok(refused_exit_code(!packed.refused.is_empty()));
     }
-    let init = drive.init(req.label)?;
+    let init = drive
+        .init(req.label)
+        .map_err(|e| init_refusal_under_run(e, &lib.name, req.label))?;
     // stderr, so `--json` keeps stdout to the one document, as `volume
     // write --init` says it.
     eprintln!(
@@ -3230,6 +3251,40 @@ mod run_tests {
         );
         assert!(err.contains("without --init"), "{err}");
         untouched(&drive);
+    }
+
+    /// U4 (ADR-0012 item 347, Q14): `--init` on a cartridge whose File 0 is
+    /// EMPTY is refused as `volume init` refuses it, but `collection run`
+    /// has no `--force`, so the refusal names the way on that parses:
+    /// `volume init LABEL --force`, then the run without `--init`.
+    #[test]
+    fn an_init_refused_for_want_of_force_names_volume_init_force() {
+        use clap::Parser;
+        let h = home(2);
+        let drive = MemDrive::new(&h);
+        {
+            let mut medium = drive.medium.borrow_mut();
+            medium.files = vec![Vec::new()];
+            medium.syncs = vec![false];
+        }
+        let err = run(&h, &drive, &request("RUN1", true, None), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("File 0 is EMPTY"), "{err}");
+        assert!(!err.contains("re-run with --force"), "{err}");
+        for line in [
+            "tapectl volume init RUN1 --force",
+            "tapectl collection run keep --label RUN1",
+        ] {
+            assert!(err.contains(&format!("`{line}`")), "{line}: {err}");
+            crate::cli::Cli::try_parse_from(line.split(' '))
+                .unwrap_or_else(|e| panic!("{line:?} does not parse: {e}"));
+        }
+        assert_eq!(
+            count(&h.conn, "SELECT COUNT(*) FROM stage_sets"),
+            0,
+            "nothing staged"
+        );
     }
 
     /// A run whose write stops after its init leaves the volume initialized
