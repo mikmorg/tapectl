@@ -2301,7 +2301,7 @@ The full list of reports is in the [command reference](cli/report.md).
 ### Scripting against tapectl
 
 The global `--json` flag makes a command print machine-readable output on
-stdout; log lines always go to stderr. Only the commands in the first eight
+stdout; log lines always go to stderr. Only the commands in the first nine
 rows put a finding in their exit status:
 
 | command | 0 | 1 | 2 | 3 |
@@ -2314,6 +2314,7 @@ rows put a finding in their exit status:
 | `host check` | quiet | something tripped | an error | — |
 | the write family: `volume write`, `volume resume`, `collection run`, `quick-archive`, `volume compact-write`, `volume compact` | sealed and confirmed | (`collection run` only) sealed, and a unit was refused | an error with the medium untouched: nothing was written | the confirm was inconclusive; more codes below |
 | `config check` | the config loads | — | it does not, or an error | — |
+| `restore raw-volume` | every named file dumped and checked, from a whole tape | a damaged tape, every named file dumped and checked (`damage` under `--json`) | a file failed its checksum or did not read, or an error | — |
 | every other command | it ran, whatever it found | — | an error, including a usage error | — |
 
 The write family goes past 3 (ADR-0012, 2026-10-07; the full table is in
