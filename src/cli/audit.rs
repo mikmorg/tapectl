@@ -154,11 +154,14 @@ fn distinct_fixes<'a>(
 }
 
 /// `photos`, `3 units: a, b, c`, or the subjects as the findings name them
-/// when they are not all units (`volume:L6-0001, archive`).
+/// when they are not all units (`volume:L6-0001, archive`, `drive:<serial>`).
 fn subjects_phrase(subjects: &[&str]) -> String {
-    let all_units = subjects
-        .iter()
-        .all(|s| *s != "archive" && !s.starts_with("volume:") && !s.starts_with("cartridge:"));
+    let all_units = subjects.iter().all(|s| {
+        *s != "archive"
+            && !s.starts_with("volume:")
+            && !s.starts_with("cartridge:")
+            && !s.starts_with("drive:")
+    });
     if subjects.len() > 1 && all_units {
         format!(
             "{}: {}",
@@ -6818,6 +6821,22 @@ mod tests {
             found[0].message.contains("20 Cleaning required"),
             "{}",
             found[0].message
+        );
+    }
+
+    /// T5 (review round 1, ADR-0012 item 347 Q23): a drive finding's
+    /// subject, `drive:<serial>`, is not a unit, so two drives that share a
+    /// fix are not called "2 units" in the action plan. Positive control:
+    /// two units still are.
+    #[test]
+    fn t5_drives_sharing_a_fix_are_not_called_units() {
+        assert_eq!(
+            subjects_phrase(&["drive:HUJ808A5L4", "drive:unknown"]),
+            "drive:HUJ808A5L4, drive:unknown"
+        );
+        assert_eq!(
+            subjects_phrase(&["photos", "music"]),
+            "2 units: photos, music"
         );
     }
 
