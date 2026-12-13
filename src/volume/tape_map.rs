@@ -237,6 +237,23 @@ pub(crate) fn find_seal(store: &mut dyn Store, planned: u32) -> SealFind {
     SealFind { planned, location }
 }
 
+/// Find the seal for the planned position `planned` on a medium the caller
+/// has already proved blank at BOT ([`Store::blank_at_bot`]; issue #400: it
+/// holds no file anywhere): one bounded read at `planned` and nothing else,
+/// a failed read [`SealLocation::Absent`]. On any other medium a failed read
+/// is not absent (#460): there, [`find_seal`].
+pub(crate) fn find_seal_on_a_blank_medium(store: &mut dyn Store, planned: u32) -> SealFind {
+    let location = match store::read_small(store, planned) {
+        Ok(SmallRead::Bytes(bytes)) => SealLocation::File {
+            position: planned,
+            bytes,
+        },
+        Ok(SmallRead::Oversized) => SealLocation::Oversized { position: planned },
+        Err(_) => SealLocation::Absent,
+    };
+    SealFind { planned, location }
+}
+
 impl SealFind {
     /// The file rule 6 found, parsed: `None` when no file read there (or it
     /// was oversized); `Some((position, parse))` when one did.
@@ -848,6 +865,110 @@ mod tests {
         assert!(
             !accepts(&seal, k, t.planned_seal),
             "no short seal at another position"
+        );
+    }
+
+    /// A medium proved blank at BOT: one bounded read at the plan and no
+    /// question of where the medium ends or how many files it holds; the
+    /// bytes when a file read there, oversized as oversized, and a failed
+    /// read absent (#400).
+    #[test]
+    fn a_blank_medium_find_is_one_read_at_the_plan() {
+        use crate::store::journal::{Call, StoreJournal};
+        let bs = short_tape::BS as usize;
+        let mut empty = StoreJournal::new(MemStore::new(bs));
+        let found = find_seal_on_a_blank_medium(&mut empty, 9);
+        assert_eq!(found.location, SealLocation::Absent);
+        assert_eq!(found.planned, 9);
+        assert_eq!(empty.calls, [Call::ReadFileHead(9)]);
+
+        let mut one = MemStore::new(bs);
+        one.files = vec![Vec::new(), b"bytes".to_vec()];
+        one.syncs = vec![false, false];
+        let mut one = StoreJournal::new(one);
+        let found = find_seal_on_a_blank_medium(&mut one, 1);
+        assert_eq!(
+            found.location,
+            SealLocation::File {
+                position: 1,
+                bytes: b"bytes".to_vec()
+            }
+        );
+        assert_eq!(one.calls, [Call::ReadFileHead(1)]);
+
+        let mut big = MemStore::new(bs);
+        big.files = vec![vec![b'x'; store::SMALL_FILE_CAP as usize + bs]];
+        big.syncs = vec![false];
+        let mut big = StoreJournal::new(big);
+        let found = find_seal_on_a_blank_medium(&mut big, 0);
+        assert_eq!(found.location, SealLocation::Oversized { position: 0 });
+        assert_eq!(found.accepted(), None);
+        assert_eq!(big.calls, [Call::ReadFileHead(0)]);
+    }
+
+    /// A filemark-only file at the plan, on a medium that goes on past it,
+    /// is a file rule 6 found, and no seal it accepts.
+    #[test]
+    fn a_filemark_only_file_at_the_plan_is_found_and_not_accepted() {
+        let mut t = short_tape::full_tape();
+        let m = t.planned_seal;
+        t.store.files[m as usize] = Vec::new();
+        t.store.files.push(b"after".to_vec());
+        t.store.syncs.push(false);
+        let found = find_seal(&mut t.store, m);
+        assert_eq!(
+            found.location,
+            SealLocation::File {
+                position: m,
+                bytes: Vec::new()
+            }
+        );
+        assert!(found.parsed().unwrap().1.is_err(), "no seal parses");
+        assert_eq!(found.accepted(), None);
+    }
+
+    /// An oversized file at the plan is no seal (#400): found, never parsed,
+    /// not accepted.
+    #[test]
+    fn an_oversized_file_at_the_plan_is_not_accepted() {
+        let mut t = short_tape::full_tape();
+        let m = t.planned_seal;
+        t.store.files[m as usize] =
+            vec![b'x'; store::SMALL_FILE_CAP as usize + short_tape::BS as usize];
+        let found = find_seal(&mut t.store, m);
+        assert_eq!(found.location, SealLocation::Oversized { position: m });
+        assert!(found.parsed().is_none());
+        assert_eq!(found.accepted(), None);
+        let fi = front_index(&mut t);
+        let located = found.judge(fi.true_bytes(), fi.position);
+        assert!(!located.read_failed && !located.refuses_a_write);
+    }
+
+    /// A seal that does not read, on a medium not shown to end before it
+    /// (#460): not accepted, and its judgement is unsealed with
+    /// `read_failed`, not a seal known absent (ADR-0012 #277).
+    #[test]
+    fn an_unreadable_seal_is_not_accepted_and_judges_read_failed() {
+        use crate::tape::fake::FakeTape;
+        let mut t = short_tape::full_tape();
+        let m = t.planned_seal;
+        let fi = front_index(&mut t);
+        let fake = FakeTape::with_files(t.store.files.clone(), short_tape::BS as usize);
+        fake.state().unreadable.push(m);
+        let mut tape = crate::store::TapeStore::from_ops(fake.boxed(), 0).unwrap();
+        let found = find_seal(&mut tape, m);
+        assert!(
+            matches!(&found.location, SealLocation::Unreadable { position, .. } if *position == m),
+            "{:?}",
+            found.location
+        );
+        assert_eq!(found.accepted(), None);
+        let located = found.judge(fi.true_bytes(), fi.position);
+        assert!(located.read_failed, "{located:?}");
+        assert!(!located.refuses_a_write, "{located:?}");
+        assert!(
+            matches!(&located.verdict, format::SealVerdict::Unsealed(_)),
+            "{located:?}"
         );
     }
 }

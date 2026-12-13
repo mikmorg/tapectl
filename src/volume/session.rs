@@ -76,7 +76,7 @@ use crate::error::{Result, TapectlError};
 use crate::pipeline::{self, BufferPool, Verdict};
 use crate::store::{
     Checkpoint, Checkpoints, ConfirmPlan, EarlyWarning, Evidence, Protection, ReadOrder,
-    SealLocation, Store, Tier,
+    SealLocation, SmallRead, Store, Tier,
 };
 use crate::tape::lbp::LbpReadPolicy;
 
@@ -86,6 +86,7 @@ use super::layout;
 use super::layout_model::{
     ContentSource, KeyAvailability, Layout, LayoutEntry, LayoutError, SliceCheck, ZoneKind,
 };
+use super::tape_map;
 
 // ── the ending (#420, 1.6.0) ──
 
@@ -1114,28 +1115,11 @@ pub(crate) struct ContactFacts {
     identity: Option<format::IdThunkIdentity>,
     /// File 0's own `[layout] seal_marker` pointer, when it parsed.
     seal_pointer: Option<i64>,
-    /// Every PLANNED seal position probed, where rule 6 found the seal's
-    /// file for it (the planned position, or the last file on a medium that
-    /// ends before it, `store::locate_seal`), and what was read there. Each
-    /// planned position is located at most once per contact.
-    seal_reads: HashMap<u32, (u32, SealRead)>,
-}
-
-/// What reading one seal position found (issue #460).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SealRead {
-    /// A file was read there: its bytes, which may or may not parse as a
-    /// seal marker.
-    Bytes(Vec<u8>),
-    /// No seal marker can be there: the file is oversized (issue #400, not
-    /// one of ours), or the read failed and the medium itself shows it ends
-    /// before the position ([`Store::eod_at_or_before`]) -- or is blank at
-    /// BOT, which is the same fact for every position.
-    Absent,
-    /// The read failed and nothing shows the medium ends before the
-    /// position: there may be a seal marker the drive cannot read. NOT
-    /// absent -- the one distinction ADR-0003 needs from a failed read.
-    Unreadable(String),
+    /// Every PLANNED seal position probed, and what the tape map found for
+    /// it by rule 6 ([`tape_map::SealFind`]: the planned position, or the
+    /// last file on a medium that ends before it, and what was read there).
+    /// Each planned position is located at most once per contact.
+    seal_reads: HashMap<u32, tape_map::SealFind>,
 }
 
 /// [`ContactFacts::probe_seal`]'s answer.
@@ -1158,49 +1142,38 @@ impl ContactFacts {
     /// times, each a long locate).
     ///
     /// The seal is found by `volume-format-v3.md` §1.2 rule 6
-    /// ([`crate::store::locate_seal`], #420): at `planned`, or, when the
-    /// medium ends before it, as the last file on the medium. Before 1.6.0
-    /// END OF DATA at `planned` read as "no seal", so a cartridge sealed
-    /// short (its seal at K+1, before the planned M) looked unsealed and
-    /// `volume write --force` could overwrite it (ADR-0003). A seal before
-    /// `planned` counts only as rule 6 accepts it ([`Self::accepts`]).
+    /// ([`tape_map::find_seal`], #420): at `planned`, or, when the medium
+    /// ends before it, as the last file on the medium. Before 1.6.0 END OF
+    /// DATA at `planned` read as "no seal", so a cartridge sealed short (its
+    /// seal at K+1, before the planned M) looked unsealed and `volume write
+    /// --force` could overwrite it (ADR-0003). A seal before `planned`
+    /// counts only as rule 6 accepts it ([`tape_map::accepts`]).
     ///
     /// A failed read is [`SealProbe::Absent`] only on positive evidence
     /// (issue #460): the medium is blank at BOT (`medium_blank`, already
-    /// proved by the caller), or it holds no file at all. Any other failure
-    /// is [`SealProbe::Unreadable`]; before #460 every failure read as "no
+    /// proved by the caller: [`tape_map::find_seal_on_a_blank_medium`]), or
+    /// it holds no file at all. Any other failure is
+    /// [`SealProbe::Unreadable`]; before #460 every failure read as "no
     /// seal", which is right for a blank tape (its positions do not read)
     /// and wrong for a sealed one whose seal does not.
     fn probe_seal(&mut self, store: &mut dyn Store, planned: u32, medium_blank: bool) -> SealProbe {
-        self.seal_reads.entry(planned).or_insert_with(|| {
+        let find = self.seal_reads.entry(planned).or_insert_with(|| {
             if medium_blank {
-                // Issue #400: a medium blank at BOT holds no file anywhere.
-                // One bounded read, as before #420; a failure is absent.
-                match crate::store::read_small(store, planned) {
-                    Ok(crate::store::SmallRead::Bytes(bytes)) => (planned, SealRead::Bytes(bytes)),
-                    Ok(crate::store::SmallRead::Oversized) | Err(_) => (planned, SealRead::Absent),
-                }
+                tape_map::find_seal_on_a_blank_medium(store, planned)
             } else {
-                match crate::store::locate_seal(store, planned) {
-                    SealLocation::File { position, bytes } => (position, SealRead::Bytes(bytes)),
-                    // Bounded (issue #400): an oversized file is no seal.
-                    SealLocation::Oversized { position } => (position, SealRead::Absent),
-                    SealLocation::Absent => (planned, SealRead::Absent),
-                    SealLocation::Unreadable { position, error } => {
-                        (position, SealRead::Unreadable(error))
-                    }
-                }
+                tape_map::find_seal(store, planned)
             }
         });
-        match &self.seal_reads[&planned] {
-            (position, SealRead::Bytes(_)) => match self.accepted_seal(planned) {
+        match &find.location {
+            SealLocation::File { position, .. } => match find.accepted() {
                 Some(_) => SealProbe::Parses {
                     position: *position,
                 },
                 None => SealProbe::Absent,
             },
-            (_, SealRead::Absent) => SealProbe::Absent,
-            (position, SealRead::Unreadable(error)) => SealProbe::Unreadable {
+            // Bounded (issue #400): an oversized file is no seal.
+            SealLocation::Oversized { .. } | SealLocation::Absent => SealProbe::Absent,
+            SealLocation::Unreadable { position, error } => SealProbe::Unreadable {
                 position: *position,
                 error: error.clone(),
             },
@@ -1208,37 +1181,24 @@ impl ContactFacts {
     }
 
     /// The seal located for the planned position `planned`, when it parses
-    /// and rule 6 accepts it: where it is, and what it says.
+    /// and rule 6 accepts it ([`tape_map::accepts`]): where it is, and what
+    /// it says.
     fn accepted_seal(&self, planned: u32) -> Option<(u32, format::ParsedSeal)> {
-        let (position, SealRead::Bytes(bytes)) = self.seal_reads.get(&planned)? else {
-            return None;
-        };
-        let seal = format::parse_seal_marker(&String::from_utf8_lossy(bytes)).ok()?;
-        self.accepts(&seal, *position, planned)
-            .then_some((*position, seal))
-    }
-
-    /// `volume-format-v3.md` §1.2 rule 6, "Which seal a reader accepts", for
-    /// a seal found at `position` for the planned position `planned`:
-    /// - at the planned position, any seal that parses (the contact check
-    ///   refuses on it; confirm judges it);
-    /// - before it, a seal that keeps §5's rules (it parsed) and states
-    ///   `file_count = N` for the N files on the medium (`position = N-1`),
-    ///   on every Layout 3 tape: no `requires` entry is asked for (D1);
-    /// - before it, too, a seal this tapectl must not interpret (a feature it
-    ///   does not know, §1.2 rule 1): it may be a newer tapectl's sealed
-    ///   tape, and a write fails closed on it (ADR-0003).
-    fn accepts(&self, seal: &format::ParsedSeal, position: u32, planned: u32) -> bool {
-        position >= planned || seal.refusal().is_some() || seal.is_short_seal_at(position)
+        self.seal_reads.get(&planned)?.accepted()
     }
 
     /// The bytes this contact read at tape position `position`, if it read
     /// them there.
     pub(crate) fn seal_bytes(&self, position: u32) -> Option<Vec<u8>> {
-        self.seal_reads.values().find_map(|(at, read)| match read {
-            SealRead::Bytes(bytes) if *at == position => Some(bytes.clone()),
-            _ => None,
-        })
+        self.seal_reads
+            .values()
+            .find_map(|find| match &find.location {
+                SealLocation::File {
+                    position: at,
+                    bytes,
+                } if *at == position => Some(bytes.clone()),
+                _ => None,
+            })
     }
 
     /// File 0's bytes, when this contact read them (not oversized).
@@ -1259,11 +1219,11 @@ pub(crate) fn contact_report(
     // there larger than `SMALL_FILE_CAP` is not an ID thunk — and reading it
     // whole could exhaust the host's memory — so it is read no further and
     // treated as the unparseable File 0 it is.
-    let file_zero_error = match crate::store::read_small(store, 0) {
-        Ok(crate::store::SmallRead::Oversized) => {
+    let file_zero_error = match tape_map::read_file0_small(store) {
+        Ok(SmallRead::Oversized) => {
             return (ContactOutcome::IdentityMismatch { found: None }, facts)
         }
-        Ok(crate::store::SmallRead::Bytes(id_thunk_bytes)) => {
+        Ok(SmallRead::Bytes(id_thunk_bytes)) => {
             facts.file0 = Some(id_thunk_bytes.clone());
             let text = String::from_utf8_lossy(&id_thunk_bytes);
             let identity = format::parse_id_thunk_identity(&text);
