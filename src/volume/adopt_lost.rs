@@ -1364,6 +1364,40 @@ mod tests {
         );
     }
 
+    /// ADR-0012 item 344: the reads an adoption makes, pinned before it read
+    /// File 0 and File 3 through the tape map and unchanged by it: File 0,
+    /// the front index at File 0's pointer, then the seal at its plan.
+    #[test]
+    fn an_adoption_reads_file0_file3_then_the_seal_is_pinned() {
+        use crate::store::journal::{Call, StoreJournal};
+        use crate::tape::fake::Op;
+        let lost = Lost::ready();
+        let (fake, tape) = on_fake_tape(&lost, STATED);
+        let seal = fake.state().files.len() as u32 - 1;
+        let mut journal = StoreJournal::new(tape);
+        fake.clear_ops();
+        let verdict = adopt(&lost.conn, &mut journal, lost.volume_id, LABEL, BS).unwrap();
+        assert_eq!(verdict, LostAdoption::Adopted { slices: 2 });
+        assert_eq!(
+            journal.calls,
+            [
+                Call::ReadFileHead(0),
+                Call::ReadFileHead(3),
+                Call::ReadFileHead(seal),
+            ]
+        );
+        assert_eq!(
+            fake.ops(),
+            [
+                Op::ReadHead(0),
+                Op::Space(2),
+                Op::ReadHead(3),
+                Op::Space(6),
+                Op::ReadHead(10),
+            ]
+        );
+    }
+
     #[test]
     fn condition_1_refuses_a_tape_with_no_seal_marker() {
         let mut lost = Lost::ready();

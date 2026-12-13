@@ -20557,6 +20557,126 @@ mod tests {
                 fake.ops()
             );
         }
+
+        // --- ADR-0012 item 344: the reads verify and identify make --------
+        //
+        // Pinned before verify and identify read File 0, File 3 and the seal
+        // through the tape map, and unchanged by it: the tape's motions and
+        // the questions asked of the store that move no tape, in order.
+
+        /// DI-5: File 3 reads and does not parse, so File 0 is read again for
+        /// the seal's plan, and the walk reads File 3 and the seal whole.
+        #[test]
+        fn a_verify_of_a_damaged_file3_reads_file0_again_then_the_seal_is_pinned() {
+            use crate::store::journal::{Call, StoreJournal};
+            let (conn, volume_id, fake) = fixture("RQ-PIN3", STATED);
+            {
+                let mut state = fake.state();
+                let f3 = &mut state.files[3];
+                let at = f3.windows(7).position(|w| w == b"[index]").unwrap();
+                f3[at..at + 7].copy_from_slice(b"!!!!!!!");
+            }
+            let seal = fake.state().files.len() as u32 - 1;
+            let mut journal = StoreJournal::new(fake_store(&fake));
+            fake.clear_ops();
+            let report = volume_verify_with_store(
+                &conn,
+                &mut journal,
+                "RQ-PIN3",
+                volume_id,
+                4096,
+                Tier::Navigable,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap();
+            assert!(report.failed > 0, "{report:?}");
+            assert_eq!(
+                journal.calls,
+                [
+                    Call::ReadFileHead(0),
+                    Call::ReadFileHead(3),
+                    Call::ReadFileHead(0),
+                    Call::ReadFile(3),
+                    Call::ReadFile(seal),
+                ]
+            );
+            assert_eq!(
+                fake.ops(),
+                [
+                    Op::ReadHead(0),
+                    Op::Space(2),
+                    Op::ReadHead(3),
+                    Op::Rewind,
+                    Op::ReadHead(0),
+                    Op::Space(2),
+                    Op::Read(3),
+                    Op::Space(1),
+                    Op::Read(5),
+                ]
+            );
+        }
+
+        /// File 0 fails and no chip serial is known: File 3 is read, the seal
+        /// alone identifies the tape (`seal_names`), then the walk.
+        #[test]
+        fn a_verify_identified_by_its_seal_alone_is_pinned() {
+            use crate::store::journal::{Call, StoreJournal};
+            let (conn, b, fake) = loaded_fixture("L6-PIN");
+            fail_file0(&fake, File0Fails::Unreadable);
+            let seal = fake.state().files.len() as u32 - 1;
+            let mut journal = StoreJournal::new(fake_store(&fake));
+            fake.clear_ops();
+            let report = volume_verify_with_store(
+                &conn,
+                &mut journal,
+                "L6-PIN",
+                b,
+                4096,
+                Tier::Navigable,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap();
+            assert_eq!(report.failed, 0, "{:?}", report.mismatches);
+            assert_eq!(
+                journal.calls,
+                [
+                    Call::ReadFileHead(0),
+                    Call::ReadFileHead(3),
+                    Call::ReadFileHead(seal),
+                    Call::ReadFile(3),
+                    Call::ReadFile(seal),
+                ]
+            );
+            assert_eq!(
+                fake.ops(),
+                [
+                    Op::ReadHead(0),
+                    Op::Rewind,
+                    Op::Space(3),
+                    Op::ReadHead(3),
+                    Op::Space(1),
+                    Op::ReadHead(5),
+                    Op::Rewind,
+                    Op::Space(3),
+                    Op::Read(3),
+                    Op::Space(1),
+                    Op::Read(5),
+                ]
+            );
+        }
+
+        /// `volume identify` reads File 0, bounded, and nothing else.
+        #[test]
+        fn identify_reads_file0_alone_is_pinned() {
+            use crate::store::journal::{Call, StoreJournal};
+            let (_conn, _id, fake) = fixture("RQ-PINID", STATED);
+            let mut journal = StoreJournal::new(fake_store(&fake));
+            fake.clear_ops();
+            let text = volume_identify(&mut journal).unwrap();
+            assert!(text.contains("RQ-PINID"), "{text}");
+            assert_eq!(journal.calls, [Call::ReadFileHead(0)]);
+            assert_eq!(fake.ops(), [Op::ReadHead(0)]);
+        }
     }
 
     /// T5.3 (ADR-0012 item 288 over item 133): `compact-read` carries a
