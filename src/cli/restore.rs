@@ -292,8 +292,15 @@ pub enum RestoreCommands {
     /// RESTORE.sh. --positions and --only narrow it to the files named (a
     /// full cartridge is a terabyte; RESTORE.sh alone is `--only restore_sh`)
     ///
-    /// Exit status: 0 = every file dumped and checked; 2 = a file failed its
-    /// checksum, or an error; 75 = the catalog was busy.
+    /// A file that does not read is recorded and the dump goes on to the
+    /// next; the command then names the `--positions` form that tries the
+    /// files not dumped again.
+    ///
+    /// Exit status: 0 = every file dumped and checked; 1 = every file named
+    /// dumped and checked, from a damaged tape (the DAMAGED lines, and
+    /// `damage` under --json, say what it could not read and what it read
+    /// instead); 2 = a file failed its checksum or did not read, or an
+    /// error; 75 = the catalog was busy.
     RawVolume {
         /// Tape device (by-id path).
         ///
@@ -466,7 +473,7 @@ pub fn run(
     // there. `File`/`RawVolume` have no local field of their own and read
     // this parameter directly to refuse.
     dry_run: bool,
-) -> Result<()> {
+) -> Result<i32> {
     match command {
         RestoreCommands::Unit {
             unit,
@@ -843,46 +850,18 @@ pub fn run(
                 site,
             )?;
 
+            let payload = raw_report_json(&report, to);
+            let verdict = raw_verdict(&report, to, &device);
+            // Under --json the report is the one document, the error's too
+            // (ADR-0012 item 212).
             if json_output {
-                let files: Vec<_> = report
-                    .files
-                    .iter()
-                    .map(|f| {
-                        serde_json::json!({
-                            "position": f.position,
-                            "type": f.type_label,
-                            "path": f.path.display().to_string(),
-                            "bytes_written": f.bytes_written,
-                            "verified": f.verified,
-                        })
-                    })
-                    .collect();
-                crate::render::print_json(&serde_json::json!({
-                    "label": report.label,
-                    "uuid": report.uuid,
-                    "destination": to,
-                    "files_dumped": report.files_dumped,
-                    "bytes_written": report.bytes_written,
-                    "verified_count": report.verified_count,
-                    "mismatched_count": report.mismatched_count,
-                    "unverifiable_count": report.unverifiable_count,
-                    "all_verified": report.all_verified(),
-                    "files": files,
-                    // #420: additive. Where a short tape ended, and the
-                    // planned files after it, not read.
-                    "ended_after": report.ended_after,
-                    "not_on_tape": report
-                        .not_on_tape
-                        .iter()
-                        .map(|(position, kind)| serde_json::json!({
-                            "position": position,
-                            "type": kind,
-                        }))
-                        .collect::<Vec<_>>(),
-                    // #490: on a tape with no seal it accepts, the
-                    // planned file at which END OF DATA came (R2).
-                    "end_of_data_at": report.end_of_data_at,
-                }));
+                return match verdict {
+                    Err(e) => Err(TapectlError::with_json(payload, e)),
+                    ok => {
+                        crate::render::print_json(&payload);
+                        ok
+                    }
+                };
             } else {
                 println!(
                     "dumped {} ({}) from volume \"{}\" (uuid {}) to {}",
@@ -910,17 +889,102 @@ pub fn run(
                     }
                 }
             }
-
-            if !report.all_verified() {
-                return Err(TapectlError::Other(format!(
-                    "raw-volume: {} of {} failed checksum verification",
-                    report.mismatched_count,
-                    crate::render::plural(report.files_dumped as i64, "file", "files")
-                )));
-            }
+            return verdict;
         }
     }
-    Ok(())
+    Ok(crate::error::EXIT_SUCCESS)
+}
+
+/// How a `restore raw-volume` ends (item 347 R2 and R8): a file that failed
+/// its checksum or did not read is an error (2), naming the `--positions`
+/// form that tries the files not dumped again; damage that cost no file the
+/// selection named is a warning (1); else 0.
+fn raw_verdict(report: &volume::raw::RawRestoreReport, to: &str, device: &str) -> Result<i32> {
+    let mut failures = Vec::new();
+    if !report.all_verified() {
+        failures.push(format!(
+            "{} of {} failed checksum verification",
+            report.mismatched_count,
+            crate::render::plural(report.files_dumped as i64, "file", "files")
+        ));
+    }
+    if let Some(list) = volume::raw::retry_positions(report) {
+        let one = report.unreadable.len() == 1;
+        let (to, device) = (crate::unit::shell_word(to), crate::unit::shell_word(device));
+        failures.push(format!(
+            "{} did not read and {} not dumped; to try {} again: `tapectl restore raw-volume \
+             --to {to} --device {device} --positions {list}`",
+            crate::render::plural(report.unreadable.len() as i64, "file", "files"),
+            if one { "is" } else { "are" },
+            if one { "it" } else { "them" },
+        ));
+    }
+    if !failures.is_empty() {
+        return Err(TapectlError::Other(format!(
+            "raw-volume: {}",
+            failures.join("; ")
+        )));
+    }
+    Ok(if report.damage.is_empty() {
+        crate::error::EXIT_SUCCESS
+    } else {
+        crate::error::EXIT_WARNING
+    })
+}
+
+/// `restore raw-volume --json`'s document.
+fn raw_report_json(report: &volume::raw::RawRestoreReport, to: &str) -> serde_json::Value {
+    let files: Vec<_> = report
+        .files
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "position": f.position,
+                "type": f.type_label,
+                "path": f.path.display().to_string(),
+                "bytes_written": f.bytes_written,
+                "verified": f.verified,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "label": report.label,
+        "uuid": report.uuid,
+        "destination": to,
+        "files_dumped": report.files_dumped,
+        "bytes_written": report.bytes_written,
+        "verified_count": report.verified_count,
+        "mismatched_count": report.mismatched_count,
+        "unverifiable_count": report.unverifiable_count,
+        "all_verified": report.all_verified(),
+        "files": files,
+        // #420: additive. Where a short tape ended, and the
+        // planned files after it, not read.
+        "ended_after": report.ended_after,
+        "not_on_tape": report
+            .not_on_tape
+            .iter()
+            .map(|(position, kind)| serde_json::json!({
+                "position": position,
+                "type": kind,
+            }))
+            .collect::<Vec<_>>(),
+        // #490: on a tape with no seal it accepts, the
+        // planned file at which END OF DATA came (R2).
+        "end_of_data_at": report.end_of_data_at,
+        // Item 347 R2 and R8: additive. What a damaged tape did not
+        // give (RAW-1's DAMAGED lines), and the files not dumped
+        // because they did not read.
+        "damage": report.damage,
+        "unreadable": report
+            .unreadable
+            .iter()
+            .map(|(position, kind)| serde_json::json!({
+                "position": position,
+                "type": kind,
+            }))
+            .collect::<Vec<_>>(),
+    })
 }
 
 /// What was repaired on the way, one line each: slices read from another
@@ -1356,5 +1420,96 @@ mod tests {
         };
         assert_eq!(outcome("alpha"), "failed");
         assert_eq!(outcome("bravo"), "dry-run-partial");
+    }
+
+    fn raw_report(
+        damage: &[&str],
+        unreadable: &[(i32, &str)],
+        mismatched: usize,
+    ) -> volume::raw::RawRestoreReport {
+        volume::raw::RawRestoreReport {
+            label: "L6-0001".into(),
+            uuid: "u".into(),
+            files_dumped: 4,
+            bytes_written: 10,
+            verified_count: 4 - mismatched,
+            mismatched_count: mismatched,
+            unverifiable_count: 0,
+            files: Vec::new(),
+            ended_after: None,
+            not_on_tape: Vec::new(),
+            end_of_data_at: None,
+            damage: damage.iter().map(|d| d.to_string()).collect(),
+            unreadable: unreadable
+                .iter()
+                .map(|(p, t)| (*p, t.to_string()))
+                .collect(),
+        }
+    }
+
+    /// Item 347 R2: `restore raw-volume --json` carries RAW-1's `damage`
+    /// list and the files that did not read, and a dump from a damaged tape
+    /// whose every named file dumped and checked exits 1, not 0.
+    #[test]
+    fn a_raw_dump_of_a_damaged_tape_says_so_in_json_and_exits_one() {
+        let report = raw_report(&["the front index (file 3) does not parse: x"], &[], 0);
+        let doc = raw_report_json(&report, "/d");
+        assert_eq!(
+            doc["damage"],
+            serde_json::json!(["the front index (file 3) does not parse: x"]),
+            "{doc}"
+        );
+        assert_eq!(doc["unreadable"], serde_json::json!([]), "{doc}");
+        assert_eq!(
+            raw_verdict(&report, "/d", "/dev/nst0").unwrap(),
+            crate::error::EXIT_WARNING
+        );
+        // The positive control: a whole tape exits 0.
+        let whole = raw_report(&[], &[], 0);
+        assert_eq!(
+            raw_verdict(&whole, "/d", "/dev/nst0").unwrap(),
+            crate::error::EXIT_SUCCESS
+        );
+        assert_eq!(
+            raw_report_json(&whole, "/d")["damage"],
+            serde_json::json!([])
+        );
+    }
+
+    /// Item 347 R8: files that did not read fail the dump (2), and the error
+    /// names the `--positions` form that tries them again; a mismatch still
+    /// does, as before.
+    #[test]
+    fn a_raw_dump_with_files_not_read_fails_naming_the_positions_to_try_again() {
+        let report = raw_report(
+            &[
+                "file 7 (data_slice) did not read",
+                "file 41 (data_slice) did not read",
+            ],
+            &[(7, "data_slice"), (41, "data_slice")],
+            0,
+        );
+        let doc = raw_report_json(&report, "/d");
+        assert_eq!(doc["unreadable"][1]["position"], 41, "{doc}");
+        let err = raw_verdict(&report, "/d", "/dev/nst0")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 files did not read"), "{err}");
+        assert!(
+            err.contains("tapectl restore raw-volume --to /d --device /dev/nst0 --positions 7,41"),
+            "{err}"
+        );
+        // A path a shell splits is quoted, so the command printed parses.
+        let err = raw_verdict(&report, "/my dumps", "/dev/nst0")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--to '/my dumps' --device"), "{err}");
+        let err = raw_verdict(&raw_report(&[], &[], 1), "/d", "/dev/nst0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("1 of 4 files failed checksum verification"),
+            "{err}"
+        );
     }
 }

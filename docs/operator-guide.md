@@ -1677,7 +1677,9 @@ non-zero. Use `tapectl drive eject` at the prompt. Another version is never a
 source. `--json` carries `substitutions` and the damaged list. Every restored
 file is hashed on disk against the unit's file table after `tar` ends
 (`--no-file-check` skips that); that check, never `tar`'s exit status, decides what
-was restored. RESTORE.sh, on the heir path, has the same one repair: its
+was restored. Without it nothing says what `tar` made, so under `--no-file-check` a
+`tar` that ends with a status other than 0 makes the restore INCOMPLETE, as in
+RESTORE.sh. RESTORE.sh, on the heir path, has the same one repair: its
 `--paths-from LIST` takes the list a restore left and restores those paths from
 another tape of the same unit and version. It cannot read around a damaged chunk,
 because it runs the `age` program, so a slice with one is left out whole.
@@ -2486,7 +2488,12 @@ tapectl restore raw-volume --to /staging/MHVTLR3 \
 catalog lookup. Expect output like `dumped 25 files … verified: 23
 mismatched: 0 unverifiable: 2`. **`mismatched` must be 0.** The two
 unverifiable files are always the front index and the seal marker — neither
-can carry its own hash — so `2` is the correct number, not a warning.
+can carry its own hash — so `2` is the correct number, not a warning. A file
+that does not read is listed and the dump goes on to the next; the command then
+fails, naming the `--positions` command that tries the files not dumped again. A
+`DAMAGED` line (`damage` under `--json`) says what a damaged tape did not give
+and what the dump read instead; the command then exits 1, not 0, though every
+file it names was dumped and checked.
 
 Files land named `{position:04}_{type}.bin`, e.g.:
 

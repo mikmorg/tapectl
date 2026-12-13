@@ -66,8 +66,14 @@ pub struct RawRestoreReport {
     pub end_of_data_at: Option<i32>,
     /// What the dump could not read on a damaged tape, and what it read
     /// instead (RAW-1, ADR-0012 item 341): a File 0 that did not read or
-    /// parse, a front index that did not read. Empty for a whole tape.
+    /// parse, a front index that did not read, or was not consistent (item
+    /// 347 R3), a file that did not read (R8). Empty for a whole tape.
     pub damage: Vec<String>,
+    /// The files the selection named that did not read, and so are not
+    /// dumped, as `(position, front-index type)` (item 347 R8): the dump
+    /// goes on past each, and the command names the `--positions` form that
+    /// tries them again ([`retry_positions`]).
+    pub unreadable: Vec<(i32, String)>,
 }
 
 /// What `restore raw-volume` says of a damaged tape (RAW-1: what it could
@@ -115,6 +121,19 @@ impl RawRestoreReport {
     }
 }
 
+/// The `--positions` list that tries again the files a dump could not read
+/// (item 347 R8): `None` when every file named read.
+pub fn retry_positions(report: &RawRestoreReport) -> Option<String> {
+    (!report.unreadable.is_empty()).then(|| {
+        report
+            .unreadable
+            .iter()
+            .map(|(position, _)| position.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    })
+}
+
 /// Which files a `restore raw-volume` dumps (issue #417). Empty = every
 /// file, the command's original behaviour; otherwise a file is dumped when
 /// its position is listed OR its front-index type is (a union, so `--only
@@ -160,6 +179,13 @@ impl RawSelection {
                 .positions
                 .iter()
                 .all(|p| (0..FIXED_FILES.len() as i32).contains(p))
+    }
+
+    /// Whether this names the fixed file at `position` (0 to 3).
+    fn selects_fixed(&self, position: usize) -> bool {
+        self.is_all()
+            || self.positions.contains(&(position as i32))
+            || self.types.iter().any(|t| t == FIXED_FILES[position])
     }
 
     fn selects(&self, entry: &format::ParsedIndexEntry) -> bool {
@@ -231,6 +257,9 @@ pub fn restore_raw_selected(
     let mut damage: Vec<String> = Vec::new();
     // Files that did not read here: not read again, and not dumped.
     let mut unreadable: Vec<i32> = Vec::new();
+    // Of those, and of the files the dump below cannot read, the ones the
+    // selection names (item 347 R8).
+    let mut not_read: Vec<(i32, String)> = Vec::new();
     // File 0: the ID thunk. Small and bounded (plain TOML text), so buffering
     // it into a Vec here (like `volume_identify` does) is fine — only the
     // per-content-file loop below needs to stream.
@@ -242,6 +271,9 @@ pub fn restore_raw_selected(
                 "File 0 (the ID thunk) did not read, and is not dumped: {e}"
             ));
             unreadable.push(0);
+            if selection.selects_fixed(0) {
+                not_read.push((0, FIXED_FILES[0].to_string()));
+            }
             None
         }
     };
@@ -276,6 +308,10 @@ pub fn restore_raw_selected(
         &mut damage,
         &mut unreadable,
     )?;
+    let front_index = FRONT_INDEX_POSITION as usize;
+    if unreadable.contains(&(front_index as i32)) && selection.selects_fixed(front_index) {
+        not_read.push((front_index as i32, FIXED_FILES[front_index].to_string()));
+    }
     let label = identity
         .as_ref()
         .map(|i| i.label.clone())
@@ -377,7 +413,8 @@ pub fn restore_raw_selected(
         .collect();
     // R2 (#490): with no seal it accepts, a tape that may end early ends at
     // END OF DATA. Only the store's own END OF DATA says so; any other read
-    // failure is an unreadable file and fails the dump, as before.
+    // failure is an unreadable file: recorded, and the dump goes on to the
+    // next (item 347 R8).
     // Every Layout 3 tape may end early (`volume-format-v3.md` §1.8).
     let r2 = ending.is_none();
     let mut end_of_data_at = None;
@@ -420,8 +457,13 @@ pub fn restore_raw_selected(
             drop(hashing);
             drop(file);
             fs::remove_file(&partial)?;
+            if matches!(e, TapectlError::Interrupted(_)) {
+                return Err(e);
+            }
             if !(r2 && store.eod_at_or_before(entry.position as u32)?) {
-                return Err(not_kept(e, entry, read_bytes, &path));
+                damage.push(not_kept(&e, entry, read_bytes, &path));
+                not_read.push((entry.position, entry.type_label.clone()));
+                continue;
             }
             // Not on the tape: no dump of it, and nothing read after it.
             end_of_data_at = Some(entry.position);
@@ -483,6 +525,7 @@ pub fn restore_raw_selected(
         label: label.unwrap_or_else(|| UNKNOWN.to_string()),
         uuid: identity.map_or_else(|| UNKNOWN.to_string(), |i| i.uuid),
         damage,
+        unreadable: not_read,
         files_dumped: files.len(),
         bytes_written: bytes_written_total,
         verified_count,
@@ -654,26 +697,22 @@ fn no_plan(damage: &[String], why: &str) -> TapectlError {
     ))
 }
 
-/// A read error part-way through a dumped file (DI-10, #613): the drive's
-/// words, then how much was read and that the cut-short dump was not kept.
-/// A tape I/O error stays one.
+/// A read error part-way through a dumped file (DI-10, #613; item 347 R8):
+/// the drive's words, then how much was read and that the cut-short dump was
+/// not kept. The dump goes on to the next file.
 fn not_kept(
-    e: TapectlError,
+    e: &TapectlError,
     entry: &format::ParsedIndexEntry,
     read_bytes: u64,
     path: &Path,
-) -> TapectlError {
-    let what = format!(
-        "file {} ({}) failed after {read_bytes} bytes; the cut-short dump was not kept \
-         ({} was not written), and the files before it are dumped",
+) -> String {
+    format!(
+        "file {} ({}) did not read, and is not dumped: {e}: it failed after {read_bytes} \
+         bytes; the cut-short dump was not kept ({} was not written)",
         entry.position,
         entry.type_label,
         path.display()
-    );
-    match e {
-        TapectlError::TapeIo(m) => TapectlError::TapeIo(format!("{m}: {what}")),
-        other => TapectlError::Other(format!("{other}: {what}")),
-    }
+    )
 }
 
 /// Where a tape ended (#420; every Layout 3 tape may end early): `Some(K)`
@@ -1022,10 +1061,11 @@ pub(crate) mod tests {
     }
 
     /// DI-10 (#613): a read error part-way through a file leaves nothing
-    /// under that file's name, and no cut-short file at all; the error keeps
-    /// the drive's words, says how much was read and that it was not kept.
-    /// The control: the same tape with no fault dumps every file under its
-    /// final name and leaves nothing else.
+    /// under that file's name, and no cut-short file at all; the damage line
+    /// keeps the drive's words, says how much was read and that it was not
+    /// kept. Item 347 R8: the dump goes on to the next file (the seal here)
+    /// and names the file not dumped. The control: the same tape with no
+    /// fault dumps every file under its final name and leaves nothing else.
     #[test]
     fn a_read_error_part_way_through_a_file_keeps_no_cut_short_dump() {
         let data = b"the data slice, long enough to be cut part-way. ".repeat(20);
@@ -1035,9 +1075,8 @@ pub(crate) mod tests {
             given: 400,
         };
         let tmp = TempDir::new().unwrap();
-        let err = restore_raw(&mut store, tmp.path(), None)
-            .unwrap_err()
-            .to_string();
+        let report = restore_raw(&mut store, tmp.path(), None)
+            .unwrap_or_else(|e| panic!("an unreadable file stopped the dump: {e}"));
 
         assert!(
             !tmp.path().join("0004_data_slice.bin").exists(),
@@ -1050,8 +1089,16 @@ pub(crate) mod tests {
                 "0001_system_guide.bin",
                 "0002_restore_sh.bin",
                 "0003_front_index.bin",
+                "0005_seal_marker.bin",
             ],
-            "only the files read whole are left"
+            "the files read whole are left, the one after the fault included"
+        );
+        assert_eq!(report.unreadable, [(4, "data_slice".to_string())]);
+        assert_eq!(retry_positions(&report).as_deref(), Some("4"));
+        let err = ending_lines(&report).join("\n");
+        assert!(
+            err.contains("DAMAGED: file 4 (data_slice) did not read"),
+            "{err}"
         );
         assert!(err.contains("Input/output error"), "{err}");
         assert!(err.contains("after 400 bytes"), "{err}");
@@ -1275,8 +1322,15 @@ pub(crate) mod tests {
             at: u32,
         }
 
+        // END OF DATA is the medium's to say (item 347 R8: the dump goes on
+        // past the fault, to where the tape ends).
         impl Store for FaultAt {
-            crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
+            crate::delegate_store!(
+                inner: capacity,
+                execute,
+                reposition_for_resume,
+                eod_at_or_before
+            );
             fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
                 if position == self.at {
                     return Err(TapectlError::TapeIo(
@@ -1317,7 +1371,8 @@ pub(crate) mod tests {
             assert!(text.contains("NOT ON TAPE"), "{text}");
 
             // A read that fails without END OF DATA is an unreadable file,
-            // never the tape's end: the dump fails, as before.
+            // never the tape's end: recorded, and the dump goes on to the
+            // next (item 347 R8), where END OF DATA is.
             let mut t = short_tape::short_tape();
             t.store.files.truncate(k as usize + 1);
             let mut faulty = FaultAt {
@@ -1325,10 +1380,25 @@ pub(crate) mod tests {
                 at: k,
             };
             let dest = TempDir::new().unwrap();
-            let err = restore_raw(&mut faulty, dest.path(), Some(LABEL))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("Input/output error"), "{err}");
+            let report = restore_raw(&mut faulty, dest.path(), Some(LABEL))
+                .unwrap_or_else(|e| panic!("an unreadable file stopped the dump: {e}"));
+            assert_eq!(
+                report
+                    .unreadable
+                    .iter()
+                    .map(|(p, _)| *p)
+                    .collect::<Vec<_>>(),
+                [k as i32],
+                "file K did not read"
+            );
+            assert_eq!(
+                report.end_of_data_at,
+                Some(k as i32 + 1),
+                "not the tape's end"
+            );
+            assert_eq!(report.files_dumped, k as usize, "files 0..K, not K");
+            let text = ending_lines(&report).join("\n");
+            assert!(text.contains("Input/output error"), "{text}");
         }
     }
 
@@ -1432,6 +1502,7 @@ pub(crate) mod tests {
                 ]
             );
             assert!(report.all_verified(), "{:?}", report.files);
+            assert_eq!(report.unreadable, [(0, "id_thunk".to_string())]);
             let text = ending_lines(&report).join("\n");
             assert!(
                 text.contains("File 0 (the ID thunk) did not read"),
