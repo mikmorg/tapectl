@@ -3531,9 +3531,11 @@ fn tier_after_lbp_refusals(conn: &Connection, volume_id: i64, asked: Tier) -> Re
 /// surfacing here may be of a block of a file this re-send already recorded
 /// `written` (#531) — and it is returned as `Ok(Some((file, error)))`, the
 /// file being the one whose write returned it. Any other failure (a staged
-/// file that cannot be read, a hash that no longer matches) is an error;
-/// either way the session is left resumable and the file it stopped in stays
-/// `pending`.
+/// file that cannot be read, a hash that no longer matches) is an error; a
+/// hash that no longer matches names its slice and marks it as the first
+/// send's L2 abort does ([`hash_mismatch_reason`], W3, ADR-0012 item 347
+/// Q18). Either way the session is left resumable and the file it stopped in
+/// stays `pending`.
 #[allow(clippy::too_many_arguments)]
 fn resend_entries(
     conn: &Connection,
@@ -3571,12 +3573,12 @@ fn resend_entries(
         });
         let actual = match streamed.verdict(expected) {
             Verdict::Written(actual) => actual,
+            // W3 (ADR-0012 item 347 Q18): named and marked as the first
+            // send's L2 abort is.
             Verdict::Mismatch(actual) => {
                 return Err(TapectlError::Other(format!(
-                    "hash mismatch at position {} on the re-send after a refusal under Logical \
-                     Block Protection: expected {}, got {actual}",
-                    entry.position,
-                    expected.unwrap_or("no recorded hash")
+                    "on the re-send after a refusal under Logical Block Protection, {}",
+                    hash_mismatch_reason(conn, &layout.label, entry, path, expected, &actual)
                 )))
             }
             Verdict::Failed(e @ TapectlError::LbpRefusal(_)) => {
@@ -14187,6 +14189,93 @@ mod tests {
                 "the file the drive refused stays owed: {:?}",
                 position_statuses(&s)
             );
+        }
+
+        /// What a hash mismatch in item 174's re-send says and leaves (W3,
+        /// ADR-0012 item 347 Q18), on either route into the re-send: that it
+        /// was the re-send, the hashes, the slice named (number, unit,
+        /// version, staged path) with the remedy, the mark beside the staged
+        /// file, and that file still owed.
+        fn assert_resend_mismatch_named(s: &Short, msg: &str, slice: &BuildSlice, at: u32) {
+            assert!(
+                msg.contains("re-send after a refusal under Logical Block Protection"),
+                "{msg}"
+            );
+            assert!(
+                msg.contains(&format!("hash mismatch at position {at}")),
+                "{msg}"
+            );
+            let named = format!(
+                "slice {} of \"a\" v1, staged at {}",
+                slice.slice_number,
+                slice.staging_path.display()
+            );
+            assert!(msg.contains(&named), "{named}: {msg}");
+            assert!(
+                msg.contains("tapectl stage clean --unit a --version 1 --force"),
+                "the remedy: {msg}"
+            );
+            let marker = crate::staging::hash_mismatch_marker(&slice.staging_path);
+            assert!(msg.contains(&marker.display().to_string()), "{msg}");
+            assert!(marker.exists(), "the mismatch is recorded beside the slice");
+            assert!(
+                position_statuses(s)
+                    .iter()
+                    .any(|(p, st)| *p == at && st == "pending"),
+                "the mismatched file stays owed: {:?}",
+                position_statuses(s)
+            );
+        }
+
+        /// W3 on the resume's re-send (#531): a slice that rotted between
+        /// the runs is named and marked, as the first send's L2 abort does.
+        /// Before, the error was the bare hashes.
+        #[test]
+        fn a_hash_mismatch_in_the_resumes_resend_names_its_slice_and_marks_it() {
+            let (s, mut store, _, _, e) = refused_after_the_warning(false);
+            let slice = &s.units[0].slices[1];
+            assert_eq!(slice_at(&s, 0, 1), e, "premise: e is a's second slice");
+            rot_in_place(&slice.staging_path);
+            let interrupted = InterruptedSession::rehydrate(&s.conn, s.volume_id)
+                .unwrap()
+                .unwrap();
+            let msg = match interrupted.resume_checking(
+                &s.conn,
+                &s.keys,
+                SliceCheck::Size,
+                &mut store,
+                || false,
+            ) {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("the rotted slice must stop the resume's re-send"),
+            };
+            assert_resend_mismatch_named(&s, &msg, slice, e);
+        }
+
+        /// W3 on the re-send before a retried seal (item 174): the slice the
+        /// re-send returns to has rotted since its first send, and it is
+        /// named and marked. Before, the error was the bare hashes.
+        #[test]
+        fn a_hash_mismatch_in_the_seals_resend_names_its_slice_and_marks_it() {
+            let s = three_units();
+            let k = slice_at(&s, 1, 0);
+            let e0 = slice_at(&s, 0, 0);
+            let mut store = warning_in(&s, k).with_protection(Protection::Lbp { reads: true });
+            let (s, outcome) = execute(s, &mut store);
+            let ready = ready(outcome);
+            let mut store = store.with_lbp_refusal(LbpRefusalAt::deferred(e0, 0, k + 1));
+            let slice = &s.units[0].slices[0];
+            rot_in_place(&slice.staging_path);
+            let msg = match ready.seal_with_retry(&s.conn, &mut store) {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("the rotted slice must stop the re-send before the seal"),
+            };
+            assert_eq!(
+                store.syncs.iter().filter(|s| **s).count(),
+                0,
+                "no seal on the tape"
+            );
+            assert_resend_mismatch_named(&s, &msg, slice, e0);
         }
 
         /// #531: a refusal at the seal when the run's one retry is already
