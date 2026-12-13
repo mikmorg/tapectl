@@ -26778,6 +26778,41 @@ mod tests {
                 );
             }
 
+            /// W1 (ADR-0012 item 347, Q15; Q14's printed command): a write
+            /// recorded under `--allow-missing-escrow` is named with it
+            /// wherever its flags are printed: the `volume write` a hint
+            /// prints again (#544), which without it would be refused, and
+            /// what a resume says it keeps. Last, after the write's other
+            /// flags; a record without it prints what it always printed.
+            #[test]
+            fn the_recorded_waiver_is_named_in_the_flags_a_hint_prints() {
+                use crate::cli::operations::remedy_commands::assert_names_parsing_commands;
+                let waived = WriteIntent {
+                    full_confirm: true,
+                    move_to: Some("vault".into()),
+                    allow_missing_escrow: true,
+                    ..WriteIntent::default()
+                };
+                let flags = waived.flags();
+                assert_eq!(
+                    flags,
+                    [
+                        "--full-confirm",
+                        "--move-to vault",
+                        "--allow-missing-escrow"
+                    ]
+                );
+                let cmd = format!("tapectl volume write RI-AME {}", flags.join(" "));
+                assert_names_parsing_commands(&format!("run `{cmd}`"), &[], &[&cmd]);
+                let kept =
+                    PostSeal::for_resume("RI-AME", Some(waived), &ResumeAsk::default()).unwrap();
+                assert_eq!(
+                    kept.kept_flags().as_deref(),
+                    Some("--full-confirm --move-to vault --allow-missing-escrow")
+                );
+                assert_eq!(copy_flags(), ["--full-confirm", "--move-to vault"]);
+            }
+
             /// `--full-confirm --move-to vault`: the flags of the copy the
             /// tests below stop, as `volume write` takes them.
             fn copy_flags() -> Vec<String> {
