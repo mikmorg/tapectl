@@ -1543,6 +1543,10 @@ mod tests {
             "a keys directory that does not exist holds no keys"
         );
 
+        // Root reads a 0o000 directory anyway: nothing to refuse there.
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
         let locked = tmp.path().join("locked");
         fs::create_dir(&locked).unwrap();
         generate_and_save(&locked, "fam", "primary").unwrap();
