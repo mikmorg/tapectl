@@ -74,6 +74,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::db::busy::{self, BusyPolicy};
 use crate::error::{Result, TapectlError};
 use crate::pipeline::{self, BufferPool, Verdict};
+use crate::staging;
 use crate::store::{
     Checkpoint, Checkpoints, ConfirmPlan, EarlyWarning, Evidence, Protection, ReadOrder,
     SealLocation, SmallRead, Store, Tier,
@@ -4534,10 +4535,13 @@ fn run_entries(
         // session stays resumable once the cause is fixed.
         let stop = match &verdict {
             Verdict::Written(_) => None,
-            Verdict::Mismatch(actual_hash) => Some(Stop::Abort(format!(
-                "hash mismatch at position {}: expected {}, got {actual_hash}",
-                entry.position,
-                expected_hash.unwrap_or("no recorded hash")
+            Verdict::Mismatch(actual_hash) => Some(Stop::Abort(hash_mismatch_reason(
+                conn,
+                &built.layout.label,
+                entry,
+                path,
+                expected_hash,
+                actual_hash,
             ))),
             Verdict::Failed(e @ TapectlError::MediumFull(_)) => Some(Stop::Abort(format!(
                 "execute failed at position {}: {e}",
@@ -4872,6 +4876,67 @@ enum Stop {
     /// Protection armed, and this run has not retried yet: return to the
     /// file holding the first block it did not accept and write on.
     Retry(String),
+}
+
+/// Why a session aborts at tri-layer L2's mismatch of `entry` (streamed from
+/// `path`). The first sentence is the one it has always been; for a staged
+/// slice (W3, ADR-0012 item 347 Q18) it goes on to name the slice (its unit,
+/// version and number, and the staged path), marks it
+/// ([`staging::mark_hash_mismatch`]) so the next write refuses it before the
+/// tape moves, and gives the remedy `volume write` gives a staged set that is
+/// not whole ([`staging::incomplete_set_remedy`]). Never fails: what it
+/// cannot learn it leaves out, and the session aborts either way.
+fn hash_mismatch_reason(
+    conn: &Connection,
+    label: &str,
+    entry: &LayoutEntry,
+    path: &Path,
+    expected: Option<&str>,
+    actual: &str,
+) -> String {
+    let expected = expected.unwrap_or("no recorded hash");
+    let head = format!(
+        "hash mismatch at position {}: expected {expected}, got {actual}",
+        entry.position
+    );
+    let ZoneKind::Slice { stage_slice_id } = entry.kind else {
+        return head;
+    };
+    let staged = path.display();
+    let marked = match staging::mark_hash_mismatch(
+        path,
+        &format!(
+            "volume \"{label}\" wrote it as tape file {}",
+            entry.position
+        ),
+    ) {
+        Ok(marker) => format!(
+            "It is marked ({}), and a write refuses it before the tape moves until it \
+             matches again.",
+            marker.display()
+        ),
+        Err(e) => format!(
+            "It could not be marked ({e}), so the next write will not refuse it before the \
+             tape moves: replace it first."
+        ),
+    };
+    let Ok(owner) = staging::slice_owner(conn, stage_slice_id) else {
+        return format!("{head}. That file is the staged slice {staged}. {marked}");
+    };
+    let remedy = staging::incomplete_set_remedy(
+        conn,
+        owner.unit_id,
+        &owner.unit_name,
+        owner.version,
+        &owner.unit_status,
+        None,
+    )
+    .unwrap_or_else(|e| format!("(the remedy could not be worked out: {e})"));
+    format!(
+        "{head}. That file is slice {} of \"{}\" v{}, staged at {staged}: its bytes no longer \
+         match the hash recorded when it was staged. {marked} To replace it: {remedy}",
+        owner.slice_number, owner.unit_name, owner.version
+    )
 }
 
 fn entry_path(entry: &LayoutEntry) -> Result<&Path> {
@@ -6310,8 +6375,11 @@ mod tests {
             "{}",
             aborted.reason
         );
+        // The first sentence is the hashes; what follows names the slice
+        // (W3, ADR-0012 item 347 Q18), its unit quoted.
+        let hashes = aborted.reason.split(". ").next().unwrap();
         assert!(
-            !aborted.reason.contains("Some(") && !aborted.reason.contains('"'),
+            !aborted.reason.contains("Some(") && !hashes.contains('"'),
             "no Debug rendering of the recorded hash: {}",
             aborted.reason
         );
@@ -11030,13 +11098,13 @@ mod tests {
             ExecuteOutcome::Aborted(a) => a,
             _ => panic!("L2 must abort"),
         };
-        assert_eq!(
-            aborted.reason,
-            format!(
-                "hash mismatch at position {position}: expected {}, got {rotted_hash}",
-                slice.sha256_encrypted
-            )
+        // The hashes, then (W3, ADR-0012 item 347 Q18) the slice named.
+        let head = format!(
+            "hash mismatch at position {position}: expected {}, got {rotted_hash}. \
+             That file is slice 1 of ",
+            slice.sha256_encrypted
         );
+        assert!(aborted.reason.starts_with(&head), "{}", aborted.reason);
         assert_eq!(
             store.calls.len(),
             position + 1,

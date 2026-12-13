@@ -346,23 +346,61 @@ pub(crate) fn stage_set_has_live_slices(status: &str) -> bool {
 /// rules. Whether a released slice is one a write still needs is the
 /// planner's question (it refuses an owed slice that was released).
 pub(crate) fn staged_slice_problems(conn: &Connection, stage_set_id: i64) -> Result<Vec<String>> {
+    Ok(slice_problems(conn, stage_set_id, false)?.on_disk)
+}
+
+/// What is wrong with a `'staged'` set's slices, as `volume write` judges
+/// them before contact: [`staged_slice_problems`]'s, and each slice a write
+/// marked when its bytes did not match their recorded hash
+/// ([`mark_hash_mismatch`], W3, ADR-0012 item 347 Q18) that still does not.
+/// A marked slice is hashed again here (the only slice this check reads in
+/// full); one that matches now has its mark removed and is not a problem.
+pub(crate) fn staged_slice_problems_for_write(
+    conn: &Connection,
+    stage_set_id: i64,
+) -> Result<SliceProblems> {
+    slice_problems(conn, stage_set_id, true)
+}
+
+/// A staged set's problems, by kind.
+#[derive(Debug, Default)]
+pub(crate) struct SliceProblems {
+    /// Missing, unrecorded or the wrong size ([`staged_slice_problems`]).
+    pub on_disk: Vec<String>,
+    /// Marked by a write's hash mismatch, and still not matching.
+    pub mismatched: Vec<String>,
+}
+
+fn slice_problems(
+    conn: &Connection,
+    stage_set_id: i64,
+    check_marks: bool,
+) -> Result<SliceProblems> {
     let num_slices: Option<i64> = conn.query_row(
         "SELECT num_slices FROM stage_sets WHERE id = ?1",
         params![stage_set_id],
         |row| row.get(0),
     )?;
-    let rows: Vec<(i64, i64, Option<String>, bool)> = conn
+    let rows: Vec<(i64, i64, Option<String>, bool, String)> = conn
         .prepare(
-            "SELECT slice_number, encrypted_bytes, staging_path, released_at IS NOT NULL
+            "SELECT slice_number, encrypted_bytes, staging_path, released_at IS NOT NULL,
+                    sha256_encrypted
              FROM stage_slices
              WHERE stage_set_id = ?1 ORDER BY slice_number",
         )?
         .query_map(params![stage_set_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    let mut problems = Vec::new();
+    let mut out = SliceProblems::default();
+    let problems = &mut out.on_disk;
     if let Some(n) = num_slices {
         if n != rows.len() as i64 {
             problems.push(format!(
@@ -371,7 +409,7 @@ pub(crate) fn staged_slice_problems(conn: &Connection, stage_set_id: i64) -> Res
             ));
         }
     }
-    for (number, expected, path, released) in rows {
+    for (number, expected, path, released, sha256) in rows {
         if released {
             continue;
         }
@@ -380,7 +418,13 @@ pub(crate) fn staged_slice_problems(conn: &Connection, stage_set_id: i64) -> Res
             continue;
         };
         match fs::metadata(&path) {
-            Ok(m) if m.is_file() && m.len() as i64 == expected => {}
+            Ok(m) if m.is_file() && m.len() as i64 == expected => {
+                if check_marks {
+                    if let Some(p) = still_mismatched(number, Path::new(&path), &sha256) {
+                        out.mismatched.push(p);
+                    }
+                }
+            }
             Ok(m) if m.is_file() => problems.push(format!(
                 "slice {number}: {path} is {} bytes, {expected} recorded",
                 m.len()
@@ -389,7 +433,89 @@ pub(crate) fn staged_slice_problems(conn: &Connection, stage_set_id: i64) -> Res
             Err(e) => problems.push(format!("slice {number}: {path}: {e}")),
         }
     }
-    Ok(problems)
+    Ok(out)
+}
+
+/// The suffix of the mark a write leaves beside a staged slice whose bytes
+/// did not match their recorded hash as they streamed to tape (W3, ADR-0012
+/// item 347 Q18). Beside the slice, so it goes where the slice goes: `stage
+/// clean` removes it with the slice, and a slice `volume read-slices` brings
+/// back is recorded at a new path the mark does not name.
+pub(crate) const HASH_MISMATCH_SUFFIX: &str = ".hash-mismatch";
+
+/// Where the mark of `slice` ([`HASH_MISMATCH_SUFFIX`]) is.
+pub(crate) fn hash_mismatch_marker(slice: &Path) -> PathBuf {
+    let mut name = slice.as_os_str().to_owned();
+    name.push(HASH_MISMATCH_SUFFIX);
+    PathBuf::from(name)
+}
+
+/// Mark `slice` as one whose bytes did not match their recorded hash, with
+/// `what` (the volume that wrote it and its tape file), so the next write
+/// refuses it before the tape moves ([`staged_slice_problems_for_write`]).
+/// Returns where the mark is.
+pub(crate) fn mark_hash_mismatch(slice: &Path, what: &str) -> std::io::Result<PathBuf> {
+    let marker = hash_mismatch_marker(slice);
+    fs::write(&marker, format!("{what}\n"))?;
+    Ok(marker)
+}
+
+/// The problem a marked slice still is, or `None`: no mark, or its bytes
+/// hash to `sha256` again (the mark is then removed).
+fn still_mismatched(number: i64, slice: &Path, sha256: &str) -> Option<String> {
+    let marker = hash_mismatch_marker(slice);
+    let what = fs::read_to_string(&marker).ok()?;
+    let what = what.trim();
+    let path = slice.display();
+    match crate::volume::layout_model::hash_file(slice) {
+        Ok(now) if now == sha256 => {
+            let _ = fs::remove_file(&marker);
+            info!(slice = %path, "a staged slice marked by a hash mismatch matches its hash again");
+            None
+        }
+        Ok(now) => Some(format!(
+            "slice {number}: {path} did not match its recorded hash when {what}, and still \
+             does not: {sha256} recorded, {now} now (marked in {})",
+            marker.display()
+        )),
+        Err(e) => Some(format!(
+            "slice {number}: {path} did not match its recorded hash when {what}, and cannot \
+             be read to check it again: {e} (marked in {})",
+            marker.display()
+        )),
+    }
+}
+
+/// The slice `stage_slice_id` names, as a message names it: its number, and
+/// its unit's id, name and status and its version.
+pub(crate) struct SliceOwner {
+    pub slice_number: i64,
+    pub unit_id: i64,
+    pub unit_name: String,
+    pub unit_status: String,
+    pub version: i64,
+}
+
+/// Who `stage_slice_id` belongs to ([`SliceOwner`]).
+pub(crate) fn slice_owner(conn: &Connection, stage_slice_id: i64) -> Result<SliceOwner> {
+    Ok(conn.query_row(
+        "SELECT sl.slice_number, u.id, u.name, u.status, sn.version
+         FROM stage_slices sl
+         JOIN stage_sets ss ON ss.id = sl.stage_set_id
+         JOIN snapshots sn ON sn.id = ss.snapshot_id
+         JOIN units u ON u.id = sn.unit_id
+         WHERE sl.id = ?1",
+        params![stage_slice_id],
+        |row| {
+            Ok(SliceOwner {
+                slice_number: row.get(0)?,
+                unit_id: row.get(1)?,
+                unit_name: row.get(2)?,
+                unit_status: row.get(3)?,
+                version: row.get(4)?,
+            })
+        },
+    )?)
 }
 
 /// The command that makes an incomplete staged set whole again (issue

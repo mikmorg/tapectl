@@ -9667,30 +9667,54 @@ fn check_staged_slices(conn: &Connection, only: Option<&[i64]>) -> Result<()> {
         sets.retain(|(id, ..)| only.contains(id));
     }
 
+    // W3 (ADR-0012 item 347 Q18): a slice a write marked when its bytes did
+    // not match their recorded hash is refused here, by name, while it still
+    // does not: the write would stream every file before it again and abort
+    // at the same one.
     let mut report = String::new();
+    let mut mismatched = String::new();
     for (stage_set_id, unit_id, name, version, unit_status) in sets {
-        let problems = staging::staged_slice_problems(conn, stage_set_id)?;
-        if problems.is_empty() {
+        let problems = staging::staged_slice_problems_for_write(conn, stage_set_id)?;
+        if problems.on_disk.is_empty() && problems.mismatched.is_empty() {
             continue;
-        }
-        report.push_str(&format!(
-            "\n  {name} v{version} (stage set {stage_set_id}):"
-        ));
-        for p in &problems {
-            report.push_str(&format!("\n    - {p}"));
         }
         let remedy =
             staging::incomplete_set_remedy(conn, unit_id, &name, version, &unit_status, None)?;
-        report.push_str(&format!("\n    remedy: {remedy}"));
+        for (found, out) in [
+            (&problems.on_disk, &mut report),
+            (&problems.mismatched, &mut mismatched),
+        ] {
+            if found.is_empty() {
+                continue;
+            }
+            out.push_str(&format!(
+                "\n  {name} v{version} (stage set {stage_set_id}):"
+            ));
+            for p in found {
+                out.push_str(&format!("\n    - {p}"));
+            }
+            out.push_str(&format!("\n    remedy: {remedy}"));
+        }
     }
-    if report.is_empty() {
+    let mut refusals = Vec::new();
+    if !report.is_empty() {
+        refusals.push(format!(
+            "refusing to write: these staged sets are not whole on disk, and writing one \
+             would seal a partial unit as a full copy. Nothing was written and \
+             the drive was not touched.{report}"
+        ));
+    }
+    if !mismatched.is_empty() {
+        refusals.push(format!(
+            "refusing to write: these staged slices did not match their recorded hash when \
+             a write last streamed them to tape, and still do not, so this write would abort \
+             at the same file. Nothing was written and the drive was not touched.{mismatched}"
+        ));
+    }
+    if refusals.is_empty() {
         return Ok(());
     }
-    Err(TapectlError::Other(format!(
-        "refusing to write: these staged sets are not whole on disk, and writing one \
-         would seal a partial unit as a full copy. Nothing was written and \
-         the drive was not touched.{report}"
-    )))
+    Err(TapectlError::Other(refusals.join("\n")))
 }
 
 /// Render the selection `volume write` is about to put on tape (issue #201):
@@ -26162,6 +26186,86 @@ mod tests {
             );
             assert!(err.contains("no staged slice fits"), "{err}");
             assert_eq!(left, 0, "the planner's refusal: {err}");
+        }
+
+        /// W3 (review round 1, ADR-0012 item 347 Q18): an L2 hash-mismatch
+        /// abort names its slice (the unit, the version, the slice number and
+        /// the staged path) and gives the remedy. The slice is recorded, so
+        /// the next write refuses it by name before the store sees a byte.
+        /// Positive control: once the slice is whole again, a write seals.
+        #[test]
+        fn a_hash_mismatch_names_its_slice_and_the_next_write_refuses_it_first() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (conn, mut config, volume_id) = swept_write_fixture("SW-W3", tmp.path());
+            config.backends.lto[0].capacity_override = Some("2400G".into());
+            let paths = TapectlPaths::new(tmp.path().join("home"));
+            let slice_path = tmp.path().join("slices").join("slice_1.age");
+            let staged = slice_path.display().to_string();
+            let good = fs::read(&slice_path).unwrap();
+            let mut rotted = good.clone();
+            rotted[0] ^= 0xFF;
+            fs::write(&slice_path, &rotted).unwrap();
+            let write = |store: &mut MemStore| {
+                volume_write(
+                    &conn,
+                    &paths,
+                    &config,
+                    WriteRequest::new(
+                        "SW-W3",
+                        WriteFlags {
+                            assume_yes: true,
+                            ..WriteFlags::default()
+                        },
+                    ),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store),
+                )
+            };
+            let remedy = "tapectl stage clean --unit photos --version 1 --force && \
+                          tapectl stage create photos --version 1";
+
+            let aborted = write(&mut MemStore::new(512 * 1024))
+                .unwrap_err()
+                .to_string();
+            for needle in [
+                "write aborted: hash mismatch at position ",
+                "slice 1 of \"photos\" v1",
+                staged.as_str(),
+                remedy,
+            ] {
+                assert!(aborted.contains(needle), "{needle}: {aborted}");
+            }
+
+            let mut store = MemStore::new(512 * 1024);
+            let refused = write(&mut store).unwrap_err().to_string();
+            assert!(store.files.is_empty(), "refused before the tape moved");
+            for needle in [
+                "photos v1",
+                "slice 1: ",
+                staged.as_str(),
+                "did not match its recorded hash",
+                remedy,
+                "the drive was not touched",
+            ] {
+                assert!(refused.contains(needle), "{needle}: {refused}");
+            }
+
+            let marker = crate::staging::hash_mismatch_marker(&slice_path);
+            assert!(marker.exists(), "the mismatch is recorded beside the slice");
+            fs::write(&slice_path, &good).unwrap();
+            let mut store = MemStore::new(512 * 1024);
+            write(&mut store).unwrap_or_else(|e| panic!("the whole slice seals: {e}"));
+            assert!(
+                !marker.exists(),
+                "a slice that matches again loses its mark"
+            );
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM volumes WHERE id = ?1",
+                    params![volume_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "sealed");
         }
 
         /// ADR-0012's 2026-09-30 (later) amendment, through the whole

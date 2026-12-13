@@ -2269,11 +2269,17 @@ That hash-mismatch abort is now **how a slice that rotted in staging is
 caught**. Since 1.0.3 the write no longer reads every staged slice in full
 before the tape moves (it checks each one exists at its recorded size); the
 bytes are hashed as they stream to the drive, and a mismatch stops the write
-before anything is sealed (ADR-0012, 2026-09-30). To recover, find the unit
-the slice belongs to: the `expected` hash in the message is that slice's
-recorded hash, and every stage report lists its slices' hashes, so
-`grep -l <expected hash> <home>/stage-reports/*` names the unit and version.
-Re-stage it, then write the cartridge again from the beginning:
+before anything is sealed (ADR-0012, 2026-09-30). The message names the
+slice: its unit, version and number, and the staged file. It also gives the
+command that replaces the slice: reading it back from a sealed copy with
+`volume read-slices` when one exists, or else re-staging it. The write also
+leaves a mark beside the staged file (`<file>.hash-mismatch`). Until that slice
+matches its hash again, the next `volume write` refuses it by name before the
+tape moves, instead of writing every file before it again and aborting at the
+same place. Re-staging removes the mark along with the file. A slice that
+matches again, for example one that was put back whole, loses its mark at the
+next write's check. Replace the slice, then write the cartridge again from the
+beginning:
 
 ```bash
 tapectl stage clean --force --unit <unit> --version <n>
