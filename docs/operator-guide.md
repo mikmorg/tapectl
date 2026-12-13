@@ -1269,8 +1269,10 @@ session log, and on stderr under `-v`. `tapectl cartridge info <barcode>` shows
 the same block. There is no health score: until production data sets thresholds
 (ADR-0012, 2026-10-06 item 11) these are figures to read, and the only
 `WARNING: worn cartridge?` lines are things the hardware itself raised — TapeAlert
-flags on the chip, a medium TapeAlert from the drive (`Media`, `Media life`,
-`Nearing media life`, `Not data grade`) raised by any reading since the
+flags on the chip, a medium TapeAlert from the drive (every flag `report
+cartridge-health` counts against the cartridge: `Media`, `Media life`, `Nearing
+media life`, `Not data grade`, the mechanical cartridge failures, the tape
+directory and system area failures, …) raised by any reading since the
 cartridge's last passed full readback (not only the newest reading: whether page
 0x2E clears on read is unsettled, so a later clean reading proves nothing; #467),
 or an unrecovered error on page 0x17. The medium-flag line ends "…(page 0x2E),
