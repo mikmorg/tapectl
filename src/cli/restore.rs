@@ -294,7 +294,8 @@ pub enum RestoreCommands {
     ///
     /// A file that does not read is recorded and the dump goes on to the
     /// next; the command then names the `--positions` form that tries the
-    /// files not dumped again.
+    /// files not dumped again. A destination that will not take the bytes
+    /// (a full or failing --to) is no fault of the tape's: it stops the dump.
     ///
     /// Exit status: 0 = every file dumped and checked; 1 = every file named
     /// dumped and checked, from a damaged tape (the DAMAGED lines, and

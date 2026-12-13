@@ -185,7 +185,7 @@ Dump every file off a tape verbatim, using only the tape itself (no catalog).
 
 Dump every file off a tape verbatim, using only what is on the tape itself (no database needed): the files the heir path reads, without RESTORE.sh. --positions and --only narrow it to the files named (a full cartridge is a terabyte; RESTORE.sh alone is `--only restore_sh`)
 
-A file that does not read is recorded and the dump goes on to the next; the command then names the `--positions` form that tries the files not dumped again.
+A file that does not read is recorded and the dump goes on to the next; the command then names the `--positions` form that tries the files not dumped again. A destination that will not take the bytes (a full or failing --to) is no fault of the tape's: it stops the dump.
 
 Exit status: 0 = every file dumped and checked; 1 = every file named dumped and checked, from a damaged tape (the DAMAGED lines, and `damage` under --json, say what it could not read and what it read instead); 2 = a file failed its checksum or did not read, or an error; 75 = the catalog was busy.
 

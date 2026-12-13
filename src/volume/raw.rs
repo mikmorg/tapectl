@@ -438,19 +438,23 @@ pub fn restore_raw_selected(
         let file = File::create(&partial)?;
         let mut hashing = HashingWriter::new(BufWriter::new(&file));
 
-        let read = if let Some(true_len) = entry.size_bytes {
+        let (read, sink_failed) = if let Some(true_len) = entry.size_bytes {
             // Content files carry a known true length; trim block padding as
             // bytes arrive, exactly like `stream_verify_slice_to_staging` /
             // `chain_walk` do for the write-session read paths.
             let mut bounded = TruncatingWriter::new(hashing, true_len);
-            let read = store.read_file(entry.position as u32, &mut bounded);
+            let mut sink = KeepsSinkFault::new(&mut bounded);
+            let read = store.read_file(entry.position as u32, &mut sink);
+            let sink_failed = sink.failed;
             hashing = bounded.into_inner();
-            read
+            (read, sink_failed)
         } else {
             // The front index's own self-entry (and, on some layouts, the
             // seal marker's) carries no size_bytes — dump the raw on-tape
             // bytes verbatim, untrimmed.
-            store.read_file(entry.position as u32, &mut hashing)
+            let mut sink = KeepsSinkFault::new(&mut hashing);
+            let read = store.read_file(entry.position as u32, &mut sink);
+            (read, sink.failed)
         };
         if let Err(e) = read {
             let read_bytes = hashing.bytes_written();
@@ -459,6 +463,14 @@ pub fn restore_raw_selected(
             fs::remove_file(&partial)?;
             if matches!(e, TapectlError::Interrupted(_)) {
                 return Err(e);
+            }
+            // The destination would not take the bytes (a full or failing
+            // `--to`): no fault of the tape's, and one every file after it
+            // would meet too. It stops the dump, as a flush or sync failure
+            // below does; item 347 R8's dump-past covers a tape file that
+            // did not read, not this.
+            if sink_failed {
+                return Err(dump_stopped(e, entry, read_bytes, &path));
             }
             if !(r2 && store.eod_at_or_before(entry.position as u32)?) {
                 damage.push(not_kept(&e, entry, read_bytes, &path));
@@ -714,6 +726,60 @@ fn not_kept(
         entry.type_label,
         path.display()
     )
+}
+
+/// The error that stops a dump whose destination would not take a file's
+/// bytes: the store's words first, then which file, how far it got, and that
+/// its cut-short dump was not kept.
+fn dump_stopped(
+    e: TapectlError,
+    entry: &format::ParsedIndexEntry,
+    read_bytes: u64,
+    path: &Path,
+) -> TapectlError {
+    let what = format!(
+        "file {} ({}) failed after {read_bytes} bytes; the cut-short dump was not kept \
+         ({} was not written), and the files before it are dumped",
+        entry.position,
+        entry.type_label,
+        path.display()
+    );
+    match e {
+        TapectlError::TapeIo(m) => TapectlError::TapeIo(format!("{m}: {what}")),
+        other => TapectlError::Other(format!("{other}: {what}")),
+    }
+}
+
+/// The dump's sink as the store sees it, noting whether the destination
+/// itself refused a write: a store turns a sink's error into its own read
+/// error (`sink write: ...`), and only this tells the two apart.
+struct KeepsSinkFault<W> {
+    inner: W,
+    failed: bool,
+}
+
+impl<W: Write> KeepsSinkFault<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            failed: false,
+        }
+    }
+}
+
+impl<W: Write> Write for KeepsSinkFault<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let wrote = self.inner.write(buf);
+        // `write_all` retries an interrupted write; only a real refusal counts.
+        self.failed |= matches!(&wrote, Err(e) if e.kind() != std::io::ErrorKind::Interrupted);
+        wrote
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let flushed = self.inner.flush();
+        self.failed |= matches!(&flushed, Err(e) if e.kind() != std::io::ErrorKind::Interrupted);
+        flushed
+    }
 }
 
 /// Where a tape ended (#420; every Layout 3 tape may end early): `Some(K)`
@@ -1123,6 +1189,45 @@ pub(crate) mod tests {
                 "0004_data_slice.bin",
                 "0005_seal_marker.bin",
             ]
+        );
+    }
+
+    /// A destination that will not take the bytes is not a tape file that
+    /// did not read (item 347 Q20 rules the latter only): the dump stops on
+    /// it, as before, rather than recording the tape DAMAGED and spacing on
+    /// through the cartridge onto the same failing disk. `/dev/full` stands
+    /// in for a full `--to`: every write to it fails with ENOSPC.
+    #[test]
+    fn a_destination_that_will_not_take_the_bytes_stops_the_dump() {
+        // Past BufWriter's 8 KiB, so the write itself fails, not the flush.
+        let data = b"a data slice for a destination that is full. ".repeat(2048);
+        let mut store = build_synthetic_tape("RAWFULL", &data);
+        let tmp = TempDir::new().unwrap();
+        std::os::unix::fs::symlink("/dev/full", tmp.path().join("0004_data_slice.bin.partial"))
+            .unwrap();
+
+        let err = match restore_raw(&mut store, tmp.path(), None) {
+            Err(e) => e.to_string(),
+            Ok(report) => panic!(
+                "a destination fault was taken for a tape that did not read: damage {:?}, \
+                 unreadable {:?}",
+                report.damage, report.unreadable
+            ),
+        };
+        assert!(err.contains("sink write"), "{err}");
+        assert!(err.contains("os error 28"), "{err}");
+        assert!(err.contains("file 4 (data_slice)"), "{err}");
+        assert!(err.contains("not kept"), "{err}");
+        assert!(!err.contains("DAMAGED"), "{err}");
+        assert_eq!(
+            names_in(tmp.path()),
+            [
+                "0000_id_thunk.bin",
+                "0001_system_guide.bin",
+                "0002_restore_sh.bin",
+                "0003_front_index.bin",
+            ],
+            "the dump went on past the destination's fault"
         );
     }
 
