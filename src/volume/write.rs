@@ -2944,6 +2944,11 @@ fn volume_write_in_contact<'c>(
 /// `full_confirm` is `--full-confirm`, as on [`volume_write`]: the confirm
 /// this resume runs, or re-enters, reads every file back.
 ///
+/// `assume_yes` is the global `--yes`, as on [`volume_write`]: it answers the
+/// quiet-host pre-flight ([`crate::host_check::preflight`], ADR-0012 item
+/// 346), asked on both routes to the drive (the interrupted session and the
+/// adoption of a lost write) before the contact, and nothing else.
+///
 /// The request also carries what `volume resume` was told on its own command
 /// line (`req.flags.full_confirm`, `req.move_to`, `req.keep_staging`;
 /// [`ResumeRequest::new`] tells it nothing but the flags, for a caller that
@@ -2977,6 +2982,7 @@ pub fn volume_resume<'c>(
         block_size,
         SliceCheck::from_prewrite_hash(req.flags.prewrite_hash),
         &req.asked(),
+        req.flags.assume_yes,
         &mut contact,
         store,
     )
@@ -2993,6 +2999,9 @@ fn volume_resume_contacted<'c>(
     block_size: usize,
     slice_check: SliceCheck,
     asked: &ResumeAsk,
+    // The global `--yes`: it answers the quiet-host question, as on
+    // `volume_write_contacted`, and nothing else.
+    assume_yes: bool,
     contact: &mut ContactSlot<'c>,
     // `Device` in production; a test's store stands in for the drive, as on
     // `volume_write_contacted`.
@@ -3076,7 +3085,7 @@ fn volume_resume_contacted<'c>(
         // adoption is what this command was told.
         let post_seal = PostSeal::for_resume(label, None, asked)?;
         return volume_resume_adopt_lost_contacted(
-            conn, config, label, device, block_size, volume_id, contact,
+            conn, config, label, device, block_size, volume_id, assume_yes, contact,
         )
         .map(|()| post_seal);
     }
@@ -3202,6 +3211,22 @@ fn volume_resume_contacted<'c>(
     // ~2 minute no-medium timeout. Nothing about the session is touched by
     // this refusal — reload the cartridge and resume again.
     crate::tape::media_detect::ensure_medium_loaded(device)?;
+    // The quiet-host pre-flight, as `volume write` asks it (ADR-0012 item
+    // 346; the 2026-09-24 amendment, item 7): a resume streams to tape the
+    // way a write does. After every refusal above and the empty-drive check,
+    // before the first touch of the drive (`detect`, where the contact
+    // begins), so a "no" leaves no contact, no MAM read and no sweep behind.
+    // `--yes` answers it; no terminal and no `--yes` declines.
+    progress::waited(
+        || "the operator to answer the quiet-host check".to_string(),
+        || {
+            crate::host_check::preflight(
+                &config.host_check(),
+                &format!("volume resume \"{label}\""),
+                assume_yes,
+            )
+        },
+    )?;
     // THE CONTACT BEGINS at the MAM read below — resume's `det` is this
     // contact's own reading of the tape, exactly like `volume_write`'s, and
     // the contact records the same one (the contact runner opens it there
@@ -3358,6 +3383,7 @@ fn volume_resume_in_contact(
 /// rehydrate and no key to assemble: adoption reads File 0, the front index
 /// and the seal marker, and writes only catalog rows, so the drive opens
 /// read-only (issue #407) and no drive-generation write check applies.
+#[allow(clippy::too_many_arguments)]
 fn volume_resume_adopt_lost_contacted<'c>(
     conn: &'c Connection,
     config: &Config,
@@ -3365,11 +3391,24 @@ fn volume_resume_adopt_lost_contacted<'c>(
     device: &str,
     block_size: usize,
     volume_id: i64,
+    assume_yes: bool,
     contact: &mut ContactSlot<'c>,
 ) -> Result<()> {
     let backend = crate::config::resolve_lto_backend(config, Some(device))?;
     // An empty drive first, by name and at once (issue #355).
     crate::tape::media_detect::ensure_medium_loaded(device)?;
+    // The quiet-host pre-flight, where the session route asks it (ADR-0012
+    // item 346): before the contact, answered by `--yes`.
+    progress::waited(
+        || "the operator to answer the quiet-host check".to_string(),
+        || {
+            crate::host_check::preflight(
+                &config.host_check(),
+                &format!("volume resume \"{label}\""),
+                assume_yes,
+            )
+        },
+    )?;
     // ONE post-command sweep per contact, on every outcome (issue #342).
     contact.run(
         conn,
@@ -12617,6 +12656,88 @@ mod tests {
         );
     }
 
+    /// ADR-0012 item 346: `volume resume` asks the quiet-host question that
+    /// `volume write` asks, answered by its own `--yes`, on both of its
+    /// routes to the drive: the interrupted session and the adoption of a
+    /// lost write. The same place as the write's: after every refusal the
+    /// resume makes from the catalog and the disk, after the empty-drive
+    /// check, and before the first touch of the drive (`detect`, where the
+    /// contact begins), so a "no" leaves no contact behind.
+    #[test]
+    fn volume_resume_asks_the_host_preflight_between_its_refusals_and_the_drive() {
+        const SRC: &str = include_str!("write.rs");
+        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(
+            prod.len() < SRC.len(),
+            "positive control: split found tests"
+        );
+        let body_of = |f: &str| {
+            let start = prod.find(f).unwrap_or_else(|| panic!("no {f}"));
+            let end = prod[start..].find("\n}\n").unwrap() + start;
+            &prod[start..end]
+        };
+        let at = |f: &str, body: &str, needle: &str| {
+            let hits = body.matches(needle).count();
+            assert_eq!(hits, 1, "{needle}: expected once in {f}, found {hits}");
+            body.find(needle).unwrap()
+        };
+        for (f, last_facts) in [
+            (
+                "fn volume_resume_contacted<'c>(",
+                &[
+                    "PostSeal::for_resume(label, recorded, asked)?",
+                    "assemble_session_keys(conn, &tenant_ids, &stage_set_ids)?",
+                    "volume_media(conn, volume_id, label)?",
+                    "backend.post_warning_room_bytes()?",
+                ][..],
+            ),
+            (
+                "fn volume_resume_adopt_lost_contacted<'c>(",
+                &["crate::config::resolve_lto_backend(config, Some(device))?"][..],
+            ),
+        ] {
+            let body = body_of(f);
+            let preflight = at(f, body, "crate::host_check::preflight(");
+            for fact in last_facts {
+                assert!(
+                    at(f, body, fact) < preflight,
+                    "{f}: the host pre-flight must follow {fact}"
+                );
+            }
+            assert!(
+                at(
+                    f,
+                    body,
+                    "crate::tape::media_detect::ensure_medium_loaded(device)?;"
+                ) < preflight,
+                "{f}: an empty drive is refused before the host pre-flight asks anything"
+            );
+            assert!(
+                preflight < at(f, body, "crate::tape::media_detect::detect(device"),
+                "{f}: the host pre-flight must precede the first touch of the drive"
+            );
+            assert!(
+                preflight < at(f, body, "contact.run("),
+                "{f}: the host pre-flight must precede the contact"
+            );
+            let asked = &body[preflight..at(f, body, "contact.run(")];
+            assert!(
+                asked.contains("&format!(\"volume resume \\\"{label}\\\"\")"),
+                "{f}: the question names `volume resume \"<label>\"`"
+            );
+            assert!(
+                asked.contains("assume_yes"),
+                "{f}: the pre-flight must be answered by the caller's --yes"
+            );
+        }
+        // The `--yes` reaches both routes from the request.
+        let entry = body_of("pub fn volume_resume<'c>(");
+        assert!(
+            entry.contains("req.flags.assume_yes"),
+            "volume_resume passes the request's --yes on"
+        );
+    }
+
     /// Every production path that writes a health row must hand it a
     /// contact (issue #296). The recorder is hardware-free and tested by
     /// value above; what no ungated test can drive is the three CALLERS
@@ -17465,17 +17586,25 @@ mod tests {
         );
     }
 
-    /// `volume_resume` never checked the drive against the medium at all.
-    /// Same refusal as `volume_write`'s test above, reached via a manually
-    /// assembled interrupted session: `InterruptedSession::rehydrate` only
-    /// reads the `writes`/`write_positions` rows and the frozen
+    /// An interrupted session on "L6-RESUMEGEN" (LTO-6), reached by
+    /// `volume_resume` with no real prior write: `InterruptedSession::rehydrate`
+    /// only reads the `writes`/`write_positions` rows and the frozen
     /// `layout.json` sidecar, never re-derives a Layout, so a hand-built
     /// `Layout` (mirroring
     /// `stage_set_ids_for_layout_maps_slice_entries_back_to_their_stage_sets`'s
-    /// fixture) is enough to reach `volume_resume`'s new check without a
-    /// real prior write.
-    #[test]
-    fn volume_resume_refuses_a_drive_that_cannot_write_the_recorded_generation() {
+    /// fixture) is enough. The config's one backend is an LTO-8 drive at a
+    /// device that does not exist, so the empty-drive probe passes it and the
+    /// resume gets as far as its contact.
+    struct InterruptedOnLto8 {
+        conn: Connection,
+        paths: TapectlPaths,
+        config: Config,
+        write_id: i64,
+        _session_dir: tempfile::TempDir,
+        _tmp: tempfile::TempDir,
+    }
+
+    fn interrupted_session_on_an_lto8_drive() -> InterruptedOnLto8 {
         let (conn, tenant_id, stage_set_id) = escrow_check_fixture();
 
         conn.execute(
@@ -17578,11 +17707,28 @@ mod tests {
             enospc_buffer: "0".into(),
             post_warning_bytes: None,
         });
+        InterruptedOnLto8 {
+            conn,
+            paths,
+            config,
+            write_id,
+            _session_dir: session_dir,
+            _tmp: tmp,
+        }
+    }
+
+    /// `volume_resume` never checked the drive against the medium at all.
+    /// Same refusal as `volume_write`'s test above, reached via a manually
+    /// assembled interrupted session
+    /// ([`interrupted_session_on_an_lto8_drive`]).
+    #[test]
+    fn volume_resume_refuses_a_drive_that_cannot_write_the_recorded_generation() {
+        let f = interrupted_session_on_an_lto8_drive();
 
         let err = volume_resume(
-            &conn,
-            &paths,
-            &config,
+            &f.conn,
+            &f.paths,
+            &f.config,
             ResumeRequest::new(
                 "L6-RESUMEGEN",
                 WriteFlags {
@@ -17590,7 +17736,7 @@ mod tests {
                     allow_missing_escrow: false,
                     prewrite_hash: false,
                     full_confirm: false, // --full-confirm
-                    assume_yes: false,
+                    assume_yes: true,    // --yes: the host pre-flight is not under test here
                 },
             ),
             WriteDrive::device("/nonexistent/tapectl-resume-gencheck-nst", 512 * 1024),
@@ -17602,14 +17748,175 @@ mod tests {
 
         // Nothing progressed: the interrupted session is untouched (never
         // even reached `TapeStore::open`, let alone `session.resume`).
-        let write_status: String = conn
+        let write_status: String = f
+            .conn
             .query_row(
                 "SELECT status FROM writes WHERE id = ?1",
-                params![write_id],
+                params![f.write_id],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(write_status, "interrupted");
+    }
+
+    /// `[host_check]` limits every host trips (no `MemAvailable` reaches
+    /// `u64::MAX` MiB), and nothing else: the quiet-host question is asked
+    /// whatever the machine running the test is doing.
+    fn a_host_that_is_never_quiet() -> crate::config::HostCheckConfig {
+        crate::config::HostCheckConfig {
+            contender_units: Vec::new(),
+            contender_processes: Vec::new(),
+            min_available_mb: u64::MAX,
+            ..crate::config::HostCheckConfig::default()
+        }
+    }
+
+    fn contacts(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM cartridge_contacts", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// ADR-0012 item 346: `volume resume` asks the quiet-host question
+    /// `volume write` asks. With no terminal (a test's stdin never is one)
+    /// and no `--yes` it declines, naming the resume, before the drive is
+    /// touched: no contact, and the interrupted session as it was. `--yes`
+    /// answers it, and the resume goes on to its contact (here, the drive
+    /// check's refusal).
+    #[test]
+    fn volume_resume_asks_the_quiet_host_question_and_yes_answers_it() {
+        let mut f = interrupted_session_on_an_lto8_drive();
+        f.config.host_check = Some(a_host_that_is_never_quiet());
+        let resume = |assume_yes: bool| {
+            volume_resume(
+                &f.conn,
+                &f.paths,
+                &f.config,
+                ResumeRequest::new(
+                    "L6-RESUMEGEN",
+                    WriteFlags {
+                        assume_yes,
+                        ..WriteFlags::default()
+                    },
+                ),
+                WriteDrive::device("/nonexistent/tapectl-resume-gencheck-nst", 512 * 1024),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+
+        let msg = resume(false);
+        assert!(
+            msg.contains("volume resume \"L6-RESUMEGEN\" on a host that is not quiet"),
+            "{msg}"
+        );
+        assert!(msg.contains("available memory"), "the finding: {msg}");
+        assert!(msg.contains("--yes"), "names its answer: {msg}");
+        assert_eq!(contacts(&f.conn), 0, "a declined resume leaves no contact");
+        let write_status: String = f
+            .conn
+            .query_row(
+                "SELECT status FROM writes WHERE id = ?1",
+                params![f.write_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(write_status, "interrupted");
+
+        let msg = resume(true);
+        assert!(
+            !msg.contains("not quiet") && msg.contains("cannot write LTO-6"),
+            "--yes answers the question and the resume reaches its contact: {msg}"
+        );
+    }
+
+    /// ADR-0012 item 346, on resume's other route to the drive: the
+    /// adoption of a write this catalog lost (#360) asks the same question
+    /// at the same place, once its recorded evidence (a rebuild, then a
+    /// passing full verify) admits it.
+    #[test]
+    fn volume_resume_of_a_lost_write_asks_the_quiet_host_question() {
+        let (conn, _tenant_id, stage_set_id) = escrow_check_fixture();
+        let snapshot_id: i64 = conn
+            .query_row(
+                "SELECT snapshot_id FROM stage_sets WHERE id = ?1",
+                params![stage_set_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                  capacity_bytes, status)
+             VALUES ('L6-LOSTQ', 'lto', 'lto6', 'LTO-6', 2500000000000, 'initialized')",
+            [],
+        )
+        .unwrap();
+        let volume_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status, completed_at)
+             VALUES (?1, ?2, ?3, 'completed', datetime('now'))",
+            params![stage_set_id, snapshot_id, volume_id],
+        )
+        .unwrap();
+        events::log_event(
+            &conn,
+            "volume",
+            volume_id,
+            Some("L6-LOSTQ"),
+            "catalog_rebuild",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO verification_sessions (volume_id, started_at, verify_type, outcome)
+             VALUES (?1, datetime('now', '+1 minute'), 'full', 'passed')",
+            params![volume_id],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::volume::adopt_lost::recorded_evidence(&conn, volume_id).unwrap(),
+            None,
+            "positive control: the rows admit the adoption"
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.backends.lto.push(crate::config::LtoBackendConfig {
+            name: "lto6".into(),
+            device_tape: "/nonexistent/tapectl-resume-lostq-nst".into(),
+            device_sg: "/nonexistent/tapectl-resume-lostq-sg".into(),
+            generation: "LTO-6".into(),
+            capacity_override: None,
+            fill_ceiling: 1.0,
+            enospc_buffer: "0".into(),
+            post_warning_bytes: None,
+        });
+        config.host_check = Some(a_host_that_is_never_quiet());
+        let msg = volume_resume(
+            &conn,
+            &TapectlPaths::new(tmp.path().join("home")),
+            &config,
+            ResumeRequest::new("L6-LOSTQ", WriteFlags::default()),
+            WriteDrive::device("/nonexistent/tapectl-resume-lostq-nst", 512 * 1024),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            msg.contains("volume resume \"L6-LOSTQ\" on a host that is not quiet"),
+            "{msg}"
+        );
+        assert_eq!(contacts(&conn), 0, "a declined resume leaves no contact");
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM volumes WHERE id = ?1",
+                params![volume_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "initialized");
     }
 
     /// ADR-0012 / issue #161, fix item 3: the status guard runs BEFORE the
@@ -25972,7 +26279,8 @@ mod tests {
                                 allow_missing_escrow: false,
                                 prewrite_hash: false,
                                 full_confirm: asked.full_confirm,
-                                assume_yes: false,
+                                // --yes: the host pre-flight is not under test here
+                                assume_yes: true,
                             },
                             move_to: asked.move_to.clone(),
                             keep_staging: asked.keep_staging,
