@@ -3048,7 +3048,7 @@ pub fn run(
             }
             if let Some(why) = id.contradiction {
                 eprintln!("\nwarning: this tape contradicts the catalog.\n{why}");
-                return Err(identify_contradiction().into());
+                return Err(identify_contradiction());
             }
         }
 
