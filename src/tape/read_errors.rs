@@ -523,13 +523,15 @@ pub struct AcrossDrives {
     pub rise: Rise,
 }
 
-/// Whether two points may have been read in the same drive: only two named,
-/// different drives are told apart. A point that names no drive matches
-/// any, as every point did before T6 (item 347 Q23).
-fn same_drive(a: &TrendPoint, b: &TrendPoint) -> bool {
-    match (&a.drive_serial, &b.drive_serial) {
+/// Whether `earlier` may be compared with `newest` as a verify in the same
+/// drive (T6, item 347 Q23). Two named drives must be the same one. A
+/// point that names no drive cannot be told apart, so it matches as every
+/// point did before T6, but only beside `newest` (`adjacent`): further back
+/// it would stand in for a drive it may not be.
+fn same_drive(earlier: &TrendPoint, newest: &TrendPoint, adjacent: bool) -> bool {
+    match (&earlier.drive_serial, &newest.drive_serial) {
         (Some(x), Some(y)) => x == y,
-        _ => true,
+        _ => adjacent,
     }
 }
 
@@ -595,8 +597,11 @@ impl CartridgeTrend {
     fn compared(&self) -> Option<(&TrendPoint, &TrendPoint, bool)> {
         let rated = self.rated();
         let (newest, earlier) = rated.split_last()?;
-        let at = earlier.iter().rposition(|p| same_drive(p, newest))?;
-        Some((earlier[at], newest, at + 1 == earlier.len()))
+        let last = earlier.len().checked_sub(1)?;
+        let at = (0..=last)
+            .rev()
+            .find(|&i| same_drive(earlier[i], newest, i == last))?;
+        Some((earlier[at], newest, at == last))
     }
 
     /// `0.012 -> 0.030 -> 0.950 corrected/GiB over 3 verifies (uncorrected 0, 0, 1)`
@@ -1189,6 +1194,22 @@ pub(crate) mod tests {
         assert_eq!(lent.across_drives(2.0), None);
         assert!(rise_message(&lent, lent.rising(2.0).unwrap(), 2.0)
             .contains("between its last two verifies, more than"));
+
+        // A point that names no drive stands in for the same drive only
+        // beside the newest: [unnamed 0.4, HP 0.4, LENT 2.0] has no verify
+        // in LENT to compare with, so it is HP then LENT, never a rise.
+        let unnamed_first = trend_of(vec![
+            on(None, 0.4),
+            on(Some("HP-HOME"), 0.4),
+            on(Some("LENT-1"), 2.0),
+        ]);
+        assert_eq!(unnamed_first.rising(2.0), None);
+        assert_eq!(
+            unnamed_first
+                .across_drives(2.0)
+                .map(|a| (a.first, a.second)),
+            Some(("HP-HOME".to_string(), "LENT-1".to_string()))
+        );
 
         // Below the factor across drives: neither.
         let small = trend_of(vec![on(Some("HP-HOME"), 1.0), on(Some("LENT-1"), 1.5)]);

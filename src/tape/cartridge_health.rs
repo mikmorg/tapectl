@@ -1060,6 +1060,37 @@ mod tests {
         assert!(text.contains("    note: ") && text.contains(note), "{text}");
         assert_eq!(to_json(h)["read_errors_across_drives"].as_str(), Some(note));
         assert_eq!(to_json(h)["read_errors_rising"], serde_json::Value::Null);
+
+        // On no cartridge, the same rise is listed apart from the rising
+        // trends, in the text and the JSON.
+        let conn = crate::db::open_memory().unwrap();
+        read_errors::tests::seed_unbound_verifies(&conn, "V-LOOSE", &[1, 5]);
+        conn.execute(
+            "UPDATE events SET details = json_set(details, '$.drive_serial', 'LENT-1')
+              WHERE id = (SELECT MAX(id) FROM events WHERE action = ?1)",
+            [read_errors::EVENT_ACTION],
+        )
+        .unwrap();
+        let f = fleet(&conn, 2.0).unwrap();
+        let u = &f.unattributed;
+        assert!(
+            u.read_errors_rising.is_empty(),
+            "{:?}",
+            u.read_errors_rising
+        );
+        assert_eq!(u.read_errors_across_drives.len(), 1, "{u:?}");
+        assert_eq!(u.read_errors_across_drives[0].0, "volume:V-LOOSE");
+        let text = render_unattributed(u).join("\n");
+        assert!(
+            text.contains("0 rising read-error trend(s), 1 read-error rise(s) across two drives")
+                && text.contains("read errors across two drives: volume:V-LOOSE: "),
+            "{text}"
+        );
+        let json = fleet_json(&f);
+        assert_eq!(
+            json["unattributed"]["read_errors_across_drives"][0]["trend"],
+            "volume:V-LOOSE"
+        );
     }
 
     /// Nothing unattributed still says so: the section is never absent.

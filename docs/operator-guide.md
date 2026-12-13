@@ -1288,8 +1288,9 @@ quarantined on medium evidence, a rising read-error rate); `NO_EVIDENCE` is a
 cartridge with no health reading and no verify that read it back — never
 examined, not healthy; `CLEAN` is examined with nothing adverse. A drive or
 cleaning TapeAlert raised while a cartridge was loaded is noted against it but
-is the drive's, a quarantine from a write-session finding is noted, not counted,
-and so is a volume whose last verify failed without proving the medium bad (the
+is the drive's, and so is a read-error rise between verifies in two different
+drives. A quarantine from a write-session finding is noted, not counted, and so
+is a volume whose last verify failed without proving the medium bad (the
 drive could not read it — a verify that did prove it quarantined the volume). A
 verify still running, or aborted, is not counted at all. The report ends with
 what resolves to no registered cartridge — readings, medium TapeAlerts and
