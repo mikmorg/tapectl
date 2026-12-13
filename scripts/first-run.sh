@@ -2519,8 +2519,11 @@ EOF
       confirm "Resume the interrupted write of $LABEL on the cartridge in $DEVICE?" || die "stopped before resuming — re-run scripts/first-run.sh --from 13 --label $LABEL when ready"
       # --full-confirm and --move-to as the write gave them (ADR-0012 item 215:
       # the resume keeps the recorded intent; these add to it, never downgrade it).
+      # --yes answers the resume's own quiet-host question (ADR-0012 item 346),
+      # as on the write below: quiet_host_check above asked it already, and with
+      # no terminal (--auto, </dev/null) the resume would decline it.
       wrc=0
-      run tc volume resume "$LABEL" --device "$DEVICE" --full-confirm ${LOCATION:+--move-to "$LOCATION"} || wrc=$?
+      run tc volume resume "$LABEL" --device "$DEVICE" --yes --full-confirm ${LOCATION:+--move-to "$LOCATION"} || wrc=$?
       copy_outcome "$wrc" resume
       ;;
     live)

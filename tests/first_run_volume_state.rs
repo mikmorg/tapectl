@@ -742,7 +742,7 @@ fn step_13_resumes_with_a_full_confirm_and_reads_its_exit_status() {
     assert_eq!(
         calls_of(&calls, "volume resume"),
         vec![format!(
-            "volume resume {LABEL} --device /dev/null --full-confirm --move-to fr-rack"
+            "volume resume {LABEL} --device /dev/null --yes --full-confirm --move-to fr-rack"
         )],
         "{calls}"
     );
