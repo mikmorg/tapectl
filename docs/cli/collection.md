@@ -116,7 +116,9 @@ tapectl collection plan [OPTIONS]
 
 **Options**
 
-- `--copies <COPIES>` *(default: `2`)* — How many copies to count cartridges for (the batches stay the same)
+- `--copies <COPIES>` — How many copies to count cartridges for (the batches stay the same)
+  
+    Default: the largest copy floor among the units each collection's plan holds (each unit's `min_copies`, or the sum of its `copies_at` targets when that is larger), which the plan names, as `volume plan` does
 - `--generation <GENERATION>` — Plan for tapes of this generation (LTO-5, LTO-6) instead of the drive's
   
     E.g. sizing batches for LTO-5 stock that an LTO-6 drive will write. No cartridge need be loaded, and with no drive configured the plan takes a drive's defaults (the 97% fill ceiling, the 50M end-of-tape reserve).

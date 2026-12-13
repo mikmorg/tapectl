@@ -5344,19 +5344,20 @@ struct PlanRow {
     finding: Option<String>,
 }
 
-/// How many copies `volume plan` plans, and why (ADR-0012 item 220, OQ26).
-struct PlanCopies {
-    copies: i64,
+/// How many copies `volume plan` and `collection plan` plan, and why
+/// (ADR-0012 item 220, OQ26; item 347 Q26, finding U9).
+pub(crate) struct PlanCopies {
+    pub(crate) copies: i64,
     /// `--copies` was given, and is the number.
     given: bool,
-    /// The staged unit whose copy floor is the number, the largest among
-    /// them; `None` when `--copies` was given, or nothing is staged.
-    floor_of: Option<String>,
+    /// The planned unit whose copy floor is the number, the largest among
+    /// them; `None` when `--copies` was given, or nothing is planned.
+    pub(crate) floor_of: Option<String>,
 }
 
 impl PlanCopies {
     /// `copies_from` in `--json`.
-    fn from(&self) -> &'static str {
+    pub(crate) fn from(&self) -> &'static str {
         if self.given {
             "--copies"
         } else {
@@ -5367,15 +5368,21 @@ impl PlanCopies {
     /// The plan's heading, inside its parentheses: the number and what it
     /// is.
     fn describe(&self) -> String {
+        self.describe_among("staged")
+    }
+
+    /// [`PlanCopies::describe`], the units planned called `kind` units
+    /// ("staged" for `volume plan`, "planned" for `collection plan`).
+    pub(crate) fn describe_among(&self, kind: &str) -> String {
         let n = crate::render::plural(self.copies, "copy", "copies");
         match (&self.floor_of, self.given) {
             (_, true) => format!("{n}, as --copies asks"),
             (Some(unit), false) => format!(
-                "{n}: the copy floor of {unit}, the largest among the staged units; --copies \
+                "{n}: the copy floor of {unit}, the largest among the {kind} units; --copies \
                  plans another number"
             ),
             (None, false) => format!(
-                "{n}: no staged unit's copy floor could be read (its policy does not resolve); \
+                "{n}: no {kind} unit's copy floor could be read (its policy does not resolve); \
                  --copies plans another number"
             ),
         }
@@ -5395,6 +5402,19 @@ fn plan_copies(
     rows: &[PlanRow],
     given: Option<i64>,
 ) -> Result<PlanCopies> {
+    plan_copies_of(conn, config, rows.iter().map(|r| r.unit.as_str()), given)
+}
+
+/// [`plan_copies`] over the planned units named by `units`, in order:
+/// `--copies` when given, else the largest copy floor among them (ties to
+/// the first), 1 with none to read. `collection plan` asks it of its
+/// batches' units (finding U9).
+pub(crate) fn plan_copies_of<'a>(
+    conn: &Connection,
+    config: &Config,
+    units: impl IntoIterator<Item = &'a str>,
+    given: Option<i64>,
+) -> Result<PlanCopies> {
     if let Some(copies) = given {
         return Ok(PlanCopies {
             copies,
@@ -5404,11 +5424,11 @@ fn plan_copies(
     }
     let mut largest: Option<(i64, &str)> = None;
     let mut seen = std::collections::HashSet::new();
-    for row in rows {
-        if !seen.insert(row.unit.as_str()) {
+    for name in units {
+        if !seen.insert(name) {
             continue;
         }
-        let Some(unit) = crate::db::queries::get_unit_by_name(conn, &row.unit)? else {
+        let Some(unit) = crate::db::queries::get_unit_by_name(conn, name)? else {
             continue;
         };
         let resolved = match crate::policy::resolve(conn, config, &unit) {
@@ -5419,7 +5439,7 @@ fn plan_copies(
         let floor =
             crate::policy::coverage::copy_floor(config, resolved.copy_floor_base(), &unit.status);
         if largest.is_none_or(|(most, _)| floor > most) {
-            largest = Some((floor, row.unit.as_str()));
+            largest = Some((floor, name));
         }
     }
     Ok(match largest {

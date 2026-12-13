@@ -157,8 +157,13 @@ pub enum CollectionCommands {
     /// whatever another's problems.
     Plan {
         /// How many copies to count cartridges for (the batches stay the same)
-        #[arg(long, default_value = "2")]
-        copies: i64,
+        ///
+        /// Default: the largest copy floor among the units each collection's
+        /// plan holds (each unit's `min_copies`, or the sum of its
+        /// `copies_at` targets when that is larger), which the plan names,
+        /// as `volume plan` does
+        #[arg(long)]
+        copies: Option<i64>,
         /// Plan for tapes of this generation (LTO-5, LTO-6) instead of the drive's
         ///
         /// E.g. sizing batches for LTO-5 stock that an LTO-6 drive will
@@ -1382,7 +1387,7 @@ fn stranded_warning(label: &str, stranded: &[&std::path::Path]) -> Option<String
 fn cmd_plan(
     conn: &Connection,
     config: &Config,
-    copies: i64,
+    copies: Option<i64>,
     generation: Option<&str>,
     device: Option<&str>,
     policy_aware: bool,
@@ -1429,7 +1434,15 @@ fn cmd_plan(
         // ADR-0012 item 207: the staged units, which no batch holds, and the
         // write they wait for.
         let staged = staged_under(conn, &collection::canonical_root(lib)?, &owing)?;
-        rows.push((lib.name.clone(), packed, largest, tape, staged));
+        // Finding U9 (ADR-0012 item 347, Q26): the copies `volume plan`
+        // would plan for these units, `--copies` over it.
+        let planned = crate::cli::volume::plan_copies_of(
+            conn,
+            config,
+            packed.batches.iter().flat_map(|b| b.unit_names()),
+            copies,
+        )?;
+        rows.push((lib.name.clone(), packed, largest, tape, staged, planned));
     }
     // `--policy-aware` (issue #144): what each prioritised unit falls short
     // of, printed beside it so the order explains itself.
@@ -1437,7 +1450,7 @@ fn cmd_plan(
         shortfalls(
             conn,
             config,
-            rows.iter().flat_map(|(_, p, _, _, _)| p.batches.iter()),
+            rows.iter().flat_map(|(_, p, _, _, _, _)| p.batches.iter()),
         )?
     } else {
         std::collections::HashMap::new()
@@ -1446,7 +1459,8 @@ fn cmd_plan(
     if json_output {
         let mut json: Vec<serde_json::Value> = rows
             .iter()
-            .map(|(name, packed, largest, tape, staged)| {
+            .map(|(name, packed, largest, tape, staged, planned)| {
+                let copies = planned.copies;
                 let batches = &packed.batches;
                 let refused = &packed.refused;
                 let batch_json: Vec<serde_json::Value> = batches
@@ -1477,6 +1491,11 @@ fn cmd_plan(
                 serde_json::json!({
                     "collection": name,
                     "copies": copies,
+                    // Finding U9, additive as in `volume plan`: where
+                    // `copies` came from, "--copies" or "copy floor", and
+                    // the unit whose floor it is (null unless "copy floor").
+                    "copies_from": planned.from(),
+                    "copy_floor_unit": planned.floor_of,
                     "policy_aware": policy_aware,
                     "batches": batch_json,
                     "cartridges_needed": batches.len() as i64 * copies,
@@ -1498,7 +1517,10 @@ fn cmd_plan(
         json.extend(broken.iter().map(|(name, errors)| {
             serde_json::json!({
                 "collection": name,
+                // Nothing planned, so no floor to read: `--copies` or null.
                 "copies": copies,
+                "copies_from": copies.map(|_| "--copies"),
+                "copy_floor_unit": null,
                 "policy_aware": policy_aware,
                 "batches": null,
                 "cartridges_needed": null,
@@ -1513,14 +1535,15 @@ fn cmd_plan(
         }));
         crate::render::print_json(&serde_json::Value::Array(json));
     } else {
-        for (name, packed, largest, tape, staged) in &rows {
+        for (name, packed, largest, tape, staged, planned) in &rows {
+            let copies = planned.copies;
             let (batches, refused) = (&packed.batches, &packed.refused);
             if batches.is_empty() {
                 println!("collection \"{name}\": nothing pending");
             } else {
                 println!(
                     "collection \"{name}\" plan ({}):",
-                    crate::render::plural(copies, "copy", "copies")
+                    planned.describe_among("planned")
                 );
                 // ADR-0012 item 113: printed only when the drive declares
                 // post_warning_bytes; every other line is as before.

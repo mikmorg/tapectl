@@ -720,6 +720,72 @@ fn plans_need_no_drive_and_never_open_one() {
     );
 }
 
+/// U9 (ADR-0012 item 347, Q26): `collection plan` counts cartridges, by
+/// default, for the largest copy floor among the units it plans, as `volume
+/// plan` does (item 220), and names whose; `--copies` still sets the number.
+#[test]
+fn collection_plan_counts_the_largest_copy_floor_by_default() {
+    let (home, root, canonical) = home_and_root(&["alpha", "bravo"]);
+    let h = home.path();
+    exits(
+        h,
+        &[
+            "collection",
+            "add",
+            "photos",
+            &canonical,
+            "--tenant",
+            "media",
+        ],
+        0,
+    );
+    exits(h, &["collection", "sync"], 0);
+    exits(h, &["location", "add", "vault"], 0);
+    let args = ["--json", "collection", "plan", "--generation", "LTO-6"];
+
+    // Both at `[defaults] min_copies`, 2.
+    let plan = json(&exits(h, &args, 0));
+    assert_eq!(plan[0]["copies"], 2, "{plan}");
+    assert_eq!(plan[0]["copies_from"], "copy floor", "{plan}");
+
+    // bravo's policy asks three copies at the vault: its floor is 3.
+    let dotfile = root.path().join("bravo/.tapectl-unit.toml");
+    let mut d = tapectl::unit::dotfile::read_dotfile(&dotfile).unwrap();
+    d.copies_at = Some([("vault".to_string(), 3)].into_iter().collect());
+    tapectl::unit::dotfile::write_dotfile(&dotfile, &d).unwrap();
+    let plan = json(&exits(h, &args, 0));
+    assert_eq!(plan[0]["copies"], 3, "{plan}");
+    assert_eq!(plan[0]["copy_floor_unit"], "photos/bravo", "{plan}");
+    let batches = plan[0]["batches"].as_array().unwrap().len() as i64;
+    assert_eq!(plan[0]["cartridges_needed"], batches * 3, "{plan}");
+    let out = exits(h, &["collection", "plan", "--generation", "LTO-6"], 0);
+    assert!(
+        stdout(&out).contains(
+            "collection \"photos\" plan (3 copies: the copy floor of photos/bravo, the largest \
+             among the planned units; --copies plans another number):"
+        ),
+        "{}",
+        shown(&out)
+    );
+
+    let plan = json(&exits(
+        h,
+        &[
+            "--json",
+            "collection",
+            "plan",
+            "--copies",
+            "5",
+            "--generation",
+            "LTO-6",
+        ],
+        0,
+    ));
+    assert_eq!(plan[0]["copies"], 5, "{plan}");
+    assert_eq!(plan[0]["copies_from"], "--copies", "{plan}");
+    assert!(plan[0]["copy_floor_unit"].is_null(), "{plan}");
+}
+
 /// ADR-0012 item 220 (OQ26): `volume plan` plans, by default, the largest
 /// copy floor among the staged units it plans, and says whose; `--copies`
 /// still sets the number, and says so.
