@@ -4293,7 +4293,8 @@ impl SealedPending {
 /// With the marker passed in as a parameter, the hook is testable by passing
 /// `Some(path)` and no test ever touches the environment.
 fn park_marker_from_env() -> Option<String> {
-    std::env::var("TAPECTL_TEST_PAUSE_AFTER_PLAN").ok()
+    crate::test_hook::read("TAPECTL_TEST_PAUSE_AFTER_PLAN")
+        .map(|v| v.to_string_lossy().into_owned())
 }
 
 // Nine parameters, one over clippy's threshold. Grouping them into a struct

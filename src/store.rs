@@ -2265,7 +2265,7 @@ pub const TEST_EARLY_WARNING_AT: &str = "TAPECTL_TEST_EARLY_WARNING_AT";
 ///   output and in the session log before the first byte is written, and
 ///   the device's journal names the first refusal as the hook's.
 fn test_early_warning_at_from_env() -> Option<std::result::Result<u64, String>> {
-    let raw = std::env::var_os(TEST_EARLY_WARNING_AT)?;
+    let raw = crate::test_hook::read(TEST_EARLY_WARNING_AT)?;
     Some(parse_test_early_warning_at(&raw.to_string_lossy()))
 }
 
@@ -2327,7 +2327,7 @@ pub const TEST_LBP_CORRUPT_BLOCK: &str = "TAPECTL_TEST_LBP_CORRUPT_BLOCK";
 /// - it is loud: the open prints it on stderr, once, and in the session log
 ///   before the first byte is written.
 fn test_lbp_corrupt_block_from_env() -> Option<String> {
-    std::env::var_os(TEST_LBP_CORRUPT_BLOCK).map(|raw| raw.to_string_lossy().into_owned())
+    crate::test_hook::read(TEST_LBP_CORRUPT_BLOCK).map(|raw| raw.to_string_lossy().into_owned())
 }
 
 /// What [`lbp_corrupt_hook`] gives an open the hook applies to: the block
@@ -3744,9 +3744,10 @@ mod tests {
         let src = include_str!("store.rs");
         let body = src.split("#[cfg(test)]\nmod tests").next().unwrap();
         assert_eq!(
-            body.matches("var_os(TEST_LBP_CORRUPT_BLOCK)").count(),
+            body.matches("test_hook::read(TEST_LBP_CORRUPT_BLOCK)")
+                .count(),
             1,
-            "read in one place"
+            "read in one place, through the one test-hook reader (A13)"
         );
         assert_eq!(
             body.matches("test_lbp_corrupt_block_from_env().as_deref()")
