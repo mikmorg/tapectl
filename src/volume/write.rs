@@ -2356,12 +2356,27 @@ pub(crate) fn capacity_numbers(layout: &Layout) -> Result<CapacityNumbers> {
     })
 }
 
-/// Removes a rehearsal's session directory however the rehearsal ends.
-struct RemoveOnDrop(PathBuf);
+/// Removes a session directory however the work that made it ends: a
+/// rehearsal's always, and a write's until [`Self::keep`] says rows now name
+/// it (W2, ADR-0012 item 347 Q14).
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl RemoveOnDrop {
+    fn new(dir: PathBuf) -> Self {
+        Self(Some(dir))
+    }
+
+    /// Keep the directory after all: something now names it.
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Some(dir) = &self.0 {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -2437,7 +2452,7 @@ pub(crate) fn rehearse_write_capacity(
     let session_dir = PathBuf::from(&config.staging.directory)
         .join("sessions")
         .join(format!("rehearsal-{label}-{}", Uuid::new_v4()));
-    let _cleanup = RemoveOnDrop(session_dir.clone());
+    let _cleanup = RemoveOnDrop::new(session_dir.clone());
     let phase = progress::phase("rewrite-capacity-rehearsal", None);
     let (built, _inputs) = build_write_layout(
         conn,
@@ -2654,6 +2669,12 @@ fn volume_write_in_contact<'c>(
     // calls the same function before it erases anything. Every write is
     // planned first by `build_span_layout`, the one planner (ADR-0012 items
     // 288 and 289).
+    // W2 (ADR-0012 item 347 Q14): every refusal from here until `plan()`
+    // commits the rows that name this directory removes it. No row names it
+    // before then, so a directory a refused write left would be an orphan
+    // only `stage clean --force` reclaims, holding a full set of envelopes.
+    // Armed before the build, whose own early returns it covers too.
+    let session_dir_guard = RemoveOnDrop::new(session_dir.clone());
     let phase = progress::phase("build", None);
     let write_build = WriteBuild {
         label,
@@ -2854,6 +2875,8 @@ fn volume_write_in_contact<'c>(
 
     let phase = progress::phase("plan", None);
     let planned = validated.plan(conn, volume_id, &inputs.units)?;
+    // The rows name the session directory now: a resume needs it.
+    session_dir_guard.keep();
     phase.done();
     // From here the session's `writes` rows exist (issue #408): an error
     // no outcome classifies leaves it resumable — exit 4, never 2.
@@ -26025,6 +26048,120 @@ mod tests {
                     ("health-sweep", "ok"),
                 ]
             );
+        }
+
+        /// W2 (review round 1, ADR-0012 item 347 Q14): a write refused after
+        /// `build_span_layout` made its session directory removes it — no
+        /// `writes` row names it, so `stage clean` would only ever call it an
+        /// orphan. Each refusal is named by its own text. The positive
+        /// control is an L2 abort: `plan()` committed rows naming its
+        /// directory, so it stays.
+        #[test]
+        fn a_write_refused_after_the_build_leaves_no_session_directory() {
+            fn rot(tmp: &std::path::Path) {
+                let slice_path = tmp.join("slices").join("slice_1.age");
+                let mut bytes = fs::read(&slice_path).unwrap();
+                bytes[0] ^= 0xFF;
+                fs::write(&slice_path, bytes).unwrap();
+            }
+            fn write(
+                label: &str,
+                store: &mut dyn Store,
+                prewrite_hash: bool,
+                rotted: bool,
+            ) -> (String, usize) {
+                write_on(label, store, prewrite_hash, rotted, None)
+            }
+            fn write_on(
+                label: &str,
+                store: &mut dyn Store,
+                prewrite_hash: bool,
+                rotted: bool,
+                volume_capacity: Option<i64>,
+            ) -> (String, usize) {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let (conn, mut config, _) = swept_write_fixture(label, tmp.path());
+                config.backends.lto[0].capacity_override = Some("2400G".into());
+                if let Some(bytes) = volume_capacity {
+                    conn.execute("UPDATE volumes SET capacity_bytes = ?1", params![bytes])
+                        .unwrap();
+                }
+                if rotted {
+                    rot(tmp.path());
+                }
+                let paths = TapectlPaths::new(tmp.path().join("home"));
+                let err = volume_write(
+                    &conn,
+                    &paths,
+                    &config,
+                    WriteRequest::new(
+                        label,
+                        WriteFlags {
+                            prewrite_hash,
+                            assume_yes: true,
+                            ..WriteFlags::default()
+                        },
+                    ),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store),
+                )
+                .err()
+                .map_or_else(|| "SEALED".to_string(), |e| e.to_string());
+                let sessions = fs::read_dir(tmp.path().join("staging").join("sessions"))
+                    .map(|d| d.count())
+                    .unwrap_or(0);
+                (err, sessions)
+            }
+
+            // Positive control: the session directory is where this looks,
+            // and a write whose rows name it keeps it.
+            let (err, kept) = write("W2-KEEP", &mut MemStore::new(512 * 1024), false, true);
+            assert!(err.contains("hash mismatch at position"), "{err}");
+            assert_eq!(kept, 1, "an aborted session keeps its directory: {err}");
+
+            // The pre-flight validate (`--prewrite-hash` finds the rot).
+            let (err, left) = write("W2-PRE", &mut MemStore::new(512 * 1024), true, true);
+            assert!(err.contains("failed pre-write validation"), "{err}");
+            assert_eq!(left, 0, "pre-flight refusal: {err}");
+
+            // A signal during `--prewrite-hash`'s read.
+            crate::signal::interrupt_this_thread(true);
+            let (err, left) = write("W2-SIG", &mut MemStore::new(512 * 1024), true, false);
+            crate::signal::interrupt_this_thread(false);
+            assert!(err.contains("nothing was written"), "{err}");
+            assert_eq!(left, 0, "interrupted pre-flight: {err}");
+
+            // The wrong cartridge (another volume's File 0).
+            let mut foreign = MemStore::new(512 * 1024);
+            fw_put_file(
+                &mut foreign,
+                0,
+                fw_id_thunk_bytes("OTHER", "00000000-0000-0000-0000-000000000000", 8),
+            );
+            let (err, left) = write("W2-WRONG", &mut foreign, false, false);
+            assert!(
+                err.contains("refusing to write volume \"W2-WRONG\""),
+                "{err}"
+            );
+            assert_eq!(left, 0, "wrong cartridge: {err}");
+
+            // The check at contact: the medium the store reports is too small.
+            let mut small = MemStore::new(512 * 1024).with_usable_bytes(1024);
+            let (err, left) = write("W2-CAP", &mut small, false, false);
+            assert!(err.contains("failed validation at contact"), "{err}");
+            assert_eq!(left, 0, "refusal at contact: {err}");
+
+            // A volume too small for any slice: the planner's own refusal,
+            // ahead of the pre-flight's capacity check (which the planner,
+            // placing against the same budget, leaves nothing to find).
+            let (err, left) = write_on(
+                "W2-FULL",
+                &mut MemStore::new(512 * 1024),
+                false,
+                false,
+                Some(1 << 20),
+            );
+            assert!(err.contains("no staged slice fits"), "{err}");
+            assert_eq!(left, 0, "the planner's refusal: {err}");
         }
 
         /// ADR-0012's 2026-09-30 (later) amendment, through the whole
