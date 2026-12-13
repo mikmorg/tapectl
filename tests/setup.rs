@@ -202,6 +202,15 @@ fn yes_with_the_needed_flags_finishes_a_working_home() {
             "{t}"
         );
     }
+    // U10 (ADR-0012 item 347, Q26): the catalog is backed up DAILY, as
+    // contrib's timer for the service-user path backs it up (2026-09-24 item
+    // 5: a backup after every session), not only on Sunday nights.
+    let backup_timer = std::fs::read_to_string(w.units().join("tapectl-backup.timer")).unwrap();
+    assert!(
+        backup_timer.contains("\nOnCalendar=*-*-* 03:00:00\n"),
+        "{backup_timer}"
+    );
+    assert!(stdout.contains("a daily copy of the catalog"), "{stdout}");
     assert!(
         stdout.contains("systemctl --user daemon-reload && systemctl --user enable --now"),
         "{stdout}"

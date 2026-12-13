@@ -917,12 +917,14 @@ pub fn unit_files(
             UNIT_FILES[1],
             "# Written by `tapectl setup`.\n\
              [Unit]\n\
-             Description=Weekly tapectl catalog backup\n\
+             Description=Daily tapectl catalog backup\n\
              \n\
              [Timer]\n\
-             # Weekly, Sunday night. After a write session, a backup at once:\n\
+             # Daily, in the small hours, as contrib's timer: a backup after\n\
+             # every session (ADR-0012, 2026-09-24 item 5; item 347 Q26). For a\n\
+             # copy the moment a write session ends:\n\
              # systemctl --user start tapectl-backup.service\n\
-             OnCalendar=Sun *-*-* 03:00:00\n\
+             OnCalendar=*-*-* 03:00:00\n\
              # A machine that was off then backs up at its next start.\n\
              Persistent=true\n\
              RandomizedDelaySec=15m\n\
@@ -1741,7 +1743,7 @@ impl Setup<'_> {
             return Ok(());
         }
         println!(
-            "  a weekly copy of the catalog to another disk, and a weekly `tapectl audit`, as \
+            "  a daily copy of the catalog to another disk, and a weekly `tapectl audit`, as \
              systemd user timers that run as {}",
             self.facts.user
         );
