@@ -2126,7 +2126,8 @@ fn check_collection_unsynced(ctx: &Ctx<'_>) -> Result<Findings> {
                 if names.len() == 1 { "is" } else { "are" },
                 if names.len() == 1 { "it" } else { "them" },
             ),
-            action: format!("tapectl collection sync {}", lib.name),
+            // `collection sync` takes no NAME: it syncs every collection (U1).
+            action: "tapectl collection sync".to_string(),
         });
     }
     Ok(f)

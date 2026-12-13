@@ -2240,7 +2240,8 @@ loop. `status` counts such a unit as pending (`unstaged`), and so does
 `collection_unsynced` names the folders under a `[[collections]]` root that
 are not units, so a new folder cannot sit unnoticed between runs of
 `collection sync`: one warning per collection (exit 1), the fix
-`tapectl collection sync NAME`, and `status` shows the count as `not units`.
+`tapectl collection sync` (it syncs every collection), and `status` shows
+the count as `not units`.
 
 ### Reports
 

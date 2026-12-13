@@ -615,8 +615,9 @@ impl HomeScreen {
                 }
             });
         }
-        if let Some((collection, _)) = self.unsynced.first() {
-            next.push(format!("tapectl collection sync {collection}"));
+        // `collection sync` takes no NAME: it syncs every collection (U1).
+        if !self.unsynced.is_empty() {
+            next.push("tapectl collection sync".to_string());
         }
         if collection_run.is_none() && !self.unstaged.is_empty() {
             let units: Vec<&String> = self.unstaged.iter().collect();
@@ -1857,7 +1858,13 @@ mod tests {
         });
         let screen = gather(&c.conn, &config).unwrap();
         assert_eq!(screen.unsynced, [("keepsake".to_string(), 1)]);
-        assert_eq!(screen.next_commands(), ["tapectl collection sync keepsake"]);
+        assert_eq!(screen.next_commands(), ["tapectl collection sync"]);
+        // U1 (ADR-0012 item 347, Q14): the printed command parses as shown;
+        // `collection sync` takes no NAME and syncs every collection.
+        use clap::Parser;
+        let line = &screen.next_commands()[0];
+        crate::cli::Cli::try_parse_from(line.split(' '))
+            .unwrap_or_else(|e| panic!("{line:?} does not parse: {e}"));
         let text = render_overview(&Overview::Read(Box::new(screen)));
         assert!(text.contains("1 folder under collections"), "{text}");
     }
