@@ -1125,8 +1125,9 @@ pub struct ExpectedVolume {
 /// The steps of a rewrite that touch the drive.
 pub trait RewriteSteps {
     /// The quiet-host question `volume write` asks (ADR-0012 2026-09-24 item
-    /// 7), asked ONCE here, before the read and long before the erase: the
-    /// write after the erase must never be refused over it.
+    /// 7), asked ONCE per invocation: by a rewrite before the read and long
+    /// before the erase, by `--resume` before it finishes (W7, ADR-0012 item
+    /// 347). The write after the erase must never be refused over it.
     fn host_preflight(&self, what: &str) -> Result<()>;
     /// What the write would refuse, rehearsed on the real thing: the new
     /// volume's Layout is built from the staged slices exactly as the write
@@ -1272,9 +1273,11 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
                     allow_missing_escrow: self.allow_missing_escrow,
                     prewrite_hash: self.prewrite_hash,
                     full_confirm: true,
-                    // The quiet-host question was asked once, at the start (see
-                    // `host_preflight`); it is not asked again with the cartridge
-                    // erased and the slices staged.
+                    // The quiet-host question was asked once in this
+                    // invocation (`host_preflight`), by `rewrite` before its
+                    // read or by `resume` before `finish_from`; it is not
+                    // asked again with the cartridge erased and the slices
+                    // staged (W7, ADR-0012 item 347).
                     assume_yes: true,
                 },
             )
@@ -1295,7 +1298,8 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
                     allow_missing_escrow: false,
                     prewrite_hash: self.prewrite_hash,
                     full_confirm: true,
-                    assume_yes: false,
+                    // As in `write`: asked once in this invocation, not again.
+                    assume_yes: true,
                 },
             ),
             write::WriteDrive::device(self.device, crate::cli::volume::DEFAULT_BLOCK_SIZE),
@@ -1947,6 +1951,11 @@ pub fn resume(
             return Ok(report);
         }
     }
+    // W7 (ADR-0012 item 347, Q24): the quiet-host question a fresh rewrite
+    // asks before its read, asked here before the erase, the init or the
+    // write `finish_from` may run, and answered by `--yes`. Once: the write
+    // and the resumed write after it pass `--yes` on.
+    steps.host_preflight(&format!("volume rewrite --resume \"{destination}\""))?;
     finish_from(conn, config, steps, pending, keep_staging, &mut report)?;
     Ok(report)
 }
@@ -2734,6 +2743,9 @@ mod tests {
         written_scope: RefCell<Option<Vec<i64>>>,
         /// The catalog-only asks, in order (`host ...`, `write_preflight ...`).
         asked: RefCell<Vec<String>>,
+        /// The quiet-host question is answered "no" (or declined with no
+        /// terminal and no `--yes`).
+        fail_host: Cell<bool>,
         fail_write_preflight: Cell<bool>,
         /// What the fake rehearsal reports on success.
         capacity: Cell<Option<write::CapacityNumbers>>,
@@ -2764,6 +2776,7 @@ mod tests {
                 serial: RefCell::new(Some(SERIAL.to_string())),
                 written_scope: RefCell::new(None),
                 asked: RefCell::new(Vec::new()),
+                fail_host: Cell::new(false),
                 fail_write_preflight: Cell::new(false),
                 capacity: Cell::new(None),
                 capacity_refusal: Cell::new(None),
@@ -2801,6 +2814,11 @@ mod tests {
     impl RewriteSteps for Fake<'_> {
         fn host_preflight(&self, what: &str) -> Result<()> {
             self.asked.borrow_mut().push(format!("host {what}"));
+            if self.fail_host.get() {
+                return Err(TapectlError::Other(format!(
+                    "{what} on a host that is not quiet refused"
+                )));
+            }
             Ok(())
         }
 
@@ -4266,6 +4284,91 @@ mod tests {
         assert_eq!(calls.iter().filter(|c| c.starts_with("erase")).count(), 2);
         assert_eq!(volume_status(&s.w.conn, "NEW"), "sealed");
         assert!(holds(&s.w.conn).unwrap().is_empty());
+    }
+
+    /// W7, ADR-0012 item 347 (Q24): `volume rewrite --resume` asks the
+    /// quiet-host question before `finish_from`, as a fresh rewrite asks it
+    /// before its read: a "no" leaves the cartridge unerased and the record
+    /// where it stopped, and a "yes" is asked once, never again by the erase,
+    /// the init or the write after it.
+    #[test]
+    fn a_resumed_rewrite_asks_the_quiet_host_question_once_before_it_finishes() {
+        let s = scene(1);
+        let fake = Fake::new(&s);
+        fake.fail_erase.set(true);
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+        assert_eq!(
+            scalar::<String>(&s.w.conn, "SELECT state FROM pending_rewrites"),
+            "retired"
+        );
+        fake.fail_erase.set(false);
+        fake.asked.borrow_mut().clear();
+
+        fake.fail_host.set(true);
+        let before = fake.calls();
+        let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("volume rewrite --resume \"NEW\" on a host that is not quiet"),
+            "{err}"
+        );
+        assert_eq!(fake.calls(), before, "nothing touched the drive");
+        assert_eq!(
+            scalar::<String>(&s.w.conn, "SELECT state FROM pending_rewrites"),
+            "retired",
+            "the record is where it stopped"
+        );
+        assert_eq!(volume_status(&s.w.conn, "SRC"), "retired");
+
+        fake.fail_host.set(false);
+        fake.asked.borrow_mut().clear();
+        let report = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap();
+        assert!(report.resumed);
+        assert_eq!(
+            *fake.asked.borrow(),
+            ["host volume rewrite --resume \"NEW\""],
+            "the quiet-host question once, before the erase"
+        );
+        assert_eq!(
+            &fake.calls()[before.len()..],
+            ["erase SRC", "init NEW", "write NEW"]
+        );
+        assert_eq!(volume_status(&s.w.conn, "NEW"), "sealed");
+    }
+
+    /// W7, ADR-0012 item 347 (Q24): the question a rewrite or its `--resume`
+    /// asked once is not asked again by the write or the resumed write it
+    /// runs after the erase: both pass `--yes` on, so a session with no
+    /// terminal does not decline halfway through the window, whatever
+    /// `--yes` the operator gave.
+    #[test]
+    fn the_drive_steps_write_and_resume_do_not_ask_the_question_again() {
+        const SRC: &str = include_str!("rewrite.rs");
+        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(
+            prod.len() < SRC.len(),
+            "positive control: split found tests"
+        );
+        let impl_at = prod
+            .find("impl RewriteSteps for DriveRewriteSteps<'_> {")
+            .expect("the drive's steps");
+        let steps = &prod[impl_at..];
+        for f in [
+            "    fn write(&self, label: &str, only_stage_sets: Option<&[i64]>) -> Result<()> {",
+            "    fn resume_write(&self, label: &str) -> Result<()> {",
+        ] {
+            let start = steps.find(f).unwrap_or_else(|| panic!("no {f}"));
+            let body = &steps[start..start + steps[start..].find("\n    }\n").unwrap()];
+            assert_eq!(
+                body.matches("assume_yes: true").count(),
+                1,
+                "{f}: passes --yes on: {body}"
+            );
+            assert!(!body.contains("assume_yes: false"), "{f}: {body}");
+        }
     }
 
     #[test]
