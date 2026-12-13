@@ -26,8 +26,8 @@ use tapectl::config::{Config, LtoBackendConfig, StagingConfig, TapectlPaths};
 use tapectl::store::{Evidence, MismatchKind, Store, TapeStore, Tier};
 use tapectl::volume::format::{self, ParsedIndexEntry};
 use tapectl::volume::layout::{
-    generate_front_index, generate_id_thunk_v2, generate_seal_marker, generate_system_guide_v2,
-    FrontIndexFile, IdThunkV2Params,
+    generate_file0, generate_front_index, generate_recovery_guide, generate_seal_marker,
+    File0Params, FrontIndexFile,
 };
 use tapectl::volume::layout_model::{CapacityBudget, ContentSource, Layout, LayoutEntry, ZoneKind};
 use tapectl::{db, staging, tenant, unit, volume};
@@ -1456,7 +1456,7 @@ fn write_hand_corrupted_volume(device: &str, block_size: usize, label: &str) -> 
     const CORRUPTED_POSITION: i32 = 5;
 
     let created_at = "2026-07-28T00:00:00Z";
-    let id_thunk_text = generate_id_thunk_v2(&IdThunkV2Params {
+    let id_thunk_text = generate_file0(&File0Params {
         label,
         uuid: "11111111-2222-3333-4444-555555555555",
         media_type: "LTO-6",
@@ -1475,7 +1475,7 @@ fn write_hand_corrupted_volume(device: &str, block_size: usize, label: &str) -> 
         // bytes are unchanged.
         cartridge_identity_source: None,
     });
-    let guide_text = generate_system_guide_v2(label, TOTAL_FILES);
+    let guide_text = generate_recovery_guide(label, TOTAL_FILES);
     let restore_text = tapectl::volume::heir::RESTORE_SH.to_string();
 
     // Two data slices; arbitrary bytes are fine — `--verify`/`chain_walk`

@@ -105,7 +105,7 @@ mod tests {
 
     /// The on-tape writer string is still exactly `CARGO_PKG_VERSION`.
     ///
-    /// Both `volume::write` sites — the ID thunk (`IdThunkV2Params`) and
+    /// Both `volume::write` sites — the ID thunk (`File0Params`) and
     /// `BuildInputs` (which reaches `MANIFEST.toml`) — sit inside functions
     /// that need a database and a drive, and `tests/on_tape_golden.rs` pins
     /// the bytes only from synthetic `0.1.0-test` inputs, so neither can

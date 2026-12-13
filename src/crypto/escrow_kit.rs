@@ -4981,11 +4981,11 @@ mod tests {
         }
     }
 
-    /// The pair check as File 1 (`layout::generate_system_guide_v2`, the
+    /// The pair check as File 1 (`layout::generate_recovery_guide`, the
     /// guide on every tape) words it: its two backquoted commands, as the
     /// sheet's two indented command lines.
     fn file1_pair_check() -> String {
-        let guide = crate::volume::layout::generate_system_guide_v2("L6-0001", 4);
+        let guide = crate::volume::layout::generate_recovery_guide("L6-0001", 4);
         let guide = flat(&guide);
         let span = |from: usize, start: &str| -> (String, usize) {
             let at = guide[from..]

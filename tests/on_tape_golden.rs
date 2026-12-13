@@ -402,9 +402,9 @@
 use tapectl::idmap::{self, IdKind, IdRow};
 use tapectl::volume::filetable::{self, Kind, Row};
 use tapectl::volume::layout::{
-    generate_front_index, generate_id_thunk_v2, generate_manifest_toml_at, generate_recovery_md_at,
-    generate_seal_marker_requiring_at, generate_short_seal_marker_requiring_at,
-    generate_system_guide_v2_for_media, FrontIndexFile, IdThunkV2Params, REQUIRES,
+    generate_file0, generate_front_index, generate_manifest_toml_at,
+    generate_recovery_guide_for_media, generate_recovery_md_at, generate_seal_marker_requiring_at,
+    generate_short_seal_marker_requiring_at, File0Params, FrontIndexFile, REQUIRES,
 };
 use tapectl::volume::manifest::{ManifestSlice, ManifestUnit};
 
@@ -493,7 +493,7 @@ load_count_at_write = 7
 
 #[test]
 fn layout3_file_0_id_thunk() {
-    let params = IdThunkV2Params {
+    let params = File0Params {
         label: "L8-0001",
         uuid: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
         media_type: "LTO-8",
@@ -508,7 +508,7 @@ fn layout3_file_0_id_thunk() {
         created_at: "2026-11-21T10:00:00+00:00",
         cartridge_identity_source: Some("mam"),
     };
-    assert_pinned_text("file-0", &generate_id_thunk_v2(&params), FILE_0);
+    assert_pinned_text("file-0", &generate_file0(&params), FILE_0);
 }
 
 fn slice(
@@ -3239,12 +3239,12 @@ fewer, and its seal marker says where it ended ("Where the tape ended").
 "####;
 
 /// File 1, the system guide, of an LTO-8 tape of nine files, as `build()` makes it
-/// (`generate_system_guide_v2_for_media(label, total_files, media_type)`). It reads no
+/// (`generate_recovery_guide_for_media(label, total_files, media_type)`). It reads no
 /// clock. The drives that read the generation and the capacity sentence come from the
 /// media type, so an LTO-6 tape's guide is pinned beside it.
 #[test]
 fn layout3_file_1_system_guide_lto8() {
-    let text = generate_system_guide_v2_for_media("L8-0001", 9, "LTO-8");
+    let text = generate_recovery_guide_for_media("L8-0001", 9, "LTO-8");
     assert_pinned_text("file-1-lto8", &text, FILE_1_LTO8);
 }
 
@@ -5184,7 +5184,7 @@ fewer, and its seal marker says where it ended ("Where the tape ended").
 /// (`guide_capacity`), so it is pinned whole beside it.
 #[test]
 fn layout3_file_1_system_guide_lto6() {
-    let text = generate_system_guide_v2_for_media("L6-0001", 9, "LTO-6");
+    let text = generate_recovery_guide_for_media("L6-0001", 9, "LTO-6");
     assert_pinned_text("file-1-lto6", &text, FILE_1_LTO6);
 }
 

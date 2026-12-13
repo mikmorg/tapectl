@@ -1116,7 +1116,10 @@ mod tests {
             (&["volume", "write", "L"], "write"),
             (&["volume", "resume", "L"], "resume"),
             (&["volume", "verify", "L"], "verify"),
-            (&["volume", "read-slices", "--from", "L", "u"], "read-slices"),
+            (
+                &["volume", "read-slices", "--from", "L", "u"],
+                "read-slices",
+            ),
             (&["volume", "compact-read", "L"], "compact-read"),
             (&["volume", "compact-write", "--to", "L"], "compact-write"),
             (&["volume", "compact", "S", "--to", "L"], "compact,"),

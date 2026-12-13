@@ -5789,22 +5789,21 @@ mod tests {
     #[test]
     fn identify_json_is_one_object_with_the_catalogs_view() {
         let conn = crate::db::open_memory().unwrap();
-        let file0 =
-            crate::volume::layout::generate_id_thunk_v2(&crate::volume::layout::IdThunkV2Params {
-                label: "L6-0001",
-                uuid: "uuid-1",
-                media_type: "LTO-6",
-                tapectl_version: "1.9.0",
-                nominal_capacity: 1,
-                mam_capacity: 0,
-                total_files: 8,
-                mam_manufacturer: "",
-                mam_serial: "EW7VWMVKF6",
-                mam_length: 0,
-                mam_loads: 0,
-                created_at: "2026-11-04T00:00:00Z",
-                cartridge_identity_source: Some("mam"),
-            });
+        let file0 = crate::volume::layout::generate_file0(&crate::volume::layout::File0Params {
+            label: "L6-0001",
+            uuid: "uuid-1",
+            media_type: "LTO-6",
+            tapectl_version: "1.9.0",
+            nominal_capacity: 1,
+            mam_capacity: 0,
+            total_files: 8,
+            mam_manufacturer: "",
+            mam_serial: "EW7VWMVKF6",
+            mam_length: 0,
+            mam_loads: 0,
+            created_at: "2026-11-04T00:00:00Z",
+            cartridge_identity_source: Some("mam"),
+        });
         let id = write::Identified {
             text: file0.clone(),
             contradiction: None,

@@ -853,23 +853,22 @@ mod tests {
 
     /// A tape whose File 0 is a real v2 ID thunk for `label` / `uuid`.
     fn tape(label: &str, uuid: &str) -> crate::store::MemStore {
-        let thunk =
-            crate::volume::layout::generate_id_thunk_v2(&crate::volume::layout::IdThunkV2Params {
-                label,
-                uuid,
-                media_type: "LTO-6",
-                tapectl_version: "0.0.0-test",
-                nominal_capacity: 2_500_000_000_000,
-                mam_capacity: 2_400_000_000_000,
-                total_files: 6,
-                mam_manufacturer: "TESTCO",
-                mam_serial: "",
-                mam_length: 846,
-                mam_loads: 1,
-                created_at: "2026-10-15T00:00:00Z",
-                cartridge_identity_source: None,
-            })
-            .into_bytes();
+        let thunk = crate::volume::layout::generate_file0(&crate::volume::layout::File0Params {
+            label,
+            uuid,
+            media_type: "LTO-6",
+            tapectl_version: "0.0.0-test",
+            nominal_capacity: 2_500_000_000_000,
+            mam_capacity: 2_400_000_000_000,
+            total_files: 6,
+            mam_manufacturer: "TESTCO",
+            mam_serial: "",
+            mam_length: 846,
+            mam_loads: 1,
+            created_at: "2026-10-15T00:00:00Z",
+            cartridge_identity_source: None,
+        })
+        .into_bytes();
         let mut store = crate::store::MemStore::new(4096);
         store
             .execute(

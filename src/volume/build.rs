@@ -28,7 +28,7 @@ use crate::staging;
 use super::format;
 use super::heir;
 use super::index::{self, IndexFiles};
-use super::layout::{self, FrontIndexFile, IdThunkV2Params};
+use super::layout::{self, File0Params, FrontIndexFile};
 use super::layout_model::{
     CapacityBudget, ContentSource, KeyAvailability, Layout, LayoutEntry, LayoutError, Placement,
     PlanClass, SliceCheck, ZoneKind,
@@ -182,7 +182,7 @@ pub struct BuildInputs {
     /// `chrono::Utc::now().to_rfc3339()`) rather than `build()` reading the
     /// clock, so a test can hold it constant across two `build()` calls and
     /// check the ID thunk for byte-identity like every other deterministic
-    /// zone — see `IdThunkV2Params::created_at`'s doc comment.
+    /// zone — see `File0Params::created_at`'s doc comment.
     pub created_at: String,
 
     // --- capacity (becomes Layout::budget) ---
@@ -371,7 +371,7 @@ pub fn build_with_plan_bound(
     // are pure functions of (label, total_files); the ID thunk's `created_at`
     // is injected from `inputs` (T6 review finding #5) rather than read from
     // the clock in here, so build-twice byte-identity is testable for it too.
-    let id_thunk_params = IdThunkV2Params {
+    let id_thunk_params = File0Params {
         label: &inputs.label,
         uuid: &inputs.volume_uuid,
         media_type: &inputs.media_type,
@@ -389,7 +389,7 @@ pub fn build_with_plan_bound(
     // `requires` (`volume-format-v3.md` §1.2, D1): empty on every Layout 3
     // tape, in File 0 and in the seal (the placeholder below states the same).
     let requires = layout::REQUIRES;
-    let id_thunk_bytes = layout::generate_id_thunk_v2_requiring(&id_thunk_params, requires);
+    let id_thunk_bytes = layout::generate_file0_requiring(&id_thunk_params, requires);
     let (id_thunk_path, id_thunk_size, id_thunk_hash) =
         materialize(session_dir, "0000_id_thunk", id_thunk_bytes.as_bytes())?;
     entries.push(LayoutEntry {
@@ -401,7 +401,7 @@ pub fn build_with_plan_bound(
     });
 
     let guide_bytes =
-        layout::generate_system_guide_v2_for_media(&inputs.label, total_files, &inputs.media_type);
+        layout::generate_recovery_guide_for_media(&inputs.label, total_files, &inputs.media_type);
     let (guide_path, guide_size, guide_hash) =
         materialize(session_dir, "0001_system_guide", guide_bytes.as_bytes())?;
     entries.push(LayoutEntry {
@@ -2845,7 +2845,7 @@ mod tests {
         let total_files = layout.entries.len() as i32;
 
         let file0 = zone_text(&layout, |k| matches!(k, ZoneKind::IdThunk));
-        let want = layout::generate_id_thunk_v2(&IdThunkV2Params {
+        let want = layout::generate_file0(&File0Params {
             label: &inputs.label,
             uuid: &inputs.volume_uuid,
             media_type: &inputs.media_type,

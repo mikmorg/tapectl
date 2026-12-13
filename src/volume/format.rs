@@ -1,6 +1,6 @@
 //! Parsers for the plaintext front index (File 3), seal marker (File M), and
 //! ID thunk (File 0) — the reader half of `layout.rs`'s `generate_front_index`
-//! / `generate_seal_marker` / `generate_id_thunk_v2` writer half. Normative
+//! / `generate_seal_marker` / `generate_file0` writer half. Normative
 //! grammar: `docs/design/volume-format-v3.md` §1.1, §1.2, §4 and §5 (Layout
 //! Version 3); self-consistency rules: `docs/design/v2-open-questions.md`
 //! §2.5, carried unchanged.
@@ -970,7 +970,7 @@ fn damaged_file0_readable(raw: &str, why: &TapectlError) -> Result<()> {
 /// against the Layout it is about to continue — `docs/design/layout-session.md`:
 /// "rewind, read file 0, require ID-thunk identity match (label + uuid) —
 /// mismatch = divergence = quarantine, not overwrite." Everything else in
-/// the ID thunk (`layout::generate_id_thunk_v2`'s `magic`, `layout_version`,
+/// the ID thunk (`layout::generate_file0`'s `magic`, `layout_version`,
 /// `tapectl_version`, capacities, `created_at`, and the whole `[layout]`/
 /// `[media]` tables) is either provisional or not part of this specific
 /// check, so this struct deliberately carries only what resume needs. The
@@ -1016,7 +1016,7 @@ pub fn parse_id_thunk_identity(raw: &str) -> Result<IdThunkIdentity> {
 }
 
 /// The ID thunk (File 0)'s `[layout]` pointers — `front_index` (always 3),
-/// `seal_marker` (the last file — `layout::generate_id_thunk_v2` computes
+/// `seal_marker` (the last file — `layout::generate_file0` computes
 /// this as `total_files - 1`), and `total_files`
 /// (`docs/design/volume-format-v3.md` §1.1). A tape's own claim about its own
 /// shape.
@@ -1131,7 +1131,7 @@ pub struct IdThunkMedia {
     /// cannot tell must say so.
     pub cartridge_identity_source: Option<String>,
     /// The cartridge manufacturer `volume init`/`volume write` recorded from
-    /// MAM at write time (`layout::generate_id_thunk_v2`'s
+    /// MAM at write time (`layout::generate_file0`'s
     /// `cartridge_manufacturer`), when the tape carries one. `#[serde(default)]`
     /// (issue #165): every `[media]` table `volume init` has ever written
     /// carries this key, but a hand-assembled or future-shrunk thunk that
@@ -1437,11 +1437,11 @@ pub(crate) fn rewrite_file0(file0: &[u8], from: &str, to: &str) -> Vec<u8> {
 mod forward_compat_tests {
     use super::*;
     use crate::volume::layout::{
-        generate_id_thunk_v2, generate_seal_marker, FrontIndexFile, IdThunkV2Params,
+        generate_file0, generate_seal_marker, File0Params, FrontIndexFile,
     };
 
     fn thunk() -> String {
-        generate_id_thunk_v2(&IdThunkV2Params {
+        generate_file0(&File0Params {
             label: "FC01",
             uuid: "u",
             media_type: "LTO-6",
@@ -2428,8 +2428,7 @@ sha256_encrypted = \"h0\"
 mod tests {
     use super::*;
     use crate::volume::layout::{
-        generate_front_index, generate_id_thunk_v2, generate_seal_marker, FrontIndexFile,
-        IdThunkV2Params,
+        generate_file0, generate_front_index, generate_seal_marker, File0Params, FrontIndexFile,
     };
 
     /// A well-formed 6-file layout: id_thunk, guide, restore_sh, front_index,
@@ -2652,8 +2651,8 @@ mod tests {
 
     // --- id thunk identity (resume's File-0 check) -----------------------
 
-    fn sample_id_thunk_params<'a>(label: &'a str, uuid: &'a str) -> IdThunkV2Params<'a> {
-        IdThunkV2Params {
+    fn sample_id_thunk_params<'a>(label: &'a str, uuid: &'a str) -> File0Params<'a> {
+        File0Params {
             label,
             uuid,
             media_type: "LTO-6",
@@ -2673,7 +2672,7 @@ mod tests {
     #[test]
     fn id_thunk_identity_round_trips_through_the_parser() {
         let params = sample_id_thunk_params("RT01", "11111111-2222-3333-4444-555555555555");
-        let generated = generate_id_thunk_v2(&params);
+        let generated = generate_file0(&params);
 
         let parsed = parse_id_thunk_identity(&generated).expect("parses");
         assert_eq!(parsed.label, "RT01");
@@ -2693,7 +2692,7 @@ mod tests {
         params.mam_serial = serial;
         params.mam_manufacturer = manufacturer;
         params.cartridge_identity_source = Some("operator");
-        let generated = generate_id_thunk_v2(&params);
+        let generated = generate_file0(&params);
 
         let identity = parse_id_thunk_identity(&generated).expect("File 0 parses");
         assert_eq!(identity.label, "RT547");
@@ -2711,7 +2710,7 @@ mod tests {
         // several other [volume] keys) after the two fields this parser
         // cares about — none of that may cause a parse failure.
         let params = sample_id_thunk_params("RT02", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
-        let generated = generate_id_thunk_v2(&params);
+        let generated = generate_file0(&params);
         assert!(generated.contains("[layout]"));
         assert!(generated.contains("[media]"));
 
@@ -2721,7 +2720,7 @@ mod tests {
     #[test]
     fn id_thunk_identity_parser_is_tolerant_of_trailing_block_padding_nuls() {
         let params = sample_id_thunk_params("RT03", "cccccccc-dddd-eeee-ffff-000000000000");
-        let generated = generate_id_thunk_v2(&params);
+        let generated = generate_file0(&params);
 
         let mut padded = generated.into_bytes();
         padded.resize(padded.len() + 4096, 0);
@@ -2736,7 +2735,7 @@ mod tests {
     #[test]
     fn id_thunk_volume_meta_round_trips_through_the_parser() {
         let params = sample_id_thunk_params("RT06", "22222222-3333-4444-5555-666666666666");
-        let generated = generate_id_thunk_v2(&params);
+        let generated = generate_file0(&params);
 
         let parsed = parse_id_thunk_volume_meta(&generated).expect("parses");
         assert_eq!(parsed.media_type, "LTO-6");
@@ -2747,7 +2746,7 @@ mod tests {
     #[test]
     fn id_thunk_volume_meta_parser_is_tolerant_of_trailing_block_padding_nuls() {
         let params = sample_id_thunk_params("RT07", "33333333-4444-5555-6666-777777777777");
-        let generated = generate_id_thunk_v2(&params);
+        let generated = generate_file0(&params);
         let mut padded = generated.into_bytes();
         padded.resize(4096, 0);
         let padded_str = String::from_utf8(padded).unwrap();
@@ -2766,11 +2765,11 @@ mod tests {
     #[test]
     fn id_thunk_media_round_trips_both_identity_sources() {
         for source in ["mam", "operator"] {
-            let params = IdThunkV2Params {
+            let params = File0Params {
                 cartridge_identity_source: Some(source),
                 ..sample_id_thunk_params("RT08", "44444444-5555-6666-7777-888888888888")
             };
-            let parsed = parse_id_thunk_media(&generate_id_thunk_v2(&params)).expect("parses");
+            let parsed = parse_id_thunk_media(&generate_file0(&params)).expect("parses");
             assert_eq!(parsed.cartridge_serial, "SERIAL1");
             assert_eq!(parsed.cartridge_identity_source.as_deref(), Some(source));
         }
@@ -2807,7 +2806,7 @@ load_count_at_write = 5
     #[test]
     fn id_thunk_provenance_round_trips_created_at_and_the_load_count() {
         let params = sample_id_thunk_params("RT10", "66666666-7777-8888-9999-000000000000");
-        let parsed = parse_id_thunk_provenance(&generate_id_thunk_v2(&params)).expect("parses");
+        let parsed = parse_id_thunk_provenance(&generate_file0(&params)).expect("parses");
         assert_eq!(parsed.created_at.as_deref(), Some("2026-07-22T20:09:00Z"));
         assert_eq!(parsed.load_count_at_write, Some(5));
     }
@@ -2817,16 +2816,16 @@ load_count_at_write = 5
     /// same test proves the parser is not simply `None` for everything.
     #[test]
     fn a_zero_load_count_at_write_reads_as_unknown() {
-        let unknown = IdThunkV2Params {
+        let unknown = File0Params {
             mam_loads: 0,
             ..sample_id_thunk_params("RT11", "77777777-8888-9999-0000-111111111111")
         };
-        let known = IdThunkV2Params {
+        let known = File0Params {
             mam_loads: 17,
             ..sample_id_thunk_params("RT11", "77777777-8888-9999-0000-111111111111")
         };
-        let parse = |p: &IdThunkV2Params| {
-            parse_id_thunk_provenance(&generate_id_thunk_v2(p))
+        let parse = |p: &File0Params| {
+            parse_id_thunk_provenance(&generate_file0(p))
                 .unwrap()
                 .load_count_at_write
         };
@@ -2911,7 +2910,7 @@ total_files = 10
     #[test]
     fn id_thunk_media_omits_the_source_entirely_when_it_is_unknown() {
         let params = sample_id_thunk_params("RT09", "55555555-6666-7777-8888-999999999999");
-        let generated = generate_id_thunk_v2(&params);
+        let generated = generate_file0(&params);
         assert!(
             !generated.contains("cartridge_identity_source"),
             "unknown must emit no key at all, not an empty value"
@@ -2922,11 +2921,11 @@ total_files = 10
 
     #[test]
     fn id_thunk_media_parser_is_tolerant_of_trailing_block_padding_nuls() {
-        let params = IdThunkV2Params {
+        let params = File0Params {
             cartridge_identity_source: Some("operator"),
             ..sample_id_thunk_params("RT10", "66666666-7777-8888-9999-aaaaaaaaaaaa")
         };
-        let mut padded = generate_id_thunk_v2(&params).into_bytes();
+        let mut padded = generate_file0(&params).into_bytes();
         padded.resize(padded.len() + 4096, 0);
         let padded_str = String::from_utf8(padded).unwrap();
 
@@ -2950,7 +2949,7 @@ total_files = 10
     #[test]
     fn id_thunk_media_carries_manufacturer_and_length() {
         let params = sample_id_thunk_params("RT11", "77777777-8888-9999-aaaa-bbbbbbbbbbbb");
-        let generated = generate_id_thunk_v2(&params);
+        let generated = generate_file0(&params);
         let parsed = parse_id_thunk_media(&generated).expect("parses");
         assert_eq!(parsed.cartridge_manufacturer.as_deref(), Some("IBM"));
         assert_eq!(parsed.tape_length_meters, Some(846));
@@ -2980,7 +2979,7 @@ cartridge_serial = \"SERIAL1\"
     #[test]
     fn id_thunk_layout_pointers_round_trip_through_the_parser() {
         let params = sample_id_thunk_params("RT04", "11111111-2222-3333-4444-555555555555");
-        let generated = generate_id_thunk_v2(&params);
+        let generated = generate_file0(&params);
 
         let parsed = parse_id_thunk_layout_pointers(&generated).expect("parses");
         assert_eq!(parsed.front_index, 3);
@@ -2991,14 +2990,14 @@ cartridge_serial = \"SERIAL1\"
     #[test]
     fn id_thunk_layout_pointers_parser_ignores_the_volume_and_media_tables() {
         let params = sample_id_thunk_params("RT05", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
-        let generated = generate_id_thunk_v2(&params);
+        let generated = generate_file0(&params);
         assert!(parse_id_thunk_layout_pointers(&generated).is_ok());
     }
 
     #[test]
     fn id_thunk_layout_pointers_parser_is_tolerant_of_trailing_block_padding_nuls() {
         let params = sample_id_thunk_params("RT06", "cccccccc-dddd-eeee-ffff-000000000000");
-        let generated = generate_id_thunk_v2(&params);
+        let generated = generate_file0(&params);
         let mut padded = generated.into_bytes();
         padded.resize(padded.len() + 4096, 0);
         let padded_str = String::from_utf8(padded).unwrap();
@@ -3199,7 +3198,7 @@ pub(crate) mod foreign_layouts {
     pub const UUID: &str = "4d1f0c52-8a3e-4b7a-9c61-0e2f5a7b9d13";
 
     /// File 0 as tapectl 1.9.2 wrote it for a Layout 2 tape (the text of its
-    /// `layout::generate_id_thunk_v2`, `requires` as 1.9.2 stated it).
+    /// `layout::generate_file0`, `requires` as 1.9.2 stated it).
     pub const LAYOUT_2_FILE_0: &str = r#"================================================================
                      TAPECTL ARCHIVAL VOLUME
 ================================================================

@@ -745,8 +745,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::store::MemStore;
     use crate::volume::layout::{
-        generate_front_index, generate_id_thunk_v2, generate_seal_marker, FrontIndexFile,
-        IdThunkV2Params,
+        generate_file0, generate_front_index, generate_seal_marker, File0Params, FrontIndexFile,
     };
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
@@ -808,7 +807,7 @@ pub(crate) mod tests {
 
         let front_index_text = generate_front_index(label, &files);
 
-        let params = IdThunkV2Params {
+        let params = File0Params {
             label,
             uuid: "11111111-2222-3333-4444-555555555555",
             media_type: "LTO-6",
@@ -823,7 +822,7 @@ pub(crate) mod tests {
             created_at: "2026-07-22T20:09:00Z",
             cartridge_identity_source: None,
         };
-        let id_thunk_text = generate_id_thunk_v2(&params);
+        let id_thunk_text = generate_file0(&params);
         let seal_text = generate_seal_marker(label, files.len() as i32, "unused", &files);
 
         let block_size = 512;

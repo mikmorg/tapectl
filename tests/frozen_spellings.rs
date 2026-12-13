@@ -98,7 +98,7 @@ fn check_mention(mention: &str) -> Option<String> {
 }
 
 fn file_1() -> String {
-    tapectl::volume::layout::generate_system_guide_v2("L6-0001", 12)
+    tapectl::volume::layout::generate_recovery_guide("L6-0001", 12)
 }
 
 fn file_2() -> String {

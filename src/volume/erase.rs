@@ -1600,7 +1600,7 @@ mod tests {
     /// RESTORE.sh, front index, one slice, the seal marker — from the write
     /// path's own generators.
     fn sealed_tape(label: &str) -> FakeTape {
-        let id_thunk = layout::generate_id_thunk_v2(&layout::IdThunkV2Params {
+        let id_thunk = layout::generate_file0(&layout::File0Params {
             label,
             uuid: UUID,
             media_type: "LTO-6",
