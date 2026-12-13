@@ -204,7 +204,7 @@ Accepted by every command, before or after the subcommand.
     Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it never changes what a command does or prints on stdout.
 - `-q, --quiet` — No live progress on stderr
   
-    Long operations (stage create, volume write/resume/verify/read-slices, restore) still write their session log under <home>/logs/.
+    Long operations still write their session log under <home>/logs/: stage create, quick-archive, collection run, volume init, write, resume, verify, read-slices, compact-read, compact-write, compact, rewrite, restore (not a dry run), and cartridge erase.
 - `-y, --yes` — Answer yes to the confirmation prompts of risks you may accept
   
     It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR-0008, Tier 3), and a command's own --force names what it overrides.

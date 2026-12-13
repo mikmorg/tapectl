@@ -63,8 +63,10 @@ pub struct Cli {
 
     /// No live progress on stderr
     ///
-    /// Long operations (stage create, volume write/resume/verify/read-slices,
-    /// restore) still write their session log under <home>/logs/.
+    /// Long operations still write their session log under <home>/logs/:
+    /// stage create, quick-archive, collection run, volume init, write,
+    /// resume, verify, read-slices, compact-read, compact-write, compact,
+    /// rewrite, restore (not a dry run), and cartridge erase.
     #[arg(long, short, global = true, help_heading = GLOBAL_OPTIONS)]
     pub quiet: bool,
 
@@ -1088,6 +1090,49 @@ mod tests {
             name(&["volume", "rewrite", "--resume", "L6-0009"]).as_deref(),
             Some("volume rewrite --resume L6-0009")
         );
+    }
+
+    /// U12 (ADR-0012 item 347, Q14): `--quiet`'s help names every command
+    /// that opens a progress session (and so writes a session log), as
+    /// `progress_session_name` opens them.
+    #[test]
+    fn quiet_help_names_every_command_that_writes_a_session_log() {
+        use clap::{CommandFactory, Parser};
+        let help = Cli::command()
+            .get_arguments()
+            .find(|a| a.get_id() == "quiet")
+            .and_then(|a| a.get_long_help())
+            .expect("--quiet has a long help")
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cases: &[(&[&str], &str)] = &[
+            (&["stage", "create", "u"], "stage create"),
+            (
+                &["quick-archive", "/src", "--tenant", "t", "--volume", "L"],
+                "quick-archive",
+            ),
+            (&["collection", "run", "--label", "L"], "collection run"),
+            (&["volume", "init", "L"], "init"),
+            (&["volume", "write", "L"], "write"),
+            (&["volume", "resume", "L"], "resume"),
+            (&["volume", "verify", "L"], "verify"),
+            (&["volume", "read-slices", "--from", "L", "u"], "read-slices"),
+            (&["volume", "compact-read", "L"], "compact-read"),
+            (&["volume", "compact-write", "--to", "L"], "compact-write"),
+            (&["volume", "compact", "S", "--to", "L"], "compact,"),
+            (&["volume", "rewrite", "S", "--label", "L"], "rewrite"),
+            (&["restore", "unit", "u", "--to", "/r"], "restore"),
+            (&["cartridge", "erase"], "cartridge erase"),
+        ];
+        for (args, named) in cases {
+            let cli = Cli::try_parse_from(std::iter::once("tapectl").chain(args.iter().copied()))
+                .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(
+                progress_session_name(&cli.command).is_some(),
+                "{args:?} opens no session: drop it from this list"
+            );
+            assert!(flat.contains(named), "{args:?}: {named:?} not in {flat:?}");
+        }
     }
 
     /// ADR-0012, 2026-10-07 items 19 and 20 (issue #408): which commands'
