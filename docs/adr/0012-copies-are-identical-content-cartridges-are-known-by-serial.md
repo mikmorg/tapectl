@@ -5082,3 +5082,52 @@ D1 to D9 were ruled more widely than recommended.
        is the operator's consent. Erase is unchanged.
      - Like item 344's fixes, each has its failing test first, and none changes the on-tape
        bytes a write generates: the release stays 2.4.1.
+
+## Amendment, 2026-12-13: what remains before the tag, and the review loop
+
+With item 343's six deepenings merged, a grilling of the CTO settled what remains before 2.4.1
+is tagged and what has to happen before home2's fresh start. It ran in three rounds, and the
+CTO answered every question as recommended.
+
+346. **#636 blocks the release, `volume resume` asks the quiet-host question, and review
+     rounds continue until one comes back clean. One release chain runs at the end.**
+     (2026-12-13.)
+     - **#636 came back**, on master's CI after candidate 4 merged (run 49032476057: a SIGINT
+       during the read of tape file 18, and the run ended 0 with `RESTORE COMPLETE`). The
+       held slow read item 343 added did not close it, so item 343's diagnosis does not cover
+       every case. The release waits for the root cause, whatever it turns out to be:
+       - If the cause is in the test, it is fixed there with no ruling, and the release stays
+         2.4.1.
+       - If the cause is in RESTORE.sh, the evidence comes to the CTO before any change to
+         RESTORE.sh or any pin move. Such a fix changes generated on-tape bytes, so the
+         release would become 2.5.0 (item 201).
+     - **2.4.1's scope.** It covers the map remainder (`session.rs`, `write.rs` and
+       `adopt_lost` read through the tape map, item 344), #654, the resume pre-flight below,
+       and whatever the review rounds produce. #646 waits until after home2.
+     - **D1's order stands.** The runner closes every contact and then sweeps (item 345).
+     - **The init residual is accepted for 2.4.1.** `volume_init_in_contact` keeps its
+       test-only route into init. It is removed after home2, by giving `WriteDrive` a MAM
+       seam (#662). No defect on #662 blocks home2.
+     - **`volume resume` asks the quiet-host pre-flight** that `volume write` asks (the
+       2026-09-24 amendment, item 7), with its own `--yes`, test-first and in this release.
+       A resume streams to tape the same way a write does.
+     - **The review loop.** The CTO keeps iterating on simplification and review until the
+       findings are minimal.
+       - The loop runs before the tag. A tag between rounds would be installed nowhere,
+         because home2 does not move until the loop has finished.
+       - Each round is two passes over the whole crate: an architecture pass and a defect
+         review. Each finding is checked by an agent trying to refute it. The CTO gives
+         standing consent for a workflow of at most ten agents per round, run under the
+         broker's rules.
+       - The coordinator lands two kinds of change by pull request on its own: refactors that
+         change no behaviour (item 343's rule) and defect fixes written test-first. These
+         come to the CTO first: any change in behaviour, a command or flag spelling, on-tape
+         bytes or a byte pin, a budget pin, or anything an ADR has already ruled.
+       - The loop stops after one clean round, which means no verified defect and no
+         deepening worth building. Nits are filed and do not block. The CTO confirms that
+         round's tally.
+     - **One release chain, at the end.** The chain (gate, u26, perf in a reserved window,
+       and the upgrade from v2.4.0) and the run record follow the last round. The tag is
+       2.4.1, or 2.5.0 if on-tape bytes changed, and it is asked of the CTO first.
+     - **home2.** The tag does not lift home2's hold. The CTO lifts it separately, after
+       reading the run record.
