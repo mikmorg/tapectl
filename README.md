@@ -47,7 +47,8 @@ notes](docs/releases/2.4.0.md)): it carries the fixes of the review of 2.3.0, as
 ([notes](docs/releases/2.3.0.md)) carried those of the review of 2.2.0. It is tagged and
 installed nowhere: home2's first 2.x install takes the next release, 2.4.1, which adds the
 deepenings of ADR-0012 item 343, #636's fix and the review loop's fixes (items 346 and 347),
-and is 2.5.0 instead only if a fix changes the bytes a write generates (item 346). Since 2.2.0 ([notes](docs/releases/2.2.0.md)) everything tapectl writes is
+and is 2.5.0 instead only if a fix changes the bytes a write generates (item 346). Since 2.2.0
+([notes](docs/releases/2.2.0.md)) everything tapectl writes is
 post-quantum (age's `mlkem768x25519` keys, which an heir reads with age 1.3 or later), and
 2.2.0 was a fresh start again: a home of 2.0 or 2.1 is read, never written from, and has no
 upgrade to it. 2.1.1
