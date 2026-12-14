@@ -1377,3 +1377,206 @@ fn step_11_adds_collections_with_collection_add_and_a_sync_warning_is_a_note() {
     );
     assert!(!out.contains("$ tc collection add"), "{out}");
 }
+
+/// `PATH` with a `sudo` that stands in for the service-user mode: it records
+/// every call in `calls`, runs `sudo -u USER -H CMD…` as `CMD…` (so `as_svc`,
+/// `tc` and `svc_test` run as the test account), runs the read-only and
+/// rig-local `test`, `stat`, `getfacl`, `install`, `chmod` and `tee` itself,
+/// and answers everything else (`usermod`, `groupadd`, `setfacl`, `setpriv`,
+/// …) with success and no effect, so nothing reaches the host.
+fn service_sudo_stub_path(rig: &Rig) -> String {
+    let calls = rig.p("calls");
+    stub(
+        &rig.p("bin"),
+        "sudo",
+        &format!(
+            "echo \"sudo $*\" >> {}\n\
+             if [ \"$1\" = -u ]; then shift 3; exec \"$@\"; fi\n\
+             case \"$1\" in test|stat|getfacl|install|chmod|tee) exec \"$@\" ;; esac\n\
+             exit 0",
+            calls.display()
+        ),
+    );
+    format!(
+        "{}:{}",
+        rig.p("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// The name of the account the test runs as.
+fn own_account() -> String {
+    nix::unistd::User::from_uid(nix::unistd::geteuid())
+        .unwrap()
+        .unwrap()
+        .name
+}
+
+/// The rig's run of first-run.sh in the service-user mode, for an account
+/// (`fr-svc`) that is not the test's own: as [`Rig::command`] without
+/// `--no-service-user`, and with `USER` the test's own account, which the
+/// ops-group check looks up (`getent passwd`, `id -u`). Only with
+/// [`service_sudo_stub_path`] on `PATH`.
+fn service_command(rig: &Rig, args: &[&str]) -> Command {
+    let mut c = Command::new("bash");
+    c.arg(script())
+        .args(["--user", "fr-svc", "--work-dir"])
+        .arg(rig.p("work"))
+        .args(args)
+        .env("HOME", rig.p("h"))
+        .env("USER", own_account())
+        .env("XDG_STATE_HOME", rig.p("state"))
+        .env("TAPECTL_HOME_POINTER", rig.p("home-pointer"))
+        .env_remove("TAPECTL_HOME")
+        .env_remove("TAPECTL_LOCAL_PROFILE")
+        .env_remove("XDG_CACHE_HOME")
+        .stdin(std::process::Stdio::null());
+    c
+}
+
+/// `config get KEY`'s value in `home`.
+fn config_value(rig: &Rig, home: &Path, key: &str) -> serde_json::Value {
+    let doc = tapectl_at(rig, home, &["--json", "config", "get", key]);
+    serde_json::from_str::<serde_json::Value>(&doc).unwrap()["value"].clone()
+}
+
+/// U11 (ADR-0012 item 347, Q14): step 7 sets the profile's `OPS_GROUP` over
+/// an `[ops]` table that names another group. Before, it saw `[ops]`,
+/// printed "[ops] is already in config.toml" and left the old group, though
+/// it had just put both accounts in the profile's. Run in the service-user
+/// mode, the only one that sets up an ops group, with the `sudo` stub of
+/// [`service_sudo_stub_path`]; the group is this process's own primary
+/// group, which exists, and the old one does not (a warning to tapectl, never
+/// a failure).
+#[test]
+fn step_7_sets_the_profiles_ops_group_over_another_groups_ops_table() {
+    let rig = Rig::new();
+    let home = initialised_home(&rig);
+    let cfg = home.join("config.toml");
+    let old = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{old}\n[ops]\ngroup = \"fr-old-ops\"\n")).unwrap();
+    assert_eq!(config_value(&rig, &home, "ops.group"), "fr-old-ops");
+    let staging = rig.p("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let group = nix::unistd::Group::from_gid(nix::unistd::getegid())
+        .unwrap()
+        .unwrap()
+        .name;
+    let profile = rig.profile(
+        "p.profile",
+        &format!("STAGING_DIR='{}'\nOPS_GROUP='{group}'\n", staging.display()),
+    );
+    let path = service_sudo_stub_path(&rig);
+    let o = service_command(
+        &rig,
+        &[
+            "--profile",
+            profile.to_str().unwrap(),
+            "--auto",
+            "--from",
+            "7",
+            "--to",
+            "7",
+            "--tapectl",
+            env!("CARGO_BIN_EXE_tapectl"),
+            "--home",
+            home.to_str().unwrap(),
+        ],
+    )
+    .env("PATH", &path)
+    .output()
+    .expect("spawn first-run.sh");
+    let calls = std::fs::read_to_string(rig.p("calls")).unwrap_or_default();
+    let out = ok(&o);
+    assert!(
+        calls.contains(&format!("sudo usermod -aG {group} fr-svc")),
+        "the step put the service user in the profile's group: {calls}"
+    );
+    assert!(
+        !out.contains("[ops] is already in config.toml"),
+        "the old group was kept: {out}"
+    );
+    assert_eq!(config_value(&rig, &home, "ops.group"), group.as_str());
+}
+
+/// U11 (ADR-0012 item 347, Q14): step 11 adopts a directory that already
+/// carries a `.tapectl-unit.toml` by adding it to `discovery.watch_roots`,
+/// on a config.toml with no `watch_roots` line too (a hand-written or
+/// restored one). Before, a `sed` that matched only an existing
+/// `watch_roots = []` line exited 0 with no match, said nothing, and `unit
+/// discover` had no root to scan. The dotfile is written by another home's
+/// `unit init`, as on the machine this one replaces.
+#[test]
+fn step_11_adopts_a_registered_directory_on_a_config_with_no_watch_roots_line() {
+    let rig = Rig::new();
+    let home = initialised_home(&rig);
+    let cfg = home.join("config.toml");
+    let without: String = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("watch_roots"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&cfg, &without).unwrap();
+    assert_eq!(
+        config_value(&rig, &home, "discovery.watch_roots"),
+        serde_json::json!([])
+    );
+
+    let data = rig.p("src/alice-data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("f"), "x").unwrap();
+    let before = rig.p("before-home");
+    tapectl_at(
+        &rig,
+        &before,
+        &["init", "--operator", "fr-tester", "--no-escrow"],
+    );
+    tapectl_at(&rig, &before, &["tenant", "add", "alice"]);
+    tapectl_at(
+        &rig,
+        &before,
+        &[
+            "unit",
+            "init",
+            "--tenant",
+            "alice",
+            "--name",
+            "alice/data",
+            data.to_str().unwrap(),
+        ],
+    );
+    assert!(data.join(".tapectl-unit.toml").exists());
+
+    let profile = rig.profile(
+        "p.profile",
+        &format!("TENANT=alice\nUNIT_PATH='{}'\n", data.display()),
+    );
+    let path = sudo_stub_path(&rig);
+    let o = rig
+        .command(&[
+            "--profile",
+            profile.to_str().unwrap(),
+            "--auto",
+            "--from",
+            "11",
+            "--to",
+            "11",
+            "--tapectl",
+            env!("CARGO_BIN_EXE_tapectl"),
+            "--home",
+            home.to_str().unwrap(),
+        ])
+        .env("PATH", &path)
+        .output()
+        .expect("spawn first-run.sh");
+    let out = ok(&o);
+    assert!(
+        out.contains("already carries a .tapectl-unit.toml — adopting it"),
+        "the adopt branch ran: {out}"
+    );
+    assert_eq!(
+        config_value(&rig, &home, "discovery.watch_roots"),
+        serde_json::json!([data.display().to_string()])
+    );
+}
