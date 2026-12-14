@@ -418,8 +418,12 @@ pub(crate) enum DriveOpen {
 /// (issue #297). The ONE way a read path reaches the drive: a store comes
 /// only from [`ReadCheck::open`], so no read path can take its MAM read or
 /// open its store before the check, or hand its contact a site without its
-/// reads. A refusal here, or anything that ends the command before the
-/// contact opens, journals the held reads with no contact, on drop.
+/// reads ([`ReadDrive::parts`] builds the site; its two ways around,
+/// [`ReadDrive::into_store`] and [`ReadCheck::into_reads`], and the bare
+/// [`read_site`], are the restore supply's alone, held by
+/// `only_the_read_check_opens_a_read_paths_drive`). A refusal here, or
+/// anything that ends the command before the contact opens, journals the
+/// held reads with no contact, on drop.
 ///
 /// The write family (init, write, resume, erase) reaches the drive through
 /// its own probe and `detect` ([`ContactSlot::run`]), not through this.
@@ -2509,7 +2513,12 @@ mod tests {
     /// is the definer's or the write family's: the capture-holding check
     /// (`MamReads::check_read_contact` wraps the bare one), `cartridge
     /// erase`'s read-only stores (a WRITE-family path, behind its own probe;
-    /// `erase.rs` pins that order).
+    /// `erase.rs` pins that order), and the restore supply's ways around
+    /// [`ReadDrive::parts`] (its `DeviceBay` keeps the store apart across
+    /// cartridge swaps and its `Arrival` builds the site from the held reads
+    /// itself). A path that took the check and then built its site without
+    /// its reads would journal them with no contact (issue #297), which the
+    /// old per-copy count of `with_mam_reads(` caught.
     const READ_OPENER_ONLY: &[(&str, Option<&str>)] = &[
         ("MamReads::new(", None),
         (".check_read_contact(", None),
@@ -2521,6 +2530,9 @@ mod tests {
         ("TapeStore::open_read(", Some("volume/erase.rs")),
         ("Medium::from_read(", None),
         (".with_mam_reads(", None),
+        (".into_store(", Some("volume/restore/supply.rs")),
+        (".into_reads(", Some("volume/restore/supply.rs")),
+        ("read_site(", Some("volume/restore/supply.rs")),
     ];
 
     /// `file: needle` for every read-opening step spelled outside the
@@ -2546,7 +2558,8 @@ mod tests {
     /// path can touch the drive before the check (issue #355: the probe is
     /// the check's first act) or hand its contact a site without its reads
     /// (issue #297). The type holds the order; this holds that nothing else
-    /// spells a step. It replaces write.rs's per-copy count and order scans.
+    /// spells a step, nor a way around [`ReadDrive::parts`] outside the
+    /// restore supply. It replaces write.rs's per-copy count and order scans.
     #[test]
     fn only_the_read_check_opens_a_read_paths_drive() {
         let corpus = production_corpus();
@@ -2611,10 +2624,26 @@ mod tests {
                 "tape/contact_runner.rs".to_string(),
                 "reads.check_read_contact(c, d)?;".to_string(),
             ),
+            (
+                "cli/restore.rs".to_string(),
+                "let (s, o) = check.open(b, DriveOpen::Untimed)?.into_store();\n\
+                 let site = read_site(config, op, &device, o.as_ref(), None);"
+                    .to_string(),
+            ),
+            (
+                "volume/restore/supply.rs".to_string(),
+                "let (s, o) = check.open(b, t)?.into_store();\n\
+                 Ok(Arrival::read(check.into_reads(), o))"
+                    .to_string(),
+            ),
         ];
         assert_eq!(
             read_opener_strays(&synthetic),
-            vec!["cli/volume.rs: TapeStore::open_read(".to_string()]
+            vec![
+                "cli/volume.rs: TapeStore::open_read(".to_string(),
+                "cli/restore.rs: .into_store(".to_string(),
+                "cli/restore.rs: read_site(".to_string(),
+            ]
         );
     }
 
