@@ -669,6 +669,59 @@ fn a_tar_that_exits_zero_having_restored_nothing_is_not_a_restore() {
     r.expect("--no-file-check skips the check on disk");
 }
 
+/// R1 (ADR-0012 item 347 Q16, item 301 for tapectl): `--no-file-check`
+/// skips the check on disk, not tar's own report of failure. With no check,
+/// tar's exit status is the only word on what it made, so a tar that ends
+/// with a status other than 0 makes `restore unit` and `restore file`
+/// INCOMPLETE, as RESTORE.sh says it. The stand-in runs the real tar, which
+/// restores everything, and then exits 2; with the check, the files on disk
+/// are the verdict and the restore is whole.
+#[test]
+fn a_tar_that_exits_non_zero_under_no_file_check_is_an_incomplete_restore() {
+    let mut h = home_with("alpha", &small_tree(), "64K", None);
+    let dir = tempfile::TempDir::new().unwrap();
+    let tar = crate::tar::stand_in(
+        dir.path(),
+        "complaining-tar",
+        &format!(
+            "{} \"$@\"\necho 'tar: something went wrong' >&2\nexit 2",
+            h.config.tar.binary
+        ),
+    );
+    h.config.tar.binary = tar.to_string_lossy().into_owned();
+    let skip = RestoreOptions {
+        no_file_check: true,
+        ..RestoreOptions::default()
+    };
+    let file = h
+        .rows("alpha")
+        .into_iter()
+        .find(|r| r.kind == crate::volume::filetable::Kind::File)
+        .expect("a file")
+        .path;
+    for what in [What::Unit, What::File(&file)] {
+        let mut bay = h.bay("RDR-A", &[]);
+        let (r, _dest) = h.restore("alpha", what, "RDR-A", &skip, &mut bay);
+        let err = r
+            .expect_err("tar ended with 2 and nothing checked what it made")
+            .to_string();
+        assert!(err.contains("INCOMPLETE"), "{err}");
+        assert!(err.contains("--no-file-check"), "{err}");
+        assert!(err.contains("tar exited 2"), "{err}");
+        assert!(err.contains("something went wrong"), "{err}");
+    }
+    // With the check, the files on disk decide: tar restored them all.
+    let mut bay = h.bay("RDR-A", &[]);
+    let (r, _dest) = h.restore(
+        "alpha",
+        What::Unit,
+        "RDR-A",
+        &RestoreOptions::default(),
+        &mut bay,
+    );
+    r.expect("with the check, tar's exit status is not the verdict");
+}
+
 /// What tar says is repeated, not dropped, and its exit status is recorded:
 /// an extract that tar cannot finish (a non-empty folder where a file goes,
 /// with `--overwrite`) is named by the check, tar's complaint is in the

@@ -345,16 +345,26 @@ pub(crate) fn stage_set_has_live_slices(status: &str) -> bool {
 /// only when `released_at` is set; any other is still refused, as #402
 /// rules. Whether a released slice is one a write still needs is the
 /// planner's question (it refuses an owed slice that was released).
+///
+/// **And a slice marked by a write's hash mismatch** that still does not
+/// match ([`staged_slice_problems_for_write`]'s `mismatched`, after the
+/// rest): what `volume write` refuses, `stage list` shows (ADR-0012 item 349
+/// Q38, #402's intent).
 pub(crate) fn staged_slice_problems(conn: &Connection, stage_set_id: i64) -> Result<Vec<String>> {
-    Ok(slice_problems(conn, stage_set_id, false)?.on_disk)
+    let SliceProblems {
+        mut on_disk,
+        mismatched,
+    } = slice_problems(conn, stage_set_id, true)?;
+    on_disk.extend(mismatched);
+    Ok(on_disk)
 }
 
 /// What is wrong with a `'staged'` set's slices, as `volume write` judges
-/// them before contact: [`staged_slice_problems`]'s, and each slice a write
-/// marked when its bytes did not match their recorded hash
-/// ([`mark_hash_mismatch`], W3, ADR-0012 item 347 Q18) that still does not.
-/// A marked slice is hashed again here (the only slice this check reads in
-/// full); one that matches now has its mark removed and is not a problem.
+/// them before contact, by kind: missing, unrecorded or the wrong size, and
+/// each slice a write marked when its bytes did not match their recorded
+/// hash ([`mark_hash_mismatch`], W3, ADR-0012 item 347 Q18) that still does
+/// not. A marked slice is hashed again here (the only slice this check reads
+/// in full); one that matches now has its mark removed and is not a problem.
 pub(crate) fn staged_slice_problems_for_write(
     conn: &Connection,
     stage_set_id: i64,
@@ -365,7 +375,7 @@ pub(crate) fn staged_slice_problems_for_write(
 /// A staged set's problems, by kind.
 #[derive(Debug, Default)]
 pub(crate) struct SliceProblems {
-    /// Missing, unrecorded or the wrong size ([`staged_slice_problems`]).
+    /// Missing, unrecorded or the wrong size.
     pub on_disk: Vec<String>,
     /// Marked by a write's hash mismatch, and still not matching.
     pub mismatched: Vec<String>,
@@ -463,6 +473,16 @@ pub(crate) fn mark_hash_mismatch(slice: &Path, what: &str) -> std::io::Result<Pa
 /// The problem a marked slice still is, or `None`: no mark, or its bytes
 /// hash to `sha256` again (the mark is then removed).
 fn still_mismatched(number: i64, slice: &Path, sha256: &str) -> Option<String> {
+    marked_mismatch(slice, sha256).map(|problem| format!("slice {number}: {problem}"))
+}
+
+/// The one reader of a slice's mark ([`mark_hash_mismatch`]): what is wrong
+/// with the staged file `slice` when it is marked and its bytes still do not
+/// hash to `sha256`, worded after a `slice N: ` its caller puts first; `None`
+/// when it carries no mark, or matches again (the mark is then removed).
+/// [`staged_slice_problems_for_write`] asks it of a set's recorded paths;
+/// `volume resume` of the paths its session froze (ADR-0012 item 349 Q38).
+pub(crate) fn marked_mismatch(slice: &Path, sha256: &str) -> Option<String> {
     let marker = hash_mismatch_marker(slice);
     let what = fs::read_to_string(&marker).ok()?;
     let what = what.trim();
@@ -474,13 +494,13 @@ fn still_mismatched(number: i64, slice: &Path, sha256: &str) -> Option<String> {
             None
         }
         Ok(now) => Some(format!(
-            "slice {number}: {path} did not match its recorded hash when {what}, and still \
-             does not: {sha256} recorded, {now} now (marked in {})",
+            "{path} did not match its recorded hash when {what}, and still does not: {sha256} \
+             recorded, {now} now (marked in {})",
             marker.display()
         )),
         Err(e) => Some(format!(
-            "slice {number}: {path} did not match its recorded hash when {what}, and cannot \
-             be read to check it again: {e} (marked in {})",
+            "{path} did not match its recorded hash when {what}, and cannot be read to check \
+             it again: {e} (marked in {})",
             marker.display()
         )),
     }

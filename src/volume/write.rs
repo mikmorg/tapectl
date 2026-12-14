@@ -3125,6 +3125,18 @@ fn volume_resume_contacted<'c>(
         },
     };
 
+    // ADR-0012 item 349 Q38: a slice this session would send that a write
+    // marked when its bytes did not match their recorded hash, and that
+    // still does not, is refused here, before the tape moves, as `volume
+    // write` refuses it ([`check_staged_slices`]). A session whose seal is
+    // recorded only re-enters confirm, which reads the tape and sends
+    // nothing, so it is not asked.
+    if !session.confirm_only(conn)? {
+        if let Some(refusal) = session.marked_slice_refusal(conn)? {
+            return Err(refusal);
+        }
+    }
+
     // ADR-0012 item 215: what the interrupted write asked for once its tape
     // is sealed, from its session directory, with what this command was
     // told — decided here, from the catalog and the disk, before the drive
@@ -3700,7 +3712,7 @@ pub(crate) fn abort_consent_facts(
         AbortSeal::Unsealed => format!(
             "The cartridge is NOT touched: it is left unsealed and physically unharmed. \
              `tapectl volume write {label}` writes this volume again from the beginning and \
-             replaces the aborted attempt (#401). Erasing it in the drive and `cartridge \
+             replaces the aborted attempt. Erasing it in the drive and `cartridge \
              mark-erased` is the way to give the cartridge up instead. Never degauss an LTO \
              cartridge: that destroys its servo tracks."
         ),
@@ -7153,8 +7165,15 @@ fn verify_contacted(
     // here. The verify makes its session, reads the seal and hashes File 3
     // against the seal's `front_index_sha256` before it parses it
     // ([`damaged_front_index`] below), and records what it found.
+    //
+    // A File 3 that parses and is not self-consistent (item 347 R3) is still
+    // the Layout this verify walks: the chain walk runs the same check over
+    // the File 3 it reads and records each violation as
+    // `front_index_inconsistent`, the finding that proves the medium bad
+    // (item 349 Q33 holds the map to verify's check, not verify to the map).
     let front = match tape_map::read_front_index(store, tape_map::FRONT_INDEX_POSITION) {
-        tape_map::FrontIndexRead::Read(fi) => layout_from_entries(
+        tape_map::FrontIndexRead::Read(fi)
+        | tape_map::FrontIndexRead::Inconsistent { index: fi, .. } => layout_from_entries(
             label,
             block_size as u64,
             // File 3's size in the Layout is the length of its lossy text
@@ -7728,6 +7747,20 @@ impl RecoverySlice {
         })
     }
 
+    /// The tape file the catalog records this slice at, on volume `label`:
+    /// a position that is not a file number is a damaged catalog row,
+    /// refused by name (R9), never read as file 0.
+    fn file(&self, label: &str) -> Result<u32> {
+        self.position.parse().map_err(|_| {
+            TapectlError::Other(format!(
+                "the catalog records a slice of stage set {} (stage slice {}) at tape position \
+                 \"{}\" on {label}, which is not a file number: the catalog row is damaged. \
+                 Nothing was read from the tape",
+                self.stage_set_id, self.slice_id, self.position
+            ))
+        })
+    }
+
     /// The hashes the slice may legitimately read back as: what the volume
     /// recorded for the position, or what staging recorded for the file.
     fn expected_hashes(&self) -> [&str; 2] {
@@ -8198,13 +8231,17 @@ fn read_recovery_slices(
         skipped_sets: Default::default(),
         versions: Default::default(),
     };
+    // Every position is a file number before the tape is read (R9).
+    let files = slices
+        .iter()
+        .map(|s| s.file(label))
+        .collect::<Result<Vec<u32>>>()?;
     let phase = progress::phase(
         "read",
         Some(slices.iter().map(|s| s.encrypted_bytes.max(0) as u64).sum()),
     );
     let slice_count = slices.len();
-    for slice in slices {
-        let pos: u32 = slice.position.parse().unwrap_or(0);
+    for (slice, &pos) in slices.iter().zip(&files) {
         let done = tally.slices_read + tally.slices_skipped;
         phase.item(match on_mismatch {
             OnMismatch::Stop { unit_name, .. } => {
@@ -14587,6 +14624,55 @@ mod tests {
         .unwrap();
     }
 
+    /// R9 (review round 1, ADR-0012 item 347 Q14): a catalog position that
+    /// is not a file number is refused by name before any slice is read
+    /// (File 0's corroboration has read the tape's identity by then),
+    /// never read as file 0 (the ID thunk) and reported as a checksum
+    /// mismatch at position 0.
+    #[test]
+    fn read_slices_refuses_a_catalog_position_that_is_not_a_file_number() {
+        struct Counting {
+            inner: MemStore,
+            reads: Vec<u32>,
+        }
+        impl Store for Counting {
+            crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
+            fn read_file(&mut self, position: u32, sink: &mut dyn std::io::Write) -> Result<u64> {
+                self.reads.push(position);
+                self.inner.read_file(position, sink)
+            }
+        }
+        let conn = crate::db::open_memory().unwrap();
+        let data = b"a slice whose catalog position is damaged. ".repeat(10);
+        let slice_id =
+            seed_one_slice_fixture(&conn, "RSPOS", "rs-pos", 4, &data, "completed", "staged");
+        conn.execute("UPDATE write_positions SET position = '12a'", [])
+            .unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = staging_config(tmp.path());
+        let mut store = Counting {
+            inner: mem_store_with_slice_at(4, &data),
+            reads: Vec::new(),
+        };
+        let err = read_slices(
+            &conn,
+            &config,
+            "RSPOS",
+            "rs-pos",
+            None,
+            &mut store,
+            site(Operation::VolumeReadSlices),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("\"12a\""), "{err}");
+        assert!(err.contains("not a file number"), "{err}");
+        // File 0 is read once, to corroborate the tape before the catalog's
+        // slices are looked up (#193); no slice is read.
+        assert_eq!(store.reads, [0], "a slice was read: {:?}", store.reads);
+        assert_eq!(slice_staging_path(&conn, slice_id), None);
+    }
+
     /// SIMPLIFY-1 (ADR-0012 item 339, RV-6): `volume compact-read`, and
     /// `volume compact`'s step 1 through the same function, check the
     /// staging directory before the first slice is read, with the check
@@ -20877,6 +20963,45 @@ mod tests {
             }
         }
 
+        /// Item 347 R3 and item 349 Q33: a File 3 that parses and breaks the
+        /// self-consistency rules (an entry gone, a gap in its positions) is
+        /// still the Layout this verify walks, as it was before the tape map
+        /// judged consistency: the walk records `front_index_inconsistent`,
+        /// which proves the medium bad. The map's `Inconsistent` is not
+        /// verify's damaged File 3 (`front_index_unreadable`).
+        #[test]
+        fn verify_of_a_tape_whose_file3_is_inconsistent_records_it_and_quarantines() {
+            for tier in [Tier::Integrity, Tier::Navigable] {
+                let (conn, volume_id, fake) = fixture("RQ-F3I", STATED);
+                {
+                    let mut state = fake.state();
+                    state.files[3] = tape_map::tests::without_entry(&state.files[3], 4);
+                }
+                let mut store = fake_store(&fake);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RQ-F3I",
+                    volume_id,
+                    4096,
+                    tier,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_or_else(|e| panic!("{tier:?}: no verdict was recorded: {e}"));
+                let (outcome, kinds, condition) = verify_left(&conn, volume_id, &report);
+                assert_eq!(outcome, "failed", "{tier:?}");
+                assert!(
+                    kinds.contains(&"front_index_inconsistent"),
+                    "{tier:?}: {kinds:?}"
+                );
+                assert!(
+                    !kinds.contains(&"front_index_unreadable"),
+                    "{tier:?}: not a damaged File 3: {kinds:?}"
+                );
+                assert_eq!(condition, "quarantined", "{tier:?}");
+            }
+        }
+
         /// DI-5: a File 3 that does not read at all is a failed verification
         /// recorded with `front_index_unreadable`, which (like every read that
         /// never delivered the bytes, issue #239) says nothing about what the
@@ -26777,6 +26902,134 @@ mod tests {
                     }
                 }
                 found
+            }
+
+            /// ADR-0012 item 349 Q38 (a, b): a write the drive stopped part
+            /// way leaves its session open; a staged slice of that session
+            /// marked by a hash mismatch, that still does not match, refuses
+            /// `volume resume` before the drive is touched, naming the slice.
+            /// The resume sends each slice from the path its session froze,
+            /// so no slice replaced now is what it would send: the remedy is
+            /// `volume abort`, then the slice replaced (read back from a
+            /// sealed copy with `read-slices` when there is one, else staged
+            /// again), then a fresh `volume write`, never `volume resume`.
+            /// The control: the slice whole again, the same resume seals and
+            /// the mark is gone.
+            #[test]
+            fn a_resume_refuses_a_marked_slice_before_the_drive_and_names_abort_then_write() {
+                for sealed_copy in [false, true] {
+                    let label = if sealed_copy { "RI-ROTC" } else { "RI-ROT" };
+                    let mut store = Faulty {
+                        inner: MemStore::new(512 * 1024),
+                        fault: Fault::WriteIo,
+                    };
+                    let s = stopped(label, &mut store, false, StagedScope::Every.into());
+                    assert!(
+                        matches!(s.r, Err(TapectlError::WriteInterrupted(_))),
+                        "{:?}",
+                        s.r
+                    );
+                    let slice: String = s
+                        .conn
+                        .query_row("SELECT staging_path FROM stage_slices", [], |r| r.get(0))
+                        .unwrap();
+                    let slice = std::path::PathBuf::from(slice);
+                    let good = fs::read(&slice).unwrap();
+                    let mut rotted = good.clone();
+                    rotted[0] ^= 0xFF;
+                    fs::write(&slice, &rotted).unwrap();
+                    let marker = crate::staging::mark_hash_mismatch(
+                        &slice,
+                        &format!("volume \"{label}\" wrote it as tape file 9"),
+                    )
+                    .unwrap();
+                    if sealed_copy {
+                        s.conn
+                            .execute(
+                                "INSERT INTO volumes (label, backend_type, backend_name,
+                                                      media_type, capacity_bytes, status,
+                                                      sealed_at)
+                                 VALUES ('RI-COPY', 'lto', 'lto8', 'LTO-6', 2500000000000,
+                                         'sealed', datetime('now'))",
+                                [],
+                            )
+                            .unwrap();
+                        s.conn
+                            .execute(
+                                "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                                 SELECT ss.id, ss.snapshot_id, v.id, 'completed'
+                                 FROM stage_sets ss, volumes v WHERE v.label = 'RI-COPY'",
+                                [],
+                            )
+                            .unwrap();
+                    }
+                    let contacts = |conn: &Connection| -> i64 {
+                        conn.query_row("SELECT COUNT(*) FROM cartridge_contacts", [], |r| r.get(0))
+                            .unwrap()
+                    };
+                    let contacts_before = contacts(&s.conn);
+
+                    let mut fresh = MemStore::new(512 * 1024);
+                    let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                    let err = match r {
+                        Err(e) => e,
+                        Ok(_) => panic!("{label}: a marked slice must refuse the resume"),
+                    };
+                    let msg = err.to_string();
+                    // What the operator sees: the text, and as `error::render`
+                    // has it, which may add a next step; neither names the
+                    // resume, and both keep abort, remedy, write in order.
+                    let rendered = crate::error::render(&anyhow::Error::from(err), Some(&s.conn));
+                    assert!(
+                        !rendered.contains("tapectl volume resume"),
+                        "{label}: rendered: {rendered}"
+                    );
+                    assert!(
+                        msg.contains("slice 1: ")
+                            && msg.contains("did not match its recorded hash when volume")
+                            && msg.contains("and still does not"),
+                        "{label}: names the slice: {msg}"
+                    );
+                    assert!(msg.contains("the drive was not touched"), "{msg}");
+                    assert!(
+                        !msg.contains("tapectl volume resume"),
+                        "{label}: a resume would send the marked slice again: {msg}"
+                    );
+                    let remedy = if sealed_copy {
+                        "tapectl volume read-slices photos --from RI-COPY --version 1"
+                    } else {
+                        "tapectl stage clean --unit photos --version 1 --force && \
+                         tapectl stage create photos --version 1"
+                    };
+                    for text in [&msg, &rendered] {
+                        let at = |what: &str| {
+                            text.find(what)
+                                .unwrap_or_else(|| panic!("{label}: names {what}: {text}"))
+                        };
+                        let abort = at(&format!("`tapectl volume abort {label}`"));
+                        let replace = at(remedy);
+                        let write = at(&format!("`tapectl volume write {label}"));
+                        assert!(
+                            abort < replace && replace < write,
+                            "{label}: abort, then the remedy, then the write: {text}"
+                        );
+                    }
+                    assert!(fresh.files.is_empty(), "{label}: nothing was written");
+                    assert_eq!(
+                        contacts(&s.conn),
+                        contacts_before,
+                        "{label}: refused before the contact"
+                    );
+                    assert_eq!(write_statuses(&s.conn, s.volume_id), ["interrupted"]);
+                    assert!(marker.exists(), "{label}: the mark stays");
+
+                    // The control: the slice whole again.
+                    fs::write(&slice, &good).unwrap();
+                    let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                    r.unwrap_or_else(|e| panic!("{label}: the resume seals and confirms: {e}"));
+                    assert_eq!(write_statuses(&s.conn, s.volume_id), ["completed"]);
+                    assert!(!marker.exists(), "{label}: the mark goes once it matches");
+                }
             }
 
             /// Item 215: a write under `--full-confirm --move-to vault` that a

@@ -651,7 +651,11 @@ fn run(
             exit_if_nonzero(exit_code);
         }
         Commands::Restore { ref command } => {
-            cli::restore::run(&conn, &paths, &cfg, command, cli.json, cli.dry_run)?;
+            // Item 347 R2: `restore raw-volume` exits 1 on a damaged tape
+            // whose every named file dumped and checked; every other
+            // restore returns 0.
+            let exit_code = cli::restore::run(&conn, &paths, &cfg, command, cli.json, cli.dry_run)?;
+            exit_if_nonzero(exit_code);
         }
         Commands::Catalog { ref command } => {
             cli::catalog::run_with_paths(&conn, &paths, &cfg, command, cli.json, cli.dry_run)?;

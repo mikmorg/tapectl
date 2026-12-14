@@ -5228,3 +5228,47 @@ both questions as recommended (Q30, Q31).
        This mechanism cannot explain it.
      - **Item 343's diagnosis** ("a flaw in the test, not RESTORE.sh") holds for the failure
        before 34030e67 only.
+
+## Amendment, 2026-12-14: what the item 347 work left to rule
+
+The workers who built item 347 stopped at twelve choices that rulings did not settle. The CTO
+answered all of them as recommended (Q32 to Q43).
+
+349. **Item 347's open choices.** (2026-12-14.)
+     - **raw-volume's exit status (Q32).** `restore raw-volume` exits 1 when the tape is
+       damaged but every file asked for was dumped and checked. It exits 2 when a file asked for
+       did not read or failed its checksum. An unreadable File 0 or File 3 among the files
+       asked for therefore exits 2, where it exited 0 before. A stop mid-dump carries the
+       DAMAGED lines and a bare `--positions` hint.
+     - **R3 (Q33, Q39).** The tape map judges File 3 by the full `validate_consistency`,
+       size and hash included, as verify's chain walk does. That is stricter than RESTORE.sh's
+       structural check. `catalog rebuild` refuses an inconsistent File 3 by name (item 341).
+       `cartridge erase`'s path for a damaged File 0 still finds the seal from an inconsistent
+       File 3's `seal_marker` entry, because rule 6's acceptance of the seal is the evidence.
+     - **The rewrite's quiet-host action text (Q34)** is `volume rewrite --resume "<NEW>"`.
+     - **W1's limit (Q35).** The rehearsal before a rewrite's erase runs every check that needs
+       no drive. The checks that need the loaded cartridge still run after the erase: medium
+       loaded, generation, the chip serial, the fresh-write File 0 read, `bind_late`, and
+       init's blank proof. Before the erase, the rewrite checks the chip and that the cartridge
+       is the same one. After it, the erase reads back to EMPTY. A refusal in the rehearsal
+       says the cartridge was not erased, and `rewrite --resume` rehearses before it asks the
+       quiet-host question.
+     - **T5's clearing (Q36).** A `drive cleaned` event for that drive, at or after the sighting,
+       answers its cleaning-class flags. Drive-failure flags keep the verify rule.
+     - **T4 (Q37).** The empty-drive poll line does not name the previous cartridge.
+     - **A rotted slice on the resume route (Q38).**
+       - `volume resume` checks the marks before contact, scoped to its session's sets.
+       - On that route, the remedy names `read-slices --from <sealed copy>`, or `volume abort`
+         and then a fresh write. Staging again cannot match the front index already on tape.
+       - `stage list` shows a marked slice (#402's intent).
+       - The re-send mismatch under Logical Block Protection names its slice and marks it.
+     - **A busy catalog (Q40).** `status` exits 75 on a busy catalog, as the exit table says:
+       a busy catalog means "try again", not one of item 212's errors.
+     - **The backup timer (Q41).** Running `tapectl setup` again replaces a weekly backup
+       timer with the daily one.
+     - **JSON shape changes (Q42).** `collection plan --json` gives `copies: null` when the
+       plan stopped on problems and no `--copies` was given. `collection run --json` may name,
+       in `released_units` and `under_copied`, units outside the batch that the tape carried.
+       Both go in the 2.4.1 release notes.
+     - **A10's wording (Q43).** The refusal "not a tapectl ID thunk" stays, as the glossary and
+       docs/troubleshooting.md word it.

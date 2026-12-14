@@ -2308,7 +2308,9 @@ fn volume_verify_age_findings(
 // TAPE ALERT (#308). One warning per live volume whose cartridge raised a
 // medium or unclassed TapeAlert no passed full verify STARTED after, and one
 // per drive for its cleaning and drive flags (T5, ADR-0012 item 347 Q23),
-// whose fix is the class's verdict; the rules are in `policy::tape_alerts`.
+// whose fix is the class's verdict, less the cleaning flags a `drive cleaned`
+// at or after them answers (Q36, item 349); the rules are in
+// `policy::tape_alerts`.
 // A warning, never a violation (ADR-0004): the copy still counts.
 fn check_tape_alert(ctx: &Ctx<'_>) -> Result<Findings> {
     let raised = crate::policy::tape_alerts::raised(ctx.conn)?;
@@ -6961,6 +6963,197 @@ mod tests {
                 crate::tape::alert_flags::AlertClass::Drive.verdict(),
                 crate::tape::alert_flags::AlertClass::Cleaning.verdict()
             )
+        );
+    }
+
+    /// Q36's catalog: drives `HUJ808A5L4` and `OTHER0001`, one live volume
+    /// `Q36-A` on cartridge `CART08L6` with a passed full verify from before
+    /// the sighting (so no other check speaks), and one `drive poll` contact
+    /// in `HUJ808A5L4` whose page 0x2E, read at 2026-10-05 06:30:00, raised
+    /// `flags`. Returns the catalog and the two drives' ids.
+    fn q36_catalog(flags: &[u8]) -> (Connection, i64, i64) {
+        let conn = crate::db::open_memory().unwrap();
+        let drive = |serial: &str| -> i64 {
+            conn.execute("INSERT INTO drives (serial) VALUES (?1)", params![serial])
+                .unwrap();
+            conn.last_insert_rowid()
+        };
+        let (a, b) = (drive("HUJ808A5L4"), drive("OTHER0001"));
+        conn.execute(
+            "INSERT INTO cartridges (barcode, media_type, serial_number, nominal_capacity)
+             VALUES ('CART08L6', 'LTO-6', 'SERIAL08', 2500000000000)",
+            [],
+        )
+        .unwrap();
+        let cartridge = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, media_type, \
+             capacity_bytes, status, observed_condition)
+             VALUES ('Q36-A', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed', 'ok')",
+            [],
+        )
+        .unwrap();
+        let volume = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO cartridge_volumes (cartridge_id, volume_id) VALUES (?1, ?2)",
+            params![cartridge, volume],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO verification_sessions
+                 (volume_id, verify_type, outcome, started_at, completed_at)
+             VALUES (?1, 'full', 'passed', '2026-09-01 08:00:00', '2026-09-01 10:00:00')",
+            params![volume],
+        )
+        .unwrap();
+        // An heir kit and a drill, so the archive-wide checks a sealed
+        // volume wakes (`escrow_kit_missing`, `drill_age`) say nothing and
+        // audit's exit code is the tape_alert check's alone.
+        conn.execute(
+            "INSERT INTO events (entity_type, entity_id, action) \
+             VALUES ('escrow', 0, 'escrow_kit_generated')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO drills (volume_id) VALUES (?1)",
+            params![volume],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cartridge_contacts (cartridge_id, drive_id, operation, device)
+             VALUES (?1, ?2, 'drive poll', '/dev/nst0')",
+            params![cartridge, a],
+        )
+        .unwrap();
+        let contact = conn.last_insert_rowid();
+        let mut decoded = String::from("Tape alert page (ssc-3) [0x2e]\n");
+        for n in 1..=64u8 {
+            let name = match n {
+                4 => "Media".to_string(),
+                20 => "Cleaning required".to_string(),
+                21 => "Cleaning requested".to_string(),
+                36 => "Drive temperature".to_string(),
+                _ => format!("Flag {n}"),
+            };
+            decoded.push_str(&format!("  {name}: {}\n", u8::from(flags.contains(&n))));
+        }
+        conn.execute(
+            "INSERT INTO log_page_journal (captured_at, contact_id, device_sg, trigger, page_code,
+                                           ok, tool_argv, decoded, tapectl_version)
+             VALUES ('2026-10-05 06:30:00', ?1, '/dev/sg0', 'drive poll', 46, 1, '[]', ?2, 't')",
+            params![contact, decoded],
+        )
+        .unwrap();
+        (conn, a, b)
+    }
+
+    /// Record a cleaning of drive `id` the way `drive cleaned` does
+    /// (`tape::cleaning::record`), dated `at`.
+    fn q36_cleaned(conn: &Connection, id: i64, serial: &str, at: &str) {
+        let event =
+            crate::tape::cleaning::record(conn, id, serial, "/dev/nst0", None, Some("flag"))
+                .unwrap();
+        conn.execute(
+            "UPDATE events SET timestamp = ?1 WHERE id = ?2",
+            params![at, event],
+        )
+        .unwrap();
+    }
+
+    /// The `tape_alert` findings, as `(unit, action)`.
+    fn q36_found(conn: &Connection) -> Vec<(String, String)> {
+        let (violations, warnings) = collect_findings(conn, &Config::default(), None).unwrap();
+        assert!(violations.iter().all(|f| f.check != "tape_alert"));
+        warnings
+            .into_iter()
+            .filter(|f| f.check == "tape_alert")
+            .map(|f| (f.unit, f.action))
+            .collect()
+    }
+
+    /// Q36 (ADR-0012 item 349): a `drive cleaned` event for the drive, at
+    /// or after the sighting, answers that drive's cleaning-class flags, so
+    /// the drive finding no longer reports them, and audit, with nothing
+    /// else to say, exits 0. Positive control: the same catalog before the
+    /// cleaning is recorded warns (exit 1). A cleaning in the sighting's own
+    /// second is "at" it, and answers it.
+    #[test]
+    fn q36_a_later_cleaning_of_the_drive_answers_its_cleaning_flags() {
+        for at in ["2026-10-06 09:00:00", "2026-10-05 06:30:00"] {
+            let (conn, a, _) = q36_catalog(&[20, 21]);
+            assert_eq!(
+                q36_found(&conn),
+                [(
+                    "drive:HUJ808A5L4".to_string(),
+                    crate::tape::alert_flags::AlertClass::Cleaning
+                        .verdict()
+                        .to_string()
+                )],
+                "positive control: unanswered, it warns"
+            );
+            assert_eq!(
+                run(&conn, &Config::default(), None, false, true).unwrap(),
+                1
+            );
+            q36_cleaned(&conn, a, "HUJ808A5L4", at);
+            assert_eq!(q36_found(&conn), [], "cleaned at {at}");
+            assert_eq!(
+                run(&conn, &Config::default(), None, false, true).unwrap(),
+                0
+            );
+        }
+    }
+
+    /// Q36: a cleaning BEFORE the sighting, or a cleaning of ANOTHER drive,
+    /// does not answer it.
+    #[test]
+    fn q36_an_earlier_cleaning_or_another_drives_does_not_answer() {
+        let (conn, a, b) = q36_catalog(&[20]);
+        q36_cleaned(&conn, a, "HUJ808A5L4", "2026-10-05 06:29:59");
+        q36_cleaned(&conn, b, "OTHER0001", "2026-10-06 09:00:00");
+        assert_eq!(
+            q36_found(&conn),
+            [(
+                "drive:HUJ808A5L4".to_string(),
+                crate::tape::alert_flags::AlertClass::Cleaning
+                    .verdict()
+                    .to_string()
+            )]
+        );
+    }
+
+    /// Q36: a drive-failure flag keeps the verify rule: a later cleaning
+    /// answers the cleaning flag beside it, never it, and the medium flag
+    /// stays the volume's. The message no longer names the answered flag.
+    #[test]
+    fn q36_a_cleaning_does_not_answer_a_drive_or_medium_flag() {
+        let (conn, a, _) = q36_catalog(&[4, 20, 36]);
+        q36_cleaned(&conn, a, "HUJ808A5L4", "2026-10-06 09:00:00");
+        assert_eq!(
+            q36_found(&conn),
+            [
+                (
+                    "drive:HUJ808A5L4".to_string(),
+                    crate::tape::alert_flags::AlertClass::Drive
+                        .verdict()
+                        .to_string()
+                ),
+                (
+                    "volume:Q36-A".to_string(),
+                    "tapectl volume verify Q36-A".to_string()
+                ),
+            ]
+        );
+        let (_, warnings) = collect_findings(&conn, &Config::default(), None).unwrap();
+        let drive = warnings
+            .iter()
+            .find(|f| f.unit == "drive:HUJ808A5L4")
+            .unwrap();
+        assert!(
+            drive.message.contains("36 Drive temperature") && !drive.message.contains("Cleaning"),
+            "{}",
+            drive.message
         );
     }
 
