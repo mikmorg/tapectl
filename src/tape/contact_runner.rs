@@ -2618,6 +2618,54 @@ mod tests {
         );
     }
 
+    /// `(file, count)` of the write family's store opens
+    /// (`TapeStore::open(`, `TapeStore::open_as(`) in `corpus`.
+    fn write_store_opens(corpus: &[(String, String)]) -> Vec<(String, usize)> {
+        let mut found: Vec<(String, usize)> = corpus
+            .iter()
+            .map(|(path, prod)| {
+                let n = prod.matches("TapeStore::open(").count()
+                    + prod.matches("TapeStore::open_as(").count();
+                (path.clone(), n)
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The write side of the order scan [`ReadCheck`] replaced (ADR-0012
+    /// item 347, A1): a store opened read-write, or by mode, is a WRITE
+    /// path's, behind the write family's own empty-drive probe — `volume
+    /// init`, `volume write`, `volume resume` and resume's lost-write
+    /// adoption in write.rs (their probe pinned by media_detect's
+    /// `every_write_path_probes_for_an_empty_drive_before_detect`), and
+    /// `cartridge erase` (pinned in erase.rs). A store opened anywhere else
+    /// has no probe in front of it.
+    #[test]
+    fn only_the_write_family_opens_a_write_store() {
+        assert_eq!(
+            write_store_opens(&production_corpus()),
+            vec![
+                ("volume/erase.rs".to_string(), 1),
+                ("volume/write.rs".to_string(), 4)
+            ],
+            "init, write, resume, resume's lost-write adoption, and cartridge erase"
+        );
+        // The count flags a store opened elsewhere, in code and not in a
+        // comment.
+        let synthetic = vec![(
+            "cli/volume.rs".to_string(),
+            production_half(
+                "fn f() {\n    // TapeStore::open(d, b, u) in a comment\n    let s = TapeStore::open_as(d, b, m, u)?;\n}\n",
+            ),
+        )];
+        assert_eq!(
+            write_store_opens(&synthetic),
+            vec![("cli/volume.rs".to_string(), 1)]
+        );
+    }
+
     /// The opener journals both its MAM reads, check first, against the one
     /// contact its site opens — or, with no contact, when the check drops.
     #[test]
