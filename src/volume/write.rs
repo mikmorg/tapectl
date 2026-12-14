@@ -39,6 +39,7 @@ use super::session::{
     self, AbortedAdoption, ConfirmOutcome, ContactOutcome, QuarantineReason, ResumeAdmission,
     ResumeOutcome,
 };
+use super::tape_map;
 
 /// STOP-GAP pending an explicit operator/schema decision — see the T8 report.
 ///
@@ -6327,22 +6328,28 @@ pub(crate) fn record_verification_results(
     Ok(recorded)
 }
 
+/// Why a verify cannot make its Layout of volume `label`'s front index:
+/// File 3 read and does not parse (`e`, the parser's error).
+fn front_index_unparseable(label: &str, e: &TapectlError) -> TapectlError {
+    TapectlError::Other(format!(
+        "volume \"{label}\": front index (File 3) unparseable: {e}"
+    ))
+}
+
 /// The Layout a verify walks: the tape's own plan, rebuilt from its front
-/// index (File 3) as read back, `fi_trimmed` with its NUL padding stripped
-/// (`volume-format-v3.md` §5). File 3's own entry takes its true length from
-/// those bytes (the entry omits it, self-referentially, by design); the seal
-/// marker's stays unsized, since the front index gives it none (§4).
-fn layout_from_front_index(label: &str, block_size: u64, fi_trimmed: &str) -> Result<Layout> {
-    let fi_true_len = fi_trimmed.len() as u64;
-
-    let parsed_fi = format::parse_front_index(fi_trimmed).map_err(|e| {
-        TapectlError::Other(format!(
-            "volume \"{label}\": front index (File 3) unparseable: {e}"
-        ))
-    })?;
-
+/// index's entries (File 3, as the tape map read it), `fi_true_len` its
+/// length with its NUL padding stripped (`volume-format-v3.md` §5). File 3's
+/// own entry takes that true length (the entry omits it, self-referentially,
+/// by design); the seal marker's stays unsized, since the front index gives
+/// it none (§4).
+fn layout_from_entries(
+    label: &str,
+    block_size: u64,
+    fi_true_len: u64,
+    parsed_fi: &[format::ParsedIndexEntry],
+) -> Result<Layout> {
     let mut entries: Vec<LayoutEntry> = Vec::with_capacity(parsed_fi.len());
-    for p in &parsed_fi {
+    for p in parsed_fi {
         let kind = ZoneKind::from_type_label(&p.type_label).ok_or_else(|| {
             TapectlError::Other(format!(
                 "volume \"{label}\": front index position {} has an unrecognized type \"{}\"",
@@ -6411,7 +6418,7 @@ impl DamagedFrontIndex {
 /// again: only a damaged File 3 costs that read), else the file after the
 /// catalog's `ended_after`. `None` when neither says.
 fn planned_seal_of_damaged(store: &mut dyn Store, ended_after: Option<u32>) -> Option<u32> {
-    crate::store::read_small_bytes(store, 0, "ID thunk")
+    tape_map::read_file0(store)
         .ok()
         .and_then(|raw| format::parse_id_thunk_layout_pointers(&String::from_utf8_lossy(&raw)).ok())
         .and_then(|p| u32::try_from(p.seal_marker).ok())
@@ -6459,7 +6466,7 @@ fn damaged_front_index(
         volume_uuid: String::new(),
         media_type: String::new(),
         block_size,
-        // Unused by `chain_walk`, as in `layout_from_front_index`.
+        // Unused by `chain_walk`, as in `layout_from_entries`.
         budget: CapacityBudget {
             available_bytes: 0,
             reserve_bytes: 0,
@@ -6992,18 +6999,27 @@ fn verify_contacted(
     // here. The verify makes its session, reads the seal and hashes File 3
     // against the seal's `front_index_sha256` before it parses it
     // ([`damaged_front_index`] below), and records what it found.
-    let front = match crate::store::read_small_bytes(store, 3, "front index") {
-        Ok(fi_raw) => {
-            let fi_text = String::from_utf8_lossy(&fi_raw);
-            let fi_trimmed = fi_text.trim_end_matches('\0');
-            layout_from_front_index(label, block_size as u64, fi_trimmed).map_err(|e| {
-                DamagedFrontIndex {
-                    true_len: Some(format::without_nul_padding(&fi_raw).len() as u64),
-                    why: e.to_string(),
-                }
-            })
-        }
-        Err(e) => Err(DamagedFrontIndex {
+    let front = match tape_map::read_front_index(store, tape_map::FRONT_INDEX_POSITION) {
+        tape_map::FrontIndexRead::Read(fi) => layout_from_entries(
+            label,
+            block_size as u64,
+            // File 3's size in the Layout is the length of its lossy text
+            // with the NUL padding trimmed, as it always was; the damaged
+            // arms below measure its bytes.
+            String::from_utf8_lossy(&fi.bytes)
+                .trim_end_matches('\0')
+                .len() as u64,
+            &fi.doc.files,
+        )
+        .map_err(|e| DamagedFrontIndex {
+            true_len: Some(fi.true_bytes().len() as u64),
+            why: e.to_string(),
+        }),
+        tape_map::FrontIndexRead::Unparsed { error, bytes } => Err(DamagedFrontIndex {
+            true_len: Some(format::without_nul_padding(&bytes).len() as u64),
+            why: front_index_unparseable(label, &error).to_string(),
+        }),
+        tape_map::FrontIndexRead::Unreadable(e) => Err(DamagedFrontIndex {
             true_len: None,
             why: format!("volume \"{label}\": front index (File 3) did not read: {e}"),
         }),
@@ -7300,7 +7316,7 @@ fn verify_contacted(
 /// function is directly unit-testable with no tape device.
 pub fn volume_identify(store: &mut dyn Store) -> Result<String> {
     // Bounded (issue #400): read no further than `SMALL_FILE_CAP`.
-    let data = crate::store::read_small_bytes(store, 0, "ID thunk")?;
+    let data = tape_map::read_file0(store)?;
     let text = String::from_utf8_lossy(&data).to_string();
     Ok(text.trim_end_matches('\0').to_string())
 }
@@ -17816,6 +17832,15 @@ mod tests {
         assert_eq!(readback_bytes(&from_tape, Some(2)), Some(6 * bs));
     }
 
+    /// A verify's Layout made from front-index TEXT (`fi_trimmed`, its NUL
+    /// padding stripped): parsed as the tape map parses it, refused as
+    /// verify refuses it, then [`layout_from_entries`] at the text's length.
+    fn layout_from_front_index(label: &str, block_size: u64, fi_trimmed: &str) -> Result<Layout> {
+        let parsed_fi = format::parse_front_index(fi_trimmed)
+            .map_err(|e| front_index_unparseable(label, &e))?;
+        layout_from_entries(label, block_size, fi_trimmed.len() as u64, &parsed_fi)
+    }
+
     /// Issue #496: `volume verify`'s progress line showed no total, because
     /// the sum was `None` whenever an entry was unsized, and the Layout a
     /// verify rebuilds from a tape's front index never sizes the seal
@@ -20556,6 +20581,126 @@ mod tests {
                 "the slice was read: {:?}",
                 fake.ops()
             );
+        }
+
+        // --- ADR-0012 item 344: the reads verify and identify make --------
+        //
+        // Pinned before verify and identify read File 0, File 3 and the seal
+        // through the tape map, and unchanged by it: the tape's motions and
+        // the questions asked of the store that move no tape, in order.
+
+        /// DI-5: File 3 reads and does not parse, so File 0 is read again for
+        /// the seal's plan, and the walk reads File 3 and the seal whole.
+        #[test]
+        fn a_verify_of_a_damaged_file3_reads_file0_again_then_the_seal_is_pinned() {
+            use crate::store::journal::{Call, StoreJournal};
+            let (conn, volume_id, fake) = fixture("RQ-PIN3", STATED);
+            {
+                let mut state = fake.state();
+                let f3 = &mut state.files[3];
+                let at = f3.windows(7).position(|w| w == b"[index]").unwrap();
+                f3[at..at + 7].copy_from_slice(b"!!!!!!!");
+            }
+            let seal = fake.state().files.len() as u32 - 1;
+            let mut journal = StoreJournal::new(fake_store(&fake));
+            fake.clear_ops();
+            let report = volume_verify_with_store(
+                &conn,
+                &mut journal,
+                "RQ-PIN3",
+                volume_id,
+                4096,
+                Tier::Navigable,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap();
+            assert!(report.failed > 0, "{report:?}");
+            assert_eq!(
+                journal.calls,
+                [
+                    Call::ReadFileHead(0),
+                    Call::ReadFileHead(3),
+                    Call::ReadFileHead(0),
+                    Call::ReadFile(3),
+                    Call::ReadFile(seal),
+                ]
+            );
+            assert_eq!(
+                fake.ops(),
+                [
+                    Op::ReadHead(0),
+                    Op::Space(2),
+                    Op::ReadHead(3),
+                    Op::Rewind,
+                    Op::ReadHead(0),
+                    Op::Space(2),
+                    Op::Read(3),
+                    Op::Space(1),
+                    Op::Read(5),
+                ]
+            );
+        }
+
+        /// File 0 fails and no chip serial is known: File 3 is read, the seal
+        /// alone identifies the tape (`seal_names`), then the walk.
+        #[test]
+        fn a_verify_identified_by_its_seal_alone_is_pinned() {
+            use crate::store::journal::{Call, StoreJournal};
+            let (conn, b, fake) = loaded_fixture("L6-PIN");
+            fail_file0(&fake, File0Fails::Unreadable);
+            let seal = fake.state().files.len() as u32 - 1;
+            let mut journal = StoreJournal::new(fake_store(&fake));
+            fake.clear_ops();
+            let report = volume_verify_with_store(
+                &conn,
+                &mut journal,
+                "L6-PIN",
+                b,
+                4096,
+                Tier::Navigable,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap();
+            assert_eq!(report.failed, 0, "{:?}", report.mismatches);
+            assert_eq!(
+                journal.calls,
+                [
+                    Call::ReadFileHead(0),
+                    Call::ReadFileHead(3),
+                    Call::ReadFileHead(seal),
+                    Call::ReadFile(3),
+                    Call::ReadFile(seal),
+                ]
+            );
+            assert_eq!(
+                fake.ops(),
+                [
+                    Op::ReadHead(0),
+                    Op::Rewind,
+                    Op::Space(3),
+                    Op::ReadHead(3),
+                    Op::Space(1),
+                    Op::ReadHead(5),
+                    Op::Rewind,
+                    Op::Space(3),
+                    Op::Read(3),
+                    Op::Space(1),
+                    Op::Read(5),
+                ]
+            );
+        }
+
+        /// `volume identify` reads File 0, bounded, and nothing else.
+        #[test]
+        fn identify_reads_file0_alone_is_pinned() {
+            use crate::store::journal::{Call, StoreJournal};
+            let (_conn, _id, fake) = fixture("RQ-PINID", STATED);
+            let mut journal = StoreJournal::new(fake_store(&fake));
+            fake.clear_ops();
+            let text = volume_identify(&mut journal).unwrap();
+            assert!(text.contains("RQ-PINID"), "{text}");
+            assert_eq!(journal.calls, [Call::ReadFileHead(0)]);
+            assert_eq!(fake.ops(), [Op::ReadHead(0)]);
         }
     }
 

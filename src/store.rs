@@ -3285,6 +3285,91 @@ pub(crate) mod injected {
     }
 }
 
+/// A test store that writes down, in order, every read and every question
+/// about the medium a reader asks of the store it wraps (ADR-0012 item
+/// 344): what a `FakeTape`'s op log does not see (`blank_at_bot`,
+/// `eod_at_or_before`, `files_on_medium` move no tape), and which bounded
+/// read (`read_file_head`) or whole read (`read_file`) was asked for. Every
+/// method `TapeStore` overrides is delegated, so the store under the journal
+/// behaves as it would alone; `confirm` and `confirm_with` are not, so their
+/// trait defaults run over the journal and its reads are written down too,
+/// as they run over `TapeStore`.
+#[cfg(test)]
+pub(crate) mod journal {
+    use std::io::Write;
+
+    use super::Store;
+    use crate::error::Result;
+
+    /// One call the journal saw, by the position it named.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Call {
+        ReadFile(u32),
+        ReadFileHead(u32),
+        BlankAtBot,
+        EodAtOrBefore(u32),
+        FilesOnMedium,
+    }
+
+    pub(crate) struct StoreJournal<S> {
+        pub inner: S,
+        pub calls: Vec<Call>,
+    }
+
+    impl<S> StoreJournal<S> {
+        pub(crate) fn new(inner: S) -> Self {
+            Self {
+                inner,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl<S: Store> Store for StoreJournal<S> {
+        crate::delegate_store!(
+            inner: capacity,
+            execute,
+            early_warning,
+            protection,
+            logical_position,
+            arm_read_check,
+            reposition_for_resume,
+            reposition_at_most,
+            erase
+        );
+
+        fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
+            self.calls.push(Call::ReadFile(position));
+            self.inner.read_file(position, sink)
+        }
+
+        fn read_file_head(
+            &mut self,
+            position: u32,
+            max_bytes: u64,
+            sink: &mut dyn Write,
+        ) -> Result<u64> {
+            self.calls.push(Call::ReadFileHead(position));
+            self.inner.read_file_head(position, max_bytes, sink)
+        }
+
+        fn blank_at_bot(&mut self) -> Result<bool> {
+            self.calls.push(Call::BlankAtBot);
+            self.inner.blank_at_bot()
+        }
+
+        fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
+            self.calls.push(Call::EodAtOrBefore(position));
+            self.inner.eod_at_or_before(position)
+        }
+
+        fn files_on_medium(&mut self) -> Result<Option<u32>> {
+            self.calls.push(Call::FilesOnMedium);
+            self.inner.files_on_medium()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

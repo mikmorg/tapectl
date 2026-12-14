@@ -1,17 +1,32 @@
-//! One tape map (ADR-0012 item 343, candidate 2): File 0, the front index and
+//! One tape map (ADR-0012 items 343 and 344): File 0, the front index and
 //! the seal marker, read over the [`Store`] trait and judged by
-//! `volume-format-v3.md` §1.2, in one place, for five readers that learn a
+//! `volume-format-v3.md` §1.2, in one place, for every reader that learns a
 //! volume's map from the tape itself: `restore raw-volume`
 //! ([`crate::volume::raw`]), `catalog rebuild` ([`crate::volume::rebuild`]),
 //! `cartridge erase` ([`crate::volume::erase`]), each read contact's File 0
-//! facts ([`crate::volume::binding`]) and the loaded tape's lookup
-//! ([`crate::volume::loaded`]). RESTORE.sh keeps its own reader. Not yet
-//! moved onto it: the write path's contact check (`session::contact_report`,
-//! with its own spelling of rule 6, `ContactFacts::accepts`), `volume
-//! write`'s and `volume verify`'s own reads of File 0, File 3 and the seal
-//! (`write.rs`; verify's contact, `seal_names`, asks the map's [`accepts`],
-//! #644), and the adoption of a lost write's reads of File 0 and File 3
-//! (`adopt_lost`; its seal judgement is the map's).
+//! facts ([`crate::volume::binding`]), the loaded tape's lookup
+//! ([`crate::volume::loaded`]), the write path's contact check
+//! (`session::contact_report`), `volume verify` and `volume identify`
+//! (`write.rs`), and the adoption of a lost write
+//! ([`crate::volume::adopt_lost`]). RESTORE.sh keeps its own reader.
+//! `tests/tape_map_owns_its_reads.rs` holds it: no module above the store
+//! but this one makes a bounded small-file read, finds a seal, parses a
+//! front index it read, or asks rule 6's short-seal test.
+//!
+//! **What stays off the map**, by name:
+//! - `Store::confirm`'s chain walk (`volume-format-v3.md` §6) reads the seal
+//!   and File 3 itself, in `store.rs`, below the map: it reads at the
+//!   catalog's known ending and asks no rule 6 acceptance.
+//! - `build.rs`'s check of the front index it generated, on the staging
+//!   disk, before a write: no tape read.
+//! - Parses of seal bytes already in hand (the write path's record of a seal
+//!   found at a resume, `cartridge erase`'s report of a sealed tape): not
+//!   reads, and not rule 6.
+//! - Parses of File 0's text (binding, rebuild, erase, the write path's
+//!   contact): the map moves reads, not File 0's grammar. The write path's
+//!   contact and the adoption of a lost write read File 0 through the map
+//!   ([`read_file0_small`], [`read_file0`]) and keep their own parse order:
+//!   neither asks [`File0::judge`].
 //!
 //! **The map judges; each command keeps its own words.** What a piece found
 //! comes back typed (a read error, a parse error, where rule 6 found the
@@ -39,7 +54,9 @@
 //!   and judged against the front index ([`SealFind::judge`]). A damaged
 //!   File 0's seal is found by File 3's plan ([`seal_by_front_index_plan`]),
 //!   and a File 0 whose pointer disagrees with File 3's plan has its seal
-//!   looked for at both ([`judge_seal_by_both_plans`]).
+//!   looked for at both ([`judge_seal_by_both_plans`]). On a medium the
+//!   caller has proved blank at BOT, the seal is one bounded read at the
+//!   plan ([`find_seal_on_a_blank_medium`]): the write path's contact.
 
 use crate::error::Result;
 use crate::store::{self, SealLocation, SmallRead, Store};
@@ -133,8 +150,12 @@ pub(crate) fn seal_plan(entries: &[format::ParsedIndexEntry]) -> Option<u32> {
 #[derive(Debug)]
 pub(crate) enum FrontIndexRead {
     Read(FrontIndex),
-    /// It read and does not parse: the parse error.
-    Unparsed(crate::error::TapectlError),
+    /// It read and does not parse: the parse error, and the bytes as read
+    /// (block padding included).
+    Unparsed {
+        error: crate::error::TapectlError,
+        bytes: Vec<u8>,
+    },
     /// It did not read (an oversized file among the failures, named as no
     /// tapectl front index): the read's error.
     Unreadable(crate::error::TapectlError),
@@ -145,7 +166,7 @@ impl FrontIndexRead {
     pub(crate) fn into_result(self) -> Result<FrontIndex> {
         match self {
             Self::Read(fi) => Ok(fi),
-            Self::Unparsed(e) | Self::Unreadable(e) => Err(e),
+            Self::Unparsed { error, .. } | Self::Unreadable(error) => Err(error),
         }
     }
 
@@ -160,13 +181,14 @@ pub(crate) fn read_front_index(store: &mut dyn Store, position: u32) -> FrontInd
         Ok(bytes) => bytes,
         Err(e) => return FrontIndexRead::Unreadable(e),
     };
-    match format::parse_front_index_document(&String::from_utf8_lossy(&bytes)) {
+    let parsed = format::parse_front_index_document(&String::from_utf8_lossy(&bytes));
+    match parsed {
         Ok(doc) => FrontIndexRead::Read(FrontIndex {
             position,
             bytes,
             doc,
         }),
-        Err(e) => FrontIndexRead::Unparsed(e),
+        Err(error) => FrontIndexRead::Unparsed { error, bytes },
     }
 }
 
@@ -234,6 +256,23 @@ pub(crate) fn find_seal(store: &mut dyn Store, planned: u32) -> SealFind {
         location.position().is_none_or(|p| p <= planned),
         "locate_seal never reads past the plan: {location:?} for {planned}"
     );
+    SealFind { planned, location }
+}
+
+/// Find the seal for the planned position `planned` on a medium the caller
+/// has already proved blank at BOT ([`Store::blank_at_bot`]; issue #400: it
+/// holds no file anywhere): one bounded read at `planned` and nothing else,
+/// a failed read [`SealLocation::Absent`]. On any other medium a failed read
+/// is not absent (#460): there, [`find_seal`].
+pub(crate) fn find_seal_on_a_blank_medium(store: &mut dyn Store, planned: u32) -> SealFind {
+    let location = match store::read_small(store, planned) {
+        Ok(SmallRead::Bytes(bytes)) => SealLocation::File {
+            position: planned,
+            bytes,
+        },
+        Ok(SmallRead::Oversized) => SealLocation::Oversized { position: planned },
+        Err(_) => SealLocation::Absent,
+    };
     SealFind { planned, location }
 }
 
@@ -684,7 +723,7 @@ mod tests {
         t.store.files[3] = b"no front index here".to_vec();
         assert!(matches!(
             read_front_index(&mut t.store, FRONT_INDEX_POSITION),
-            FrontIndexRead::Unparsed(_)
+            FrontIndexRead::Unparsed { .. }
         ));
         let (position, seal) = find_seal(&mut t.store, t.planned_seal).parsed().unwrap();
         assert_eq!(position, t.planned_seal);
@@ -815,7 +854,7 @@ mod tests {
         assert_ne!(edited, text, "premise: the edit changed File 3");
         t.store.files[FRONT_INDEX_POSITION as usize] = edited.into_bytes();
         let e = match read_front_index(&mut t.store, FRONT_INDEX_POSITION) {
-            FrontIndexRead::Unparsed(e) => e.to_string(),
+            FrontIndexRead::Unparsed { error: e, .. } => e.to_string(),
             other => panic!("a second seal_marker entry was taken: {other:?}"),
         };
         assert!(e.contains("second seal_marker entry"), "{e}");
@@ -848,6 +887,110 @@ mod tests {
         assert!(
             !accepts(&seal, k, t.planned_seal),
             "no short seal at another position"
+        );
+    }
+
+    /// A medium proved blank at BOT: one bounded read at the plan and no
+    /// question of where the medium ends or how many files it holds; the
+    /// bytes when a file read there, oversized as oversized, and a failed
+    /// read absent (#400).
+    #[test]
+    fn a_blank_medium_find_is_one_read_at_the_plan() {
+        use crate::store::journal::{Call, StoreJournal};
+        let bs = short_tape::BS as usize;
+        let mut empty = StoreJournal::new(MemStore::new(bs));
+        let found = find_seal_on_a_blank_medium(&mut empty, 9);
+        assert_eq!(found.location, SealLocation::Absent);
+        assert_eq!(found.planned, 9);
+        assert_eq!(empty.calls, [Call::ReadFileHead(9)]);
+
+        let mut one = MemStore::new(bs);
+        one.files = vec![Vec::new(), b"bytes".to_vec()];
+        one.syncs = vec![false, false];
+        let mut one = StoreJournal::new(one);
+        let found = find_seal_on_a_blank_medium(&mut one, 1);
+        assert_eq!(
+            found.location,
+            SealLocation::File {
+                position: 1,
+                bytes: b"bytes".to_vec()
+            }
+        );
+        assert_eq!(one.calls, [Call::ReadFileHead(1)]);
+
+        let mut big = MemStore::new(bs);
+        big.files = vec![vec![b'x'; store::SMALL_FILE_CAP as usize + bs]];
+        big.syncs = vec![false];
+        let mut big = StoreJournal::new(big);
+        let found = find_seal_on_a_blank_medium(&mut big, 0);
+        assert_eq!(found.location, SealLocation::Oversized { position: 0 });
+        assert_eq!(found.accepted(), None);
+        assert_eq!(big.calls, [Call::ReadFileHead(0)]);
+    }
+
+    /// A filemark-only file at the plan, on a medium that goes on past it,
+    /// is a file rule 6 found, and no seal it accepts.
+    #[test]
+    fn a_filemark_only_file_at_the_plan_is_found_and_not_accepted() {
+        let mut t = short_tape::full_tape();
+        let m = t.planned_seal;
+        t.store.files[m as usize] = Vec::new();
+        t.store.files.push(b"after".to_vec());
+        t.store.syncs.push(false);
+        let found = find_seal(&mut t.store, m);
+        assert_eq!(
+            found.location,
+            SealLocation::File {
+                position: m,
+                bytes: Vec::new()
+            }
+        );
+        assert!(found.parsed().unwrap().1.is_err(), "no seal parses");
+        assert_eq!(found.accepted(), None);
+    }
+
+    /// An oversized file at the plan is no seal (#400): found, never parsed,
+    /// not accepted.
+    #[test]
+    fn an_oversized_file_at_the_plan_is_not_accepted() {
+        let mut t = short_tape::full_tape();
+        let m = t.planned_seal;
+        t.store.files[m as usize] =
+            vec![b'x'; store::SMALL_FILE_CAP as usize + short_tape::BS as usize];
+        let found = find_seal(&mut t.store, m);
+        assert_eq!(found.location, SealLocation::Oversized { position: m });
+        assert!(found.parsed().is_none());
+        assert_eq!(found.accepted(), None);
+        let fi = front_index(&mut t);
+        let located = found.judge(fi.true_bytes(), fi.position);
+        assert!(!located.read_failed && !located.refuses_a_write);
+    }
+
+    /// A seal that does not read, on a medium not shown to end before it
+    /// (#460): not accepted, and its judgement is unsealed with
+    /// `read_failed`, not a seal known absent (ADR-0012 #277).
+    #[test]
+    fn an_unreadable_seal_is_not_accepted_and_judges_read_failed() {
+        use crate::tape::fake::FakeTape;
+        let mut t = short_tape::full_tape();
+        let m = t.planned_seal;
+        let fi = front_index(&mut t);
+        let fake = FakeTape::with_files(t.store.files.clone(), short_tape::BS as usize);
+        fake.state().unreadable.push(m);
+        let mut tape = crate::store::TapeStore::from_ops(fake.boxed(), 0).unwrap();
+        let found = find_seal(&mut tape, m);
+        assert!(
+            matches!(&found.location, SealLocation::Unreadable { position, .. } if *position == m),
+            "{:?}",
+            found.location
+        );
+        assert_eq!(found.accepted(), None);
+        let located = found.judge(fi.true_bytes(), fi.position);
+        assert!(located.read_failed, "{located:?}");
+        assert!(!located.refuses_a_write, "{located:?}");
+        assert!(
+            matches!(&located.verdict, format::SealVerdict::Unsealed(_)),
+            "{located:?}"
         );
     }
 }

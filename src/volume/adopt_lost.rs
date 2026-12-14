@@ -70,6 +70,7 @@ use crate::error::{Result, TapectlError};
 use crate::store::Store;
 use crate::volume::format;
 use crate::volume::layout_model::{CapacityBudget, ContentSource, Layout, LayoutEntry, ZoneKind};
+use crate::volume::tape_map;
 
 /// What [`adopt`] (or, for condition 2 alone, [`recorded_evidence`]) found.
 /// Every variant but `Adopted` is a refusal, in the ruling's order: the first
@@ -194,8 +195,8 @@ pub fn adopt(
     let expected_uuid = expected_uuid.unwrap_or_default();
 
     // Condition 1, first half: the same volume.
-    let file0 = match crate::store::read_small_bytes(store, 0, "ID thunk") {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+    let file0 = match tape_map::read_file0(store) {
+        Ok(bytes) => tape_map::File0::text_of(&bytes),
         Err(e) => {
             return Ok(LostAdoption::IdentityMismatch {
                 expected_uuid,
@@ -297,29 +298,31 @@ fn sealed_front_index(
         )
     })?;
 
-    let fi_raw = crate::store::read_small_bytes(store, fi_pos, "front index").map_err(|e| {
-        (
-            false,
-            format!("the front index (file {fi_pos}) did not read: {e}"),
-        )
-    })?;
-    let fi_true = format::without_nul_padding(&fi_raw);
-    let entries = format::parse_front_index(&String::from_utf8_lossy(fi_true)).map_err(|e| {
-        (
-            false,
-            format!("the front index (file {fi_pos}) does not parse: {e}"),
-        )
-    })?;
+    // At File 0's pointer, not the format's fixed position.
+    let fi = match tape_map::read_front_index(store, fi_pos) {
+        tape_map::FrontIndexRead::Read(fi) => fi,
+        tape_map::FrontIndexRead::Unreadable(e) => {
+            return Err((
+                false,
+                format!("the front index (file {fi_pos}) did not read: {e}"),
+            ))
+        }
+        tape_map::FrontIndexRead::Unparsed { error, .. } => {
+            return Err((
+                false,
+                format!("the front index (file {fi_pos}) does not parse: {error}"),
+            ))
+        }
+    };
 
-    // The judgement is `rebuild::locate_and_judge_seal`'s, shared with
-    // `catalog rebuild` (#458, #420): a seal this tapectl may not read, and
-    // a seal that binds nothing here, are both a seal that does not seal
-    // THIS tape, for this adoption's purposes.
-    let located =
-        crate::volume::rebuild::locate_and_judge_seal(store, file0, fi_true, fi_pos, seal_pos);
+    // The judgement is the tape map's (`tape_map::locate_and_judge_seal`),
+    // shared with `catalog rebuild` (#458, #420): a seal this tapectl may
+    // not read, and a seal that binds nothing here, are both a seal that
+    // does not seal THIS tape, for this adoption's purposes.
+    let located = tape_map::locate_and_judge_seal(store, file0, fi.true_bytes(), fi_pos, seal_pos);
     match located.verdict {
         format::SealVerdict::Sealed(seal) => Ok(SealedIndex {
-            entries,
+            entries: fi.doc.files,
             sealed_at: seal.sealed_at,
             front_index_sha256: seal.front_index_sha256,
             ended_after: located.ended_after,
@@ -1361,6 +1364,40 @@ mod tests {
                 .any(|o| matches!(o, Op::ReadHead(n) if *n > 0)),
             "the front index and the seal were read: {:?}",
             fake.ops()
+        );
+    }
+
+    /// ADR-0012 item 344: the reads an adoption makes, pinned before it read
+    /// File 0 and File 3 through the tape map and unchanged by it: File 0,
+    /// the front index at File 0's pointer, then the seal at its plan.
+    #[test]
+    fn an_adoption_reads_file0_file3_then_the_seal_is_pinned() {
+        use crate::store::journal::{Call, StoreJournal};
+        use crate::tape::fake::Op;
+        let lost = Lost::ready();
+        let (fake, tape) = on_fake_tape(&lost, STATED);
+        let seal = fake.state().files.len() as u32 - 1;
+        let mut journal = StoreJournal::new(tape);
+        fake.clear_ops();
+        let verdict = adopt(&lost.conn, &mut journal, lost.volume_id, LABEL, BS).unwrap();
+        assert_eq!(verdict, LostAdoption::Adopted { slices: 2 });
+        assert_eq!(
+            journal.calls,
+            [
+                Call::ReadFileHead(0),
+                Call::ReadFileHead(3),
+                Call::ReadFileHead(seal),
+            ]
+        );
+        assert_eq!(
+            fake.ops(),
+            [
+                Op::ReadHead(0),
+                Op::Space(2),
+                Op::ReadHead(3),
+                Op::Space(6),
+                Op::ReadHead(10),
+            ]
         );
     }
 
