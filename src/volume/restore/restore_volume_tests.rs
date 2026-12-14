@@ -22,8 +22,8 @@ use super::fixture::{assert_restored, copy_of, noise, Home, Item, What, DEVICE, 
 use super::repair_tests::tests::TestBay;
 use super::{
     plan_units, restore_unit_from_loaded_store, restore_units, restore_units_from_bay,
-    restore_units_from_loaded_store, unit_requests, units_on_volume, RestoreOptions, RestoreTarget,
-    UnitRequest, UnitsReport, SCRATCH_NAME,
+    restore_units_from_loaded_store, unit_requests, units_on_volume, RestoreDrive, RestoreOptions,
+    RestoreSetRequest, RestoreTarget, UnitRequest, UnitSet, UnitsReport, SCRATCH_NAME,
 };
 use crate::cli::restore::{run, units_report_lines, RestoreCommands};
 use crate::error::Result;
@@ -352,7 +352,15 @@ fn the_whole_set_is_checked_before_the_drive_opens() {
     let options = RestoreOptions::default();
     let refused = |reqs: &[UnitRequest], want: &str| {
         let err = restore_units(
-            &h.conn, &h.paths, &h.config, "MU-1", reqs, &options, false, DEVICE, 4096, false,
+            &h.conn,
+            &h.paths,
+            &h.config,
+            &RestoreSetRequest {
+                from: Some("MU-1"),
+                options: options.clone(),
+                ..RestoreSetRequest::new(UnitSet::Requests(reqs))
+            },
+            RestoreDrive::device(DEVICE, 4096),
         )
         .unwrap_err()
         .to_string();
@@ -480,13 +488,15 @@ fn a_dry_run_plans_the_set_without_the_drive() {
         &h.conn,
         &h.paths,
         &h.config,
-        "MU-1",
-        &requests(&["uc", "ub", "ua"], root.path()),
-        &RestoreOptions::default(),
-        false,
-        DEVICE,
-        4096,
-        true,
+        &RestoreSetRequest {
+            from: Some("MU-1"),
+            dry_run: true,
+            ..RestoreSetRequest::new(UnitSet::Requests(&requests(
+                &["uc", "ub", "ua"],
+                root.path(),
+            )))
+        },
+        RestoreDrive::device(DEVICE, 4096),
     )
     .expect("a dry run opens no drive: the device is a path nothing is at");
     assert!(report.dry_run);
