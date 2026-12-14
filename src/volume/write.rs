@@ -3700,7 +3700,7 @@ pub(crate) fn abort_consent_facts(
         AbortSeal::Unsealed => format!(
             "The cartridge is NOT touched: it is left unsealed and physically unharmed. \
              `tapectl volume write {label}` writes this volume again from the beginning and \
-             replaces the aborted attempt (#401). Erasing it in the drive and `cartridge \
+             replaces the aborted attempt. Erasing it in the drive and `cartridge \
              mark-erased` is the way to give the cartridge up instead. Never degauss an LTO \
              cartridge: that destroys its servo tracks."
         ),
