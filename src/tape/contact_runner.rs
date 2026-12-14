@@ -2280,6 +2280,21 @@ mod tests {
                 "positive control: the test-only file {f} was skipped"
             );
         }
+        // The list is the shared walk's own (issue #654): the files only
+        // `#[cfg(test)]` reaches, found from their declarations, so the two
+        // cannot drift apart.
+        let walked: Vec<String> = crate::source_walk::tree()
+            .test_only
+            .iter()
+            .map(|p| {
+                let rel = p.strip_prefix(&src_dir).unwrap().to_string_lossy();
+                rel.replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            walked, TEST_ONLY_FILES,
+            "TEST_ONLY_FILES is the walk's test-only set"
+        );
         let definer = runner("tape/contact.rs");
         for needle in ["ContactGuard::open_full(", "finish_result("] {
             assert!(
