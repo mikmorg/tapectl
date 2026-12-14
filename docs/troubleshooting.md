@@ -2299,6 +2299,22 @@ beginning of the same tape; re-initialising it first is not needed. Pass
 slice fully hashed before the tape moves — it costs one extra full read of the
 batch, and a mismatch is then refused before any tape I/O.
 
+A mismatch can also come while a file is written again after the drive refused
+a write with Logical Block Protection armed (ADR-0012 item 174; the message
+begins `on the re-send after a refusal under Logical Block Protection`). That
+one exits 4 and leaves the session open, not aborted. The slice is named and
+marked in the same way. But `volume resume` does not read the mark: it would
+send the same file again and stop at the same place. A slice staged again is
+also not the one the session recorded. So clear the session first, then
+replace the slice and write the volume again:
+
+```bash
+tapectl volume abort <label>
+tapectl stage clean --force --unit <unit> --version <n>
+tapectl stage create <unit> --version <n>
+tapectl volume write <label>
+```
+
 What an abort leaves behind:
 
 - **On tape:** no seal marker. The tape is unsealed. Nothing half-written is

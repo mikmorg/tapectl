@@ -3597,12 +3597,17 @@ fn resend_entries(
         let actual = match streamed.verdict(expected) {
             Verdict::Written(actual) => actual,
             // W3 (ADR-0012 item 347 Q18): named and marked as the first
-            // send's L2 abort is.
+            // send's L2 abort is, with what comes next after a re-send
+            // (item 347 Q14): not the resume, which reads no mark.
             Verdict::Mismatch(actual) => {
-                return Err(TapectlError::Other(format!(
-                    "on the re-send after a refusal under Logical Block Protection, {}",
-                    hash_mismatch_reason(conn, &layout.label, entry, path, expected, &actual)
-                )))
+                return Err(resend_mismatch(
+                    conn,
+                    &layout.label,
+                    entry,
+                    path,
+                    expected,
+                    &actual,
+                ))
             }
             Verdict::Failed(e @ TapectlError::LbpRefusal(_)) => {
                 let at = entry.position as u32;
@@ -4933,22 +4938,11 @@ fn hash_mismatch_reason(
     expected: Option<&str>,
     actual: &str,
 ) -> String {
-    let expected = expected.unwrap_or("no recorded hash");
-    let head = format!(
-        "hash mismatch at position {}: expected {expected}, got {actual}",
-        entry.position
-    );
-    let ZoneKind::Slice { stage_slice_id } = entry.kind else {
+    let (head, slice) = mismatch_head(conn, label, entry, path, expected, actual);
+    let Some(slice) = slice else {
         return head;
     };
-    let staged = path.display();
-    let marked = match staging::mark_hash_mismatch(
-        path,
-        &format!(
-            "volume \"{label}\" wrote it as tape file {}",
-            entry.position
-        ),
-    ) {
+    let marked = match &slice.marked {
         Ok(marker) => format!(
             "It is marked ({}), and a write refuses it before the tape moves until it \
              matches again.",
@@ -4959,8 +4953,116 @@ fn hash_mismatch_reason(
              tape moves: replace it first."
         ),
     };
+    match &slice.remedy {
+        None => format!(
+            "{head}. That file is the staged slice {}. {marked}",
+            slice.staged
+        ),
+        Some(remedy) => format!("{head}. {} {marked} To replace it: {remedy}", slice.named),
+    }
+}
+
+/// [`hash_mismatch_reason`] for item 174's re-send (W3, ADR-0012 item 347
+/// Q18), on either route into it: the resume's ([`resend_then_seal`]) and the
+/// retried seal's ([`ReadyToSeal::seal_with_retry`]). The slice is named and
+/// marked as on the first send, but what comes next differs (item 347 Q14):
+/// the session is left open, and `volume resume` reads no mark (only the
+/// pre-contact check of `volume write` does,
+/// [`staging::staged_slice_problems_for_write`]), so it would reposition,
+/// send the same file again and stop here; and a slice staged again has
+/// bytes this session's layout never recorded. So the text names `volume
+/// abort`, then the remedy, then `volume write` of the label, and is
+/// classified here, as the interrupted write it always was, so that
+/// [`TapectlError::in_write_session`] leaves it as it is rather than adding
+/// the `volume resume` tail. Any other file's mismatch is the bare reason,
+/// left to the caller's classification as before.
+///
+/// [`resend_then_seal`]: InterruptedSession::resend_then_seal
+fn resend_mismatch(
+    conn: &Connection,
+    label: &str,
+    entry: &LayoutEntry,
+    path: &Path,
+    expected: Option<&str>,
+    actual: &str,
+) -> TapectlError {
+    const RESEND: &str = "on the re-send after a refusal under Logical Block Protection, ";
+    let (head, slice) = mismatch_head(conn, label, entry, path, expected, actual);
+    let Some(slice) = slice else {
+        return TapectlError::Other(format!("{RESEND}{head}"));
+    };
+    let named = match &slice.remedy {
+        None => format!("That file is the staged slice {}.", slice.staged),
+        Some(_) => slice.named.clone(),
+    };
+    let marked = match &slice.marked {
+        Ok(marker) => format!("It is marked ({}).", marker.display()),
+        Err(e) => format!("It could not be marked ({e})."),
+    };
+    let replace = match &slice.remedy {
+        Some(remedy) => format!("replace the slice: {remedy}"),
+        None => "replace the slice".to_string(),
+    };
+    let mut write = format!("tapectl volume write {label}");
+    for flag in crate::error::newest_session_flags(conn, label) {
+        write.push(' ');
+        write.push_str(&flag);
+    }
+    let then = if slice.marked.is_ok() {
+        format!(
+            "Then run `{write}`: while the slice is still marked and does not match, it \
+             refuses it by name before the tape moves; otherwise it writes the volume again \
+             from the beginning."
+        )
+    } else {
+        format!("Then run `{write}`, which writes the volume again from the beginning.")
+    };
+    TapectlError::WriteInterrupted(format!(
+        "{RESEND}{head}. {named} {marked} Volume \"{label}\"'s write session is left open, but \
+         `volume resume` does not read that mark: it would send the same file again and stop \
+         here, and a slice staged again is not the one this session recorded. So clear the \
+         session with `tapectl volume abort {label}`, then {replace}. {then}"
+    ))
+}
+
+/// What [`hash_mismatch_reason`] and [`resend_mismatch`] say alike: the
+/// mismatch itself, and for a staged slice what is known of it, the slice
+/// marked ([`staging::mark_hash_mismatch`]) on the way. Never fails.
+fn mismatch_head(
+    conn: &Connection,
+    label: &str,
+    entry: &LayoutEntry,
+    path: &Path,
+    expected: Option<&str>,
+    actual: &str,
+) -> (String, Option<MismatchedSlice>) {
+    let expected = expected.unwrap_or("no recorded hash");
+    let head = format!(
+        "hash mismatch at position {}: expected {expected}, got {actual}",
+        entry.position
+    );
+    let ZoneKind::Slice { stage_slice_id } = entry.kind else {
+        return (head, None);
+    };
+    let staged = path.display().to_string();
+    let marked = staging::mark_hash_mismatch(
+        path,
+        &format!(
+            "volume \"{label}\" wrote it as tape file {}",
+            entry.position
+        ),
+    )
+    .map_err(|e| e.to_string());
     let Ok(owner) = staging::slice_owner(conn, stage_slice_id) else {
-        return format!("{head}. That file is the staged slice {staged}. {marked}");
+        return (
+            head,
+            Some(MismatchedSlice {
+                staged,
+                named: String::new(),
+                marked,
+                remedy: None,
+            }),
+        );
     };
     let remedy = staging::incomplete_set_remedy(
         conn,
@@ -4971,11 +5073,33 @@ fn hash_mismatch_reason(
         None,
     )
     .unwrap_or_else(|e| format!("(the remedy could not be worked out: {e})"));
-    format!(
-        "{head}. That file is slice {} of \"{}\" v{}, staged at {staged}: its bytes no longer \
-         match the hash recorded when it was staged. {marked} To replace it: {remedy}",
+    let named = format!(
+        "That file is slice {} of \"{}\" v{}, staged at {staged}: its bytes no longer match \
+         the hash recorded when it was staged.",
         owner.slice_number, owner.unit_name, owner.version
+    );
+    (
+        head,
+        Some(MismatchedSlice {
+            staged,
+            named,
+            marked,
+            remedy: Some(remedy),
+        }),
     )
+}
+
+/// A staged slice whose bytes did not match ([`mismatch_head`]).
+struct MismatchedSlice {
+    /// The staged path, displayed.
+    staged: String,
+    /// The sentence naming the slice (number, unit, version, staged path);
+    /// empty when its owner could not be read (`remedy` is `None` then).
+    named: String,
+    /// The mark's path, or why it could not be made.
+    marked: std::result::Result<std::path::PathBuf, String>,
+    /// [`staging::incomplete_set_remedy`]'s command, when the owner was read.
+    remedy: Option<String>,
 }
 
 fn entry_path(entry: &LayoutEntry) -> Result<&Path> {
@@ -14326,8 +14450,46 @@ mod tests {
         /// ADR-0012 item 347 Q18), on either route into the re-send: that it
         /// was the re-send, the hashes, the slice named (number, unit,
         /// version, staged path) with the remedy, the mark beside the staged
-        /// file, and that file still owed.
-        fn assert_resend_mismatch_named(s: &Short, msg: &str, slice: &BuildSlice, at: u32) {
+        /// file, and that file still owed. And what comes next (item 347
+        /// Q14, review round 1): `volume resume` reads no mark, so it would
+        /// stream the slice again and stop at the same file; the text names
+        /// `volume abort`, then the remedy, then `volume write`, never the
+        /// resume, and still as the interrupted write it always was. `err`
+        /// is the error as the operator's command has it (`in_write_session`
+        /// applied, as `volume_write` and the resume do).
+        fn assert_resend_mismatch_named(s: &Short, err: TapectlError, slice: &BuildSlice, at: u32) {
+            let label = s.built.layout.label.clone();
+            assert_eq!(
+                err.write_outcome(),
+                Some(crate::error::WriteOutcome::Interrupted),
+                "{err}"
+            );
+            let msg = err.to_string();
+            let rendered = crate::error::render(&anyhow::Error::from(err), Some(&s.conn));
+            for text in [&msg, &rendered] {
+                assert!(
+                    !text.contains("tapectl volume resume"),
+                    "a resume would stream the marked slice again: {text}"
+                );
+                assert!(
+                    !text.contains("a write refuses it before the tape moves until it matches"),
+                    "the very next command is not that write: {text}"
+                );
+                let abort = text
+                    .find(&format!("`tapectl volume abort {label}`"))
+                    .unwrap_or_else(|| panic!("names the abort: {text}"));
+                let remedy = text
+                    .find("tapectl stage clean --unit a --version 1 --force")
+                    .unwrap_or_else(|| panic!("names the remedy: {text}"));
+                let write = text
+                    .find(&format!("`tapectl volume write {label}`"))
+                    .unwrap_or_else(|| panic!("names the write: {text}"));
+                assert!(abort < remedy && remedy < write, "in that order: {text}");
+                assert!(
+                    text.contains("does not read"),
+                    "says why not resume: {text}"
+                );
+            }
             assert!(
                 msg.contains("re-send after a refusal under Logical Block Protection"),
                 "{msg}"
@@ -14370,17 +14532,17 @@ mod tests {
             let interrupted = InterruptedSession::rehydrate(&s.conn, s.volume_id)
                 .unwrap()
                 .unwrap();
-            let msg = match interrupted.resume_checking(
+            let err = match interrupted.resume_checking(
                 &s.conn,
                 &s.keys,
                 SliceCheck::Size,
                 &mut store,
                 || false,
             ) {
-                Err(e) => e.to_string(),
+                Err(e) => e,
                 Ok(_) => panic!("the rotted slice must stop the resume's re-send"),
             };
-            assert_resend_mismatch_named(&s, &msg, slice, e);
+            assert_resend_mismatch_named(&s, err, slice, e);
         }
 
         /// W3 on the re-send before a retried seal (item 174): the slice the
@@ -14397,8 +14559,10 @@ mod tests {
             let mut store = store.with_lbp_refusal(LbpRefusalAt::deferred(e0, 0, k + 1));
             let slice = &s.units[0].slices[0];
             rot_in_place(&slice.staging_path);
-            let msg = match ready.seal_with_retry(&s.conn, &mut store) {
-                Err(e) => e.to_string(),
+            // As `volume_write` has it (write.rs: `e.in_write_session(label)`).
+            let label = s.built.layout.label.clone();
+            let err = match ready.seal_with_retry(&s.conn, &mut store) {
+                Err(e) => e.in_write_session(&label),
                 Ok(_) => panic!("the rotted slice must stop the re-send before the seal"),
             };
             assert_eq!(
@@ -14406,7 +14570,7 @@ mod tests {
                 0,
                 "no seal on the tape"
             );
-            assert_resend_mismatch_named(&s, &msg, slice, e0);
+            assert_resend_mismatch_named(&s, err, slice, e0);
         }
 
         /// #531: a refusal at the seal when the run's one retry is already
