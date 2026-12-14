@@ -700,8 +700,7 @@ mod tests {
     #[test]
     fn a_failed_release_after_the_copies_is_a_warning() {
         let conn = Connection::open_in_memory().unwrap();
-        let (released, warning) =
-            release_after_copies(&conn, &Config::default(), "L6-0007");
+        let (released, warning) = release_after_copies(&conn, &Config::default(), "L6-0007");
         assert!(released.cleaned.is_none() && released.under_copied.is_empty());
         assert!(released.slices.slices_released.is_empty() && released.slices.stranded.is_empty());
         let warning = warning.expect("the failure is reported as a warning");
