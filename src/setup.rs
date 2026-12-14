@@ -891,6 +891,47 @@ fn units_serve_home(dir: &Path, home: Option<&Path>) -> bool {
     })
 }
 
+/// The catalog-backup timer setup writes ([`UNIT_FILES`]`[1]`): daily, as
+/// contrib's timer for the service-user path (finding U10, ADR-0012 item 347
+/// Q26).
+const BACKUP_TIMER: &str = "# Written by `tapectl setup`.\n\
+     [Unit]\n\
+     Description=Daily tapectl catalog backup\n\
+     \n\
+     [Timer]\n\
+     # Daily, in the small hours, as contrib's timer: a backup after\n\
+     # every session (ADR-0012, 2026-09-24 item 5; item 347 Q26). For a\n\
+     # copy the moment a write session ends:\n\
+     # systemctl --user start tapectl-backup.service\n\
+     OnCalendar=*-*-* 03:00:00\n\
+     # A machine that was off then backs up at its next start.\n\
+     Persistent=true\n\
+     RandomizedDelaySec=15m\n\
+     Unit=tapectl-backup.service\n\
+     \n\
+     [Install]\n\
+     WantedBy=timers.target\n";
+
+/// The weekly catalog-backup timer every setup before 2.4.1 wrote (v1.9.1 to
+/// v2.4.0, byte for byte). A second run of setup replaces exactly this text
+/// with [`BACKUP_TIMER`] (ADR-0012 item 349, Q41); a timer edited by hand is
+/// left as it is.
+const WEEKLY_BACKUP_TIMER: &str = "# Written by `tapectl setup`.\n\
+     [Unit]\n\
+     Description=Weekly tapectl catalog backup\n\
+     \n\
+     [Timer]\n\
+     # Weekly, Sunday night. After a write session, a backup at once:\n\
+     # systemctl --user start tapectl-backup.service\n\
+     OnCalendar=Sun *-*-* 03:00:00\n\
+     # A machine that was off then backs up at its next start.\n\
+     Persistent=true\n\
+     RandomizedDelaySec=15m\n\
+     Unit=tapectl-backup.service\n\
+     \n\
+     [Install]\n\
+     WantedBy=timers.target\n";
+
 /// The four user unit files: name and text.
 pub fn unit_files(
     exe: &Path,
@@ -916,27 +957,7 @@ pub fn unit_files(
                  SuccessExitStatus=75\n"
             ),
         ),
-        (
-            UNIT_FILES[1],
-            "# Written by `tapectl setup`.\n\
-             [Unit]\n\
-             Description=Daily tapectl catalog backup\n\
-             \n\
-             [Timer]\n\
-             # Daily, in the small hours, as contrib's timer: a backup after\n\
-             # every session (ADR-0012, 2026-09-24 item 5; item 347 Q26). For a\n\
-             # copy the moment a write session ends:\n\
-             # systemctl --user start tapectl-backup.service\n\
-             OnCalendar=*-*-* 03:00:00\n\
-             # A machine that was off then backs up at its next start.\n\
-             Persistent=true\n\
-             RandomizedDelaySec=15m\n\
-             Unit=tapectl-backup.service\n\
-             \n\
-             [Install]\n\
-             WantedBy=timers.target\n"
-                .to_string(),
-        ),
+        (UNIT_FILES[1], BACKUP_TIMER.to_string()),
         (
             UNIT_FILES[2],
             format!(
@@ -1736,13 +1757,39 @@ impl Setup<'_> {
             return Ok(());
         }
         if UNIT_FILES.iter().all(|f| dir.join(f).exists()) {
+            self.timers_written = true;
+            let timer = dir.join(UNIT_FILES[1]);
+            // ADR-0012 item 349 (Q41): the weekly backup timer an earlier
+            // setup wrote becomes the daily one; the other three are left.
+            if std::fs::read_to_string(&timer).is_ok_and(|t| t == WEEKLY_BACKUP_TIMER) {
+                if self.dry() {
+                    println!(
+                        "  would replace {}: the catalog backup runs weekly and would run daily",
+                        timer.display()
+                    );
+                    return Ok(());
+                }
+                std::fs::write(&timer, BACKUP_TIMER).map_err(|e| {
+                    TapectlError::Other(format!("could not write {}: {e}", timer.display()))
+                })?;
+                self.changed = true;
+                println!(
+                    "  replaced {}: the catalog backup ran weekly and now runs daily",
+                    timer.display()
+                );
+                println!("  load it:");
+                println!(
+                    "    systemctl --user daemon-reload && systemctl --user restart \
+                     tapectl-backup.timer"
+                );
+                return Ok(());
+            }
             println!(
                 "  already done: {} and {} in {}",
                 UNIT_FILES[1],
                 UNIT_FILES[3],
                 dir.display()
             );
-            self.timers_written = true;
             return Ok(());
         }
         println!(

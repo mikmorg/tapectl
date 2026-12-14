@@ -733,6 +733,83 @@ fn timers_written_for_another_home_are_not_already_done() {
     );
 }
 
+/// The catalog-backup timer every `tapectl setup` wrote before 2.4.1 (v1.9.1
+/// to v2.4.0), byte for byte: weekly, on Sunday nights.
+const WEEKLY_BACKUP_TIMER: &str = "# Written by `tapectl setup`.
+[Unit]
+Description=Weekly tapectl catalog backup
+
+[Timer]
+# Weekly, Sunday night. After a write session, a backup at once:
+# systemctl --user start tapectl-backup.service
+OnCalendar=Sun *-*-* 03:00:00
+# A machine that was off then backs up at its next start.
+Persistent=true
+RandomizedDelaySec=15m
+Unit=tapectl-backup.service
+
+[Install]
+WantedBy=timers.target
+";
+
+/// ADR-0012 item 349 (Q41): `tapectl setup` run again over the weekly
+/// catalog-backup timer an earlier setup wrote replaces it with the daily one
+/// (U10), and says so; a daily timer already there stays "already done", and
+/// the other three unit files are left as they are.
+#[test]
+fn setup_again_replaces_a_weekly_backup_timer_with_the_daily_one() {
+    let w = World::new();
+    assert_ok(&w.setup(&[]), "the first setup");
+    let timer = w.units().join("tapectl-backup.timer");
+    let daily = std::fs::read_to_string(&timer).unwrap();
+    assert!(daily.contains("\nOnCalendar=*-*-* 03:00:00\n"), "{daily}");
+    std::fs::write(&timer, WEEKLY_BACKUP_TIMER).unwrap();
+    let others: Vec<(PathBuf, Vec<u8>)> = [
+        "tapectl-backup.service",
+        "tapectl-audit.service",
+        "tapectl-audit.timer",
+    ]
+    .iter()
+    .map(|f| {
+        let p = w.units().join(f);
+        let bytes = std::fs::read(&p).unwrap();
+        (p, bytes)
+    })
+    .collect();
+
+    let (stdout, _) = assert_ok(&w.setup(&[]), "setup over the weekly timer");
+    assert_eq!(std::fs::read_to_string(&timer).unwrap(), daily);
+    assert!(
+        stdout.contains(&format!(
+            "replaced {}: the catalog backup ran weekly and now runs daily",
+            timer.display()
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "systemctl --user daemon-reload && systemctl --user restart tapectl-backup.timer"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("every step was already done; nothing changed"),
+        "{stdout}"
+    );
+    for (p, bytes) in &others {
+        assert_eq!(&std::fs::read(p).unwrap(), bytes, "{}", p.display());
+    }
+
+    // The daily timer, now there, is done.
+    let (again, _) = assert_ok(&w.setup(&[]), "setup over the daily timer");
+    assert!(
+        again.contains("already done: tapectl-backup.timer"),
+        "{again}"
+    );
+    assert!(!again.contains("replaced "), "{again}");
+    assert_eq!(std::fs::read_to_string(&timer).unwrap(), daily);
+}
+
 /// #599 9-6: first-run step 12's eject hint is built from `OP_CMD`, which
 /// names the home (`--home`) whenever TAPECTL_HOME_DIR is set (item 197), not
 /// from literal text that does not.
