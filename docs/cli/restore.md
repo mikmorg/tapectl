@@ -55,7 +55,7 @@ tapectl restore unit [OPTIONS] --to <TO> <UNIT|--unit <UNIT>>
     Skip the free-space check (the unit's size in --to), for a filesystem that holds more than it reports free, such as a compressed or thin-provisioned one
 - `--no-file-check` — Do not hash every restored file on disk once tar has ended.
   
-    Every member is still hashed against the file table as it is handed to tar. The check on disk is a second read of what was restored: it is what proves tar made each file whole, since tar's exit status is never the verdict
+    Every member is still hashed against the file table as it is handed to tar. The check on disk is a second read of what was restored: it is what proves tar made each file whole, and while it runs tar's exit status is never the verdict. Without it nothing says what tar made, so a tar that ends with a status other than 0 makes the restore INCOMPLETE
 - `--key <FILE>` — An age identity file (a secret key) to decrypt with, in this command only.
   
     An age identity file (the SECRET, `AGE-SECRET-KEY-PQ-1…`) to decrypt with in this command only; repeat for several. It is added to the home's own keys and nothing more: never copied into the home, registered as any key, or logged. Lets an heir who holds only the escrow key restore through tapectl after `catalog rebuild --from-volume --key`. A file that is not an identity is refused, naming it, before the drive is opened
@@ -165,7 +165,7 @@ tapectl restore file [OPTIONS] --to <TO> <UNIT|--unit <UNIT>> <PATH|--file <PATH
     Skip the free-space check (the file's size), for a filesystem that holds more than it reports free, such as a compressed or thin-provisioned one
 - `--no-file-check` — Do not hash the restored file on disk once tar has ended.
   
-    The member is still hashed against the file table as it is handed to tar. The check on disk is a second read of what was restored
+    The member is still hashed against the file table as it is handed to tar. The check on disk is a second read of what was restored. Without it nothing says what tar made, so a tar that ends with a status other than 0 makes the restore INCOMPLETE
 - `--key <FILE>` — An age identity file (a secret key) to decrypt with, in this command only.
   
     An age identity file (the SECRET, `AGE-SECRET-KEY-PQ-1…`) to decrypt with in this command only; repeat for several. It is added to the home's own keys and nothing more: never copied into the home, registered as any key, or logged. Lets an heir who holds only the escrow key restore through tapectl after `catalog rebuild --from-volume --key`. A file that is not an identity is refused, naming it, before the drive is opened
@@ -185,7 +185,9 @@ Dump every file off a tape verbatim, using only the tape itself (no catalog).
 
 Dump every file off a tape verbatim, using only what is on the tape itself (no database needed): the files the heir path reads, without RESTORE.sh. --positions and --only narrow it to the files named (a full cartridge is a terabyte; RESTORE.sh alone is `--only restore_sh`)
 
-Exit status: 0 = every file dumped and checked; 2 = a file failed its checksum, or an error; 75 = the catalog was busy.
+A file that does not read is recorded and the dump goes on to the next; the command then names the `--positions` form that tries the files not dumped again. A destination that will not take the bytes (a full or failing --to) is no fault of the tape's: it stops the dump.
+
+Exit status: 0 = every file dumped and checked; 1 = every file named dumped and checked, from a damaged tape (the DAMAGED lines, and `damage` under --json, say what it could not read and what it read instead); 2 = a file failed its checksum or did not read, or an error; 75 = the catalog was busy.
 
 ```text
 tapectl restore raw-volume [OPTIONS] --to <TO>

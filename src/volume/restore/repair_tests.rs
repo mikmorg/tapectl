@@ -1438,6 +1438,53 @@ pub(crate) mod tests {
         );
     }
 
+    /// R6 (ADR-0012 item 347 Q22): the repair tries every holder of a copy,
+    /// in order, before it gives that copy up. Version 1 staged at 256K and
+    /// written to A, staged again at 192K and written to B and C: the
+    /// operator goes on without the first holder asked for, and the second
+    /// is asked for and fills the files.
+    #[test]
+    fn a_declined_holder_leads_to_the_copys_next_holder() {
+        let mut h = Home::new("256K", None, 3);
+        h.unit(TENANT, UNIT, &tree());
+        h.stage(UNIT);
+        h.volume(A);
+        h.volume(B);
+        h.volume(C);
+        h.write(A);
+        let one = h.stage_set(UNIT, 1);
+        let two = restage(&mut h, "192K");
+        assert_ne!(one, two, "a second stage set");
+        h.write(B);
+        h.write(C);
+        let holders: Vec<String> = h
+            .conn
+            .prepare(
+                "SELECT DISTINCT v.label FROM writes w JOIN volumes v ON v.id = w.volume_id
+                 WHERE w.stage_set_id = ?1 ORDER BY v.label",
+            )
+            .unwrap()
+            .query_map(params![two], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            holders,
+            [B, C],
+            "premise: the second staging has two holders"
+        );
+        damage_in(&mut h, A, one, 3, 1);
+        let mut bay = h.bay(A, &[Reply::Skip, Reply::Load(C)]);
+        let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(bay.asked_labels(), [B, C]);
+        assert_restored(&h, UNIT, dest.path(), &[]);
+        assert!(!report.filled.is_empty());
+        for (path, from) in &report.filled {
+            assert!(from.starts_with(C), "{path}: {from}");
+        }
+    }
+
     /// Without a person at the terminal the fill refuses by name too, listing
     /// the holders of the other staging.
     #[test]

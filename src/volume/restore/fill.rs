@@ -167,31 +167,76 @@ fn fill(
                 ctx.unit_name, ctx.version
             )
         })?;
-        let Some(holder) = choose_holder(supply, copy) else {
-            continue;
-        };
-        if let Err(e) = fill_from(ctx, supply, ex, copy, holder, lost, notes) {
-            if matches!(e, TapectlError::Interrupted(_)) {
-                return Err(e);
+        // Every holder of the copy in turn (item 347 R6): one the operator
+        // went on without, one that holds none of the lost files whole, or
+        // one that could not be read leads to the next.
+        for holder in holders_in_order(supply, copy) {
+            if lost.is_empty() {
+                break;
             }
-            warn!(stage_set = copy.stage_set_id, volume = %holder.label, error = %e, "cannot fill from this copy");
-            notes.unavailable.push(format!(
-                "{} (stage set {}): {e}",
-                holder.label, copy.stage_set_id
-            ));
+            // Without a person at the terminal no other cartridge is had:
+            // the refusal lists every holder, once.
+            let unattended_swap =
+                Some(holder.volume_id) != supply.here_volume() && !supply.attended();
+            match fill_from(ctx, supply, ex, copy, holder, lost, notes) {
+                // A whole holder read: the copy's other holders hold the same
+                // slices.
+                Ok(Tried::Read) if !holder.range => break,
+                Ok(Tried::Read | Tried::Passed) => {}
+                Ok(Tried::NoTable) => break,
+                Ok(Tried::NotLoaded(e)) => {
+                    if matches!(e, TapectlError::Interrupted(_)) {
+                        return Err(e);
+                    }
+                    notes.unavailable.push(format!(
+                        "{} (stage set {}): {e}",
+                        holder.label, copy.stage_set_id
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    if matches!(e, TapectlError::Interrupted(_)) {
+                        return Err(e);
+                    }
+                    warn!(stage_set = copy.stage_set_id, volume = %holder.label, error = %e, "cannot fill from this copy");
+                    notes.unavailable.push(format!(
+                        "{} (stage set {}): {e}",
+                        holder.label, copy.stage_set_id
+                    ));
+                    if unattended_swap {
+                        break;
+                    }
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// The volume to read `copy` from: the one in the drive if it holds it, else
-/// the first in-service whole holder, else the first holder.
-fn choose_holder<'c>(supply: &Supply<'_, '_, '_>, copy: &'c StageCopy) -> Option<&'c StageHolder> {
+/// What asking one holder of a copy came to.
+enum Tried {
+    /// Its slices that hold the lost files were read.
+    Read,
+    /// Nothing was read from it: it holds none of the lost files (whole), or
+    /// the operator went on without it.
+    Passed,
+    /// The copy has no file table in this catalog: none of its holders can
+    /// be read.
+    NoTable,
+    /// Its cartridge was not had (the operator stopped at the prompt): the
+    /// copy's other holders are not asked.
+    NotLoaded(TapectlError),
+}
+
+/// The holders to read `copy` from, in turn: the one in the drive first if
+/// it holds the copy, then the others in the catalog's order (in-service
+/// before quarantined, whole before range).
+fn holders_in_order<'c>(supply: &Supply<'_, '_, '_>, copy: &'c StageCopy) -> Vec<&'c StageHolder> {
     let here = supply.here_volume();
-    copy.holders
-        .iter()
-        .find(|h| Some(h.volume_id) == here)
-        .or_else(|| copy.holders.first())
+    let (mut first, rest): (Vec<&StageHolder>, Vec<&StageHolder>) =
+        copy.holders.iter().partition(|h| Some(h.volume_id) == here);
+    first.extend(rest);
+    first
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -203,10 +248,10 @@ fn fill_from(
     holder: &StageHolder,
     lost: &mut BTreeMap<String, String>,
     notes: &mut Notes,
-) -> Result<()> {
+) -> Result<Tried> {
     let positions = get_write_positions(ctx.conn, copy.stage_set_id, &holder.label)?;
     if positions.is_empty() {
-        return Ok(());
+        return Ok(Tried::Passed);
     }
     // That copy's own file table: its slices are cut differently from the
     // restore's, and only its table says which hold which file.
@@ -216,7 +261,7 @@ fn fill_from(
             "{} (stage set {}) has no file table in this catalog, and a copy is read by its table",
             holder.label, copy.stage_set_id
         ));
-        return Ok(());
+        return Ok(Tried::NoTable);
     }
     let facts = stage_facts(ctx.conn, copy.stage_set_id, &rows)?;
     let wanted_owned: Vec<String> = lost.keys().cloned().collect();
@@ -246,7 +291,7 @@ fn fill_from(
                 holder.label, copy.stage_set_id
             ));
         }
-        return Ok(());
+        return Ok(Tried::Passed);
     }
     let needed = filetable::slices_of(members.iter().copied(), facts.slice_size);
     let subset: Vec<WritePositionInfo> = positions
@@ -293,9 +338,10 @@ fn fill_from(
             why,
             "the same files",
             Some("go without it (those files stay damaged or missing)"),
-        )? {
-            Changed::Loaded => {}
-            Changed::Declined => return Ok(()),
+        ) {
+            Ok(Changed::Loaded) => {}
+            Ok(Changed::Declined) => return Ok(Tried::Passed),
+            Err(e) => return Ok(Tried::NotLoaded(e)),
         }
     }
 
@@ -444,7 +490,7 @@ fn fill_from(
             warn!(folder = %dest.display(), "the copy's metadata could not be set on the folder: {e}");
         }
     }
-    Ok(())
+    Ok(Tried::Read)
 }
 
 /// The metadata of every folder under `root`, as the copy's tar made them.

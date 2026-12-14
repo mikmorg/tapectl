@@ -3367,6 +3367,29 @@ mod tests {
         assert!(writes(&fake).is_empty());
     }
 
+    /// Item 347 R3 kept out of DI-8: File 3 is only where the seal is looked
+    /// for, and the seal, accepted by rule 6, is what names the volume. A
+    /// File 3 that parses but is not self-consistent (an entry gone) still
+    /// plans the seal, so a damaged File 0 in front of it does not make the
+    /// tape "not written by tapectl".
+    #[test]
+    fn a_damaged_file0_before_an_inconsistent_front_index_is_still_named_by_its_seal() {
+        let conn = crate::db::open_memory().unwrap();
+        let fake = damaged_file0_tape("L6-0001");
+        let cut = crate::volume::tape_map::tests::without_entry(&fake.state().files[3], 4);
+        fake.state().files[3] = pad(cut);
+        let report = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, None, true),
+            &[Some(SERIAL)],
+        )
+        .expect("a dry run succeeds");
+        assert_eq!(report.medium, MediumKind::Tapectl, "{:?}", report.detail);
+        assert_eq!(report.confirm_label.as_deref(), Some("L6-0001"));
+        assert_eq!(report.sealed.as_ref().map(|s| s.position), Some(5));
+    }
+
     /// DI-8: the typed label erases it; the chip serial, the consent of a
     /// tape not written by tapectl, does not.
     #[test]

@@ -48,7 +48,8 @@
 //!   it does not parse (rule 2).
 //! - **The front index** ([`read_front_index`], [`FrontIndexRead`]): read at
 //!   the position the reader names, with its plan of the seal
-//!   ([`FrontIndex::seal_plan`]).
+//!   ([`FrontIndex::seal_plan`]), and held to the self-consistency rules
+//!   (`FrontIndexRead::Inconsistent`, item 347 R3).
 //! - **The seal** ([`find_seal`], [`SealFind`]): found by rule 6 at a planned
 //!   position, accepted or not by rule 6 ([`accepts`], the one spelling),
 //!   and judged against the front index ([`SealFind::judge`]). A damaged
@@ -159,35 +160,68 @@ pub(crate) enum FrontIndexRead {
     /// It did not read (an oversized file among the failures, named as no
     /// tapectl front index): the read's error.
     Unreadable(crate::error::TapectlError),
+    /// It read and parsed, and breaks the self-consistency rules
+    /// ([`format::validate_consistency`]: positions 0, 1, 2… with no gap,
+    /// one `front_index` entry at 3, one `seal_marker` entry and it last, a
+    /// size and a hash on every content file): not a plan a reader goes by,
+    /// as RESTORE.sh's rung 1 does not (item 347 R3).
+    ///
+    /// `index` is the front index as read and parsed, for the readers that
+    /// still go by what it says: where its `seal_marker` entry plans the seal
+    /// when File 0 is damaged (DI-8, [`seal_by_front_index_plan`]: the seal,
+    /// accepted by rule 6, is the evidence, not File 3), and verify's chain
+    /// walk, which records each violation itself (`front_index_inconsistent`).
+    Inconsistent {
+        index: FrontIndex,
+        violations: Vec<format::ConsistencyViolation>,
+    },
+}
+
+/// Why a front index at `position` is not consistent: the one sentence for
+/// every reader that says so (item 347 R3), in RESTORE.sh's words.
+pub(crate) fn not_consistent(position: u32, violations: &[format::ConsistencyViolation]) -> String {
+    let said: Vec<String> = violations.iter().map(ToString::to_string).collect();
+    format!(
+        "the front index (file {position}) is not consistent: {}",
+        said.join("; ")
+    )
 }
 
 impl FrontIndexRead {
-    /// The front index, or the first error: the read's, else the parse's.
+    /// The front index, or the first error: the read's, else the parse's,
+    /// else the consistency check's.
     pub(crate) fn into_result(self) -> Result<FrontIndex> {
         match self {
             Self::Read(fi) => Ok(fi),
             Self::Unparsed { error, .. } | Self::Unreadable(error) => Err(error),
+            Self::Inconsistent { index, violations } => Err(crate::error::TapectlError::Other(
+                not_consistent(index.position, &violations),
+            )),
         }
-    }
-
-    pub(crate) fn ok(self) -> Option<FrontIndex> {
-        self.into_result().ok()
     }
 }
 
-/// Read and parse the front index at `position`, bounded (#400): one read.
+/// Read and parse the front index at `position`, bounded (#400): one read,
+/// then the self-consistency check (item 347 R3).
 pub(crate) fn read_front_index(store: &mut dyn Store, position: u32) -> FrontIndexRead {
     let bytes = match store::read_small_bytes(store, position, "front index") {
         Ok(bytes) => bytes,
         Err(e) => return FrontIndexRead::Unreadable(e),
     };
-    let parsed = format::parse_front_index_document(&String::from_utf8_lossy(&bytes));
-    match parsed {
-        Ok(doc) => FrontIndexRead::Read(FrontIndex {
-            position,
-            bytes,
-            doc,
-        }),
+    match format::parse_front_index_document(&String::from_utf8_lossy(&bytes)) {
+        Ok(doc) => {
+            let violations = format::validate_consistency(&doc.files);
+            let index = FrontIndex {
+                position,
+                bytes,
+                doc,
+            };
+            if violations.is_empty() {
+                FrontIndexRead::Read(index)
+            } else {
+                FrontIndexRead::Inconsistent { index, violations }
+            }
+        }
         Err(error) => FrontIndexRead::Unparsed { error, bytes },
     }
 }
@@ -513,9 +547,13 @@ fn judge_located_seal(
 /// there. Reads File 3, then the seal; files are found by spacing filemarks,
 /// never by READ POSITION.
 pub(crate) fn seal_by_front_index_plan(store: &mut dyn Store) -> Option<(u32, format::ParsedSeal)> {
-    let planned = read_front_index(store, FRONT_INDEX_POSITION)
-        .ok()?
-        .seal_plan()?;
+    // An inconsistent File 3 is no plan to read a tape by (item 347 R3), but
+    // its `seal_marker` entry still says where to look: what names the tape
+    // is the seal found there, accepted by rule 6.
+    let planned = match read_front_index(store, FRONT_INDEX_POSITION) {
+        FrontIndexRead::Read(fi) | FrontIndexRead::Inconsistent { index: fi, .. } => fi.seal_plan(),
+        FrontIndexRead::Unparsed { .. } | FrontIndexRead::Unreadable(_) => None,
+    }?;
     find_seal(store, planned).accepted()
 }
 
@@ -583,7 +621,7 @@ pub(crate) fn judge_seal_by_both_plans(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! The map on `MemStore`, over tapes the real session wrote
     //! (`volume::restore::short_tape`): a whole tape, a damaged File 0 (rule
     //! 2), a front index that does not read (the seal's own copy), a short
@@ -866,6 +904,67 @@ mod tests {
             e.contains(&format!("position {first_slice}")),
             "names the first: {e}"
         );
+    }
+
+    /// File 3 with the `[[files]]` entry at `position` taken out: still a
+    /// front index that parses, no longer one whose positions run with no
+    /// gap.
+    pub(crate) fn front_index_without_entry(t: &mut ShortTape, position: i32) -> Vec<u8> {
+        without_entry(&file(&mut t.store, FRONT_INDEX_POSITION), position)
+    }
+
+    /// The front index `bytes` (padded or not) with the `[[files]]` entry at
+    /// `position` taken out ([`front_index_without_entry`]'s cut).
+    pub(crate) fn without_entry(bytes: &[u8], position: i32) -> Vec<u8> {
+        let text = String::from_utf8(format::without_nul_padding(bytes).to_vec()).unwrap();
+        let mut blocks: Vec<&str> = text.split("\n[[files]]").collect();
+        let before = blocks.len();
+        blocks.retain(|b| {
+            !b.trim_start()
+                .starts_with(&format!("position = {position}\n"))
+        });
+        assert_eq!(blocks.len(), before - 1, "premise: one entry at {position}");
+        blocks.join("\n[[files]]").into_bytes()
+    }
+
+    /// Item 347 R3: the map runs the self-consistency rules over File 3, as
+    /// RESTORE.sh's rung 1 and verify's chain walk do. A front index that
+    /// parses and has a gap in its positions is typed as inconsistent, and
+    /// says which rule it breaks; the whole one reads.
+    #[test]
+    fn a_front_index_with_a_gap_is_inconsistent() {
+        let mut t = short_tape::full_tape();
+        let first_slice = front_index(&mut t)
+            .doc
+            .files
+            .iter()
+            .find(|e| e.type_label == "data_slice")
+            .unwrap()
+            .position;
+        t.store.files[FRONT_INDEX_POSITION as usize] =
+            front_index_without_entry(&mut t, first_slice);
+        let read = read_front_index(&mut t.store, FRONT_INDEX_POSITION);
+        let FrontIndexRead::Inconsistent {
+            index: FrontIndex { position, .. },
+            violations,
+        } = &read
+        else {
+            panic!("a front index with a gap was taken: {read:?}");
+        };
+        assert_eq!(*position, FRONT_INDEX_POSITION);
+        assert!(
+            violations.iter().any(|v| matches!(
+                v,
+                format::ConsistencyViolation::PositionOutOfSequence { .. }
+            )),
+            "{violations:?}"
+        );
+        let e = read.into_result().unwrap_err().to_string();
+        assert!(
+            e.contains("the front index (file 3) is not consistent"),
+            "{e}"
+        );
+        assert!(e.contains("with no gaps"), "{e}");
     }
 
     /// Rule 6 spelled once: at the planned position any seal that parses;

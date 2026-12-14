@@ -313,6 +313,12 @@ fn sealed_front_index(
                 format!("the front index (file {fi_pos}) does not parse: {error}"),
             ))
         }
+        // Item 347 R3: a File 3 that breaks the self-consistency rules is no
+        // plan to adopt a tape by; refused by name, as one that does not
+        // parse is.
+        tape_map::FrontIndexRead::Inconsistent { index, violations } => {
+            return Err((false, tape_map::not_consistent(index.position, &violations)))
+        }
     };
 
     // The judgement is the tape map's (`tape_map::locate_and_judge_seal`),
@@ -1424,6 +1430,28 @@ mod tests {
         let verdict = lost.adopt();
         assert!(
             matches!(&verdict, LostAdoption::NotSealed { why } if why.contains("front index")),
+            "{verdict:?}"
+        );
+        assert_refused_untouched(&lost, &verdict);
+    }
+
+    /// Item 347 R3: a front index that parses and breaks the
+    /// self-consistency rules (an entry gone, a gap in its positions) is no
+    /// plan to adopt a tape by. Condition 1 refuses it by name, as it refuses
+    /// one that does not parse.
+    #[test]
+    fn condition_1_refuses_an_inconsistent_front_index_by_name() {
+        let mut lost = Lost::ready();
+        let cut = crate::volume::tape_map::tests::without_entry(lost.front_index_mut(), 4);
+        *lost.front_index_mut() = cut;
+        let verdict = lost.adopt();
+        assert!(
+            matches!(
+                &verdict,
+                LostAdoption::NotSealed { why }
+                    if why.contains("the front index (file 3) is not consistent")
+                        && why.contains("with no gaps")
+            ),
             "{verdict:?}"
         );
         assert_refused_untouched(&lost, &verdict);
