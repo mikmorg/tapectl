@@ -1,7 +1,10 @@
 //! The contact runner (ADR-0012 item 343, candidate 7): what every contact
 //! between a drive and a cartridge does around its command's own work —
 //! the open at the MAM read, the journal of that read, the one
-//! post-command health sweep and its record, the phase timings.
+//! post-command health sweep and its record, the phase timings. A read
+//! path's drive opens here too ([`ReadCheck`]): the no-medium check, the
+//! pre-store MAM read and the read-only store, in that order, and the site
+//! its contact opens from.
 //!
 //! The health sweep itself is [`sweep`], moved here from `volume/write.rs`
 //! to sit beside the contact it reads for ([`crate::tape::contact`]).
@@ -24,8 +27,11 @@ use crate::db::busy::BusyPolicy;
 use crate::db::phase_timings;
 use crate::error::Result;
 use crate::progress;
+use crate::store::TapeStore;
 use crate::tape::contact::{self, ContactGuard, ContactSite, ContactSlot, Medium, Operation};
 use crate::tape::log_pages::LogSource;
+use crate::tape::mam::MamInfo;
+use crate::tape::mam_journal::MamReads;
 use crate::tape::media_detect::Detected;
 
 use sweep::{collect_health_best_effort, HealthProbe};
@@ -389,6 +395,147 @@ impl<'c> OpenContact<'c> {
         phase.done();
         follow.after_sweep(contact_id, swept, r);
         timings.end(conn, volume, self.mark);
+    }
+}
+
+// ── A read path's drive: the check, the MAM read, the store, the site ─────
+
+/// Whether a read path's store open is its own "drive-open" phase (issue
+/// #386). `volume verify`, its loaded-tape form and the restore supply's
+/// drive take it; the other read paths never have. Each caller names what
+/// it had, so moving the opening here changed no session log and no
+/// `phase_timings` row (ADR-0012 item 347, A1).
+#[derive(Clone, Copy)]
+pub(crate) enum DriveOpen {
+    /// The open is timed as the "drive-open" phase.
+    Timed,
+    /// The open takes no phase of its own.
+    Untimed,
+}
+
+/// A read path's drive, checked: the no-medium check (issue #166, and its
+/// probe first, issue #355) taken and its MAM capture held for the contact
+/// (issue #297). The ONE way a read path reaches the drive: a store comes
+/// only from [`ReadCheck::open`], so no read path can take its MAM read or
+/// open its store before the check, or hand its contact a site without its
+/// reads. A refusal here, or anything that ends the command before the
+/// contact opens, journals the held reads with no contact, on drop.
+///
+/// The write family (init, write, resume, erase) reaches the drive through
+/// its own probe and `detect` ([`ContactSlot::run`]), not through this.
+pub struct ReadCheck<'c, 'a> {
+    reads: MamReads<'c>,
+    config: &'a Config,
+    operation: Operation,
+    device: String,
+}
+
+impl<'c, 'a> ReadCheck<'c, 'a> {
+    /// Refuse a drive that cannot read the loaded medium, or holds none.
+    /// LENIENT (ADR-0010's read-path leniency, the DR path of ADR-0005): no
+    /// configured backend, or nothing detected, proceeds.
+    pub(crate) fn check(
+        conn: &'c Connection,
+        config: &'a Config,
+        operation: Operation,
+        device: &str,
+    ) -> Result<Self> {
+        let reads = MamReads::new(conn, operation);
+        reads.check_read_contact(config, device)?;
+        Ok(ReadCheck {
+            reads,
+            config,
+            operation,
+            device: device.to_string(),
+        })
+    }
+
+    /// The pre-store MAM read, then the read-only store (issue #407: a
+    /// sealed tape is rightly shelved write-protected). The MAM read comes
+    /// first because it opens the device read-only and drops the fd, and the
+    /// st driver refuses a second concurrent open. LENIENT: no configured
+    /// backend yields no reading, recorded as none (`Medium::NoBackend`).
+    pub(crate) fn open(&self, block_size: usize, timing: DriveOpen) -> Result<ReadDrive<'_, 'a>> {
+        let observed =
+            crate::volume::binding::loaded_medium(self.config, &self.device, &self.reads);
+        let store = match timing {
+            DriveOpen::Timed => {
+                let phase = progress::phase("drive-open", None);
+                let store = TapeStore::open_read(&self.device, block_size)?;
+                phase.done();
+                store
+            }
+            DriveOpen::Untimed => TapeStore::open_read(&self.device, block_size)?,
+        };
+        Ok(ReadDrive {
+            store,
+            observed,
+            check: self,
+        })
+    }
+
+    /// The held reads, for a holder that builds its site later itself
+    /// through [`read_site`] (the restore supply's `Arrival`, which outlives
+    /// this borrow across cartridge swaps).
+    pub(crate) fn into_reads(self) -> MamReads<'c> {
+        self.reads
+    }
+}
+
+/// A read path's open drive: the store, the reading the MAM gave before it,
+/// and the check whose reads its contact journals.
+pub(crate) struct ReadDrive<'r, 'a> {
+    store: TapeStore,
+    observed: Option<(&'a LtoBackendConfig, MamInfo)>,
+    check: &'r ReadCheck<'r, 'r>,
+}
+
+impl<'a> ReadDrive<'_, 'a> {
+    /// What the pre-store MAM read said, `None` when no backend resolved.
+    pub(crate) fn observed(&self) -> Option<&(&'a LtoBackendConfig, MamInfo)> {
+        self.observed.as_ref()
+    }
+
+    /// The store, and the site its contact opens from: the check's
+    /// operation, device and reads, and the MAM read's medium.
+    pub(crate) fn parts(&mut self) -> (&mut TapeStore, ContactSite<'_>) {
+        let site = read_site(
+            self.check.config,
+            self.check.operation,
+            &self.check.device,
+            self.observed.as_ref(),
+            Some(&self.check.reads),
+        );
+        (&mut self.store, site)
+    }
+
+    /// The store and the reading, for a holder that keeps the store apart
+    /// (the restore supply's `DeviceBay`).
+    pub(crate) fn into_store(self) -> (TapeStore, Option<(&'a LtoBackendConfig, MamInfo)>) {
+        (self.store, self.observed)
+    }
+}
+
+/// The site a read path's contact opens from: the medium its pre-store MAM
+/// read observed ([`Medium::from_read`]) and the MAM reads it holds, which
+/// the contact journals when it opens. `reads` is `None` only for a test's
+/// cartridge nothing was read from.
+pub(crate) fn read_site<'s>(
+    config: &'s Config,
+    operation: Operation,
+    device: &'s str,
+    observed: Option<&'s (&'s LtoBackendConfig, MamInfo)>,
+    reads: Option<&'s MamReads<'s>>,
+) -> ContactSite<'s> {
+    let site = ContactSite::new(
+        config,
+        operation,
+        device,
+        Medium::from_read(observed.map(|(b, m)| (*b, m))),
+    );
+    match reads {
+        Some(reads) => site.with_mam_reads(reads),
+        None => site,
     }
 }
 
@@ -2352,6 +2499,186 @@ mod tests {
                 "volume/erase.rs: finish_result(".to_string(),
                 "volume/write.rs: finish_result(".to_string(),
             ]
+        );
+    }
+
+    use super::{DriveOpen, ReadCheck};
+
+    /// The steps of a read path's drive opening, which only [`ReadCheck`]
+    /// takes (ADR-0012 item 347, A1), and the one file each other spelling
+    /// is the definer's or the write family's: the capture-holding check
+    /// (`MamReads::check_read_contact` wraps the bare one), `cartridge
+    /// erase`'s read-only stores (a WRITE-family path, behind its own probe;
+    /// `erase.rs` pins that order).
+    const READ_OPENER_ONLY: &[(&str, Option<&str>)] = &[
+        ("MamReads::new(", None),
+        (".check_read_contact(", None),
+        (
+            "media_detect::check_read_contact(",
+            Some("tape/mam_journal.rs"),
+        ),
+        ("loaded_medium(", None),
+        ("TapeStore::open_read(", Some("volume/erase.rs")),
+        ("Medium::from_read(", None),
+        (".with_mam_reads(", None),
+    ];
+
+    /// `file: needle` for every read-opening step spelled outside the
+    /// runner's files and that step's one exempt file.
+    fn read_opener_strays(corpus: &[(String, String)]) -> Vec<String> {
+        let mut stray = Vec::new();
+        for (path, prod) in corpus {
+            if path == "tape/contact_runner.rs" || path.starts_with("tape/contact_runner/") {
+                continue;
+            }
+            for (needle, exempt) in READ_OPENER_ONLY {
+                if *exempt != Some(path.as_str()) && prod.contains(needle) {
+                    stray.push(format!("{path}: {needle}"));
+                }
+            }
+        }
+        stray
+    }
+
+    /// ADR-0012 item 347, A1: every read path reaches its drive through
+    /// [`ReadCheck`] — the no-medium check, then the pre-store MAM read, then
+    /// the read-only store, and the site carrying both reads — so no read
+    /// path can touch the drive before the check (issue #355: the probe is
+    /// the check's first act) or hand its contact a site without its reads
+    /// (issue #297). The type holds the order; this holds that nothing else
+    /// spells a step. It replaces write.rs's per-copy count and order scans.
+    #[test]
+    fn only_the_read_check_opens_a_read_paths_drive() {
+        let corpus = production_corpus();
+        let file = |p: &str| {
+            corpus
+                .iter()
+                .find(|(path, _)| path == p)
+                .map(|(_, prod)| prod.as_str())
+                .unwrap_or_else(|| panic!("positive control: {p} was read"))
+        };
+        // Positive control: the owner spells every step, the exempt files
+        // their one each, and the callers were read.
+        let owner = file("tape/contact_runner.rs");
+        for (needle, exempt) in READ_OPENER_ONLY {
+            match exempt {
+                Some(p) => assert!(file(p).contains(needle), "positive control: {p} {needle}"),
+                None => assert!(owner.contains(needle), "positive control: owner {needle}"),
+            }
+        }
+        for p in [
+            "cli/volume.rs",
+            "cli/restore.rs",
+            "cli/catalog.rs",
+            "volume/write.rs",
+            "volume/rebuild.rs",
+            "volume/rewrite.rs",
+            "volume/restore/supply.rs",
+        ] {
+            assert!(
+                file(p).contains("ReadCheck::check(") || file(p).contains(".open(block_size"),
+                "positive control: {p} opens its drive through the read check"
+            );
+        }
+        // The owner's order: the check, then the MAM read, then the store.
+        let at = |needle: &str| owner.find(needle).unwrap();
+        assert!(at("MamReads::new(") < at(".check_read_contact("));
+        assert!(at(".check_read_contact(") < at("loaded_medium("));
+        assert!(at("loaded_medium(") < at("TapeStore::open_read("));
+
+        let stray = read_opener_strays(&corpus);
+        assert!(
+            stray.is_empty(),
+            "a read path opens its drive through contact_runner::ReadCheck (check, then \
+             open, then parts), never by hand:\n{}",
+            stray.join("\n")
+        );
+
+        // The scan flags a step spelled outside the owner, in code and not in
+        // a comment, and not the exempt file's own.
+        let synthetic = vec![
+            (
+                "cli/volume.rs".to_string(),
+                production_half(
+                    "fn f() {\n    // TapeStore::open_read(d, b) in a comment\n    let s = TapeStore::open_read(&device, b)?;\n}\n",
+                ),
+            ),
+            (
+                "volume/erase.rs".to_string(),
+                "let s = TapeStore::open_read(device, b)?;".to_string(),
+            ),
+            (
+                "tape/contact_runner.rs".to_string(),
+                "reads.check_read_contact(c, d)?;".to_string(),
+            ),
+        ];
+        assert_eq!(
+            read_opener_strays(&synthetic),
+            vec!["cli/volume.rs: TapeStore::open_read(".to_string()]
+        );
+    }
+
+    /// The opener journals both its MAM reads, check first, against the one
+    /// contact its site opens — or, with no contact, when the check drops.
+    #[test]
+    fn a_read_check_holds_both_reads_for_the_contact_its_drive_opens() {
+        let journal = |conn: &Connection| -> Vec<(Option<i64>, String, String)> {
+            let mut stmt = conn
+                .prepare("SELECT contact_id, trigger, hook FROM mam_journal ORDER BY id")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            rows
+        };
+        let config = runner_config();
+        let hooks = ["check_read_contact", "loaded_medium_serial"];
+
+        let conn = crate::db::open_memory().unwrap();
+        let fake = crate::tape::fake::FakeTape::with_files(vec![vec![0u8; 4096]], 4096);
+        {
+            let _drive = crate::store::injected::InjectedDrive::install(&fake);
+            let check = ReadCheck::check(&conn, &config, Operation::VolumeVerify, RUN_DEVICE)
+                .expect("no drive answers the probe: proceeds");
+            let mut drive = check.open(4096, DriveOpen::Untimed).unwrap();
+            assert!(drive.observed().is_some(), "the backend resolved");
+            let (_store, site) = drive.parts();
+            assert_eq!(site.operation(), Operation::VolumeVerify);
+            assert_eq!(site.device(), RUN_DEVICE);
+            assert!(journal(&conn).is_empty(), "held until the contact opens");
+            let open = site.open_contact(&conn, None);
+            let id = open.id();
+            assert!(id.is_some());
+            assert_eq!(
+                journal(&conn),
+                hooks
+                    .iter()
+                    .map(|h| (id, "volume verify".to_string(), h.to_string()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            fake.opens(),
+            vec![crate::store::OpenMode::ReadOnly],
+            "one store, read-only (issue #407)"
+        );
+
+        // Ended before any contact (here the store open refused: no such
+        // device): both reads still journalled, with no contact.
+        let conn = crate::db::open_memory().unwrap();
+        {
+            let check =
+                ReadCheck::check(&conn, &config, Operation::CatalogRebuild, RUN_DEVICE).unwrap();
+            assert!(check.open(4096, DriveOpen::Untimed).is_err());
+        }
+        assert_eq!(
+            journal(&conn),
+            hooks
+                .iter()
+                .map(|h| (None, "catalog rebuild".to_string(), h.to_string()))
+                .collect::<Vec<_>>()
         );
     }
 

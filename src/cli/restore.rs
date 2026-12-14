@@ -3,7 +3,6 @@ use rusqlite::Connection;
 
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
-use crate::store::TapeStore;
 use crate::volume;
 
 const DEFAULT_BLOCK_SIZE: usize = 512 * 1024;
@@ -818,33 +817,29 @@ pub fn run(
             // configured backend — this is the heir/DR path, ADR-0005.
             // Both MAM captures are held and journalled against the contact
             // `restore_raw_volume` opens (issue #297).
-            let reads = crate::tape::mam_journal::MamReads::new(
+            let check = crate::tape::contact_runner::ReadCheck::check(
                 conn,
+                config,
                 crate::tape::contact::Operation::RestoreRawVolume,
-            );
-            reads.check_read_contact(config, &device)?;
+                &device,
+            )?;
             // The second read, as on every read path (ADR-0013 §5): the
             // contact records what the chip said rather than denying a read
-            // happened (issue #316). Before `TapeStore::open_read` — the st
-            // driver refuses a second concurrent open. LENIENT: no backend
-            // yields `None`, recorded as no read at all. Nothing refuses on
-            // it; this path corroborates nothing (ADR-0005).
-            let observed = crate::volume::binding::loaded_medium(config, &device, &reads);
-            let mut store = TapeStore::open_read(&device, DEFAULT_BLOCK_SIZE)?;
+            // happened (issue #316). LENIENT: no backend yields `None`,
+            // recorded as no read at all. Nothing refuses on it; this path
+            // corroborates nothing (ADR-0005).
+            let mut drive = check.open(
+                DEFAULT_BLOCK_SIZE,
+                crate::tape::contact_runner::DriveOpen::Untimed,
+            )?;
             // Through `volume::restore` rather than `volume::raw` directly:
             // `raw::restore_raw` stays `Connection`-free (it is what an heir
             // runs with no catalog at all), and the contact record is
             // bookkeeping ABOUT the dump, not part of it.
-            let site = crate::tape::contact::ContactSite::new(
-                config,
-                crate::tape::contact::Operation::RestoreRawVolume,
-                &device,
-                crate::tape::contact::Medium::from_read(observed.as_ref().map(|(b, m)| (*b, m))),
-            )
-            .with_mam_reads(&reads);
+            let (store, site) = drive.parts();
             let report = volume::restore::restore_raw_volume_selected(
                 conn,
-                &mut store,
+                store,
                 dest,
                 from.as_deref(),
                 &selection,
