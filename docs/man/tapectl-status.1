@@ -12,7 +12,7 @@ The home and why it was chosen, what is running, the units by state, the volumes
 .PP
 An account in the home\*(Aqs `[ops] group` reads the session logs but not the catalog: it is shown the home and the sessions, and is told that the overview needs the service user (`tapectl\-op status`).
 .PP
-Exit status: 0 = shown (the catalog read, or an `[ops] group` account shown its part); 2 = the catalog could not be read (not initialized, damaged or busy), said on stderr after the home and the sessions.
+Exit status: 0 = shown (the catalog read, or an `[ops] group` account shown its part); 2 = the catalog could not be read (not initialized or damaged); 75 = the catalog was busy, run it again. Either failure is said on stderr after the home and the sessions.
 .SH OPTIONS
 .TP
 \fB\-\-last\fR \fI<LAST>\fR [default: 5]
@@ -42,7 +42,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations (stage create, volume write/resume/verify/read\-slices, restore) still write their session log under <home>/logs/.
+Long operations still write their session log under <home>/logs/: stage create, quick\-archive, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept

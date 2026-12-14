@@ -6,7 +6,7 @@
 
 Set up tapectl for one drive on your own account, step by step
 
-For one person with one tape drive on their own Linux account (a host with a service user is set up by scripts/first-run.sh instead). Each step says what it is about to do, then what it did: the home (~/.tapectl unless --home names another; a config.toml already there is kept, never replaced); a staging directory; the drive, found under /dev/tape/by-id/ with its generation read from its model (the tape is never opened); the operator's keys and a new escrow identity, whose secret is printed once on stderr, as `init` prints it, to copy onto paper, and stored nowhere (under --yes, only with --mint-escrow; --escrow-public-key adopts one you hold instead); two locations; a first collection, its units registered on yes; weekly catalog-backup and audit timers as systemd user units (files only); `config check`. Then what needs root, as one block for you to run (setup never runs sudo), and the commands for the first two copies.
+For one person with one tape drive on their own Linux account (a host with a service user is set up by scripts/first-run.sh instead). Each step says what it is about to do, then what it did: the home (~/.tapectl unless --home names another; a config.toml already there is kept, never replaced); a staging directory; the drive, found under /dev/tape/by-id/ with its generation read from its model (the tape is never opened); the operator's keys and a new escrow identity, whose secret is printed once on stderr, as `init` prints it, to copy onto paper, and stored nowhere (under --yes, only with --mint-escrow; --escrow-public-key adopts one you hold instead); two locations; a first collection, its units registered on yes; a daily catalog-backup and a weekly audit timer as systemd user units (files only); `config check`. Then what needs root, as one block for you to run (setup never runs sudo), and the commands for the first two copies.
 
 A step already done is skipped, so a run that stopped is finished by running setup again, and a run on a finished home changes nothing. Each question has its flag; --yes takes every default and refuses a question that has none, naming its flag; --dry-run says what each step would do and changes nothing. Without a terminal, setup needs --yes or --dry-run.
 
@@ -40,7 +40,7 @@ tapectl setup [OPTIONS]
 - `--tenant <NAME>` — The tenant the collection's units belong to (default: the operator)
   
     Added when it does not exist.
-- `--backup-dir <DIR>` — Directory for the weekly catalog backup, best on another disk
+- `--backup-dir <DIR>` — Directory for the daily catalog backup, best on another disk
   
     Default: ~/tapectl-backups (setup warns when it is on the home's disk).
 - `--no-timers` — Write no systemd user timers for the backup and the audit

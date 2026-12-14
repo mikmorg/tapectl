@@ -1,11 +1,10 @@
-/// Parameters for the v2 ID thunk (File 0). Layout v2 collapses v1's 18
-/// positional arguments to this struct and drops every per-file position
-/// field (sheet §2.3): File 0 now carries identity plus two pointers only —
+/// What File 0 states (`docs/design/volume-format-v3.md` §1.1): the
+/// volume's identity, the cartridge's `[media]` facts, and two pointers only,
 /// `front_index` (always File 3) and `seal_marker` (always the last file).
-/// Every other position/type/size fact lives solely in the front index
-/// itself, as `[[files]]` entries (see `generate_front_index`).
+/// Every other position, type and size lives in the front index, as its
+/// `[[files]]` entries (see `generate_front_index`).
 #[derive(Debug, Clone, Copy)]
-pub struct IdThunkV2Params<'a> {
+pub struct File0Params<'a> {
     pub label: &'a str,
     pub uuid: &'a str,
     pub media_type: &'a str,
@@ -53,16 +52,13 @@ pub struct IdThunkV2Params<'a> {
     pub cartridge_identity_source: Option<&'a str>,
 }
 
-/// Generate the v2 ID thunk (File 0) content. Per sheet §2.3 and
-/// `docs/design/volume-format-v3.md` §1.1: `[volume]` carries identity
-/// (unchanged in spirit from v1, plus a new `uuid` field) and `[layout]`
-/// carries ONLY `front_index = 3`, `seal_marker` (the last file), and
-/// `total_files` — the v1 `data_start`/`data_end`/`first_envelope`/
-/// `num_envelopes`/`mini_index`/operator-position fields are gone: they are
-/// superseded by File 3's `[[files]]` entries, which carry position, type,
-/// size, and ciphertext hash for every file. The human-readable header keeps
-/// v1's structure, but its pointer text now says the map is File 3, not "the
-/// next file."
+/// File 0, plaintext, as `docs/design/volume-format-v3.md` §1.1 specifies it:
+/// a human-readable header that sends the reader to File 1 and names File 3
+/// as the map, then `[volume]` (the identity: `magic = "tapectl-volume-v3"`,
+/// label, uuid, `layout_version = 3`, `requires`, the capacities),
+/// `[layout]` (ONLY `front_index = 3`, `seal_marker` and `total_files`: File
+/// 3's `[[files]]` entries carry every file's position, type, size and
+/// ciphertext hash) and `[media]`, last, as the spec requires.
 ///
 /// `volume_init` writes this as a **provisional** identity stamp (positions
 /// unknown at init time); the write session rewrites File 0 from BOT with
@@ -71,9 +67,9 @@ pub struct IdThunkV2Params<'a> {
 ///
 /// It states `requires = ["mlkem768x25519"]` ([`REQUIRES`]), as every tape
 /// tapectl 2.2.0 writes does (`volume-format-v3.md` §1.2, ADR-0012 item 336).
-/// [`generate_id_thunk_v2_requiring`] states any list, for a test's fence.
-pub fn generate_id_thunk_v2(params: &IdThunkV2Params) -> String {
-    generate_id_thunk_v2_requiring(params, REQUIRES)
+/// [`generate_file0_requiring`] states any list, for a test's fence.
+pub fn generate_file0(params: &File0Params) -> String {
+    generate_file0_requiring(params, REQUIRES)
 }
 
 /// `requires` on every tape this tapectl writes, in File 0 and in the seal:
@@ -97,10 +93,10 @@ fn requires_value(features: &[&str]) -> String {
 }
 
 /// File 0 stating `features` in `requires`. Every Layout 3 tape states
-/// [`REQUIRES`]; every other byte is [`generate_id_thunk_v2`]'s.
-pub fn generate_id_thunk_v2_requiring(params: &IdThunkV2Params, features: &[&str]) -> String {
+/// [`REQUIRES`]; every other byte is [`generate_file0`]'s.
+pub fn generate_file0_requiring(params: &File0Params, features: &[&str]) -> String {
     let requires = requires_value(features);
-    let IdThunkV2Params {
+    let File0Params {
         label,
         uuid,
         media_type,
@@ -661,25 +657,24 @@ fn guide_drive_basics() -> String {
     )
 }
 
-/// Generate the v2 system guide (File 1) — the heir manual for layout v2.
-/// Rewrites v1's Quick Reference to the v2 zone order (front index at File 3,
-/// tenant envelopes from File 4, seal marker last with an embedded copy of
-/// the front index); replaces every "mini-index" reference with File 3 (the
-/// v1 mid-tape mini-index no longer exists); adds
-/// the accepted size-disclosure statement (§2 "Accepted disclosure") and the
-/// three-rung degradation ladder with the zero-strip procedure (sheet §3.3,
-/// §3.4).
-pub fn generate_system_guide_v2(label: &str, total_files: i32) -> String {
-    generate_system_guide_v2_for_media(label, total_files, "")
+/// File 1, the system guide: the heir's manual, plaintext, for a reader with
+/// the stock tools (`mt`, `dd`, `age`, `tar`, `sha256sum`) and no tapectl
+/// (`docs/design/volume-format-v3.md` §1, the zone order: the front index at
+/// File 3, the tenant envelopes after it, the seal marker last with its copy
+/// of the front index). It carries the accepted size disclosure (§2) and the
+/// degradation ladder. A guide for no known generation:
+/// [`generate_recovery_guide_for_media`] with an empty `media_type`.
+pub fn generate_recovery_guide(label: &str, total_files: i32) -> String {
+    generate_recovery_guide_for_media(label, total_files, "")
 }
 
 /// The system guide for a tape of a known media generation (`media_type`, as
 /// File 0 states it: `LTO-6`, ...). `build` calls this one: the drives that
 /// read THIS generation depend on it ([`Generation::can_read`]), and a
 /// `media_type` this crate does not recognise (or the empty string, which
-/// [`generate_system_guide_v2`] passes) gets the guide's general statement
+/// [`generate_recovery_guide`] passes) gets the guide's general statement
 /// instead of a guess.
-pub fn generate_system_guide_v2_for_media(
+pub fn generate_recovery_guide_for_media(
     label: &str,
     total_files: i32,
     media_type: &str,
@@ -3382,7 +3377,7 @@ mod tests {
     /// its own File 0.
     #[test]
     fn file_0_states_layout_3_and_requires_mlkem768x25519_after_layout_version() {
-        let t = generate_id_thunk_v2(&IdThunkV2Params {
+        let t = generate_file0(&File0Params {
             label: "SS01",
             uuid: "u",
             media_type: "LTO-6",
@@ -3421,8 +3416,8 @@ mod tests {
         assert!(t.contains("\nseal_marker = 8\ntotal_files = 9\n"), "{t}");
     }
 
-    fn span_thunk_params() -> IdThunkV2Params<'static> {
-        IdThunkV2Params {
+    fn span_thunk_params() -> File0Params<'static> {
+        File0Params {
             label: "SP01",
             uuid: "u",
             media_type: "LTO-6",
@@ -3449,19 +3444,16 @@ mod tests {
     #[test]
     fn a_later_features_requires_line_is_spelled_as_section_1_2_rules() {
         let p = span_thunk_params();
-        let later = generate_id_thunk_v2_requiring(&p, &["one-feature", "another"]);
+        let later = generate_file0_requiring(&p, &["one-feature", "another"]);
         assert_eq!(later.matches("requires").count(), 1, "{later}");
         assert_eq!(
             later,
-            generate_id_thunk_v2(&p).replace(
+            generate_file0(&p).replace(
                 "\nrequires = [\"mlkem768x25519\"]\n",
                 "\nrequires = [\"one-feature\", \"another\"]\n"
             )
         );
-        assert_eq!(
-            generate_id_thunk_v2(&p),
-            generate_id_thunk_v2_requiring(&p, REQUIRES)
-        );
+        assert_eq!(generate_file0(&p), generate_file0_requiring(&p, REQUIRES));
         let claims = crate::volume::format::parse_id_thunk_claims(&later).unwrap();
         assert_eq!(claims.requires, vec!["one-feature", "another"]);
         assert!(claims.refusal("File 0").is_some());
@@ -3665,7 +3657,7 @@ mod tests {
     /// whole set on V2 and a range 3-4 on V3; a cut write is not listed.
     #[test]
     fn file_1_heir_query_lists_range_rows_with_their_slice_runs() {
-        let g = generate_system_guide_v2_for_media("SP03", 20, "LTO-6");
+        let g = generate_recovery_guide_for_media("SP03", 20, "LTO-6");
         let sec = guide_section(&g, "The Heir Kit's catalogue (catalog.db.age)");
         let from = sec
             .find("catalog.db \"SELECT u.name AS unit")
@@ -4253,7 +4245,7 @@ verify any entry by hashing the file it describes.
     /// issue named two documents; RECOVERY.md is a third with the same defect.
     #[test]
     fn every_heir_document_says_the_device_may_not_be_nst0() {
-        let params = IdThunkV2Params {
+        let params = File0Params {
             label: "DEV130",
             uuid: "11111111-2222-3333-4444-555555555555",
             media_type: "LTO-6",
@@ -4291,10 +4283,10 @@ verify any entry by hashing the file it describes.
         }];
 
         for (what, doc) in [
-            ("ID thunk (File 0)", generate_id_thunk_v2(&params)),
+            ("ID thunk (File 0)", generate_file0(&params)),
             (
                 "system guide (File 1)",
-                generate_system_guide_v2("DEV130", 27),
+                generate_recovery_guide("DEV130", 27),
             ),
             (
                 "RECOVERY.md",
@@ -4383,7 +4375,7 @@ verify any entry by hashing the file it describes.
 
     #[test]
     fn id_thunk_v2_parses_with_only_v2_layout_fields() {
-        let params = IdThunkV2Params {
+        let params = File0Params {
             label: "TEST01",
             uuid: "11111111-2222-3333-4444-555555555555",
             media_type: "LTO-6",
@@ -4398,7 +4390,7 @@ verify any entry by hashing the file it describes.
             created_at: "2026-07-22T20:09:00Z",
             cartridge_identity_source: None,
         };
-        let s = generate_id_thunk_v2(&params);
+        let s = generate_file0(&params);
         let toml_start = s.find("[volume]").expect("has [volume] section");
         let body = &s[toml_start..];
         let parsed: toml::Value = body.parse().expect("TOML parses");
@@ -4459,7 +4451,7 @@ verify any entry by hashing the file it describes.
     /// types, not how the source spells it.
     #[test]
     fn id_thunk_guide_command_strips_nuls_and_keeps_zeros() {
-        let params = IdThunkV2Params {
+        let params = File0Params {
             label: "TEST01",
             uuid: "11111111-2222-3333-4444-555555555555",
             media_type: "LTO-6",
@@ -4474,7 +4466,7 @@ verify any entry by hashing the file it describes.
             created_at: "2026-07-22T20:09:00Z",
             cartridge_identity_source: None,
         };
-        let s = generate_id_thunk_v2(&params);
+        let s = generate_file0(&params);
         let tr_cmds: Vec<&str> = s
             .lines()
             .filter(|l| l.contains("GUIDE.md") && l.contains("tr -d"))
@@ -4501,13 +4493,13 @@ verify any entry by hashing the file it describes.
     #[test]
     fn id_thunk_v2_is_byte_identical_across_two_calls_given_the_same_created_at() {
         // T6 review finding #5: before `created_at` was injectable, the ID
-        // thunk read the clock internally, so two `generate_id_thunk_v2`
+        // thunk read the clock internally, so two `generate_file0`
         // calls could never be compared for byte-identity in a test — only
         // `system_guide`/`restore_sh` (2 of ~9 zone kinds) were checkable,
         // leaving layout-session.md's "same inputs + same generation
         // timestamp ⇒ reproducible Layout" clause unverified for this zone.
         // With the timestamp injected, this now holds directly.
-        let params = IdThunkV2Params {
+        let params = File0Params {
             label: "DETERM1",
             uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
             media_type: "LTO-6",
@@ -4522,8 +4514,8 @@ verify any entry by hashing the file it describes.
             created_at: "2026-07-22T20:09:00Z",
             cartridge_identity_source: None,
         };
-        let a = generate_id_thunk_v2(&params);
-        let b = generate_id_thunk_v2(&params);
+        let a = generate_file0(&params);
+        let b = generate_file0(&params);
         assert_eq!(
             a, b,
             "id thunk must be byte-identical across two calls with the same created_at"
@@ -4547,7 +4539,7 @@ verify any entry by hashing the file it describes.
     fn id_thunk_with_no_identity_source_is_byte_identical_to_the_pre_field_output() {
         use sha2::{Digest, Sha256};
 
-        let params = IdThunkV2Params {
+        let params = File0Params {
             label: "COMPAT1",
             uuid: "11111111-2222-3333-4444-555555555555",
             media_type: "LTO-6",
@@ -4562,7 +4554,7 @@ verify any entry by hashing the file it describes.
             created_at: "2026-07-22T20:09:00Z",
             cartridge_identity_source: None,
         };
-        let rendered = generate_id_thunk_v2(&params);
+        let rendered = generate_file0(&params);
         // 2026-09-28: the two guide-read commands were corrected from
         // `tr -d '\\0'` (deleted every 0 digit, kept the NULs) to
         // `tr -d '\0'` — see `id_thunk_guide_command_strips_nuls_and_keeps_zeros`.
@@ -4594,7 +4586,7 @@ verify any entry by hashing the file it describes.
         // ...and the present case differs by exactly one inserted line, in
         // exactly one place: immediately after `cartridge_serial`, inside
         // `[media]` (`docs/design/volume-format-v3.md` §1.1).
-        let with_source = generate_id_thunk_v2(&IdThunkV2Params {
+        let with_source = generate_file0(&File0Params {
             cartridge_identity_source: Some("mam"),
             ..params
         });
@@ -4611,7 +4603,7 @@ verify any entry by hashing the file it describes.
 
     #[test]
     fn system_guide_v2_covers_front_index_seal_disclosure_and_zero_strip() {
-        let s = generate_system_guide_v2("LAB01", 42);
+        let s = generate_recovery_guide("LAB01", 42);
         assert!(s.contains("Volume: LAB01"));
         assert!(s.contains("File 3"));
         assert!(s.contains("seal marker"));
@@ -4630,7 +4622,7 @@ verify any entry by hashing the file it describes.
         // There is no mid-tape mini-index; its facts are in the front index
         // (File 3). Neither v2 generator
         // may reference it under either spelling, in any case.
-        let guide = generate_system_guide_v2("MINI1", 12).to_lowercase();
+        let guide = generate_recovery_guide("MINI1", 12).to_lowercase();
         for needle in ["mini-index", "mini_index"] {
             assert!(
                 !guide.contains(needle),
@@ -4651,7 +4643,7 @@ verify any entry by hashing the file it describes.
         // working_dar_recipe`'s `setblk 524288`) -- it adds the tripwire: if
         // DEFAULT_BLOCK_SIZE ever changes without this text changing too,
         // this test is what catches it.
-        let guide = generate_system_guide_v2("LOCK01", 20);
+        let guide = generate_recovery_guide("LOCK01", 20);
         assert!(guide.contains(&format!(
             "setblk {}",
             crate::cli::volume::DEFAULT_BLOCK_SIZE
@@ -4662,7 +4654,7 @@ verify any entry by hashing the file it describes.
     /// touching the tape, so it must name `tar` wherever it lists the tools.
     #[test]
     fn the_guide_names_tar_among_the_tools() {
-        let guide = generate_system_guide_v2("TOOLS1", 20);
+        let guide = generate_recovery_guide("TOOLS1", 20);
         let intro = guide
             .split_once("All you need is:")
             .and_then(|(_, rest)| rest.split_once("\n\n"))
@@ -4765,7 +4757,7 @@ verify any entry by hashing the file it describes.
 
         let dir = std::env::temp_dir().join(format!("zerostrip-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let guide = generate_system_guide_v2("ZS01", 20);
+        let guide = generate_recovery_guide("ZS01", 20);
         for (source, text) in [("guide", guide.as_str())] {
             let recipe = zero_strip_recipe(text);
             assert!(!recipe.contains("tr -d"), "{source}: {recipe}");
@@ -4814,14 +4806,14 @@ verify any entry by hashing the file it describes.
     /// the crate does not know gets the general statement, not a guess.
     #[test]
     fn system_guide_v2_names_the_drives_that_read_this_tapes_generation() {
-        let g6 = flat_text(&generate_system_guide_v2_for_media("L6", 20, "LTO-6"));
+        let g6 = flat_text(&generate_recovery_guide_for_media("L6", 20, "LTO-6"));
         assert!(g6.contains("This tape is LTO-6"), "{g6}");
         assert!(g6.contains("only if it is an LTO-6 or LTO-7 drive"), "{g6}");
         assert!(
             !g6.contains("LTO-8 or LTO-9 drive"),
             "not for an LTO-6 tape"
         );
-        let g8 = flat_text(&generate_system_guide_v2_for_media("L8", 20, "LTO-8"));
+        let g8 = flat_text(&generate_recovery_guide_for_media("L8", 20, "LTO-8"));
         assert!(g8.contains("This tape is LTO-8"), "{g8}");
         assert!(g8.contains("only if it is an LTO-8 or LTO-9 drive"), "{g8}");
         assert!(
@@ -4829,7 +4821,7 @@ verify any entry by hashing the file it describes.
             "not for an LTO-8 tape"
         );
         // Type M media is read by an LTO-8 drive alone.
-        let m8 = flat_text(&generate_system_guide_v2_for_media("M8", 20, "LTO-7-M8"));
+        let m8 = flat_text(&generate_recovery_guide_for_media("M8", 20, "LTO-7-M8"));
         assert!(m8.contains("only if it is an LTO-8 drive"), "{m8}");
 
         for (what, g) in [("LTO-6", &g6), ("LTO-8", &g8)] {
@@ -4849,7 +4841,7 @@ verify any entry by hashing the file it describes.
         // An unrecognised media_type, and the 2-argument entry point: the
         // general statement, never a drive list for a tape it cannot name.
         for unknown in ["", "DLT-IV", "LTO-99"] {
-            let g = flat_text(&generate_system_guide_v2_for_media("U", 20, unknown));
+            let g = flat_text(&generate_recovery_guide_for_media("U", 20, unknown));
             assert!(
                 g.contains("maker's compatibility table"),
                 "{unknown:?}: {g}"
@@ -4861,8 +4853,8 @@ verify any entry by hashing the file it describes.
             );
         }
         assert_eq!(
-            generate_system_guide_v2("U", 20),
-            generate_system_guide_v2_for_media("U", 20, ""),
+            generate_recovery_guide("U", 20),
+            generate_recovery_guide_for_media("U", 20, ""),
         );
     }
 
@@ -4884,7 +4876,7 @@ verify any entry by hashing the file it describes.
     /// to `mt`. A rewinding node undoes every `mt fsf`.
     #[test]
     fn file_1_names_the_non_rewinding_device_and_the_environment_prefix() {
-        let g = generate_system_guide_v2_for_media("DEV1", 12, "LTO-6");
+        let g = generate_recovery_guide_for_media("DEV1", 12, "LTO-6");
         let dev = guide_section(&g, "Which device?");
         let f = flat_text(dev);
         assert!(
@@ -4923,7 +4915,7 @@ verify any entry by hashing the file it describes.
     /// with read-only commands only.
     #[test]
     fn t62_1_file_1_says_how_to_tell_which_drive_holds_the_tape() {
-        let g = generate_system_guide_v2_for_media("DEV1", 12, "LTO-6");
+        let g = generate_recovery_guide_for_media("DEV1", 12, "LTO-6");
         let dev = guide_section(&g, "Which device?");
         let f = flat_text(dev);
         assert!(
@@ -4946,7 +4938,7 @@ verify any entry by hashing the file it describes.
     /// than one envelope.
     #[test]
     fn t62_2_file_1_says_find_envelope_lists_a_unit_once_with_its_envelopes() {
-        let g = generate_system_guide_v2_for_media("DEV1", 12, "LTO-6");
+        let g = generate_recovery_guide_for_media("DEV1", 12, "LTO-6");
         let f = flat_text(guide_section(&g, "Did the restore get everything?"));
         assert!(
             f.contains("lists (once for each unit and version, with the envelopes that list it named on its line"),
@@ -4960,7 +4952,7 @@ verify any entry by hashing the file it describes.
     /// is a line of "Automated Recovery (recommended)").
     #[test]
     fn t62_4_file_1_opens_with_the_short_way_and_its_commands_are_the_recovery_sections() {
-        let g = generate_system_guide_v2_for_media("DEV1", 12, "LTO-6");
+        let g = generate_recovery_guide_for_media("DEV1", 12, "LTO-6");
         let titles: Vec<&str> = g.lines().filter(|l| l.starts_with("## ")).collect();
         assert_eq!(titles[0], "## The short way", "{titles:?}");
         assert!(titles[1].starts_with("## Volume: "), "{titles:?}");
@@ -4994,7 +4986,7 @@ verify any entry by hashing the file it describes.
     /// #477 item 6: `eod` and `bsfm 2` explained, and which file is last.
     #[test]
     fn file_1_explains_eod_bsfm_and_says_the_last_file_is_n_minus_1() {
-        let g = generate_system_guide_v2_for_media("SEAL1", 27, "LTO-6");
+        let g = generate_recovery_guide_for_media("SEAL1", 27, "LTO-6");
         let f = flat_text(guide_section(&g, "Manual Recovery Steps"));
         assert!(
             f.contains("`eod` (GNU mt calls it `eom`) moves to the end of the recorded data, which is just past the last file's closing filemark"),
@@ -5028,7 +5020,7 @@ verify any entry by hashing the file it describes.
     /// #477 item 10: the hardware, and what a recovery firm can read.
     #[test]
     fn file_1_says_what_hardware_reads_the_tape_and_what_a_firm_can_read() {
-        let g = generate_system_guide_v2_for_media("HW1", 12, "LTO-6");
+        let g = generate_recovery_guide_for_media("HW1", 12, "LTO-6");
         let f = flat_text(guide_section(&g, "The tape drive"));
         for needle in [
             "SAS comes in generations (3, 6 and 12 Gb/s)",
@@ -5050,7 +5042,7 @@ verify any entry by hashing the file it describes.
     // fixes show are run against the fake tape in tests/heir_restore_sh.rs.
 
     fn guide17() -> String {
-        generate_system_guide_v2_for_media("READ17", 30, "LTO-6")
+        generate_recovery_guide_for_media("READ17", 30, "LTO-6")
     }
 
     // 1. `fsf` is relative: step 7 puts the tape at the first slice once and
@@ -5313,7 +5305,7 @@ verify any entry by hashing the file it describes.
             assert!(key.contains(needle), "{needle:?}: {key}");
         }
         // And it is true of what RESTORE.sh prints and what File 0 holds.
-        let thunk = generate_id_thunk_v2(&IdThunkV2Params {
+        let thunk = generate_file0(&File0Params {
             label: "L",
             uuid: "u",
             media_type: "LTO-6",
@@ -5412,7 +5404,7 @@ verify any entry by hashing the file it describes.
     /// generation and the capacity is said to be about THIS tape.
     #[test]
     fn reread3_m_tape_facts_are_said_to_be_this_tapes() {
-        let g = generate_system_guide_v2_for_media("FACT1", 13, "LTO-6");
+        let g = generate_recovery_guide_for_media("FACT1", 13, "LTO-6");
         let f = flat_text(&g);
         for needle in [
             "LAST file (File 12 on this tape): SEAL MARKER",
@@ -5428,7 +5420,7 @@ verify any entry by hashing the file it describes.
             assert!(f.contains(needle), "{needle:?}: {f}");
         }
         // The same for a generation the crate does not know.
-        let unknown = flat_text(&generate_system_guide_v2_for_media("U", 13, "DLT-IV"));
+        let unknown = flat_text(&generate_recovery_guide_for_media("U", 13, "DLT-IV"));
         assert!(
             unknown.contains("Another tape of the box may be of another generation"),
             "{unknown}"
@@ -5845,7 +5837,7 @@ verify any entry by hashing the file it describes.
         with_paths.extend(set("TOOLS_PATHS"));
         assert_eq!(sorted(with_paths), table(MODE_PATH));
 
-        let g = generate_system_guide_v2_for_media("TOOLS2", 20, "LTO-6");
+        let g = generate_recovery_guide_for_media("TOOLS2", 20, "LTO-6");
         let intro = g
             .split_once("All you need is:")
             .and_then(|(_, rest)| rest.split_once("\n\n"))
@@ -5879,7 +5871,7 @@ verify any entry by hashing the file it describes.
     /// would stop at "multiple units found".
     #[test]
     fn the_guides_restore_examples_name_what_they_restore() {
-        let g = generate_system_guide_v2_for_media("FULL1", 20, "LTO-6");
+        let g = generate_recovery_guide_for_media("FULL1", 20, "LTO-6");
         assert!(
             g.contains("./RESTORE.sh --restore --key YOUR_KEY.age.key --all --to /destination\n"),
             "{g}"
@@ -5913,7 +5905,7 @@ verify any entry by hashing the file it describes.
     /// the escrow identity only from the escrow secret.
     #[test]
     fn file_1_tapectl_route_needs_the_operator_or_escrow_key() {
-        let g = generate_system_guide_v2_for_media("KEY523", 20, "LTO-6");
+        let g = generate_recovery_guide_for_media("KEY523", 20, "LTO-6");
         let itself = flat_text(guide_section(&g, "tapectl itself"));
         for needle in [
             "needs the OPERATOR key or the ESCROW secret",
@@ -5952,7 +5944,7 @@ verify any entry by hashing the file it describes.
     /// the room for a restore allows for many small files.
     #[test]
     fn the_texts_name_a_miscopied_key_the_requires_list_and_small_files_honestly() {
-        let g = flat_text(&generate_system_guide_v2_for_media("RV2", 20, "LTO-6"));
+        let g = flat_text(&generate_recovery_guide_for_media("RV2", 20, "LTO-6"));
         let md = flat_text(&generate_recovery_md("L", "t", &[], &[]));
         for (what, text) in [("File 1", &g), ("RECOVERY.md", &md)] {
             assert!(
@@ -5988,7 +5980,7 @@ verify any entry by hashing the file it describes.
     /// `size_bytes`.
     #[test]
     fn the_texts_name_only_messages_age_prints_and_the_right_size() {
-        let g = generate_system_guide_v2_for_media("AGE526", 20, "LTO-6");
+        let g = generate_recovery_guide_for_media("AGE526", 20, "LTO-6");
         let md = generate_recovery_md("L", "t", &[], &[]);
         for (what, text) in [("File 1", flat_text(&g)), ("RECOVERY.md", flat_text(&md))] {
             assert!(
@@ -6030,7 +6022,7 @@ verify any entry by hashing the file it describes.
     /// entry, and that the id map says who the ids were and is never acted on.
     #[test]
     fn file_1_says_what_a_restore_on_another_computer_does() {
-        let g = generate_system_guide_v2_for_media("HOST563", 20, "LTO-6");
+        let g = generate_recovery_guide_for_media("HOST563", 20, "LTO-6");
         let sec = flat_text(guide_section(&g, "What a restore on another computer does"));
         for needle in [
             "stores the owner and group of every file by NUMBER only",
@@ -6062,7 +6054,7 @@ verify any entry by hashing the file it describes.
     /// escrow key's alone.
     #[test]
     fn file_1_tells_a_holder_of_only_a_tenant_key_its_route_and_when_it_is_done() {
-        let g = generate_system_guide_v2_for_media("TENANT605", 20, "LTO-6");
+        let g = generate_recovery_guide_for_media("TENANT605", 20, "LTO-6");
 
         // The key condition on "tapectl itself": every sentence that points
         // at the section names the key it is for.
@@ -6157,7 +6149,7 @@ verify any entry by hashing the file it describes.
     /// from its C library).
     #[test]
     fn file_1_says_what_names_the_id_map_holds() {
-        let g = generate_system_guide_v2_for_media("IDS564", 20, "LTO-6");
+        let g = generate_recovery_guide_for_media("IDS564", 20, "LTO-6");
         let sec = flat_text(guide_section(&g, "What a restore on another computer does"));
         for needle in [
             "The map always holds the numbers",
@@ -6515,7 +6507,7 @@ verify any entry by hashing the file it describes.
         }
         // The sample line is the one the cover sheet prints for the generation.
         let g8 = flat_text(guide_section(
-            &generate_system_guide_v2_for_media("L8", 20, "LTO-8"),
+            &generate_recovery_guide_for_media("L8", 20, "LTO-8"),
             "The tape drive",
         ));
         assert!(
@@ -6526,7 +6518,7 @@ verify any entry by hashing the file it describes.
             "A setup that works, as one example: an LTO-8 or LTO-9 drive with a SAS interface"
         ));
         let unknown = flat_text(guide_section(
-            &generate_system_guide_v2_for_media("U", 20, "DLT-IV"),
+            &generate_recovery_guide_for_media("U", 20, "DLT-IV"),
             "The tape drive",
         ));
         assert!(

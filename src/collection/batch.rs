@@ -266,42 +266,25 @@ pub struct Rounds<'a> {
 /// operator resolves the failed copy's session before retrying, as
 /// `volume_write`'s refusal of an unresolved session says.
 ///
-/// Release (the last step) calls the existing GC guard
-/// (`staging::clean::clean_staging`, non-force) — but **only for the units
-/// of this batch that already have enough eligible copies to meet their
-/// copy floor** ([`crate::staging::release::release_if_covered`]; per unit
-/// since ADR-0012 item 217).
-/// This gate did not exist before issue #229 and its absence was a real defect, not a
-/// theoretical one: this function writes ONE copy and returns. `clean_staging`'s non-force guard
-/// only checks that no `writes` row for a stage_set is non-`completed` (a
-/// `cut` row, #420, counting as no write at all) — it has no notion of
-/// "more copies are still coming" — so with exactly one
-/// `completed` row it passes *vacuously*
-/// (`default_guard_cleans_when_the_only_planned_copy_completed` pins this).
-/// Calling it unconditionally here would release — and unlink — a unit's
-/// staged bytes the instant its first copy landed, even when policy wants a
-/// second, leaving nothing for the `tapectl volume write <label2>` this
-/// module's caller (`cli::collection::cmd_run`) now tells the operator to
-/// run next. So this function computes each unit's post-write copy count
-/// itself and only hands `clean_staging` the units that are covered — and
-/// so scopes that call to this batch's own units at most
-/// (`staging::clean::CleanScope::Units`, via [`batch_unit_ids`], issue
-/// #248): `clean_staging`'s own eligibility SQL has no notion of "batch" at
-/// all, so passing `CleanScope::Whole` here (as `tapectl stage clean`
-/// deliberately still does) would release every eligible stage_set in the
-/// WHOLE database the instant this batch's own gate passed — including a
-/// different batch's unit that is still below its own floor. A short unit
-/// of the batch keeps its own staging and no other's (ADR-0012 item 217,
-/// amending #440's all-or-nothing) — see [`crate::staging::release`].
-///
-/// The gate-and-release decision itself lives in [`release_if_covered`]
-/// (extracted from this function, issue #284): `volume_write` had no store
-/// injection then, so nothing after it could be driven by an ungated test —
-/// a prior regression test for this exact scope narrowing hand-copied this
-/// tail instead of calling this function, and so silently stopped testing
-/// it. `release_if_covered` is the one place the scope decision is made,
-/// callable directly by a test; `execute_batch_still_delegates_
-/// release_to_the_scoped_helper` pins that this function still calls it.
+/// Release (the last step) is post_seal's, over every unit the tape took
+/// ([`release_after_copies`]; finding W8, ADR-0012 item 347 Q25): the write
+/// carried every staged set, so its release judges each unit it carried,
+/// as `volume write`'s does, and **only a unit that already has enough
+/// eligible copies to meet its copy floor** is released (per unit since
+/// ADR-0012 item 217). This gate did not exist before issue #229 and its
+/// absence was a real defect, not a theoretical one: this function writes
+/// ONE copy and returns. `clean_staging`'s non-force guard only checks that
+/// no `writes` row for a stage_set is non-`completed` (a `cut` row, #420,
+/// counting as no write at all) — it has no notion of "more copies are
+/// still coming" — so with exactly one `completed` row it passes
+/// *vacuously* (`default_guard_cleans_when_the_only_planned_copy_completed`
+/// pins this). Calling it unconditionally here would release — and unlink —
+/// a unit's staged bytes the instant its first copy landed, even when
+/// policy wants a second, leaving nothing for the `tapectl volume write
+/// <label2>` this module's caller (`cli::collection::cmd_run`) tells the
+/// operator to run next. Nor is the release ever `CleanScope::Whole` (issue
+/// #248): a unit the tape did not take is never looked at, and a short one
+/// it took keeps its own staging and no other's.
 ///
 /// `assume_yes` is the global `--yes`: it answers `volume_write`'s
 /// quiet-host pre-flight for every copy (ADR-0012, 2026-09-24 amendment,
@@ -334,57 +317,46 @@ pub fn execute_batch_rounds(
     }
 
     // Stage once: snapshot + stage every unit in this batch, in the
-    // batch's own (name-ordered) sequence — from a snapshot of the root when
-    // the collection has a `snapshot_command` (see [`stage_batch`]), released
-    // before any tape is touched.
-    let mut staged = stage_batch(conn, paths, config, lib, batch, assume_yes)?;
-
+    // batch's own (name-ordered) sequence — from ONE snapshot of the root
+    // when the collection has a `snapshot_command` (see [`stage_batch`]),
+    // held across the rounds below and released after the last, before any
+    // tape is touched (finding W4, ADR-0012 item 347 Q19).
+    //
     // ADR-0012 item 289: the plan is asked of the staged bytes, and while it
     // has no set that passes its bound and a pending unit remains, the next
     // unit is staged and the plan asked again. The run then writes once.
-    let mut rounds_staged: Vec<String> = Vec::new();
-    if let Some(rounds) = rounds {
-        let budget = rounds.room.budget();
-        for next in rounds.following {
-            let total = super::plan::already_staged_on_tape_bytes(conn)?;
-            let plan = budget.place(
-                0,
-                &[PlanItem {
-                    class: PlanClass::Queued,
-                    bytes: total,
-                }],
-            );
-            if plan.tail().is_some() {
-                break;
+    let staged = holding_snapshot(lib, |view| {
+        let mut units_staged = stage_units(conn, paths, config, batch, assume_yes, view)?;
+        let mut rounds_staged: Vec<String> = Vec::new();
+        if let Some(rounds) = rounds {
+            let budget = rounds.room.budget();
+            for next in rounds.following {
+                let total = super::plan::already_staged_on_tape_bytes(conn)?;
+                let plan = budget.place(
+                    0,
+                    &[PlanItem {
+                        class: PlanClass::Queued,
+                        bytes: total,
+                    }],
+                );
+                if plan.tail().is_some() {
+                    break;
+                }
+                let one = Batch {
+                    units: vec![next.clone()],
+                    total_bytes: next.size_bytes,
+                    padded_bytes: next.size_bytes,
+                };
+                let more = stage_units(conn, paths, config, &one, assume_yes, view)?;
+                if more > 0 {
+                    rounds_staged.push(next.name.clone());
+                }
+                units_staged += more;
             }
-            let one = Batch {
-                units: vec![next.clone()],
-                total_bytes: next.size_bytes,
-                padded_bytes: next.size_bytes,
-            };
-            let more = stage_batch(conn, paths, config, lib, &one, assume_yes)?;
-            if more.units_staged > 0 {
-                rounds_staged.push(next.name.clone());
-            }
-            staged.units_staged += more.units_staged;
-            staged.snapshot_path = staged.snapshot_path.or(more.snapshot_path);
-            staged.release_warning = staged.release_warning.or(more.release_warning);
         }
-    }
-    let released_batch = if rounds_staged.is_empty() {
-        batch.clone()
-    } else {
-        let mut all = batch.clone();
-        all.units.extend(
-            rounds
-                .map(|r| r.following)
-                .unwrap_or_default()
-                .iter()
-                .filter(|u| rounds_staged.contains(&u.name))
-                .cloned(),
-        );
-        all
-    };
+        Ok((units_staged, rounds_staged))
+    })?;
+    let (units_staged, rounds_staged) = staged.staged;
 
     // The run's one copy, abort-on-failure (see doc comment above). Never
     // forced: `label` is "already `volume init`'d on its own cartridge"
@@ -406,16 +378,16 @@ pub fn execute_batch_rounds(
     // release, as `volume write --move-to` does it (ADR-0012 item 210):
     // post_seal's order, the move as typed.
     //
-    // Release staging only when this batch's copy just sealed is enough —
-    // see `release_if_covered`'s own doc comment for the gate and the #248
-    // scoping it applies.
+    // Then release staging, per unit, for every unit the tape took (it
+    // wrote every staged set): `volume write`'s scope, through post_seal
+    // (finding W8) — see `release_after_copies`.
     let (moved, (released, release_warning)) =
         crate::staging::post_seal::follow_with(conn, label, move_to, || {
-            release_after_copies(conn, config, &released_batch, label)
+            release_after_copies(conn, config, label)
         });
 
     Ok(BatchExecutionReport {
-        units_staged: staged.units_staged,
+        units_staged,
         rounds_staged,
         copies_written: 1,
         cleaned: released.cleaned,
@@ -430,6 +402,7 @@ pub fn execute_batch_rounds(
 }
 
 /// What [`stage_batch`] did.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct StagedBatch {
     /// How many units had `stage_create` called for them.
@@ -449,8 +422,10 @@ pub(crate) struct StagedBatch {
 /// A `snapshot_command` that fails refuses the run before any unit is read,
 /// and nothing is released: nothing was taken. The release runs here, before
 /// `execute_batch` touches a tape, so a snapshot is held for the staging and
-/// not for the hours of writing after it. `execute_batch` cannot be driven
-/// without a drive; this can, so it is where the hook is tested.
+/// not for the hours of writing after it. `execute_batch` stages its batch
+/// and its rounds under one [`holding_snapshot`] (finding W4); this is that
+/// call for a batch alone, with no drive, so it is where the hook is tested.
+#[cfg(test)]
 pub(crate) fn stage_batch(
     conn: &Connection,
     paths: &TapectlPaths,
@@ -459,6 +434,36 @@ pub(crate) fn stage_batch(
     batch: &Batch,
     assume_yes: bool,
 ) -> Result<StagedBatch> {
+    let held = holding_snapshot(lib, |view| {
+        stage_units(conn, paths, config, batch, assume_yes, view)
+    })?;
+    Ok(StagedBatch {
+        units_staged: held.staged,
+        snapshot_path: held.snapshot_path,
+        release_warning: held.release_warning,
+    })
+}
+
+/// What [`holding_snapshot`]'s staging returned, and the snapshot it read.
+struct UnderSnapshot<T> {
+    staged: T,
+    /// The snapshot the run read, when the collection has a `snapshot_command`.
+    snapshot_path: Option<String>,
+    /// The `release_command`'s failure, if it failed (already said on stderr).
+    release_warning: Option<String>,
+}
+
+/// Run `stage` once, under ONE snapshot of the collection's root when it has
+/// a `snapshot_command` (item 75): taken first, announced, handed to `stage`
+/// as the view every unit is read from, and released once `stage` returns,
+/// whether it succeeded or not. A run's every round stages inside one call
+/// (finding W4), so a run takes one snapshot and releases it once. A
+/// `snapshot_command` that fails refuses before `stage` runs: nothing was
+/// snapshotted or staged.
+fn holding_snapshot<T>(
+    lib: &CollectionConfig,
+    stage: impl FnOnce(Option<&SourceView>) -> Result<T>,
+) -> Result<UnderSnapshot<T>> {
     let held = super::hook::take_snapshot(lib)?;
     if let Some(held) = &held {
         crate::progress::stderr_println(&format!(
@@ -469,13 +474,13 @@ pub(crate) fn stage_batch(
         ));
     }
     let view = held.as_ref().map(super::hook::Held::view);
-    let staged = stage_units(conn, paths, config, batch, assume_yes, view.as_ref());
+    let staged = stage(view.as_ref());
     let snapshot_path = held
         .as_ref()
         .map(|h| h.snapshot_path().display().to_string());
     let release_warning = held.and_then(super::hook::Held::release);
-    Ok(StagedBatch {
-        units_staged: staged?,
+    Ok(UnderSnapshot {
+        staged: staged?,
         snapshot_path,
         release_warning,
     })
@@ -601,21 +606,43 @@ fn stage_units(
     Ok(units_staged)
 }
 
-/// The release step after every copy of the batch is sealed and confirmed:
-/// [`release_if_covered`], with its failure turned into a warning instead
-/// of an error (ADR-0012 2026-10-07 item 33). The copies stand, so a
-/// catalog error here must not make `collection run` exit 2; the warning
-/// names the step and `tapectl stage clean`, which releases what this
-/// did not (it retains, per unit, whatever is still below its policy, as
-/// this release would have).
+/// The release step after the batch's copy is sealed and confirmed:
+/// post_seal's release over every unit the copy's tape took
+/// ([`crate::staging::post_seal::release_units_written_to`], the scope
+/// `volume write` releases by; finding W8, ADR-0012 item 347 Q25), each unit
+/// on its own against its copy floor (ADR-0012 item 217). The write carried
+/// every staged set (`StagedScope::Every`), so a unit staged outside this
+/// batch that the tape took is judged too, and released once it meets its
+/// floor; a unit the tape did not take is never looked at, and a short one
+/// keeps its staging (#229, #248).
+///
+/// Its failure is a warning instead of an error (ADR-0012 2026-10-07 item
+/// 33). The copies stand, so a catalog error here must not make `collection
+/// run` exit 2; the warning names the step and `tapectl stage clean`, which
+/// releases what this did not (it retains, per unit, whatever is still below
+/// its policy, as this release would have).
+///
+/// The whole outcome comes back, the per-slice release of the sets that hold
+/// a range included (1.7.0, #478; ADR-0012 item 129), so `collection run`
+/// reports it as `stage clean` does.
 fn release_after_copies(
     conn: &Connection,
     config: &Config,
-    batch: &Batch,
     label: &str,
 ) -> (ReleaseOutcome, Option<String>) {
-    match release_if_covered(conn, config, batch) {
-        Ok(released) => (released, None),
+    let nothing = || ReleaseOutcome {
+        cleaned: None,
+        released_units: Vec::new(),
+        under_copied: Vec::new(),
+        slices: CleanReport::default(),
+    };
+    match crate::staging::post_seal::release_units_written_to(
+        conn,
+        config,
+        label,
+        crate::staging::release::Hold::CopyFloor,
+    ) {
+        Ok(released) => (released.unwrap_or_else(nothing), None),
         Err(e) => {
             let warning = crate::error::unfinished_after_seal(
                 label,
@@ -623,64 +650,9 @@ fn release_after_copies(
                 &e,
                 Some("tapectl stage clean"),
             );
-            let nothing = ReleaseOutcome {
-                cleaned: None,
-                released_units: Vec::new(),
-                under_copied: Vec::new(),
-                slices: CleanReport::default(),
-            };
-            (nothing, Some(warning))
+            (nothing(), Some(warning))
         }
     }
-}
-
-/// The release decision for one batch, extracted out of [`execute_batch`]
-/// (issue #284) so it can be driven by a test without `execute_batch`'s
-/// write loop ahead of it (`volume::write::volume_write` had no store
-/// injection then). Before this extraction, a regression test for the #248
-/// scoping hand-copied this tail instead of calling it, so a revert of the
-/// scope back to `CleanScope::Whole` would have gone undetected.
-///
-/// The rule itself — release each unit that now meets its copy floor,
-/// scoped to exactly those units (issues #229, #248; ADR-0012 item 217) —
-/// lives in
-/// [`crate::staging::release::release_if_covered`] since issue #440, shared
-/// with `volume write` and `volume resume`; this only names the batch's units
-/// for it, in `batch.units` order. [`execute_batch`]'s doc comment says why
-/// the gate cannot be `clean_staging`'s own guard.
-///
-/// The whole outcome comes back, the per-slice release of the batch's sets
-/// that hold a range included (1.7.0, #478; ADR-0012 item 129), so `collection
-/// run` reports it as `stage clean` does.
-fn release_if_covered(conn: &Connection, config: &Config, batch: &Batch) -> Result<ReleaseOutcome> {
-    let unit_ids = batch_unit_ids(conn, batch)?;
-    let outcome = crate::staging::release::release_if_covered(conn, config, &unit_ids)?;
-    Ok(outcome)
-}
-
-/// This batch's own unit ids, in `batch.units` order — the `CleanScope::
-/// Units` selection [`execute_batch`] hands to `staging::clean::
-/// clean_staging` (issue #248) so a release can never reach past this
-/// batch into a different batch's still-staged data.
-///
-/// This is a lookup, not a decision: it says which stage_sets
-/// `clean_staging` is allowed to consider, never whether any of them may
-/// actually be released — that call is
-/// [`crate::staging::release::release_if_covered`]'s, made on the same ids
-/// by [`release_if_covered`].
-fn batch_unit_ids(conn: &Connection, batch: &Batch) -> Result<Vec<i64>> {
-    let mut ids = Vec::with_capacity(batch.units.len());
-    for u in &batch.units {
-        let unit = crate::db::queries::get_unit_by_name(conn, &u.name)?.ok_or_else(|| {
-            TapectlError::Other(format!(
-                "execute_batch: unit \"{}\" is missing from the catalog right after its \
-                 own batch wrote it — the catalog is inconsistent",
-                u.name
-            ))
-        })?;
-        ids.push(unit.id);
-    }
-    Ok(ids)
 }
 
 #[cfg(test)]
@@ -688,9 +660,30 @@ mod tests {
     use super::*;
     use crate::collection::selector::PendingUnit;
 
-    /// The batch's units judged against their own copy floor — the shared
-    /// derivation ([`crate::staging::release::under_copied_units`], the
-    /// judgement `release_if_covered` makes) over the batch's unit ids.
+    /// This batch's own unit ids, in `batch.units` order.
+    fn batch_unit_ids(conn: &Connection, batch: &Batch) -> Result<Vec<i64>> {
+        batch
+            .units
+            .iter()
+            .map(|u| {
+                Ok(crate::db::queries::get_unit_by_name(conn, &u.name)?
+                    .expect("the batch's unit is in the catalog")
+                    .id)
+            })
+            .collect()
+    }
+
+    /// What [`release_after_copies`] released after a copy on `label`, with
+    /// no warning.
+    fn released_after(conn: &Connection, config: &Config, label: &str) -> ReleaseOutcome {
+        let (released, warning) = release_after_copies(conn, config, label);
+        assert_eq!(warning, None);
+        released
+    }
+
+    /// The batch's units judged against their own `min_copies` — the shared
+    /// derivation ([`crate::staging::release::under_copied_units`]) over the
+    /// batch's unit ids, the gate the release asks of each unit.
     fn under_copied_units(
         conn: &Connection,
         config: &Config,
@@ -702,21 +695,12 @@ mod tests {
 
     /// ADR-0012 2026-10-07 item 33: a catalog error releasing staging after
     /// the copies are sealed comes back as a warning naming the step and
-    /// `tapectl stage clean`, not as an error — here the batch names a
-    /// unit the catalog does not have, so the release's first query fails.
+    /// `tapectl stage clean`, not as an error — here the catalog has no
+    /// `writes` table, so the release's first query fails.
     #[test]
     fn a_failed_release_after_the_copies_is_a_warning() {
-        let conn = db::open_memory().unwrap();
-        let batch = Batch {
-            units: vec![PendingUnit {
-                name: "gone".into(),
-                size_bytes: 1,
-            }],
-            total_bytes: 1,
-            padded_bytes: 1,
-        };
-        let (released, warning) =
-            release_after_copies(&conn, &Config::default(), &batch, "L6-0007");
+        let conn = Connection::open_in_memory().unwrap();
+        let (released, warning) = release_after_copies(&conn, &Config::default(), "L6-0007");
         assert!(released.cleaned.is_none() && released.under_copied.is_empty());
         assert!(released.slices.slices_released.is_empty() && released.slices.stranded.is_empty());
         let warning = warning.expect("the failure is reported as a warning");
@@ -727,7 +711,7 @@ mod tests {
             ),
             "{warning}"
         );
-        assert!(warning.contains("\"gone\""), "the cause: {warning}");
+        assert!(warning.contains("no such table"), "the cause: {warning}");
         assert!(
             warning.ends_with("To finish it: tapectl stage clean"),
             "{warning}"
@@ -942,7 +926,7 @@ mod tests {
 
     /// Issue #229, change 6: the recipe the refusal message now names
     /// (swap cartridges, then `tapectl volume write <label2>`) is verified
-    /// END TO END here, not reasoned about. This calls [`release_if_covered`]
+    /// END TO END here, not reasoned about. This calls [`release_after_copies`]
     /// directly — the ONE place `execute_batch`'s own release/scope decision
     /// now lives (issue #284) — rather than hand-copying its body, and then
     /// checks the two facts a second `volume write` actually depends on:
@@ -961,13 +945,12 @@ mod tests {
         let (conn, stage_set_id, staged_file, dir_guard) =
             seed_unit_with_one_completed_copy_and_staged_file("testlib/alpha");
         let config = config_with_staging_dir(dir_guard.path(), 2);
-        let batch = one_unit_batch("testlib/alpha");
 
         let ReleaseOutcome {
             cleaned,
             under_copied,
             ..
-        } = release_if_covered(&conn, &config, &batch).unwrap();
+        } = released_after(&conn, &config, "V-testlib/alpha");
         assert_eq!(under_copied.len(), 1, "{under_copied:?}");
         assert!(
             cleaned.is_none(),
@@ -996,7 +979,7 @@ mod tests {
     /// collection whose units resolve `min_copies = 1` must still
     /// auto-release after its single copy, exactly as before this fix. This
     /// is the behaviour the retention gate above could most easily break.
-    /// Calls [`release_if_covered`] directly (issue #284) — with only one
+    /// Calls [`release_after_copies`] directly (issue #284) — with only one
     /// unit in the whole database here, the #248 scoping cannot change the
     /// outcome, but the test now exercises the actual function
     /// `execute_batch` calls, not a hand-copied stand-in.
@@ -1005,13 +988,12 @@ mod tests {
         let (conn, stage_set_id, staged_file, dir_guard) =
             seed_unit_with_one_completed_copy_and_staged_file("testlib/alpha");
         let config = config_with_staging_dir(dir_guard.path(), 1);
-        let batch = one_unit_batch("testlib/alpha");
 
         let ReleaseOutcome {
             cleaned,
             under_copied,
             ..
-        } = release_if_covered(&conn, &config, &batch).unwrap();
+        } = released_after(&conn, &config, "V-testlib/alpha");
         assert!(under_copied.is_empty(), "{under_copied:?}");
         assert!(
             cleaned.is_some(),
@@ -1106,12 +1088,12 @@ mod tests {
         (stage_set_id, staged_path)
     }
 
-    /// Issue #248 — the negative control: the release gate is computed only
-    /// over THIS batch's units (`under_copied_units(batch)`), but an
-    /// unscoped release call, `staging::clean::clean_staging(conn, config,
-    /// false, CleanScope::Whole)`, has no batch/unit predicate at all — it
+    /// Issue #248 — the negative control: the release is computed only over
+    /// the units the tape just sealed took (`unit_ids_written_to`, finding
+    /// W8), but an unscoped release call, `staging::clean::clean_staging(conn,
+    /// config, false, CleanScope::Whole)`, has no unit predicate at all — it
     /// sweeps every eligible `'staged'` stage_set in the whole database. So
-    /// a batch containing only a fully-covered unit can still discard a
+    /// a copy holding only a fully-covered unit could still discard a
     /// DIFFERENT batch's still-under-copied staged ciphertext, silently
     /// destroying the only cheap route to the copy that unit's own policy
     /// still requires.
@@ -1119,26 +1101,21 @@ mod tests {
     /// Fixture: one `conn`/`config` (both units resolve the SAME
     /// `min_copies = 2` off the config default — there is no per-unit
     /// override here) holding two units:
-    /// - `testlib/alpha`, THE ONLY unit in `batch`: 2/2 completed copies —
-    ///   fully covered.
-    /// - `testlib/beta`, NOT in `batch` and never named to
-    ///   `under_copied_units`: 1/2 completed copies — still under policy.
+    /// - `testlib/alpha`, THE ONLY unit on the tape just sealed
+    ///   (`V-testlib_alpha-1`): 2/2 completed copies — fully covered.
+    /// - `testlib/beta`, NOT on that tape: 1/2 completed copies — still
+    ///   under policy.
     ///
-    /// Issue #284: this now calls [`release_if_covered`] directly — the
-    /// single place `execute_batch`'s release/scope decision lives — rather
-    /// than hand-copying its body (its own tests previously called
-    /// `under_copied_units` then `clean_staging` inline, which meant this
-    /// test exercised a SEPARATE, hand-maintained copy of the scoping logic
-    /// and would have stayed green even if `execute_batch` itself regressed
-    /// to an unscoped release; see `execute_batch_still_delegates_release_
-    /// to_the_scoped_helper` below for the complementary proof that
-    /// `execute_batch` still calls this function at all). Against an
+    /// Issue #284: this calls [`release_after_copies`], the function
+    /// `execute_batch` releases through, rather than hand-copying its body;
+    /// see `execute_batch_still_delegates_release_to_the_scoped_helper`
+    /// below for the proof that `execute_batch` still calls it. Against an
     /// unscoped release, beta's staged file is deleted too — its lone write
     /// is `'completed'` and no other write references its stage_set, so the
     /// non-force guard passes vacuously, identical to the pre-#229 defect
     /// this module already pins, except now the "other planned copy still
-    /// pending" is a DIFFERENT unit's batch rather than a second write on
-    /// the same stage_set.
+    /// pending" is a DIFFERENT unit's rather than a second write on the same
+    /// stage_set.
     #[test]
     fn release_gate_must_not_release_another_batchs_under_copied_unit() {
         let conn = db::open_memory().unwrap();
@@ -1174,30 +1151,26 @@ mod tests {
                 1,
             );
 
-        let batch = one_unit_batch("testlib/alpha");
-
+        // The copy just sealed: alpha's second, on a tape beta is not on.
         let ReleaseOutcome {
             cleaned,
             under_copied,
             ..
-        } = release_if_covered(&conn, &config, &batch).unwrap();
+        } = released_after(&conn, &config, "V-testlib_alpha-1");
         assert!(
             under_copied.is_empty(),
             "alpha alone must look fully covered to its own batch's gate: {under_copied:?}"
         );
-        assert!(
-            cleaned.is_some(),
-            "alpha's batch is fully covered and must release"
-        );
+        assert!(cleaned.is_some(), "alpha is fully covered and must release");
 
         assert!(
             !alpha_staged_file.exists(),
-            "alpha is fully covered and IS this batch -- its staged bytes should be released"
+            "alpha is fully covered and IS on this tape -- its staged bytes should be released"
         );
         assert!(
             beta_staged_file.exists(),
-            "beta is NOT in this batch and is still under its own min_copies (1/2) -- \
-             a release scoped to alpha's batch must not touch beta's staged bytes (issue #248)"
+            "beta is NOT on this tape and is still under its own min_copies (1/2) -- \
+             a release scoped to the tape's units must not touch beta's staged bytes (issue #248)"
         );
     }
 
@@ -1217,7 +1190,7 @@ mod tests {
         let tenant_id = conn.last_insert_rowid();
         let dir_guard = tempfile::tempdir().unwrap();
         let config = config_with_staging_dir(dir_guard.path(), 2);
-        let (_, alpha_file) = seed_unit_with_n_completed_copies_and_staged_file(
+        let (alpha_set, alpha_file) = seed_unit_with_n_completed_copies_and_staged_file(
             &conn,
             tenant_id,
             dir_guard.path(),
@@ -1231,27 +1204,21 @@ mod tests {
             "testlib/beta",
             1,
         );
-        let batch = Batch {
-            units: vec![
-                PendingUnit {
-                    name: "testlib/alpha".into(),
-                    size_bytes: 10,
-                },
-                PendingUnit {
-                    name: "testlib/beta".into(),
-                    size_bytes: 10,
-                },
-            ],
-            total_bytes: 20,
-            padded_bytes: 20,
-        };
+        // The copy just sealed carried both: alpha (now 3/2) beside beta.
+        conn.execute(
+            "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+             VALUES (?1, (SELECT snapshot_id FROM stage_sets WHERE id = ?1),
+                     (SELECT id FROM volumes WHERE label = 'V-testlib_beta-0'), 'completed')",
+            params![alpha_set],
+        )
+        .unwrap();
 
         let ReleaseOutcome {
             cleaned,
             released_units,
             under_copied,
             ..
-        } = release_if_covered(&conn, &config, &batch).unwrap();
+        } = released_after(&conn, &config, "V-testlib_beta-0");
         assert_eq!(cleaned.expect("alpha is covered").sets_cleaned, 1);
         assert_eq!(released_units, ["testlib/alpha"]);
         assert_eq!(under_copied.len(), 1, "{under_copied:?}");
@@ -1288,9 +1255,7 @@ mod tests {
         let alpha = unit(&conn, tenant(&conn), "testlib/alpha");
         let (s, files) = staged_span(&conn, alpha, 1, "staged", dir.path(), 4);
         range_on(&conn, &s, "V-T1", 1..=2);
-        let batch = one_unit_batch("testlib/alpha");
-
-        let (released, warning) = release_after_copies(&conn, &config, &batch, "V-T1");
+        let (released, warning) = release_after_copies(&conn, &config, "V-T1");
         assert_eq!(warning, None);
         assert!(released.under_copied.is_empty());
         assert_eq!(
@@ -1314,9 +1279,9 @@ mod tests {
         );
     }
 
-    /// Issue #284, P2: what the three [`release_if_covered`] tests above
-    /// cannot prove — that [`execute_batch`] still actually calls
-    /// `release_if_covered` for its release step, rather than an unscoped
+    /// Issue #284, P2: what the release tests above cannot prove — that
+    /// [`execute_batch`] still actually calls [`release_after_copies`] for
+    /// its release step, rather than an unscoped
     /// `clean_staging` call inlined back into it (which would leave every
     /// test above green while reintroducing exactly the #248 defect they
     /// exist to catch). Same source-scan shape as
@@ -1338,7 +1303,7 @@ mod tests {
         // content and report a deleted call as present. Checked against
         // both `fn ` and `pub fn ` (unlike the write.rs precedent, the
         // functions immediately after `execute_batch` in this file --
-        // `under_copied_units`, `release_if_covered`, `batch_unit_ids` --
+        // `release_after_copies` and its neighbours --
         // are private, not `pub`).
         assert!(
             !body[f.len()..].contains("\nfn ") && !body[f.len()..].contains("\npub fn "),
@@ -1347,26 +1312,22 @@ mod tests {
         );
         // ADR-0012 2026-10-07 item 33: the release goes through
         // `release_after_copies`, which turns a failure into a warning, and
-        // that calls `release_if_covered`.
+        // that calls post_seal's release over the units the tape took, the
+        // scope `volume write` releases by (issue #440, finding W8).
         assert!(
             body.contains("release_after_copies(")
-                && SRC.contains("    match release_if_covered(conn, config, batch) {")
-                // Issue #440: and that one is the shared rule `volume write`
-                // and `volume resume` use, not a copy of it.
-                && SRC.contains(
-                    "crate::staging::release::release_if_covered(conn, config, &unit_ids)?"
-                ),
-            "execute_batch no longer delegates its release step to release_if_covered \
+                && SRC.contains("crate::staging::post_seal::release_units_written_to("),
+            "execute_batch no longer delegates its release step to post_seal \
              -- the #248 scope decision must live in exactly one place (issue #284)"
         );
         assert!(
-            !body.contains("release_if_covered("),
+            !body.contains("release_units_written_to(") && !body.contains("release_if_covered"),
             "called past the warning path"
         );
         assert!(
             !body.contains("CleanScope::"),
             "execute_batch references CleanScope directly -- an unscoped clean_staging \
-             call has been inlined back into it, bypassing release_if_covered's own \
+             call has been inlined back into it, bypassing release_after_copies's own \
              scoping (issue #248/#284)"
         );
     }
@@ -1915,6 +1876,72 @@ mod tests {
             lines,
             format!("coll|{}|{}\n", w.root.display(), snapshot.display())
         );
+    }
+
+    /// W4 (ADR-0012 item 347, Q19): a run takes ONE snapshot, holds it
+    /// across its rounds (item 289) and releases it after the last, before
+    /// any tape is written. The batch is `alpha`; the round stages `beta`
+    /// from the same snapshot. A round that fails still releases the one
+    /// snapshot, once: here the round's unit is not in the catalog.
+    #[test]
+    fn a_run_takes_one_snapshot_for_all_its_rounds() {
+        /// A drive whose writes do nothing: the staging is what is tested.
+        struct NoTape;
+        impl RunDrive for NoTape {
+            fn init(&self, _: &str) -> Result<crate::volume::write::Initialized> {
+                unreachable!("no --init here")
+            }
+            fn write(&self, _: &str, _: bool, _: crate::volume::write::WriteScope) -> Result<()> {
+                Ok(())
+            }
+        }
+        let lines = |path: &std::path::Path| {
+            std::fs::read_to_string(path)
+                .map(|t| t.lines().count())
+                .unwrap_or(0)
+        };
+        for (following, rounds_ok) in [("beta", true), ("ghost", false)] {
+            let w = HookWorld::new();
+            let taken = w.snaps.path().join("taken.log");
+            let (release, releases) = w.recording_release();
+            let lib = w.lib(
+                &format!("echo taken >> '{}' &&", taken.display()),
+                Some(&release),
+            );
+            let after = [PendingUnit {
+                name: following.into(),
+                size_bytes: 10,
+            }];
+            let ran = execute_batch_rounds(
+                &w.conn,
+                &w.paths,
+                &w.config,
+                &lib,
+                &one_unit_batch("alpha"),
+                "V-ROUNDS",
+                &NoTape,
+                RunConfirm::Quick,
+                None,
+                true,
+                Some(Rounds {
+                    room: BatchRoom {
+                        fill: 1 << 40,
+                        bound: None,
+                    },
+                    following: &after,
+                }),
+            );
+            match ran {
+                Ok(report) => {
+                    assert!(rounds_ok);
+                    assert_eq!(report.rounds_staged, ["beta"]);
+                    assert_eq!(report.units_staged, 2);
+                }
+                Err(e) => assert!(!rounds_ok, "{e}"),
+            }
+            assert_eq!(lines(&taken), 1, "{following:?}: one snapshot per run");
+            assert_eq!(lines(&releases), 1, "{following:?}: released once");
+        }
     }
 
     /// ...and when the stage is refused (here at the staging-space question,

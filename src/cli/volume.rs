@@ -1486,6 +1486,32 @@ fn identify_loaded_tape_read(
 /// facts the catalog records, and the `note`/`contradiction` the human form
 /// prints on stderr. The tape's own account is never withheld: a
 /// contradiction is in the object, and the exit status says it too.
+/// The error `volume identify` ends with when the loaded tape contradicts
+/// the catalog: exit 2, after the tape's own account was printed.
+fn identify_contradiction() -> TapectlError {
+    TapectlError::Other(
+        "the loaded tape and the catalog disagree (above); the tape's own \
+         identity is printed unchanged"
+            .to_string(),
+    )
+}
+
+/// `volume identify --json`'s one document ([`identify_json`]), or, when the
+/// tape contradicts the catalog, the contradiction error carrying that
+/// document, so `main` prints it once with `error` and `exit_code` beside its
+/// keys (ADR-0012 items 212 and 220, finding U2).
+fn identify_json_outcome(
+    conn: &Connection,
+    id: &write::Identified,
+    chip_serial: Option<&str>,
+) -> Result<serde_json::Value> {
+    let doc = identify_json(conn, id, chip_serial)?;
+    match id.contradiction {
+        None => Ok(doc),
+        Some(_) => Err(TapectlError::with_json(doc, identify_contradiction())),
+    }
+}
+
 fn identify_json(
     conn: &Connection,
     id: &write::Identified,
@@ -2999,8 +3025,14 @@ pub fn run(
             let (id, chip_serial) = identify_loaded_tape_read(conn, config, &device)?;
             if json_output {
                 // ADR-0012 item 220: one object, the note and any
-                // contradiction in it; the exit status below is unchanged.
-                crate::render::print_json(&identify_json(conn, &id, chip_serial.as_deref())?);
+                // contradiction in it; the exit status is unchanged. A
+                // contradiction is an error carrying that object, so `main`
+                // prints ONE document (item 212, finding U2).
+                crate::render::print_json(&identify_json_outcome(
+                    conn,
+                    &id,
+                    chip_serial.as_deref(),
+                )?);
             } else {
                 // The tape's own account FIRST, always — see `Identified`. A
                 // contradiction is reported after it and through the exit
@@ -3018,14 +3050,8 @@ pub fn run(
                 }
             }
             if let Some(why) = id.contradiction {
-                if !json_output {
-                    eprintln!("\nwarning: this tape contradicts the catalog.\n{why}");
-                }
-                return Err(TapectlError::Other(
-                    "the loaded tape and the catalog disagree (above); the tape's own \
-                     identity is printed unchanged"
-                        .to_string(),
-                ));
+                eprintln!("\nwarning: this tape contradicts the catalog.\n{why}");
+                return Err(identify_contradiction());
             }
         }
 
@@ -5326,19 +5352,20 @@ struct PlanRow {
     finding: Option<String>,
 }
 
-/// How many copies `volume plan` plans, and why (ADR-0012 item 220, OQ26).
-struct PlanCopies {
-    copies: i64,
+/// How many copies `volume plan` and `collection plan` plan, and why
+/// (ADR-0012 item 220, OQ26; item 347 Q26, finding U9).
+pub(crate) struct PlanCopies {
+    pub(crate) copies: i64,
     /// `--copies` was given, and is the number.
     given: bool,
-    /// The staged unit whose copy floor is the number, the largest among
-    /// them; `None` when `--copies` was given, or nothing is staged.
-    floor_of: Option<String>,
+    /// The planned unit whose copy floor is the number, the largest among
+    /// them; `None` when `--copies` was given, or nothing is planned.
+    pub(crate) floor_of: Option<String>,
 }
 
 impl PlanCopies {
     /// `copies_from` in `--json`.
-    fn from(&self) -> &'static str {
+    pub(crate) fn from(&self) -> &'static str {
         if self.given {
             "--copies"
         } else {
@@ -5349,15 +5376,21 @@ impl PlanCopies {
     /// The plan's heading, inside its parentheses: the number and what it
     /// is.
     fn describe(&self) -> String {
+        self.describe_among("staged")
+    }
+
+    /// [`PlanCopies::describe`], the units planned called `kind` units
+    /// ("staged" for `volume plan`, "planned" for `collection plan`).
+    pub(crate) fn describe_among(&self, kind: &str) -> String {
         let n = crate::render::plural(self.copies, "copy", "copies");
         match (&self.floor_of, self.given) {
             (_, true) => format!("{n}, as --copies asks"),
             (Some(unit), false) => format!(
-                "{n}: the copy floor of {unit}, the largest among the staged units; --copies \
+                "{n}: the copy floor of {unit}, the largest among the {kind} units; --copies \
                  plans another number"
             ),
             (None, false) => format!(
-                "{n}: no staged unit's copy floor could be read (its policy does not resolve); \
+                "{n}: no {kind} unit's copy floor could be read (its policy does not resolve); \
                  --copies plans another number"
             ),
         }
@@ -5377,6 +5410,19 @@ fn plan_copies(
     rows: &[PlanRow],
     given: Option<i64>,
 ) -> Result<PlanCopies> {
+    plan_copies_of(conn, config, rows.iter().map(|r| r.unit.as_str()), given)
+}
+
+/// [`plan_copies`] over the planned units named by `units`, in order:
+/// `--copies` when given, else the largest copy floor among them (ties to
+/// the first), 1 with none to read. `collection plan` asks it of its
+/// batches' units (finding U9).
+pub(crate) fn plan_copies_of<'a>(
+    conn: &Connection,
+    config: &Config,
+    units: impl IntoIterator<Item = &'a str>,
+    given: Option<i64>,
+) -> Result<PlanCopies> {
     if let Some(copies) = given {
         return Ok(PlanCopies {
             copies,
@@ -5386,11 +5432,11 @@ fn plan_copies(
     }
     let mut largest: Option<(i64, &str)> = None;
     let mut seen = std::collections::HashSet::new();
-    for row in rows {
-        if !seen.insert(row.unit.as_str()) {
+    for name in units {
+        if !seen.insert(name) {
             continue;
         }
-        let Some(unit) = crate::db::queries::get_unit_by_name(conn, &row.unit)? else {
+        let Some(unit) = crate::db::queries::get_unit_by_name(conn, name)? else {
             continue;
         };
         let resolved = match crate::policy::resolve(conn, config, &unit) {
@@ -5401,7 +5447,7 @@ fn plan_copies(
         let floor =
             crate::policy::coverage::copy_floor(config, resolved.copy_floor_base(), &unit.status);
         if largest.is_none_or(|(most, _)| floor > most) {
-            largest = Some((floor, row.unit.as_str()));
+            largest = Some((floor, name));
         }
     }
     Ok(match largest {
@@ -5751,22 +5797,21 @@ mod tests {
     #[test]
     fn identify_json_is_one_object_with_the_catalogs_view() {
         let conn = crate::db::open_memory().unwrap();
-        let file0 =
-            crate::volume::layout::generate_id_thunk_v2(&crate::volume::layout::IdThunkV2Params {
-                label: "L6-0001",
-                uuid: "uuid-1",
-                media_type: "LTO-6",
-                tapectl_version: "1.9.0",
-                nominal_capacity: 1,
-                mam_capacity: 0,
-                total_files: 8,
-                mam_manufacturer: "",
-                mam_serial: "EW7VWMVKF6",
-                mam_length: 0,
-                mam_loads: 0,
-                created_at: "2026-11-04T00:00:00Z",
-                cartridge_identity_source: Some("mam"),
-            });
+        let file0 = crate::volume::layout::generate_file0(&crate::volume::layout::File0Params {
+            label: "L6-0001",
+            uuid: "uuid-1",
+            media_type: "LTO-6",
+            tapectl_version: "1.9.0",
+            nominal_capacity: 1,
+            mam_capacity: 0,
+            total_files: 8,
+            mam_manufacturer: "",
+            mam_serial: "EW7VWMVKF6",
+            mam_length: 0,
+            mam_loads: 0,
+            created_at: "2026-11-04T00:00:00Z",
+            cartridge_identity_source: Some("mam"),
+        });
         let id = write::Identified {
             text: file0.clone(),
             contradiction: None,
@@ -5822,6 +5867,44 @@ mod tests {
                 "uuid"
             ]
         );
+    }
+
+    /// U2 (ADR-0012 items 212 and 347): `volume identify --json` on a tape
+    /// that contradicts the catalog is ONE document. The contradiction error
+    /// carries the identify object, so `main` merges `error` and `exit_code`
+    /// into it rather than printing a second document; the exit code is the
+    /// contradiction's own. Positive control: no contradiction, no error.
+    #[test]
+    fn identify_json_with_a_contradiction_is_one_document() {
+        let conn = crate::db::open_memory().unwrap();
+        let id = write::Identified {
+            text: "[volume]\nlabel = \"L6-0001\"\n".into(),
+            contradiction: Some("File 0 names another volume".into()),
+            catalog_note: None,
+        };
+        let err = anyhow::Error::from(identify_json_outcome(&conn, &id, None).unwrap_err());
+        let payload = crate::error::json_payload(&err)
+            .expect("the contradiction carries the identify document: one document on stdout");
+        assert_eq!(payload["contradiction"], "File 0 names another volume");
+        assert_eq!(payload["file0"], id.text.as_str());
+        let doc = crate::error::json_error_document(
+            &format!("{err:#}"),
+            crate::error::EXIT_ERROR,
+            Some(payload),
+        );
+        assert_eq!(doc["contradiction"], "File 0 names another volume");
+        assert_eq!(doc["exit_code"], crate::error::EXIT_ERROR);
+        assert!(doc["error"]
+            .as_str()
+            .unwrap()
+            .contains("the loaded tape and the catalog disagree"));
+
+        let quiet = write::Identified {
+            contradiction: None,
+            ..id
+        };
+        let doc = identify_json_outcome(&conn, &quiet, None).unwrap();
+        assert!(doc["contradiction"].is_null(), "{doc}");
     }
 
     /// #420 (`volume-format-v3.md` §6 step 3): when the seal and the catalog

@@ -1216,7 +1216,7 @@ fn leaks(position: usize, file: &[u8], needle: &str, host_names: &[String]) -> b
         return found;
     }
     let control = if position == 1 {
-        tapectl::volume::layout::generate_system_guide_v2_for_media("CONTROL", 9, "LTO-6")
+        tapectl::volume::layout::generate_recovery_guide_for_media("CONTROL", 9, "LTO-6")
     } else {
         tapectl::volume::heir::RESTORE_SH.to_string()
     };

@@ -1217,7 +1217,16 @@ fn erase_in_contact(
         (MediumKind::Blank | MediumKind::Empty, Some(recorded)) => Some(recorded),
         _ => opts.confirm_label,
     };
-    crate::cli::consent::confirm_typed(&report.consent_action(), &[], &word, given)?;
+    // U7: the refusal names the word as what it is, and who supplied it.
+    let kinds = crate::cli::consent::TypedWord {
+        expected: if report.label().is_some() {
+            crate::cli::consent::ExpectedWord::Label
+        } else {
+            crate::cli::consent::ExpectedWord::ChipSerial
+        },
+        recorded_by_rewrite: opts.cartridge_serial.is_some(),
+    };
+    crate::cli::consent::confirm_typed(&report.consent_action(), &[], &word, given, kinds)?;
 
     // ── 4. erase ──
     let mut store = TapeStore::open(device, opts.block_size, 0)?;
@@ -1591,7 +1600,7 @@ mod tests {
     /// RESTORE.sh, front index, one slice, the seal marker — from the write
     /// path's own generators.
     fn sealed_tape(label: &str) -> FakeTape {
-        let id_thunk = layout::generate_id_thunk_v2(&layout::IdThunkV2Params {
+        let id_thunk = layout::generate_file0(&layout::File0Params {
             label,
             uuid: UUID,
             media_type: "LTO-6",
@@ -3236,6 +3245,65 @@ mod tests {
             "a way on that does not read this tape: {floor}"
         );
         assert_eq!(status_of(&conn, "volumes", v), "sealed");
+    }
+
+    /// U7 (ADR-0012 item 347, Q14): the mismatch refusal names the word it
+    /// compared as what it is. A foreign tape's word is its chip serial, not
+    /// "the label read from the tape"; and a word `volume rewrite` supplied
+    /// (the chip serial it recorded, issue #537) is not called a
+    /// `--confirm-label` the operator never typed. Positive control: the
+    /// operator's wrong label against a tape's label keeps its wording.
+    #[test]
+    fn the_mismatch_refusal_names_the_word_it_compared() {
+        let conn = crate::db::open_memory().unwrap();
+        let foreign = FakeTape::with_files(vec![pad(b"tar archive, not ours".to_vec())], BS);
+        let err = run(
+            &conn,
+            &foreign,
+            opts(EraseMode::Short, Some("L6-0001"), false),
+            &[Some(SERIAL)],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("does not match"), "{err}");
+        assert!(!err.contains("the label read from the tape"), "{err}");
+        assert!(err.contains("chip serial"), "{err}");
+
+        for (what, fake) in nothing_on_it() {
+            let conn = crate::db::open_memory().unwrap();
+            let c = add_cartridge(&conn, "L6-0001", SERIAL, "pending_erase");
+            let v = add_volume(&conn, "L6-0001", UUID, "retired");
+            mount(&conn, c, v);
+            let mut o = opts(EraseMode::Short, Some("L6-0001"), false);
+            o.cartridge_serial = Some("RECORDED-SERIAL");
+            let err = run(&conn, &fake, o, &[Some(SERIAL)])
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("--confirm-label"), "{what}: {err}");
+            assert!(err.contains("volume rewrite"), "{what}: {err}");
+            assert!(
+                err.contains("RECORDED-SERIAL") && err.contains(SERIAL),
+                "{what}: {err}"
+            );
+            assert!(writes(&fake).is_empty(), "{what}");
+        }
+
+        let conn = crate::db::open_memory().unwrap();
+        let err = run(
+            &conn,
+            &sealed_tape("L6-0001"),
+            opts(EraseMode::Short, Some("L6-0002"), false),
+            &[Some(SERIAL)],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(
+                "--confirm-label \"L6-0002\" does not match \"L6-0001\", the label read from \
+                 the tape in the drive"
+            ),
+            "{err}"
+        );
     }
 
     /// #536 and #537: a volume the catalog has GIVEN UP (retired) on a

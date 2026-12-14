@@ -183,8 +183,11 @@ fn a_folder_under_a_collection_root_that_is_not_a_unit_exits_1() {
     assert!(stdout.contains("new-folder"), "{stdout}");
     let out = tapectl(home.path(), &["audit", "--action-plan"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
+    // U1 (ADR-0012 item 347, Q14): `collection sync` takes no NAME, so the
+    // action is the bare command, which parses as printed.
+    assert!(stdout.contains("tapectl collection sync"), "{stdout}");
     assert!(
-        stdout.contains("tapectl collection sync keepsake"),
+        !stdout.contains("tapectl collection sync keepsake"),
         "{stdout}"
     );
 }

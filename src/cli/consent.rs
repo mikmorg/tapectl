@@ -135,12 +135,14 @@ pub fn confirm_typed(
     facts: &[String],
     expected: &str,
     supplied: Option<&str>,
+    word: TypedWord,
 ) -> Result<()> {
     confirm_typed_with(
         action,
         facts,
         expected,
         supplied,
+        word,
         stdin_is_terminal(),
         || {
             let mut input = String::new();
@@ -150,6 +152,47 @@ pub fn confirm_typed(
     )
 }
 
+/// What a typed consent's words are, so its mismatch refusal names them as
+/// what they are (finding U7, ADR-0012 item 347): the `expected` word, and
+/// who supplied the word compared with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypedWord {
+    /// The word read from the tape: its label, or its chip serial.
+    pub expected: ExpectedWord,
+    /// `true` when the caller supplied the word (`volume rewrite`, which
+    /// recorded it, issue #537), not the operator's `--confirm-label`.
+    pub recorded_by_rewrite: bool,
+}
+
+impl TypedWord {
+    /// The operator's `--confirm-label` against the label read from the tape.
+    pub const LABEL: TypedWord = TypedWord {
+        expected: ExpectedWord::Label,
+        recorded_by_rewrite: false,
+    };
+}
+
+/// What the `expected` word of a typed consent is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedWord {
+    /// The label read from the tape (File 0's, or its seal's).
+    Label,
+    /// The cartridge's chip serial: its tape carries no label tapectl wrote.
+    ChipSerial,
+}
+
+impl ExpectedWord {
+    fn describe(self) -> &'static str {
+        match self {
+            ExpectedWord::Label => "the label read from the tape in the drive",
+            ExpectedWord::ChipSerial => {
+                "the chip serial of the cartridge in the drive (its tape carries no label to \
+                 confirm)"
+            }
+        }
+    }
+}
+
 /// [`confirm_typed`] with the TTY check and the stdin read injected, as
 /// [`confirm_with`] is for [`confirm`].
 pub(crate) fn confirm_typed_with(
@@ -157,6 +200,7 @@ pub(crate) fn confirm_typed_with(
     facts: &[String],
     expected: &str,
     supplied: Option<&str>,
+    kinds: TypedWord,
     is_tty: bool,
     read_answer: impl FnOnce() -> Result<String>,
 ) -> Result<()> {
@@ -164,11 +208,24 @@ pub(crate) fn confirm_typed_with(
         if word == expected {
             return Ok(());
         }
-        return Err(TapectlError::Other(format!(
-            "{action} refused: --confirm-label \"{word}\" does not match \"{expected}\", \
-             the label read from the tape in the drive. Nothing was written. Check which \
-             cartridge is loaded, then confirm with the label it carries."
-        )));
+        let what = kinds.expected.describe();
+        return Err(TapectlError::Other(if kinds.recorded_by_rewrite {
+            format!(
+                "{action} refused: \"{word}\", which `volume rewrite` recorded of the cartridge \
+                 it is rewriting, does not match \"{expected}\", {what}. Nothing was written. \
+                 Check which cartridge is loaded: it must be the one this rewrite is rewriting."
+            )
+        } else {
+            let carries = match kinds.expected {
+                ExpectedWord::Label => "the label it carries",
+                ExpectedWord::ChipSerial => "its chip serial",
+            };
+            format!(
+                "{action} refused: --confirm-label \"{word}\" does not match \"{expected}\", \
+                 {what}. Nothing was written. Check which cartridge is loaded, then confirm \
+                 with {carries}."
+            )
+        }));
     }
     if !is_tty {
         let why = if facts.is_empty() {
@@ -391,21 +448,39 @@ mod tests {
 
     #[test]
     fn typed_a_matching_flag_proceeds_without_reading_stdin() {
-        confirm_typed_with("erase", &[], "L6-0001", Some("L6-0001"), false, || {
-            panic!("--confirm-label must never read stdin")
-        })
+        confirm_typed_with(
+            "erase",
+            &[],
+            "L6-0001",
+            Some("L6-0001"),
+            TypedWord::LABEL,
+            false,
+            || panic!("--confirm-label must never read stdin"),
+        )
         .expect("the label the tape carries, given by flag, is consent");
-        confirm_typed_with("erase", &[], "L6-0001", Some("L6-0001"), true, || {
-            panic!("--confirm-label must never read stdin, even on a terminal")
-        })
+        confirm_typed_with(
+            "erase",
+            &[],
+            "L6-0001",
+            Some("L6-0001"),
+            TypedWord::LABEL,
+            true,
+            || panic!("--confirm-label must never read stdin, even on a terminal"),
+        )
         .expect("on a terminal too");
     }
 
     #[test]
     fn typed_a_mismatched_flag_refuses_naming_both_words() {
-        let err = confirm_typed_with("erase", &[], "L6-0001", Some("L6-0002"), true, || {
-            panic!("must never read stdin")
-        })
+        let err = confirm_typed_with(
+            "erase",
+            &[],
+            "L6-0001",
+            Some("L6-0002"),
+            TypedWord::LABEL,
+            true,
+            || panic!("must never read stdin"),
+        )
         .expect_err("a different label is no consent");
         let msg = err.to_string();
         assert!(msg.contains("L6-0002") && msg.contains("L6-0001"), "{msg}");
@@ -414,9 +489,15 @@ mod tests {
     #[test]
     fn typed_non_tty_without_the_flag_refuses_and_never_reads_stdin() {
         let facts = vec!["File 0: volume L6-0001".to_string()];
-        let err = confirm_typed_with("erase", &facts, "L6-0001", None, false, || {
-            panic!("must never read stdin when non-TTY")
-        })
+        let err = confirm_typed_with(
+            "erase",
+            &facts,
+            "L6-0001",
+            None,
+            TypedWord::LABEL,
+            false,
+            || panic!("must never read stdin when non-TTY"),
+        )
         .expect_err("non-TTY without --confirm-label must refuse");
         let msg = err.to_string();
         assert!(msg.contains("--confirm-label L6-0001"), "{msg}");
@@ -506,17 +587,27 @@ mod tests {
 
     #[test]
     fn typed_tty_takes_only_the_exact_word() {
-        assert!(
-            confirm_typed_with("erase", &[], "L6-0001", None, true, || Ok(
-                " L6-0001\n".to_string()
-            ))
-            .is_ok()
-        );
+        assert!(confirm_typed_with(
+            "erase",
+            &[],
+            "L6-0001",
+            None,
+            TypedWord::LABEL,
+            true,
+            || Ok(" L6-0001\n".to_string())
+        )
+        .is_ok());
         for answer in ["y\n", "yes\n", "\n", "l6-0001\n", "L6-000\n"] {
             assert!(
-                confirm_typed_with("erase", &[], "L6-0001", None, true, || Ok(
-                    answer.to_string()
-                ))
+                confirm_typed_with(
+                    "erase",
+                    &[],
+                    "L6-0001",
+                    None,
+                    TypedWord::LABEL,
+                    true,
+                    || Ok(answer.to_string())
+                )
                 .is_err(),
                 "{answer:?} is not the label"
             );

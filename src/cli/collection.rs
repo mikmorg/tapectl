@@ -157,8 +157,13 @@ pub enum CollectionCommands {
     /// whatever another's problems.
     Plan {
         /// How many copies to count cartridges for (the batches stay the same)
-        #[arg(long, default_value = "2")]
-        copies: i64,
+        ///
+        /// Default: the largest copy floor among the units each collection's
+        /// plan holds (each unit's `min_copies`, or the sum of its
+        /// `copies_at` targets when that is larger), which the plan names,
+        /// as `volume plan` does
+        #[arg(long)]
+        copies: Option<i64>,
         /// Plan for tapes of this generation (LTO-5, LTO-6) instead of the drive's
         ///
         /// E.g. sizing batches for LTO-5 stock that an LTO-6 drive will
@@ -618,8 +623,9 @@ fn no_collections(json_output: bool) {
 /// per-unit fault the command already worked around — every OTHER unit
 /// still ran — so it is a warning, not a hard error. `EXIT_ERROR` stays
 /// reserved for a genuine collection-wide failure (a bad root, a DB error)
-/// that still propagates as `Err` and is handled by `main.rs`'s
-/// `exit_with_error`, exactly as `db fsck`'s "the integrity check itself
+/// that still propagates as `Err` and is handled by `main.rs`'s one error
+/// path (`render_error`, then `error::exit_reporting_with`), exactly as `db
+/// fsck`'s "the integrity check itself
 /// failing is a violation, full stop" reasons about its own 1-vs-2 split.
 fn refused_exit_code(any_refused: bool) -> i32 {
     if any_refused {
@@ -1382,7 +1388,7 @@ fn stranded_warning(label: &str, stranded: &[&std::path::Path]) -> Option<String
 fn cmd_plan(
     conn: &Connection,
     config: &Config,
-    copies: i64,
+    copies: Option<i64>,
     generation: Option<&str>,
     device: Option<&str>,
     policy_aware: bool,
@@ -1429,7 +1435,15 @@ fn cmd_plan(
         // ADR-0012 item 207: the staged units, which no batch holds, and the
         // write they wait for.
         let staged = staged_under(conn, &collection::canonical_root(lib)?, &owing)?;
-        rows.push((lib.name.clone(), packed, largest, tape, staged));
+        // Finding U9 (ADR-0012 item 347, Q26): the copies `volume plan`
+        // would plan for these units, `--copies` over it.
+        let planned = crate::cli::volume::plan_copies_of(
+            conn,
+            config,
+            packed.batches.iter().flat_map(|b| b.unit_names()),
+            copies,
+        )?;
+        rows.push((lib.name.clone(), packed, largest, tape, staged, planned));
     }
     // `--policy-aware` (issue #144): what each prioritised unit falls short
     // of, printed beside it so the order explains itself.
@@ -1437,7 +1451,7 @@ fn cmd_plan(
         shortfalls(
             conn,
             config,
-            rows.iter().flat_map(|(_, p, _, _, _)| p.batches.iter()),
+            rows.iter().flat_map(|(_, p, _, _, _, _)| p.batches.iter()),
         )?
     } else {
         std::collections::HashMap::new()
@@ -1446,7 +1460,8 @@ fn cmd_plan(
     if json_output {
         let mut json: Vec<serde_json::Value> = rows
             .iter()
-            .map(|(name, packed, largest, tape, staged)| {
+            .map(|(name, packed, largest, tape, staged, planned)| {
+                let copies = planned.copies;
                 let batches = &packed.batches;
                 let refused = &packed.refused;
                 let batch_json: Vec<serde_json::Value> = batches
@@ -1477,6 +1492,11 @@ fn cmd_plan(
                 serde_json::json!({
                     "collection": name,
                     "copies": copies,
+                    // Finding U9, additive as in `volume plan`: where
+                    // `copies` came from, "--copies" or "copy floor", and
+                    // the unit whose floor it is (null unless "copy floor").
+                    "copies_from": planned.from(),
+                    "copy_floor_unit": planned.floor_of,
                     "policy_aware": policy_aware,
                     "batches": batch_json,
                     "cartridges_needed": batches.len() as i64 * copies,
@@ -1498,7 +1518,10 @@ fn cmd_plan(
         json.extend(broken.iter().map(|(name, errors)| {
             serde_json::json!({
                 "collection": name,
+                // Nothing planned, so no floor to read: `--copies` or null.
                 "copies": copies,
+                "copies_from": copies.map(|_| "--copies"),
+                "copy_floor_unit": null,
                 "policy_aware": policy_aware,
                 "batches": null,
                 "cartridges_needed": null,
@@ -1513,14 +1536,15 @@ fn cmd_plan(
         }));
         crate::render::print_json(&serde_json::Value::Array(json));
     } else {
-        for (name, packed, largest, tape, staged) in &rows {
+        for (name, packed, largest, tape, staged, planned) in &rows {
+            let copies = planned.copies;
             let (batches, refused) = (&packed.batches, &packed.refused);
             if batches.is_empty() {
                 println!("collection \"{name}\": nothing pending");
             } else {
                 println!(
                     "collection \"{name}\" plan ({}):",
-                    crate::render::plural(copies, "copy", "copies")
+                    planned.describe_among("planned")
                 );
                 // ADR-0012 item 113: printed only when the drive declares
                 // post_warning_bytes; every other line is as before.
@@ -1606,6 +1630,25 @@ pub(crate) struct RunRequest<'a> {
     pub confirm: collection::batch::RunConfirm,
     /// `--policy-aware`.
     pub policy_aware: bool,
+}
+
+/// `--init`'s refusal, under `collection run`: a contact refusal `--force`
+/// overrides ends "re-run with --force", but `collection run` has no
+/// `--force` (finding U4, ADR-0012 item 347). That tail becomes the way on
+/// that parses: `volume init LABEL --force` on its own, then the run again
+/// without `--init`. Every other error passes unchanged.
+fn init_refusal_under_run(err: TapectlError, collection: &str, label: &str) -> TapectlError {
+    match err {
+        TapectlError::Other(msg) if msg.ends_with(crate::volume::write::RERUN_WITH_FORCE) => {
+            let head = &msg[..msg.len() - crate::volume::write::RERUN_WITH_FORCE.len()];
+            TapectlError::Other(format!(
+                "{head}initialize it on its own, `tapectl volume init {label} --force`, and then \
+                 run `tapectl collection run {collection} --label {label}` with this run's other \
+                 flags and without --init: `collection run` has no --force."
+            ))
+        }
+        other => other,
+    }
 }
 
 /// `collection run`: the collection, then `--move-to`'s destination, checked
@@ -1727,7 +1770,9 @@ fn cmd_run(
         );
         return Ok(refused_exit_code(!packed.refused.is_empty()));
     }
-    let init = drive.init(req.label)?;
+    let init = drive
+        .init(req.label)
+        .map_err(|e| init_refusal_under_run(e, &lib.name, req.label))?;
     // stderr, so `--json` keeps stdout to the one document, as `volume
     // write --init` says it.
     eprintln!(
@@ -3230,6 +3275,95 @@ mod run_tests {
         );
         assert!(err.contains("without --init"), "{err}");
         untouched(&drive);
+    }
+
+    /// W8 (ADR-0012 item 347, Q25): the run writes every staged set
+    /// (`StagedScope::Every`), so its release judges every unit the tape
+    /// took, as `volume write` does through `post_seal`: a unit staged by
+    /// hand outside the collection rides onto the tape, meets its one-copy
+    /// floor there, and its staging is released with the batch's.
+    #[test]
+    fn a_run_releases_every_unit_the_tape_took_not_only_its_batch() {
+        let h = home(1);
+        let extra = h._tmp.path().join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::write(extra.join("f.txt"), "extra content").unwrap();
+        crate::unit::init_unit(
+            &h.conn,
+            &h.paths,
+            extra.to_str().unwrap(),
+            "media",
+            Some("extra"),
+            &[],
+            None,
+        )
+        .unwrap();
+        let snap = crate::staging::snapshot_create_detailed(&h.conn, "extra", &h.config).unwrap();
+        crate::staging::stage_create(&h.conn, &h.paths, &h.config, snap.snapshot_id, true).unwrap();
+
+        let drive = MemDrive::new(&h);
+        let code = run(&h, &drive, &request("RUN1", true, None), false).unwrap();
+        assert_eq!(code, 0);
+        let on_tape = |unit: &str| -> i64 {
+            one(
+                &h.conn,
+                &format!(
+                    "SELECT COUNT(*) FROM writes w JOIN volumes v ON v.id = w.volume_id
+                       JOIN stage_sets ss ON ss.id = w.stage_set_id
+                       JOIN snapshots sn ON sn.id = ss.snapshot_id
+                       JOIN units u ON u.id = sn.unit_id
+                      WHERE v.label = 'RUN1' AND w.status = 'completed' AND u.name = '{unit}'"
+                ),
+            )
+        };
+        assert_eq!(
+            on_tape("extra"),
+            1,
+            "the hand-staged set rode onto the tape"
+        );
+        assert_eq!(
+            count(
+                &h.conn,
+                "SELECT COUNT(*) FROM stage_sets WHERE status = 'staged'"
+            ),
+            0,
+            "every unit the tape took met its one-copy floor and was released, \
+             the hand-staged one included"
+        );
+    }
+
+    /// U4 (ADR-0012 item 347, Q14): `--init` on a cartridge whose File 0 is
+    /// EMPTY is refused as `volume init` refuses it, but `collection run`
+    /// has no `--force`, so the refusal names the way on that parses:
+    /// `volume init LABEL --force`, then the run without `--init`.
+    #[test]
+    fn an_init_refused_for_want_of_force_names_volume_init_force() {
+        use clap::Parser;
+        let h = home(2);
+        let drive = MemDrive::new(&h);
+        {
+            let mut medium = drive.medium.borrow_mut();
+            medium.files = vec![Vec::new()];
+            medium.syncs = vec![false];
+        }
+        let err = run(&h, &drive, &request("RUN1", true, None), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("File 0 is EMPTY"), "{err}");
+        assert!(!err.contains("re-run with --force"), "{err}");
+        for line in [
+            "tapectl volume init RUN1 --force",
+            "tapectl collection run keep --label RUN1",
+        ] {
+            assert!(err.contains(&format!("`{line}`")), "{line}: {err}");
+            crate::cli::Cli::try_parse_from(line.split(' '))
+                .unwrap_or_else(|e| panic!("{line:?} does not parse: {e}"));
+        }
+        assert_eq!(
+            count(&h.conn, "SELECT COUNT(*) FROM stage_sets"),
+            0,
+            "nothing staged"
+        );
     }
 
     /// A run whose write stops after its init leaves the volume initialized

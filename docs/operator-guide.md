@@ -391,8 +391,9 @@ From the top:
   do`.
 
 `--json` gives the same as one document, with the next commands under `next`.
-`status` exits 0 when it read the catalog and 2 when it could not (not
-initialized, damaged or busy), said on stderr after the home and the sessions.
+`status` exits 0 when it read the catalog, 2 when it could not (not
+initialized or damaged) and 75 when the catalog was busy (run it again), each
+failure said on stderr after the home and the sessions.
 An account in the home's `[ops] group` reads the session logs but not the
 catalog: it is shown the home and the sessions, and told `the overview needs
 the service user: tapectl-op status`
@@ -2247,7 +2248,8 @@ loop. `status` counts such a unit as pending (`unstaged`), and so does
 `collection_unsynced` names the folders under a `[[collections]]` root that
 are not units, so a new folder cannot sit unnoticed between runs of
 `collection sync`: one warning per collection (exit 1), the fix
-`tapectl collection sync NAME`, and `status` shows the count as `not units`.
+`tapectl collection sync` (it syncs every collection), and `status` shows
+the count as `not units`.
 
 ### Reports
 

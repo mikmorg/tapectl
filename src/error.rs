@@ -346,8 +346,9 @@ pub enum TapectlError {
     // Database
     /// The SQLite text once, after "database error:". Not `#[from]`: that
     /// would also make the error this variant's `source()`, and `{:#}`
-    /// (`exit_with_error`) printed the text twice — the shape `Io` had until
-    /// #354 (issue #363). The `From` impl below keeps `?` working.
+    /// ([`render`], `main`'s one error path) printed the text twice — the
+    /// shape `Io` had until #354 (issue #363). The `From` impl below keeps
+    /// `?` working.
     #[error("database error: {0}")]
     Database(rusqlite::Error),
 
@@ -703,7 +704,7 @@ pub enum TapectlError {
 
     /// `transparent`, not `"{0}"`: with `#[from]`, a `"{0}"` Display made the
     /// io error BOTH this variant's text and its `source()`, so the
-    /// operator's `{:#}` rendering (`exit_with_error`) printed it twice —
+    /// operator's `{:#}` rendering ([`render`]) printed it twice —
     /// `Permission denied (os error 13): Permission denied (os error 13)`
     /// (issue #354). `transparent` forwards Display and `source()` to the io
     /// error itself: its text once, then only a cause it genuinely carries.
@@ -1165,24 +1166,6 @@ impl PolicyLayer {
 /// Convenience type alias for collection results.
 pub type Result<T> = std::result::Result<T, TapectlError>;
 
-/// Exit the process with the appropriate code for the given error.
-pub fn exit_with_error(err: &anyhow::Error) -> ! {
-    exit_with_error_code(err, EXIT_ERROR)
-}
-
-/// [`exit_with_error`] with the code chosen by the caller — `volume verify`
-/// exits [`EXIT_VERIFY_INCONCLUSIVE`] on every error, because under its exit
-/// contract 2 means "the medium is proven bad" (issue #356). The message is
-/// printed exactly as [`exit_with_error`] prints it.
-pub fn exit_with_error_code(err: &anyhow::Error, code: i32) -> ! {
-    exit_with_rendered(&format!("{err:#}"), code)
-}
-
-/// [`exit_with_error_code`] for an error already rendered ([`render`]).
-pub fn exit_with_rendered(text: &str, code: i32) -> ! {
-    exit_reporting(text, code, false)
-}
-
 /// Report an error already rendered and exit `code` (ADR-0012 item 212): an
 /// `error: ` line on stderr and, under `--json` (`json` true), also one JSON
 /// document on stdout, `{"error": text, "exit_code": code}`, so a script
@@ -1345,7 +1328,7 @@ mod tests {
         );
     }
 
-    /// Render an error exactly as [`exit_with_error`] prints it: `{:#}` on
+    /// Render an error as [`render`] prints it for the operator: `{:#}` on
     /// the anyhow error, which walks the `source()` chain. `to_string()`
     /// alone is the outer Display only and never shows a doubled chain.
     fn as_operator_sees_it(err: TapectlError) -> String {

@@ -96,8 +96,8 @@ what it is about to do, then what it did. In order: where the catalog lives
 on; the drive, found under `/dev/tape/by-id/` (only its identity is read; the tape is
 never opened); your keys and the **escrow identity**, whose secret is shown once for
 you to copy onto paper; two places to keep cartridges;
-your first collection, a folder whose subfolders become the units; weekly
-catalog-backup and audit timers; a check of the config.
+your first collection, a folder whose subfolders become the units; a daily
+catalog-backup timer and a weekly audit timer; a check of the config.
 
 A run of setup on a machine where mhvtl's virtual library stands in for a real drive,
 trimmed (`~` is the account's home; `…` marks lines cut; the answers typed are shown
@@ -177,7 +177,7 @@ collection "photos" (dry run): would create 2; 0 refused · 0 moved, 0 reactivat
 collection "photos": 2 created; 0 refused · 0 moved, 0 reactivated, 0 missing · 2 pending (2 never archived)
 
 7. Backups and audit: user timers
-  a weekly copy of the catalog to another disk, and a weekly `tapectl audit`, as systemd user timers that run as alice
+  a daily copy of the catalog to another disk, and a weekly `tapectl audit`, as systemd user timers that run as alice
   Directory for the catalog backups, best on another disk [~/tapectl-backups]: /mnt/usb/tapectl-backups
   …
   wrote ~/.config/systemd/user/tapectl-backup.service

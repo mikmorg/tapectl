@@ -4099,7 +4099,7 @@ mod tests {
         /// Nothing beyond File 0 is needed: the contact refusal must fire
         /// before anything else is read.
         fn tape_labelled(label: &str) -> MemStore {
-            let thunk = layout::generate_id_thunk_v2(&layout::IdThunkV2Params {
+            let thunk = layout::generate_file0(&layout::File0Params {
                 label,
                 uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
                 media_type: "LTO-6",

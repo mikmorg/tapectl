@@ -7909,7 +7909,7 @@ mod tests {
         // only the seal marker can distinguish "crashed mid-write" from
         // "already finished", and this test would pass vacuously if the
         // identity check fired instead.
-        let thunk = layout::generate_id_thunk_v2(&layout::IdThunkV2Params {
+        let thunk = layout::generate_file0(&layout::File0Params {
             label: &label,
             uuid: &uuid,
             media_type: "LTO-6",
@@ -8019,7 +8019,7 @@ mod tests {
         // self-reported position — which happens to equal this session's
         // seal position too, so a position-only check would wrongly let
         // this through. Only the identity check (condition 1) catches it.
-        let thunk = layout::generate_id_thunk_v2(&layout::IdThunkV2Params {
+        let thunk = layout::generate_file0(&layout::File0Params {
             label: "WRONGVOL",
             uuid: "00000000-0000-0000-0000-000000000000",
             media_type: "LTO-6",
@@ -8140,7 +8140,7 @@ mod tests {
             store.syncs.resize(seal_pos as usize + 1, false);
         }
         store.files[seal_pos as usize] = seal_padded;
-        let thunk = layout::generate_id_thunk_v2(&layout::IdThunkV2Params {
+        let thunk = layout::generate_file0(&layout::File0Params {
             label: &label,
             uuid: &uuid,
             media_type: "LTO-6",
@@ -8436,7 +8436,7 @@ mod tests {
 
         // File 0 claims (correctly, for ITSELF) that its own seal marker is
         // at `foreign_seal_pos`, one past where OUR Layout puts it.
-        let thunk = layout::generate_id_thunk_v2(&layout::IdThunkV2Params {
+        let thunk = layout::generate_file0(&layout::File0Params {
             label: &label,
             uuid: &uuid,
             media_type: "LTO-6",
@@ -8541,7 +8541,7 @@ mod tests {
         // then mangle ONLY that one value into something that fails to
         // parse as the required integer, breaking `[layout]` alone. `[volume]`
         // is untouched, so the identity check still legitimately passes.
-        let thunk = layout::generate_id_thunk_v2(&layout::IdThunkV2Params {
+        let thunk = layout::generate_file0(&layout::File0Params {
             label: &label,
             uuid: &uuid,
             media_type: "LTO-6",
@@ -8711,7 +8711,7 @@ mod tests {
         // Overwrite whatever landed at position 0 with a DIFFERENT volume's
         // id thunk — as if this tape actually belongs to a different,
         // unrelated session (e.g. the wrong cartridge got loaded).
-        let wrong_params = layout::IdThunkV2Params {
+        let wrong_params = layout::File0Params {
             label: "WRONGVOL",
             uuid: "00000000-0000-0000-0000-000000000000",
             media_type: "LTO-6",
@@ -8726,7 +8726,7 @@ mod tests {
             created_at: "2026-07-22T20:09:00Z",
             cartridge_identity_source: None,
         };
-        let wrong_bytes = layout::generate_id_thunk_v2(&wrong_params).into_bytes();
+        let wrong_bytes = layout::generate_file0(&wrong_params).into_bytes();
         let mut padded = wrong_bytes;
         padded.resize(BS as usize, 0);
         if store.files.is_empty() {
@@ -10018,7 +10018,7 @@ mod tests {
     const CONTACT_UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
 
     fn contact_id_thunk_bytes(label: &str, uuid: &str, total_files: i32) -> Vec<u8> {
-        let thunk = layout::generate_id_thunk_v2(&layout::IdThunkV2Params {
+        let thunk = layout::generate_file0(&layout::File0Params {
             label,
             uuid,
             media_type: "LTO-6",
@@ -14199,8 +14199,8 @@ mod tests {
         fn the_contact_check_sees_a_span_tape_sealed_short_or_full() {
             let (k, m) = (6, 12);
             let file0 = |total_files: i32| -> Vec<u8> {
-                let thunk = layout::generate_id_thunk_v2_requiring(
-                    &layout::IdThunkV2Params {
+                let thunk = layout::generate_file0_requiring(
+                    &layout::File0Params {
                         label: CONTACT_LABEL,
                         uuid: CONTACT_UUID,
                         media_type: "LTO-6",

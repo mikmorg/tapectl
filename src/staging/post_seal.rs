@@ -176,8 +176,9 @@ pub(crate) fn follow(
 /// The release judges the tape where it now sits: under
 /// `--keep-staging-for-locations` a tape counts at a place only once it is
 /// there (ADR-0012 item 150), and a move that failed left it where it was.
-/// [`follow`] is one release at this seam; `collection run`'s release of
-/// its batch's units (#248) is the other.
+/// [`follow`] is one release at this seam; `collection run`'s, over the
+/// same units ([`release_units_written_to`]) with its own report, is the
+/// other.
 pub(crate) fn follow_with<R>(
     conn: &Connection,
     label: &str,
@@ -194,8 +195,8 @@ pub(crate) fn follow_with<R>(
 /// `--keep-staging-for-locations` waits for count a tape where it now sits.
 /// Per unit (ADR-0012 item 217). The rule is the one
 /// `collection run` applies, through the same function
-/// ([`crate::staging::release::release_if_covered`]), over the units the
-/// volume now holds a completed write of. Never fails the write: an error
+/// ([`release_units_written_to`]), over the units the volume now holds a
+/// completed write or a range of. Never fails the write: an error
 /// becomes [`StagingRelease::Failed`], the warning naming the step and
 /// `tapectl stage clean`, which finishes it.
 fn release_staging_after_write(
@@ -211,14 +212,7 @@ fn release_staging_after_write(
         StagingKeep::Release => Hold::CopyFloor,
         StagingKeep::UntilEveryLocation => Hold::EveryLocation,
     };
-    let outcome = crate::staging::release::unit_ids_written_to(conn, label).and_then(|ids| {
-        if ids.is_empty() {
-            Ok(None)
-        } else {
-            crate::staging::release::release_if_covered_holding(conn, config, &ids, hold).map(Some)
-        }
-    });
-    match outcome {
+    match release_units_written_to(conn, config, label, hold) {
         Ok(None) => StagingRelease::NothingWritten,
         Ok(Some(o)) => StagingRelease::of_outcome(o, hold),
         Err(e) => StagingRelease::Failed(crate::error::unfinished_after_seal(
@@ -228,6 +222,27 @@ fn release_staging_after_write(
             Some("tapectl stage clean"),
         )),
     }
+}
+
+/// The release after a seal of `label`, judged over every unit the volume
+/// holds a completed write or a range of
+/// ([`crate::staging::release::unit_ids_written_to`]), each on its own under
+/// `hold` ([`crate::staging::release::release_if_covered_holding`]); `None`
+/// when it holds none. The one scope of every release after a seal: `volume
+/// write`, `volume resume` and `volume rewrite` through [`follow`], and
+/// `collection run`, which writes every staged set and so judges every unit
+/// the tape took, not only its batch's (finding W8, ADR-0012 item 347 Q25).
+pub(crate) fn release_units_written_to(
+    conn: &Connection,
+    config: &Config,
+    label: &str,
+    hold: crate::staging::release::Hold,
+) -> crate::error::Result<Option<crate::staging::release::ReleaseOutcome>> {
+    let ids = crate::staging::release::unit_ids_written_to(conn, label)?;
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    crate::staging::release::release_if_covered_holding(conn, config, &ids, hold).map(Some)
 }
 
 /// What `--move-to` did once a copy was sealed and confirmed (issue #438).

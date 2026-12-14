@@ -3803,7 +3803,7 @@ fn resolve_and_bind_cartridge(
 /// unparseable `media_type` cannot fall back to NULL as the issue's own text
 /// suggests. In practice this branch is unreachable from any tape tapectl
 /// itself wrote: File 0's `media_type` is always `Generation::as_str()`
-/// (`write.rs`'s `generate_id_thunk_v2` call), which always round-trips
+/// (`write.rs`'s `generate_file0` call), which always round-trips
 /// through `Generation::parse`. Only a hand-edited or foreign tape could
 /// reach it, and refusing the whole rebuild over one unparseable string
 /// would make a worse trade than recording the volume's own resolved figure
