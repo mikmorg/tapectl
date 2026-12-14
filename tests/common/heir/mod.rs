@@ -1158,6 +1158,10 @@ fn write_exec(path: &Path, body: &str) {
 /// next slice it needs.
 pub const PROMPT: &str = "Load the cartridge that holds slice ";
 
+/// How long [`Running::send`] gives a SIGINT to end the run before it sends
+/// it again.
+pub const INT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A run in progress (`Heir::spawn`).
 pub struct Running {
     pub child: std::process::Child,
@@ -1200,6 +1204,38 @@ impl Running {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+    /// Send `sig` to the script alone, or to its whole process group (a run
+    /// from [`Heir::spawn_group`] only), as the signal tests do. A SIGINT that
+    /// has not ended the run within [`INT_GRACE`] is sent once more, and that
+    /// is said on stderr: bash 5.3 can drop a trapped SIGINT that lands while
+    /// it reaps a command substitution's child, so a single Ctrl-C is now and
+    /// then lost and the second one ends the run (#636; ADR-0012 item 348:
+    /// RESTORE.sh is not changed for it). Every other signal is sent once.
+    pub fn send(&mut self, sig: &str, group: bool) {
+        let send = |r: &Self| {
+            if group {
+                r.signal_group(sig)
+            } else {
+                r.signal(sig)
+            }
+        };
+        send(self);
+        if sig != "INT" {
+            return;
+        }
+        let until = std::time::Instant::now() + INT_GRACE;
+        while std::time::Instant::now() < until {
+            if self.try_wait().is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        eprintln!(
+            "the run did not end within {INT_GRACE:?} of SIGINT: sent it again \
+             (#636: bash 5.3 can drop a trapped SIGINT)"
+        );
+        send(self);
     }
     /// Send `kill -SIG` to the script alone.
     pub fn signal(&self, sig: &str) {

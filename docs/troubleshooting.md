@@ -2917,6 +2917,14 @@ written over the damaged one. The destination keeps what `tar` wrote.
 You answered `stop` at the swap prompt, or the input ended. What was restored
 before stays; run the restore again.
 
+### RESTORE.sh: Ctrl-C did not stop it
+
+Press Ctrl-C again. Under bash 5.3, now and then, bash drops a Ctrl-C that lands just as one of
+RESTORE.sh's short helper commands ends: the script never sees it and goes on reading (#636). The
+second Ctrl-C stops it, the same way the first would have: exit 130, the member tar had begun is
+removed, and the work directory goes. Nothing is left half-restored either way. A SIGTERM or a
+SIGHUP (a shutdown, a dropped ssh session) is not affected.
+
 ### RESTORE.sh: not enough disk space, or OUT OF DISK SPACE
 
 ```text

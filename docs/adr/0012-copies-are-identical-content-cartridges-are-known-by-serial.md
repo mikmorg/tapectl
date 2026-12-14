@@ -5197,3 +5197,34 @@ every question it raised as recommended (Q14 to Q29).
        The code moves unchanged, one pull request at a time.
      - None of these changes the on-tape bytes a write generates, so the release stays 2.4.1
        (item 201) unless #636 says otherwise.
+
+## Amendment, 2026-12-13 (evening): #636's root cause, a SIGINT that bash drops
+
+The investigation item 346 required found #636's cause. Bash 5.3 can drop a trapped SIGINT that
+lands while it reaps a command substitution's child, and RESTORE.sh runs such substitutions
+between slices. This was reproduced in plain bash 5.3.9 with no tapectl code: SIGINT was lost in
+16 of 150 runs when sent to the pid, and in 9 of 100 when sent to the process group as a
+terminal's Ctrl-C is. SIGTERM was lost in 0 of 100. The trap stays armed, so a second SIGINT ends
+the run, and no partial file is ever left (§7.4 holds). The evidence is on #636. The CTO answered
+both questions as recommended (Q30, Q31).
+
+348. **RESTORE.sh is not changed for a SIGINT that bash drops. The tests resend it, and the docs
+     say so.** (2026-12-13.)
+     - **No RESTORE.sh change (Q30).** The pin does not move, and the release stays 2.4.1. A
+       change could only narrow the window (`read` builtins in place of some `$(cat ..)`),
+       never close it.
+     - **The tests resend.** The heir tests that send SIGINT do it through
+       `Running::send`. When the run has not ended 5 s after a SIGINT, `send` says so on stderr
+       and sends the signal once more. Every other assertion stands: exit 130, no work
+       directory and no partial file. A second Ctrl-C sent on purpose (the cleanup test) keeps
+       its own sends.
+     - **The docs that are not on tape** say that under bash 5.3 a Ctrl-C may need pressing
+       twice (`docs/troubleshooting.md`). RECOVERY.md and RESTORE.sh, being on tape, are
+       unchanged.
+     - **Upstream (Q31).** The coordinator drafts a report for bug-bash: a 6-line reproducer and
+       the reading of jobs.c and subst.c. The CTO decides whether to send it.
+     - **Still open on #636:** a single hang on 2026-12-11 in
+       `a_signal_at_the_prompt_or_mid_slice` at the cartridge prompt, where only builtins run.
+       This mechanism cannot explain it.
+     - **Item 343's diagnosis** ("a flaw in the test, not RESTORE.sh") holds for the failure
+       before 34030e67 only.
