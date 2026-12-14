@@ -26851,10 +26851,19 @@ mod tests {
 
                     let mut fresh = MemStore::new(512 * 1024);
                     let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
-                    let msg = match r {
-                        Err(e) => e.to_string(),
+                    let err = match r {
+                        Err(e) => e,
                         Ok(_) => panic!("{label}: a marked slice must refuse the resume"),
                     };
+                    let msg = err.to_string();
+                    // What the operator sees: the text, and as `error::render`
+                    // has it, which may add a next step; neither names the
+                    // resume, and both keep abort, remedy, write in order.
+                    let rendered = crate::error::render(&anyhow::Error::from(err), Some(&s.conn));
+                    assert!(
+                        !rendered.contains("tapectl volume resume"),
+                        "{label}: rendered: {rendered}"
+                    );
                     assert!(
                         msg.contains("slice 1: ")
                             && msg.contains("did not match its recorded hash when volume")
@@ -26872,17 +26881,19 @@ mod tests {
                         "tapectl stage clean --unit photos --version 1 --force && \
                          tapectl stage create photos --version 1"
                     };
-                    let at = |what: &str| {
-                        msg.find(what)
-                            .unwrap_or_else(|| panic!("{label}: names {what}: {msg}"))
-                    };
-                    let abort = at(&format!("`tapectl volume abort {label}`"));
-                    let replace = at(remedy);
-                    let write = at(&format!("`tapectl volume write {label}"));
-                    assert!(
-                        abort < replace && replace < write,
-                        "{label}: abort, then the remedy, then the write: {msg}"
-                    );
+                    for text in [&msg, &rendered] {
+                        let at = |what: &str| {
+                            text.find(what)
+                                .unwrap_or_else(|| panic!("{label}: names {what}: {text}"))
+                        };
+                        let abort = at(&format!("`tapectl volume abort {label}`"));
+                        let replace = at(remedy);
+                        let write = at(&format!("`tapectl volume write {label}"));
+                        assert!(
+                            abort < replace && replace < write,
+                            "{label}: abort, then the remedy, then the write: {text}"
+                        );
+                    }
                     assert!(fresh.files.is_empty(), "{label}: nothing was written");
                     assert_eq!(
                         contacts(&s.conn),
