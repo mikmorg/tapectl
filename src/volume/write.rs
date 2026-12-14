@@ -3125,6 +3125,18 @@ fn volume_resume_contacted<'c>(
         },
     };
 
+    // ADR-0012 item 349 Q38: a slice this session would send that a write
+    // marked when its bytes did not match their recorded hash, and that
+    // still does not, is refused here, before the tape moves, as `volume
+    // write` refuses it ([`check_staged_slices`]). A session whose seal is
+    // recorded only re-enters confirm, which reads the tape and sends
+    // nothing, so it is not asked.
+    if !session.confirm_only(conn)? {
+        if let Some(refusal) = session.marked_slice_refusal(conn)? {
+            return Err(refusal);
+        }
+    }
+
     // ADR-0012 item 215: what the interrupted write asked for once its tape
     // is sealed, from its session directory, with what this command was
     // told — decided here, from the catalog and the disk, before the drive
@@ -26770,6 +26782,123 @@ mod tests {
                     }
                 }
                 found
+            }
+
+            /// ADR-0012 item 349 Q38 (a, b): a write the drive stopped part
+            /// way leaves its session open; a staged slice of that session
+            /// marked by a hash mismatch, that still does not match, refuses
+            /// `volume resume` before the drive is touched, naming the slice.
+            /// The resume sends each slice from the path its session froze,
+            /// so no slice replaced now is what it would send: the remedy is
+            /// `volume abort`, then the slice replaced (read back from a
+            /// sealed copy with `read-slices` when there is one, else staged
+            /// again), then a fresh `volume write`, never `volume resume`.
+            /// The control: the slice whole again, the same resume seals and
+            /// the mark is gone.
+            #[test]
+            fn a_resume_refuses_a_marked_slice_before_the_drive_and_names_abort_then_write() {
+                for sealed_copy in [false, true] {
+                    let label = if sealed_copy { "RI-ROTC" } else { "RI-ROT" };
+                    let mut store = Faulty {
+                        inner: MemStore::new(512 * 1024),
+                        fault: Fault::WriteIo,
+                    };
+                    let s = stopped(label, &mut store, false, StagedScope::Every.into());
+                    assert!(
+                        matches!(s.r, Err(TapectlError::WriteInterrupted(_))),
+                        "{:?}",
+                        s.r
+                    );
+                    let slice: String = s
+                        .conn
+                        .query_row("SELECT staging_path FROM stage_slices", [], |r| r.get(0))
+                        .unwrap();
+                    let slice = std::path::PathBuf::from(slice);
+                    let good = fs::read(&slice).unwrap();
+                    let mut rotted = good.clone();
+                    rotted[0] ^= 0xFF;
+                    fs::write(&slice, &rotted).unwrap();
+                    let marker = crate::staging::mark_hash_mismatch(
+                        &slice,
+                        &format!("volume \"{label}\" wrote it as tape file 9"),
+                    )
+                    .unwrap();
+                    if sealed_copy {
+                        s.conn
+                            .execute(
+                                "INSERT INTO volumes (label, backend_type, backend_name,
+                                                      media_type, capacity_bytes, status,
+                                                      sealed_at)
+                                 VALUES ('RI-COPY', 'lto', 'lto8', 'LTO-6', 2500000000000,
+                                         'sealed', datetime('now'))",
+                                [],
+                            )
+                            .unwrap();
+                        s.conn
+                            .execute(
+                                "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                                 SELECT ss.id, ss.snapshot_id, v.id, 'completed'
+                                 FROM stage_sets ss, volumes v WHERE v.label = 'RI-COPY'",
+                                [],
+                            )
+                            .unwrap();
+                    }
+                    let contacts = |conn: &Connection| -> i64 {
+                        conn.query_row("SELECT COUNT(*) FROM cartridge_contacts", [], |r| r.get(0))
+                            .unwrap()
+                    };
+                    let contacts_before = contacts(&s.conn);
+
+                    let mut fresh = MemStore::new(512 * 1024);
+                    let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                    let msg = match r {
+                        Err(e) => e.to_string(),
+                        Ok(_) => panic!("{label}: a marked slice must refuse the resume"),
+                    };
+                    assert!(
+                        msg.contains("slice 1: ")
+                            && msg.contains("did not match its recorded hash when volume")
+                            && msg.contains("and still does not"),
+                        "{label}: names the slice: {msg}"
+                    );
+                    assert!(msg.contains("the drive was not touched"), "{msg}");
+                    assert!(
+                        !msg.contains("tapectl volume resume"),
+                        "{label}: a resume would send the marked slice again: {msg}"
+                    );
+                    let remedy = if sealed_copy {
+                        "tapectl volume read-slices photos --from RI-COPY --version 1"
+                    } else {
+                        "tapectl stage clean --unit photos --version 1 --force && \
+                         tapectl stage create photos --version 1"
+                    };
+                    let at = |what: &str| {
+                        msg.find(what)
+                            .unwrap_or_else(|| panic!("{label}: names {what}: {msg}"))
+                    };
+                    let abort = at(&format!("`tapectl volume abort {label}`"));
+                    let replace = at(remedy);
+                    let write = at(&format!("`tapectl volume write {label}"));
+                    assert!(
+                        abort < replace && replace < write,
+                        "{label}: abort, then the remedy, then the write: {msg}"
+                    );
+                    assert!(fresh.files.is_empty(), "{label}: nothing was written");
+                    assert_eq!(
+                        contacts(&s.conn),
+                        contacts_before,
+                        "{label}: refused before the contact"
+                    );
+                    assert_eq!(write_statuses(&s.conn, s.volume_id), ["interrupted"]);
+                    assert!(marker.exists(), "{label}: the mark stays");
+
+                    // The control: the slice whole again.
+                    fs::write(&slice, &good).unwrap();
+                    let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                    r.unwrap_or_else(|e| panic!("{label}: the resume seals and confirms: {e}"));
+                    assert_eq!(write_statuses(&s.conn, s.volume_id), ["completed"]);
+                    assert!(!marker.exists(), "{label}: the mark goes once it matches");
+                }
             }
 
             /// Item 215: a write under `--full-confirm --move-to vault` that a

@@ -2033,6 +2033,82 @@ impl InterruptedSession {
         seal_recorded(conn, self.volume_id)
     }
 
+    /// `volume resume`'s refusal of a slice this session would send that a
+    /// write marked when its bytes did not match their recorded hash, and
+    /// that still does not (ADR-0012 item 349 Q38); `None` when there is none.
+    /// Asked before contact, so the tape does not move: the resume would send
+    /// the same file again and stop at the same place.
+    ///
+    /// Scoped to this session: its Layout's slices, at the paths it froze,
+    /// which are what it sends ([`staging::marked_mismatch`], the one reader
+    /// of the mark, judges each). For the same reason the remedy never
+    /// continues the session: a slice replaced now, staged again or read back
+    /// by `volume read-slices` (to a path of its own), is not what the
+    /// session would send. So it names `volume abort`, then the slice
+    /// replaced ([`staging::incomplete_set_remedy`]: read back from a sealed
+    /// copy when there is one, else staged again), then a fresh `volume
+    /// write`, as [`resend_mismatch`] does after a re-send.
+    pub(crate) fn marked_slice_refusal(&self, conn: &Connection) -> Result<Option<TapectlError>> {
+        let label = &self.built.layout.label;
+        // (unit, version) in first-seen order, with each one's problems and
+        // its remedy.
+        let mut found: Vec<((String, i64), Vec<String>, String)> = Vec::new();
+        for entry in &self.built.layout.entries {
+            let (ZoneKind::Slice { stage_slice_id }, ContentSource::Staged(path), Some(sha256)) =
+                (&entry.kind, &entry.source, entry.sha256.as_deref())
+            else {
+                continue;
+            };
+            let Some(problem) = staging::marked_mismatch(path, sha256) else {
+                continue;
+            };
+            let owner = staging::slice_owner(conn, *stage_slice_id)?;
+            let key = (owner.unit_name.clone(), owner.version);
+            let line = format!("slice {}: {problem}", owner.slice_number);
+            match found.iter_mut().find(|(k, ..)| *k == key) {
+                Some((_, lines, _)) => lines.push(line),
+                None => {
+                    let remedy = staging::incomplete_set_remedy(
+                        conn,
+                        owner.unit_id,
+                        &owner.unit_name,
+                        owner.version,
+                        &owner.unit_status,
+                        None,
+                    )?;
+                    found.push((key, vec![line], remedy));
+                }
+            }
+        }
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let mut report = String::new();
+        for ((name, version), lines, remedy) in &found {
+            report.push_str(&format!("\n  {name} v{version}:"));
+            for line in lines {
+                report.push_str(&format!("\n    - {line}"));
+            }
+            report.push_str(&format!("\n    replace it: {remedy}"));
+        }
+        let mut write = format!("tapectl volume write {label}");
+        for flag in crate::error::newest_session_flags(conn, label) {
+            write.push(' ');
+            write.push_str(&flag);
+        }
+        Ok(Some(TapectlError::Other(format!(
+            "volume resume: refusing to resume volume \"{label}\": these staged slices of its \
+             session did not match their recorded hash when a write last streamed them to \
+             tape, and still do not, so the resume would send the same file again and stop \
+             there. Nothing was written and the drive was not touched; the session stays \
+             `interrupted`. The session sends each slice from the path it froze, so a slice \
+             replaced now (staged again, or read back by `volume read-slices` to a path of \
+             its own) is not what it would send. So clear the session with `tapectl volume \
+             abort {label}`, then replace each slice as its `replace it:` line says:{report}\n\
+             Then run `{write}`, which writes the volume again from the beginning."
+        ))))
+    }
+
     /// Reconstruct an interrupted session for `volume_id` from durable state
     /// alone — the `writes`/`write_positions` rows and the frozen session
     /// staging directory they point at — so `tapectl volume resume` can pick
@@ -3598,7 +3674,9 @@ fn resend_entries(
             Verdict::Written(actual) => actual,
             // W3 (ADR-0012 item 347 Q18): named and marked as the first
             // send's L2 abort is, with what comes next after a re-send
-            // (item 347 Q14): not the resume, which reads no mark.
+            // (item 347 Q14): not the resume, which refuses the marked
+            // slice and sends each slice from the path it froze (item 349
+            // Q38).
             Verdict::Mismatch(actual) => {
                 return Err(resend_mismatch(
                     conn,
@@ -4966,12 +5044,13 @@ fn hash_mismatch_reason(
 /// Q18), on either route into it: the resume's ([`resend_then_seal`]) and the
 /// retried seal's ([`ReadyToSeal::seal_with_retry`]). The slice is named and
 /// marked as on the first send, but what comes next differs (item 347 Q14):
-/// the session is left open, and `volume resume` reads no mark (only the
-/// pre-contact check of `volume write` does,
-/// [`staging::staged_slice_problems_for_write`]), so it would reposition,
-/// send the same file again and stop here; and a slice staged again has
-/// bytes this session's layout never recorded. So the text names `volume
-/// abort`, then the remedy, then `volume write` of the label, and is
+/// the session is left open, and `volume resume` refuses the marked slice
+/// before contact ([`InterruptedSession::marked_slice_refusal`], ADR-0012
+/// item 349 Q38); and the session sends each slice from the path it froze,
+/// so a slice replaced now (staged again, or read back by `volume
+/// read-slices` to a path of its own) is not what it would send. So the
+/// text names `volume abort`, then the remedy, then `volume write` of the
+/// label, as the resume's refusal does, and is
 /// classified here, as the interrupted write it always was, so that
 /// [`TapectlError::in_write_session`] leaves it as it is rather than adding
 /// the `volume resume` tail. Any other file's mismatch is the bare reason,
@@ -5019,9 +5098,10 @@ fn resend_mismatch(
     };
     TapectlError::WriteInterrupted(format!(
         "{RESEND}{head}. {named} {marked} Volume \"{label}\"'s write session is left open, but \
-         `volume resume` does not read that mark: it would send the same file again and stop \
-         here, and a slice staged again is not the one this session recorded. So clear the \
-         session with `tapectl volume abort {label}`, then {replace}. {then}"
+         `volume resume` refuses to send the slice while it is marked and does not match, and \
+         the session sends each slice from the path it froze, so a slice replaced now (staged \
+         again, or read back by `volume read-slices` to a path of its own) is not what it would \
+         send. So clear the session with `tapectl volume abort {label}`, then {replace}. {then}"
     ))
 }
 
@@ -14451,8 +14531,9 @@ mod tests {
         /// was the re-send, the hashes, the slice named (number, unit,
         /// version, staged path) with the remedy, the mark beside the staged
         /// file, and that file still owed. And what comes next (item 347
-        /// Q14, review round 1): `volume resume` reads no mark, so it would
-        /// stream the slice again and stop at the same file; the text names
+        /// Q14, review round 1; item 349 Q38): `volume resume` refuses the
+        /// marked slice, and sends each slice from the path its session
+        /// froze, so no slice replaced now is what it would send; the text names
         /// `volume abort`, then the remedy, then `volume write`, never the
         /// resume, and still as the interrupted write it always was. `err`
         /// is the error as the operator's command has it (`in_write_session`
@@ -14486,7 +14567,8 @@ mod tests {
                     .unwrap_or_else(|| panic!("names the write: {text}"));
                 assert!(abort < remedy && remedy < write, "in that order: {text}");
                 assert!(
-                    text.contains("does not read"),
+                    text.contains("`volume resume` refuses to send the slice while it is marked")
+                        && text.contains("from the path it froze"),
                     "says why not resume: {text}"
                 );
             }

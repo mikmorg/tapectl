@@ -2282,7 +2282,7 @@ command that replaces the slice: reading it back from a sealed copy with
 leaves a mark beside the staged file (`<file>.hash-mismatch`). Until that slice
 matches its hash again, the next `volume write` refuses it by name before the
 tape moves, instead of writing every file before it again and aborting at the
-same place. Re-staging removes the mark along with the file. A slice that
+same place, and `tapectl stage list` shows it among its set's problems. Re-staging removes the mark along with the file. A slice that
 matches again, for example one that was put back whole, loses its mark at the
 next write's check. Replace the slice, then write the cartridge again from the
 beginning:
@@ -2303,10 +2303,22 @@ A mismatch can also come while a file is written again after the drive refused
 a write with Logical Block Protection armed (ADR-0012 item 174; the message
 begins `on the re-send after a refusal under Logical Block Protection`). That
 one exits 4 and leaves the session open, not aborted. The slice is named and
-marked in the same way. But `volume resume` does not read the mark: it would
-send the same file again and stop at the same place. A slice staged again is
-also not the one the session recorded. So clear the session first, then
-replace the slice and write the volume again:
+marked in the same way. `volume resume` refuses a marked slice of its session
+before the tape moves, naming it, while it still does not match. Replacing the
+slice does not let the session go on: the session sends each slice from the
+path it recorded when it was planned, and a slice staged again, or read back
+with `volume read-slices` (which puts it at a path of its own), is not there.
+So clear the session first, then replace the slice and write the volume again.
+The message gives the command that replaces the slice: `volume read-slices`
+from a sealed copy when there is one, or else staging it again:
+
+```bash
+tapectl volume abort <label>
+tapectl volume read-slices <unit> --from <sealed copy> --version <n>
+tapectl volume write <label>
+```
+
+or, with no sealed copy:
 
 ```bash
 tapectl volume abort <label>
@@ -2314,6 +2326,9 @@ tapectl stage clean --force --unit <unit> --version <n>
 tapectl stage create <unit> --version <n>
 tapectl volume write <label>
 ```
+
+A slice marked by any write is refused in the same way by the `volume resume`
+of any open session that would send it, with the same three steps.
 
 What an abort leaves behind:
 
