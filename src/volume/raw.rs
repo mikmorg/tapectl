@@ -559,7 +559,7 @@ fn read_plan(
 ) -> Result<Plan> {
     match tape_map::read_front_index(store, FRONT_INDEX_POSITION) {
         tape_map::FrontIndexRead::Read(fi) => return Ok(Plan::FrontIndex(fi)),
-        tape_map::FrontIndexRead::Unparsed(e) => {
+        tape_map::FrontIndexRead::Unparsed { error: e, .. } => {
             damage.push(format!("the front index (file 3) does not parse: {e}"))
         }
         tape_map::FrontIndexRead::Unreadable(e) => {

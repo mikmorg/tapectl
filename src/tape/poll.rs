@@ -152,9 +152,21 @@ impl PollReport {
             }
         }
         if let Some(n @ 1..) = self.uncorrected {
-            out.push(format!(
-                "the drive reports {n} unrecovered (uncorrected) error(s) on log pages 0x02/0x03"
-            ));
+            // Pages 0x02/0x03 count the tape loaded, and an empty drive keeps
+            // the last tape's counts until the next load (same_load.rs; T4).
+            out.push(if self.medium_serial.is_some() {
+                format!(
+                    "the drive reports {n} unrecovered (uncorrected) error(s) on log pages \
+                     0x02/0x03"
+                )
+            } else {
+                format!(
+                    "log pages 0x02/0x03 count {n} unrecovered (uncorrected) error(s), but no \
+                     cartridge answered the chip read: an empty drive keeps the last cartridge \
+                     loaded's counts until the next load, so they are that cartridge's, not a \
+                     fault of the drive"
+                )
+            });
         }
         out
     }
@@ -663,6 +675,42 @@ mod tests {
         assert!(report.raised_alerts.is_empty());
         assert!(report.drive_reported_problem());
         assert_eq!(report.problems().len(), 1, "{:?}", report.problems());
+    }
+
+    /// T4 (review round 1, ADR-0012 item 347 Q14): pages 0x02/0x03 count
+    /// errors on the tape loaded, and an empty drive still holds the last
+    /// tape's counts (same_load.rs, HP's own statement). So the unrecovered
+    /// error of an empty-drive poll is named as the last cartridge's, not
+    /// the drive's; it is still a problem (item 29's /fail). Positive
+    /// control: with a cartridge loaded, the line is as before.
+    #[test]
+    fn t4_an_empty_drive_names_the_unrecovered_count_as_the_last_cartridges() {
+        let empty = PollReport {
+            uncorrected: Some(1),
+            ..PollReport::default()
+        };
+        assert!(empty.drive_reported_problem(), "still a /fail (item 29)");
+        let lines = empty.problems();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("no cartridge answered the chip read")
+                && lines[0].contains("the last cartridge loaded")
+                && !lines[0].starts_with("the drive reports"),
+            "{lines:?}"
+        );
+
+        let loaded = PollReport {
+            uncorrected: Some(1),
+            medium_serial: Some("EW7VWMVKF6".into()),
+            ..PollReport::default()
+        };
+        assert_eq!(
+            loaded.problems(),
+            vec![
+                "the drive reports 1 unrecovered (uncorrected) error(s) on log pages 0x02/0x03"
+                    .to_string()
+            ]
+        );
     }
 
     /// Issue #467: a flag's number is its parameter CODE from the page's

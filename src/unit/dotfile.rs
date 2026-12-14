@@ -193,6 +193,13 @@ pub fn is_unit_dotfile(rel_path: &str) -> bool {
 }
 
 /// Write dotfile to disk in the design-specified TOML format.
+///
+/// Never in place (T2, ADR-0012 item 347): the dotfile is the unit's only
+/// on-disk uuid, and a truncate-then-write that fails part-way (a full or
+/// failing disk) would leave it empty. The text goes to a temporary beside
+/// it, synced, with the old file's mode when there is one, then is renamed
+/// over it and the directory synced: the old file stands until the new one
+/// is whole. On a failure the temporary is removed.
 pub fn write_dotfile(path: &Path, data: &UnitDotfile) -> Result<()> {
     let policy = if data.checksum_mode.is_none()
         && data.compression.is_none()
@@ -230,8 +237,42 @@ pub fn write_dotfile(path: &Path, data: &UnitDotfile) -> Result<()> {
 
     let content =
         toml::to_string_pretty(&wrapper).map_err(|e| TapectlError::Other(e.to_string()))?;
-    std::fs::write(path, content)?;
+    replace_whole(path, content.as_bytes())?;
     Ok(())
+}
+
+/// Put `content` at `path` by a temporary in the same directory renamed over
+/// it ([`write_dotfile`]'s rule): the old file, if any, stands until the new
+/// one is whole and synced, and keeps its mode.
+fn replace_whole(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let mode = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(content)?;
+        if let Some(mode) = mode {
+            file.set_permissions(mode)?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::File::open(dir)?.sync_all()
 }
 
 /// Read and parse a dotfile from disk.
@@ -371,6 +412,41 @@ compression = "gzip"
         let r = read_dotfile(&path).unwrap();
         assert_eq!(r.compression, Some("gzip".to_string()));
         assert!(r.checksum_mode.is_none());
+    }
+
+    /// T2 (review round 1, ADR-0012 item 347 Q14): a rewrite never
+    /// truncates the dotfile in place — the unit's only on-disk uuid — so a
+    /// write that fails part-way leaves the old file whole. It writes a new
+    /// file beside it and renames it over: a hard link to the old file
+    /// still holds the old text (an in-place rewrite would have changed it),
+    /// the new file has the old one's mode, and no temporary is left.
+    #[test]
+    fn t2_a_rewrite_replaces_the_dotfile_whole_and_never_truncates_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".tapectl-unit.toml");
+        let mut d = sample();
+        write_dotfile(&path, &d).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let old = std::fs::read_to_string(&path).unwrap();
+        let link = tmp.path().join("old-link");
+        std::fs::hard_link(&path, &link).unwrap();
+
+        d.name = "renamed".into();
+        write_dotfile(&path, &d).unwrap();
+        assert_eq!(read_dotfile(&path).unwrap().name, "renamed");
+        assert_eq!(
+            std::fs::read_to_string(&link).unwrap(),
+            old,
+            "the old file was rewritten in place"
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "the old file's mode is kept");
+        let names: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "no temporary left: {names:?}");
     }
 
     #[test]

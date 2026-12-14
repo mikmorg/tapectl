@@ -126,14 +126,16 @@ impl Facts {
             })
             .unwrap_or_else(|| euid.as_raw().to_string());
         let user_home = var("HOME").map(PathBuf::from).unwrap_or_default();
-        let groups = match std::env::var("TAPECTL_TEST_SETUP_GROUPS") {
-            Ok(list) => list
+        let groups = match crate::test_hook::read("TAPECTL_TEST_SETUP_GROUPS")
+            .map(|v| v.to_string_lossy().into_owned())
+        {
+            Some(list) => list
                 .split(',')
                 .map(str::trim)
                 .filter(|g| !g.is_empty())
                 .map(str::to_string)
                 .collect(),
-            Err(_) => account_groups(),
+            None => account_groups(),
         };
         let unit_dir = var("TAPECTL_SETUP_UNIT_DIR")
             .map(PathBuf::from)
@@ -143,7 +145,8 @@ impl Facts {
                     .unwrap_or_else(|| user_home.join(".config"))
                     .join("systemd/user")
             });
-        let by_id_dir = var("TAPECTL_TEST_SETUP_BY_ID_DIR")
+        let by_id_dir = crate::test_hook::read("TAPECTL_TEST_SETUP_BY_ID_DIR")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/dev/tape/by-id"));
         let tapectl_exe = std::env::current_exe()

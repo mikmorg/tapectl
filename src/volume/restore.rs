@@ -1546,24 +1546,32 @@ fn load_identities(
     tenant: &crate::db::models::Tenant,
     given: &[keys::KeyFile],
 ) -> Result<Vec<AnyIdentity>> {
-    let mut identities = keys::load_tenant_identities(conn, &paths.keys_dir, &tenant.name)?;
+    // A key file that cannot be read or parsed is skipped while another
+    // identity loads, and named in the refusal when none does (T7).
+    let mut loaded = keys::load_tenant_identities_reporting(conn, &paths.keys_dir, &tenant.name)?;
     if !tenant.is_operator {
         if let Some(operator) = queries::get_operator_tenant(conn)? {
-            identities.extend(keys::load_tenant_identities(
-                conn,
-                &paths.keys_dir,
-                &operator.name,
-            )?);
+            let op = keys::load_tenant_identities_reporting(conn, &paths.keys_dir, &operator.name)?;
+            loaded.identities.extend(op.identities);
+            loaded.skipped.extend(op.skipped);
         }
     }
-    identities.extend(keys::KeyFile::all_identities(given));
-    if identities.is_empty() {
-        return Err(TapectlError::Encryption(format!(
-            "no secret keys found for tenant \"{}\"",
-            tenant.name,
-        )));
+    loaded
+        .identities
+        .extend(keys::KeyFile::all_identities(given));
+    if loaded.identities.is_empty() {
+        return Err(TapectlError::Encryption(if loaded.skipped.is_empty() {
+            format!("no secret keys found for tenant \"{}\"", tenant.name)
+        } else {
+            format!(
+                "no secret keys found for tenant \"{}\": every key file it may use could \
+                 not be read or parsed: {}",
+                tenant.name,
+                loaded.skipped_list()
+            )
+        }));
     }
-    Ok(identities)
+    Ok(loaded.identities)
 }
 
 /// The refusal a restore gives when no identity it holds opens a slice —

@@ -230,7 +230,7 @@ fn pending_test_migration() -> Option<M<'static>> {
     #[cfg(not(test))]
     let in_test = false;
     let wanted = in_test
-        || (cfg!(debug_assertions) && std::env::var_os(PENDING_TEST_MIGRATION_ENV).is_some());
+        || (cfg!(debug_assertions) && crate::test_hook::read(PENDING_TEST_MIGRATION_ENV).is_some());
     wanted.then(|| M::up("").foreign_key_check())
 }
 
