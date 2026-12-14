@@ -2157,6 +2157,10 @@ fi
 # ================================================================ step 11
 hdr 11 "Tenants and units — who owns which paths"
 skip_if || {
+# Set once for the whole step: a --from 11 run never passed steps 7 and 8,
+# and every path through the step may name it (a set -u script dies on an
+# unset one).
+CFG="$EFFECTIVE_HOME/config.toml"
 explain <<'EOF'
 The model, in three words: TENANT, UNIT, COLLECTION.
 
@@ -2205,7 +2209,6 @@ except Exception: pass' 2>/dev/null || true) "
         fi ;;
     esac
   done
-  CFG="$EFFECTIVE_HOME/config.toml"
   for spec in "${COLLECTIONS[@]}"; do
     IFS='|' read -r CNAME CROOT CTEN CDEPTH <<< "$spec"
     CDEPTH="${CDEPTH:-1}"

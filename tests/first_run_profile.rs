@@ -1378,6 +1378,86 @@ fn step_11_adds_collections_with_collection_add_and_a_sync_warning_is_a_note() {
     assert!(!out.contains("$ tc collection add"), "{out}");
 }
 
+/// Item 349 (Q14's line): a `--from 11` run on the manual TENANT/UNIT_PATH
+/// path whose `unit discover` fails prints its note naming config.toml. Before,
+/// step 11 set `CFG` only inside the profile's TENANTS/COLLECTIONS branch, so
+/// under `set -u` the note died "CFG: unbound variable" instead. The rig's
+/// tapectl is a wrapper that refuses `unit discover` and runs every other
+/// command with the real binary.
+#[test]
+fn step_11_a_failing_unit_discover_prints_its_note_on_a_from_11_run() {
+    let rig = Rig::new();
+    let home = initialised_home(&rig);
+    let data = rig.p("src/alice-data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("f"), "x").unwrap();
+    let before = rig.p("before-home");
+    tapectl_at(
+        &rig,
+        &before,
+        &["init", "--operator", "fr-tester", "--no-escrow"],
+    );
+    tapectl_at(&rig, &before, &["tenant", "add", "alice"]);
+    tapectl_at(
+        &rig,
+        &before,
+        &[
+            "unit",
+            "init",
+            "--tenant",
+            "alice",
+            "--name",
+            "alice/data",
+            data.to_str().unwrap(),
+        ],
+    );
+    assert!(data.join(".tapectl-unit.toml").exists());
+
+    let path = sudo_stub_path(&rig);
+    stub(
+        &rig.p("bin"),
+        "tapectl-no-discover",
+        &format!(
+            "case \"$*\" in *'unit discover'*) echo 'stand-in: discover refused' >&2; exit 1 ;; esac\n\
+             exec '{}' \"$@\"",
+            env!("CARGO_BIN_EXE_tapectl")
+        ),
+    );
+    let profile = rig.profile(
+        "p.profile",
+        &format!("TENANT=alice\nUNIT_PATH='{}'\n", data.display()),
+    );
+    let o = rig
+        .command(&[
+            "--profile",
+            profile.to_str().unwrap(),
+            "--auto",
+            "--from",
+            "11",
+            "--to",
+            "11",
+            "--tapectl",
+            rig.p("bin/tapectl-no-discover").to_str().unwrap(),
+            "--home",
+            home.to_str().unwrap(),
+        ])
+        .env("PATH", &path)
+        .output()
+        .expect("spawn first-run.sh");
+    let out = ok(&o);
+    assert!(
+        out.contains("already carries a .tapectl-unit.toml — adopting it"),
+        "the adopt branch ran: {out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "(unit discover found nothing — check watch_roots in {}/config.toml)",
+            home.display()
+        )),
+        "the note names the config: {out}"
+    );
+}
+
 /// `PATH` with a `sudo` that stands in for the service-user mode: it records
 /// every call in `calls`, runs `sudo -u USER -H CMD…` as `CMD…` (so `as_svc`,
 /// `tc` and `svc_test` run as the test account), runs the read-only and
