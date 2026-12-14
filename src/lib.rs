@@ -61,3 +61,20 @@ pub mod setup;
 pub mod store;
 pub mod test_hook;
 pub mod util;
+
+/// The source walk every production-text source scan shares (issue #654):
+/// a file's production text with every `#[cfg(test)]` module dropped,
+/// mid-file included. One copy, `tests/common/source_walk.rs`, included here
+/// for the in-crate scans and by `#[path]` in the tests/ scans; included
+/// rather than declared by `#[path]`, so the walk never resolves a `mod x;`
+/// outside `src/`. Its own tests run here, once.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod source_walk {
+    include!("../tests/common/source_walk.rs");
+
+    #[cfg(test)]
+    mod tests {
+        include!("../tests/common/source_walk_tests.rs");
+    }
+}

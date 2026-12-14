@@ -13002,54 +13002,20 @@ mod tests {
     mod one_open_mount_per_cartridge {
         use super::*;
 
-        /// Every production `.rs` file under `src/`, cut at its first
-        /// `#[cfg(test)]` module (the convention the other source scans hold
-        /// to: production code all lies before it).
+        /// Every production `.rs` file under `src/` (the files only
+        /// `#[cfg(test)]` reaches skipped), every `#[cfg(test)]` module
+        /// dropped wherever it stands (issue #654, the shared cut), and
+        /// comment lines dropped: only statements count.
         fn production_sources() -> Vec<(String, String)> {
-            fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-                for e in std::fs::read_dir(dir).unwrap().flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        walk(&p, out);
-                    } else if p.extension().is_some_and(|x| x == "rs") {
-                        out.push(p);
-                    }
-                }
-            }
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-            let mut files = Vec::new();
-            walk(&root, &mut files);
-            files
+            crate::source_walk::production_sources()
                 .into_iter()
-                .filter(|p| {
-                    let name = p.file_name().unwrap().to_string_lossy();
-                    // Whole files that are test modules.
-                    !name.ends_with("_tests.rs")
-                        && !["fixture.rs", "cost_budget.rs"].contains(&name.as_ref())
-                })
-                .map(|p| {
-                    let text = std::fs::read_to_string(&p).unwrap();
-                    // Cut at the first `#[cfg(test)]` on a module (`mod`,
-                    // `pub(crate) mod`), and comment lines dropped: only
-                    // statements count.
-                    let cut = text
-                        .match_indices("\n#[cfg(test)]\n")
-                        .find(|(at, m)| {
-                            let next = text[at + m.len()..].lines().next().unwrap_or("");
-                            ["mod ", "pub(crate) mod ", "pub mod "]
-                                .iter()
-                                .any(|p| next.starts_with(p))
-                        })
-                        .map_or(text.len(), |(at, _)| at);
-                    let production = text[..cut]
+                .map(|(path, text)| {
+                    let production = text
                         .lines()
                         .filter(|l| !l.trim_start().starts_with("//"))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    (
-                        p.strip_prefix(&root).unwrap().display().to_string(),
-                        production,
-                    )
+                    (path, production)
                 })
                 .collect()
         }

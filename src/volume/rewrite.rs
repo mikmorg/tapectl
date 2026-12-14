@@ -4533,7 +4533,7 @@ mod tests {
     #[test]
     fn the_drive_steps_write_and_resume_do_not_ask_the_question_again() {
         const SRC: &str = include_str!("rewrite.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: split found tests"
@@ -4563,7 +4563,7 @@ mod tests {
     #[test]
     fn the_drive_steps_pass_allow_missing_escrow_to_every_write_they_run() {
         const SRC: &str = include_str!("rewrite.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: split found tests"

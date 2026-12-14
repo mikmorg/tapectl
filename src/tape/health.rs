@@ -1333,18 +1333,13 @@ Read error counter page  [0x3]
         // production path writes: the test module is not a writer, and
         // neither is a doc comment naming the variant.
         let full = source_of("volume/write.rs");
-        let prod = match full.find("#[cfg(test)]\nmod tests") {
-            Some(i) => &full[..i],
-            None => &full[..],
-        };
+        let prod = crate::source_walk::production_text(&full);
         // The two production writers: write.rs (every tape command's
         // reading) and tape/poll.rs (`drive poll`'s, issue #309), each cut
-        // the same way.
+        // the same way: every `#[cfg(test)]` module dropped, wherever it
+        // stands (issue #654, the shared cut).
         let poll_full = source_of("tape/poll.rs");
-        let poll_prod = match poll_full.find("#[cfg(test)]\nmod tests") {
-            Some(i) => &poll_full[..i],
-            None => &poll_full[..],
-        };
+        let poll_prod = crate::source_walk::production_text(&poll_full);
         assert!(
             poll_prod.len() < poll_full.len(),
             "positive control: poll.rs's test module was separated from its production half"
@@ -1352,10 +1347,7 @@ Read error counter page  [0x3]
         // The third: volume/erase.rs, `cartridge erase`'s one sweep
         // (ADR-0012 2026-10-12 item 51), cut the same way.
         let erase_full = source_of("volume/erase.rs");
-        let erase_prod = match erase_full.find("#[cfg(test)]\nmod tests") {
-            Some(i) => &erase_full[..i],
-            None => &erase_full[..],
-        };
+        let erase_prod = crate::source_walk::production_text(&erase_full);
         assert!(
             erase_prod.len() < erase_full.len(),
             "positive control: erase.rs's test module was separated from its production half"
@@ -1363,18 +1355,15 @@ Read error counter page  [0x3]
         // The fourth: cli/drive.rs, `drive eject`'s one sweep (issue #466),
         // cut the same way.
         let drive_full = source_of("cli/drive.rs");
-        let drive_prod = match drive_full.find("#[cfg(test)]\nmod tests") {
-            Some(i) => &drive_full[..i],
-            None => &drive_full[..],
-        };
+        let drive_prod = crate::source_walk::production_text(&drive_full);
         assert!(
             drive_prod.len() < drive_full.len(),
             "positive control: drive.rs's test module was separated from its production half"
         );
         // The sixth (ADR-0012 item 343): tape/contact.rs's production half,
         // whose `Operation::reading()` is the one place a command's reading
-        // kind is chosen. Its test module is `pub(crate) mod tests`, cut on
-        // that spelling. That match spells every kind, so since item 343
+        // kind is chosen. Its test module is `pub(crate) mod tests`, cut like
+        // any other. That match spells every kind, so since item 343
         // half 2 below passes on it alone: what holds "every kind has a
         // writer" is that every kind is some operation's reading (contact.rs's
         // `every_operation_has_its_reading_and_slot_operations_their_hook`),
@@ -1382,10 +1371,7 @@ Read error counter page  [0x3]
         // `the_operation_vocabulary_is_what_code_actually_writes`), and the
         // runner sweeps every contact under its operation's reading.
         let contact_full = source_of("tape/contact.rs");
-        let contact_prod = match contact_full.find("#[cfg(test)]\npub(crate) mod tests") {
-            Some(i) => &contact_full[..i],
-            None => &contact_full[..],
-        };
+        let contact_prod = crate::source_walk::production_text(&contact_full);
         assert!(
             contact_prod.len() < contact_full.len(),
             "positive control: contact.rs's test module was separated from its production half"
@@ -1395,10 +1381,7 @@ Read error counter page  [0x3]
         // own is cut the same way.
         let sweep = source_of("tape/contact_runner/sweep.rs");
         let runner_full = source_of("tape/contact_runner.rs");
-        let runner_prod = match runner_full.find("#[cfg(test)]\nmod tests") {
-            Some(i) => &runner_full[..i],
-            None => &runner_full[..],
-        };
+        let runner_prod = crate::source_walk::production_text(&runner_full);
         assert!(
             runner_prod.len() < runner_full.len(),
             "positive control: contact_runner.rs's test module was separated from its production half"
@@ -1447,7 +1430,7 @@ Read error counter page  [0x3]
         let synthetic = "fn prod() { x(health::Reading::Write, 1); }\n\
                          // health::Reading::Init, in a comment is not a writer\n\
                          #[cfg(test)]\nmod tests {\n    fn t() { y(health::Reading::Verify,); }\n}\n";
-        let prod = synthetic.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(synthetic);
         let corpus: String = prod
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))

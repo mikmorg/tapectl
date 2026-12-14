@@ -2060,7 +2060,7 @@ mod tests {
     #[test]
     fn the_rebuild_arm_takes_its_scratch_from_the_home_not_the_system_temp_directory() {
         const SRC: &str = include_str!("catalog.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: production half separated"

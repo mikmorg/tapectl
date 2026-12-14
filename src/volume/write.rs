@@ -12766,7 +12766,7 @@ mod tests {
     #[test]
     fn the_wear_notice_follows_the_mam_read_and_precedes_the_session() {
         const SRC: &str = include_str!("write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         let f = "fn volume_write_contacted<'c>(";
         let start = prod.find(f).unwrap_or_else(|| panic!("no {f}"));
         let end = prod[start..].find("\n}\n").unwrap() + start;
@@ -12795,7 +12795,7 @@ mod tests {
     #[test]
     fn the_host_preflight_sits_between_the_fact_checks_and_the_drive() {
         const SRC: &str = include_str!("write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         let f = "fn volume_write_contacted<'c>(";
         let start = prod.find(f).unwrap_or_else(|| panic!("no {f}"));
         let end = prod[start..].find("\n}\n").unwrap() + start;
@@ -12836,7 +12836,7 @@ mod tests {
     #[test]
     fn volume_resume_asks_the_host_preflight_between_its_refusals_and_the_drive() {
         const SRC: &str = include_str!("write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: split found tests"
@@ -12916,7 +12916,7 @@ mod tests {
     #[test]
     fn every_health_writer_passes_its_contact() {
         const SRC: &str = include_str!("write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: the production half was separated from the tests"
@@ -13007,7 +13007,7 @@ mod tests {
     #[test]
     fn the_feed_ratio_is_assessed_once_after_the_write_sweep_recorded_always_warned_unsuppressed() {
         const SRC: &str = include_str!("write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: production half separated"
@@ -23362,12 +23362,9 @@ mod tests {
                 ("cli/restore.rs", include_str!("../cli/restore.rs")),
                 ("cli/catalog.rs", include_str!("../cli/catalog.rs")),
             ];
-            let production = |src: &'static str| -> &'static str {
-                match src.find("#[cfg(test)]\nmod tests") {
-                    Some(i) => &src[..i],
-                    None => src,
-                }
-            };
+            // Every `#[cfg(test)]` module dropped, wherever it stands (issue
+            // #654, the shared cut).
+            let production = crate::source_walk::production_text;
             let mut checks = 0;
             let mut with_reads = 0;
             for (name, src) in files {
@@ -23552,12 +23549,9 @@ mod tests {
             // `ensure_medium_loaded`, pinned in order below, not a read
             // path's `check_read_contact`.
             let erase = src.join("volume").join("erase.rs");
-            let production = |text: &str| -> String {
-                match text.find("#[cfg(test)]\nmod tests") {
-                    Some(i) => text[..i].to_string(),
-                    None => text.to_string(),
-                }
-            };
+            // Every `#[cfg(test)]` module dropped, wherever it stands (issue
+            // #654, the shared cut).
+            let production = crate::source_walk::production_text;
             let (mut reads, mut writes) = (0, 0);
             let mut files = Vec::new();
             for entry in walkdir::WalkDir::new(&src)
@@ -32531,7 +32525,7 @@ mod tests {
         #[test]
         fn the_rehearsal_and_the_write_build_through_the_same_function() {
             const SRC: &str = include_str!("write.rs");
-            let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let prod = crate::source_walk::production_text(SRC);
             assert_eq!(
                 prod.matches("build::build(").count()
                     + prod.matches("build::build_with_plan_bound(").count(),

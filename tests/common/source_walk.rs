@@ -1,16 +1,18 @@
-//! The Rust source walk the source scans share (ADR-0012 item 344): a
-//! file's code apart from its comments and literals, its test modules
-//! dropped (`#[cfg(test)] mod x { … }` cut by brace matching, and every file
-//! a `#[cfg(test)] mod x;` declares), and the crate's `src/` tree. Moved
-//! unchanged out of `tests/coverage_owns_volume_status.rs`; included by
-//! `#[path]` in each scan (`coverage_owns_volume_status`,
-//! `tape_map_owns_its_reads`), not through `tests/common/mod.rs`.
-//!
-//! An inline `#[cfg(test)]` on a function is NOT test code for this walk
-//! (its body stays scanned).
-
-// Each scan uses the part of the walk it needs.
-#![allow(dead_code)]
+// The Rust source walk the source scans share (ADR-0012 item 344): a
+// file's code apart from its comments and literals, its test modules
+// dropped (`#[cfg(test)] mod x { … }` cut by brace matching, and every file
+// a `#[cfg(test)] mod x;` declares), and the crate's `src/` tree. Moved
+// unchanged out of `tests/coverage_owns_volume_status.rs`; included by
+// `#[path]` in each tests/ scan (`coverage_owns_volume_status`,
+// `tape_map_owns_its_reads`, `sg_boundary`), not through
+// `tests/common/mod.rs`, and by `include!` into the library's
+// `#[cfg(test)] source_walk` module (lib.rs) for the in-crate scans (issue
+// #654): one cut for every production-text scan. Plain `//` comments and no
+// inner attribute, so `include!` takes it; each includer allows dead code.
+// Its own tests are `source_walk_tests.rs` beside it, run once, in the lib.
+//
+// An inline `#[cfg(test)]` on a function or a statement is NOT test code
+// for this walk (its body stays scanned): a scan that reads it errs strict.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -161,6 +163,17 @@ pub(crate) fn mod_decl_at(s: &[u8], mut j: usize) -> Option<(String, Option<Stri
     matches!(s.get(k), Some(b'{') | Some(b';')).then(|| (name.to_string(), path, k))
 }
 
+/// `src`'s production text, the one cut every production-text source scan
+/// shares (issue #654): EVERY `#[cfg(test)]` module with a body dropped,
+/// whatever its name (`tests`, `density_tests`, `shared_place_log`) or
+/// visibility (`mod`, `pub(crate) mod`), wherever it stands (mid-file
+/// included, so the production after it is kept), braces matched past
+/// comments and literals. Dropped modules are blanked to their newlines, so
+/// line numbers hold.
+pub(crate) fn production_text(src: &str) -> String {
+    production(src).text
+}
+
 pub(crate) fn production(src: &str) -> Production {
     let s = src.as_bytes();
     let mut text = String::with_capacity(src.len());
@@ -286,4 +299,20 @@ pub(crate) fn tree() -> Tree {
         }
     }
     Tree { files, test_only }
+}
+
+/// Every `src/**/*.rs` file production reaches (the [`Tree::test_only`]
+/// files skipped), as `(path relative to src/, production text)`, sorted by
+/// path.
+pub(crate) fn production_sources() -> Vec<(String, String)> {
+    let tree = tree();
+    let src = crate_root().join("src");
+    tree.files
+        .iter()
+        .filter(|(path, _)| !tree.test_only.contains(*path))
+        .map(|(path, text)| {
+            let rel = path.strip_prefix(&src).unwrap().to_string_lossy();
+            (rel.replace('\\', "/"), production_text(text))
+        })
+        .collect()
 }

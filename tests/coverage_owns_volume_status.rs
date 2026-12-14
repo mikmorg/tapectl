@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "common/source_walk.rs"]
+#[allow(dead_code)]
 mod source_walk;
 use source_walk::*;
 

@@ -6393,7 +6393,7 @@ mod tests {
             assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
 
             let collection = include_str!("collection.rs");
-            let collection = collection.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let collection = crate::source_walk::production_text(collection);
             let ending = &collection[collection.find("fn cmd_run(").unwrap()..];
             assert!(
                 ending.contains("summary.line()")
@@ -6717,10 +6717,7 @@ mod tests {
             // their own release step, so a release inside it would double up.
             // Its production code only: its tests may build a catalog with
             // the release module's fixtures (the copy summary's does).
-            let write_rs = include_str!("../volume/write.rs")
-                .split("#[cfg(test)]\nmod tests")
-                .next()
-                .unwrap();
+            let write_rs = crate::source_walk::production_text(include_str!("../volume/write.rs"));
             assert!(
                 write_rs.contains("pub fn volume_write<'c>("),
                 "positive control: the split kept volume::write's production code"
@@ -7923,7 +7920,7 @@ mod tests {
             }
 
             const SRC: &str = include_str!("volume.rs");
-            let prod = SRC.split("#[cfg(test)]").next().unwrap();
+            let prod = crate::source_walk::production_text(SRC);
             let arm = &prod[prod.find("VolumeCommands::Write {\n").unwrap()
                 ..prod.find("VolumeCommands::Resume {\n").unwrap()];
             assert_eq!(
@@ -8671,7 +8668,8 @@ mod tests {
         #[test]
         fn run_routes_to_through_the_swap_unconditionally() {
             let src = include_str!("volume.rs");
-            let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+            assert!(src.contains("#[cfg(test)]\nmod tests"));
+            let prod = crate::source_walk::production_text(src);
             let start = prod
                 .find("        VolumeCommands::Compact {")
                 .expect("run's Compact arm");

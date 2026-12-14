@@ -1423,29 +1423,21 @@ pub(crate) mod tests {
              a row is"
         );
 
-        // Half two: the writers. Read every source file except this one.
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let this_file = src.join("tape").join("contact.rs");
+        // Half two: the writers. Read every production source file except
+        // this one.
         let mut corpus = String::new();
-        for entry in walkdir::WalkDir::new(&src)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            if entry.path() == this_file || entry.path().extension().is_none_or(|x| x != "rs") {
+        for (path, prod) in crate::source_walk::production_sources() {
+            if path == "tape/contact.rs" {
                 continue;
             }
-            // Issue #332: the production half only, comment lines dropped,
+            // Issue #332: the production text only, comment lines dropped,
             // exactly as the identity-reason scan below reads it — a test
-            // module or a doc cross-reference is not a writer.
-            if let Ok(text) = std::fs::read_to_string(entry.path()) {
-                let prod = match text.find("#[cfg(test)]\nmod tests") {
-                    Some(i) => &text[..i],
-                    None => &text[..],
-                };
-                for line in prod.lines().filter(|l| !l.trim_start().starts_with("//")) {
-                    corpus.push_str(line);
-                    corpus.push('\n');
-                }
+            // module or a doc cross-reference is not a writer. Issue #654:
+            // every `#[cfg(test)]` module dropped, wherever it stands, and
+            // the files only `#[cfg(test)]` reaches skipped.
+            for line in prod.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                corpus.push_str(line);
+                corpus.push('\n');
             }
         }
         // Positive control on the scan itself: a corpus that read nothing
@@ -1511,20 +1503,15 @@ pub(crate) mod tests {
     /// production half is read as well.
     #[test]
     fn every_identity_reason_has_a_production_writer() {
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let this_file = src.join("tape").join("contact.rs");
-        let production = |text: &str| -> String {
-            match text.find("#[cfg(test)]\nmod tests") {
-                Some(i) => text[..i].to_string(),
-                None => text.to_string(),
-            }
-        };
+        // Issue #654: every `#[cfg(test)]` module dropped, wherever it
+        // stands (this file's is `pub(crate) mod tests`).
+        let production = crate::source_walk::production_text;
 
         // The names behind the values: parsed from the declarations, and
         // required to be exactly the list — a declared reason missing from
         // the list, or a listed value with no declaration, fails here.
-        let this = std::fs::read_to_string(&this_file).unwrap();
-        let declared: Vec<(String, String)> = production(&this)
+        let this = include_str!("contact.rs");
+        let declared: Vec<(String, String)> = production(this)
             .lines()
             .filter_map(|l| {
                 let rest = l.trim_start().strip_prefix("pub const REASON_")?;
@@ -1543,18 +1530,8 @@ pub(crate) mod tests {
         );
 
         let mut corpus = String::new();
-        for entry in walkdir::WalkDir::new(&src)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            if entry.path().extension().is_none_or(|x| x != "rs") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(entry.path()) else {
-                continue;
-            };
-            let mut prod = production(&text);
-            if entry.path() == this_file {
+        for (path, mut prod) in crate::source_walk::production_sources() {
+            if path == "tape/contact.rs" {
                 let start = prod
                     .find("pub const IDENTITY_REASONS")
                     .expect("the list is declared here");

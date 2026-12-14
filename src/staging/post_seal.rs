@@ -569,11 +569,15 @@ mod tests {
     /// `DEFAULT_BLOCK_SIZE` and `crate::cli::consent` on purpose.
     #[test]
     fn only_the_follow_through_releases_after_a_seal() {
-        fn production(name: &str, src: &'static str) -> &'static str {
+        // Every `#[cfg(test)]` module dropped, wherever it stands (issue
+        // #654, the shared cut).
+        fn production(name: &str, src: &'static str) -> String {
             assert!(!src.is_empty(), "{name}: read nothing");
-            let (production, _) = src
-                .split_once("#[cfg(test)]\nmod tests")
-                .unwrap_or_else(|| panic!("{name}: no test module to cut at"));
+            let production = crate::source_walk::production_text(src);
+            assert!(
+                production.len() < src.len(),
+                "{name}: no test module to cut at"
+            );
             production
         }
         let callers = [
@@ -601,7 +605,7 @@ mod tests {
                 production("volume/write.rs", include_str!("../volume/write.rs")),
             ),
         ];
-        for (name, src) in callers {
+        for (name, src) in &callers {
             for primitive in ["unit_ids_written_to(", "release_if_covered_holding("] {
                 assert!(
                     !src.contains(primitive),
@@ -610,7 +614,7 @@ mod tests {
                 );
             }
         }
-        for (name, src) in [callers[2], callers[3]] {
+        for (name, src) in [&callers[2], &callers[3]] {
             for up in [
                 "cli::volume::move_after_write",
                 "cli::volume::release_staging_after_write",

@@ -904,7 +904,7 @@ mod tests {
         // own site is gone; write.rs is still read for a site of its own.
         const SWEEP: &str = include_str!("contact_runner/sweep.rs");
         const SRC: &str = include_str!("../volume/write.rs");
-        let write_prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let write_prod = crate::source_walk::production_text(SRC);
         assert!(
             write_prod.len() < SRC.len(),
             "positive control: write.rs's test module was separated"
@@ -2074,20 +2074,12 @@ mod tests {
         }
     }
 
-    /// The production half of a source file for the scans below: cut at
-    /// its test module, spelled either way this crate spells it
-    /// (`mod tests`, `pub(crate) mod tests`), comment lines dropped (a doc
-    /// may name what it describes).
+    /// The production half of a source file for the scans below: every
+    /// `#[cfg(test)]` module dropped, whatever its name or visibility and
+    /// wherever it stands (issue #654, the shared cut), comment lines
+    /// dropped (a doc may name what it describes).
     fn production_half(src: &str) -> String {
-        let cut = [
-            "#[cfg(test)]\nmod tests",
-            "#[cfg(test)]\npub(crate) mod tests",
-        ]
-        .iter()
-        .filter_map(|c| src.find(c))
-        .min()
-        .unwrap_or(src.len());
-        src[..cut]
+        crate::source_walk::production_text(src)
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
@@ -2157,7 +2149,7 @@ mod tests {
     /// scans skip them; R13 checks each is there and was skipped. A new one
     /// not listed reads as production, which errs strict, never vacuous.
     /// (A `#[cfg(test)]` module inline in a file's production region, such
-    /// as write.rs's `shared_place_log`, is still read; that too errs strict.)
+    /// as write.rs's `shared_place_log`, is cut like any other, issue #654.)
     const TEST_ONLY_FILES: &[&str] = &[
         "crypto/cctv_tests.rs",
         "for_location/two_places_proofs.rs",

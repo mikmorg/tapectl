@@ -1321,12 +1321,13 @@ mod tests {
         );
     }
 
-    /// The production source of `name`'s body in `file`'s non-test part.
-    fn body_of(src: &'static str, name: &str) -> &'static str {
-        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+    /// The production source of `name`'s body in `file`'s non-test part
+    /// (every `#[cfg(test)]` module dropped, issue #654's shared cut).
+    fn body_of(src: &str, name: &str) -> String {
+        let prod = crate::source_walk::production_text(src);
         let start = prod.find(name).unwrap_or_else(|| panic!("no {name}"));
         let end = prod[start..].find("\n}\n").unwrap() + start;
-        &prod[start..end]
+        prod[start..end].to_string()
     }
 
     /// Issue #370, by construction: `stage_create` creates no file itself —
@@ -1351,14 +1352,12 @@ mod tests {
         }
         // The slices come from the cutter's sink (`staging::archive`), which
         // creates nothing itself either.
-        let archive = include_str!("archive.rs");
         // archive.rs has an inline `#[cfg(test)]` statement (the bound hook's
-        // `let`) well before its test-only modules: the split is at the first
-        // module, or the scan stops short of the production code after it.
-        let archive = archive
-            .split("#[cfg(test)]\npub(crate) mod ")
-            .next()
-            .unwrap();
+        // `let`) well before its test-only modules: the cut drops the
+        // modules only (issue #654's shared cut, every `#[cfg(test)]` module
+        // wherever it stands), or the scan stops short of the production code
+        // after the inline item.
+        let archive = crate::source_walk::production_text(include_str!("archive.rs"));
         assert!(
             archive.lines().count() > 400 && archive.contains(".create_slice("),
             "positive control: the scan covers archive.rs's production code past its \
@@ -1373,14 +1372,11 @@ mod tests {
             early.lines().count() < archive.lines().count(),
             "positive control: the old split, at the first #[cfg(test)], was the short one"
         );
-        // And the split's own control: a creation placed after the inline
+        // And the cut's own control: a creation placed after the inline
         // item and before the test-only modules is inside what is scanned.
         let planted =
             "a\n#[cfg(test)]\nlet x = 1;\nfs::write(p, b)\n#[cfg(test)]\npub(crate) mod hook {}\n";
-        let scanned = planted
-            .split("#[cfg(test)]\npub(crate) mod ")
-            .next()
-            .unwrap();
+        let scanned = crate::source_walk::production_text(planted);
         assert!(CREATES.iter().any(|c| scanned.contains(c)), "{scanned}");
         let missed = planted.split("#[cfg(test)]").next().unwrap();
         assert!(!CREATES.iter().any(|c| missed.contains(c)), "{missed}");
@@ -1398,7 +1394,7 @@ mod tests {
             "positive control: stage_create_inner goes through StagingDir"
         );
         let src = include_str!("files.rs");
-        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(src);
         let creations: usize = CREATES.iter().map(|c| prod.matches(c).count()).sum();
         let prepare = body_of(src, "pub(crate) fn prepare(");
         let create_slice = body_of(src, "pub(crate) fn create_slice(");
