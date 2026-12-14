@@ -417,7 +417,9 @@ step_vol_init() { TCTL volume init "$LABEL" --device "$TAPE_DEV"; }
 # a finding (another worker's cargo), and which a non-interactive run without
 # --yes declines as an ADR-0008 Tier-2 question. The findings still print
 # ("host check: ..." lines, never "warning: volume"). --yes reaches no other
-# question on `volume write`, and no Tier-3 refusal.
+# question on `volume write`, and no Tier-3 refusal. Every `volume resume`
+# passes it for the same reason: the resume asks the same question since
+# ADR-0012 item 346 (Q6). tests/scripts_answer_the_host_question.rs holds both.
 step_vol_write() { TCTL volume write "$LABEL" --device "$TAPE_DEV" --yes; }
 # `volume verify --json`, judged on its EXIT STATUS as well as its report
 # (issue #415). Every verify step used to be `verify --json | tee` followed by
@@ -1790,7 +1792,7 @@ step_resume_bot() {
     && TCTL volume init "$RLABEL1" --device "$TAPE_DEV" \
     && interrupt_write_parked "$RLABEL1" \
     && assert_interrupted "$RLABEL1" 0 0 \
-    && TCTL volume resume "$RLABEL1" --device "$TAPE_DEV" \
+    && TCTL volume resume "$RLABEL1" --device "$TAPE_DEV" --yes \
     && assert_sealed "$RLABEL1"
 }
 
@@ -1808,7 +1810,7 @@ step_resume_midwrite() {
          WHERE v.label='$RLABEL2' AND wp.status='written'" \
         "at least one slice confirmed written (reposition arm)" \
     && assert_interrupted "$RLABEL2" 1 100000 \
-    && TCTL volume resume "$RLABEL2" --device "$TAPE_DEV" \
+    && TCTL volume resume "$RLABEL2" --device "$TAPE_DEV" --yes \
     && assert_sealed "$RLABEL2"
 }
 
@@ -1827,7 +1829,7 @@ step_resume_after_crash() {
          WHERE v.label='$RLABEL3' AND w.status='in_progress'" \
         "the session to start writing, then KILL it uncleanly" KILL \
     && assert_crashed "$RLABEL3" \
-    && TCTL volume resume "$RLABEL3" --device "$TAPE_DEV" \
+    && TCTL volume resume "$RLABEL3" --device "$TAPE_DEV" --yes \
     && assert_sealed "$RLABEL3"
 }
 
@@ -2008,7 +2010,7 @@ step_tier3_floor_unconfirmed() {
     && interrupt_write_after_seal "$RLABEL4" \
     && assert_sealed_but_unconfirmed "$RLABEL4" \
     && assert_retire_refused "$RLABEL4" unitA yes \
-    && TCTL volume resume "$RLABEL4" --device "$TAPE_DEV" \
+    && TCTL volume resume "$RLABEL4" --device "$TAPE_DEV" --yes \
     && assert_sealed "$RLABEL4" \
     && assert_retire_refused "$RLABEL4" unitA no
 }

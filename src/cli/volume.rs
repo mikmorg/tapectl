@@ -2569,6 +2569,7 @@ pub fn run(
                         for_location: steps.for_location.clone(),
                         keep_staging: keep == StagingKeep::All,
                         keep_staging_for_locations: keep == StagingKeep::UntilEveryLocation,
+                        allow_missing_escrow: *allow_missing_escrow,
                     }
                     .flags(),
                 },
@@ -2649,7 +2650,9 @@ pub fn run(
                         allow_missing_escrow: false,
                         prewrite_hash: *prewrite_hash,
                         full_confirm: *full_confirm,
-                        assume_yes: false,
+                        // The global `--yes`: the quiet-host question, as
+                        // `volume write` asks it (ADR-0012 item 346).
+                        assume_yes: yes,
                     },
                     move_to: move_to.clone(),
                     keep_staging: *keep_staging,

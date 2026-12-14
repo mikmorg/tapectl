@@ -249,7 +249,8 @@ struct Built {
 }
 
 fn build_tape(h: &Home) -> Built {
-    let units = write::staged_build_units(&h.conn).expect("the staged selection");
+    let units =
+        write::staged_build_units(&h.conn, &Config::default()).expect("the staged selection");
     let ids: Vec<i64> = units.iter().map(|u| u.stage_set_id).collect();
     let work = tempfile::tempdir().unwrap();
     let index = index::generate_files(
@@ -1324,7 +1325,9 @@ fn a_unit_whose_file_table_was_deleted_is_refused_by_name() {
             params![units[1].stage_set_id],
         )
         .unwrap();
-    let err = write::staged_build_units(&h.conn).unwrap_err().to_string();
+    let err = write::staged_build_units(&h.conn, &Config::default())
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains(&format!(
             "{UNIT_B} v1 (stage set {})",

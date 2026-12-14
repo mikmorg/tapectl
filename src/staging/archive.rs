@@ -1058,8 +1058,8 @@ impl<S: Slices> Sink for StageSink<'_, S> {
         ))
     }
 
-    fn member(&mut self, start: u64, len: u64) -> Result<u64> {
-        self.cutter.member(start, len)
+    fn member(&mut self, _start: u64, len: u64) -> Result<u64> {
+        self.cutter.place(len)
     }
 
     fn bytes(&mut self, bytes: &[u8]) -> Result<()> {
@@ -1075,8 +1075,8 @@ impl<S: Slices> Sink for StageSink<'_, S> {
         Ok(())
     }
 
-    fn tail(&mut self, start: u64, len: u64) -> Result<()> {
-        self.cutter.tail(start, len).map(|_| ())
+    fn tail(&mut self, _start: u64, len: u64) -> Result<()> {
+        self.cutter.place(len).map(|_| ())
     }
 }
 

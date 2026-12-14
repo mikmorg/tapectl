@@ -2,10 +2,9 @@
 //! members (`volume-format-v3.md` §3.3; ADR-0012 item 283; the plan's D3;
 //! invariant 13).
 //!
-//! The stream reader (`tar::stream`) gives the cutter each member's start
-//! and whole length before any of its bytes ([`Cutter::member`]), and the
-//! stream's tail the same way ([`Cutter::tail`]). The cutter places them in
-//! stream order:
+//! The stream reader (`tar::stream`) gives the cutter each member's whole
+//! length before any of its bytes, and the stream's tail the same way
+//! ([`Cutter::place`]). The cutter places them in stream order:
 //!
 //! - a member that fits in what is left of the slice goes into it;
 //! - a member that does not fit, and is no larger than `slice_size`, ends
@@ -91,9 +90,9 @@ impl<S: Slices> Cutter<S> {
         self.out.begin(self.n, continues)
     }
 
-    /// Place a member (or the tail) of `len` bytes; returns the slice it
-    /// begins in.
-    fn place(&mut self, len: u64) -> Result<u64> {
+    /// A member, or the stream's tail, of `len` bytes begins; returns the
+    /// slice it begins in.
+    pub(crate) fn place(&mut self, len: u64) -> Result<u64> {
         if self.owed != 0 {
             return Err(TapectlError::Other(format!(
                 "the cutter was given a new member with {} bytes of the last one owed",
@@ -113,16 +112,6 @@ impl<S: Slices> Cutter<S> {
         self.owed = len;
         self.run = len > self.slice_size;
         Ok(self.n)
-    }
-
-    /// A member begins: its start in the stream and its whole length.
-    pub(crate) fn member(&mut self, _start: u64, len: u64) -> Result<u64> {
-        self.place(len)
-    }
-
-    /// The stream's tail begins.
-    pub(crate) fn tail(&mut self, _start: u64, len: u64) -> Result<u64> {
-        self.place(len)
     }
 
     /// The stream's next bytes, those of the member or tail last placed.
@@ -210,7 +199,7 @@ mod tests {
         let mut rows = Vec::new();
         let mut at = 0u64;
         for (i, &len) in lens.iter().enumerate() {
-            let slice = c.member(at, len).unwrap();
+            let slice = c.place(len).unwrap();
             let data = vec![i as u8; len as usize];
             for piece in data.chunks(chunk) {
                 c.bytes(piece).unwrap();
@@ -228,7 +217,7 @@ mod tests {
             at += len;
         }
         if tail > 0 {
-            c.tail(at, tail).unwrap();
+            c.place(tail).unwrap();
             c.bytes(&vec![0xff; tail as usize]).unwrap();
         }
         let (n, mem) = c.finish().unwrap();
@@ -384,7 +373,7 @@ mod tests {
     #[test]
     fn bytes_past_what_a_member_owes_are_refused() {
         let mut c = Cutter::new(1024, Mem::default()).unwrap();
-        c.member(0, 512).unwrap();
+        c.place(512).unwrap();
         assert!(c.bytes(&[0; 513]).is_err());
     }
 }

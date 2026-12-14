@@ -144,6 +144,8 @@ are left as, so a script knows what to do next without parsing the message:
 `volume rewrite` uses the same table: a refusal in its preflight, the staged-slice re-read, the
 capacity rehearsal or the consent exits 2 with the tape untouched; once the source is retired or
 its cartridge erased, a stop exits **4** and `tapectl volume rewrite --resume NEW` finishes it.
+A `--resume` with the erase still to run rehearses the write again first (with the flags it is
+given, `--allow-missing-escrow` included), and a refusal there leaves the cartridge unerased.
 
 `collection run` writes one copy per run, and exits with the worst outcome
 among its copies, in the order 6, 5, 4, 3, 2, 0: a run with any copy
@@ -355,7 +357,7 @@ answers a prompt.
 
 | Command | Tier-2 prompt answered by |
 |---|---|
-| `volume write` (quiet-host pre-flight) | `--yes` |
+| `volume write`, `volume resume`, `volume rewrite` (quiet-host pre-flight) | `--yes` |
 | `stage create`, `collection run`, `quick-archive` (a staging directory that may be too small) | `--yes` |
 | `volume retire`, `volume abort` | `--yes` |
 | `volume compact-finish`, and step 3 of `volume compact` | `--yes` or `--force` |
@@ -1745,7 +1747,9 @@ to.
 A drive fed more slowly than it streams stops and restarts, which wastes tape.
 A process killed for memory mid-write costs the whole session. So before
 `volume write` touches the drive, it runs the same check as
-[`tapectl host check`](cli/host.md#tapectl-host-check). A quiet host is never
+[`tapectl host check`](cli/host.md#tapectl-host-check) (so does `volume
+resume`, its error naming `volume resume "<label>"`, and `volume rewrite`, once
+per run). A quiet host is never
 asked anything. When something trips, you get a Tier-2 prompt with the
 findings as its facts. In a non-interactive session without `--yes`, the
 write refuses:
@@ -1937,8 +1941,8 @@ only for copying a dying pre-escrow tape forward. See
 ### An unfinished write session
 
 ```text
-error: volume "<label>" already has an unresolved write session (status planned/in_progress/interrupted). If it
-was interrupted, reload the same cartridge and run `tapectl volume resume <label>` — ...
+error: volume "<label>" already has an unresolved write session (status in_progress/interrupted). If it was
+interrupted, reload the same cartridge and run `tapectl volume resume <label>` — ...
 ```
 
 An earlier write stopped part-way. A fresh write would not match what is
@@ -1947,6 +1951,12 @@ already on the tape, so the session is resumed, never rewritten:
 ```bash
 tapectl volume resume L6-0003
 ```
+
+A session that was planned and never started is refused in its own words:
+``already has an unresolved write session that was planned and never
+started, so nothing reached the tape and there is nothing to resume``. Clear
+it with `tapectl volume abort <label>` and run `tapectl volume write <label>`
+again.
 
 `volume resume` explains itself when there is nothing it can pick up:
 
@@ -2265,11 +2275,17 @@ That hash-mismatch abort is now **how a slice that rotted in staging is
 caught**. Since 1.0.3 the write no longer reads every staged slice in full
 before the tape moves (it checks each one exists at its recorded size); the
 bytes are hashed as they stream to the drive, and a mismatch stops the write
-before anything is sealed (ADR-0012, 2026-09-30). To recover, find the unit
-the slice belongs to: the `expected` hash in the message is that slice's
-recorded hash, and every stage report lists its slices' hashes, so
-`grep -l <expected hash> <home>/stage-reports/*` names the unit and version.
-Re-stage it, then write the cartridge again from the beginning:
+before anything is sealed (ADR-0012, 2026-09-30). The message names the
+slice: its unit, version and number, and the staged file. It also gives the
+command that replaces the slice: reading it back from a sealed copy with
+`volume read-slices` when one exists, or else re-staging it. The write also
+leaves a mark beside the staged file (`<file>.hash-mismatch`). Until that slice
+matches its hash again, the next `volume write` refuses it by name before the
+tape moves, instead of writing every file before it again and aborting at the
+same place. Re-staging removes the mark along with the file. A slice that
+matches again, for example one that was put back whole, loses its mark at the
+next write's check. Replace the slice, then write the cartridge again from the
+beginning:
 
 ```bash
 tapectl stage clean --force --unit <unit> --version <n>
@@ -2282,6 +2298,22 @@ beginning of the same tape; re-initialising it first is not needed. Pass
 `--prewrite-hash` to `volume write` (or `volume resume`) to have every staged
 slice fully hashed before the tape moves — it costs one extra full read of the
 batch, and a mismatch is then refused before any tape I/O.
+
+A mismatch can also come while a file is written again after the drive refused
+a write with Logical Block Protection armed (ADR-0012 item 174; the message
+begins `on the re-send after a refusal under Logical Block Protection`). That
+one exits 4 and leaves the session open, not aborted. The slice is named and
+marked in the same way. But `volume resume` does not read the mark: it would
+send the same file again and stop at the same place. A slice staged again is
+also not the one the session recorded. So clear the session first, then
+replace the slice and write the volume again:
+
+```bash
+tapectl volume abort <label>
+tapectl stage clean --force --unit <unit> --version <n>
+tapectl stage create <unit> --version <n>
+tapectl volume write <label>
+```
 
 What an abort leaves behind:
 

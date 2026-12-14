@@ -74,6 +74,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::db::busy::{self, BusyPolicy};
 use crate::error::{Result, TapectlError};
 use crate::pipeline::{self, BufferPool, Verdict};
+use crate::staging;
 use crate::store::{
     Checkpoint, Checkpoints, ConfirmPlan, EarlyWarning, Evidence, Protection, ReadOrder,
     SealLocation, SmallRead, Store, Tier,
@@ -624,13 +625,16 @@ pub const WRITE_INTENT_FILE: &str = "write-intent.json";
 
 /// What a write asked for once its tape is sealed (ADR-0012 item 215):
 /// `volume write`'s `--full-confirm`, `--move-to`, `--for-location`,
-/// `--keep-staging` and `--keep-staging-for-locations`. The write records it
-/// in its session directory before any byte reaches the tape
+/// `--keep-staging` and `--keep-staging-for-locations`; and the one waiver
+/// its validation took, `--allow-missing-escrow` (W1, ADR-0012 item 347
+/// Q15), which a resume's revalidation applies as the write did. The write
+/// records it in its session directory before any byte reaches the tape
 /// ([`Self::record`]), so a stop at any point leaves it, and `volume resume`
 /// reads it back ([`InterruptedSession::recorded_intent`]) and keeps it.
 ///
 /// Missing keys read as off (`serde(default)`), so the record can gain a key
-/// without a resume misreading an older one.
+/// without a resume misreading an older one; the waiver is written only when
+/// it is on, so a record without it is the bytes it always was.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct WriteIntent {
@@ -647,6 +651,12 @@ pub struct WriteIntent {
     /// `--keep-staging-for-locations`: the staging is released only once
     /// every per-location copy target is met.
     pub keep_staging_for_locations: bool,
+    /// `--allow-missing-escrow`: a staged set the escrow key cannot open is
+    /// written anyway (`docs/design-errata.md` §2.16, ADR-0005). Not a
+    /// post-seal step: the resume's revalidation waives what the write's
+    /// validation waived.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_missing_escrow: bool,
 }
 
 impl WriteIntent {
@@ -691,8 +701,8 @@ impl WriteIntent {
 
     /// The flags this intent stands for, as `volume write` takes them, in
     /// one order: `--full-confirm`, then `--for-location X` or `--move-to
-    /// Y`, then the staging flag. Empty when it asks for nothing a bare
-    /// `volume resume` would not do.
+    /// Y`, then the staging flag, then `--allow-missing-escrow`. Empty when
+    /// it asks for nothing a bare `volume resume` would not do.
     pub fn flags(&self) -> Vec<String> {
         let mut flags = Vec::new();
         if self.full_confirm {
@@ -712,6 +722,9 @@ impl WriteIntent {
         }
         if self.keep_staging_for_locations {
             flags.push("--keep-staging-for-locations".to_string());
+        }
+        if self.allow_missing_escrow {
+            flags.push("--allow-missing-escrow".to_string());
         }
         flags
     }
@@ -1970,12 +1983,6 @@ impl PlannedSession {
 }
 
 impl InterruptedSession {
-    /// The Layout this session will resume against. Exposed because the CLI
-    /// orchestrator (`write::volume_resume`) needs it BEFORE `resume`
-    /// consumes `self`: the tenant-envelope entries are where a restarted
-    /// process learns which tenants' keys to require (there is no staged
-    /// batch to derive them from), and the post-confirm bookkeeping needs the
-    /// slice entries.
     /// Why execution stopped, when it was not an interrupt (issue #408): a
     /// staged file that could not be read, or a drive error other than a
     /// full medium. `None` for SIGINT.
@@ -1993,6 +2000,12 @@ impl InterruptedSession {
         }
     }
 
+    /// The Layout this session will resume against. Exposed because the CLI
+    /// orchestrator (`write::volume_resume`) needs it BEFORE `resume`
+    /// consumes `self`: the tenant-envelope entries are where a restarted
+    /// process learns which tenants' keys to require (there is no staged
+    /// batch to derive them from), and the post-confirm bookkeeping needs the
+    /// slice entries.
     pub fn layout(&self) -> &super::layout_model::Layout {
         &self.built.layout
     }
@@ -2087,9 +2100,9 @@ impl InterruptedSession {
     /// [`Self::load`]'s refusal when one volume's `writes` rows in `status`
     /// name more than one session directory. The directories are listed
     /// plainly, comma-separated — Rust's `{:?}` of the Vec until issue #357.
-    fn session_dirs_disagree(volume_id: i64, status: &str, dirs: &[&str]) -> TapectlError {
+    fn session_dirs_disagree(label: &str, status: &str, dirs: &[&str]) -> TapectlError {
         TapectlError::Other(format!(
-            "volume {volume_id}: its {status} `writes` rows name {} different session \
+            "volume \"{label}\": its {status} `writes` rows name {} different session \
              directories ({}) — these are not one write session, and resuming would \
              mix frozen files from different builds. Resolve by hand before retrying.",
             dirs.len(),
@@ -2152,6 +2165,19 @@ impl InterruptedSession {
         ))))
     }
 
+    /// `volume_id`'s label, for [`Self::load`]'s refusals before the frozen
+    /// Layout (which carries it) is read: asked only on those paths, so a
+    /// session that loads asks nothing more. A catalog that cannot answer
+    /// gives the volume's id.
+    fn label_for_refusal(conn: &Connection, volume_id: i64) -> String {
+        conn.query_row(
+            "SELECT label FROM volumes WHERE id = ?1",
+            params![volume_id],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| format!("id {volume_id}"))
+    }
+
     /// The shared loader behind [`Self::rehydrate`] and
     /// [`Self::adopt_aborted`]: every `writes` row of `volume_id` in
     /// `status`, their one shared session directory, and the frozen Layout
@@ -2183,12 +2209,12 @@ impl InterruptedSession {
             .iter()
             .map(|(id, _, dir)| {
                 dir.as_deref().ok_or_else(|| {
+                    let label = Self::label_for_refusal(conn, volume_id);
                     TapectlError::Other(format!(
-                        "volume {volume_id}: {status} write {id} has no recorded session \
-                         directory (it predates migration 006). The frozen staging files are \
-                         the rewrite source; without them this session cannot be resumed, only \
-                         aborted — mark its `writes` rows aborted and start a fresh write to a \
-                         blank cartridge."
+                        "volume \"{label}\": {status} write {id} has no recorded session \
+                         directory. The frozen staging files are the rewrite source; without \
+                         them {}",
+                        without_frozen_files(&label, status)
                     ))
                 })
             })
@@ -2196,23 +2222,30 @@ impl InterruptedSession {
         dirs.sort_unstable();
         dirs.dedup();
         if dirs.len() > 1 {
-            return Err(Self::session_dirs_disagree(volume_id, status, &dirs));
+            return Err(Self::session_dirs_disagree(
+                &Self::label_for_refusal(conn, volume_id),
+                status,
+                &dirs,
+            ));
         }
         let session_dir = Path::new(dirs[0]).to_path_buf();
 
         let sidecar = session_dir.join(super::build::LAYOUT_SIDECAR);
         let json = std::fs::read(&sidecar).map_err(|e| {
+            let label = Self::label_for_refusal(conn, volume_id);
             TapectlError::Other(format!(
-                "volume {volume_id}: cannot read the frozen layout at {}: {e}. The frozen \
-                 staging files are the rewrite source; without them this session cannot be \
-                 resumed, only aborted (the Layout cannot be rebuilt — its ID thunk embeds a \
-                 `created_at` and a MAM load count that no longer exist).",
-                sidecar.display()
+                "volume \"{label}\": cannot read the frozen layout at {}: {e}. The frozen \
+                 staging files are the rewrite source, and the Layout cannot be rebuilt (its \
+                 ID thunk embeds a `created_at` and a MAM load count that no longer exist); \
+                 without them {}",
+                sidecar.display(),
+                without_frozen_files(&label, status)
             ))
         })?;
         let layout: super::layout_model::Layout = serde_json::from_slice(&json).map_err(|e| {
             TapectlError::Other(format!(
-                "volume {volume_id}: the frozen layout at {} is unparseable: {e}",
+                "volume \"{}\": the frozen layout at {} is unparseable: {e}",
+                Self::label_for_refusal(conn, volume_id),
                 sidecar.display()
             ))
         })?;
@@ -2407,9 +2440,10 @@ impl InterruptedSession {
                      {detail}. Re-entering confirm on the recorded seal needs this session's \
                      frozen staging files and keys present; fix the cause (an unmounted staging \
                      filesystem or a temporarily absent key are indistinguishable here from \
-                     permanent loss) and run `tapectl volume resume` again. If the inputs are \
-                     genuinely gone, this volume cannot be re-confirmed; copy its data to \
-                     another volume if it must count as a copy."
+                     permanent loss) and run `tapectl volume resume {}` again. If the inputs \
+                     are genuinely gone, this volume cannot be re-confirmed; copy its data to \
+                     another volume if it must count as a copy.",
+                    self.built.layout.label
                 )));
             }
             return Err(TapectlError::Other(format!(
@@ -2417,9 +2451,10 @@ impl InterruptedSession {
                  left untouched in the `interrupted` state — the cartridge is unharmed. Causes: \
                  {detail}. Fix the cause (a staging filesystem that is not mounted, or a key \
                  that is temporarily absent, are both transient and are indistinguishable here \
-                 from permanent loss) and run `tapectl volume resume` again; or, if the inputs \
-                 are genuinely gone, abandon the session deliberately with \
-                 `tapectl volume abort`."
+                 from permanent loss) and run `tapectl volume resume {label}` again; or, if the \
+                 inputs are genuinely gone, abandon the session deliberately with \
+                 `tapectl volume abort {label}`.",
+                label = self.built.layout.label
             )));
         }
 
@@ -2723,10 +2758,10 @@ impl InterruptedSession {
         // immutable.
         if self.adopted_from_aborted {
             return Err(TapectlError::Other(format!(
-                "volume resume: volume {} was adopted from an aborted session because its seal \
-                 is recorded, but the catalog no longer records that seal. Refusing to write: \
-                 a sealed tape is never rewritten (ADR-0003). Nothing was written.",
-                self.volume_id
+                "volume resume: volume \"{}\" was adopted from an aborted session because its \
+                 seal is recorded, but the catalog no longer records that seal. Refusing to \
+                 write: a sealed tape is never rewritten (ADR-0003). Nothing was written.",
+                self.built.layout.label
             )));
         }
 
@@ -2812,9 +2847,10 @@ impl InterruptedSession {
             self.write_ids,
             self.slice_write_id,
             start_index,
-            // A resume never parks: `start_index` is non-zero on any real
-            // resume, and the hook is scoped to the fresh beginning-of-tape
-            // execute it exists to make reachable.
+            // The park hook fires only at `start_index` 0: a resume that
+            // continues past a written slice never parks, but one whose
+            // session wrote no slice yet starts at 0 and parks like a fresh
+            // execute when the test variable is set. A test hook only.
             &mut is_interrupted,
             park_marker_from_env(),
             self.post_warning_bytes,
@@ -3518,9 +3554,11 @@ fn tier_after_lbp_refusals(conn: &Connection, volume_id: i64, asked: Tier) -> Re
 /// surfacing here may be of a block of a file this re-send already recorded
 /// `written` (#531) — and it is returned as `Ok(Some((file, error)))`, the
 /// file being the one whose write returned it. Any other failure (a staged
-/// file that cannot be read, a hash that no longer matches) is an error;
-/// either way the session is left resumable and the file it stopped in stays
-/// `pending`.
+/// file that cannot be read, a hash that no longer matches) is an error; a
+/// hash that no longer matches names its slice and marks it as the first
+/// send's L2 abort does ([`hash_mismatch_reason`], W3, ADR-0012 item 347
+/// Q18). Either way the session is left resumable and the file it stopped in
+/// stays `pending`.
 #[allow(clippy::too_many_arguments)]
 fn resend_entries(
     conn: &Connection,
@@ -3558,13 +3596,18 @@ fn resend_entries(
         });
         let actual = match streamed.verdict(expected) {
             Verdict::Written(actual) => actual,
+            // W3 (ADR-0012 item 347 Q18): named and marked as the first
+            // send's L2 abort is, with what comes next after a re-send
+            // (item 347 Q14): not the resume, which reads no mark.
             Verdict::Mismatch(actual) => {
-                return Err(TapectlError::Other(format!(
-                    "hash mismatch at position {} on the re-send after a refusal under Logical \
-                     Block Protection: expected {}, got {actual}",
-                    entry.position,
-                    expected.unwrap_or("no recorded hash")
-                )))
+                return Err(resend_mismatch(
+                    conn,
+                    &layout.label,
+                    entry,
+                    path,
+                    expected,
+                    &actual,
+                ))
             }
             Verdict::Failed(e @ TapectlError::LbpRefusal(_)) => {
                 let at = entry.position as u32;
@@ -4227,23 +4270,24 @@ impl SealedPending {
     }
 }
 
+/// What a session whose frozen staging files are gone can still be, for
+/// [`InterruptedSession::load`]'s refusals (W13, ADR-0012 item 347): an
+/// `interrupted` one is abandoned by `volume abort`, whose own texts name
+/// the way on (a write of the volume again, or none when its seal is
+/// recorded: #280, ADR-0003); an adopted `aborted` one, which `volume abort`
+/// refuses, cannot be re-confirmed.
+fn without_frozen_files(label: &str, status: &str) -> String {
+    if status == "aborted" {
+        "this aborted session cannot be re-confirmed; copy its data to another volume if it \
+         must count as a copy."
+            .to_string()
+    } else {
+        format!("this session cannot be resumed, only abandoned: `tapectl volume abort {label}`.")
+    }
+}
+
 // ── shared execute loop ──
 
-/// The shared per-entry execute loop (§9's `execute`): both a fresh
-/// `PlannedSession::execute` (`start_index = 0`) and a resumed
-/// `InterruptedSession::resume` (`start_index` from the two-case cursor
-/// rule) funnel through this, so there is exactly one implementation of
-/// "stream an entry, update its cursor row." Never includes the seal marker
-/// entry — that is `ReadyToSeal::seal`'s job alone (sacred invariant 1).
-///
-/// Status: cycles 1-3 landed (happy path; tri-layer L2 hash verification
-/// with a clean abort on mismatch; a `store.execute` error is caught, never
-/// a hard `Err` out of the whole session — a full medium is the same clean
-/// abort, any other failure an `interrupted` session, issue #408). Still
-/// pending: cycle 4's `is_interrupted` check (currently unused — accepted
-/// but not called, since the public `execute_checking`/`resume_checking`
-/// signatures are already the final ones the four behaviors need).
-#[allow(clippy::too_many_arguments)]
 /// The ONE place the park hook's environment variable is read (issue #113).
 ///
 /// Deliberately a boundary function rather than a lookup inside `run_entries`:
@@ -4257,7 +4301,20 @@ fn park_marker_from_env() -> Option<String> {
         .map(|v| v.to_string_lossy().into_owned())
 }
 
-// Nine parameters, one over clippy's threshold. Grouping them into a struct
+/// The shared per-entry execute loop (§9's `execute`): both a fresh
+/// `PlannedSession::execute` (`start_index = 0`) and a resumed
+/// `InterruptedSession::resume` (`start_index` from the two-case cursor
+/// rule) funnel through this, so there is exactly one implementation of
+/// "stream an entry, update its cursor row." Never includes the seal marker
+/// entry — that is `ReadyToSeal::seal`'s job alone (sacred invariant 1).
+///
+/// Tri-layer L2 hash verification aborts cleanly on a mismatch; a
+/// `store.execute` error is caught, never a hard `Err` out of the whole
+/// session — a full medium is the same clean abort, any other failure an
+/// `interrupted` session (issue #408); `is_interrupted` is asked before each
+/// entry and while parked.
+//
+// Ten parameters, over clippy's threshold. Grouping them into a struct
 // would be churn for its own sake: this is a private function with exactly
 // two call sites, and every argument is already a distinct piece of session
 // state that the typestate deliberately keeps separate. Same allow the audit
@@ -4523,10 +4580,13 @@ fn run_entries(
         // session stays resumable once the cause is fixed.
         let stop = match &verdict {
             Verdict::Written(_) => None,
-            Verdict::Mismatch(actual_hash) => Some(Stop::Abort(format!(
-                "hash mismatch at position {}: expected {}, got {actual_hash}",
-                entry.position,
-                expected_hash.unwrap_or("no recorded hash")
+            Verdict::Mismatch(actual_hash) => Some(Stop::Abort(hash_mismatch_reason(
+                conn,
+                &built.layout.label,
+                entry,
+                path,
+                expected_hash,
+                actual_hash,
             ))),
             Verdict::Failed(e @ TapectlError::MediumFull(_)) => Some(Stop::Abort(format!(
                 "execute failed at position {}: {e}",
@@ -4861,6 +4921,186 @@ enum Stop {
     /// Protection armed, and this run has not retried yet: return to the
     /// file holding the first block it did not accept and write on.
     Retry(String),
+}
+
+/// Why a session aborts at tri-layer L2's mismatch of `entry` (streamed from
+/// `path`). The first sentence is the one it has always been; for a staged
+/// slice (W3, ADR-0012 item 347 Q18) it goes on to name the slice (its unit,
+/// version and number, and the staged path), marks it
+/// ([`staging::mark_hash_mismatch`]) so the next write refuses it before the
+/// tape moves, and gives the remedy `volume write` gives a staged set that is
+/// not whole ([`staging::incomplete_set_remedy`]). Never fails: what it
+/// cannot learn it leaves out, and the session aborts either way.
+fn hash_mismatch_reason(
+    conn: &Connection,
+    label: &str,
+    entry: &LayoutEntry,
+    path: &Path,
+    expected: Option<&str>,
+    actual: &str,
+) -> String {
+    let (head, slice) = mismatch_head(conn, label, entry, path, expected, actual);
+    let Some(slice) = slice else {
+        return head;
+    };
+    let marked = match &slice.marked {
+        Ok(marker) => format!(
+            "It is marked ({}), and a write refuses it before the tape moves until it \
+             matches again.",
+            marker.display()
+        ),
+        Err(e) => format!(
+            "It could not be marked ({e}), so the next write will not refuse it before the \
+             tape moves: replace it first."
+        ),
+    };
+    match &slice.remedy {
+        None => format!(
+            "{head}. That file is the staged slice {}. {marked}",
+            slice.staged
+        ),
+        Some(remedy) => format!("{head}. {} {marked} To replace it: {remedy}", slice.named),
+    }
+}
+
+/// [`hash_mismatch_reason`] for item 174's re-send (W3, ADR-0012 item 347
+/// Q18), on either route into it: the resume's ([`resend_then_seal`]) and the
+/// retried seal's ([`ReadyToSeal::seal_with_retry`]). The slice is named and
+/// marked as on the first send, but what comes next differs (item 347 Q14):
+/// the session is left open, and `volume resume` reads no mark (only the
+/// pre-contact check of `volume write` does,
+/// [`staging::staged_slice_problems_for_write`]), so it would reposition,
+/// send the same file again and stop here; and a slice staged again has
+/// bytes this session's layout never recorded. So the text names `volume
+/// abort`, then the remedy, then `volume write` of the label, and is
+/// classified here, as the interrupted write it always was, so that
+/// [`TapectlError::in_write_session`] leaves it as it is rather than adding
+/// the `volume resume` tail. Any other file's mismatch is the bare reason,
+/// left to the caller's classification as before.
+///
+/// [`resend_then_seal`]: InterruptedSession::resend_then_seal
+fn resend_mismatch(
+    conn: &Connection,
+    label: &str,
+    entry: &LayoutEntry,
+    path: &Path,
+    expected: Option<&str>,
+    actual: &str,
+) -> TapectlError {
+    const RESEND: &str = "on the re-send after a refusal under Logical Block Protection, ";
+    let (head, slice) = mismatch_head(conn, label, entry, path, expected, actual);
+    let Some(slice) = slice else {
+        return TapectlError::Other(format!("{RESEND}{head}"));
+    };
+    let named = match &slice.remedy {
+        None => format!("That file is the staged slice {}.", slice.staged),
+        Some(_) => slice.named.clone(),
+    };
+    let marked = match &slice.marked {
+        Ok(marker) => format!("It is marked ({}).", marker.display()),
+        Err(e) => format!("It could not be marked ({e})."),
+    };
+    let replace = match &slice.remedy {
+        Some(remedy) => format!("replace the slice: {remedy}"),
+        None => "replace the slice".to_string(),
+    };
+    let mut write = format!("tapectl volume write {label}");
+    for flag in crate::error::newest_session_flags(conn, label) {
+        write.push(' ');
+        write.push_str(&flag);
+    }
+    let then = if slice.marked.is_ok() {
+        format!(
+            "Then run `{write}`: while the slice is still marked and does not match, it \
+             refuses it by name before the tape moves; otherwise it writes the volume again \
+             from the beginning."
+        )
+    } else {
+        format!("Then run `{write}`, which writes the volume again from the beginning.")
+    };
+    TapectlError::WriteInterrupted(format!(
+        "{RESEND}{head}. {named} {marked} Volume \"{label}\"'s write session is left open, but \
+         `volume resume` does not read that mark: it would send the same file again and stop \
+         here, and a slice staged again is not the one this session recorded. So clear the \
+         session with `tapectl volume abort {label}`, then {replace}. {then}"
+    ))
+}
+
+/// What [`hash_mismatch_reason`] and [`resend_mismatch`] say alike: the
+/// mismatch itself, and for a staged slice what is known of it, the slice
+/// marked ([`staging::mark_hash_mismatch`]) on the way. Never fails.
+fn mismatch_head(
+    conn: &Connection,
+    label: &str,
+    entry: &LayoutEntry,
+    path: &Path,
+    expected: Option<&str>,
+    actual: &str,
+) -> (String, Option<MismatchedSlice>) {
+    let expected = expected.unwrap_or("no recorded hash");
+    let head = format!(
+        "hash mismatch at position {}: expected {expected}, got {actual}",
+        entry.position
+    );
+    let ZoneKind::Slice { stage_slice_id } = entry.kind else {
+        return (head, None);
+    };
+    let staged = path.display().to_string();
+    let marked = staging::mark_hash_mismatch(
+        path,
+        &format!(
+            "volume \"{label}\" wrote it as tape file {}",
+            entry.position
+        ),
+    )
+    .map_err(|e| e.to_string());
+    let Ok(owner) = staging::slice_owner(conn, stage_slice_id) else {
+        return (
+            head,
+            Some(MismatchedSlice {
+                staged,
+                named: String::new(),
+                marked,
+                remedy: None,
+            }),
+        );
+    };
+    let remedy = staging::incomplete_set_remedy(
+        conn,
+        owner.unit_id,
+        &owner.unit_name,
+        owner.version,
+        &owner.unit_status,
+        None,
+    )
+    .unwrap_or_else(|e| format!("(the remedy could not be worked out: {e})"));
+    let named = format!(
+        "That file is slice {} of \"{}\" v{}, staged at {staged}: its bytes no longer match \
+         the hash recorded when it was staged.",
+        owner.slice_number, owner.unit_name, owner.version
+    );
+    (
+        head,
+        Some(MismatchedSlice {
+            staged,
+            named,
+            marked,
+            remedy: Some(remedy),
+        }),
+    )
+}
+
+/// A staged slice whose bytes did not match ([`mismatch_head`]).
+struct MismatchedSlice {
+    /// The staged path, displayed.
+    staged: String,
+    /// The sentence naming the slice (number, unit, version, staged path);
+    /// empty when its owner could not be read (`remedy` is `None` then).
+    named: String,
+    /// The mark's path, or why it could not be made.
+    marked: std::result::Result<std::path::PathBuf, String>,
+    /// [`staging::incomplete_set_remedy`]'s command, when the owner was read.
+    remedy: Option<String>,
 }
 
 fn entry_path(entry: &LayoutEntry) -> Result<&Path> {
@@ -6299,8 +6539,11 @@ mod tests {
             "{}",
             aborted.reason
         );
+        // The first sentence is the hashes; what follows names the slice
+        // (W3, ADR-0012 item 347 Q18), its unit quoted.
+        let hashes = aborted.reason.split(". ").next().unwrap();
         assert!(
-            !aborted.reason.contains("Some(") && !aborted.reason.contains('"'),
+            !aborted.reason.contains("Some(") && !hashes.contains('"'),
             "no Debug rendering of the recorded hash: {}",
             aborted.reason
         );
@@ -6428,6 +6671,100 @@ mod tests {
             "{errs:?}"
         );
         assert!(store.files.is_empty(), "nothing written to the store");
+    }
+
+    /// W13 (review round 1, ADR-0012 item 347 Q14): the resume's own
+    /// refusals name the volume by its label, as every other write message
+    /// does, and the commands they suggest carry it, so a pasted command
+    /// parses. The missing-session-directory refusal names `volume abort`
+    /// of the label, not a hand edit of `writes` rows or a migration a 2.x
+    /// catalog cannot predate (`plan` always records the directory).
+    #[test]
+    fn resume_refusals_name_the_volume_by_its_label() {
+        let f = make_fixture();
+        let mut store = MemStore::new(BS as usize);
+        let validated = f
+            .built
+            .into_validated(&f.keys, SliceCheck::Size, &mut store)
+            .unwrap();
+        let planned = validated.plan(&f.conn, f.volume_id, &f.units).unwrap();
+        let interrupted = match planned
+            .execute_checking(&f.conn, &mut store, || true)
+            .unwrap()
+        {
+            ExecuteOutcome::Interrupted(i) => i,
+            _ => panic!("expected Interrupted"),
+        };
+        let frozen = interrupted
+            .built
+            .layout
+            .entries
+            .iter()
+            .find_map(|e| match (&e.kind, &e.source) {
+                (ZoneKind::SystemGuide, ContentSource::Materialized(p)) => Some(p.clone()),
+                _ => None,
+            })
+            .expect("fixture materializes the system guide");
+        rot_in_place(&frozen);
+        let msg = match interrupted.resume_checking(
+            &f.conn,
+            &f.keys,
+            SliceCheck::Size,
+            &mut store,
+            || false,
+        ) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("a tampered frozen zone must fail resume's revalidation"),
+        };
+        assert!(msg.contains("revalidation failed"), "{msg}");
+        assert!(
+            msg.contains("run `tapectl volume resume SESSTEST` again"),
+            "{msg}"
+        );
+        assert!(msg.contains("`tapectl volume abort SESSTEST`"), "{msg}");
+
+        let load_refusal = || match InterruptedSession::rehydrate(&f.conn, f.volume_id) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("the session must be refused"),
+        };
+        f.conn
+            .execute(
+                "UPDATE writes SET session_dir = '/nonexistent/tapectl-w13-session'
+                 WHERE volume_id = ?1",
+                params![f.volume_id],
+            )
+            .unwrap();
+        let msg = load_refusal();
+        assert!(
+            msg.starts_with("volume \"SESSTEST\": cannot read the frozen layout"),
+            "{msg}"
+        );
+        f.conn
+            .execute(
+                "UPDATE writes SET session_dir = NULL WHERE volume_id = ?1",
+                params![f.volume_id],
+            )
+            .unwrap();
+        let msg = load_refusal();
+        assert!(msg.starts_with("volume \"SESSTEST\": "), "{msg}");
+        assert!(msg.contains("no recorded session directory"), "{msg}");
+        assert!(msg.contains("`tapectl volume abort SESSTEST`"), "{msg}");
+        assert!(!msg.contains("migration"), "{msg}");
+        assert!(!msg.contains("mark its `writes` rows"), "{msg}");
+
+        // An `interrupted` session can have its seal recorded (#280: an
+        // Inconclusive confirm). After its abort the volume is never written
+        // again (ADR-0003), so the refusal names the abort alone, whose own
+        // texts name the way on by the seal.
+        f.conn
+            .execute(
+                "UPDATE volumes SET sealed_at = datetime('now') WHERE id = ?1",
+                params![f.volume_id],
+            )
+            .unwrap();
+        let msg = load_refusal();
+        assert!(msg.contains("`tapectl volume abort SESSTEST`"), "{msg}");
+        assert!(!msg.contains("volume write"), "{msg}");
     }
 
     /// Resume without `--prewrite-hash` still re-hashes the frozen generated
@@ -10854,7 +11191,7 @@ mod tests {
     #[test]
     fn session_dirs_disagree_lists_the_directories_in_words() {
         let msg = InterruptedSession::session_dirs_disagree(
-            7,
+            "L6-0007",
             "interrupted",
             &["/scratch/session-a", "/scratch/session-b"],
         )
@@ -11019,13 +11356,13 @@ mod tests {
             ExecuteOutcome::Aborted(a) => a,
             _ => panic!("L2 must abort"),
         };
-        assert_eq!(
-            aborted.reason,
-            format!(
-                "hash mismatch at position {position}: expected {}, got {rotted_hash}",
-                slice.sha256_encrypted
-            )
+        // The hashes, then (W3, ADR-0012 item 347 Q18) the slice named.
+        let head = format!(
+            "hash mismatch at position {position}: expected {}, got {rotted_hash}. \
+             That file is slice 1 of ",
+            slice.sha256_encrypted
         );
+        assert!(aborted.reason.starts_with(&head), "{}", aborted.reason);
         assert_eq!(
             store.calls.len(),
             position + 1,
@@ -14108,6 +14445,133 @@ mod tests {
                 "the file the drive refused stays owed: {:?}",
                 position_statuses(&s)
             );
+        }
+
+        /// What a hash mismatch in item 174's re-send says and leaves (W3,
+        /// ADR-0012 item 347 Q18), on either route into the re-send: that it
+        /// was the re-send, the hashes, the slice named (number, unit,
+        /// version, staged path) with the remedy, the mark beside the staged
+        /// file, and that file still owed. And what comes next (item 347
+        /// Q14, review round 1): `volume resume` reads no mark, so it would
+        /// stream the slice again and stop at the same file; the text names
+        /// `volume abort`, then the remedy, then `volume write`, never the
+        /// resume, and still as the interrupted write it always was. `err`
+        /// is the error as the operator's command has it (`in_write_session`
+        /// applied, as `volume_write` and the resume do).
+        fn assert_resend_mismatch_named(s: &Short, err: TapectlError, slice: &BuildSlice, at: u32) {
+            let label = s.built.layout.label.clone();
+            assert_eq!(
+                err.write_outcome(),
+                Some(crate::error::WriteOutcome::Interrupted),
+                "{err}"
+            );
+            let msg = err.to_string();
+            let rendered = crate::error::render(&anyhow::Error::from(err), Some(&s.conn));
+            for text in [&msg, &rendered] {
+                assert!(
+                    !text.contains("tapectl volume resume"),
+                    "a resume would stream the marked slice again: {text}"
+                );
+                assert!(
+                    !text.contains("a write refuses it before the tape moves until it matches"),
+                    "the very next command is not that write: {text}"
+                );
+                let abort = text
+                    .find(&format!("`tapectl volume abort {label}`"))
+                    .unwrap_or_else(|| panic!("names the abort: {text}"));
+                let remedy = text
+                    .find("tapectl stage clean --unit a --version 1 --force")
+                    .unwrap_or_else(|| panic!("names the remedy: {text}"));
+                let write = text
+                    .find(&format!("`tapectl volume write {label}`"))
+                    .unwrap_or_else(|| panic!("names the write: {text}"));
+                assert!(abort < remedy && remedy < write, "in that order: {text}");
+                assert!(
+                    text.contains("does not read"),
+                    "says why not resume: {text}"
+                );
+            }
+            assert!(
+                msg.contains("re-send after a refusal under Logical Block Protection"),
+                "{msg}"
+            );
+            assert!(
+                msg.contains(&format!("hash mismatch at position {at}")),
+                "{msg}"
+            );
+            let named = format!(
+                "slice {} of \"a\" v1, staged at {}",
+                slice.slice_number,
+                slice.staging_path.display()
+            );
+            assert!(msg.contains(&named), "{named}: {msg}");
+            assert!(
+                msg.contains("tapectl stage clean --unit a --version 1 --force"),
+                "the remedy: {msg}"
+            );
+            let marker = crate::staging::hash_mismatch_marker(&slice.staging_path);
+            assert!(msg.contains(&marker.display().to_string()), "{msg}");
+            assert!(marker.exists(), "the mismatch is recorded beside the slice");
+            assert!(
+                position_statuses(s)
+                    .iter()
+                    .any(|(p, st)| *p == at && st == "pending"),
+                "the mismatched file stays owed: {:?}",
+                position_statuses(s)
+            );
+        }
+
+        /// W3 on the resume's re-send (#531): a slice that rotted between
+        /// the runs is named and marked, as the first send's L2 abort does.
+        /// Before, the error was the bare hashes.
+        #[test]
+        fn a_hash_mismatch_in_the_resumes_resend_names_its_slice_and_marks_it() {
+            let (s, mut store, _, _, e) = refused_after_the_warning(false);
+            let slice = &s.units[0].slices[1];
+            assert_eq!(slice_at(&s, 0, 1), e, "premise: e is a's second slice");
+            rot_in_place(&slice.staging_path);
+            let interrupted = InterruptedSession::rehydrate(&s.conn, s.volume_id)
+                .unwrap()
+                .unwrap();
+            let err = match interrupted.resume_checking(
+                &s.conn,
+                &s.keys,
+                SliceCheck::Size,
+                &mut store,
+                || false,
+            ) {
+                Err(e) => e,
+                Ok(_) => panic!("the rotted slice must stop the resume's re-send"),
+            };
+            assert_resend_mismatch_named(&s, err, slice, e);
+        }
+
+        /// W3 on the re-send before a retried seal (item 174): the slice the
+        /// re-send returns to has rotted since its first send, and it is
+        /// named and marked. Before, the error was the bare hashes.
+        #[test]
+        fn a_hash_mismatch_in_the_seals_resend_names_its_slice_and_marks_it() {
+            let s = three_units();
+            let k = slice_at(&s, 1, 0);
+            let e0 = slice_at(&s, 0, 0);
+            let mut store = warning_in(&s, k).with_protection(Protection::Lbp { reads: true });
+            let (s, outcome) = execute(s, &mut store);
+            let ready = ready(outcome);
+            let mut store = store.with_lbp_refusal(LbpRefusalAt::deferred(e0, 0, k + 1));
+            let slice = &s.units[0].slices[0];
+            rot_in_place(&slice.staging_path);
+            // As `volume_write` has it (write.rs: `e.in_write_session(label)`).
+            let label = s.built.layout.label.clone();
+            let err = match ready.seal_with_retry(&s.conn, &mut store) {
+                Err(e) => e.in_write_session(&label),
+                Ok(_) => panic!("the rotted slice must stop the re-send before the seal"),
+            };
+            assert_eq!(
+                store.syncs.iter().filter(|s| **s).count(),
+                0,
+                "no seal on the tape"
+            );
+            assert_resend_mismatch_named(&s, err, slice, e0);
         }
 
         /// #531: a refusal at the seal when the run's one retry is already

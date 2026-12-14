@@ -1071,7 +1071,7 @@ pub(crate) fn with_stopped_write_hint(
 
 /// The flags the newest write session of `label` recorded with it, whatever
 /// became of it (`session::WriteIntent`); none when there is no record.
-fn newest_session_flags(conn: &rusqlite::Connection, label: &str) -> Vec<String> {
+pub(crate) fn newest_session_flags(conn: &rusqlite::Connection, label: &str) -> Vec<String> {
     let dir: Option<String> = conn
         .query_row(
             "SELECT w.session_dir FROM writes w JOIN volumes v ON v.id = w.volume_id

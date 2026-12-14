@@ -2096,7 +2096,7 @@ fn run_batch(
         config,
         lib,
         batch,
-        &labels,
+        req.label,
         drive,
         req.confirm,
         req.move_to,
