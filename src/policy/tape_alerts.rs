@@ -50,6 +50,14 @@
 //! news is unchanged: a drive finding holds the sightings that are news for
 //! some live volume they reach, so it is raised exactly where the volumes'
 //! findings were before, and a passed full verify still answers it.
+//!
+//! **A recorded cleaning answers a cleaning flag** (Q36, ADR-0012 item 349).
+//! A `drive cleaned` event ([`cleaning`]) on the sighting's drive, at or
+//! after the sighting, answers that sighting's cleaning-class flags: they
+//! drop out of the drive's finding, and a drive finding left with no flag
+//! is not raised. A drive-failure flag keeps the verify rule, and a
+//! cleaning answers nothing on another drive, nor a sighting whose contact
+//! named no drive.
 
 use std::collections::BTreeMap;
 
@@ -57,7 +65,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::cli::report::{tape_alert_sightings, TapeAlertSighting, TapeAlertSource};
 use crate::error::Result;
-use crate::tape::alert_flags;
+use crate::tape::{alert_flags, cleaning};
 
 /// One live volume and the sightings that are still news for it, oldest
 /// first.
@@ -207,20 +215,38 @@ fn about_the_drive(code: u8) -> bool {
     )
 }
 
+/// Whether flag `code` asks for a cleaning, which a recorded cleaning of the
+/// drive answers (Q36).
+fn asks_for_cleaning(code: u8) -> bool {
+    alert_flags::class_of(u16::from(code)) == alert_flags::AlertClass::Cleaning
+}
+
 /// Every raised TapeAlert not logged before the last passed full verify of
 /// a live volume it reaches started: its medium and unclassed flags as each
-/// such volume's finding, its cleaning and drive flags as its drive's.
+/// such volume's finding, its cleaning and drive flags as its drive's, less
+/// the cleaning flags a recorded cleaning of that drive at or after the
+/// sighting answers (Q36).
 pub(crate) fn raised(conn: &Connection) -> Result<Raised> {
     let mut by_volume: BTreeMap<String, Vec<TapeAlertSighting>> = BTreeMap::new();
     let mut by_drive: BTreeMap<Option<String>, Vec<TapeAlertSighting>> = BTreeMap::new();
     for sighting in tape_alert_sightings(conn)? {
         let mut news = false;
-        let (drive_flags, volume_flags): (Vec<_>, Vec<_>) = sighting
+        let (mut drive_flags, volume_flags): (Vec<_>, Vec<_>) = sighting
             .flags
             .iter()
             .cloned()
             .partition(|(n, _)| about_the_drive(*n));
-        for (label, readback_started) in live_volumes_of(conn, &sighting)? {
+        let reach = live_volumes_of(conn, &sighting)?;
+        // At or after: a cleaning recorded in the sighting's own second
+        // answers it (Q36). A drive flag keeps the verify rule.
+        if reach
+            .last_cleaned
+            .as_deref()
+            .is_some_and(|cleaned| cleaned >= sighting.at.as_str())
+        {
+            drive_flags.retain(|(n, _)| !asks_for_cleaning(*n));
+        }
+        for (label, readback_started) in reach.volumes {
             // Strictly before: a sighting in the readback's first second may
             // be its own, so it stays news.
             if readback_started
@@ -261,43 +287,60 @@ pub(crate) fn raised(conn: &Connection) -> Result<Raised> {
     })
 }
 
+/// What a sighting reaches: the live volumes it is about, and when its
+/// drive was last recorded cleaned.
+#[derive(Debug, Default)]
+struct Reach {
+    /// Each live volume's label and the `started_at` of its last passed
+    /// full verify.
+    volumes: Vec<(String, Option<String>)>,
+    /// The newest `drive cleaned` event on the sighting's contact's drive
+    /// (Q36); `None` with no such event, no drive named, or no live volume
+    /// reached (where the drive's flags are not news anyway).
+    last_cleaned: Option<String>,
+}
+
 /// The live volumes `sighting` is about, each with the `started_at` of its
-/// last passed full verify.
-fn live_volumes_of(
-    conn: &Connection,
-    sighting: &TapeAlertSighting,
-) -> Result<Vec<(String, Option<String>)>> {
-    let (direct_volume, cartridge): (Option<i64>, Option<i64>) = match sighting.contact_id {
-        Some(cid) => conn
-            .query_row(
-                "SELECT volume_id, cartridge_id FROM cartridge_contacts WHERE id = ?1",
-                params![cid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .unwrap_or((None, None)),
-        None => match sighting.source {
-            TapeAlertSource::HealthLog { row_id } => (
-                conn.query_row(
-                    "SELECT volume_id FROM health_logs WHERE id = ?1",
-                    params![row_id],
-                    |r| r.get(0),
+/// last passed full verify, and its drive's last recorded cleaning. The
+/// cleaning rides on the volumes' statement as a column (every row carries
+/// the same value), so it costs no statement of its own.
+fn live_volumes_of(conn: &Connection, sighting: &TapeAlertSighting) -> Result<Reach> {
+    let (direct_volume, cartridge, drive): (Option<i64>, Option<i64>, Option<i64>) =
+        match sighting.contact_id {
+            Some(cid) => conn
+                .query_row(
+                    "SELECT volume_id, cartridge_id, drive_id FROM cartridge_contacts
+                      WHERE id = ?1",
+                    params![cid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?
-                .flatten(),
-                None,
-            ),
-            TapeAlertSource::Journal { .. } => (None, None),
-        },
-    };
+                .unwrap_or((None, None, None)),
+            None => match sighting.source {
+                TapeAlertSource::HealthLog { row_id } => (
+                    conn.query_row(
+                        "SELECT volume_id FROM health_logs WHERE id = ?1",
+                        params![row_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten(),
+                    None,
+                    None,
+                ),
+                TapeAlertSource::Journal { .. } => (None, None, None),
+            },
+        };
     if direct_volume.is_none() && cartridge.is_none() {
-        return Ok(Vec::new());
+        return Ok(Reach::default());
     }
     let sql = format!(
         "SELECT v.label,
                 (SELECT MAX(vs.started_at) FROM verification_sessions vs
                   WHERE vs.volume_id = v.id AND vs.verify_type = 'full'
-                    AND vs.outcome = 'passed')
+                    AND vs.outcome = 'passed'),
+                (SELECT MAX(e.timestamp) FROM events e
+                  WHERE e.entity_type = ?3 AND e.entity_id = ?4 AND e.action = ?5)
            FROM volumes v
           WHERE (v.id = ?1
                  OR v.id IN (SELECT cv.volume_id FROM cartridge_volumes cv
@@ -307,12 +350,19 @@ fn live_volumes_of(
         crate::policy::coverage::in_service_or_provisioned("v")
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params![direct_volume, cartridge], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let mut reach = Reach::default();
+    let mut rows = stmt.query(params![
+        direct_volume,
+        cartridge,
+        cleaning::EVENT_ENTITY,
+        drive,
+        cleaning::EVENT_ACTION
+    ])?;
+    while let Some(r) = rows.next()? {
+        reach.volumes.push((r.get(0)?, r.get(1)?));
+        reach.last_cleaned = r.get(2)?;
+    }
+    Ok(reach)
 }
 
 #[cfg(test)]
