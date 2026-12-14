@@ -1,0 +1,289 @@
+//! The Rust source walk the source scans share (ADR-0012 item 344): a
+//! file's code apart from its comments and literals, its test modules
+//! dropped (`#[cfg(test)] mod x { … }` cut by brace matching, and every file
+//! a `#[cfg(test)] mod x;` declares), and the crate's `src/` tree. Moved
+//! unchanged out of `tests/coverage_owns_volume_status.rs`; included by
+//! `#[path]` in each scan (`coverage_owns_volume_status`,
+//! `tape_map_owns_its_reads`), not through `tests/common/mod.rs`.
+//!
+//! An inline `#[cfg(test)]` on a function is NOT test code for this walk
+//! (its body stays scanned).
+
+// Each scan uses the part of the walk it needs.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+// ── The Rust source walk: comments, literals, test modules ──
+
+/// The start of a raw string literal at `i` (`r"`, `r#"`, `br"`, …):
+/// the index after its opening quote, and its number of `#`.
+pub(crate) fn raw_string_start(s: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && (s[i - 1].is_ascii_alphanumeric() || s[i - 1] == b'_') {
+        return None;
+    }
+    let mut j = i;
+    if s.get(j) == Some(&b'b') {
+        j += 1;
+    }
+    if s.get(j) != Some(&b'r') {
+        return None;
+    }
+    j += 1;
+    let mut hashes = 0;
+    while s.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    (s.get(j) == Some(&b'"')).then_some((j + 1, hashes))
+}
+
+/// What starts at `i`, when it is not code: a comment, a string literal or
+/// a char literal. `Some((end, Some(content)))` for a string literal,
+/// `Some((end, None))` for a comment or char literal, `None` for code (a
+/// lifetime's quote included).
+pub(crate) fn non_code_at(s: &[u8], i: usize) -> Option<(usize, Option<(usize, usize)>)> {
+    let n = s.len();
+    if s[i..].starts_with(b"//") {
+        let end = s[i..].iter().position(|&b| b == b'\n').map_or(n, |p| i + p);
+        return Some((end, None));
+    }
+    if s[i..].starts_with(b"/*") {
+        let (mut j, mut depth) = (i + 2, 1);
+        while j < n && depth > 0 {
+            if s[j..].starts_with(b"/*") {
+                depth += 1;
+                j += 2;
+            } else if s[j..].starts_with(b"*/") {
+                depth -= 1;
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        return Some((j, None));
+    }
+    if let Some((start, hashes)) = raw_string_start(s, i) {
+        let mut j = start;
+        while j < n {
+            if s[j] == b'"' && s[j + 1..].iter().take_while(|&&b| b == b'#').count() >= hashes {
+                return Some((j + 1 + hashes, Some((start, j))));
+            }
+            j += 1;
+        }
+        return Some((n, Some((start, n))));
+    }
+    if s[i] == b'"' {
+        let mut j = i + 1;
+        while j < n && s[j] != b'"' {
+            j += if s[j] == b'\\' { 2 } else { 1 };
+        }
+        return Some(((j + 1).min(n), Some((i + 1, j.min(n)))));
+    }
+    if s[i] == b'\'' {
+        if s.get(i + 1) == Some(&b'\\') {
+            let mut j = i + 3;
+            while j < n && s[j] != b'\'' {
+                j += 1;
+            }
+            return Some(((j + 1).min(n), None));
+        }
+        let lead = *s.get(i + 1)?;
+        let len = match lead {
+            0x00..=0x7f => 1,
+            0xf0..=0xff => 4,
+            0xe0..=0xef => 3,
+            _ => 2,
+        };
+        if s.get(i + 1 + len) == Some(&b'\'') {
+            return Some((i + 2 + len, None));
+        }
+    }
+    None
+}
+
+pub(crate) fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+pub(crate) fn skip_ws(s: &[u8], mut j: usize) -> usize {
+    while j < s.len() && s[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    j
+}
+
+pub(crate) fn ident_at(s: &[u8], j: usize) -> Option<(&str, usize)> {
+    let end = j + s[j..].iter().take_while(|&&b| is_ident(b)).count();
+    (end > j).then(|| (std::str::from_utf8(&s[j..end]).unwrap(), end))
+}
+
+/// A source file with its test code dropped.
+pub(crate) struct Production {
+    /// The text, test modules blanked to their newlines (line numbers hold).
+    pub(crate) text: String,
+    /// `mod x;` declarations: `(name, #[path], under #[cfg(test)])`.
+    pub(crate) mods: Vec<(String, Option<String>, bool)>,
+}
+
+/// After `#[cfg(test)]` (or at any `mod`): the attributes, visibility and
+/// `mod name` that follow, if they do. Returns the name, a `#[path]`, and
+/// the index of the `{` or `;` after the name.
+pub(crate) fn mod_decl_at(s: &[u8], mut j: usize) -> Option<(String, Option<String>, usize)> {
+    let mut path = None;
+    loop {
+        j = skip_ws(s, j);
+        if s[j..].starts_with(b"#[") {
+            let end = j + s[j..].iter().position(|&b| b == b']')?;
+            let attr = std::str::from_utf8(&s[j + 2..end]).ok()?;
+            if let Some(rest) = attr.trim().strip_prefix("path") {
+                let rest = rest.trim().strip_prefix('=')?.trim();
+                path = Some(rest.trim_matches('"').to_string());
+            }
+            j = end + 1;
+            continue;
+        }
+        break;
+    }
+    if s[j..].starts_with(b"pub") && !is_ident(*s.get(j + 3)?) {
+        j = skip_ws(s, j + 3);
+        if s[j] == b'(' {
+            j += s[j..].iter().position(|&b| b == b')')? + 1;
+        }
+        j = skip_ws(s, j);
+    }
+    if !(s[j..].starts_with(b"mod") && s.get(j + 3).is_some_and(|b| b.is_ascii_whitespace())) {
+        return None;
+    }
+    let (name, end) = ident_at(s, skip_ws(s, j + 3))?;
+    let k = skip_ws(s, end);
+    matches!(s.get(k), Some(b'{') | Some(b';')).then(|| (name.to_string(), path, k))
+}
+
+pub(crate) fn production(src: &str) -> Production {
+    let s = src.as_bytes();
+    let mut text = String::with_capacity(src.len());
+    let mut mods = Vec::new();
+    let (mut i, mut kept) = (0, 0);
+    while i < s.len() {
+        if let Some((end, _)) = non_code_at(s, i) {
+            i = end;
+            continue;
+        }
+        let at_word = i == 0 || !is_ident(s[i - 1]);
+        if s[i..].starts_with(b"#[cfg(test)]") {
+            if let Some((name, path, k)) = mod_decl_at(s, i + "#[cfg(test)]".len()) {
+                if s[k] == b';' {
+                    mods.push((name, path, true));
+                    i = k + 1;
+                    continue;
+                }
+                // A test module with a body: cut it out, braces matched.
+                let (mut j, mut depth) = (k + 1, 1);
+                while j < s.len() && depth > 0 {
+                    if let Some((end, _)) = non_code_at(s, j) {
+                        j = end;
+                        continue;
+                    }
+                    match s[j] {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                text.push_str(&src[kept..i]);
+                text.push_str(&"\n".repeat(src[i..j].matches('\n').count()));
+                kept = j;
+                i = j;
+                continue;
+            }
+        } else if at_word && (s[i..].starts_with(b"mod ") || s[i..].starts_with(b"#[path")) {
+            if let Some((name, path, k)) = mod_decl_at(s, i) {
+                if s[k] == b';' {
+                    mods.push((name, path, false));
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    text.push_str(&src[kept..]);
+    Production { text, mods }
+}
+
+// ── The tree ──
+
+pub(crate) fn crate_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+pub(crate) fn rel(p: &Path) -> String {
+    p.strip_prefix(crate_root())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The file a `mod name;` in `parent` loads.
+pub(crate) fn child_file(parent: &Path, name: &str, path: Option<&str>) -> PathBuf {
+    let dir = parent.parent().unwrap();
+    if let Some(path) = path {
+        return dir.join(path);
+    }
+    let stem = parent.file_stem().unwrap().to_str().unwrap();
+    let base = if ["mod", "lib", "main"].contains(&stem) {
+        dir.to_path_buf()
+    } else {
+        dir.join(stem)
+    };
+    let flat = base.join(format!("{name}.rs"));
+    if flat.exists() {
+        flat
+    } else {
+        base.join(name).join("mod.rs")
+    }
+}
+
+pub(crate) struct Tree {
+    /// Every `src/**/*.rs`, with its source.
+    pub(crate) files: BTreeMap<PathBuf, String>,
+    /// The files only `#[cfg(test)]` reaches.
+    pub(crate) test_only: BTreeSet<PathBuf>,
+}
+
+pub(crate) fn tree() -> Tree {
+    let mut files = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(crate_root().join("src")) {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() && entry.path().extension().is_some_and(|e| e == "rs") {
+            let src = std::fs::read_to_string(entry.path()).unwrap();
+            files.insert(entry.path().to_path_buf(), src);
+        }
+    }
+    let mut test_only = BTreeSet::new();
+    let mut work: Vec<PathBuf> = Vec::new();
+    for (path, src) in &files {
+        for (name, p, cfg_test) in production(src).mods {
+            if cfg_test {
+                work.push(child_file(path, &name, p.as_deref()));
+            }
+        }
+    }
+    while let Some(f) = work.pop() {
+        assert!(
+            files.contains_key(&f),
+            "a #[cfg(test)] module's file not found: {f:?}"
+        );
+        if !test_only.insert(f.clone()) {
+            continue;
+        }
+        // Everything a test-only file declares is test-only too.
+        for (name, p, _) in production(&files[&f]).mods {
+            work.push(child_file(&f, &name, p.as_deref()));
+        }
+    }
+    Tree { files, test_only }
+}

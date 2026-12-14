@@ -385,13 +385,20 @@ pub fn run(
             // unique, so a repeat rotation never hits KeyAlreadyExists. That
             // collision was the H13 bug: it failed *after* the deactivation had
             // already committed, stranding the tenant with zero active keys.
-            // Key count only grows (rotation deactivates, never deletes), so
-            // this is monotonic and collision-free.
-            let seq: i64 = conn.query_row(
+            // The key count only grows (rotation deactivates, never deletes),
+            // but the key FILES are written before the rows: a rotation that
+            // failed after its files (its transaction busy, the backup's write
+            // refused) left `<tenant>-rotated-*-N` with no rows, and a count
+            // alone would pick that N for ever (T3). So the serial is the
+            // first from the count that no key file and no alias already uses.
+            let mut seq: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM encryption_keys WHERE tenant_id = ?1",
                 rusqlite::params![t.id],
                 |r| r.get(0),
             )?;
+            while rotation_serial_taken(conn, &paths.keys_dir, tenant, seq)? {
+                seq += 1;
+            }
             let p_suffix = format!("rotated-primary-{seq}");
             let b_suffix = format!("rotated-backup-{seq}");
             let p_alias = format!("{tenant}-{p_suffix}");
@@ -599,6 +606,27 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// Whether `key rotate`'s serial `seq` is already used for `tenant`: a key
+/// file of either half of its pair in `keys_dir`, or a catalog alias (T3).
+fn rotation_serial_taken(
+    conn: &Connection,
+    keys_dir: &Path,
+    tenant: &str,
+    seq: i64,
+) -> Result<bool> {
+    for half in ["primary", "backup"] {
+        let short = format!("rotated-{half}-{seq}");
+        let (pub_path, key_path) = keys::key_paths(keys_dir, tenant, &short);
+        if pub_path.exists()
+            || key_path.exists()
+            || queries::get_key_by_alias(conn, &format!("{tenant}-{short}"))?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `key escrow-kit --json`'s object: each file the kit holds, with what the
@@ -1740,6 +1768,73 @@ mod tests {
             serde_json::to_string(&value).unwrap(),
             r#"[{"alias":"tenantA-primary","created_at":"2026-01-01T00:00:00Z","escrow":"","fingerprint":"AB12...","is_active":"yes","key_type":"primary"},{"alias":"operator-escrow","created_at":"2026-02-01T00:00:00Z","escrow":"ESCROW (ADR-0005)","fingerprint":"CD34...","is_active":"no","key_type":"escrow"}]"#
         );
+    }
+
+    /// T3 (review round 1, ADR-0012 item 347 Q14): a rotation that wrote
+    /// its key files and then failed (its transaction busy, the backup's
+    /// write refused) leaves `<tenant>-rotated-*-N` files with no rows. The
+    /// next rotation takes the first serial no file uses, so it is not
+    /// refused for ever with "key already exists". The orphans are left as
+    /// they were. And `generate_and_save`'s refusal names the file in the
+    /// way.
+    #[test]
+    fn t3_a_rotation_after_a_failed_one_skips_its_orphaned_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = TapectlPaths::new(tmp.path().join("h"));
+        paths.ensure_dirs().unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        crate::tenant::add_tenant(&conn, &paths, "op", None, true).unwrap();
+        crate::tenant::add_tenant(&conn, &paths, "alice", None, false).unwrap();
+        let escrow = KeyCommands::Generate {
+            tenant: None,
+            alias: None,
+            key_type: "primary".to_string(),
+            description: None,
+            escrow: true,
+        };
+        run(&conn, &paths, &escrow, false, false).unwrap();
+        // What a failed rotation at serial 2 (alice has two rows) left.
+        let orphan =
+            crate::crypto::keys::generate_and_save(&paths.keys_dir, "alice", "rotated-primary-2")
+                .unwrap();
+        crate::crypto::keys::generate_and_save(&paths.keys_dir, "alice", "rotated-backup-2")
+            .unwrap();
+
+        let again =
+            crate::crypto::keys::generate_and_save(&paths.keys_dir, "alice", "rotated-primary-2")
+                .map(|_| ())
+                .unwrap_err()
+                .to_string();
+        assert!(
+            again.contains("alice-rotated-primary-2")
+                && again.contains(&*paths.keys_dir.to_string_lossy()),
+            "names the file in the way: {again}"
+        );
+
+        let rotate = KeyCommands::Rotate {
+            tenant: "alice".to_string(),
+        };
+        run(&conn, &paths, &rotate, false, false).unwrap();
+        let active: Vec<String> = conn
+            .prepare(
+                "SELECT k.alias FROM encryption_keys k JOIN tenants t ON t.id = k.tenant_id
+                  WHERE t.name = 'alice' AND k.is_active = 1 ORDER BY k.alias",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            active,
+            ["alice-rotated-backup-3", "alice-rotated-primary-3"],
+            "the first serial no file uses"
+        );
+        let left = crate::crypto::keys::read_public_key(
+            &paths.keys_dir.join("alice-rotated-primary-2.age.pub"),
+        )
+        .unwrap();
+        assert_eq!(left, orphan.public_key, "the orphan is left as it was");
     }
 
     /// #424, the reverse order of adoption's escrow refusal: a public key

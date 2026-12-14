@@ -509,9 +509,43 @@ pub struct Rise {
     pub newest: f64,
 }
 
+/// A rise past the factor between two verifies in DIFFERENT drives, when
+/// the newest verify's drive read the cartridge no earlier time to compare
+/// it with (T6, ADR-0012 item 347 Q23): a corrected-error rate depends on
+/// the drive's heads as much as on the cartridge, so this is not the
+/// cartridge's rise. It asks for a verify again in `first`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcrossDrives {
+    /// The drive of the verify before the newest.
+    pub first: String,
+    /// The newest verify's drive.
+    pub second: String,
+    pub rise: Rise,
+}
+
+/// Whether `earlier` may be compared with `newest` as a verify in the same
+/// drive (T6, item 347 Q23). Two named drives must be the same one. A
+/// point that names no drive cannot be told apart, so it matches as every
+/// point did before T6, but only beside `newest` (`adjacent`): further back
+/// it would stand in for a drive it may not be.
+fn same_drive(earlier: &TrendPoint, newest: &TrendPoint, adjacent: bool) -> bool {
+    match (&earlier.drive_serial, &newest.drive_serial) {
+        (Some(x), Some(y)) => x == y,
+        _ => adjacent,
+    }
+}
+
+/// `newest` past `factor` times `previous` **and** above
+/// [`RISE_FLOOR_PER_GIB`].
+fn rise_between(previous: &TrendPoint, newest: &TrendPoint, factor: f64) -> Option<Rise> {
+    let (previous, newest) = (previous.corrected_per_gib?, newest.corrected_per_gib?);
+    (newest > previous * factor && newest > RISE_FLOOR_PER_GIB).then_some(Rise { previous, newest })
+}
+
 impl CartridgeTrend {
-    /// The two newest verifies that have a rate, when the newer one's is
-    /// more than `factor` times the older one's **and** above
+    /// The newest verify that has a rate against the newest earlier one
+    /// read in the same drive (T6, ADR-0012 item 347 Q23), when the newer
+    /// one's rate is more than `factor` times the older one's **and** above
     /// [`RISE_FLOOR_PER_GIB`] (ADR-0012 2026-10-07 item 7). A previous rate
     /// of 0 rising to anything above 0 is a rise past any factor, so the
     /// floor is what keeps a first non-zero reading after zero from being an
@@ -521,18 +555,53 @@ impl CartridgeTrend {
     /// their page may have counted reads the verify did not make, so a rate
     /// over them is no sample of this cartridge's verify. So are points
     /// recorded before #495 ([`TrendPoint::recorded_before_fix`]): their
-    /// rates are in another unit.
+    /// rates are in another unit. A verify in another drive is passed over
+    /// too; when no earlier verify was read in the newest one's drive, a
+    /// rise is [`Self::across_drives`], never this.
     pub fn rising(&self, factor: f64) -> Option<Rise> {
-        let mut rated = self
-            .points
+        let (previous, newest, _) = self.compared()?;
+        rise_between(previous, newest, factor)
+    }
+
+    /// The rise past `factor` from the verify before the newest, in another
+    /// drive, to the newest, when no earlier verify was read in the newest
+    /// one's drive to compare it with. When one was, [`Self::rising`]'s
+    /// pair decides alone and this is `None`.
+    pub fn across_drives(&self, factor: f64) -> Option<AcrossDrives> {
+        if self.compared().is_some() {
+            return None;
+        }
+        let rated = self.rated();
+        let [.., previous, newest] = rated.as_slice() else {
+            return None;
+        };
+        Some(AcrossDrives {
+            first: previous.drive_serial.clone()?,
+            second: newest.drive_serial.clone()?,
+            rise: rise_between(previous, newest, factor)?,
+        })
+    }
+
+    /// The judged points that have a rate, oldest first.
+    fn rated(&self) -> Vec<&TrendPoint> {
+        self.points
             .iter()
-            .filter(|p| p.judged())
-            .filter_map(|p| p.corrected_per_gib)
-            .rev();
-        let newest = rated.next()?;
-        let previous = rated.next()?;
-        (newest > previous * factor && newest > RISE_FLOOR_PER_GIB)
-            .then_some(Rise { previous, newest })
+            .filter(|p| p.judged() && p.corrected_per_gib.is_some())
+            .collect()
+    }
+
+    /// The two points [`Self::rising`] compares, `(previous, newest,
+    /// adjacent)`: the newest judged point that has a rate, and the newest
+    /// earlier one read in the same drive ([`same_drive`]). `adjacent` is
+    /// false when a verify in another drive came between them.
+    fn compared(&self) -> Option<(&TrendPoint, &TrendPoint, bool)> {
+        let rated = self.rated();
+        let (newest, earlier) = rated.split_last()?;
+        let last = earlier.len().checked_sub(1)?;
+        let at = (0..=last)
+            .rev()
+            .find(|&i| same_drive(earlier[i], newest, i == last))?;
+        Some((earlier[at], newest, at == last))
     }
 
     /// `0.012 -> 0.030 -> 0.950 corrected/GiB over 3 verifies (uncorrected 0, 0, 1)`
@@ -666,13 +735,47 @@ pub fn trends(conn: &Connection) -> Result<Vec<CartridgeTrend>> {
 }
 
 /// The sentence a flagged cartridge is reported with, in `audit` and
-/// `report health` alike.
+/// `report health` alike: [`CartridgeTrend::rising`]'s rise, the
+/// cartridge's. When a verify in another drive came between the two it
+/// compares, the sentence names their drive (T6, ADR-0012 item 347 Q23).
 pub fn rise_message(trend: &CartridgeTrend, rise: Rise, factor: f64) -> String {
+    let between = match trend.compared() {
+        Some((_, newest, false)) => match &newest.drive_serial {
+            Some(drive) => format!("between its last two verifies in drive {drive}"),
+            None => "between its last two verifies".to_string(),
+        },
+        _ => "between its last two verifies".to_string(),
+    };
     format!(
-        "corrected read errors per GiB rose from {:.3} to {:.3} between its last two verifies, \
-         more than the {}x rise factor (`[health] read_error_rise_factor`, provisional) and \
-         above the floor of {} per GiB: {}. The data still verified; the drive's error \
-         correction is working harder. Copy it to a fresh cartridge while it reads",
+        "{} The data still verified; the drive's error correction is working harder. Copy it \
+         to a fresh cartridge while it reads",
+        rose(trend, rise, factor, &between)
+    )
+}
+
+/// The sentence a rise across two drives ([`CartridgeTrend::across_drives`])
+/// is reported with: not the cartridge's, it names both drives and asks for
+/// a verify again in the first (T6, ADR-0012 item 347 Q23).
+pub fn across_drives_message(trend: &CartridgeTrend, across: &AcrossDrives, factor: f64) -> String {
+    let AcrossDrives {
+        first,
+        second,
+        rise,
+    } = across;
+    format!(
+        "{} But the two verifies ran in different drives, {first} then {second}, and a drive's \
+         heads move this rate as much as the cartridge does, so the rise is not judged as the \
+         cartridge's: verify it again in drive {first} before judging the cartridge",
+        rose(trend, *rise, factor, "between its last two verifies")
+    )
+}
+
+/// The figures both sentences open with.
+fn rose(trend: &CartridgeTrend, rise: Rise, factor: f64, between: &str) -> String {
+    format!(
+        "corrected read errors per GiB rose from {:.3} to {:.3} {between}, more than the {}x \
+         rise factor (`[health] read_error_rise_factor`, provisional) and above the floor of {} \
+         per GiB: {}.",
         rise.previous,
         rise.newest,
         factor,
@@ -978,6 +1081,140 @@ pub(crate) mod tests {
             cartridge: "C1".into(),
             points: rates.iter().map(|r| point(*r)).collect(),
         }
+    }
+
+    fn on(drive: Option<&str>, rate: f64) -> TrendPoint {
+        TrendPoint {
+            drive_serial: drive.map(str::to_string),
+            ..point(Some(rate))
+        }
+    }
+
+    fn trend_of(points: Vec<TrendPoint>) -> CartridgeTrend {
+        CartridgeTrend {
+            cartridge: "C1".into(),
+            points,
+        }
+    }
+
+    /// T6 (review round 1, ADR-0012 item 347 Q23): with no earlier verify on
+    /// the newest one's drive, a rise from a verify on ANOTHER drive is not
+    /// the cartridge's rise: `rising` is `None`, and the advisory names both
+    /// drives and asks for a verify again on the first, never "copy it to a
+    /// fresh cartridge". The same drive, or a point that names none, reads
+    /// as before.
+    #[test]
+    fn t6_a_rise_across_two_drives_names_both_and_asks_for_a_verify_on_the_first() {
+        let across = trend_of(vec![on(Some("HP-HOME"), 0.4), on(Some("LENT-1"), 1.3)]);
+        assert_eq!(across.rising(2.0), None, "not the cartridge's rise");
+        let a = across
+            .across_drives(2.0)
+            .expect("an advisory past the factor and floor");
+        assert_eq!(
+            (a.first.as_str(), a.second.as_str(), a.rise),
+            (
+                "HP-HOME",
+                "LENT-1",
+                Rise {
+                    previous: 0.4,
+                    newest: 1.3
+                }
+            )
+        );
+        let m = across_drives_message(&across, &a, 2.0);
+        assert!(
+            m.contains("HP-HOME")
+                && m.contains("LENT-1")
+                && m.contains("verify it again in drive HP-HOME")
+                && !m.contains("Copy it to a fresh cartridge"),
+            "{m}"
+        );
+
+        for same in [
+            vec![on(Some("HP-HOME"), 0.4), on(Some("HP-HOME"), 1.3)],
+            vec![on(None, 0.4), on(Some("HP-HOME"), 1.3)],
+        ] {
+            let t = trend_of(same);
+            let rise = t.rising(2.0).unwrap();
+            let m = rise_message(&t, rise, 2.0);
+            assert!(
+                m.contains("between its last two verifies, more than")
+                    && m.ends_with("Copy it to a fresh cartridge while it reads"),
+                "{m}"
+            );
+            assert_eq!(t.across_drives(2.0), None);
+        }
+    }
+
+    /// T6, the review of the first fix: the trend compares only points taken
+    /// on the same drive. Verifies HP 0.4, then LENT 0.4, then HP 2.0 are a
+    /// rise in drive HP, 0.4 to 2.0, whose remedy is the copy; the LENT
+    /// point between them is not what HP 2.0 is compared with, and no
+    /// "verify it again in drive LENT" is asked.
+    #[test]
+    fn t6_a_b_a_compares_the_newest_with_the_last_point_on_its_own_drive() {
+        let t = trend_of(vec![
+            on(Some("HP-HOME"), 0.4),
+            on(Some("LENT-1"), 0.4),
+            on(Some("HP-HOME"), 2.0),
+        ]);
+        assert_eq!(
+            t.rising(2.0),
+            Some(Rise {
+                previous: 0.4,
+                newest: 2.0
+            })
+        );
+        assert_eq!(t.across_drives(2.0), None);
+        let m = rise_message(&t, t.rising(2.0).unwrap(), 2.0);
+        assert!(
+            m.contains("between its last two verifies in drive HP-HOME")
+                && m.ends_with("Copy it to a fresh cartridge while it reads")
+                && !m.contains("verify it again"),
+            "{m}"
+        );
+
+        // A same-drive pair decides alone: HP 2.0, LENT 0.4, HP 2.1 is no
+        // rise in HP, and the LENT-to-HP step is no advisory.
+        let flat = trend_of(vec![
+            on(Some("HP-HOME"), 2.0),
+            on(Some("LENT-1"), 0.4),
+            on(Some("HP-HOME"), 2.1),
+        ]);
+        assert_eq!(flat.rising(2.0), None);
+        assert_eq!(flat.across_drives(2.0), None);
+
+        // A rise in the drive the newest point was read in, LENT this time.
+        let lent = trend_of(vec![
+            on(Some("HP-HOME"), 0.4),
+            on(Some("LENT-1"), 0.4),
+            on(Some("LENT-1"), 2.0),
+        ]);
+        assert!(lent.rising(2.0).is_some());
+        assert_eq!(lent.across_drives(2.0), None);
+        assert!(rise_message(&lent, lent.rising(2.0).unwrap(), 2.0)
+            .contains("between its last two verifies, more than"));
+
+        // A point that names no drive stands in for the same drive only
+        // beside the newest: [unnamed 0.4, HP 0.4, LENT 2.0] has no verify
+        // in LENT to compare with, so it is HP then LENT, never a rise.
+        let unnamed_first = trend_of(vec![
+            on(None, 0.4),
+            on(Some("HP-HOME"), 0.4),
+            on(Some("LENT-1"), 2.0),
+        ]);
+        assert_eq!(unnamed_first.rising(2.0), None);
+        assert_eq!(
+            unnamed_first
+                .across_drives(2.0)
+                .map(|a| (a.first, a.second)),
+            Some(("HP-HOME".to_string(), "LENT-1".to_string()))
+        );
+
+        // Below the factor across drives: neither.
+        let small = trend_of(vec![on(Some("HP-HOME"), 1.0), on(Some("LENT-1"), 1.5)]);
+        assert_eq!(small.rising(2.0), None);
+        assert_eq!(small.across_drives(2.0), None);
     }
 
     #[test]

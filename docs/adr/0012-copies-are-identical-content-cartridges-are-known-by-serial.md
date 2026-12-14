@@ -5131,3 +5131,100 @@ CTO answered every question as recommended.
        2.4.1, or 2.5.0 if on-tape bytes changed, and it is asked of the CTO first.
      - **home2.** The tag does not lift home2's hold. The CTO lifts it separately, after
        reading the run record.
+
+## Amendment, 2026-12-13 (later): what review round 1 found
+
+The first round of item 346's review loop (`docs/audits/2026-12-13-review-round-1.md`) had five
+finders, each with a verifier. It confirmed 57 findings and found 4 plausible. The CTO answered
+every question it raised as recommended (Q14 to Q29).
+
+347. **Review round 1's findings are fixed before the tag, in 2.4.1.** (2026-12-13.)
+     - **What the coordinator fixes on its own (Q14).** A defect fix the coordinator lands
+       without asking (item 346) is code that disagrees with:
+       - an existing ruling;
+       - its own documentation or help text;
+       - what it plainly intends, such as a printed command that does not parse or an error
+         that is lost.
+       A change to what is intended comes to the CTO. Each fix has its failing test first and
+       its own pull request.
+     - **W1: `--allow-missing-escrow` works from end to end (Q15).** One waiver serves both the
+       pre-flight and the check at contact. The session's write intent records it, so
+       `volume resume` honours it, and `volume rewrite` passes it through. A general rule
+       follows from this: **`volume rewrite` never erases until the write it will run has
+       passed every check that write runs.**
+     - **R1: item 301 covers tapectl too (Q16).** Under `--no-file-check`, a tar that exits
+       non-zero makes `restore unit` and `restore file` INCOMPLETE, as it does in RESTORE.sh.
+       The flag's help changes to match.
+     - **T1: the worn-cartridge warning reads TapeAlert flags by code (Q17),** through
+       `alert_flags::class_of`. The list of four names goes.
+     - **W3: a hash mismatch names its slice (Q18).** The abort names the unit, the version, the
+       slice and the staged path, and gives the remedy. The mismatched slice is recorded, so the
+       next write refuses it by name before the tape moves.
+     - **W4: `collection run` takes one snapshot per run (Q19),** held across its rounds and
+       released after the last.
+     - **R2 and R8: `restore raw-volume` reports damage and goes on (Q20).** `--json` carries the
+       `damage` list, and damage ends with exit 1. An unreadable file is recorded and the dump
+       goes on to the next file. The run then exits non-zero and names the `--positions` form
+       for whatever was not dumped.
+     - **R3: the tape map checks the front index for §2.5 consistency (Q21).** An inconsistent
+       File 3 is a typed result. `raw-volume` falls back to the seal's copy, as RESTORE.sh
+       does, and rebuild refuses or falls back by name.
+     - **R6: the repair tries every holder of a copy (Q22),** in order, before it gives that
+       copy up.
+     - **T5 and T6: health judges the drive apart from the cartridge (Q23).** A cleaning or
+       drive-class TapeAlert flag becomes one finding about the drive, with its class's
+       verdict as the action. The read-error trend compares only points taken on the same
+       drive. Where the drives differ, the message names both and suggests verifying again on
+       the first.
+     - **W7: `volume rewrite --resume` asks the quiet-host question (Q24)** before
+       `finish_from` and honours `--yes`. This joins item 346's change for `volume resume`.
+     - **W8: `collection run` releases staging through `post_seal` (Q25),** judging every unit
+       the tape took, as `volume write` does.
+     - **U9 and U10: two defaults follow their siblings (Q26).** `collection plan --copies`
+       defaults to the largest copy floor among the collection's units and says so in its
+       output. `tapectl setup` installs a daily catalog backup.
+     - **A12 and A13 (Q27).** The three catalog columns that nothing writes are recorded only,
+       to be dropped with the next real schema change: dropping them changes the envelope's
+       `catalog.db` bytes. Every test hook read from the environment goes through one helper,
+       which announces a hook that is set on stderr and in the session log. The migration hook
+       stays a debug build's only.
+     - **R7 is recorded, not built (Q28).** RESTORE.sh takes a short seal without the warning
+       that spec rule 6 promises. The fix moves the RESTORE.sh pin, so it is built only if #636
+       moves that pin anyway, with the CTO's word on the evidence (item 346).
+     - **A5 and A6: the two large files are split now (Q29), after the map remainder.**
+       `volume/write.rs`'s verify, identify, read-slices, compaction, quarantine and catalog
+       figures move out into modules of their own. `cli/operations.rs` moves out noun by noun.
+       The code moves unchanged, one pull request at a time.
+     - None of these changes the on-tape bytes a write generates, so the release stays 2.4.1
+       (item 201) unless #636 says otherwise.
+
+## Amendment, 2026-12-13 (evening): #636's root cause, a SIGINT that bash drops
+
+The investigation item 346 required found #636's cause. Bash 5.3 can drop a trapped SIGINT that
+lands while it reaps a command substitution's child, and RESTORE.sh runs such substitutions
+between slices. This was reproduced in plain bash 5.3.9 with no tapectl code: SIGINT was lost in
+16 of 150 runs when sent to the pid, and in 9 of 100 when sent to the process group as a
+terminal's Ctrl-C is. SIGTERM was lost in 0 of 100. The trap stays armed, so a second SIGINT ends
+the run, and no partial file is ever left (§7.4 holds). The evidence is on #636. The CTO answered
+both questions as recommended (Q30, Q31).
+
+348. **RESTORE.sh is not changed for a SIGINT that bash drops. The tests resend it, and the docs
+     say so.** (2026-12-13.)
+     - **No RESTORE.sh change (Q30).** The pin does not move, and the release stays 2.4.1. A
+       change could only narrow the window (`read` builtins in place of some `$(cat ..)`),
+       never close it.
+     - **The tests resend.** The heir tests that send SIGINT do it through
+       `Running::send`. When the run has not ended 5 s after a SIGINT, `send` says so on stderr
+       and sends the signal once more. Every other assertion stands: exit 130, no work
+       directory and no partial file. A second Ctrl-C sent on purpose (the cleanup test) keeps
+       its own sends.
+     - **The docs that are not on tape** say that under bash 5.3 a Ctrl-C may need pressing
+       twice (`docs/troubleshooting.md`). RECOVERY.md and RESTORE.sh, being on tape, are
+       unchanged.
+     - **Upstream (Q31).** The coordinator drafts a report for bug-bash: a 6-line reproducer and
+       the reading of jobs.c and subst.c. The CTO decides whether to send it.
+     - **Still open on #636:** a single hang on 2026-12-11 in
+       `a_signal_at_the_prompt_or_mid_slice` at the cartridge prompt, where only builtins run.
+       This mechanism cannot explain it.
+     - **Item 343's diagnosis** ("a flaw in the test, not RESTORE.sh") holds for the failure
+       before 34030e67 only.

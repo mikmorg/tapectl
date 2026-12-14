@@ -19,8 +19,10 @@
 //!   newest reading (issue #467).
 //!
 //! A WARNING is printed when the chip's TapeAlert flags are non-zero, when
-//! page 0x2E raised a medium flag (`Media`, `Media life`, `Nearing media
-//! life`, `Not data grade`), or when page 0x17 counts an unrecovered read
+//! page 0x2E raised a medium flag (every flag `alert_flags::class_of` puts in
+//! the medium class, read by code: `Media`, `Media life`, the mechanical
+//! cartridge failures, the tape directory and system area failures, …),
+//! or when page 0x17 counts an unrecovered read
 //! or write error on this cartridge. Retry counts are shown, never judged:
 //! how many is too many is exactly the threshold home2's data is to set.
 //!
@@ -32,6 +34,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::Result;
+use crate::tape::alert_flags::{self, AlertClass};
 use crate::tape::mam::{parse_mam, MamInfo};
 
 /// Page 0x17's lifetime counters for the cartridge it was read through.
@@ -76,24 +79,19 @@ pub fn parse_volume_statistics(decoded: &str) -> VolumeStatistics {
     v
 }
 
-/// The TapeAlert flags (page 0x2E) that speak about the MEDIUM's wear, by
-/// the names sg_logs decodes them with.
-pub const MEDIUM_TAPE_ALERTS: &[&str] = &[
-    "Media",
-    "Media life",
-    "Nearing media life",
-    "Not data grade",
-];
-
-/// The medium flags a page 0x2E decode raised (`<name>: 1`).
-pub fn raised_medium_alerts(decoded_0x2e: &str) -> Vec<String> {
-    decoded_0x2e
-        .lines()
-        .filter_map(|line| {
-            let (name, value) = line.trim().rsplit_once(": ")?;
-            (value.trim() == "1" && MEDIUM_TAPE_ALERTS.contains(&name.trim()))
-                .then(|| name.trim().to_string())
-        })
+/// The medium flags one journalled page 0x2E raised, by name, in page
+/// order: every flag `alert_flags::class_of` puts in
+/// [`AlertClass::Medium`], read by code through `report health`'s and
+/// `audit`'s one flag reader ([`crate::cli::report::journal_flags`]: the
+/// bytes when whole, else the decode's line order), so the worn-cartridge
+/// warning judges a cartridge by the flags `report health` does (T1,
+/// ADR-0012 item 347 Q17).
+pub fn raised_medium_alerts(raw: Option<&[u8]>, decoded: Option<&str>) -> Vec<String> {
+    crate::cli::report::journal_flags(raw, decoded)
+        .0
+        .into_iter()
+        .filter(|(code, _)| alert_flags::class_of(u16::from(*code)) == AlertClass::Medium)
+        .map(|(_, name)| name)
         .collect()
 }
 
@@ -258,28 +256,27 @@ fn medium_alerts_since_readback(
 ) -> Result<Option<(String, Vec<String>)>> {
     let since = last_passed_readback(conn, cartridge_id)?;
     let mut stmt = conn.prepare(
-        "SELECT j.captured_at, j.decoded
+        "SELECT j.captured_at, j.decoded, j.raw
            FROM log_page_journal j
            JOIN cartridge_contacts c ON c.id = j.contact_id
           WHERE c.cartridge_id = ?1 AND j.page_code = 0x2e AND j.subpage_code = 0
-            AND j.ok = 1 AND j.decoded IS NOT NULL
+            AND j.ok = 1 AND (j.decoded IS NOT NULL OR j.raw IS NOT NULL)
           ORDER BY j.id",
     )?;
-    let readings = stmt
-        .query_map([cartridge_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
+    #[allow(clippy::type_complexity)]
+    let readings: Vec<(String, Option<String>, Option<Vec<u8>>)> = stmt
+        .query_map([cartridge_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let Some(newest) = readings.last().map(|(at, _)| at.clone()) else {
+    let Some(newest) = readings.last().map(|(at, _, _)| at.clone()) else {
         return Ok(None);
     };
     let mut raised: Vec<String> = Vec::new();
     let mut raised_at: Option<String> = None;
-    for (at, decoded) in &readings {
+    for (at, decoded, raw) in &readings {
         if since.as_deref().is_some_and(|s| at.as_str() < s) {
             continue;
         }
-        for flag in raised_medium_alerts(decoded) {
+        for flag in raised_medium_alerts(raw.as_deref(), decoded.as_deref()) {
             if !raised.contains(&flag) {
                 raised.push(flag);
             }
@@ -479,11 +476,14 @@ mod tests {
 
     #[test]
     fn medium_alerts_are_the_raised_medium_flags_only() {
-        assert!(raised_medium_alerts(HP_0X2E).is_empty());
+        assert!(raised_medium_alerts(None, Some(HP_0X2E)).is_empty());
         let raised = HP_0X2E
             .replace("  Nearing media life: 0", "  Nearing media life: 1")
             .replace("  Cleaning required: 0", "  Cleaning required: 1");
-        assert_eq!(raised_medium_alerts(&raised), vec!["Nearing media life"]);
+        assert_eq!(
+            raised_medium_alerts(None, Some(&raised)),
+            vec!["Nearing media life"]
+        );
     }
 
     /// The real cartridge: every figure shown, nothing raised, so no
@@ -493,7 +493,7 @@ mod tests {
         let wear = Wear {
             mam: Some((Some("t".into()), parse_mam(LTO6_SAMPLE))),
             volume_stats: Some(("t".into(), parse_volume_statistics(HP_0X17))),
-            tape_alerts: Some(("t".into(), raised_medium_alerts(HP_0X2E))),
+            tape_alerts: Some(("t".into(), raised_medium_alerts(None, Some(HP_0X2E)))),
         };
         assert!(wear.warnings().is_empty());
         let text = wear.lines().join("\n");
@@ -628,6 +628,86 @@ mod tests {
         assert!(other.mam.is_none());
     }
 
+    /// T1 (review round 1, ADR-0012 item 347 Q17): the worn-cartridge
+    /// warning reads TapeAlert flags BY CODE through `alert_flags::class_of`,
+    /// the class `report health` judges the cartridge by — not by a list of
+    /// four decoded names. Flag 0x0e (unrecoverable mechanical cartridge
+    /// failure) is a medium flag; so is 0x0d from a capture that kept only
+    /// its bytes. Positive control: a cleaning flag (0x14) is not.
+    #[test]
+    fn t1_every_medium_class_flag_warns_by_code() {
+        const HP_RAW: &[u8] = include_bytes!(
+            "../../tests/fixtures/sg_logs/hp_lto6_sg0_fuji_ew7vwmvkf6/page_0x2e.bin"
+        );
+        let raising = |code: usize| {
+            let mut raw = HP_RAW.to_vec();
+            raw[4 + (code - 1) * 5 + 4] = 1;
+            raw
+        };
+        let conn = crate::db::open_memory().unwrap();
+        for id in 1..=3 {
+            conn.execute(
+                "INSERT INTO cartridges (id, barcode, media_type, nominal_capacity, serial_number)
+                 VALUES (?1, 'C' || ?1, 'LTO-6', 2500000000000, 'S' || ?1)",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cartridge_contacts (id, cartridge_id, operation, device)
+                 VALUES (?1, ?1, 'drive poll', '/dev/nst0')",
+                [id],
+            )
+            .unwrap();
+        }
+        let reading = |contact: i64, decoded: Option<String>, raw: Vec<u8>| {
+            conn.execute(
+                "INSERT INTO log_page_journal (captured_at, contact_id, device_sg, trigger,
+                    page_code, ok, tool_argv, decoded, raw, tapectl_version)
+                 VALUES ('2026-10-02 09:00:00', ?1, '/dev/sg0', 'drive poll', 46, 1, '[]',
+                         ?2, ?3, 't')",
+                params![contact, decoded, raw],
+            )
+            .unwrap();
+        };
+        let flagged =
+            |flag: &str| HP_0X2E.replace(&format!("  {flag}: 0"), &format!("  {flag}: 1"));
+        reading(
+            1,
+            Some(flagged("Unrecoverable mechanical cartridge failure")),
+            raising(0x0e),
+        );
+        reading(2, None, raising(0x0d));
+        reading(3, Some(flagged("Cleaning required")), raising(0x14));
+
+        let wear = for_cartridge(&conn, 1, None).unwrap();
+        assert_eq!(
+            wear.tape_alerts.as_ref().map(|(_, a)| a.clone()),
+            Some(vec![
+                "Unrecoverable mechanical cartridge failure".to_string()
+            ])
+        );
+        assert!(
+            wear.warnings()
+                .iter()
+                .any(|w| w.contains("Unrecoverable mechanical cartridge failure")),
+            "{:?}",
+            wear.warnings()
+        );
+        assert_eq!(
+            for_cartridge(&conn, 2, None)
+                .unwrap()
+                .tape_alerts
+                .map(|(_, a)| a),
+            Some(vec!["Recoverable mechanical cartridge failure".to_string()])
+        );
+        let cleaning = for_cartridge(&conn, 3, None).unwrap();
+        assert_eq!(
+            cleaning.tape_alerts.map(|(_, a)| a),
+            Some(vec![]),
+            "a cleaning flag is the drive's, not the cartridge's"
+        );
+    }
+
     /// Issue #467: a medium flag raised by ANY reading since the cartridge's
     /// last passed full readback is shown — a later clean reading proves
     /// nothing (whether 0x2E clears on read is unsettled, ADR-0013) — and a
@@ -670,7 +750,7 @@ mod tests {
         reading(1, "2026-10-03 09:00:00", HP_0X2E);
         reading(1, "2026-10-04 09:00:00", HP_0X2E);
         assert!(
-            raised_medium_alerts(HP_0X2E).is_empty(),
+            raised_medium_alerts(None, Some(HP_0X2E)).is_empty(),
             "positive control: the newest reading is clean"
         );
         let wear = for_cartridge(&conn, 1, None).unwrap();

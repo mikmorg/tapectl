@@ -612,48 +612,116 @@ impl KeyOwners {
 /// never from the database: the catalog only says whose a file is.
 ///
 /// Returns an empty vec if the tenant has no key files — the caller decides
-/// whether that's an error.
+/// whether that's an error. A key file that cannot be read or parsed is
+/// skipped with a warning while another of the tenant's loads; when none
+/// does, the refusal names every file skipped (T7). A `keys_dir` that cannot
+/// be read is an error naming it; one that does not exist holds no keys.
 pub fn load_tenant_identities(
     conn: &Connection,
     keys_dir: &Path,
     tenant_name: &str,
 ) -> Result<Vec<AnyIdentity>> {
+    let loaded = load_tenant_identities_reporting(conn, keys_dir, tenant_name)?;
+    if loaded.identities.is_empty() && !loaded.skipped.is_empty() {
+        return Err(TapectlError::Encryption(format!(
+            "no secret key of tenant \"{tenant_name}\" could be loaded: {}",
+            loaded.skipped_list()
+        )));
+    }
+    Ok(loaded.identities)
+}
+
+/// What [`load_tenant_identities_reporting`] loaded, and the key files it
+/// had to skip.
+pub struct LoadedIdentities {
+    pub identities: Vec<AnyIdentity>,
+    /// Each key file that could not be read or parsed, with why.
+    pub skipped: Vec<(std::path::PathBuf, String)>,
+}
+
+impl LoadedIdentities {
+    /// The skipped files, `<path> (<why>)`, `; `-separated, for a refusal.
+    pub fn skipped_list(&self) -> String {
+        self.skipped
+            .iter()
+            .map(|(p, why)| format!("{} ({why})", p.display()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// [`load_tenant_identities`] that hands back the files it skipped instead
+/// of refusing over them, for a caller that loads more than one tenant's
+/// keys and refuses only when none loads at all (a restore, T7).
+pub fn load_tenant_identities_reporting(
+    conn: &Connection,
+    keys_dir: &Path,
+    tenant_name: &str,
+) -> Result<LoadedIdentities> {
     let owners = KeyOwners::from_catalog(conn)?;
     load_identities_owned_by(keys_dir, tenant_name, &owners)
 }
 
-/// [`load_tenant_identities`] with the ownership map supplied — the pure
-/// half, so the rules are testable without a catalog.
+/// [`load_tenant_identities_reporting`] with the ownership map supplied —
+/// the pure half, so the rules are testable without a catalog.
 fn load_identities_owned_by(
     keys_dir: &Path,
     tenant_name: &str,
     owners: &KeyOwners,
-) -> Result<Vec<AnyIdentity>> {
+) -> Result<LoadedIdentities> {
+    let unreadable = |e: std::io::Error| {
+        TapectlError::Encryption(format!(
+            "cannot read the keys directory {}: {e}",
+            keys_dir.display()
+        ))
+    };
     let entries = match fs::read_dir(keys_dir) {
         Ok(e) => e,
-        Err(_) => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LoadedIdentities {
+                identities: Vec::new(),
+                skipped: Vec::new(),
+            })
+        }
+        Err(e) => return Err(unreadable(e)),
     };
-    let mut paths: Vec<std::path::PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(".age.key"))
-                .is_some_and(|stem| owners.is_owned_by(stem, tenant_name))
-        })
-        .collect();
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(unreadable)?.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".age.key"))
+            .is_some_and(|stem| owners.is_owned_by(stem, tenant_name))
+        {
+            paths.push(path);
+        }
+    }
     paths.sort();
 
-    let mut identities = Vec::with_capacity(paths.len());
+    let mut loaded = LoadedIdentities {
+        identities: Vec::with_capacity(paths.len()),
+        skipped: Vec::new(),
+    };
     for path in paths {
-        let secret_str = read_secret_key(&path)?;
-        let identity: AnyIdentity = secret_str.parse().map_err(|e| {
-            TapectlError::Encryption(format!("invalid key in {}: {e}", path.display()))
-        })?;
-        identities.push(identity);
+        let identity = read_secret_key(&path).and_then(|secret_str| {
+            secret_str.parse::<AnyIdentity>().map_err(|e| {
+                TapectlError::Encryption(format!("invalid key in {}: {e}", path.display()))
+            })
+        });
+        match identity {
+            Ok(identity) => loaded.identities.push(identity),
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "skipping a key file of tenant \"{tenant_name}\" that cannot be read or parsed"
+                );
+                loaded.skipped.push((path, e.to_string()));
+            }
+        }
     }
-    Ok(identities)
+    Ok(loaded)
 }
 
 /// Generate a keypair, save to disk, and return the generated data.
@@ -665,9 +733,17 @@ pub fn generate_and_save(
     let kp = generate_keypair();
     let (pub_path, key_path) = key_paths(keys_dir, tenant_name, alias);
 
-    if pub_path.exists() || key_path.exists() {
+    // T3: the refusal names the file in the way, so the operator can see
+    // what to move.
+    let in_the_way: Vec<String> = [&pub_path, &key_path]
+        .into_iter()
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .collect();
+    if !in_the_way.is_empty() {
         return Err(TapectlError::KeyAlreadyExists(format!(
-            "{tenant_name}-{alias}"
+            "{tenant_name}-{alias} ({})",
+            in_the_way.join(", ")
         )));
     }
 
@@ -1236,7 +1312,9 @@ mod tests {
         let owners = KeyOwners {
             by_alias: HashMap::new(),
         };
-        let loaded = load_identities_owned_by(&keys_dir, "fam", &owners).unwrap();
+        let loaded = load_identities_owned_by(&keys_dir, "fam", &owners)
+            .unwrap()
+            .identities;
         assert_eq!(publics(&loaded), vec![public]);
 
         let err = save_adopted_keypair(&keys_dir, "fam", "primary", &id).unwrap_err();
@@ -1433,6 +1511,50 @@ mod tests {
         let fam_old = publics(&load_tenant_identities(&conn, tmp.path(), "family-old").unwrap());
         assert!(fam_old.contains(&old.public_key), "{fam_old:?}");
         assert!(!fam_old.contains(&family.public_key), "{fam_old:?}");
+    }
+
+    /// T7 (review round 1, ADR-0012 item 347 Q14): a keys directory that
+    /// cannot be read is that error, naming the directory, never "no
+    /// secret keys" (a missing one still is none); and one key file that
+    /// cannot be read or parsed is skipped with a warning when the tenant's
+    /// other keys load, and named in the refusal when none does.
+    #[test]
+    fn t7_an_unreadable_keys_dir_is_an_error_and_one_bad_file_is_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let conn = catalog(&["op", "fam"], &[]);
+        let good = generate_and_save(tmp.path(), "fam", "primary").unwrap();
+        let stray = tmp.path().join("fam-stray.age.key");
+        fs::write(&stray, "not a key\n").unwrap();
+
+        let loaded = load_tenant_identities(&conn, tmp.path(), "fam").unwrap();
+        assert_eq!(publics(&loaded), vec![good.public_key.clone()]);
+
+        fs::remove_file(tmp.path().join("fam-primary.age.key")).unwrap();
+        let err = load_tenant_identities(&conn, tmp.path(), "fam")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("fam-stray.age.key"), "{err}");
+
+        assert!(
+            load_tenant_identities(&conn, &tmp.path().join("absent"), "fam")
+                .unwrap()
+                .is_empty(),
+            "a keys directory that does not exist holds no keys"
+        );
+
+        // Root reads a 0o000 directory anyway: nothing to refuse there.
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let locked = tmp.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        generate_and_save(&locked, "fam", "primary").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let got = load_tenant_identities(&conn, &locked, "fam");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let err = got.map(|v| v.len()).unwrap_err().to_string();
+        assert!(err.contains(&*locked.to_string_lossy()), "{err}");
     }
 
     /// Positive control, ported from the old loader: every rotation's key

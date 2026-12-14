@@ -140,6 +140,19 @@ fn yes_with_the_needed_flags_finishes_a_working_home() {
     let w = World::new();
     let (stdout, stderr) = assert_ok(&w.setup(&[]), "setup --yes");
 
+    // A13 (ADR-0012 item 347 Q27): a test hook that is set says so, once
+    // each, so a stray export on a real host is never silent.
+    for hook in ["TAPECTL_TEST_SETUP_GROUPS", "TAPECTL_TEST_SETUP_BY_ID_DIR"] {
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|l| l.contains("test hook") && l.contains(hook))
+                .count(),
+            1,
+            "{hook}: {stderr}"
+        );
+    }
+
     // config check passes on the home it left.
     assert_ok(&w.tapectl(&["config", "check"]), "config check");
     assert!(stdout.contains("config check: ok"), "{stdout}");

@@ -615,15 +615,14 @@ fn read_plan(
 ) -> Result<Plan> {
     match tape_map::read_front_index(store, FRONT_INDEX_POSITION) {
         tape_map::FrontIndexRead::Read(fi) => return Ok(Plan::FrontIndex(fi)),
-        tape_map::FrontIndexRead::Unparsed(e) => {
+        tape_map::FrontIndexRead::Unparsed { error: e, .. } => {
             damage.push(format!("the front index (file 3) does not parse: {e}"))
         }
         // Item 347 R3: as RESTORE.sh's rung 1, an inconsistent File 3 is no
         // plan; it still read, so it is dumped by the seal's copy.
         tape_map::FrontIndexRead::Inconsistent {
-            position,
+            index: tape_map::FrontIndex { position, .. },
             violations,
-            ..
         } => damage.push(tape_map::not_consistent(position, &violations)),
         tape_map::FrontIndexRead::Unreadable(e) => {
             damage.push(format!(

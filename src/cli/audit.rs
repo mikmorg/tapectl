@@ -154,11 +154,14 @@ fn distinct_fixes<'a>(
 }
 
 /// `photos`, `3 units: a, b, c`, or the subjects as the findings name them
-/// when they are not all units (`volume:L6-0001, archive`).
+/// when they are not all units (`volume:L6-0001, archive`, `drive:<serial>`).
 fn subjects_phrase(subjects: &[&str]) -> String {
-    let all_units = subjects
-        .iter()
-        .all(|s| *s != "archive" && !s.starts_with("volume:") && !s.starts_with("cartridge:"));
+    let all_units = subjects.iter().all(|s| {
+        *s != "archive"
+            && !s.starts_with("volume:")
+            && !s.starts_with("cartridge:")
+            && !s.starts_with("drive:")
+    });
     if subjects.len() > 1 && all_units {
         format!(
             "{}: {}",
@@ -2038,19 +2041,52 @@ fn check_read_error_trend(ctx: &Ctx<'_>) -> Result<Findings> {
 }
 
 /// Issue #421: one warning per cartridge whose corrected read errors per
-/// GiB rose past `factor` between its last two recorded verifies. A
-/// warning, never a violation: the data still verified (ADR-0004's
+/// GiB rose past `factor` between its last two recorded verifies in the
+/// same drive, or, with no earlier verify in the newest one's drive, across
+/// two drives (T6, item 347 Q23). A warning, never a violation: the data still verified (ADR-0004's
 /// advisory audit), and the factor is provisional (ADR-0012 item 12).
 fn read_error_trend_findings(conn: &Connection, factor: f64) -> Result<Vec<AuditFinding>> {
     Ok(crate::tape::read_errors::trends(conn)?
         .into_iter()
         .filter_map(|t| {
-            let rise = t.rising(factor)?;
             let volume = t
                 .points
                 .last()
                 .map(|p| p.volume.clone())
                 .unwrap_or_default();
+            // T6 (item 347 Q23): the trend compares only verifies in the
+            // same drive. A rise from a verify in another drive, with none
+            // earlier in the newest one's, is not the cartridge's: still a
+            // warning (the same check, the same exit), its fix a verify
+            // again in the first drive.
+            let (message, action) = match t.rising(factor) {
+                Some(rise) => (
+                    crate::tape::read_errors::rise_message(&t, rise, factor),
+                    // #468 item 4: `volume write` of a label no `volume init`
+                    // made is `VolumeNotFound`, so the fresh cartridge is
+                    // initialised as that volume by the write itself
+                    // (`--init`, ADR-0012 2026-10-15 item 59) or by `volume
+                    // init` first, which a cartridge needing `--generation`
+                    // or `--cartridge` must do.
+                    format!(
+                        "tapectl volume read-slices <UNIT> --from {volume} for each unit on \
+                         it, then load a fresh cartridge and run tapectl volume write \
+                         <NEW_LABEL> --init (or tapectl volume init <NEW_LABEL> first, if the \
+                         cartridge needs --generation or --cartridge)"
+                    ),
+                ),
+                None => {
+                    let across = t.across_drives(factor)?;
+                    (
+                        crate::tape::read_errors::across_drives_message(&t, &across, factor),
+                        format!(
+                            "load the cartridge in drive {} and run tapectl volume verify \
+                             {volume}",
+                            across.first
+                        ),
+                    )
+                }
+            };
             Some(AuditFinding {
                 unit: if t.cartridge.starts_with("volume:") {
                     t.cartridge.clone()
@@ -2058,18 +2094,8 @@ fn read_error_trend_findings(conn: &Connection, factor: f64) -> Result<Vec<Audit
                     format!("cartridge:{}", t.cartridge)
                 },
                 check: "read_error_trend".into(),
-                message: crate::tape::read_errors::rise_message(&t, rise, factor),
-                // #468 item 4: `volume write` of a label no `volume init` made
-                // is `VolumeNotFound`, so the fresh cartridge is initialised
-                // as that volume by the write itself (`--init`, ADR-0012
-                // 2026-10-15 item 59) or by `volume init` first, which a
-                // cartridge needing `--generation` or `--cartridge` must do.
-                action: format!(
-                    "tapectl volume read-slices <UNIT> --from {volume} for each unit on \
-                     it, then load a fresh cartridge and run tapectl volume write <NEW_LABEL> \
-                     --init (or tapectl volume init <NEW_LABEL> first, if the cartridge needs \
-                     --generation or --cartridge)"
-                ),
+                message,
+                action,
             })
         })
         .collect())
@@ -2279,21 +2305,27 @@ fn volume_verify_age_findings(
 }
 
 // TAPE ALERT (#308). One warning per live volume whose cartridge raised a
-// TapeAlert no passed full verify STARTED after; the rules are in
-// `policy::tape_alerts`. A warning, never a violation (ADR-0004): the flags
-// may be the drive's ("clean me"), and the copy still counts.
+// medium or unclassed TapeAlert no passed full verify STARTED after, and one
+// per drive for its cleaning and drive flags (T5, ADR-0012 item 347 Q23),
+// whose fix is the class's verdict; the rules are in `policy::tape_alerts`.
+// A warning, never a violation (ADR-0004): the copy still counts.
 fn check_tape_alert(ctx: &Ctx<'_>) -> Result<Findings> {
+    let raised = crate::policy::tape_alerts::raised(ctx.conn)?;
+    let drives = raised.drives.iter().map(|d| AuditFinding {
+        unit: d.unit(),
+        check: "tape_alert".into(),
+        message: d.message(),
+        action: d.action(),
+    });
+    let volumes = raised.volumes.iter().map(|v| AuditFinding {
+        unit: format!("volume:{}", v.label),
+        check: "tape_alert".into(),
+        message: v.message(),
+        action: format!("tapectl volume verify {}", v.label),
+    });
     Ok(Findings {
         violations: Vec::new(),
-        warnings: crate::policy::tape_alerts::on_live_volumes(ctx.conn)?
-            .into_iter()
-            .map(|v| AuditFinding {
-                unit: format!("volume:{}", v.label),
-                check: "tape_alert".into(),
-                message: v.message(),
-                action: format!("tapectl volume verify {}", v.label),
-            })
-            .collect(),
+        warnings: drives.chain(volumes).collect(),
     })
 }
 
@@ -6751,10 +6783,12 @@ mod tests {
     }
 
     /// Issue #430: a raised "Cleaning required" on a live volume's
-    /// cartridge is a WARNING, as every TapeAlert is — never a violation —
-    /// and its message names the action (`clean the drive`) beside the flag.
-    /// The fix column is still `volume verify`: a passed full readback is
-    /// what answers an alert, whichever flag it was.
+    /// cartridge is a WARNING, as every TapeAlert is — never a violation.
+    /// T5 (review round 1, ADR-0012 item 347 Q23): it is about the drive,
+    /// so it is one finding about the drive, `drive:<serial>` (`unknown` for
+    /// a health row with no contact, as here), whose fix is the class's
+    /// verdict — "clean the drive" — not a verify of the volume, which is
+    /// not named.
     #[test]
     fn audit_warns_of_a_cleaning_alert_and_names_the_action() {
         let conn = crate::db::open_memory().unwrap();
@@ -6793,14 +6827,139 @@ mod tests {
             .filter(|f| f.check == "tape_alert")
             .collect();
         assert_eq!(found.len(), 1, "{warnings:?}");
-        assert_eq!(found[0].unit, "volume:C-LIVE");
-        assert_eq!(found[0].action, "tapectl volume verify C-LIVE");
+        assert_eq!(found[0].unit, "drive:unknown");
+        assert_eq!(
+            found[0].action,
+            "clean the drive: nothing is wrong with the data"
+        );
         assert!(
-            found[0].message.contains(
-                "20 Cleaning required => clean the drive: nothing is wrong with the data"
-            ),
+            found[0].message.contains("20 Cleaning required"),
             "{}",
             found[0].message
+        );
+    }
+
+    /// T5 (review round 1, ADR-0012 item 347 Q23): a drive finding's
+    /// subject, `drive:<serial>`, is not a unit, so two drives that share a
+    /// fix are not called "2 units" in the action plan. Positive control:
+    /// two units still are.
+    #[test]
+    fn t5_drives_sharing_a_fix_are_not_called_units() {
+        assert_eq!(
+            subjects_phrase(&["drive:HUJ808A5L4", "drive:unknown"]),
+            "drive:HUJ808A5L4, drive:unknown"
+        );
+        assert_eq!(
+            subjects_phrase(&["photos", "music"]),
+            "2 units: photos, music"
+        );
+    }
+
+    /// T5 (review round 1, ADR-0012 item 347 Q23): one sighting with a
+    /// medium flag, a cleaning flag and a drive flag, on a cartridge holding
+    /// two live volumes, read in drive HUJ808A5L4. The medium flag stays a
+    /// finding about each volume, fixed by its verify; the cleaning and
+    /// drive flags are ONE finding about the drive, whatever the volumes,
+    /// whose fix is the class verdicts, worst first. Still warnings.
+    #[test]
+    fn t5_drive_and_cleaning_flags_are_one_finding_about_the_drive() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO drives (serial, vendor, model) VALUES ('HUJ808A5L4', 'HP', 'Ultrium 6')",
+            [],
+        )
+        .unwrap();
+        let drive = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO cartridges (barcode, media_type, serial_number, nominal_capacity)
+             VALUES ('CART08L6', 'LTO-6', 'SERIAL08', 2500000000000)",
+            [],
+        )
+        .unwrap();
+        let cartridge = conn.last_insert_rowid();
+        for label in ["T5-A", "T5-B"] {
+            conn.execute(
+                "INSERT INTO volumes (label, backend_type, backend_name, media_type, \
+                 capacity_bytes, status, observed_condition)
+                 VALUES (?1, 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed', 'ok')",
+                params![label],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cartridge_volumes (cartridge_id, volume_id) VALUES (?1, ?2)",
+                params![cartridge, conn.last_insert_rowid()],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO cartridge_contacts (cartridge_id, drive_id, operation, device)
+             VALUES (?1, ?2, 'drive poll', '/dev/nst0')",
+            params![cartridge, drive],
+        )
+        .unwrap();
+        let contact = conn.last_insert_rowid();
+        let mut decoded = String::from("Tape alert page (ssc-3) [0x2e]\n");
+        for n in 1..=64u8 {
+            let name = match n {
+                4 => "Media".to_string(),
+                20 => "Cleaning required".to_string(),
+                36 => "Drive temperature".to_string(),
+                _ => format!("Flag {n}"),
+            };
+            decoded.push_str(&format!(
+                "  {name}: {}\n",
+                u8::from(matches!(n, 4 | 20 | 36))
+            ));
+        }
+        conn.execute(
+            "INSERT INTO log_page_journal (captured_at, contact_id, device_sg, trigger, page_code,
+                                           ok, tool_argv, decoded, tapectl_version)
+             VALUES ('2026-10-05 06:30:00', ?1, '/dev/sg0', 'drive poll', 46, 1, '[]', ?2, 't')",
+            params![contact, decoded],
+        )
+        .unwrap();
+
+        let (violations, warnings) = collect_findings(&conn, &Config::default(), None).unwrap();
+        assert!(violations.iter().all(|f| f.check != "tape_alert"));
+        let found: Vec<&AuditFinding> = warnings
+            .iter()
+            .filter(|f| f.check == "tape_alert")
+            .collect();
+        let units: Vec<&str> = found.iter().map(|f| f.unit.as_str()).collect();
+        assert_eq!(
+            units,
+            ["drive:HUJ808A5L4", "volume:T5-A", "volume:T5-B"],
+            "{found:#?}"
+        );
+        for v in &found[1..] {
+            assert!(v.message.contains("4 Media"), "{}", v.message);
+            assert!(
+                !v.message.contains("Cleaning") && !v.message.contains("Drive temperature"),
+                "{}",
+                v.message
+            );
+            assert!(
+                v.action.starts_with("tapectl volume verify T5-"),
+                "{}",
+                v.action
+            );
+        }
+        let d = found[0];
+        assert!(
+            d.message.contains("20 Cleaning required")
+                && d.message.contains("36 Drive temperature")
+                && d.message.contains("CART08L6")
+                && !d.message.contains("4 Media"),
+            "{}",
+            d.message
+        );
+        assert_eq!(
+            d.action,
+            format!(
+                "{}; {}",
+                crate::tape::alert_flags::AlertClass::Drive.verdict(),
+                crate::tape::alert_flags::AlertClass::Cleaning.verdict()
+            )
         );
     }
 
@@ -7328,6 +7487,78 @@ mod tests {
                 action.matches("volume write <NEW_LABEL>").count(),
                 action.matches("volume write <NEW_LABEL> --init").count(),
                 "every write of the new label carries --init: {action}"
+            );
+        }
+
+        /// T6 (review round 1, ADR-0012 item 347 Q23): a rise between
+        /// verifies on two different drives is still a warning (the same
+        /// check, the same exit), but its action is a verify again in the
+        /// first drive — a command the CLI accepts — not a copy to a fresh
+        /// cartridge.
+        #[test]
+        fn t6_a_rise_across_drives_asks_for_a_verify_in_the_first_drive() {
+            use clap::Parser;
+            let conn = crate::db::open_memory().unwrap();
+            read_errors::tests::seed_verifies(&conn, "C-RISE", &[1, 5]);
+            conn.execute(
+                "UPDATE events SET details = json_set(details, '$.drive_serial', 'LENT-1')
+                  WHERE id = (SELECT MAX(id) FROM events WHERE action = ?1)",
+                [read_errors::EVENT_ACTION],
+            )
+            .unwrap();
+            let findings =
+                read_error_trend_findings(&conn, read_errors::DEFAULT_RISE_FACTOR).unwrap();
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let f = &findings[0];
+            assert_eq!(f.check, "read_error_trend");
+            assert!(
+                f.message.contains("SEED-HP") && f.message.contains("LENT-1"),
+                "{}",
+                f.message
+            );
+            assert!(
+                f.action.contains("SEED-HP")
+                    && f.action.contains("tapectl volume verify V-C-RISE")
+                    && !f.action.contains("read-slices"),
+                "{}",
+                f.action
+            );
+            let argv: Vec<&str> = "tapectl volume verify V-C-RISE".split(' ').collect();
+            crate::cli::Cli::try_parse_from(&argv).unwrap();
+        }
+
+        /// T6, the review of the first fix (item 347 Q23: the trend compares
+        /// only points taken on the same drive): verifies in SEED-HP, then
+        /// LENT-1, then SEED-HP again are a rise in SEED-HP, 1 to 5 per GiB.
+        /// The warning's action is the copy, and it never asks for a verify
+        /// in LENT-1.
+        #[test]
+        fn t6_a_rise_back_in_the_first_drive_is_the_cartridges_and_asks_for_the_copy() {
+            let conn = crate::db::open_memory().unwrap();
+            read_errors::tests::seed_verifies(&conn, "C-ABA", &[1, 1, 5]);
+            conn.execute(
+                "UPDATE events SET details = json_set(details, '$.drive_serial', 'LENT-1')
+                  WHERE id = (SELECT id FROM events WHERE action = ?1
+                               ORDER BY id LIMIT 1 OFFSET 1)",
+                [read_errors::EVENT_ACTION],
+            )
+            .unwrap();
+            let findings =
+                read_error_trend_findings(&conn, read_errors::DEFAULT_RISE_FACTOR).unwrap();
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let f = &findings[0];
+            assert_eq!(f.check, "read_error_trend");
+            assert!(
+                f.message.contains("rose from 1.000 to 5.000")
+                    && f.message.contains("in drive SEED-HP")
+                    && !f.message.contains("LENT-1 then"),
+                "{}",
+                f.message
+            );
+            assert!(
+                f.action.contains("read-slices") && !f.action.contains("LENT-1"),
+                "{}",
+                f.action
             );
         }
 

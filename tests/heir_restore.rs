@@ -6654,7 +6654,7 @@ fn a_signal_at_the_prompt_or_mid_slice_leaves_no_work_directory_and_no_partial_f
                 );
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            r.signal(sig);
+            r.send(sig, false);
             if mid {
                 held.release(&h);
             }
@@ -6932,7 +6932,7 @@ fn a_signal_just_after_a_slice_was_fed_leaves_no_partial_file_from_that_slice() 
         ];
         let mut r = h.spawn(&args, &held.env());
         held.wait(&h, &mut r);
-        r.signal("INT");
+        r.send("INT", false);
         held.release(&h);
         let o = r.finish();
         let what = format!("SIGINT in the read of tape file {slow}: {}", o.all());
@@ -10773,11 +10773,7 @@ fn a_signal_while_a_list_is_written_ends_the_run_with_its_status() {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                if group {
-                    r.signal_group(sig);
-                } else {
-                    r.signal(sig);
-                }
+                r.send(sig, group);
                 let o = r.finish();
                 assert_eq!(o.code, code, "{what}: {}", o.stdout);
                 assert!(!o.stdout.contains("FATAL"), "{what}: {}", o.stdout);

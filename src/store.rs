@@ -1086,9 +1086,10 @@ impl SealLocation {
 ///    whole files ([`Store::files_on_medium`]: st's file count at END OF
 ///    DATA, a file with no filemark after it not counted) and the seal is
 ///    the last, `N - 1`: read it. `N = 0` is [`SealLocation::Absent`].
-/// 3. A failed read with no END OF DATA shown at or before `planned`, or a
-///    medium that ends there but cannot be counted, is
-///    [`SealLocation::Unreadable`] — never absent (#460).
+/// 3. A failed read with no END OF DATA shown at or before `planned`, an
+///    empty read whose END OF DATA question itself fails, or a medium that
+///    ends there but cannot be counted, is [`SealLocation::Unreadable`] —
+///    never absent (#460), and never a filemark-only file.
 ///
 /// It moves the head only by the store's own reads: on a tape, rewinds and
 /// spaces over filemarks. Never READ POSITION or LOCATE.
@@ -1100,16 +1101,25 @@ pub fn locate_seal(store: &mut dyn Store, planned: u32) -> SealLocation {
                 bytes,
             }
         }
-        Ok(SmallRead::Bytes(empty)) => {
-            if !store.eod_at_or_before(planned).unwrap_or(false) {
-                // A filemark-only file, not the end of the medium.
+        Ok(SmallRead::Bytes(empty)) => match store.eod_at_or_before(planned) {
+            // A filemark-only file, not the end of the medium.
+            Ok(false) => {
                 return SealLocation::File {
                     position: planned,
                     bytes: empty,
-                };
+                }
             }
-            None
-        }
+            Ok(true) => None,
+            // Could not tell which: never read as either (#460, T9).
+            Err(e) => {
+                return SealLocation::Unreadable {
+                    position: planned,
+                    error: format!(
+                        "read nothing, and whether the medium ends there could not be told: {e}"
+                    ),
+                }
+            }
+        },
         Ok(SmallRead::Oversized) => return SealLocation::Oversized { position: planned },
         Err(e) => {
             if !store.eod_at_or_before(planned).unwrap_or(false) {
@@ -2255,7 +2265,7 @@ pub const TEST_EARLY_WARNING_AT: &str = "TAPECTL_TEST_EARLY_WARNING_AT";
 ///   output and in the session log before the first byte is written, and
 ///   the device's journal names the first refusal as the hook's.
 fn test_early_warning_at_from_env() -> Option<std::result::Result<u64, String>> {
-    let raw = std::env::var_os(TEST_EARLY_WARNING_AT)?;
+    let raw = crate::test_hook::read(TEST_EARLY_WARNING_AT)?;
     Some(parse_test_early_warning_at(&raw.to_string_lossy()))
 }
 
@@ -2317,7 +2327,7 @@ pub const TEST_LBP_CORRUPT_BLOCK: &str = "TAPECTL_TEST_LBP_CORRUPT_BLOCK";
 /// - it is loud: the open prints it on stderr, once, and in the session log
 ///   before the first byte is written.
 fn test_lbp_corrupt_block_from_env() -> Option<String> {
-    std::env::var_os(TEST_LBP_CORRUPT_BLOCK).map(|raw| raw.to_string_lossy().into_owned())
+    crate::test_hook::read(TEST_LBP_CORRUPT_BLOCK).map(|raw| raw.to_string_lossy().into_owned())
 }
 
 /// What [`lbp_corrupt_hook`] gives an open the hook applies to: the block
@@ -3285,6 +3295,91 @@ pub(crate) mod injected {
     }
 }
 
+/// A test store that writes down, in order, every read and every question
+/// about the medium a reader asks of the store it wraps (ADR-0012 item
+/// 344): what a `FakeTape`'s op log does not see (`blank_at_bot`,
+/// `eod_at_or_before`, `files_on_medium` move no tape), and which bounded
+/// read (`read_file_head`) or whole read (`read_file`) was asked for. Every
+/// method `TapeStore` overrides is delegated, so the store under the journal
+/// behaves as it would alone; `confirm` and `confirm_with` are not, so their
+/// trait defaults run over the journal and its reads are written down too,
+/// as they run over `TapeStore`.
+#[cfg(test)]
+pub(crate) mod journal {
+    use std::io::Write;
+
+    use super::Store;
+    use crate::error::Result;
+
+    /// One call the journal saw, by the position it named.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Call {
+        ReadFile(u32),
+        ReadFileHead(u32),
+        BlankAtBot,
+        EodAtOrBefore(u32),
+        FilesOnMedium,
+    }
+
+    pub(crate) struct StoreJournal<S> {
+        pub inner: S,
+        pub calls: Vec<Call>,
+    }
+
+    impl<S> StoreJournal<S> {
+        pub(crate) fn new(inner: S) -> Self {
+            Self {
+                inner,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl<S: Store> Store for StoreJournal<S> {
+        crate::delegate_store!(
+            inner: capacity,
+            execute,
+            early_warning,
+            protection,
+            logical_position,
+            arm_read_check,
+            reposition_for_resume,
+            reposition_at_most,
+            erase
+        );
+
+        fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
+            self.calls.push(Call::ReadFile(position));
+            self.inner.read_file(position, sink)
+        }
+
+        fn read_file_head(
+            &mut self,
+            position: u32,
+            max_bytes: u64,
+            sink: &mut dyn Write,
+        ) -> Result<u64> {
+            self.calls.push(Call::ReadFileHead(position));
+            self.inner.read_file_head(position, max_bytes, sink)
+        }
+
+        fn blank_at_bot(&mut self) -> Result<bool> {
+            self.calls.push(Call::BlankAtBot);
+            self.inner.blank_at_bot()
+        }
+
+        fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
+            self.calls.push(Call::EodAtOrBefore(position));
+            self.inner.eod_at_or_before(position)
+        }
+
+        fn files_on_medium(&mut self) -> Result<Option<u32>> {
+            self.calls.push(Call::FilesOnMedium);
+            self.inner.files_on_medium()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3734,9 +3829,10 @@ mod tests {
         let src = include_str!("store.rs");
         let body = src.split("#[cfg(test)]\nmod tests").next().unwrap();
         assert_eq!(
-            body.matches("var_os(TEST_LBP_CORRUPT_BLOCK)").count(),
+            body.matches("test_hook::read(TEST_LBP_CORRUPT_BLOCK)")
+                .count(),
             1,
-            "read in one place"
+            "read in one place, through the one test-hook reader (A13)"
         );
         assert_eq!(
             body.matches("test_lbp_corrupt_block_from_env().as_deref()")
@@ -3926,6 +4022,36 @@ mod tests {
     fn locate_seal_tells_an_empty_file_from_the_end_of_data() {
         let mut files: Vec<Vec<u8>> = (0..5).map(nth_file).collect();
         files[3].clear();
+        let fake = crate::tape::fake::FakeTape::with_files(files, 4096);
+        let mut tape = TapeStore::from_ops(fake.boxed(), 0).unwrap();
+        assert_eq!(
+            locate_seal(&mut tape, 3),
+            SealLocation::File {
+                position: 3,
+                bytes: Vec::new()
+            }
+        );
+    }
+
+    /// T9 (review round 1, ADR-0012 item 347 Q14): an empty read at the
+    /// planned position whose END OF DATA probe then fails is unreadable, as
+    /// a failed read with the same failed probe is (#460) — never the
+    /// definite "a filemark-only file" an `unwrap_or(false)` made of it.
+    /// Positive control: the same tape with a probe that answers is that
+    /// filemark-only file.
+    #[test]
+    fn t9_locate_seal_reads_a_failed_probe_after_an_empty_read_as_unreadable() {
+        let mut files: Vec<Vec<u8>> = (0..5).map(nth_file).collect();
+        files[3].clear();
+        let fake = crate::tape::fake::FakeTape::with_files(files.clone(), 4096);
+        fake.state().position_fails = true;
+        let mut tape = TapeStore::from_ops(fake.boxed(), 0).unwrap();
+        let got = locate_seal(&mut tape, 3);
+        assert!(
+            matches!(got, SealLocation::Unreadable { position: 3, .. }),
+            "{got:?}"
+        );
+
         let fake = crate::tape::fake::FakeTape::with_files(files, 4096);
         let mut tape = TapeStore::from_ops(fake.boxed(), 0).unwrap();
         assert_eq!(

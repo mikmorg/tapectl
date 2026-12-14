@@ -2432,10 +2432,22 @@ pub(crate) fn report_health_json(
                     "message": crate::tape::read_errors::rise_message(t, rise, factor),
                 })
             });
+            // T6 (item 347 Q23), additive: a rise across two drives is not
+            // the cartridge's, so it is never `rising`.
+            let across_drives = t.across_drives(factor).map(|a| {
+                serde_json::json!({
+                    "first_drive": a.first,
+                    "second_drive": a.second,
+                    "previous": a.rise.previous,
+                    "newest": a.rise.newest,
+                    "message": crate::tape::read_errors::across_drives_message(t, &a, factor),
+                })
+            });
             serde_json::json!({
                 "cartridge": t.cartridge,
                 "points": points,
                 "rising": rising,
+                "across_drives": across_drives,
             })
         })
         .collect();
@@ -2470,7 +2482,9 @@ pub(crate) fn report_health_json(
 /// 2026-10-06 item 12): one line per cartridge with recorded verifies —
 /// its corrected read errors per GiB, oldest to newest, and the uncorrected
 /// counts — and a `RISING` line for a cartridge past `factor`
-/// (`[health] read_error_rise_factor`). Empty when no verify recorded any.
+/// (`[health] read_error_rise_factor`) in one drive, or an `ACROSS TWO
+/// DRIVES` line for a rise between two drives, which is not the
+/// cartridge's (T6, item 347 Q23). Empty when no verify recorded any.
 pub(crate) fn read_error_trend_block(conn: &Connection, factor: f64) -> Result<Vec<String>> {
     let trends = crate::tape::read_errors::trends(conn)?;
     if trends.is_empty() {
@@ -2484,6 +2498,11 @@ pub(crate) fn read_error_trend_block(conn: &Connection, factor: f64) -> Result<V
             out.push(format!(
                 "    ** RISING — {} **",
                 crate::tape::read_errors::rise_message(t, rise, factor)
+            ));
+        } else if let Some(a) = t.across_drives(factor) {
+            out.push(format!(
+                "    ** ACROSS TWO DRIVES — {} **",
+                crate::tape::read_errors::across_drives_message(t, &a, factor)
             ));
         }
     }

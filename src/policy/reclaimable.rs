@@ -16,7 +16,7 @@
 //! #33, #36, #48, #49 and #89. So the preconditions live here, once, and
 //! both callers go through [`assess`].
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::config::Config;
 use crate::db::models::Unit;
@@ -79,18 +79,19 @@ pub fn assess(
     version: i64,
 ) -> Result<ReclaimVerdict> {
     // The candidate's own bytes, resolved once for every return path.
-    // `.ok()` rather than `?`: `assess` is public API, and a version
-    // that does not exist is not an error condition it should invent --
-    // it has nothing to free. (The gate rejects a missing version with
-    // its own message before ever calling here, and `candidates` only
-    // ever passes rows it just read.)
+    // No row is not an error: `assess` is public API, and a version that
+    // does not exist is not an error condition it should invent -- it has
+    // nothing to free. (The gate rejects a missing version with its own
+    // message before ever calling here, and `candidates` only ever passes
+    // rows it just read.) Any other failure is the catalog's, and is
+    // returned as one (T14).
     let freeable = match conn
         .query_row(
             "SELECT id FROM snapshots WHERE unit_id = ?1 AND version = ?2",
             params![unit.id, version],
             |row| row.get::<_, i64>(0),
         )
-        .ok()
+        .optional()?
     {
         Some(snap_id) => freeable_bytes(conn, snap_id)?,
         None => 0,
@@ -105,7 +106,7 @@ pub fn assess(
             params![unit.id, version],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .ok();
+        .optional()?;
 
     let superseding = match superseding {
         Some(s) => s,
@@ -523,6 +524,28 @@ pub(crate) mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].unit_name, "sup-ok");
         assert_eq!(found[0].version, 1);
+    }
+
+    /// T14 (review round 1, ADR-0012 item 347 Q14): a catalog error in the
+    /// snapshot lookups is that error, never the verdict "no superseding
+    /// current snapshot exists", which `report reclaimable` would print as
+    /// the blocker. The table is renamed out from under the lookups, so
+    /// each fails with "no such table". Positive control: the same catalog
+    /// before the rename answers.
+    #[test]
+    fn t14_a_catalog_error_is_not_read_as_no_superseding_snapshot() {
+        let (conn, unit) = setup("sup-err", 2, "sealed", "active");
+        assert!(matches!(
+            assess(&conn, &Config::default(), &unit, 1).unwrap(),
+            ReclaimVerdict::Releasable { .. }
+        ));
+        conn.execute_batch("ALTER TABLE snapshots RENAME TO snapshots_gone")
+            .unwrap();
+        let got = assess(&conn, &Config::default(), &unit, 1);
+        assert!(
+            matches!(&got, Err(crate::error::TapectlError::Database(_))),
+            "{got:?}"
+        );
     }
 
     /// Issue #417: `report reclaimable` asked the whole of `assess` — a

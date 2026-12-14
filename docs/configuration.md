@@ -590,7 +590,7 @@ the table, every key takes its default. See
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
-| `read_error_rise_factor` | float | `2.0` | at least 1 | A cartridge is flagged (`audit`'s `read_error_trend`, `RISING` in `report health`) when its newest `volume verify` corrected more read errors per GiB than this many times its previous verify's, **and** more than 1 corrected error per GiB in all. That floor is fixed, not a key (ADR-0012, 2026-10-07): it keeps a first non-zero reading after a zero one, a rise past any factor, from being an alarm. **Provisional**: the factor's default is a starting point, to be set from the production host's recorded verifies (ADR-0012, 2026-10-06). |
+| `read_error_rise_factor` | float | `2.0` | at least 1 | A cartridge is flagged (`audit`'s `read_error_trend`, `RISING` in `report health`) when its newest `volume verify` corrected more read errors per GiB than this many times its previous verify's in the same drive, **and** more than 1 corrected error per GiB in all. That floor is fixed, not a key (ADR-0012, 2026-10-07): it keeps a first non-zero reading after a zero one, a rise past any factor, from being an alarm. **Provisional**: the factor's default is a starting point, to be set from the production host's recorded verifies (ADR-0012, 2026-10-06). |
 
 ### `[ops]`
 
@@ -1107,11 +1107,16 @@ the unit is adopted.
 | `PATH` | `stage create`, `init`, `config check`, … | Used to find a bare `[tar] binary` such as `tar`. `init` and `config check` print where it was found. |
 | `TAPECTL_PIPELINE_TRACE` | every command that writes a tape (`volume write`, `volume resume`, `volume rewrite`) | When it is `1`, the write records a trace of its feed beside the session log, `<session>.pipeline.tsv`: one row every 250 ms with the queue, the threads' waits and CPU, the host's load and the staging disks' activity ([operator guide](operator-guide.md)). It changes nothing the write does. |
 
-That is the complete list an operator can use. The source also reads
-`TAPECTL_TEST_PAUSE_AFTER_PLAN`, `TAPECTL_TEST_PAUSE_AFTER_SEAL` and
-`TAPECTL_TEST_EARLY_WARNING_AT`. These are test hooks: the first two stall a tape write
-partway through, and the third makes the write refuse blocks as if the drive had
-reported its early warning, so the tape seals short where it says. **Never set them.**
+That is the complete list an operator can use. The source also reads test hooks,
+every one named `TAPECTL_TEST_*`: `TAPECTL_TEST_PAUSE_AFTER_PLAN` and
+`TAPECTL_TEST_PAUSE_AFTER_SEAL` stall a tape write partway through,
+`TAPECTL_TEST_EARLY_WARNING_AT` makes the write refuse blocks as if the drive had
+reported its early warning, so the tape seals short where it says,
+`TAPECTL_TEST_LBP_CORRUPT_BLOCK` sends chosen blocks with a damaged protection CRC,
+`TAPECTL_TEST_BACKUP_CHECK_FAILS` fails `db backup`'s check, and
+`TAPECTL_TEST_SETUP_GROUPS` and `TAPECTL_TEST_SETUP_BY_ID_DIR` replace what `setup`
+reads of the account's groups and the drive listing. **Never set them.** A hook that
+is set says so on stderr and in the session log.
 A build with the cargo feature `research` (never a production build) also reads the
 `TAPECTL_EXP_*` experiment knobs of `docs/research/2026-10-20-write-shaping.md` §9.1;
 any other build ignores them and says so once.

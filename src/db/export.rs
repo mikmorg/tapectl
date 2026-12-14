@@ -1,13 +1,15 @@
 //! Streaming JSON export of the live database (issue #61).
 //!
 //! `db export` must emit one complete JSON document to stdout: the schema
-//! version from the `meta` table, plus every user table (enumerated at
+//! version (`PRAGMA user_version`), plus every user table (enumerated at
 //! runtime from `sqlite_master`, never hardcoded) as an array of row
 //! objects keyed by column name. Tables can hold millions of rows (`file_versions`,
 //! `paths`), so this writes incrementally to a `BufWriter` around
 //! a locked stdout handle instead of building a `serde_json::Value` (or a
 //! `String`) of the whole database in memory — peak memory tracks one row,
-//! not one table or the whole dump.
+//! not one table or the whole dump. Every table is read inside one read
+//! transaction, so the dump is one snapshot of the catalog, whatever a
+//! writer commits while it streams (WAL: the reader never blocks it).
 //!
 //! Nothing may be written to stdout on this path except the JSON document
 //! itself (issue #56's defect class): no progress lines, no summary. Use
@@ -83,13 +85,13 @@ pub fn write_json_value<W: Write>(out: &mut W, value: ValueRef<'_>) -> std::io::
 /// stops exporting whatever the next migration adds, which is the drift
 /// that made the old seven-table count block wrong in the first place.
 ///
-/// **Why FTS is excluded.** `files_fts` is a `CREATE VIRTUAL TABLE ... fts5`
-/// index over `files`, and SQLite materializes it as four shadow tables
+/// **Why FTS is excluded.** `paths_fts` is a `CREATE VIRTUAL TABLE ... fts5`
+/// index over `paths`, and SQLite materializes it as four shadow tables
 /// (`_data`, `_idx`, `_docsize`, `_config`). Those hold the serialized
 /// inverted index as opaque BLOBs — hex-encoding them would bloat the dump
 /// enormously with bytes that mean nothing outside SQLite's FTS
 /// implementation, and they cannot be restored by inserting rows anyway:
-/// FTS rebuilds them from `files`, which IS exported. Dumping derived
+/// FTS rebuilds them from `paths`, which IS exported. Dumping derived
 /// binary state alongside its own source is worse than useless — it invites
 /// an importer to try replaying it.
 ///
@@ -138,7 +140,27 @@ fn exportable_tables(conn: &Connection) -> Result<Vec<String>> {
 ///
 /// FTS5 virtual tables and their shadow tables are excluded — see
 /// [`exportable_tables`].
+///
+/// **One snapshot.** Each statement outside a transaction reads its own
+/// snapshot, so a writer committing between two tables would give a dump
+/// of a state the catalog was never in (T10). The whole export runs in one
+/// read transaction, opened here unless the caller already holds one, and
+/// ended without a write.
 pub fn export_json<W: Write>(conn: &Connection, out: &mut W) -> Result<()> {
+    let snapshot = if conn.is_autocommit() {
+        Some(conn.unchecked_transaction()?)
+    } else {
+        None
+    };
+    stream_json(conn, out)?;
+    if let Some(tx) = snapshot {
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// [`export_json`]'s body, inside its read transaction.
+fn stream_json<W: Write>(conn: &Connection, out: &mut W) -> Result<()> {
     let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
 
     out.write_all(b"{\"schema_version\":")?;
@@ -238,6 +260,66 @@ mod tests {
     #[test]
     fn blob_empty_maps_to_empty_hex_string() {
         assert_eq!(render(ValueRef::Blob(&[])), "\"\"");
+    }
+
+    /// T10 (review round 1, ADR-0012 item 347 Q14): the dump is one
+    /// snapshot of the catalog. A writer that commits between two tables'
+    /// reads — here the sink itself, through a second connection, as soon
+    /// as the first table's array closes — is not in the dump: the table
+    /// read after the commit shows the catalog as it was when the export
+    /// began. WAL, as every catalog is.
+    #[test]
+    fn t10_the_dump_is_one_snapshot_whatever_commits_between_tables() {
+        struct CommitOnFirstClose {
+            out: Vec<u8>,
+            other: Option<Connection>,
+        }
+        impl Write for CommitOnFirstClose {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.out.extend_from_slice(buf);
+                if buf.contains(&b']') {
+                    if let Some(other) = self.other.take() {
+                        other
+                            .execute("INSERT INTO b_later (id) VALUES (99)", [])
+                            .unwrap();
+                    }
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("catalog.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE a_first (id INTEGER PRIMARY KEY);
+             CREATE TABLE b_later (id INTEGER PRIMARY KEY);
+             INSERT INTO a_first (id) VALUES (1);
+             INSERT INTO b_later (id) VALUES (1);",
+        )
+        .unwrap();
+        let mut sink = CommitOnFirstClose {
+            out: Vec::new(),
+            other: Some(Connection::open(&path).unwrap()),
+        };
+        export_json(&conn, &mut sink).unwrap();
+        assert!(
+            sink.other.is_none(),
+            "positive control: the writer committed"
+        );
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM b_later", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2, "positive control: the commit landed");
+        let parsed: serde_json::Value = serde_json::from_slice(&sink.out).unwrap();
+        assert_eq!(
+            parsed["tables"]["b_later"],
+            serde_json::json!([{"id": 1}]),
+            "the row committed mid-export is not in the dump"
+        );
     }
 
     #[test]

@@ -356,6 +356,52 @@ fn a_clean_restore_unit_records_one_ok_row_with_tar_report_and_counts() {
     assert_eq!(r.tapectl_version, crate::build_info::VERSION);
 }
 
+/// T7 (review round 1, ADR-0012 item 347 Q14): a tenant key file that
+/// cannot be parsed does not block the restore while another identity — the
+/// operator's — loads; the refusal comes only when none does, and it names
+/// the file it skipped.
+#[test]
+fn t7_a_bad_tenant_key_file_does_not_block_the_operators_keys() {
+    let h = Home::new("64K", None, 1);
+    let tenant = crate::db::queries::get_tenant_by_name(&h.conn, TENANT)
+        .unwrap()
+        .unwrap();
+    let mut spoiled = Vec::new();
+    for e in fs::read_dir(&h.paths.keys_dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&format!("{TENANT}-")) && name.ends_with(".age.key") {
+            fs::write(e.path(), "not a key\n").unwrap();
+            spoiled.push(name);
+        }
+    }
+    assert!(
+        !spoiled.is_empty(),
+        "positive control: a tenant key spoiled"
+    );
+    let got = load_identities(&h.conn, &h.paths, &tenant, &[]);
+    assert!(
+        got.as_ref().is_ok_and(|ids| !ids.is_empty()),
+        "{:?}",
+        got.map(|ids| ids.len())
+    );
+
+    // With the operator's keys gone too, the refusal names what it skipped.
+    for e in fs::read_dir(&h.paths.keys_dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".age.key") && !spoiled.contains(&name) {
+            fs::remove_file(e.path()).unwrap();
+        }
+    }
+    let err = load_identities(&h.conn, &h.paths, &tenant, &[])
+        .map(|ids| ids.len())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("no secret keys found") && err.contains(&spoiled[0]),
+        "{err}"
+    );
+}
+
 /// Issue #350(d) at the restore path: tenant `T` must not decrypt with
 /// tenant `T-old`'s key just because `T-` prefixes its file name. Positive
 /// control first: with no key rows (the `catalog rebuild` case) the file name

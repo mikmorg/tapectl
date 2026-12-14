@@ -312,12 +312,25 @@ impl Drop for TapeDevice {
         self.note(crate::tape::mtget_journal::POINT_CLOSE, None, None);
         if let Some(page) = self.lbp.take() {
             if self.pending_data.get() {
-                let _ = self.mt_ioctl_raw(MTWEOF, 1);
+                if let Err(e) = self.mt_ioctl_raw(MTWEOF, 1) {
+                    crate::progress::say(&format!(
+                        "warning: could not write the closing filemark on {} while Logical \
+                         Block Protection was armed ({e}): the drive may not have committed \
+                         the last blocks written",
+                        self.path
+                    ));
+                }
             }
             if let Err(reason) = lbp::disarm(&*page.control, &page.armed) {
                 crate::progress::say(&lbp::clear_failed_line(&self.path, &reason));
             }
-            let _ = self.mt_ioctl_raw(MTSETBLK, self.block_size as i32);
+            if let Err(e) = self.mt_ioctl_raw(MTSETBLK, self.block_size as i32) {
+                crate::progress::say(&format!(
+                    "warning: could not put the block size back to {} on {} at close ({e}): \
+                     the next program to open it may read at the wrong block size",
+                    self.block_size, self.path
+                ));
+            }
         }
     }
 }
@@ -1039,7 +1052,7 @@ impl TapeDevice {
                     total += payload.len() as u64;
                     block += 1;
                 }
-                Err(e) if e.raw_os_error() == Some(28) => {
+                Err(e) if e.raw_os_error() == Some(nix::libc::ENOSPC) => {
                     return Ok((total, ReadEnd::EndOfMedium));
                 }
                 Err(e) => {
@@ -1083,7 +1096,7 @@ impl TapeDevice {
                     total += take as u64;
                     block += 1;
                 }
-                Err(e) if e.raw_os_error() == Some(28) => {
+                Err(e) if e.raw_os_error() == Some(nix::libc::ENOSPC) => {
                     return Ok((total, ReadEnd::EndOfMedium));
                 }
                 Err(e) => {
@@ -2416,6 +2429,56 @@ mod density_tests {
         let ((), heard) = heard::during(|| drop(dev));
         assert_eq!(
             heard.count("could not clear the Logical Block Protection page"),
+            (1, 1),
+            "{:?}",
+            heard.stderr
+        );
+    }
+
+    /// T13 (review round 1, ADR-0012 item 347 Q14): the close of an armed
+    /// device whose closing filemark and block-size restore fail says each
+    /// failure, once on stderr and once in the session log, as it says a
+    /// page that will not clear — "a failure is one loud line". Over a plain
+    /// file every ioctl fails. Positive control: with no data pending, no
+    /// filemark is sent, so no filemark line.
+    #[test]
+    fn t13_a_failed_closing_filemark_and_block_size_are_each_one_loud_line() {
+        use crate::progress::heard;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let (dev, _page, log) = device_over_armed(tmp.reopen().unwrap(), 4096, lbp::LBP_W);
+        dev.pending_data.set(true);
+        let ((), heard) = heard::during(|| drop(dev));
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|l| l == "ioctl filemark (synchronous)"),
+            "positive control: the filemark was sent: {:?}",
+            log.lock().unwrap()
+        );
+        assert_eq!(
+            heard.count("could not write the closing filemark"),
+            (1, 1),
+            "{:?}",
+            heard.stderr
+        );
+        assert_eq!(
+            heard.count("could not put the block size back"),
+            (1, 1),
+            "{:?}",
+            heard.stderr
+        );
+
+        let (dev, _page, _log) = device_over_armed(tmp.reopen().unwrap(), 4096, lbp::LBP_W);
+        let ((), heard) = heard::during(|| drop(dev));
+        assert_eq!(
+            heard.count("could not write the closing filemark"),
+            (0, 0),
+            "{:?}",
+            heard.stderr
+        );
+        assert_eq!(
+            heard.count("could not put the block size back"),
             (1, 1),
             "{:?}",
             heard.stderr
