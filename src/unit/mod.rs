@@ -791,7 +791,8 @@ fn rewrite_dotfile(
             path = %dotfile_path.display(),
             error = %e,
             "unit {} in the database, but its .tapectl-unit.toml could not be \
-             rewritten — the dotfile still carries {} and must be corrected by hand",
+             rewritten — a dotfile is only ever replaced whole, so unless the error came \
+             after the replace it still carries {} and must be corrected by hand",
             change.done,
             change.stale_when_unwritten,
         ),

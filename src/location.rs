@@ -59,13 +59,16 @@ fn move_together(
     // once, so every use below (the lookup, the refusal text, and the
     // event's `new_value`) agrees with what `add`/`rename` actually stored.
     let location_name = location_name.trim();
+    // Only "no row" is "not found" (T8): any other error is the catalog's,
+    // busy included (busy rule 4), and goes up as itself.
     let (loc_id, loc_kind): (i64, String) = conn
         .query_row(
             "SELECT id, kind FROM locations WHERE name = ?1",
             params![location_name],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|_| {
+        .optional()?
+        .ok_or_else(|| {
             let known = known_location_names(conn).unwrap_or_default();
             let list = if known.is_empty() {
                 "no locations are defined yet — add one with `tapectl location add <NAME>`"
@@ -419,7 +422,8 @@ pub fn move_cartridge(
             params![barcode],
             |row| row.get(0),
         )
-        .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+        .optional()?
+        .ok_or_else(|| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
 
     let volumes = mounted_volumes(conn, cart_id)?;
     move_together(

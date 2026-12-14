@@ -1269,8 +1269,10 @@ session log, and on stderr under `-v`. `tapectl cartridge info <barcode>` shows
 the same block. There is no health score: until production data sets thresholds
 (ADR-0012, 2026-10-06 item 11) these are figures to read, and the only
 `WARNING: worn cartridge?` lines are things the hardware itself raised — TapeAlert
-flags on the chip, a medium TapeAlert from the drive (`Media`, `Media life`,
-`Nearing media life`, `Not data grade`) raised by any reading since the
+flags on the chip, a medium TapeAlert from the drive (every flag `report
+cartridge-health` counts against the cartridge: `Media`, `Media life`, `Nearing
+media life`, `Not data grade`, the mechanical cartridge failures, the tape
+directory and system area failures, …) raised by any reading since the
 cartridge's last passed full readback (not only the newest reading: whether page
 0x2E clears on read is unsettled, so a later clean reading proves nothing; #467),
 or an unrecovered error on page 0x17. The medium-flag line ends "…(page 0x2E),
@@ -1286,8 +1288,9 @@ quarantined on medium evidence, a rising read-error rate); `NO_EVIDENCE` is a
 cartridge with no health reading and no verify that read it back — never
 examined, not healthy; `CLEAN` is examined with nothing adverse. A drive or
 cleaning TapeAlert raised while a cartridge was loaded is noted against it but
-is the drive's, a quarantine from a write-session finding is noted, not counted,
-and so is a volume whose last verify failed without proving the medium bad (the
+is the drive's, and so is a read-error rise between verifies in two different
+drives. A quarantine from a write-session finding is noted, not counted, and so
+is a volume whose last verify failed without proving the medium bad (the
 drive could not read it — a verify that did prove it quarantined the volume). A
 verify still running, or aborted, is not counted at all. The report ends with
 what resolves to no registered cartridge — readings, medium TapeAlerts and
@@ -3093,7 +3096,10 @@ audit sees the same alerts from the catalog: `tape_alert` warns (exit 1) for
 each live volume whose cartridge raised one not before the volume's last
 passed full verify started, and names the flags; the remedy is `tapectl volume verify
 <label>`, which either passes (the warning goes) or quarantines the volume
-(and the copy checks take over).
+(and the copy checks take over). A cleaning or drive flag is about the drive,
+not the volume: it is one warning about the drive (`drive:<serial>`), whose
+remedy is what the flag asks (clean the drive; replace the cleaning cartridge;
+stop writing on a failing drive).
 
 The timer runs daily at 06:30 (30 minutes' jitter, `Persistent=true`): a poll
 costs seconds and no tape motion, and a drive idle for months is the one whose
@@ -3265,7 +3271,14 @@ once home2's verifies show what a healthy cartridge looks like. The floor of 1
 per GiB is fixed (ADR-0012, 2026-10-07): from a verify that corrected nothing,
 any later figure is a rise past every factor, so without it a cartridge's first
 corrected error would be an alarm. A cartridge going from 0 to 0.5 per GiB is
-not flagged; one going from 0 to 2 per GiB is.
+not flagged; one going from 0 to 2 per GiB is. A verify is compared only with
+the last one read in the same drive (a drive's heads move the rate as much as
+the cartridge does), passing over any verify in another drive between them.
+When no earlier verify was read in the newest one's drive, a rise from the
+verify before it, in another drive, is not judged as the cartridge's: the
+warning names both drives and asks for a verify again in the first, instead of
+a copy to a fresh cartridge, and `report cartridge-health` shows it as a note,
+not a reason for ATTENTION.
 
 ```toml
 [health]
@@ -3275,7 +3288,8 @@ read_error_rise_factor = 2.0
 `report health --json` carries the same figures: an object whose
 `read_error_trends` holds one entry per cartridge (its verifies, oldest first,
 in `points`, and `rising` set — with the line above as its `message` — when it
-is flagged), beside the `read_error_rise_factor` and
+is flagged, or `across_drives` set, naming `first_drive` and `second_drive`,
+for a rise across two drives), beside the `read_error_rise_factor` and
 `read_error_rise_floor_per_gib` it was judged against and the health readings
 under `readings`. (Before the trends joined it, the document
 was the readings array alone.)

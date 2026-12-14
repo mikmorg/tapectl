@@ -35,17 +35,21 @@
 //!   readback can answer. A continued readback is dated from its oldest
 //!   checkpoint (item 1), which only makes this stricter.
 //!
-//! A warning, never a violation (exit 1): the count cannot yet tell
-//! "this medium is failing" from "clean the drive", and the copy is still
-//! sealed and counted (ADR-0004; an alert is a risk, not a proof — ADR-0008).
-//! A TapeAlert never changes `coverage::eligible`.
+//! A warning, never a violation (exit 1): an alert is a risk, not a proof
+//! (ADR-0008), and the copy is still sealed and counted (ADR-0004). A
+//! TapeAlert never changes `coverage::eligible`.
 //!
-//! **What the message says of a cleaning flag.** TapeAlert 20-23 name no
-//! fault in the volume or the medium, so the message prints such a flag as
-//! the action it asks for (`20 Cleaning required => clean the drive: …`,
-//! the words from [`alert_flags::cleaning_action`], issue #430); every other
-//! flag is printed `<n> <name>` as before. The finding's severity and its
-//! `volume verify` fix do not depend on the flag.
+//! **Whose flag it is** (T5, ADR-0012 item 347 Q23). Each flag is sorted by
+//! [`alert_flags::class_of`], as `report health` sorts it. A medium flag, and
+//! one that does not say whether the drive or the cartridge, is about the
+//! volume: one finding per live volume, fixed by its verify. A cleaning or
+//! drive flag is about the DRIVE: one finding per drive ([`DriveAlerts`],
+//! `drive:<serial>`), whatever the volumes on the cartridge, whose fix is
+//! the class's verdict (a cleaning flag's own words from
+//! [`alert_flags::cleaning_action`], issue #430). Which sightings are still
+//! news is unchanged: a drive finding holds the sightings that are news for
+//! some live volume they reach, so it is raised exactly where the volumes'
+//! findings were before, and a passed full verify still answers it.
 
 use std::collections::BTreeMap;
 
@@ -112,11 +116,110 @@ impl VolumeAlerts {
     }
 }
 
-/// Every live volume with a raised TapeAlert not logged before its last
-/// passed full verify started, in label order.
-pub(crate) fn on_live_volumes(conn: &Connection) -> Result<Vec<VolumeAlerts>> {
+/// One drive and the cleaning- and drive-class flags it raised that are
+/// still news (T5), each sighting carrying only those flags, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DriveAlerts {
+    /// The drive's serial; `None` when the sighting's contact named no
+    /// drive (a health row from before contacts).
+    pub(crate) drive: Option<String>,
+    pub(crate) sightings: Vec<TapeAlertSighting>,
+}
+
+impl DriveAlerts {
+    /// The finding's subject: `drive:<serial>`, or `drive:unknown`.
+    pub(crate) fn unit(&self) -> String {
+        format!("drive:{}", self.drive.as_deref().unwrap_or("unknown"))
+    }
+
+    /// The finding's message: the drive, the newest sighting's flags, when,
+    /// during what and with which cartridge, and how many contacts before.
+    pub(crate) fn message(&self) -> String {
+        let newest = self.sightings.last().expect("never built empty");
+        let flags = newest
+            .flags
+            .iter()
+            .map(|(n, name)| format!("{n} {name}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let earlier = match self.sightings.len() {
+            1 => String::new(),
+            n => format!(" ({} earlier contact(s) raised such alerts too)", n - 1),
+        };
+        format!(
+            "drive {}: the drive raised a TapeAlert about itself — {flags} — at {} during \
+             \"{}\"{}{}",
+            self.drive.as_deref().map_or_else(
+                || "(serial not recorded)".to_string(),
+                |d| format!("\"{d}\"")
+            ),
+            newest.at,
+            newest.operation.as_deref().unwrap_or("?"),
+            newest
+                .cartridge_barcode
+                .as_deref()
+                .map(|c| format!(" with cartridge {c} loaded"))
+                .unwrap_or_default(),
+            earlier,
+        )
+    }
+
+    /// The finding's fix: what each class raised asks, worst first (a
+    /// cleaning flag's own words, [`alert_flags::cleaning_action`]).
+    pub(crate) fn action(&self) -> String {
+        let mut asks: Vec<(alert_flags::AlertClass, &'static str)> = self
+            .sightings
+            .iter()
+            .flat_map(|s| s.flags.iter())
+            .map(|(n, _)| {
+                let code = u16::from(*n);
+                let class = alert_flags::class_of(code);
+                (
+                    class,
+                    alert_flags::cleaning_action(code).unwrap_or_else(|| class.verdict()),
+                )
+            })
+            .collect();
+        asks.sort();
+        asks.dedup();
+        asks.into_iter()
+            .map(|(_, ask)| ask)
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// What `audit`'s `tape_alert` check reports: the live volumes' findings
+/// and the drives' (T5).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Raised {
+    /// In label order.
+    pub(crate) volumes: Vec<VolumeAlerts>,
+    /// In drive-serial order, an unknown drive first.
+    pub(crate) drives: Vec<DriveAlerts>,
+}
+
+/// Whether flag `code` is about the drive rather than the volume (T5).
+fn about_the_drive(code: u8) -> bool {
+    matches!(
+        alert_flags::class_of(u16::from(code)),
+        alert_flags::AlertClass::Drive | alert_flags::AlertClass::Cleaning
+    )
+}
+
+/// Every raised TapeAlert not logged before the last passed full verify of
+/// a live volume it reaches started: its medium and unclassed flags as each
+/// such volume's finding, its cleaning and drive flags as its drive's.
+pub(crate) fn raised(conn: &Connection) -> Result<Raised> {
     let mut by_volume: BTreeMap<String, Vec<TapeAlertSighting>> = BTreeMap::new();
+    let mut by_drive: BTreeMap<Option<String>, Vec<TapeAlertSighting>> = BTreeMap::new();
     for sighting in tape_alert_sightings(conn)? {
+        let mut news = false;
+        let (drive_flags, volume_flags): (Vec<_>, Vec<_>) = sighting
+            .flags
+            .iter()
+            .cloned()
+            .partition(|(n, _)| about_the_drive(*n));
         for (label, readback_started) in live_volumes_of(conn, &sighting)? {
             // Strictly before: a sighting in the readback's first second may
             // be its own, so it stays news.
@@ -126,13 +229,36 @@ pub(crate) fn on_live_volumes(conn: &Connection) -> Result<Vec<VolumeAlerts>> {
             {
                 continue;
             }
-            by_volume.entry(label).or_default().push(sighting.clone());
+            news = true;
+            // A sighting with no flag named (no decode left) cannot say
+            // whose it is, and stays the volume's.
+            if !volume_flags.is_empty() || sighting.flags.is_empty() {
+                by_volume.entry(label).or_default().push(TapeAlertSighting {
+                    flags: volume_flags.clone(),
+                    ..sighting.clone()
+                });
+            }
+        }
+        if news && !drive_flags.is_empty() {
+            by_drive
+                .entry(sighting.drive_serial.clone())
+                .or_default()
+                .push(TapeAlertSighting {
+                    flags: drive_flags,
+                    ..sighting
+                });
         }
     }
-    Ok(by_volume
-        .into_iter()
-        .map(|(label, sightings)| VolumeAlerts { label, sightings })
-        .collect())
+    Ok(Raised {
+        volumes: by_volume
+            .into_iter()
+            .map(|(label, sightings)| VolumeAlerts { label, sightings })
+            .collect(),
+        drives: by_drive
+            .into_iter()
+            .map(|(drive, sightings)| DriveAlerts { drive, sightings })
+            .collect(),
+    })
 }
 
 /// The live volumes `sighting` is about, each with the `started_at` of its
@@ -297,8 +423,10 @@ mod tests {
     }
 
     /// Through the catalog, as `audit` reads it: a live volume whose health
-    /// row recorded a raised "Cleaning required" is named, with the action.
-    /// The positive control is the same volume's clean twin: not named.
+    /// row recorded a raised "Cleaning required" raises a finding about the
+    /// drive (T5: unknown here, the row names no contact), with the action,
+    /// and none about the volume. The positive control is the same volume's
+    /// clean twin: nothing at all.
     #[test]
     fn a_cleaning_alert_on_a_live_volume_names_the_action() {
         let conn = crate::db::open_memory().unwrap();
@@ -333,13 +461,43 @@ mod tests {
         health(volume("C-LIVE"), 1, &raw_log);
         health(volume("C-CLEAN"), 0, "");
 
-        let found = on_live_volumes(&conn).unwrap();
-        assert_eq!(found.len(), 1, "only the volume with the alert: {found:?}");
-        assert_eq!(found[0].label, "C-LIVE");
-        let m = found[0].message();
-        assert!(
-            m.contains(&format!("20 Cleaning required => {CLEAN_THE_DRIVE}")),
-            "{m}"
+        let found = raised(&conn).unwrap();
+        assert!(found.volumes.is_empty(), "{found:?}");
+        assert_eq!(found.drives.len(), 1, "only the alert's drive: {found:?}");
+        let d = &found.drives[0];
+        assert_eq!(d.unit(), "drive:unknown");
+        assert_eq!(d.action(), CLEAN_THE_DRIVE);
+        let m = d.message();
+        assert!(m.contains("20 Cleaning required"), "{m}");
+    }
+
+    /// T5: a drive's action is each raised class's verdict, worst first and
+    /// once each; flags 22 and 23 keep their own words (the cleaning
+    /// cartridge), and the message lists the flags without them.
+    #[test]
+    fn t5_a_drive_finding_asks_what_each_class_asks_worst_first() {
+        let d = DriveAlerts {
+            drive: Some("HUJ808A5L4".into()),
+            sightings: vec![
+                sighting(&[(20, "Cleaning required"), (36, "Drive temperature")]),
+                sighting(&[(22, "Expired cleaning media"), (21, "Cleaning requested")]),
+            ],
+        };
+        assert_eq!(d.unit(), "drive:HUJ808A5L4");
+        assert_eq!(
+            d.action(),
+            format!(
+                "{}; {CLEAN_THE_DRIVE}; {}",
+                alert_flags::AlertClass::Drive.verdict(),
+                alert_flags::cleaning_action(22).unwrap()
+            )
+        );
+        assert_eq!(
+            d.message(),
+            "drive \"HUJ808A5L4\": the drive raised a TapeAlert about itself — 22 Expired \
+             cleaning media; 21 Cleaning requested — at 2026-10-05 06:30:00 during \"drive \
+             poll\" with cartridge CART08L6 loaded (1 earlier contact(s) raised such alerts \
+             too)"
         );
     }
 }

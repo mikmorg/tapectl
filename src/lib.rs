@@ -59,4 +59,5 @@ pub mod render;
 pub mod research;
 pub mod setup;
 pub mod store;
+pub mod test_hook;
 pub mod util;

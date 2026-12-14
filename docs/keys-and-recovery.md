@@ -1063,17 +1063,16 @@ is the same procedure for a service-user host.
      with `key import --reactivate`.
    - **A `.age.pub` file the list lacks: register it before rotating that
      tenant.** `key rotate` names its new pair `<tenant>-rotated-primary-<N>`,
-     where N counts the keys the catalog lists for that tenant. On a catalog
-     that is missing rows, N can be a number the old machine already used, and
-     the rotation refuses: `error: key already exists: mike-rotated-primary-3`.
+     where N starts at the count of keys the catalog lists for that tenant and
+     skips any number a file in `<home>/keys/` or a catalog alias already uses,
+     so such a file never stops a rotation; registering it puts the old
+     machine's key back in the catalog's list.
      The alias is the file name without the `<tenant>-` prefix and `.age.pub`:
      ```bash
      tapectl key import --tenant mike --alias rotated-primary-3 <home>/keys/mike-rotated-primary-3.age.pub
      tapectl key import --tenant mike --alias rotated-backup-3 --key-type backup <home>/keys/mike-rotated-backup-3.age.pub
      ```
-     An imported key is active until the rotation deactivates it. A refused
-     rotation leaves the catalog unchanged, so if a file slips through, import
-     the one the error names and rotate again.
+     An imported key is active until the rotation deactivates it.
 
    Then rotate each tenant the first check named:
    ```bash

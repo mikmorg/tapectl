@@ -2115,7 +2115,7 @@ pub struct BackupReport {
 /// left beside it. `None` is a pass. The env hook
 /// `TAPECTL_TEST_BACKUP_CHECK_FAILS` makes a test copy fail.
 fn backup_check_failure(file: &Path) -> Option<String> {
-    if std::env::var_os("TAPECTL_TEST_BACKUP_CHECK_FAILS").is_some() {
+    if crate::test_hook::read("TAPECTL_TEST_BACKUP_CHECK_FAILS").is_some() {
         return Some("integrity check failed (test hook)".to_string());
     }
     let rows = crate::db::with_read_only(file, |conn| {

@@ -1082,6 +1082,41 @@ mod tests {
         assert_eq!(movements, 2);
     }
 
+    /// T8 (review round 1, ADR-0012 item 347 Q14): a catalog error in the
+    /// cartridge or location lookup is that error, never "not found" (busy
+    /// rule 4: a busy catalog must reach the operator as busy). Positive
+    /// control: an unknown cartridge and an unknown location are still not
+    /// found.
+    #[test]
+    fn t8_a_lookup_error_is_not_read_as_not_found() {
+        let conn = setup_bound();
+        let err = move_cartridge(&conn, "NO-SUCH", "home", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cartridge \"NO-SUCH\" not found"), "{err}");
+        let err = move_cartridge(&conn, "A001L6", "nowhere", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("location \"nowhere\" not found"), "{err}");
+
+        conn.execute_batch("ALTER TABLE locations RENAME TO locations_gone")
+            .unwrap();
+        let err = move_cartridge(&conn, "A001L6", "home", false).unwrap_err();
+        assert!(
+            matches!(err, crate::error::TapectlError::Database(_)),
+            "{err:?}"
+        );
+
+        let conn = setup_bound();
+        conn.execute_batch("ALTER TABLE cartridges RENAME TO cartridges_gone")
+            .unwrap();
+        let err = move_cartridge(&conn, "A001L6", "home", false).unwrap_err();
+        assert!(
+            matches!(err, crate::error::TapectlError::Database(_)),
+            "{err:?}"
+        );
+    }
+
     /// An UNMOUNTED (displaced) volume is not on the cartridge any more, so
     /// it must not be dragged around by it. `cartridge_volumes.unmounted_at`
     /// is the discriminator every other path in this codebase uses.

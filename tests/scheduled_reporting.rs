@@ -248,6 +248,13 @@ fn a_backup_that_fails_its_check_is_kept_recorded_failed_and_exits_nonzero() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(json(&out)["check"], "failed");
+    // A13 (ADR-0012 item 347 Q27): the hook that made the check fail says
+    // so on stderr, so a stray export on a real host is never silent.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("test hook") && stderr.contains("TAPECTL_TEST_BACKUP_CHECK_FAILS"),
+        "{stderr}"
+    );
     assert_eq!(
         std::fs::read_dir(dir.path()).unwrap().count(),
         1,

@@ -4333,7 +4333,8 @@ fn abort_unsealed_session(
 /// in the same binary. No test ever touches the environment — this is the
 /// single boundary function that would need to.
 fn pause_after_seal_marker_from_env() -> Option<String> {
-    std::env::var("TAPECTL_TEST_PAUSE_AFTER_SEAL").ok()
+    crate::test_hook::read("TAPECTL_TEST_PAUSE_AFTER_SEAL")
+        .map(|v| v.to_string_lossy().into_owned())
 }
 
 /// Parks in [`finish_session`], immediately after `sealed_at` is recorded
