@@ -1610,24 +1610,27 @@ fn a_rebuilt_catalog_keeps_each_kind_and_link_target() {
 /// regular files. Rebuild used to leave `files.file_type` NULL, and staging
 /// validates only `file_type = 'regular'`, so it planned zero files: the
 /// size check and the sha256 baseline from the tape were both skipped and
-/// the stage went ahead on whatever the source held.
+/// the stage went ahead on whatever the source held. Driven through
+/// `stage_create` itself, so the check is the one an operator runs.
 #[test]
 fn a_rebuilt_version_restaged_from_source_validates_its_regular_files() {
     {
         let mut vol = build_sealed_volume_with(CatalogDb::New);
-        let dir = tempfile::tempdir().unwrap();
-        let conn = fresh_db(dir.path());
+        let home = tempfile::tempdir().unwrap();
+        let paths = tapectl::config::TapectlPaths::new(home.path().join("home"));
+        paths.ensure_dirs().unwrap();
+        let conn = db::open(&paths.db_file).unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let secret = vol.operator_secret.clone();
         rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
 
         let unit = UNITS[0].0;
-        let snapshot_id: i64 = conn
+        let (snapshot_id, tenant_id): (i64, i64) = conn
             .query_row(
-                "SELECT s.id FROM snapshots s JOIN units u ON u.id = s.unit_id
+                "SELECT s.id, u.tenant_id FROM snapshots s JOIN units u ON u.id = s.unit_id
                  WHERE u.name = ?1",
                 rusqlite::params![unit],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
 
@@ -1640,20 +1643,60 @@ fn a_rebuilt_version_restaged_from_source_validates_its_regular_files() {
             std::fs::write(&p, vec![b'x'; 100 + n as usize]).unwrap();
         }
 
-        let err = staging::validate::validate_source(
-            &conn,
-            snapshot_id,
-            src.path().to_str().unwrap(),
-            &[],
-        )
-        .err()
-        .unwrap_or_else(|| {
-            panic!(
-                "a rebuilt version must be content-validated against the tape's \
-                 sha256 baseline, so changed bytes are refused"
+        // What a rebuild cannot give back and a stage needs (#137: no tape
+        // records a recipient list): the tenant's key, an operator and the
+        // escrow recipient, as the operator registers them again. The
+        // version's source is where the operator put it back.
+        let key = |tenant: i64, alias: &str| {
+            let kp = generate_keypair();
+            conn.execute(
+                "INSERT INTO encryption_keys (tenant_id, alias, fingerprint, public_key,
+                                              key_type, is_active)
+                 VALUES (?1, ?2, ?3, ?4, 'primary', 1)",
+                rusqlite::params![tenant, alias, kp.fingerprint, kp.public_key],
             )
-        })
-        .to_string();
+            .unwrap();
+        };
+        key(tenant_id, "tenant-again");
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('op-again', 1, 'active')",
+            [],
+        )
+        .unwrap();
+        key(conn.last_insert_rowid(), "op-again");
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('escrow-again', 0, 'active')",
+            [],
+        )
+        .unwrap();
+        let escrow = generate_keypair();
+        db::queries::insert_escrow_key(
+            &conn,
+            conn.last_insert_rowid(),
+            "escrow-again",
+            &escrow.fingerprint,
+            &escrow.public_key,
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE snapshots SET source_path = ?1 WHERE id = ?2",
+            rusqlite::params![src.path().to_str().unwrap(), snapshot_id],
+        )
+        .unwrap();
+        let mut config = tapectl::config::Config::default();
+        config.staging.directory = home.path().join("staging").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&config.staging.directory).unwrap();
+
+        let err = staging::stage_create(&conn, &paths, &config, snapshot_id, true)
+            .err()
+            .unwrap_or_else(|| {
+                panic!(
+                    "a rebuilt version must be content-validated against the tape's \
+                     sha256 baseline, so changed bytes are refused"
+                )
+            })
+            .to_string();
         assert!(
             err.contains("BITROT") && err.contains(&format!("{unit}/file")),
             "the refusal names the file whose bytes changed: {err}"

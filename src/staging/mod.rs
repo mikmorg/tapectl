@@ -1388,29 +1388,11 @@ fn stage_create_inner(
         .filter_map(|r| r.sha256.map(|h| (r.path.as_str(), h)))
         .collect();
     archive::recheck(Path::new(&read_root), &scan, &stream_sha)?;
-    // Step 6: each stream hash against the version's recorded sha256, for
-    // every path but the unit's dotfile (#562; issue #32/H6's commitment
-    // point): the size equals the snapshot's, so a difference is content
-    // drift at a constant size — bitrot, not an edit. A hash not yet
-    // recorded is filled in at step 7, from the file table.
-    let baselines = plan.baselines();
-    for row in &rows {
-        let Some(sha) = row.sha256 else { continue };
-        if !crate::unit::dotfile::is_unit_dotfile(&row.path) {
-            if let Some(baseline) = baselines.get(row.path.as_str()) {
-                let hex = crate::db::files::sha256_to_hex(&sha);
-                if *baseline != hex {
-                    return Err(TapectlError::Other(format!(
-                        "BITROT suspected: {} — sha256 differs at an unchanged size ({} \
-                         bytes): baseline={baseline}, current={hex}. Refusing to stage; \
-                         investigate before re-staging (`tapectl unit check-integrity <unit>` \
-                         checks every file against its recorded baseline).",
-                        row.path, row.size
-                    )));
-                }
-            }
-        }
-    }
+    // Step 6: each stream hash against the version's recorded sha256 (issue
+    // #32/H6's commitment point): a difference at the snapshot's size is
+    // BITROT suspected. A hash not yet recorded is filled in at step 7, from
+    // the file table.
+    validate::judge_against_baselines(&plan, &rows)?;
     busy::retry(BusyPolicy::DEFAULT, "the source check", || {
         Ok(conn.execute(
             "UPDATE stage_sets SET source_validated_at = datetime('now') WHERE id = ?1",
