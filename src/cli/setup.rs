@@ -94,7 +94,7 @@ pub struct SetupArgs {
     #[arg(long, value_name = "NAME")]
     pub tenant: Option<String>,
 
-    /// Directory for the weekly catalog backup, best on another disk
+    /// Directory for the daily catalog backup, best on another disk
     ///
     /// Default: ~/tapectl-backups (setup warns when it is on the home's disk).
     #[arg(long, value_name = "DIR")]
