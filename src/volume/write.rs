@@ -1093,36 +1093,7 @@ fn check_loaded_generation(
 /// reads File 0 and the seal-marker position and refuses on a wrong-tape or
 /// already-sealed finding — the same check `session::InterruptedSession::resume_checking`
 /// runs, applied to the fresh (non-resumed) path this function drives.
-/// Split pre-write validation failures for the `--allow-missing-escrow`
-/// override (CTO 2026-09-10, `docs/design-errata.md` §2.16). Returns
-/// `(blocking, waived)`: `waived` is empty unless `allow_missing_escrow` is
-/// set, in which case it holds the `StageSetLacksEscrow` failures the caller
-/// downgrades to warnings; every OTHER failure — capacity, a corrupt staged
-/// slice, and `EscrowRecipientMissing` (no escrow registered at all) — always
-/// stays in `blocking`. Pure: no DB, no device, so it is unit-tested directly.
 ///
-/// The override is safe to expose because `stage_create` refuses to stage
-/// without an escrow recipient, so a `StageSetLacksEscrow` can ONLY originate
-/// from `read-slices`/`compact-read` reactivating an already-sealed
-/// pre-escrow stage set — never from fresh staging. It therefore cannot seal
-/// a fresh un-escrowed tape.
-fn blocking_validation_errors(
-    errs: Vec<crate::volume::layout_model::LayoutError>,
-    allow_missing_escrow: bool,
-) -> (
-    Vec<crate::volume::layout_model::LayoutError>,
-    Vec<crate::volume::layout_model::LayoutError>,
-) {
-    use crate::volume::layout_model::LayoutError;
-    if !allow_missing_escrow {
-        return (errs, Vec::new());
-    }
-    // partition: `true` bucket (blocking) is everything that is NOT a waivable
-    // per-stage-set escrow gap.
-    errs.into_iter()
-        .partition(|e| !matches!(e, LayoutError::StageSetLacksEscrow { .. }))
-}
-
 /// `volume write <label>`: the staged sets `req.scope` names onto the
 /// volume, in one contact, returning `Ok` only once the volume is sealed and
 /// confirmed. It never releases staging and never moves the tape: those are
@@ -1178,13 +1149,6 @@ pub fn volume_write<'c>(
     // record one physical contact twice. See [`ContactSlot`] for why it
     // cannot simply be opened here; the contact runner opens and closes it.
     let (device, block_size, store, mut contact) = drive.into_parts();
-    let WriteFlags {
-        force,
-        allow_missing_escrow,
-        prewrite_hash,
-        full_confirm,
-        assume_yes,
-    } = req.flags;
     volume_write_contacted(
         conn,
         paths,
@@ -1192,11 +1156,7 @@ pub fn volume_write<'c>(
         req.label,
         device,
         block_size,
-        force,
-        allow_missing_escrow,
-        prewrite_hash,
-        full_confirm,
-        assume_yes,
+        req.flags,
         &mut contact,
         store,
         req.scope,
@@ -1213,17 +1173,21 @@ fn volume_write_contacted<'c>(
     label: &str,
     device: &str,
     block_size: usize,
-    force: bool,
-    allow_missing_escrow: bool,
-    prewrite_hash: bool,
-    full_confirm: bool,
-    assume_yes: bool,
+    // The request's flags, all five read here (see [`volume_write`]).
+    flags: WriteFlags,
     contact: &mut ContactSlot<'c>,
     store: ContactStore<'_>,
     // `None` ([`StagedScope::Every`]): every staged set, moved nowhere. See
     // [`volume_write`].
     only_stage_sets: impl Into<WriteScope>,
 ) -> Result<()> {
+    let WriteFlags {
+        force,
+        allow_missing_escrow,
+        prewrite_hash,
+        full_confirm,
+        assume_yes,
+    } = flags;
     let WriteScope {
         staged: scope,
         moved_to,
@@ -1240,6 +1204,7 @@ fn volume_write_contacted<'c>(
         for_location,
         keep_staging,
         keep_staging_for_locations,
+        allow_missing_escrow,
     });
     let (volume_id, volume_status, observed_condition): (i64, String, String) = conn
         .query_row(
@@ -1332,22 +1297,6 @@ fn volume_write_contacted<'c>(
         return Err(TapectlError::Other(refusal));
     }
 
-    // Issue #330: the seal is RECORDED, not inferred (ADR-0012's 2026-09-21
-    // amendment). A session that sealed and then ended `aborted` (confirm
-    // Inconclusive on an unreadable seal marker, then `volume abort`) leaves
-    // this row `initialized` with no completed write and no unresolved
-    // session, so every check above passes -- and at contact the tape's own
-    // seal probes do not parse either, so `check_tape_contact` answers
-    // `Matches` and the write would start again from BOT over a sealed
-    // volume. ADR-0003 forbids that and no flag reaches it: like
-    // `AlreadySealed`, this is an absolute refusal (ADR-0008 Tier 3 in
-    // kind -- `--force` is not consulted), not a consent tier. Placed after
-    // the unresolved-session check so an `interrupted` sealed session still
-    // gets that check's resume advice, and before any backend, MAM or
-    // drive is touched.
-    // (Made by `precontact_refusal` above, after the unresolved-session
-    // check, in that order.)
-
     // The write's staged-data facts, from the catalog and the disk alone
     // (issues #402, #445): shared with `volume write --init`, which asks
     // them BEFORE it initialises a cartridge ([`write_catalog_preflight_in`]).
@@ -1418,7 +1367,10 @@ fn volume_write_contacted<'c>(
         return Err(TapectlError::Other(refusal));
     }
 
-    let session = assemble_keys_for_units(conn, &batch.units, &stage_set_ids)?;
+    let mut session = assemble_keys_for_units(conn, &batch.units, &stage_set_ids)?;
+    // W1 (ADR-0012 item 347, Q15): the one waiver, on the keys that the
+    // pre-flight and the check at contact both validate with.
+    let escrow_waived = session.waive_escrow_gaps(allow_missing_escrow);
 
     // An empty drive is refused here, at once, by name (issue #355) — after
     // every fact check above, so a write refused for its own reason still
@@ -1506,7 +1458,6 @@ fn volume_write_contacted<'c>(
                 device,
                 block_size,
                 force,
-                allow_missing_escrow,
                 SliceCheck::from_prewrite_hash(prewrite_hash),
                 &post_seal,
                 StagedWrite {
@@ -1517,6 +1468,7 @@ fn volume_write_contacted<'c>(
                     budget,
                     batch,
                     session,
+                    escrow_waived,
                 },
                 det,
                 contact,
@@ -1679,15 +1631,33 @@ fn span_plan_notices(label: &str, plan: &SpanPlan, units: &[BuildUnit]) -> Vec<S
             slice_run(cut.first, cut.last),
         ));
     }
-    if let Some(waiting) = waiting_notice(label, &plan.deferred) {
+    if let Some(waiting) = waiting_preview(label, &plan.deferred) {
         notices.push(waiting);
     }
     notices
 }
 
-/// The units a tape's plan left for a later tape, named (ADR-0012 items 288
-/// and 289): not on this tape, still staged, and written by the next `volume
-/// write` onto another cartridge. `None` when none waits.
+/// The units a tape's plan leaves for a later tape, named before the tape
+/// moves, as what the write will do (W15, ADR-0012 item 347): the closing
+/// [`waiting_notice`] says the same once the write is done, in other words.
+/// `None` when none waits.
+fn waiting_preview(label: &str, deferred: &[BuildUnit]) -> Option<String> {
+    (!deferred.is_empty()).then(|| {
+        let one = deferred.len() == 1;
+        format!(
+            "volume \"{label}\": {} will wait for the next tape: the plan ends before {}, so \
+             this write leaves {} staged (ADR-0012 items 288 and 289)",
+            unit_names(deferred),
+            if one { "it" } else { "them" },
+            if one { "it" } else { "them" },
+        )
+    })
+}
+
+/// The units a tape's plan left for a later tape, named once the write is
+/// done (ADR-0012 items 288 and 289): not on this tape, still staged, and
+/// written by the next `volume write` onto another cartridge. `None` when
+/// none waits.
 fn waiting_notice(label: &str, deferred: &[BuildUnit]) -> Option<String> {
     (!deferred.is_empty()).then(|| {
         let one = deferred.len() == 1;
@@ -2381,12 +2351,27 @@ pub(crate) fn capacity_numbers(layout: &Layout) -> Result<CapacityNumbers> {
     })
 }
 
-/// Removes a rehearsal's session directory however the rehearsal ends.
-struct RemoveOnDrop(PathBuf);
+/// Removes a session directory however the work that made it ends: a
+/// rehearsal's always, and a write's until [`Self::keep`] says rows now name
+/// it (W2, ADR-0012 item 347 Q14).
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl RemoveOnDrop {
+    fn new(dir: PathBuf) -> Self {
+        Self(Some(dir))
+    }
+
+    /// Keep the directory after all: something now names it.
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Some(dir) = &self.0 {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -2448,17 +2433,21 @@ pub(crate) fn rehearse_write_capacity(
     }
     let units = batch.units;
     let stage_set_ids: Vec<i64> = units.iter().map(|u| u.stage_set_id).collect();
+    let mut session = assemble_keys_for_units(conn, &units, &stage_set_ids)?;
+    // The write's own waiver, applied as the write applies it (W1, ADR-0012
+    // item 347 Q15): the write after the erase validates the same keys.
+    let _waived = session.waive_escrow_gaps(allow_missing_escrow);
     let SessionKeys {
         keys,
         tenants,
         operator_public_keys,
         escrow_public_key,
-    } = assemble_keys_for_units(conn, &units, &stage_set_ids)?;
+    } = session;
 
     let session_dir = PathBuf::from(&config.staging.directory)
         .join("sessions")
         .join(format!("rehearsal-{label}-{}", Uuid::new_v4()));
-    let _cleanup = RemoveOnDrop(session_dir.clone());
+    let _cleanup = RemoveOnDrop::new(session_dir.clone());
     let phase = progress::phase("rewrite-capacity-rehearsal", None);
     let (built, _inputs) = build_write_layout(
         conn,
@@ -2505,18 +2494,15 @@ pub(crate) fn rehearse_write_capacity(
     // The write's own pre-flight validate, on the same Layout: keys, the
     // staged files whole, the generated zones parse. (Its capacity check is
     // the unpadded-by-margin form of the one above, which already passed.)
-    if let Err(errs) = built.validate(&keys, SliceCheck::Size) {
-        let (blocking, _waived) = blocking_validation_errors(errs, allow_missing_escrow);
-        if !blocking.is_empty() {
-            return Err(TapectlError::Other(format!(
-                "volume \"{label}\" would fail pre-write validation: {}",
-                blocking
-                    .iter()
-                    .map(|e| e.to_string())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )));
-        }
+    if let Err(blocking) = built.validate(&keys, SliceCheck::Size) {
+        return Err(TapectlError::Other(format!(
+            "volume \"{label}\" would fail pre-write validation: {}",
+            blocking
+                .iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        )));
     }
     Ok(numbers)
 }
@@ -2532,7 +2518,11 @@ struct StagedWrite<'a> {
     budget: WriteBudget,
     /// The staged batch, each set with its plan class (#478).
     batch: StagedBatch,
+    /// The keys, `--allow-missing-escrow`'s waiver already applied
+    /// ([`SessionKeys::waive_escrow_gaps`]).
     session: SessionKeys,
+    /// The escrow gaps that waiver took out, for the pre-flight's warning.
+    escrow_waived: Vec<crate::volume::layout_model::LayoutError>,
 }
 
 /// Everything `volume write` does INSIDE its contact, from the corroboration
@@ -2554,7 +2544,6 @@ fn volume_write_in_contact<'c>(
     device: &str,
     block_size: usize,
     force: bool,
-    allow_missing_escrow: bool,
     slice_check: SliceCheck,
     // The confirm, the move and the staging release this write asks for
     // once sealed (ADR-0012 item 215): recorded below, then the hints.
@@ -2584,6 +2573,7 @@ fn volume_write_in_contact<'c>(
                 operator_public_keys,
                 escrow_public_key,
             },
+        escrow_waived,
     } = staged;
     let mam = det.mam.clone();
 
@@ -2674,6 +2664,12 @@ fn volume_write_in_contact<'c>(
     // calls the same function before it erases anything. Every write is
     // planned first by `build_span_layout`, the one planner (ADR-0012 items
     // 288 and 289).
+    // W2 (ADR-0012 item 347 Q14): every refusal from here until `plan()`
+    // commits the rows that name this directory removes it. No row names it
+    // before then, so a directory a refused write left would be an orphan
+    // only `stage clean --force` reclaims, holding a full set of envelopes.
+    // Armed before the build, whose own early returns it covers too.
+    let session_dir_guard = RemoveOnDrop::new(session_dir.clone());
     let phase = progress::phase("build", None);
     let write_build = WriteBuild {
         label,
@@ -2735,40 +2731,36 @@ fn volume_write_in_contact<'c>(
     let phase = progress::phase("prewrite-check", None);
     let validated_pre = built.validate(&keys, slice_check);
     phase.done();
-    if let Err(errs) = validated_pre {
-        // #404's follow-up: a signal stops `--prewrite-hash`'s full read
-        // between chunks. The drive has not been opened and no `writes` row
-        // exists yet, so there is nothing to resume: the write starts over.
-        if let Some(stop) = crate::volume::layout_model::LayoutError::interruption(&errs) {
-            return Err(TapectlError::Interrupted(format!(
-                "{stop}, before the tape was opened — nothing was written and no session \
-                 was recorded. Run `tapectl volume write {label}` again to start over"
-            )));
-        }
-        let (blocking, waived) = blocking_validation_errors(errs, allow_missing_escrow);
-        for e in &waived {
-            tracing::warn!(
-                "sealing a slice the escrow key cannot open, per --allow-missing-escrow \
-                 (ADR-0005): {e}"
-            );
-        }
-        if !blocking.is_empty() {
-            // Issue #391: a capacity refusal also names the fill ceiling.
-            let note = crate::volume::layout_model::capacity_refusal_note(
-                &blocking,
-                backend.fill_ceiling,
-                nominal_capacity as u64,
-            );
-            return Err(TapectlError::Other(format!(
-                "volume \"{label}\" failed pre-write validation: {}",
-                blocking
-                    .iter()
-                    .map(|e| e.to_string())
-                    .chain(note)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )));
-        }
+    // #404's follow-up: a signal stops `--prewrite-hash`'s full read
+    // between chunks. The drive has not been opened and no `writes` row
+    // exists yet, so there is nothing to resume: the write starts over.
+    if let Some(stop) = validated_pre
+        .as_ref()
+        .err()
+        .and_then(|errs| crate::volume::layout_model::LayoutError::interruption(errs))
+    {
+        return Err(TapectlError::Interrupted(format!(
+            "{stop}, before the tape was opened — nothing was written and no session \
+             was recorded. Run `tapectl volume write {label}` again to start over"
+        )));
+    }
+    warn_waived_escrow_gaps(&escrow_waived);
+    if let Err(blocking) = validated_pre {
+        // Issue #391: a capacity refusal also names the fill ceiling.
+        let note = crate::volume::layout_model::capacity_refusal_note(
+            &blocking,
+            backend.fill_ceiling,
+            nominal_capacity as u64,
+        );
+        return Err(TapectlError::Other(format!(
+            "volume \"{label}\" failed pre-write validation: {}",
+            blocking
+                .iter()
+                .map(|e| e.to_string())
+                .chain(note)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )));
     }
 
     // ADR-0012 items 113, 288 and 289: the plan is read from its own
@@ -2878,6 +2870,8 @@ fn volume_write_in_contact<'c>(
 
     let phase = progress::phase("plan", None);
     let planned = validated.plan(conn, volume_id, &inputs.units)?;
+    // The rows name the session directory now: a resume needs it.
+    session_dir_guard.keep();
     phase.done();
     // From here the session's `writes` rows exist (issue #408): an error
     // no outcome classifies leaves it resumable — exit 4, never 2.
@@ -2944,6 +2938,17 @@ fn volume_write_in_contact<'c>(
 /// `full_confirm` is `--full-confirm`, as on [`volume_write`]: the confirm
 /// this resume runs, or re-enters, reads every file back.
 ///
+/// `assume_yes` is the global `--yes`, as on [`volume_write`]: it answers the
+/// quiet-host pre-flight ([`crate::host_check::preflight`], ADR-0012 item
+/// 346), asked on both routes to the drive (the interrupted session and the
+/// adoption of a lost write) before the contact, and nothing else.
+///
+/// `allow_missing_escrow` is `--allow-missing-escrow`, as on [`volume_write`]
+/// (W1, ADR-0012 item 347 Q15): the revalidation waives a stage set the
+/// escrow key cannot open when the interrupted write recorded the waiver
+/// ([`session::WriteIntent`]) or this resume was told it (`volume rewrite`
+/// passes its own; `volume resume` has no such flag).
+///
 /// The request also carries what `volume resume` was told on its own command
 /// line (`req.flags.full_confirm`, `req.move_to`, `req.keep_staging`;
 /// [`ResumeRequest::new`] tells it nothing but the flags, for a caller that
@@ -2977,6 +2982,8 @@ pub fn volume_resume<'c>(
         block_size,
         SliceCheck::from_prewrite_hash(req.flags.prewrite_hash),
         &req.asked(),
+        req.flags.assume_yes,
+        req.flags.allow_missing_escrow,
         &mut contact,
         store,
     )
@@ -2985,7 +2992,7 @@ pub fn volume_resume<'c>(
 #[allow(clippy::too_many_arguments)]
 fn volume_resume_contacted<'c>(
     conn: &'c Connection,
-    // See `volume_write`'s `_paths` for why this is unused but kept.
+    // Unused: kept in the write family's shape for now (#662 item 4).
     _paths: &TapectlPaths,
     config: &Config,
     label: &str,
@@ -2993,6 +3000,13 @@ fn volume_resume_contacted<'c>(
     block_size: usize,
     slice_check: SliceCheck,
     asked: &ResumeAsk,
+    // The global `--yes`: it answers the quiet-host question, as on
+    // `volume_write_contacted`, and nothing else.
+    assume_yes: bool,
+    // `--allow-missing-escrow` as this resume was told it (`volume rewrite`
+    // passes its own); the waiver the interrupted write recorded applies
+    // whatever this says (W1, ADR-0012 item 347 Q15).
+    allow_missing_escrow: bool,
     contact: &mut ContactSlot<'c>,
     // `Device` in production; a test's store stands in for the drive, as on
     // `volume_write_contacted`.
@@ -3076,7 +3090,7 @@ fn volume_resume_contacted<'c>(
         // adoption is what this command was told.
         let post_seal = PostSeal::for_resume(label, None, asked)?;
         return volume_resume_adopt_lost_contacted(
-            conn, config, label, device, block_size, volume_id, contact,
+            conn, config, label, device, block_size, volume_id, assume_yes, contact,
         )
         .map(|()| post_seal);
     }
@@ -3125,6 +3139,10 @@ fn volume_resume_contacted<'c>(
              `--move-to LOCATION`, `--keep-staging`). Nothing was changed."
         ))
     })?;
+    // W1 (ADR-0012 item 347, Q15): the waiver the write's validation took is
+    // the resume's too, recorded or told; never taken away.
+    let allow_missing_escrow =
+        allow_missing_escrow || recorded.as_ref().is_some_and(|r| r.allow_missing_escrow);
     let post_seal = PostSeal::for_resume(label, recorded, asked)?;
     if let Some(kept) = post_seal.kept_flags() {
         progress::say(&format!(
@@ -3170,7 +3188,11 @@ fn volume_resume_contacted<'c>(
     // `volume write B` against the same staged bytes), proved on media by the
     // `collection-second-copy` lifecycle scenario (issue #226).
     let stage_set_ids = stage_set_ids_for_layout(conn, &layout_snapshot)?;
-    let SessionKeys { keys, .. } = assemble_session_keys(conn, &tenant_ids, &stage_set_ids)?;
+    let mut session_keys = assemble_session_keys(conn, &tenant_ids, &stage_set_ids)?;
+    // The one waiver, on the keys the revalidation reads, as the write
+    // applied it to the keys its own validations read.
+    warn_waived_escrow_gaps(&session_keys.waive_escrow_gaps(allow_missing_escrow));
+    let SessionKeys { keys, .. } = session_keys;
 
     let backend = crate::config::resolve_lto_backend(config, Some(device))?;
     // ADR-0010 decision 3: the volume's own row, never config. Resume must
@@ -3202,6 +3224,22 @@ fn volume_resume_contacted<'c>(
     // ~2 minute no-medium timeout. Nothing about the session is touched by
     // this refusal — reload the cartridge and resume again.
     crate::tape::media_detect::ensure_medium_loaded(device)?;
+    // The quiet-host pre-flight, as `volume write` asks it (ADR-0012 item
+    // 346; the 2026-09-24 amendment, item 7): a resume streams to tape the
+    // way a write does. After every refusal above and the empty-drive check,
+    // before the first touch of the drive (`detect`, where the contact
+    // begins), so a "no" leaves no contact, no MAM read and no sweep behind.
+    // `--yes` answers it; no terminal and no `--yes` declines.
+    progress::waited(
+        || "the operator to answer the quiet-host check".to_string(),
+        || {
+            crate::host_check::preflight(
+                &config.host_check(),
+                &format!("volume resume \"{label}\""),
+                assume_yes,
+            )
+        },
+    )?;
     // THE CONTACT BEGINS at the MAM read below — resume's `det` is this
     // contact's own reading of the tape, exactly like `volume_write`'s, and
     // the contact records the same one (the contact runner opens it there
@@ -3358,6 +3396,7 @@ fn volume_resume_in_contact(
 /// rehydrate and no key to assemble: adoption reads File 0, the front index
 /// and the seal marker, and writes only catalog rows, so the drive opens
 /// read-only (issue #407) and no drive-generation write check applies.
+#[allow(clippy::too_many_arguments)]
 fn volume_resume_adopt_lost_contacted<'c>(
     conn: &'c Connection,
     config: &Config,
@@ -3365,11 +3404,24 @@ fn volume_resume_adopt_lost_contacted<'c>(
     device: &str,
     block_size: usize,
     volume_id: i64,
+    assume_yes: bool,
     contact: &mut ContactSlot<'c>,
 ) -> Result<()> {
     let backend = crate::config::resolve_lto_backend(config, Some(device))?;
     // An empty drive first, by name and at once (issue #355).
     crate::tape::media_detect::ensure_medium_loaded(device)?;
+    // The quiet-host pre-flight, where the session route asks it (ADR-0012
+    // item 346): before the contact, answered by `--yes`.
+    progress::waited(
+        || "the operator to answer the quiet-host check".to_string(),
+        || {
+            crate::host_check::preflight(
+                &config.host_check(),
+                &format!("volume resume \"{label}\""),
+                assume_yes,
+            )
+        },
+    )?;
     // ONE post-command sweep per contact, on every outcome (issue #342).
     contact.run(
         conn,
@@ -3437,9 +3489,9 @@ fn adopt_lost_in_contact(
 ///
 /// It never contacts the tape (hence no device argument): the cartridge is
 /// left exactly as the interrupted session left it — physically unharmed;
-/// unsealed and reusable after an erase in the drive plus `cartridge
-/// mark-erased`,
-/// or, when its seal is recorded (an Inconclusive confirm), sealed. Only the
+/// unsealed, so a later `volume write` of the same label writes the volume
+/// again from the beginning and replaces the aborted attempt (#401), or,
+/// when its seal is recorded (an Inconclusive confirm), sealed. Only the
 /// `writes` rows move. `aborted` is not "never resumable" since ADR-0012's
 /// 2026-09-23 amendment (#280): a session whose seal is recorded is adopted
 /// by `volume resume` once a clean full verify is recorded after the abort.
@@ -3589,6 +3641,14 @@ fn abort_seal(conn: &Connection, volume_id: i64) -> Result<AbortSeal> {
     })
 }
 
+/// The staged slices of an aborted session, pinned by its row (issue #325):
+/// [`abort_consent_facts`]' staging fact for both shapes with no re-confirm.
+const STAGING_PINNED_BY_THE_ABORT: &str =
+    "The staged slices stay pinned on disk; because this session's `writes` row becomes \
+     ABORTED, plain `tapectl stage clean` will not release them — use `tapectl stage \
+     clean --force`. Writing them to another volume does not change that: the aborted row \
+     still blocks a plain clean.";
+
 /// What `volume abort` prints once the session is aborted (issues #324,
 /// #331): `seal` is [`volume_abort`]'s return value. The three shapes say
 /// the same thing [`abort_consent_facts`] does.
@@ -3609,8 +3669,9 @@ pub fn abort_done_message(label: &str, seal: &AbortSeal) -> String {
         ),
         AbortSeal::Unsealed => format!(
             "volume \"{label}\" write session aborted — the session can no longer be \
-             resumed. The cartridge is unsealed and unharmed; the staged slices stay pinned \
-             until `tapectl stage clean --force`."
+             resumed. The cartridge is unsealed and unharmed: `tapectl volume write {label}` \
+             writes this volume again from the beginning, replacing the aborted attempt. The \
+             staged slices stay pinned until that write or `tapectl stage clean --force`."
         ),
     }
 }
@@ -3636,34 +3697,38 @@ pub(crate) fn abort_consent_facts(
             "The cartridge is NOT touched by this command. Its seal was recorded, so this \
              volume is never written again (ADR-0003); the catalog holds it as `{status}`."
         ),
-        AbortSeal::Unsealed => "The cartridge is NOT touched: it is left unsealed and \
-             physically unharmed, so it can be erased in the drive and reused (`cartridge \
-             mark-erased`). Never degauss an LTO cartridge: that destroys its servo tracks."
-            .to_string(),
+        AbortSeal::Unsealed => format!(
+            "The cartridge is NOT touched: it is left unsealed and physically unharmed. \
+             `tapectl volume write {label}` writes this volume again from the beginning and \
+             replaces the aborted attempt. Erasing it in the drive and `cartridge \
+             mark-erased` is the way to give the cartridge up instead. Never degauss an LTO \
+             cartridge: that destroys its servo tracks."
+        ),
     };
 
     // Issue #324: a recorded seal makes this session adoptable later
     // (ADR-0012, 2026-09-23), and that re-confirm revalidates against the
     // frozen staged files — so advising their release, unqualified, would
     // take back the resume the fact above promises.
-    let staging_fact = if *seal == AbortSeal::SealedReconfirmable {
-        format!(
+    let staging_fact = match seal {
+        AbortSeal::SealedReconfirmable => format!(
             "The staged slices stay pinned on disk — keep staging if you intend to verify and \
              resume: after a clean full verify (`tapectl volume verify {label}`), `tapectl \
              volume resume {label}` re-confirms this sealed tape against those frozen staged \
              files. Releasing them (`tapectl stage clean --force`; plain `tapectl stage \
              clean` will not) forfeits that re-confirmation."
-        )
-    } else {
+        ),
         // Issue #325: writing the slices to another volume adds a
         // `completed` row but leaves this ABORTED one, which still blocks a
         // plain clean (`staging::clean`'s default guard) — so it is not a
         // way to release them, and must not read like one.
-        "The staged slices stay pinned on disk; because this session's `writes` row becomes \
-         ABORTED, plain `tapectl stage clean` will not release them — use `tapectl stage \
-         clean --force`. Writing them to another volume does not change that: the aborted row \
-         still blocks a plain clean."
-            .to_string()
+        AbortSeal::SealedNotReconfirmable { .. } => STAGING_PINNED_BY_THE_ABORT.to_string(),
+        // #401: writing THIS volume again deletes the aborted rows, so that
+        // write lifts the pin; writing them elsewhere does not.
+        AbortSeal::Unsealed => format!(
+            "{STAGING_PINNED_BY_THE_ABORT} Writing this volume again (`tapectl volume write \
+             {label}`) replaces this session's rows, which lifts that block."
+        ),
     };
 
     vec![
@@ -3828,6 +3893,64 @@ struct SessionKeys {
     tenants: Vec<TenantInfo>,
     operator_public_keys: Vec<String>,
     escrow_public_key: Option<String>,
+}
+
+impl SessionKeys {
+    /// `--allow-missing-escrow` (CTO 2026-09-10, `docs/design-errata.md`
+    /// §2.16), applied to the session's keys: the ONE place the waiver is
+    /// applied (W1, ADR-0012 item 347 Q15). With `allow_missing_escrow` set,
+    /// every per-stage-set escrow gap ([`KeyAvailability::
+    /// stage_sets_lacking_escrow`]) is taken out of the keys, so every
+    /// validation of this session that reads them waives it alike: the
+    /// pre-flight, the check at contact (`into_validated`), a resume's
+    /// revalidation, `volume rewrite`'s rehearsal and `volume write
+    /// --init`'s catalog pre-flight. The list stays computed (`Some`, empty
+    /// once waived). Returned are the gaps it waived, as the validation would
+    /// have raised them, for the caller's warning; without the flag, none,
+    /// and the keys are untouched.
+    ///
+    /// Nothing else is waived: no escrow registered at all
+    /// (`LayoutError::EscrowRecipientMissing`), capacity, a corrupt staged
+    /// slice, a tenant or operator without a key all still refuse.
+    ///
+    /// The override is safe to expose because `stage_create` refuses to stage
+    /// without an escrow recipient, so a `StageSetLacksEscrow` can ONLY
+    /// originate from `read-slices`/`compact-read` reactivating an
+    /// already-sealed pre-escrow stage set — never from fresh staging. It
+    /// therefore cannot seal a fresh un-escrowed tape.
+    fn waive_escrow_gaps(
+        &mut self,
+        allow_missing_escrow: bool,
+    ) -> Vec<crate::volume::layout_model::LayoutError> {
+        if !allow_missing_escrow {
+            return Vec::new();
+        }
+        let Some(lacking) = self.keys.stage_sets_lacking_escrow.as_mut() else {
+            return Vec::new();
+        };
+        std::mem::take(lacking)
+            .into_iter()
+            .map(|(stage_set_id, unit, reason)| {
+                crate::volume::layout_model::LayoutError::StageSetLacksEscrow {
+                    stage_set_id,
+                    unit,
+                    reason,
+                }
+            })
+            .collect()
+    }
+}
+
+/// The warning for each escrow gap `--allow-missing-escrow` waived
+/// ([`SessionKeys::waive_escrow_gaps`]), said where the write (or the resume)
+/// validates its Layout before the tape moves.
+fn warn_waived_escrow_gaps(waived: &[crate::volume::layout_model::LayoutError]) {
+    for e in waived {
+        tracing::warn!(
+            "sealing a slice the escrow key cannot open, per --allow-missing-escrow \
+             (ADR-0005): {e}"
+        );
+    }
 }
 
 /// The stage sets a rehydrated Layout is writing, recovered by mapping its
@@ -5618,9 +5741,10 @@ fn describe_file0_identity(found: Option<&super::format::IdThunkIdentity>) -> St
 }
 
 /// The catalog-only refusals a fresh write makes before any backend, MAM or
-/// drive is touched, in this order: an unresolved write session
-/// (`planned`/`in_progress`/`interrupted`: a retry is `volume resume`'s job,
-/// never a fresh write), then a recorded seal (`volumes.sealed_at`, ADR-0003,
+/// drive is touched, in this order: an unresolved write session (an
+/// `in_progress`/`interrupted` one is `volume resume`'s job, never a fresh
+/// write; a `planned` one is cleared by `volume abort`, then written again),
+/// then a recorded seal (`volumes.sealed_at`, ADR-0003,
 /// absolute). `None` lets the volume through to the tape's own checks. Shared
 /// by `volume_write` and `collection::plan::destination_budget` (#475), so
 /// `collection run` refuses before it stages a batch, in the same words.
@@ -5629,20 +5753,43 @@ pub(crate) fn precontact_refusal(
     label: &str,
     volume_id: i64,
 ) -> Result<Option<String>> {
-    let unresolved: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM writes WHERE volume_id = ?1 AND status IN ('planned','in_progress','interrupted')",
+    // W6 (ADR-0012 item 347): a session only `planned` never started, so
+    // `volume resume` has nothing to continue and says to abort and write
+    // again (`nothing_to_resume`); the refusal says so at once. An open one
+    // (`in_progress`, `interrupted`) is resumed, as `stopped_write` judges.
+    let (unresolved, open): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(status <> 'planned'), 0) FROM writes
+         WHERE volume_id = ?1 AND status IN ('planned','in_progress','interrupted')",
         params![volume_id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    if unresolved > 0 && open == 0 {
+        return Ok(Some(format!(
+            "volume \"{label}\" already has an unresolved write session that was planned and \
+             never started, so nothing reached the tape and there is nothing to resume. Clear \
+             it with `tapectl volume abort {label}` and run `tapectl volume write {label}` again."
+        )));
+    }
     if unresolved > 0 {
         return Ok(Some(format!(
             "volume \"{label}\" already has an unresolved write session \
-             (status planned/in_progress/interrupted). If it was interrupted, reload the \
+             (status in_progress/interrupted). If it was interrupted, reload the \
              same cartridge and run `tapectl volume resume {label}` — it continues that \
-             session from its frozen staging files rather than rebuilding it. Otherwise \
-             inspect the `writes`/`write_positions` rows for volume_id {volume_id}."
+             session from its frozen staging files rather than rebuilding it."
         )));
     }
+    // Issue #330: the seal is RECORDED, not inferred (ADR-0012's 2026-09-21
+    // amendment). A session that sealed and then ended `aborted` (confirm
+    // Inconclusive on an unreadable seal marker, then `volume abort`) leaves
+    // the row `initialized` with no completed write and no unresolved
+    // session, so every check before this one passes -- and at contact the
+    // tape's own seal probes do not parse either, so `check_tape_contact`
+    // answers `Matches` and the write would start again from BOT over a
+    // sealed volume. ADR-0003 forbids that and no flag reaches it: like
+    // `AlreadySealed`, this is an absolute refusal (ADR-0008 Tier 3 in
+    // kind -- `--force` is not consulted), not a consent tier. After the
+    // unresolved-session check so an `interrupted` sealed session still
+    // gets that check's resume advice.
     let seal_recorded: bool = conn.query_row(
         "SELECT sealed_at IS NOT NULL FROM volumes WHERE id = ?1",
         params![volume_id],
@@ -8519,8 +8666,8 @@ pub fn compact_write<'c>(
     // The normal volume_write picks up all staged data. `force` is not
     // exposed here (out of scope for #27, which is narrowly about
     // `VolumeCommands::Init`/`Write`) — a compaction destination that fails
-    // contact discipline hard-refuses, same as `quick-archive`/`collection
-    // run` below.
+    // contact discipline hard-refuses, same as `quick-archive` and
+    // `collection run`, which pass `force: false` too.
     volume_write(
         conn,
         paths,
@@ -8963,7 +9110,9 @@ pub(crate) fn write_catalog_preflight_in(
 ) -> Result<()> {
     let batch = checked_staged_units(conn, config, scope.only())?;
     let stage_set_ids = batch.stage_set_ids();
-    let session = assemble_keys_for_units(conn, &batch.units, &stage_set_ids)?;
+    let mut session = assemble_keys_for_units(conn, &batch.units, &stage_set_ids)?;
+    // The write's own waiver, applied as the write applies it (W1).
+    let _waived = session.waive_escrow_gaps(allow_missing_escrow);
     // The write's `validate` also checks keys, escrow and per-set escrow
     // receipts; those verdicts need no Layout, so an empty one carries them.
     let keys_only = Layout {
@@ -8979,18 +9128,15 @@ pub(crate) fn write_catalog_preflight_in(
         },
         entries: Vec::new(),
     };
-    if let Err(errs) = keys_only.validate(&session.keys, SliceCheck::Size) {
-        let (blocking, _waived) = blocking_validation_errors(errs, allow_missing_escrow);
-        if !blocking.is_empty() {
-            return Err(TapectlError::Other(format!(
-                "volume \"{label}\" failed pre-write validation: {}",
-                blocking
-                    .iter()
-                    .map(|e| e.to_string())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )));
-        }
+    if let Err(blocking) = keys_only.validate(&session.keys, SliceCheck::Size) {
+        return Err(TapectlError::Other(format!(
+            "volume \"{label}\" failed pre-write validation: {}",
+            blocking
+                .iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        )));
     }
     Ok(())
 }
@@ -9554,30 +9700,54 @@ fn check_staged_slices(conn: &Connection, only: Option<&[i64]>) -> Result<()> {
         sets.retain(|(id, ..)| only.contains(id));
     }
 
+    // W3 (ADR-0012 item 347 Q18): a slice a write marked when its bytes did
+    // not match their recorded hash is refused here, by name, while it still
+    // does not: the write would stream every file before it again and abort
+    // at the same one.
     let mut report = String::new();
+    let mut mismatched = String::new();
     for (stage_set_id, unit_id, name, version, unit_status) in sets {
-        let problems = staging::staged_slice_problems(conn, stage_set_id)?;
-        if problems.is_empty() {
+        let problems = staging::staged_slice_problems_for_write(conn, stage_set_id)?;
+        if problems.on_disk.is_empty() && problems.mismatched.is_empty() {
             continue;
-        }
-        report.push_str(&format!(
-            "\n  {name} v{version} (stage set {stage_set_id}):"
-        ));
-        for p in &problems {
-            report.push_str(&format!("\n    - {p}"));
         }
         let remedy =
             staging::incomplete_set_remedy(conn, unit_id, &name, version, &unit_status, None)?;
-        report.push_str(&format!("\n    remedy: {remedy}"));
+        for (found, out) in [
+            (&problems.on_disk, &mut report),
+            (&problems.mismatched, &mut mismatched),
+        ] {
+            if found.is_empty() {
+                continue;
+            }
+            out.push_str(&format!(
+                "\n  {name} v{version} (stage set {stage_set_id}):"
+            ));
+            for p in found {
+                out.push_str(&format!("\n    - {p}"));
+            }
+            out.push_str(&format!("\n    remedy: {remedy}"));
+        }
     }
-    if report.is_empty() {
+    let mut refusals = Vec::new();
+    if !report.is_empty() {
+        refusals.push(format!(
+            "refusing to write: these staged sets are not whole on disk, and writing one \
+             would seal a partial unit as a full copy. Nothing was written and \
+             the drive was not touched.{report}"
+        ));
+    }
+    if !mismatched.is_empty() {
+        refusals.push(format!(
+            "refusing to write: these staged slices did not match their recorded hash when \
+             a write last streamed them to tape, and still do not, so this write would abort \
+             at the same file. Nothing was written and the drive was not touched.{mismatched}"
+        ));
+    }
+    if refusals.is_empty() {
         return Ok(());
     }
-    Err(TapectlError::Other(format!(
-        "refusing to write: these staged sets are not whole on disk, and writing one \
-         would seal a partial unit as a full copy. Nothing was written and \
-         the drive was not touched.{report}"
-    )))
+    Err(TapectlError::Other(refusals.join("\n")))
 }
 
 /// Render the selection `volume write` is about to put on tape (issue #201):
@@ -9635,23 +9805,18 @@ fn announce_staged_selection(label: &str, units: &[BuildUnit]) {
     eprint!("{}", render_staged_selection(label, units));
 }
 
-/// The units `volume write` would put on a tape (every staged set, in its
-/// order, each refused as the write refuses it before contact: #402's check
-/// and item 265's), as `build` takes them, planned as a write plans a batch
-/// under the default configuration. Public for the keyless acceptance suite
-/// (`tests/format_v3.rs`), which builds a tape from the real staging as
-/// `volume write` does: with these, [`generate_tables`], the index and the
-/// on-tape `catalog.db`.
-pub fn staged_build_units(conn: &Connection) -> Result<Vec<BuildUnit>> {
-    Ok(checked_staged_units(conn, &Config::default(), None)?.units)
-}
-
-/// The units `volume write` would put on a tape under `config`, as a real
-/// write plans them: a set that has a range on an earlier tape gets the run
-/// of slices it still owes, from the `range` rows earlier tapes' confirms
-/// recorded. Public for the heir's suite (`tests/heir_restore.rs`), which
-/// writes a unit across cartridges with tapectl's own planner (T4.12).
-pub fn staged_build_units_spanning(conn: &Connection, config: &Config) -> Result<Vec<BuildUnit>> {
+/// The units `volume write` would put on a tape under `config` (every
+/// staged set, in its order, each refused as the write refuses it before
+/// contact: #402's check and item 265's), as `build` takes them, planned as
+/// a real write plans a batch: a set that has a range on an earlier tape
+/// gets the run of slices it still owes, from the `range` rows earlier
+/// tapes' confirms recorded. Public for the integration suites that build a
+/// tape from the real staging as `volume write` does: the keyless
+/// acceptance suite (`tests/format_v3.rs`), with these, [`generate_tables`],
+/// the index and the on-tape `catalog.db`; and the heir's suite
+/// (`tests/heir_restore.rs`), which writes a unit across cartridges with
+/// tapectl's own planner (T4.12).
+pub fn staged_build_units(conn: &Connection, config: &Config) -> Result<Vec<BuildUnit>> {
     Ok(checked_staged_units(conn, config, None)?.units)
 }
 
@@ -12618,6 +12783,88 @@ mod tests {
         );
     }
 
+    /// ADR-0012 item 346: `volume resume` asks the quiet-host question that
+    /// `volume write` asks, answered by its own `--yes`, on both of its
+    /// routes to the drive: the interrupted session and the adoption of a
+    /// lost write. The same place as the write's: after every refusal the
+    /// resume makes from the catalog and the disk, after the empty-drive
+    /// check, and before the first touch of the drive (`detect`, where the
+    /// contact begins), so a "no" leaves no contact behind.
+    #[test]
+    fn volume_resume_asks_the_host_preflight_between_its_refusals_and_the_drive() {
+        const SRC: &str = include_str!("write.rs");
+        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(
+            prod.len() < SRC.len(),
+            "positive control: split found tests"
+        );
+        let body_of = |f: &str| {
+            let start = prod.find(f).unwrap_or_else(|| panic!("no {f}"));
+            let end = prod[start..].find("\n}\n").unwrap() + start;
+            &prod[start..end]
+        };
+        let at = |f: &str, body: &str, needle: &str| {
+            let hits = body.matches(needle).count();
+            assert_eq!(hits, 1, "{needle}: expected once in {f}, found {hits}");
+            body.find(needle).unwrap()
+        };
+        for (f, last_facts) in [
+            (
+                "fn volume_resume_contacted<'c>(",
+                &[
+                    "PostSeal::for_resume(label, recorded, asked)?",
+                    "assemble_session_keys(conn, &tenant_ids, &stage_set_ids)?",
+                    "volume_media(conn, volume_id, label)?",
+                    "backend.post_warning_room_bytes()?",
+                ][..],
+            ),
+            (
+                "fn volume_resume_adopt_lost_contacted<'c>(",
+                &["crate::config::resolve_lto_backend(config, Some(device))?"][..],
+            ),
+        ] {
+            let body = body_of(f);
+            let preflight = at(f, body, "crate::host_check::preflight(");
+            for fact in last_facts {
+                assert!(
+                    at(f, body, fact) < preflight,
+                    "{f}: the host pre-flight must follow {fact}"
+                );
+            }
+            assert!(
+                at(
+                    f,
+                    body,
+                    "crate::tape::media_detect::ensure_medium_loaded(device)?;"
+                ) < preflight,
+                "{f}: an empty drive is refused before the host pre-flight asks anything"
+            );
+            assert!(
+                preflight < at(f, body, "crate::tape::media_detect::detect(device"),
+                "{f}: the host pre-flight must precede the first touch of the drive"
+            );
+            assert!(
+                preflight < at(f, body, "contact.run("),
+                "{f}: the host pre-flight must precede the contact"
+            );
+            let asked = &body[preflight..at(f, body, "contact.run(")];
+            assert!(
+                asked.contains("&format!(\"volume resume \\\"{label}\\\"\")"),
+                "{f}: the question names `volume resume \"<label>\"`"
+            );
+            assert!(
+                asked.contains("assume_yes"),
+                "{f}: the pre-flight must be answered by the caller's --yes"
+            );
+        }
+        // The `--yes` reaches both routes from the request.
+        let entry = body_of("pub fn volume_resume<'c>(");
+        assert!(
+            entry.contains("req.flags.assume_yes"),
+            "volume_resume passes the request's --yes on"
+        );
+    }
+
     /// Every production path that writes a health row must hand it a
     /// contact (issue #296). The recorder is hardware-free and tested by
     /// value above; what no ungated test can drive is the three CALLERS
@@ -15420,39 +15667,86 @@ mod tests {
         }
     }
 
+    /// The one waiver ([`SessionKeys::waive_escrow_gaps`], W1, ADR-0012 item
+    /// 347 Q15): it takes the per-stage-set escrow gaps out of the keys every
+    /// validation reads, and nothing else. Rewritten from the error-list
+    /// filter it replaces, with the same four cases.
     #[test]
     fn allow_missing_escrow_waives_only_stage_set_escrow_gaps() {
         use crate::volume::layout_model::LayoutError;
-        // Without the flag, an escrow gap blocks.
-        let (blocking, waived) = blocking_validation_errors(vec![sle(1)], false);
-        assert_eq!(blocking.len(), 1);
-        assert!(waived.is_empty());
+        let session = |lacking: Vec<i64>, escrow_registered: bool| SessionKeys {
+            keys: KeyAvailability {
+                tenant_ids: Vec::new(),
+                tenants_with_active_key: HashSet::new(),
+                operator_key_present: true,
+                escrow_recipient_present: Some(escrow_registered),
+                stage_sets_lacking_escrow: Some(
+                    lacking
+                        .into_iter()
+                        .map(|id| {
+                            (
+                                id,
+                                "photos".to_string(),
+                                "escrow recipient absent from recorded list".to_string(),
+                            )
+                        })
+                        .collect(),
+                ),
+            },
+            tenants: Vec::new(),
+            operator_public_keys: Vec::new(),
+            escrow_public_key: None,
+        };
+        let layout = |available_bytes: u64| Layout {
+            label: "WAIVE".into(),
+            volume_uuid: String::new(),
+            media_type: String::new(),
+            block_size: 1,
+            budget: CapacityBudget {
+                available_bytes,
+                reserve_bytes: 10,
+                plan_bound_bytes: None,
+                span_tail_from: None,
+            },
+            entries: Vec::new(),
+        };
+        let errors = |l: &Layout, s: &SessionKeys| -> Vec<LayoutError> {
+            l.validate(&s.keys, SliceCheck::Size)
+                .err()
+                .unwrap_or_default()
+        };
 
-        // With the flag, an escrow gap is waived and nothing blocks.
-        let (blocking, waived) = blocking_validation_errors(vec![sle(1), sle(2)], true);
-        assert!(
-            blocking.is_empty(),
-            "escrow gaps must be waived: {blocking:?}"
-        );
-        assert_eq!(waived.len(), 2, "both gaps must be reported as warnings");
+        // Without the flag, an escrow gap blocks, and the keys keep it.
+        let mut s = session(vec![1], true);
+        assert!(s.waive_escrow_gaps(false).is_empty());
+        let errs = errors(&layout(1_000), &s);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0], sle(1));
+
+        // With the flag, an escrow gap is waived and nothing blocks; each
+        // gap comes back for the warning, and the list stays computed.
+        let mut s = session(vec![1, 2], true);
+        let waived = s.waive_escrow_gaps(true);
+        assert_eq!(waived, [sle(1), sle(2)], "both gaps reported as warnings");
+        assert_eq!(s.keys.stage_sets_lacking_escrow, Some(vec![]));
+        assert!(errors(&layout(1_000), &s).is_empty());
 
         // The flag NEVER waives a hard failure sitting alongside a gap.
-        let cap = LayoutError::CapacityExceeded {
-            needed: 100,
-            reserve: 10,
-            available: 50,
-        };
-        let (blocking, waived) = blocking_validation_errors(vec![sle(1), cap], true);
-        assert_eq!(blocking.len(), 1, "capacity must still block");
-        assert!(matches!(blocking[0], LayoutError::CapacityExceeded { .. }));
-        assert_eq!(waived.len(), 1);
+        let mut s = session(vec![1], true);
+        assert_eq!(s.waive_escrow_gaps(true).len(), 1);
+        let errs = errors(&layout(5), &s);
+        assert_eq!(errs.len(), 1, "capacity must still block: {errs:?}");
+        assert!(matches!(errs[0], LayoutError::CapacityExceeded { .. }));
 
         // The flag NEVER waives "no escrow registered at all" — that is a
         // different failure (EscrowRecipientMissing), not a per-set gap.
-        let (blocking, waived) =
-            blocking_validation_errors(vec![LayoutError::EscrowRecipientMissing], true);
-        assert_eq!(blocking.len(), 1, "a total escrow absence must still block");
-        assert!(waived.is_empty());
+        let mut s = session(vec![], false);
+        assert!(s.waive_escrow_gaps(true).is_empty());
+        assert_eq!(
+            errors(&layout(1_000), &s),
+            [LayoutError::EscrowRecipientMissing],
+            "a total escrow absence must still block"
+        );
     }
 
     #[test]
@@ -17156,8 +17450,8 @@ mod tests {
         )
         .unwrap();
         let volume_id = conn.last_insert_rowid();
-        // `session_dir` left NULL on purpose: `rehydrate` treats that as
-        // "predates migration 006 / cannot be resumed", which is a
+        // `session_dir` left NULL on purpose: `rehydrate` refuses that as
+        // "no recorded session directory / cannot be resumed", which is a
         // downstream failure distinct from the write-target guard -- the
         // point of this test is which check reaches it first.
         conn.execute(
@@ -17466,17 +17760,25 @@ mod tests {
         );
     }
 
-    /// `volume_resume` never checked the drive against the medium at all.
-    /// Same refusal as `volume_write`'s test above, reached via a manually
-    /// assembled interrupted session: `InterruptedSession::rehydrate` only
-    /// reads the `writes`/`write_positions` rows and the frozen
+    /// An interrupted session on "L6-RESUMEGEN" (LTO-6), reached by
+    /// `volume_resume` with no real prior write: `InterruptedSession::rehydrate`
+    /// only reads the `writes`/`write_positions` rows and the frozen
     /// `layout.json` sidecar, never re-derives a Layout, so a hand-built
     /// `Layout` (mirroring
     /// `stage_set_ids_for_layout_maps_slice_entries_back_to_their_stage_sets`'s
-    /// fixture) is enough to reach `volume_resume`'s new check without a
-    /// real prior write.
-    #[test]
-    fn volume_resume_refuses_a_drive_that_cannot_write_the_recorded_generation() {
+    /// fixture) is enough. The config's one backend is an LTO-8 drive at a
+    /// device that does not exist, so the empty-drive probe passes it and the
+    /// resume gets as far as its contact.
+    struct InterruptedOnLto8 {
+        conn: Connection,
+        paths: TapectlPaths,
+        config: Config,
+        write_id: i64,
+        _session_dir: tempfile::TempDir,
+        _tmp: tempfile::TempDir,
+    }
+
+    fn interrupted_session_on_an_lto8_drive() -> InterruptedOnLto8 {
         let (conn, tenant_id, stage_set_id) = escrow_check_fixture();
 
         conn.execute(
@@ -17579,11 +17881,28 @@ mod tests {
             enospc_buffer: "0".into(),
             post_warning_bytes: None,
         });
+        InterruptedOnLto8 {
+            conn,
+            paths,
+            config,
+            write_id,
+            _session_dir: session_dir,
+            _tmp: tmp,
+        }
+    }
+
+    /// `volume_resume` never checked the drive against the medium at all.
+    /// Same refusal as `volume_write`'s test above, reached via a manually
+    /// assembled interrupted session
+    /// ([`interrupted_session_on_an_lto8_drive`]).
+    #[test]
+    fn volume_resume_refuses_a_drive_that_cannot_write_the_recorded_generation() {
+        let f = interrupted_session_on_an_lto8_drive();
 
         let err = volume_resume(
-            &conn,
-            &paths,
-            &config,
+            &f.conn,
+            &f.paths,
+            &f.config,
             ResumeRequest::new(
                 "L6-RESUMEGEN",
                 WriteFlags {
@@ -17591,7 +17910,7 @@ mod tests {
                     allow_missing_escrow: false,
                     prewrite_hash: false,
                     full_confirm: false, // --full-confirm
-                    assume_yes: false,
+                    assume_yes: true,    // --yes: the host pre-flight is not under test here
                 },
             ),
             WriteDrive::device("/nonexistent/tapectl-resume-gencheck-nst", 512 * 1024),
@@ -17603,14 +17922,175 @@ mod tests {
 
         // Nothing progressed: the interrupted session is untouched (never
         // even reached `TapeStore::open`, let alone `session.resume`).
-        let write_status: String = conn
+        let write_status: String = f
+            .conn
             .query_row(
                 "SELECT status FROM writes WHERE id = ?1",
-                params![write_id],
+                params![f.write_id],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(write_status, "interrupted");
+    }
+
+    /// `[host_check]` limits every host trips (no `MemAvailable` reaches
+    /// `u64::MAX` MiB), and nothing else: the quiet-host question is asked
+    /// whatever the machine running the test is doing.
+    fn a_host_that_is_never_quiet() -> crate::config::HostCheckConfig {
+        crate::config::HostCheckConfig {
+            contender_units: Vec::new(),
+            contender_processes: Vec::new(),
+            min_available_mb: u64::MAX,
+            ..crate::config::HostCheckConfig::default()
+        }
+    }
+
+    fn contacts(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM cartridge_contacts", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// ADR-0012 item 346: `volume resume` asks the quiet-host question
+    /// `volume write` asks. With no terminal (a test's stdin never is one)
+    /// and no `--yes` it declines, naming the resume, before the drive is
+    /// touched: no contact, and the interrupted session as it was. `--yes`
+    /// answers it, and the resume goes on to its contact (here, the drive
+    /// check's refusal).
+    #[test]
+    fn volume_resume_asks_the_quiet_host_question_and_yes_answers_it() {
+        let mut f = interrupted_session_on_an_lto8_drive();
+        f.config.host_check = Some(a_host_that_is_never_quiet());
+        let resume = |assume_yes: bool| {
+            volume_resume(
+                &f.conn,
+                &f.paths,
+                &f.config,
+                ResumeRequest::new(
+                    "L6-RESUMEGEN",
+                    WriteFlags {
+                        assume_yes,
+                        ..WriteFlags::default()
+                    },
+                ),
+                WriteDrive::device("/nonexistent/tapectl-resume-gencheck-nst", 512 * 1024),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+
+        let msg = resume(false);
+        assert!(
+            msg.contains("volume resume \"L6-RESUMEGEN\" on a host that is not quiet"),
+            "{msg}"
+        );
+        assert!(msg.contains("available memory"), "the finding: {msg}");
+        assert!(msg.contains("--yes"), "names its answer: {msg}");
+        assert_eq!(contacts(&f.conn), 0, "a declined resume leaves no contact");
+        let write_status: String = f
+            .conn
+            .query_row(
+                "SELECT status FROM writes WHERE id = ?1",
+                params![f.write_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(write_status, "interrupted");
+
+        let msg = resume(true);
+        assert!(
+            !msg.contains("not quiet") && msg.contains("cannot write LTO-6"),
+            "--yes answers the question and the resume reaches its contact: {msg}"
+        );
+    }
+
+    /// ADR-0012 item 346, on resume's other route to the drive: the
+    /// adoption of a write this catalog lost (#360) asks the same question
+    /// at the same place, once its recorded evidence (a rebuild, then a
+    /// passing full verify) admits it.
+    #[test]
+    fn volume_resume_of_a_lost_write_asks_the_quiet_host_question() {
+        let (conn, _tenant_id, stage_set_id) = escrow_check_fixture();
+        let snapshot_id: i64 = conn
+            .query_row(
+                "SELECT snapshot_id FROM stage_sets WHERE id = ?1",
+                params![stage_set_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                  capacity_bytes, status)
+             VALUES ('L6-LOSTQ', 'lto', 'lto6', 'LTO-6', 2500000000000, 'initialized')",
+            [],
+        )
+        .unwrap();
+        let volume_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status, completed_at)
+             VALUES (?1, ?2, ?3, 'completed', datetime('now'))",
+            params![stage_set_id, snapshot_id, volume_id],
+        )
+        .unwrap();
+        events::log_event(
+            &conn,
+            "volume",
+            volume_id,
+            Some("L6-LOSTQ"),
+            "catalog_rebuild",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO verification_sessions (volume_id, started_at, verify_type, outcome)
+             VALUES (?1, datetime('now', '+1 minute'), 'full', 'passed')",
+            params![volume_id],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::volume::adopt_lost::recorded_evidence(&conn, volume_id).unwrap(),
+            None,
+            "positive control: the rows admit the adoption"
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.backends.lto.push(crate::config::LtoBackendConfig {
+            name: "lto6".into(),
+            device_tape: "/nonexistent/tapectl-resume-lostq-nst".into(),
+            device_sg: "/nonexistent/tapectl-resume-lostq-sg".into(),
+            generation: "LTO-6".into(),
+            capacity_override: None,
+            fill_ceiling: 1.0,
+            enospc_buffer: "0".into(),
+            post_warning_bytes: None,
+        });
+        config.host_check = Some(a_host_that_is_never_quiet());
+        let msg = volume_resume(
+            &conn,
+            &TapectlPaths::new(tmp.path().join("home")),
+            &config,
+            ResumeRequest::new("L6-LOSTQ", WriteFlags::default()),
+            WriteDrive::device("/nonexistent/tapectl-resume-lostq-nst", 512 * 1024),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            msg.contains("volume resume \"L6-LOSTQ\" on a host that is not quiet"),
+            "{msg}"
+        );
+        assert_eq!(contacts(&conn), 0, "a declined resume leaves no contact");
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM volumes WHERE id = ?1",
+                params![volume_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "initialized");
     }
 
     /// ADR-0012 / issue #161, fix item 3: the status guard runs BEFORE the
@@ -22499,7 +22979,7 @@ mod tests {
                 &config,
                 &lib,
                 &batch,
-                &["WC-COLL".to_string()],
+                "WC-COLL",
                 GENCHK_DEVICE,
                 512 * 1024,
                 false, // --prewrite-hash
@@ -25519,6 +25999,58 @@ mod tests {
             }
         }
 
+        /// W1 (ADR-0012 item 347, Q15): `--allow-missing-escrow` carries a
+        /// write of a set the escrow key cannot open through to its seal. The
+        /// pre-flight and the check at contact apply one waiver; without the
+        /// flag the pre-flight refuses, by name, as it always has.
+        #[test]
+        fn allow_missing_escrow_carries_a_write_through_to_its_seal() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (conn, mut config, volume_id) = swept_write_fixture("SW-AME", tmp.path());
+            config.backends.lto[0].capacity_override = Some("2400G".into());
+            // No recorded recipient list: the escrow key cannot be shown to
+            // open the staged set (`escrow::classify`'s Gap).
+            conn.execute("UPDATE stage_sets SET key_fingerprints = NULL", [])
+                .unwrap();
+            let paths = TapectlPaths::new(tmp.path().join("home"));
+            let write = |allow_missing_escrow: bool, store: &mut MemStore| {
+                volume_write(
+                    &conn,
+                    &paths,
+                    &config,
+                    WriteRequest::new(
+                        "SW-AME",
+                        WriteFlags {
+                            allow_missing_escrow,
+                            assume_yes: true,
+                            ..WriteFlags::default()
+                        },
+                    ),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store),
+                )
+            };
+
+            let refused = write(false, &mut MemStore::new(512 * 1024))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains("failed pre-write validation")
+                    && refused.contains("without the current escrow recipient"),
+                "{refused}"
+            );
+
+            let mut store = MemStore::new(512 * 1024);
+            write(true, &mut store).unwrap_or_else(|e| panic!("the waived write seals: {e}"));
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM volumes WHERE id = ?1",
+                    params![volume_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "sealed");
+        }
+
         /// Issue #386: a write that aborts records the phase it died in as
         /// `failed`, and still records the sweep that follows.
         #[test]
@@ -25568,6 +26100,200 @@ mod tests {
                     ("health-sweep", "ok"),
                 ]
             );
+        }
+
+        /// W2 (review round 1, ADR-0012 item 347 Q14): a write refused after
+        /// `build_span_layout` made its session directory removes it — no
+        /// `writes` row names it, so `stage clean` would only ever call it an
+        /// orphan. Each refusal is named by its own text. The positive
+        /// control is an L2 abort: `plan()` committed rows naming its
+        /// directory, so it stays.
+        #[test]
+        fn a_write_refused_after_the_build_leaves_no_session_directory() {
+            fn rot(tmp: &std::path::Path) {
+                let slice_path = tmp.join("slices").join("slice_1.age");
+                let mut bytes = fs::read(&slice_path).unwrap();
+                bytes[0] ^= 0xFF;
+                fs::write(&slice_path, bytes).unwrap();
+            }
+            fn write(
+                label: &str,
+                store: &mut dyn Store,
+                prewrite_hash: bool,
+                rotted: bool,
+            ) -> (String, usize) {
+                write_on(label, store, prewrite_hash, rotted, None)
+            }
+            fn write_on(
+                label: &str,
+                store: &mut dyn Store,
+                prewrite_hash: bool,
+                rotted: bool,
+                volume_capacity: Option<i64>,
+            ) -> (String, usize) {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let (conn, mut config, _) = swept_write_fixture(label, tmp.path());
+                config.backends.lto[0].capacity_override = Some("2400G".into());
+                if let Some(bytes) = volume_capacity {
+                    conn.execute("UPDATE volumes SET capacity_bytes = ?1", params![bytes])
+                        .unwrap();
+                }
+                if rotted {
+                    rot(tmp.path());
+                }
+                let paths = TapectlPaths::new(tmp.path().join("home"));
+                let err = volume_write(
+                    &conn,
+                    &paths,
+                    &config,
+                    WriteRequest::new(
+                        label,
+                        WriteFlags {
+                            prewrite_hash,
+                            assume_yes: true,
+                            ..WriteFlags::default()
+                        },
+                    ),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store),
+                )
+                .err()
+                .map_or_else(|| "SEALED".to_string(), |e| e.to_string());
+                let sessions = fs::read_dir(tmp.path().join("staging").join("sessions"))
+                    .map(|d| d.count())
+                    .unwrap_or(0);
+                (err, sessions)
+            }
+
+            // Positive control: the session directory is where this looks,
+            // and a write whose rows name it keeps it.
+            let (err, kept) = write("W2-KEEP", &mut MemStore::new(512 * 1024), false, true);
+            assert!(err.contains("hash mismatch at position"), "{err}");
+            assert_eq!(kept, 1, "an aborted session keeps its directory: {err}");
+
+            // The pre-flight validate (`--prewrite-hash` finds the rot).
+            let (err, left) = write("W2-PRE", &mut MemStore::new(512 * 1024), true, true);
+            assert!(err.contains("failed pre-write validation"), "{err}");
+            assert_eq!(left, 0, "pre-flight refusal: {err}");
+
+            // A signal during `--prewrite-hash`'s read.
+            crate::signal::interrupt_this_thread(true);
+            let (err, left) = write("W2-SIG", &mut MemStore::new(512 * 1024), true, false);
+            crate::signal::interrupt_this_thread(false);
+            assert!(err.contains("nothing was written"), "{err}");
+            assert_eq!(left, 0, "interrupted pre-flight: {err}");
+
+            // The wrong cartridge (another volume's File 0).
+            let mut foreign = MemStore::new(512 * 1024);
+            fw_put_file(
+                &mut foreign,
+                0,
+                fw_id_thunk_bytes("OTHER", "00000000-0000-0000-0000-000000000000", 8),
+            );
+            let (err, left) = write("W2-WRONG", &mut foreign, false, false);
+            assert!(
+                err.contains("refusing to write volume \"W2-WRONG\""),
+                "{err}"
+            );
+            assert_eq!(left, 0, "wrong cartridge: {err}");
+
+            // The check at contact: the medium the store reports is too small.
+            let mut small = MemStore::new(512 * 1024).with_usable_bytes(1024);
+            let (err, left) = write("W2-CAP", &mut small, false, false);
+            assert!(err.contains("failed validation at contact"), "{err}");
+            assert_eq!(left, 0, "refusal at contact: {err}");
+
+            // A volume too small for any slice: the planner's own refusal,
+            // ahead of the pre-flight's capacity check (which the planner,
+            // placing against the same budget, leaves nothing to find).
+            let (err, left) = write_on(
+                "W2-FULL",
+                &mut MemStore::new(512 * 1024),
+                false,
+                false,
+                Some(1 << 20),
+            );
+            assert!(err.contains("no staged slice fits"), "{err}");
+            assert_eq!(left, 0, "the planner's refusal: {err}");
+        }
+
+        /// W3 (review round 1, ADR-0012 item 347 Q18): an L2 hash-mismatch
+        /// abort names its slice (the unit, the version, the slice number and
+        /// the staged path) and gives the remedy. The slice is recorded, so
+        /// the next write refuses it by name before the store sees a byte.
+        /// Positive control: once the slice is whole again, a write seals.
+        #[test]
+        fn a_hash_mismatch_names_its_slice_and_the_next_write_refuses_it_first() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (conn, mut config, volume_id) = swept_write_fixture("SW-W3", tmp.path());
+            config.backends.lto[0].capacity_override = Some("2400G".into());
+            let paths = TapectlPaths::new(tmp.path().join("home"));
+            let slice_path = tmp.path().join("slices").join("slice_1.age");
+            let staged = slice_path.display().to_string();
+            let good = fs::read(&slice_path).unwrap();
+            let mut rotted = good.clone();
+            rotted[0] ^= 0xFF;
+            fs::write(&slice_path, &rotted).unwrap();
+            let write = |store: &mut MemStore| {
+                volume_write(
+                    &conn,
+                    &paths,
+                    &config,
+                    WriteRequest::new(
+                        "SW-W3",
+                        WriteFlags {
+                            assume_yes: true,
+                            ..WriteFlags::default()
+                        },
+                    ),
+                    WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store),
+                )
+            };
+            let remedy = "tapectl stage clean --unit photos --version 1 --force && \
+                          tapectl stage create photos --version 1";
+
+            let aborted = write(&mut MemStore::new(512 * 1024))
+                .unwrap_err()
+                .to_string();
+            for needle in [
+                "write aborted: hash mismatch at position ",
+                "slice 1 of \"photos\" v1",
+                staged.as_str(),
+                remedy,
+            ] {
+                assert!(aborted.contains(needle), "{needle}: {aborted}");
+            }
+
+            let mut store = MemStore::new(512 * 1024);
+            let refused = write(&mut store).unwrap_err().to_string();
+            assert!(store.files.is_empty(), "refused before the tape moved");
+            for needle in [
+                "photos v1",
+                "slice 1: ",
+                staged.as_str(),
+                "did not match its recorded hash",
+                remedy,
+                "the drive was not touched",
+            ] {
+                assert!(refused.contains(needle), "{needle}: {refused}");
+            }
+
+            let marker = crate::staging::hash_mismatch_marker(&slice_path);
+            assert!(marker.exists(), "the mismatch is recorded beside the slice");
+            fs::write(&slice_path, &good).unwrap();
+            let mut store = MemStore::new(512 * 1024);
+            write(&mut store).unwrap_or_else(|e| panic!("the whole slice seals: {e}"));
+            assert!(
+                !marker.exists(),
+                "a slice that matches again loses its mark"
+            );
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM volumes WHERE id = ?1",
+                    params![volume_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "sealed");
         }
 
         /// ADR-0012's 2026-09-30 (later) amendment, through the whole
@@ -25901,9 +26627,37 @@ mod tests {
                 full_confirm: bool,
                 scope: WriteScope,
             ) -> Stopped {
+                stopped_with(
+                    label,
+                    store,
+                    WriteFlags {
+                        force: false,
+                        allow_missing_escrow: false,
+                        prewrite_hash: false,
+                        full_confirm,
+                        assume_yes: true,
+                    },
+                    scope,
+                    false,
+                )
+            }
+
+            /// [`stopped`] with the write's `flags` as given, its staged set
+            /// recording no recipient list when `lacking_escrow` (W1).
+            fn stopped_with(
+                label: &str,
+                store: &mut dyn Store,
+                flags: WriteFlags,
+                scope: WriteScope,
+                lacking_escrow: bool,
+            ) -> Stopped {
                 let tmp = tempfile::TempDir::new().unwrap();
                 let (conn, mut config, volume_id) = swept_write_fixture(label, tmp.path());
                 config.backends.lto[0].capacity_override = Some("2400G".into());
+                if lacking_escrow {
+                    conn.execute("UPDATE stage_sets SET key_fingerprints = NULL", [])
+                        .unwrap();
+                }
                 for location in ["vault", "home"] {
                     conn.execute(
                         "INSERT INTO locations (name, kind) VALUES (?1, 'shelf')",
@@ -25916,17 +26670,7 @@ mod tests {
                     &conn,
                     &paths,
                     &config,
-                    WriteRequest::new(
-                        label,
-                        WriteFlags {
-                            force: false,
-                            allow_missing_escrow: false,
-                            prewrite_hash: false,
-                            full_confirm,
-                            assume_yes: true,
-                        },
-                    )
-                    .scoped(scope),
+                    WriteRequest::new(label, flags).scoped(scope),
                     WriteDrive::over(GENCHK_DEVICE, 512 * 1024, store),
                 );
                 let r = r.map(|_| ());
@@ -25973,7 +26717,8 @@ mod tests {
                                 allow_missing_escrow: false,
                                 prewrite_hash: false,
                                 full_confirm: asked.full_confirm,
-                                assume_yes: false,
+                                // --yes: the host pre-flight is not under test here
+                                assume_yes: true,
                             },
                             move_to: asked.move_to.clone(),
                             keep_staging: asked.keep_staging,
@@ -26082,6 +26827,81 @@ mod tests {
                 let json = crate::cli::volume::resume_done_json("RI-KEEP", false, &done);
                 assert_eq!(json["moved_to"], "vault");
                 assert_eq!(json["kept_from_write"], "--full-confirm --move-to vault");
+            }
+
+            /// W1 (ADR-0012 item 347, Q15): a write under
+            /// `--allow-missing-escrow` records the waiver with its session,
+            /// and a bare `volume resume` of it honours the record: the
+            /// resume's revalidation applies the waiver the write applied.
+            /// The control: the same stop with the waiver taken out of its
+            /// record is refused at the revalidation, naming the escrow gap;
+            /// and a resume TOLD the waiver (`volume rewrite` passes its
+            /// own) honours it with nothing recorded.
+            #[test]
+            fn a_bare_resume_honours_the_writes_allow_missing_escrow() {
+                for (recorded, told) in [(true, false), (false, false), (false, true)] {
+                    let what = format!("recorded {recorded}, told {told}");
+                    let mut store = Faulty {
+                        inner: MemStore::new(512 * 1024),
+                        fault: Fault::SignalAfterSeal,
+                    };
+                    let s = stopped_with(
+                        "RI-AME",
+                        &mut store,
+                        WriteFlags {
+                            allow_missing_escrow: true,
+                            assume_yes: true,
+                            ..WriteFlags::default()
+                        },
+                        StagedScope::Every.into(),
+                        true,
+                    );
+                    let err = s.r.as_ref().unwrap_err().to_string();
+                    assert!(err.contains("interrupted after seal"), "{what}: {err}");
+                    let path = session_dir_of(&s.conn, s.volume_id).join(WRITE_INTENT_FILE);
+                    let mut intent: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(
+                        intent["allow_missing_escrow"], true,
+                        "{what}: the waiver is recorded with the session"
+                    );
+                    if !recorded {
+                        intent
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("allow_missing_escrow");
+                        std::fs::write(&path, serde_json::to_vec(&intent).unwrap()).unwrap();
+                    }
+                    let r = volume_resume(
+                        &s.conn,
+                        &s.paths,
+                        &s.config,
+                        ResumeRequest::new(
+                            "RI-AME",
+                            WriteFlags {
+                                allow_missing_escrow: told,
+                                assume_yes: true,
+                                ..WriteFlags::default()
+                            },
+                        ),
+                        WriteDrive::over(GENCHK_DEVICE, 512 * 1024, &mut store.inner),
+                    );
+                    if recorded || told {
+                        r.unwrap_or_else(|e| panic!("{what}: the resume seals and confirms: {e}"));
+                        assert_eq!(
+                            write_statuses(&s.conn, s.volume_id),
+                            ["completed"],
+                            "{what}"
+                        );
+                    } else {
+                        let msg = r.unwrap_err().to_string();
+                        assert!(
+                            msg.contains("revalidation failed")
+                                && msg.contains("without the current escrow recipient"),
+                            "{what}: {msg}"
+                        );
+                    }
+                }
             }
 
             /// The control: a session directory written by tapectl 1.8.1
@@ -26222,8 +27042,44 @@ mod tests {
                         for_location: Some("vault".into()),
                         keep_staging: false,
                         keep_staging_for_locations: true,
+                        allow_missing_escrow: false,
                     }])
                 );
+            }
+
+            /// W1 (ADR-0012 item 347, Q15; Q14's printed command): a write
+            /// recorded under `--allow-missing-escrow` is named with it
+            /// wherever its flags are printed: the `volume write` a hint
+            /// prints again (#544), which without it would be refused, and
+            /// what a resume says it keeps. Last, after the write's other
+            /// flags; a record without it prints what it always printed.
+            #[test]
+            fn the_recorded_waiver_is_named_in_the_flags_a_hint_prints() {
+                use crate::cli::operations::remedy_commands::assert_names_parsing_commands;
+                let waived = WriteIntent {
+                    full_confirm: true,
+                    move_to: Some("vault".into()),
+                    allow_missing_escrow: true,
+                    ..WriteIntent::default()
+                };
+                let flags = waived.flags();
+                assert_eq!(
+                    flags,
+                    [
+                        "--full-confirm",
+                        "--move-to vault",
+                        "--allow-missing-escrow"
+                    ]
+                );
+                let cmd = format!("tapectl volume write RI-AME {}", flags.join(" "));
+                assert_names_parsing_commands(&format!("run `{cmd}`"), &[], &[&cmd]);
+                let kept =
+                    PostSeal::for_resume("RI-AME", Some(waived), &ResumeAsk::default()).unwrap();
+                assert_eq!(
+                    kept.kept_flags().as_deref(),
+                    Some("--full-confirm --move-to vault --allow-missing-escrow")
+                );
+                assert_eq!(copy_flags(), ["--full-confirm", "--move-to vault"]);
             }
 
             /// `--full-confirm --move-to vault`: the flags of the copy the
@@ -29118,10 +29974,39 @@ mod tests {
                     vec![unit("a", &[1]), unit("b", &[1, 2, 3]), unit("c", &[1])]
                 }
 
+                /// W15 (review round 1, ADR-0012 item 347 Q14): the units that
+                /// wait are named before the tape moves, as what the plan will
+                /// do, and once the write is done, as what it did; the two
+                /// lines are not the same sentence printed twice.
+                #[test]
+                fn the_waiting_units_preview_is_not_the_closing_notice_again() {
+                    let units = plan_units();
+                    let plan = SpanPlan {
+                        placement: Placement {
+                            order: vec![0, 1],
+                            placed: vec![Placed::Committed, Placed::Committed],
+                            tail_room: None,
+                        },
+                        deferred: vec![units[2].clone()],
+                        stops_short: Vec::new(),
+                    };
+                    let notices = span_plan_notices("SN-0", &plan, &units[..2]);
+                    let closing = waiting_notice("SN-0", &plan.deferred).unwrap();
+                    assert_eq!(notices.len(), 1, "{notices:?}");
+                    assert_ne!(notices[0], closing, "printed twice, word for word");
+                    assert!(
+                        notices[0].starts_with(
+                            "volume \"SN-0\": \"c\" v1 will wait for the next tape: the plan \
+                             ends before it"
+                        ),
+                        "{notices:?}"
+                    );
+                }
+
                 /// The notices a tape's plan prints before the tape moves name
                 /// the unit planned past the fill ceiling, to its end, and the
-                /// units that wait for the next tape; and the write names
-                /// those again when it is done.
+                /// units that wait for the next tape; the write names those
+                /// again, in its closing words, when it is done (W15).
                 #[test]
                 fn a_plans_notices_name_the_tail_and_the_units_that_wait() {
                     let units = plan_units();
@@ -29143,13 +30028,20 @@ mod tests {
                         ),
                         "{notices:?}"
                     );
-                    assert_eq!(notices[1], waiting_notice("SN-0", &plan.deferred).unwrap());
+                    assert_eq!(notices[1], waiting_preview("SN-0", &plan.deferred).unwrap());
                     assert!(
                         notices[1].starts_with(
-                            "volume \"SN-0\": \"c\" v1 planned and not written: the plan ends \
-                             before it"
+                            "volume \"SN-0\": \"c\" v1 will wait for the next tape: the plan \
+                             ends before it"
                         ),
                         "{notices:?}"
+                    );
+                    assert!(
+                        waiting_notice("SN-0", &plan.deferred).unwrap().starts_with(
+                            "volume \"SN-0\": \"c\" v1 planned and not written: the plan \
+                                 ends before it"
+                        ),
+                        "the closing notice keeps its words"
                     );
 
                     // A drive with no post_warning_bytes plans the tail only up
@@ -29290,6 +30182,42 @@ mod tests {
             facts.contains("Writing them to another volume does not change that"),
             "{facts}"
         );
+    }
+
+    /// W5 (review round 1, ADR-0012 item 347 Q14): an unsealed session's
+    /// abort names `volume write` of the same label as the way to write the
+    /// volume again (#401: the next write replaces the abandoned attempt),
+    /// and says that write lifts the aborted row's pin on the staged slices.
+    /// Erasing the cartridge is named only as the way to give it up. Neither
+    /// sealed shape names a write: a sealed volume is never written again.
+    #[test]
+    fn abort_texts_for_an_unsealed_session_name_volume_write_of_the_label() {
+        let facts =
+            abort_consent_facts("L6-0001", &["interrupted"], 3, &AbortSeal::Unsealed).join("\n");
+        let done = abort_done_message("L6-0001", &AbortSeal::Unsealed);
+        for text in [&facts, &done] {
+            assert!(text.contains("`tapectl volume write L6-0001`"), "{text}");
+        }
+        assert!(
+            facts.contains("to give the cartridge up"),
+            "erase and mark-erased are the way to give the cartridge up: {facts}"
+        );
+        assert!(
+            facts.contains("Writing this volume again"),
+            "a write of the same volume clears the pin: {facts}"
+        );
+        for seal in [
+            AbortSeal::SealedReconfirmable,
+            AbortSeal::SealedNotReconfirmable {
+                status: "retired".into(),
+            },
+        ] {
+            let facts = abort_consent_facts("L6-0001", &["interrupted"], 3, &seal).join("\n");
+            let done = abort_done_message("L6-0001", &seal);
+            for text in [&facts, &done] {
+                assert!(!text.contains("volume write"), "{seal:?}: {text}");
+            }
+        }
     }
 
     #[test]
@@ -31051,7 +31979,12 @@ mod tests {
                 tenants,
                 operator_public_keys,
                 escrow_public_key,
-            } = assemble_keys_for_units(&f.conn, &units, &ids).unwrap();
+            } = {
+                // The fixture's set lacks escrow; as the rehearsal, waived.
+                let mut session = assemble_keys_for_units(&f.conn, &units, &ids).unwrap();
+                session.waive_escrow_gaps(true);
+                session
+            };
             let dir = tempfile::TempDir::new().unwrap();
             let (built, _) = build_write_layout(
                 &f.conn,
@@ -31085,11 +32018,7 @@ mod tests {
             .unwrap();
             match built.validate(&keys, SliceCheck::Size) {
                 Ok(()) => Vec::new(),
-                Err(errs) => blocking_validation_errors(errs, true)
-                    .0
-                    .iter()
-                    .map(|e| e.to_string())
-                    .collect(),
+                Err(errs) => errs.iter().map(|e| e.to_string()).collect(),
             }
         }
 

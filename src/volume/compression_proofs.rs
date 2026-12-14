@@ -562,6 +562,10 @@ struct MemSteps<'a> {
 }
 
 impl RewriteSteps for MemSteps<'_> {
+    fn device(&self) -> &str {
+        DEVICE
+    }
+
     fn host_preflight(&self, _what: &str) -> Result<()> {
         Ok(())
     }

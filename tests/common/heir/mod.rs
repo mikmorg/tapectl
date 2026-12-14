@@ -155,7 +155,7 @@ pub struct Shape {
     /// Build the tape with no cross-volume index at all.
     pub no_index: bool,
     /// Write the units across cartridges as a real write plans them
-    /// (`staged_build_units_spanning`).
+    /// (`staged_build_units` under the run's config).
     pub span: Option<Span>,
     /// Add to each BIG unit files whose names are not UTF-8, a folder so
     /// named, a hard link and a symbolic link whose target is such a name
@@ -778,13 +778,14 @@ impl Tape {
             keys,
             tmp: tmp.clone(),
         };
-        let all = write::staged_build_units(&h.conn).expect("the staged selection");
+        let all =
+            write::staged_build_units(&h.conn, &Config::default()).expect("the staged selection");
         let mut tapes = Vec::new();
         match shape.restage {
             Restage::None => {
                 if let Some(sp) = &shape.span {
                     for (n, warn) in sp.warns.iter().enumerate() {
-                        let bu = write::staged_build_units_spanning(&h.conn, &h.config)
+                        let bu = write::staged_build_units(&h.conn, &h.config)
                             .expect("the spanning selection");
                         tapes.push(write_tape(&h, &ctx, shape, &units, bu, n, *warn));
                     }
@@ -850,7 +851,8 @@ impl Tape {
                     )
                     .unwrap();
                 truth[0].slices = slices as usize;
-                let mut again = write::staged_build_units(&h.conn).expect("the staged selection");
+                let mut again = write::staged_build_units(&h.conn, &Config::default())
+                    .expect("the staged selection");
                 again.retain(|u| u.stage_set_id == set);
                 assert_eq!(again.len(), 1, "the second staging alone");
                 let warn1 = shape.warning_in_slice.filter(|_| shape.warn_tape == 1);

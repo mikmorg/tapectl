@@ -185,8 +185,9 @@ impl RunDrive for DeviceRunDrive<'_> {
     }
 }
 
-/// [`execute_batch_with`] on the real drive at `device` ([`DeviceRunDrive`]),
-/// moving nothing: a run without `--move-to`.
+/// [`execute_batch_rounds`] on the real drive at `device`
+/// ([`DeviceRunDrive`]), with no rounds and moving nothing: the batch the
+/// selector chose, in a run without `--move-to`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_batch(
     conn: &Connection,
@@ -194,7 +195,7 @@ pub fn execute_batch(
     config: &Config,
     lib: &CollectionConfig,
     batch: &Batch,
-    copy_labels: &[String],
+    label: &str,
     device: &str,
     block_size: usize,
     prewrite_hash: bool,
@@ -210,17 +211,8 @@ pub fn execute_batch(
         prewrite_hash,
         assume_yes,
     };
-    execute_batch_with(
-        conn,
-        paths,
-        config,
-        lib,
-        batch,
-        copy_labels,
-        &drive,
-        confirm,
-        None,
-        assume_yes,
+    execute_batch_rounds(
+        conn, paths, config, lib, batch, label, &drive, confirm, None, assume_yes, None,
     )
 }
 
@@ -241,69 +233,38 @@ pub struct Rounds<'a> {
     pub following: &'a [PendingUnit],
 }
 
-/// [`execute_batch_rounds`] with no rounds: the batch the selector chose
-/// and nothing more.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_batch_with(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    lib: &CollectionConfig,
-    batch: &Batch,
-    copy_labels: &[String],
-    drive: &dyn RunDrive,
-    confirm: RunConfirm,
-    move_to: Option<&str>,
-    assume_yes: bool,
-) -> Result<BatchExecutionReport> {
-    execute_batch_rounds(
-        conn,
-        paths,
-        config,
-        lib,
-        batch,
-        copy_labels,
-        drive,
-        confirm,
-        move_to,
-        assume_yes,
-        None,
-    )
-}
-
-/// Execute one batch: stage every unit once, write one session per
-/// destination label, move the tape when `--move-to` asks, then release
+/// Execute one batch: stage every unit once, write one session to the
+/// destination `label`, move the tape when `--move-to` asks, then release
 /// staging.
 ///
-/// `copy_labels` names N **pre-existing** volumes (already `volume init`'d
-/// onto their own cartridges) — one per planned copy. This deliberately
-/// does not `volume_init` one itself: that writes tape, and choosing and
+/// `label` names a **pre-existing** volume (already `volume init`'d onto
+/// its own cartridge): `collection run` writes one copy per run and refuses
+/// more than one `--label` (`docs/adr/0012-...md`'s 2026-09-17 amendment).
+/// This deliberately does not `volume_init` one itself: that writes tape, and choosing and
 /// labelling destination cartridges is an operator act. `collection run
 /// --init` is that act asked for (ADR-0012 item 210), and its caller runs
 /// the init ([`RunDrive::init`]) before planning the batch, since the batch
 /// is packed against the capacity the init records.
 ///
 /// `drive` makes the writes ([`RunDrive::write`]; [`DeviceRunDrive`] in
-/// production). `move_to` is `--move-to`: each write records it in its
+/// production). `move_to` is `--move-to`: the write records it in its
 /// session's intent, so a `volume resume` of an interrupted copy keeps it
-/// (ADR-0012 item 215), and once the copies are sealed and confirmed the
-/// last is moved there by `volume write --move-to`'s own step
+/// (ADR-0012 item 215), and once the copy is sealed and confirmed it is
+/// moved there by `volume write --move-to`'s own step
 /// ([`crate::staging::post_seal::follow_with`]), before the release, as
 /// `volume write` does it: what follows judges the tape where it now sits.
 /// A move that fails is a warning in the report; the copy stands.
 ///
-/// Copies run strictly sequentially, and the first copy that returns an
-/// error aborts the whole batch immediately (via `?`) rather than
-/// continuing to the next label. This matters beyond the obvious: `volume
+/// A copy that returns an error aborts the whole batch immediately (via
+/// `?`), before the move and the release. This matters beyond the obvious: `volume
 /// write`'s `find_staged_data` scoops up *every* `'staged'` stage_set in the
 /// database, not just this batch's — so if this function pressed on to a
 /// later batch after leaving a failed copy's stage_sets un-released, that
 /// later batch's own `volume_write` call would pick up this batch's still-
 /// staged (because-not-yet-fully-sealed) data too. Stopping here, with
 /// nothing cleaned, keeps that entanglement from ever happening; the
-/// operator investigates the `writes`/`write_positions` rows for the failed
-/// copy before retrying (same posture `volume_write` already takes for an
-/// unresolved session — see its own doc comment).
+/// operator resolves the failed copy's session before retrying, as
+/// `volume_write`'s refusal of an unresolved session says.
 ///
 /// Release (the last step) calls the existing GC guard
 /// (`staging::clean::clean_staging`, non-force) — but **only for the units
@@ -311,9 +272,7 @@ pub fn execute_batch_with(
 /// copy floor** ([`crate::staging::release::release_if_covered`]; per unit
 /// since ADR-0012 item 217).
 /// This gate did not exist before issue #229 and its absence was a real defect, not a
-/// theoretical one: `copy_labels` is now always exactly one label (`collection
-/// run` refuses more, `docs/adr/0012-...md`'s 2026-09-17 amendment), so this
-/// function writes ONE copy and returns. `clean_staging`'s non-force guard
+/// theoretical one: this function writes ONE copy and returns. `clean_staging`'s non-force guard
 /// only checks that no `writes` row for a stage_set is non-`completed` (a
 /// `cut` row, #420, counting as no write at all) — it has no notion of
 /// "more copies are still coming" — so with exactly one
@@ -336,13 +295,12 @@ pub fn execute_batch_with(
 /// amending #440's all-or-nothing) — see [`crate::staging::release`].
 ///
 /// The gate-and-release decision itself lives in [`release_if_covered`]
-/// (extracted from this function, issue #284): `volume_write` above has no
-/// store injection and so cannot complete without a real tape drive, which
-/// meant nothing after it could be driven by an ungated test either — a
-/// prior regression test for this exact scope narrowing hand-copied this
+/// (extracted from this function, issue #284): `volume_write` had no store
+/// injection then, so nothing after it could be driven by an ungated test —
+/// a prior regression test for this exact scope narrowing hand-copied this
 /// tail instead of calling this function, and so silently stopped testing
-/// it. `release_if_covered` is now the one place the scope decision is
-/// made, callable directly by a test; `execute_batch_still_delegates_
+/// it. `release_if_covered` is the one place the scope decision is made,
+/// callable directly by a test; `execute_batch_still_delegates_
 /// release_to_the_scoped_helper` pins that this function still calls it.
 ///
 /// `assume_yes` is the global `--yes`: it answers `volume_write`'s
@@ -362,7 +320,7 @@ pub fn execute_batch_rounds(
     config: &Config,
     lib: &CollectionConfig,
     batch: &Batch,
-    copy_labels: &[String],
+    label: &str,
     drive: &dyn RunDrive,
     confirm: RunConfirm,
     move_to: Option<&str>,
@@ -372,13 +330,6 @@ pub fn execute_batch_rounds(
     if batch.units.is_empty() {
         return Err(TapectlError::Other(
             "execute_batch: batch has no units".into(),
-        ));
-    }
-    if copy_labels.is_empty() {
-        return Err(TapectlError::Other(
-            "execute_batch: at least one destination volume label is required \
-             (one per planned copy)"
-                .into(),
         ));
     }
 
@@ -435,24 +386,21 @@ pub fn execute_batch_rounds(
         all
     };
 
-    // Session per copy — sequential, abort-on-first-failure (see doc
-    // comment above). Never forced: each `label` is "already `volume
-    // init`'d on its own cartridge" (`CollectionCommands::Run`'s own doc
-    // comment), so a contact-check refusal here means the wrong physical
-    // cartridge got loaded for this batch, which must hard-refuse, not
-    // silently override (issue #27). Each records `--move-to` in its
-    // session's intent (ADR-0012 item 215).
-    let moved_to = move_to.map(|to| to.trim().to_string());
-    for (copy, label) in copy_labels.iter().enumerate() {
-        drive.write(
-            label,
-            confirm.full_for_copy(copy),
-            crate::volume::write::WriteScope {
-                moved_to: moved_to.clone(),
-                ..crate::volume::write::StagedScope::Every.into()
-            },
-        )?;
-    }
+    // The run's one copy, abort-on-failure (see doc comment above). Never
+    // forced: `label` is "already `volume init`'d on its own cartridge"
+    // (`CollectionCommands::Run`'s own doc comment), so a contact-check
+    // refusal here means the wrong physical cartridge got loaded for this
+    // batch, which must hard-refuse, not silently override (issue #27). It
+    // records `--move-to` in its session's intent (ADR-0012 item 215). The
+    // confirm is the run's first copy's ([`RunConfirm::full_for_copy`]).
+    drive.write(
+        label,
+        confirm.full_for_copy(0),
+        crate::volume::write::WriteScope {
+            moved_to: move_to.map(|to| to.trim().to_string()),
+            ..crate::volume::write::StagedScope::Every.into()
+        },
+    )?;
 
     // `--move-to`, once every copy is sealed and confirmed, before the
     // release, as `volume write --move-to` does it (ADR-0012 item 210):
@@ -461,17 +409,15 @@ pub fn execute_batch_rounds(
     // Release staging only when this batch's copy just sealed is enough —
     // see `release_if_covered`'s own doc comment for the gate and the #248
     // scoping it applies.
-    let (moved, (released, release_warning)) = crate::staging::post_seal::follow_with(
-        conn,
-        copy_labels.last().map(String::as_str).unwrap_or("?"),
-        move_to,
-        || release_after_copies(conn, config, &released_batch, copy_labels),
-    );
+    let (moved, (released, release_warning)) =
+        crate::staging::post_seal::follow_with(conn, label, move_to, || {
+            release_after_copies(conn, config, &released_batch, label)
+        });
 
     Ok(BatchExecutionReport {
         units_staged: staged.units_staged,
         rounds_staged,
-        copies_written: copy_labels.len(),
+        copies_written: 1,
         cleaned: released.cleaned,
         released_units: released.released_units,
         under_copied: released.under_copied,
@@ -666,14 +612,13 @@ fn release_after_copies(
     conn: &Connection,
     config: &Config,
     batch: &Batch,
-    copy_labels: &[String],
+    label: &str,
 ) -> (ReleaseOutcome, Option<String>) {
     match release_if_covered(conn, config, batch) {
         Ok(released) => (released, None),
         Err(e) => {
-            let volume = copy_labels.last().map(String::as_str).unwrap_or("?");
             let warning = crate::error::unfinished_after_seal(
-                volume,
+                label,
                 "releasing the batch's staging",
                 &e,
                 Some("tapectl stage clean"),
@@ -691,12 +636,10 @@ fn release_after_copies(
 
 /// The release decision for one batch, extracted out of [`execute_batch`]
 /// (issue #284) so it can be driven by a test without `execute_batch`'s
-/// device-bound write loop ahead of it — `volume::write::volume_write` has
-/// no store injection (see its own doc comment) and so cannot complete
-/// without a real tape drive, which this workspace's guardrails forbid.
-/// Before this extraction, a regression test for the #248 scoping hand-copied
-/// this tail instead of calling it, so a revert of the scope back to
-/// `CleanScope::Whole` would have gone undetected.
+/// write loop ahead of it (`volume::write::volume_write` had no store
+/// injection then). Before this extraction, a regression test for the #248
+/// scoping hand-copied this tail instead of calling it, so a revert of the
+/// scope back to `CleanScope::Whole` would have gone undetected.
 ///
 /// The rule itself — release each unit that now meets its copy floor,
 /// scoped to exactly those units (issues #229, #248; ADR-0012 item 217) —
@@ -723,8 +666,8 @@ fn release_if_covered(conn: &Connection, config: &Config, batch: &Batch) -> Resu
 /// This is a lookup, not a decision: it says which stage_sets
 /// `clean_staging` is allowed to consider, never whether any of them may
 /// actually be released — that call is
-/// [`crate::staging::release::under_copied_units`], made on the same ids
-/// by [`release_if_covered`] immediately before the release.
+/// [`crate::staging::release::release_if_covered`]'s, made on the same ids
+/// by [`release_if_covered`].
 fn batch_unit_ids(conn: &Connection, batch: &Batch) -> Result<Vec<i64>> {
     let mut ids = Vec::with_capacity(batch.units.len());
     for u in &batch.units {
@@ -745,9 +688,9 @@ mod tests {
     use super::*;
     use crate::collection::selector::PendingUnit;
 
-    /// The batch's units judged against their own `min_copies` — the shared
-    /// derivation ([`crate::staging::release::under_copied_units`]) over the
-    /// batch's unit ids, which is what `release_if_covered` asks.
+    /// The batch's units judged against their own copy floor — the shared
+    /// derivation ([`crate::staging::release::under_copied_units`], the
+    /// judgement `release_if_covered` makes) over the batch's unit ids.
     fn under_copied_units(
         conn: &Connection,
         config: &Config,
@@ -773,7 +716,7 @@ mod tests {
             padded_bytes: 1,
         };
         let (released, warning) =
-            release_after_copies(&conn, &Config::default(), &batch, &["L6-0007".to_string()]);
+            release_after_copies(&conn, &Config::default(), &batch, "L6-0007");
         assert!(released.cleaned.is_none() && released.under_copied.is_empty());
         assert!(released.slices.slices_released.is_empty() && released.slices.stranded.is_empty());
         let warning = warning.expect("the failure is reported as a warning");
@@ -802,8 +745,9 @@ mod tests {
         assert_eq!(full(RunConfirm::FullFirst), [true, false, false]);
     }
 
-    /// The write loop asks [`RunConfirm::full_for_copy`] for each copy by
-    /// its index, rather than handing one flag to every copy.
+    /// The write asks [`RunConfirm::full_for_copy`] for its copy by index
+    /// (the run's one copy is its first), rather than handing one flag to
+    /// every copy.
     #[test]
     fn execute_batch_asks_the_confirm_choice_per_copy() {
         const SRC: &str = include_str!("batch.rs");
@@ -815,7 +759,7 @@ mod tests {
             !body[f.len()..].contains("\nfn ") && !body[f.len()..].contains("\npub fn "),
             "body extraction overran into another function"
         );
-        assert!(body.contains("confirm.full_for_copy(copy)"), "{body}");
+        assert!(body.contains("confirm.full_for_copy(0)"), "{body}");
     }
     use crate::config::Config;
     use crate::db;
@@ -1346,7 +1290,7 @@ mod tests {
         range_on(&conn, &s, "V-T1", 1..=2);
         let batch = one_unit_batch("testlib/alpha");
 
-        let (released, warning) = release_after_copies(&conn, &config, &batch, &["V-T1".into()]);
+        let (released, warning) = release_after_copies(&conn, &config, &batch, "V-T1");
         assert_eq!(warning, None);
         assert!(released.under_copied.is_empty());
         assert_eq!(
@@ -1551,7 +1495,7 @@ mod tests {
             &config,
             &no_hook_lib(),
             &batch,
-            &["VOL-B".to_string()],
+            "VOL-B",
             &device,
             512 * 1024,
             false,
@@ -1591,7 +1535,7 @@ mod tests {
             &config,
             &no_hook_lib(),
             &one_unit_batch("unit1"),
-            &["VOL-B".to_string()],
+            "VOL-B",
             &device,
             512 * 1024,
             false,
@@ -1615,7 +1559,6 @@ mod tests {
         let (conn, paths, config, _tmp, device) = stageable_batch_fixture();
         let _free = crate::staging::FreeSpaceOverride::set(1024);
         let batch = one_unit_batch("unit1");
-        let labels = ["VOL-B".to_string()];
 
         let err = execute_batch(
             &conn,
@@ -1623,7 +1566,7 @@ mod tests {
             &config,
             &no_hook_lib(),
             &batch,
-            &labels,
+            "VOL-B",
             &device,
             512 * 1024,
             false,
@@ -1652,7 +1595,7 @@ mod tests {
             &config,
             &no_hook_lib(),
             &batch,
-            &labels,
+            "VOL-B",
             &device,
             512 * 1024,
             false,

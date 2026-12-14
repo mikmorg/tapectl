@@ -228,15 +228,7 @@ pub fn release_if_covered_holding(
         if !whole {
             continue;
         }
-        let copies: i64 = conn.query_row(
-            &format!(
-                "SELECT {}",
-                copy_count_expr(&CoverageQuery::current_unit("?1"))
-            ),
-            params![unit_id],
-            |row| row.get(0),
-        )?;
-        let floor = copy_floor(config, resolved.copy_floor_base(), &unit.status);
+        let (copies, floor) = copies_and_floor(conn, config, &unit, &resolved)?;
         if copies < floor || !short_at.is_empty() {
             kept_ids.push(unit_id);
             under_copied.push(CopyProgress {
@@ -374,7 +366,7 @@ fn unit_and_policy(
 
 /// `unit_ids` less the units whose `'staged'` data is only stage sets that
 /// hold a range, in `unit_ids` order: the units [`release_if_covered`]'s
-/// all-or-nothing gate judges. A unit with no staged set at all stays, as in
+/// per-unit gate judges whole (ADR-0012 item 217). A unit with no staged set at all stays, as in
 /// 1.6.0; so does one with any staged set that holds no range.
 fn units_judged_whole(conn: &Connection, unit_ids: &[i64]) -> Result<Vec<i64>> {
     let spanning: std::collections::HashSet<i64> =
@@ -404,30 +396,45 @@ fn units_judged_whole(conn: &Connection, unit_ids: &[i64]) -> Result<Vec<i64>> {
 /// The copy floor the slices of `unit_id`'s stage sets are released
 /// against: its resolved policy's `copy_floor_base` (the larger of
 /// `min_copies` and the `copies_at` sum, #493 ADR-0012 item 149) through the
-/// one tape-only rule ([`copy_floor`]), the floor [`under_copied_units`]
-/// judges the unit by.
+/// one tape-only rule ([`copy_floor`]), the floor [`release_if_covered`]
+/// judges a whole unit by ([`copies_and_floor`]).
 fn unit_copy_floor(conn: &Connection, config: &Config, unit_id: i64) -> Result<i64> {
-    let name: String = conn
-        .query_row(
-            "SELECT name FROM units WHERE id = ?1",
-            params![unit_id],
-            |row| row.get(0),
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => TapectlError::Other(format!(
-                "releasing staging: unit id {unit_id} is missing from the catalog — \
-                 the catalog is inconsistent"
-            )),
-            other => other.into(),
-        })?;
-    let unit = crate::db::queries::get_unit_by_name(conn, &name)?.ok_or_else(|| {
-        TapectlError::Other(format!(
-            "releasing staging: unit \"{name}\" is missing from the catalog — \
-             the catalog is inconsistent"
-        ))
-    })?;
-    let resolved = crate::policy::resolve(conn, config, &unit)?;
+    let (unit, resolved) = unit_and_policy(conn, config, unit_id)?;
     Ok(copy_floor(config, resolved.copy_floor_base(), &unit.status))
+}
+
+/// `unit`'s eligible copies and its copy floor: the one count-and-floor rule
+/// [`release_if_covered`] judges a whole unit by.
+///
+/// Routed through `policy::coverage::copy_count_expr` — the declared sole
+/// owner of "how many copies does this unit have" (issue #96's
+/// derivation-discipline rule) — with the call shape `collection::status`
+/// uses for its own `under_copied` count, so the surfaces cannot disagree
+/// about what "under-copied" means. `CoverageQuery::current_unit` takes the
+/// MINIMUM across the unit's current snapshots, so a unit is as covered as
+/// its least-covered live version (ADR-0012), against eligible (`sealed`)
+/// volumes; a write promotes its snapshot to `'current'` and its volume to
+/// `'sealed'` at seal/confirm time (`volume::session`), so the copy a write
+/// just finished is counted here, not missed. The floor is
+/// [`copy_floor`]: the one tape-only rule (ADR-0012 2026-10-12 item 43).
+fn copies_and_floor(
+    conn: &Connection,
+    config: &Config,
+    unit: &crate::db::models::Unit,
+    resolved: &crate::policy::ResolvedPolicy,
+) -> Result<(i64, i64)> {
+    let copies: i64 = conn.query_row(
+        &format!(
+            "SELECT {}",
+            copy_count_expr(&CoverageQuery::current_unit("?1"))
+        ),
+        params![unit.id],
+        |row| row.get(0),
+    )?;
+    Ok((
+        copies,
+        copy_floor(config, resolved.copy_floor_base(), &unit.status),
+    ))
 }
 
 /// The per-slice release (1.7.0, issue #478; ADR-0012 items 85 and 129) of
@@ -487,58 +494,25 @@ pub(crate) fn release_blocker_judged(
 }
 
 /// Which of `unit_ids` still have fewer eligible copies than their own
-/// resolved `min_copies`, in `unit_ids` order.
-///
-/// Routed through `policy::coverage::copy_count_expr` — the declared sole
-/// owner of "how many copies does this unit have" (issue #96's
-/// derivation-discipline rule) — with the call shape `collection::status`
-/// uses for its own `under_copied` count, so the surfaces cannot disagree
-/// about what "under-copied" means. `CoverageQuery::current_unit` takes the
-/// MINIMUM across the unit's current snapshots, so a unit is as covered as
-/// its least-covered live version (ADR-0012), against eligible (`sealed`)
-/// volumes; a write promotes its snapshot to `'current'` and its volume to
-/// `'sealed'` at seal/confirm time (`volume::session`), so the copy a write
-/// just finished is counted here, not missed. The floor is
-/// [`copy_floor`]: the one tape-only rule (ADR-0012 2026-10-12 item 43).
-pub fn under_copied_units(
+/// copy floor, in `unit_ids` order: [`release_if_covered`]'s judgement of a
+/// whole unit ([`unit_and_policy`], [`copies_and_floor`]) without the
+/// release, for the tests that ask it directly.
+#[cfg(test)]
+pub(crate) fn under_copied_units(
     conn: &Connection,
     config: &Config,
     unit_ids: &[i64],
 ) -> Result<Vec<CopyProgress>> {
     let mut under = Vec::new();
     for &unit_id in unit_ids {
-        let name: String = conn
-            .query_row(
-                "SELECT name FROM units WHERE id = ?1",
-                params![unit_id],
-                |row| row.get(0),
-            )
-            .map_err(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => TapectlError::Other(format!(
-                    "releasing staging: unit id {unit_id} is missing from the catalog — \
-                     the catalog is inconsistent"
-                )),
-                other => other.into(),
-            })?;
-        let unit = crate::db::queries::get_unit_by_name(conn, &name)?.ok_or_else(|| {
-            TapectlError::Other(format!(
-                "releasing staging: unit \"{name}\" is missing from the catalog — \
-                 the catalog is inconsistent"
-            ))
-        })?;
-        let resolved = crate::policy::resolve(conn, config, &unit)?;
-        let sql = format!(
-            "SELECT {}",
-            copy_count_expr(&CoverageQuery::current_unit("?1"))
-        );
-        let copies: i64 = conn.query_row(&sql, params![unit.id], |row| row.get(0))?;
-        let min_copies = copy_floor(config, resolved.copy_floor_base(), &unit.status);
+        let (unit, resolved) = unit_and_policy(conn, config, unit_id)?;
+        let (copies, min_copies) = copies_and_floor(conn, config, &unit, &resolved)?;
         if copies < min_copies {
             under.push(CopyProgress {
-                unit_name: name,
+                floor_note: tape_only_note(config, &unit.status),
+                unit_name: unit.name,
                 copies,
                 min_copies,
-                floor_note: tape_only_note(config, &unit.status),
                 short_at: Vec::new(),
             });
         }

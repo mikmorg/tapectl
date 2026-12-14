@@ -736,6 +736,7 @@ fn the_write_intent_survives_a_restart_beside_the_frozen_layout() {
         for_location: None,
         keep_staging: false,
         keep_staging_for_locations: true,
+        allow_missing_escrow: false,
     };
     intent.record(&f.built.session_dir).unwrap();
     let _store = interrupt_after(&f, 9);

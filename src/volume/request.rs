@@ -27,15 +27,21 @@ use super::write::{ContactStore, ResumeAsk, StagedScope, WriteScope};
 /// | field                  | init | write | resume |
 /// |------------------------|------|-------|--------|
 /// | `force` (`--force`)    | yes  | yes   | -      |
-/// | `allow_missing_escrow` | -    | yes   | -      |
+/// | `allow_missing_escrow` | -    | yes   | yes    |
 /// | `prewrite_hash`        | -    | yes   | yes    |
 /// | `full_confirm`         | -    | yes   | yes    |
-/// | `assume_yes` (`--yes`) | -    | yes   | -      |
+/// | `assume_yes` (`--yes`) | -    | yes   | yes    |
 ///
 /// `prewrite_hash` is `--prewrite-hash` (resume: `SliceCheck::from_prewrite_hash`).
+/// `allow_missing_escrow` is `--allow-missing-escrow`: the one waiver every
+/// validation of the write applies (W1, ADR-0012 item 347 Q15). A write
+/// records it with its session, and a resume applies the recorded waiver
+/// whatever its own flag says; `volume resume` has no such flag and passes
+/// `false`, `volume rewrite` passes its own.
 /// `full_confirm` is `--full-confirm` (resume: its one home; the
 /// [`ResumeAsk`] derives from it). `assume_yes` answers
-/// `host_check::preflight`'s question and nothing else. `compact_write`
+/// `host_check::preflight`'s question and nothing else (resume asks it too
+/// since ADR-0012 item 346). `compact_write`
 /// reads all but `force`, which it clears.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WriteFlags {
@@ -121,7 +127,8 @@ impl<'r> WriteRequest<'r> {
 #[derive(Debug, Clone)]
 pub struct ResumeRequest<'r> {
     pub label: &'r str,
-    /// Resume reads `prewrite_hash` and `full_confirm` only.
+    /// Resume reads `allow_missing_escrow`, `prewrite_hash`, `full_confirm`
+    /// and `assume_yes` only.
     pub flags: WriteFlags,
     /// `--move-to`, as typed.
     pub move_to: Option<String>,

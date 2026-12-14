@@ -1435,7 +1435,9 @@ host check: quiet — nothing listed above is running or over its limit
 
 `volume write` runs the same check after its own fact checks and before it
 touches the drive (so do `volume compact-write`, `collection run` and
-`quick-archive`, which write through it): when anything trips it prints each
+`quick-archive`, which write through it, and `volume resume`; `volume rewrite`
+asks it once, before its read or, with `--resume`, before it goes on): when
+anything trips it prints each
 finding — what, what was measured, the limit — and asks. `--yes` answers the
 question (the findings are still printed); a session with no terminal and no
 `--yes` declines, as every ADR-0008 Tier-2 question does, rather than hang. It

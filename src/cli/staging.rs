@@ -115,8 +115,8 @@ fn staged_release_candidate_units(
 ///
 /// The copy count itself is `policy::coverage::copy_count_expr` against
 /// `policy::resolve(...).min_copies` -- the SAME derivation
-/// `collection::batch::under_copied_units` uses for the exact same
-/// question after `execute_batch`'s own write loop (issue #96's
+/// `staging::release::release_if_covered` uses for the exact same
+/// question after a write (issue #96's
 /// single-derivation rule: `policy::coverage` is the sole owner of "how
 /// many copies does this unit have"). This is not a second definition —
 /// it is the same expression, applied to units enumerated from the DB
@@ -557,7 +557,7 @@ mod tests {
         let unit_id = conn.last_insert_rowid();
         // 'current', not 'staged': `policy::coverage::CoverageQuery::current_unit`
         // (what `under_copied_release_candidates` uses, same as
-        // `collection::batch::under_copied_units`) only counts a unit's
+        // `staging::release::release_if_covered`) only counts a unit's
         // CURRENT snapshot(s) — matching what `volume::session` actually
         // promotes a just-sealed snapshot to.
         conn.execute(

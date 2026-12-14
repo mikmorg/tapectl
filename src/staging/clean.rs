@@ -955,6 +955,9 @@ pub(crate) fn release_covered_slices(
 }
 
 fn remove_and_account(path: &Path, report: &mut CleanReport) {
+    // The mark a write's hash mismatch left beside the slice (W3, ADR-0012
+    // item 347 Q18) goes with it, uncounted: it is not staged data.
+    let _ = fs::remove_file(crate::staging::hash_mismatch_marker(path));
     if !path.exists() {
         return;
     }
@@ -3774,5 +3777,23 @@ mod tests {
             other_path.exists(),
             "a sibling stage_set's files must survive"
         );
+    }
+
+    /// W3 (ADR-0012 item 347 Q18): the mark a write's hash mismatch left
+    /// beside a staged slice goes when the slice does, and is not counted as
+    /// a staged file.
+    #[test]
+    fn removing_a_staged_slice_removes_its_hash_mismatch_mark() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let slice = tmp.path().join("abc_v1_s1.1.tar.age");
+        fs::write(&slice, b"ciphertext").unwrap();
+        let marker =
+            crate::staging::mark_hash_mismatch(&slice, "volume \"L\" wrote it as tape file 7")
+                .unwrap();
+        assert!(marker.exists(), "positive control: the mark is there");
+        let mut report = CleanReport::default();
+        remove_and_account(&slice, &mut report);
+        assert!(!slice.exists() && !marker.exists());
+        assert_eq!((report.files_removed, report.bytes_freed), (1, 10));
     }
 }
