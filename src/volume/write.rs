@@ -30165,6 +30165,58 @@ mod tests {
                     );
                 }
 
+                /// ADR-0012 item 347 Q14 (item 349 Q38's worker found it): a
+                /// staged slice of a set that holds only a range, whole by size
+                /// but marked by a write's hash mismatch and still not matching
+                /// (`staging::marked_mismatch`), is missing as surely as a
+                /// slice gone from staging. With no volume holding the version
+                /// whole, the remedy names `volume read-slices --from` the range
+                /// that holds it, not the stage-again a set with no holder gets.
+                #[test]
+                fn the_402_remedy_for_a_marked_slice_of_a_span_names_the_range_holding_it() {
+                    let mut f = fixture(B3, &["SM-1", "SM-2"]);
+                    f.config.defaults.min_copies = 2;
+                    let mut store = ArmedAt::new(9, warning);
+                    write(&f, "SM-1", &mut store, false)
+                        .0
+                        .expect("tape 1 seals short");
+                    assert_eq!(
+                        recorded_ranges(&f.conn, "SM-1").unwrap(),
+                        [range("b", 1, 2)]
+                    );
+                    let (path, released) = slice_row(&f, "b", 1);
+                    assert_eq!(released, None, "slice 1 was never released");
+                    let path = PathBuf::from(path.expect("slice 1 is staged"));
+                    let remedy = || {
+                        staging::incomplete_set_remedy(
+                            &f.conn,
+                            unit_id(&f, "b"),
+                            "b",
+                            1,
+                            "active",
+                            None,
+                        )
+                        .unwrap()
+                    };
+                    assert_eq!(
+                        remedy(),
+                        "tapectl stage clean --unit b --version 1 --force && tapectl stage \
+                         create b --version 1",
+                        "positive control: every slice whole, so no read is named"
+                    );
+
+                    // Rot one byte: the same size, another hash.
+                    let mut bytes = fs::read(&path).unwrap();
+                    bytes[0] ^= 0xff;
+                    fs::write(&path, &bytes).unwrap();
+                    staging::mark_hash_mismatch(&path, "volume \"SM-2\" wrote it as tape file 7")
+                        .unwrap();
+                    assert_eq!(
+                        remedy(),
+                        "tapectl volume read-slices b --from SM-1 --version 1"
+                    );
+                }
+
                 /// Two missing slices held by two ranges: the remedy names each
                 /// volume once, in slice order. Tape 1 holds `b`'s range 1-2 and
                 /// tape 2 its continuation 3-3, so slices 1 and 3 come back

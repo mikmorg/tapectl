@@ -607,7 +607,9 @@ pub(crate) fn incomplete_set_remedy(
 ///
 /// A slice is missing as [`staged_slice_problems`] sees it: not released
 /// (`released_at` unset; a released slice is the planner's question) and
-/// with no staged file of its recorded size. Its sources are
+/// with no staged file of its recorded size, or one a write marked when its
+/// bytes did not match their recorded hash and that still does not
+/// ([`marked_mismatch`]; ADR-0012 item 347 Q14). Its sources are
 /// [`crate::volume::slice_holders::holders_of`]'s in-service holders, a
 /// range holder included, never `failed_volume_id`. In slice order, each
 /// slice not yet covered takes the source that holds the most of the slices
@@ -635,16 +637,19 @@ fn span_slice_sources(
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<std::result::Result<_, _>>()?;
-    let staged_whole = |path: &Option<String>, expected: i64| {
-        path.as_deref()
-            .and_then(|p| fs::metadata(p).ok())
-            .is_some_and(|m| m.is_file() && m.len() as i64 == expected)
+    // Whole by size, and not marked by a write's hash mismatch that still
+    // stands ([`marked_mismatch`] hashes only a marked slice).
+    let staged_whole = |path: &Option<String>, expected: i64, sha256: &str| {
+        path.as_deref().is_some_and(|p| {
+            fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() as i64 == expected)
+                && marked_mismatch(Path::new(p), sha256).is_none()
+        })
     };
 
     // Each missing slice and the labels of the volumes that may source it.
     let mut missing: Vec<Vec<String>> = Vec::new();
     for (expected, path, sha256) in &slices {
-        if staged_whole(path, *expected) {
+        if staged_whole(path, *expected, sha256) {
             continue;
         }
         let sources: Vec<String> = slice_holders::holders_of(conn, sha256)?
