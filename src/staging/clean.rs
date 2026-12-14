@@ -1597,8 +1597,10 @@ pub struct StagingInfo {
     pub staged_at: Option<String>,
     pub write_count: i64,
     /// What is wrong with a `'staged'` set's slices on disk
-    /// ([`crate::staging::staged_slice_problems`], issue #402); empty when
-    /// it is whole, and always empty for a `'staging'` set.
+    /// ([`crate::staging::staged_slice_problems`], issue #402), then each
+    /// slice marked by a write's hash mismatch that still does not match
+    /// (ADR-0012 item 349 Q38): what `volume write` refuses. Empty when it is
+    /// whole, and always empty for a `'staging'` set.
     pub on_disk_problems: Vec<String>,
     /// The command that makes the set whole again, when it is not.
     pub remedy: Option<String>,
@@ -3065,6 +3067,54 @@ mod tests {
             "the stranded ciphertext is found by prefix"
         );
         assert_eq!(report.files_removed, 2);
+    }
+
+    /// ADR-0012 item 349 Q38 (issue #402's intent: `stage list` shows what
+    /// `volume write` refuses): a staged slice a write marked when its bytes
+    /// did not match their recorded hash, and that still does not, is shown
+    /// with the set's problems and its remedy, though it is whole by size.
+    /// Once its bytes match again it is not, and its mark is gone, as at the
+    /// write's own check.
+    #[test]
+    fn staging_status_reports_a_slice_marked_by_a_hash_mismatch() {
+        let (conn, _stage_set_id, path, _dir) = seed_stage_set();
+        conn.execute(
+            "UPDATE stage_slices SET encrypted_bytes = ?1",
+            params![fs::metadata(&path).unwrap().len() as i64],
+        )
+        .unwrap();
+        let marker =
+            crate::staging::mark_hash_mismatch(&path, "volume \"L6-0005\" wrote it as tape file 9")
+                .unwrap();
+        let info = staging_status(&conn).unwrap();
+        assert_eq!(info[0].on_disk_problems.len(), 1, "{info:?}");
+        let problem = &info[0].on_disk_problems[0];
+        assert!(problem.starts_with("slice 1: "), "{problem}");
+        assert!(
+            problem.contains("did not match its recorded hash when volume \"L6-0005\" wrote it")
+                && problem.contains("and still does not"),
+            "{problem}"
+        );
+        assert_eq!(
+            info[0].remedy.as_deref(),
+            Some(
+                "tapectl stage clean --unit u --version 1 --force && \
+                 tapectl stage create u --version 1"
+            )
+        );
+
+        // Its bytes match their recorded hash again: nothing to show.
+        conn.execute(
+            "UPDATE stage_slices SET sha256_encrypted = ?1",
+            params![crate::volume::layout_model::hash_file(&path).unwrap()],
+        )
+        .unwrap();
+        let info = staging_status(&conn).unwrap();
+        assert!(
+            info[0].on_disk_problems.is_empty() && info[0].remedy.is_none(),
+            "{info:?}"
+        );
+        assert!(!marker.exists(), "the mark goes once the slice matches");
     }
 
     /// Issue #402: `stage list` looks at the files, not only the
