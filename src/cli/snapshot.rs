@@ -1701,7 +1701,7 @@ pub(crate) mod command_tests {
             assert_the_row_changed, before_the_commit_on_another_connection, before_the_commit_run,
             events, events_by_action, exit_code_of, take_the_hook,
         };
-        use crate::cli::operations::tests::floor_read_again::world;
+        use crate::cli::volume::retire::tests::floor_read_again::world;
 
         pub(crate) fn snapshot_status(conn: &Connection) -> String {
             conn.query_row("SELECT status FROM snapshots", [], |r| r.get(0))

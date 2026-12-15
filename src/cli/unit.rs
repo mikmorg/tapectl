@@ -4292,7 +4292,7 @@ pub(crate) mod command_tests {
             assert_the_row_changed, before_the_commit_on_another_connection, events_by_action,
             exit_code_of, take_the_hook,
         };
-        use crate::cli::operations::tests::floor_read_again::world;
+        use crate::cli::volume::retire::tests::floor_read_again::world;
 
         /// Another `unit mark-tape-only` of the same unit, between this
         /// one's prompt and its commit (the command takes no lock): Tier 3

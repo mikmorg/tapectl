@@ -4659,7 +4659,7 @@ mod tests {
     fn every_other_retire_path_still_refuses_a_single_copy_volume() {
         let s = scene(1);
         let c = &s.w.conn;
-        let msg = crate::cli::operations::volume_retire(
+        let msg = crate::cli::volume::volume_retire(
             c,
             &s.w.config,
             "SRC",
