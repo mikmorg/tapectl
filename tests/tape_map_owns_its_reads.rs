@@ -100,7 +100,11 @@ fn code_only(src: &str) -> String {
     let mut i = 0;
     while i < s.len() {
         if let Some((end, _)) = non_code_at(s, i) {
-            out.extend(s[i..end].iter().map(|&b| if b == b'\n' { b'\n' } else { b' ' }));
+            out.extend(
+                s[i..end]
+                    .iter()
+                    .map(|&b| if b == b'\n' { b'\n' } else { b' ' }),
+            );
             i = end;
             continue;
         }
@@ -148,7 +152,9 @@ fn hand_spellings(code: &str) -> Vec<(usize, &'static str)> {
                 // The statement around it: from the last `;`, `{` or `}`
                 // before it to the next one after it.
                 let start = code[..i].rfind([';', '{', '}']).map_or(0, |p| p + 1);
-                let stop = code[end..].find([';', '{', '}']).map_or(code.len(), |p| end + p);
+                let stop = code[end..]
+                    .find([';', '{', '}'])
+                    .map_or(code.len(), |p| end + p);
                 let statement: String = code[start..stop].split_whitespace().collect();
                 let compares = statement.contains("==") || statement.contains("!=");
                 let plus_one = statement
@@ -385,7 +391,10 @@ fn the_scan_sees_rule_6_where_format_spells_it() {
     };
     let format_hits = scan_by_hand(source("src/volume/format.rs"));
     assert_eq!(
-        format_hits.iter().filter(|(_, n)| *n == RULE_6_BY_HAND).count(),
+        format_hits
+            .iter()
+            .filter(|(_, n)| *n == RULE_6_BY_HAND)
+            .count(),
         1,
         "is_short_seal_at: {format_hits:?}"
     );

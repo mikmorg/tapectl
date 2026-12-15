@@ -223,7 +223,10 @@ impl DamagedFrontIndex {
 /// (`file0_seal_marker`, from the contact's one File 0 read: File 0 is not
 /// read again, ADR-0012 item 350, Q48), else the file after the catalog's
 /// `ended_after`. `None` when neither says.
-fn planned_seal_of_damaged(file0_seal_marker: Option<i32>, ended_after: Option<u32>) -> Option<u32> {
+fn planned_seal_of_damaged(
+    file0_seal_marker: Option<i32>,
+    ended_after: Option<u32>,
+) -> Option<u32> {
     file0_seal_marker
         .and_then(|p| u32::try_from(p).ok())
         .filter(|&p| p > 3 && ended_after.is_none_or(|k| k < p))
