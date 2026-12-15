@@ -509,7 +509,7 @@ pub fn run(
         }
 
         StageCommands::Clean(args) => {
-            crate::cli::staging::clean(conn, paths, config, args, json_output, dry_run)?;
+            crate::cli::staging::clean(conn, paths, config, args, globals)?;
         }
 
         StageCommands::Info { name, version } => {

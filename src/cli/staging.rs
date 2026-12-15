@@ -1,5 +1,6 @@
 use rusqlite::{params, params_from_iter, Connection};
 
+use crate::cli::Globals;
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
 use crate::staging::clean;
@@ -252,9 +253,13 @@ pub fn clean(
     paths: &TapectlPaths,
     config: &Config,
     args: &CleanArgs,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     let CleanArgs {
         force,
         unit,
@@ -644,8 +649,7 @@ mod tests {
                 unit: Vec::new(),
                 version: None,
             },
-            false,
-            false,
+            Globals::default(),
         );
 
         assert!(
@@ -733,8 +737,7 @@ mod tests {
                 unit: Vec::new(),
                 version: None,
             },
-            false,
-            false,
+            Globals::default(),
         );
         assert!(result.is_ok(), "{result:?}");
 
@@ -852,8 +855,7 @@ mod tests {
                 unit: Vec::new(),
                 version: None,
             },
-            false,
-            false,
+            Globals::default(),
         );
 
         assert!(
@@ -936,8 +938,7 @@ mod tests {
                 unit: Vec::new(),
                 version: None,
             },
-            false,
-            false,
+            Globals::default(),
         );
 
         // Assert the collateral damage FIRST, so a red run names the actual
@@ -979,8 +980,7 @@ mod tests {
                 unit: Vec::new(),
                 version: None,
             },
-            false,
-            false,
+            Globals::default(),
         );
         assert!(result.is_ok(), "{result:?}");
 
@@ -1035,8 +1035,7 @@ mod tests {
                 unit: vec!["testlib/named".to_string()],
                 version: None,
             },
-            false,
-            false,
+            Globals::default(),
         );
         assert!(result.is_ok(), "{result:?}");
         assert!(
@@ -1068,8 +1067,7 @@ mod tests {
                 unit: vec!["testlib/ghost".to_string()],
                 version: None,
             },
-            false,
-            false,
+            Globals::default(),
         );
         let err = result.expect_err("an unknown --unit name must error, not silently no-op");
         assert!(
@@ -1097,8 +1095,7 @@ mod tests {
                 unit: vec!["testlib/alpha".to_string()],
                 version: None,
             },
-            false,
-            false,
+            Globals::default(),
         );
         assert!(result.is_ok(), "{result:?}");
 
@@ -1210,8 +1207,7 @@ mod tests {
                 unit: vec!["photos".to_string()],
                 version: Some(1),
             },
-            false,
-            false,
+            Globals::default(),
         );
         assert!(result.is_ok(), "{result:?}");
 
@@ -1252,8 +1248,7 @@ mod tests {
                 unit: Vec::new(),
                 version: Some(1),
             },
-            false,
-            false,
+            Globals::default(),
         );
         let err = result.expect_err("--version with zero --unit must error");
         let msg = err.to_string();
@@ -1294,8 +1289,7 @@ mod tests {
                 unit: vec!["testlib/one".to_string(), "testlib/two".to_string()],
                 version: Some(1),
             },
-            false,
-            false,
+            Globals::default(),
         );
         let err = result.expect_err("--version with two --unit values must error");
         let msg = err.to_string();
@@ -1334,8 +1328,7 @@ mod tests {
                 unit: Vec::new(),
                 version: None,
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1392,8 +1385,7 @@ mod tests {
                 unit: vec!["testlib/alpha".to_string()],
                 version: None,
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert!(!a_files[0].exists() && a_files[1].exists());
