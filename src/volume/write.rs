@@ -26916,8 +26916,15 @@ mod tests {
                     .unwrap();
 
                 let mut fresh = MemStore::new(512 * 1024);
-                let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                let ((r, _), heard) = crate::progress::heard::during(|| {
+                    resume(&s, label, &mut fresh, &ResumeAsk::default())
+                });
                 r.unwrap_or_else(|e| panic!("the resume sends the slice read back: {e}"));
+                assert_eq!(
+                    heard.count("where the catalog records the slice now").0,
+                    1,
+                    "the operator is told the resume sends the file read back"
+                );
                 assert_eq!(write_statuses(&s.conn, s.volume_id), ["completed"]);
                 let (position, on_volume) = session_slice(&s.conn, s.volume_id);
                 assert_eq!(on_volume.as_deref(), Some(recorded.as_str()));

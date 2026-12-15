@@ -2100,13 +2100,16 @@ impl InterruptedSession {
                 ));
                 continue;
             }
-            tracing::info!(
-                volume = %label,
-                position = entry.position,
-                frozen = %frozen.display(),
-                now = %now.display(),
-                "the resume sends a slice from where the catalog records it now"
-            );
+            // Told, not only traced: the operator sees the resume send a
+            // file other than the one the session froze (item 350 Q44).
+            crate::progress::say(&format!(
+                "volume resume: tape file {} is sent from {}, where the catalog records the \
+                 slice now (read back since the session froze {}); the session's recorded \
+                 hash still checks it",
+                entry.position,
+                now.display(),
+                frozen.display(),
+            ));
             entry.source = ContentSource::Staged(now);
         }
         if wrong_size.is_empty() {
