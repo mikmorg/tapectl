@@ -9,6 +9,7 @@ pub mod consent;
 pub mod db;
 pub mod drill;
 pub mod drive;
+pub mod export;
 pub mod host;
 pub mod key;
 pub mod location;

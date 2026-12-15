@@ -396,7 +396,7 @@ pub fn run(
         }
 
         UnitCommands::Export { unit, to } => {
-            crate::cli::operations::export_unit(conn, unit, to, globals)?;
+            crate::cli::export::export_unit(conn, unit, to, globals)?;
         }
 
         UnitCommands::Info { name, dirty } if *dirty => {
