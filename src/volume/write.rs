@@ -23122,11 +23122,20 @@ mod tests {
                 "positive control: quick-archive must still reach the drive through \
                  volume_write, or this test proves nothing"
             );
+            // The catalog maintenance `cli::operations` held until A6, read
+            // as the same file it was.
+            const MAINTENANCE: &str = include_str!("../db/maintenance.rs");
             assert!(
-                !SRC.contains("ContactGuard::open") && !SRC.contains("ContactSite::new"),
-                "cli::operations must open no contact of its own — volume_write's is the \
-                 one physical contact, and a second row would double-count it"
+                MAINTENANCE.contains("pub fn db_backup("),
+                "positive control: the scan must read the moved catalog maintenance"
             );
+            for src in [SRC, MAINTENANCE] {
+                assert!(
+                    !src.contains("ContactGuard::open") && !src.contains("ContactSite::new"),
+                    "cli::operations must open no contact of its own — volume_write's is the \
+                     one physical contact, and a second row would double-count it"
+                );
+            }
         }
 
         // ── issue #297: the MAM journal rows each contact leaves ──

@@ -562,7 +562,7 @@ mod tests {
             vec!["idx_mam_journal_contact", "idx_mam_journal_serial"]
         );
 
-        let report = crate::cli::operations::db_fsck(&conn, false, false).unwrap();
+        let report = crate::db::maintenance::db_fsck(&conn, false, false).unwrap();
         assert!(report.integrity_ok, "integrity_check on a fresh catalog");
         assert!(report.issues.is_empty(), "{:?}", report.issues);
     }

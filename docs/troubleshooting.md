@@ -860,7 +860,7 @@ At the default `[logging] level = "warn"`, a log line on stderr comes first,
 then the result on stdout:
 
 ```text
-<timestamp>  WARN tapectl::cli::operations: private key material copied to backup destination — treat this location as secret destination=/mnt/usb/tapectl.keys
+<timestamp>  WARN tapectl::db::maintenance: private key material copied to backup destination — treat this location as secret destination=/mnt/usb/tapectl.keys
 database backed up to /mnt/usb/tapectl.db (464.0 KiB); private keys copied to /mnt/usb/tapectl.keys/ (276 B) — treat that directory as secret
 ```
 
