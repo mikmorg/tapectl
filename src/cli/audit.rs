@@ -2319,7 +2319,7 @@ fn check_tape_alert(ctx: &Ctx<'_>) -> Result<Findings> {
         unit: d.unit(),
         check: "tape_alert".into(),
         message: d.message(),
-        action: d.action(),
+        action: drive_alert_action(d),
     });
     let volumes = raised.volumes.iter().map(|v| AuditFinding {
         unit: format!("volume:{}", v.label),
@@ -2331,6 +2331,61 @@ fn check_tape_alert(ctx: &Ctx<'_>) -> Result<Findings> {
         violations: Vec::new(),
         warnings: drives.chain(volumes).collect(),
     })
+}
+
+/// What a recorded cleaning clears: how a drive finding whose flags ask for a
+/// cleaning (20 and 21) says it is answered, worded as `drive poll`'s
+/// cleaning line (finding U6, round 2; items 349 Q36 and 350 Q45).
+const CLEANING_CLEARS: &str =
+    "insert a cleaning cartridge, then record it with `tapectl drive cleaned`: that clears \
+     flags 20 and 21";
+
+/// What clears a drive finding's other flags (22, 23 and the drive's own):
+/// the volumes' passed full verify, as a volume finding's action names it.
+const VERIFY_CLEARS_IT: &str =
+    "it clears when a full `tapectl volume verify <label>` passes on each volume it was \
+     raised with";
+
+/// [`VERIFY_CLEARS_IT`] beside [`CLEANING_CLEARS`].
+const VERIFY_CLEARS_THE_REST: &str =
+    "the other flags clear when a full `tapectl volume verify <label>` passes on each volume \
+     they were raised with";
+
+/// A drive finding's action: what its flags ask (the class verdicts,
+/// [`crate::policy::tape_alerts::DriveAlerts::action`], ADR-0012 item 347
+/// Q23), then what clears it (finding U6): a recorded `drive cleaned` for a
+/// flag that asks for a cleaning, the volumes' passed full verify for the
+/// rest. A flag asks for a cleaning when its ask is the cleaning class's own
+/// verdict, so the rule of which flags those are is not written here again.
+/// A cleaning answers nothing on a drive no contact named (`drive:unknown`,
+/// Q36), so there every flag clears by the verify.
+fn drive_alert_action(d: &crate::policy::tape_alerts::DriveAlerts) -> String {
+    use crate::tape::alert_flags::{cleaning_action, AlertClass};
+    let (mut cleaning, mut other) = (false, false);
+    for (n, _) in d.sightings.iter().flat_map(|s| s.flags.iter()) {
+        if d.drive.is_some()
+            && cleaning_action(u16::from(*n)) == Some(AlertClass::Cleaning.verdict())
+        {
+            cleaning = true;
+        } else {
+            other = true;
+        }
+    }
+    let mut parts = vec![d.action()];
+    if cleaning {
+        parts.push(CLEANING_CLEARS.to_string());
+    }
+    if other {
+        parts.push(
+            if cleaning {
+                VERIFY_CLEARS_THE_REST
+            } else {
+                VERIFY_CLEARS_IT
+            }
+            .to_string(),
+        );
+    }
+    parts.join("; ")
 }
 
 // SHORT SEAL (#420; ADR-0012 items 112 and 288; layout-session.md, "volumes.ended_after").
@@ -6832,9 +6887,11 @@ mod tests {
             .collect();
         assert_eq!(found.len(), 1, "{warnings:?}");
         assert_eq!(found[0].unit, "drive:unknown");
+        // Finding U6: no drive is named, so no recorded cleaning can answer
+        // it, and the verify is what clears it.
         assert_eq!(
             found[0].action,
-            "clean the drive: nothing is wrong with the data"
+            format!("clean the drive: nothing is wrong with the data; {VERIFY_CLEARS_IT}")
         );
         assert!(
             found[0].message.contains("20 Cleaning required"),
@@ -6960,7 +7017,7 @@ mod tests {
         assert_eq!(
             d.action,
             format!(
-                "{}; {}",
+                "{}; {}; {CLEANING_CLEARS}; {VERIFY_CLEARS_THE_REST}",
                 crate::tape::alert_flags::AlertClass::Drive.verdict(),
                 crate::tape::alert_flags::AlertClass::Cleaning.verdict()
             )
@@ -7087,9 +7144,10 @@ mod tests {
                 q36_found(&conn),
                 [(
                     "drive:HUJ808A5L4".to_string(),
-                    crate::tape::alert_flags::AlertClass::Cleaning
-                        .verdict()
-                        .to_string()
+                    format!(
+                        "{}; {CLEANING_CLEARS}",
+                        crate::tape::alert_flags::AlertClass::Cleaning.verdict()
+                    )
                 )],
                 "positive control: unanswered, it warns"
             );
@@ -7106,6 +7164,49 @@ mod tests {
         }
     }
 
+    /// Finding U6 (round 2; items 349 Q36 and 350 Q45, ruled Q14): a drive
+    /// finding's action says what clears it, as a volume finding's does (its
+    /// `tapectl volume verify <label>`). Flags 20 and 21 clear when a
+    /// cleaning is recorded, so their action names `tapectl drive cleaned`,
+    /// as `drive poll`'s cleaning line does; a cleaning without it left the
+    /// warning in place the next week. Any other drive or cleaning flag
+    /// clears by the volumes' passed full verify. Each command named parses.
+    #[test]
+    fn u6_a_drive_findings_action_names_what_clears_it() {
+        let action_of = |flags: &[u8]| {
+            let (conn, _, _) = q36_catalog(flags);
+            let found = q36_found(&conn);
+            assert_eq!(found[0].0, "drive:HUJ808A5L4", "{found:?}");
+            found[0].1.clone()
+        };
+        let cleaning = action_of(&[20]);
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &cleaning,
+            &[],
+            &["tapectl drive cleaned"],
+        );
+        assert!(
+            cleaning.contains(
+                "insert a cleaning cartridge, then record it with `tapectl drive cleaned`"
+            ),
+            "worded as `drive poll`'s line: {cleaning}"
+        );
+        assert!(!cleaning.contains("volume verify"), "{cleaning}");
+        let drive = action_of(&[36]);
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &drive,
+            &[("<label>", "Q36-A")],
+            &["tapectl volume verify Q36-A"],
+        );
+        assert!(!drive.contains("drive cleaned"), "{drive}");
+        let both = action_of(&[20, 36]);
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &both,
+            &[("<label>", "Q36-A")],
+            &["tapectl drive cleaned", "tapectl volume verify Q36-A"],
+        );
+    }
+
     /// Q36: a cleaning BEFORE the sighting, or a cleaning of ANOTHER drive,
     /// does not answer it.
     #[test]
@@ -7117,9 +7218,10 @@ mod tests {
             q36_found(&conn),
             [(
                 "drive:HUJ808A5L4".to_string(),
-                crate::tape::alert_flags::AlertClass::Cleaning
-                    .verdict()
-                    .to_string()
+                format!(
+                    "{}; {CLEANING_CLEARS}",
+                    crate::tape::alert_flags::AlertClass::Cleaning.verdict()
+                )
             )]
         );
     }
@@ -7136,9 +7238,10 @@ mod tests {
             [
                 (
                     "drive:HUJ808A5L4".to_string(),
-                    crate::tape::alert_flags::AlertClass::Drive
-                        .verdict()
-                        .to_string()
+                    format!(
+                        "{}; {VERIFY_CLEARS_IT}",
+                        crate::tape::alert_flags::AlertClass::Drive.verdict()
+                    )
                 ),
                 (
                     "volume:Q36-A".to_string(),
@@ -7168,9 +7271,10 @@ mod tests {
         for code in [22u8, 23] {
             let want = [(
                 "drive:HUJ808A5L4".to_string(),
-                crate::tape::alert_flags::cleaning_action(u16::from(code))
-                    .unwrap()
-                    .to_string(),
+                format!(
+                    "{}; {VERIFY_CLEARS_IT}",
+                    crate::tape::alert_flags::cleaning_action(u16::from(code)).unwrap()
+                ),
             )];
             let (conn, a, _) = q36_catalog(&[code]);
             assert_eq!(q36_found(&conn), want, "positive control: flag {code}");
@@ -7195,9 +7299,10 @@ mod tests {
             q36_found(&conn),
             [(
                 "drive:HUJ808A5L4".to_string(),
-                crate::tape::alert_flags::cleaning_action(0x16)
-                    .unwrap()
-                    .to_string()
+                format!(
+                    "{}; {VERIFY_CLEARS_IT}",
+                    crate::tape::alert_flags::cleaning_action(0x16).unwrap()
+                )
             )]
         );
         let (_, warnings) = collect_findings(&conn, &Config::default(), None).unwrap();
