@@ -240,11 +240,21 @@ pub(crate) fn rel(p: &Path) -> String {
         .into_owned()
 }
 
-/// The file a `mod name;` in `parent` loads.
+/// The file a `mod name;` in `parent` loads; a `#[path]` with `..` in it
+/// is resolved by name, so a file outside `src/` does not start with it.
 pub(crate) fn child_file(parent: &Path, name: &str, path: Option<&str>) -> PathBuf {
     let dir = parent.parent().unwrap();
     if let Some(path) = path {
-        return dir.join(path);
+        let mut file = PathBuf::new();
+        for part in dir.join(path).components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    file.pop();
+                }
+                other => file.push(other),
+            }
+        }
+        return file;
     }
     let stem = parent.file_stem().unwrap().to_str().unwrap();
     let base = if ["mod", "lib", "main"].contains(&stem) {
@@ -278,10 +288,14 @@ pub(crate) fn tree() -> Tree {
     }
     let mut test_only = BTreeSet::new();
     let mut work: Vec<PathBuf> = Vec::new();
+    let src_dir = crate_root().join("src");
     for (path, src) in &files {
         for (name, p, cfg_test) in production(src).mods {
-            if cfg_test {
-                work.push(child_file(path, &name, p.as_deref()));
+            let file = child_file(path, &name, p.as_deref());
+            // A test module kept outside `src/` (lib.rs's
+            // `source_walk_tests`) is no file of this tree.
+            if cfg_test && file.starts_with(&src_dir) {
+                work.push(file);
             }
         }
     }

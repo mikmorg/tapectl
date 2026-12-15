@@ -1,9 +1,10 @@
-// The tests of `source_walk.rs`'s production cut (issue #654), included
-// by `include!` into the library's `#[cfg(test)] source_walk::tests`, so
-// they run once (lib.rs). The planted needles (`planted_read(`, …) are
-// names no real source scan looks for.
+// The tests of `source_walk.rs`'s production cut (issue #654), the
+// library's `#[cfg(test)] source_walk_tests` module, declared by `#[path]`
+// in lib.rs, so they run once and `cargo fmt` reaches them. The planted
+// needles (`planted_read(`, …) are names no real source scan looks for.
 
-use super::*;
+use crate::source_walk::*;
+use std::collections::BTreeSet;
 
 /// Issue #654's positive control: a production read AFTER a mid-file test
 /// module is kept. The cut every scan used before (the text before the first
@@ -166,7 +167,20 @@ fn the_real_tree_is_cut_at_every_test_module() {
     for p in ["volume/cost_budget.rs", "volume/span_proofs.rs"] {
         assert!(!names.contains(p), "{p} is test-only, skipped");
     }
-    // This module's own include is cut from lib.rs's production text.
+    // The walk's own include is cut from lib.rs's production text, and this
+    // module, a test module declared by `#[path]` outside `src/`, is no file
+    // of the tree: the walk skips it rather than looking for it under src/.
     let lib = &sources.iter().find(|(p, _)| p == "lib.rs").unwrap().1;
-    assert!(!lib.contains("source_walk_tests.rs"));
+    assert!(!lib.contains("include!(\"../tests/common/source_walk.rs\")"));
+    let lib_full = include_str!("../../src/lib.rs");
+    assert!(
+        production(lib_full).mods.contains(&(
+            "source_walk_tests".to_string(),
+            Some("../tests/common/source_walk_tests.rs".to_string()),
+            true
+        )),
+        "positive control: lib.rs declares this module by #[path], under #[cfg(test)]"
+    );
+    let src = crate_root().join("src");
+    assert!(tree().test_only.iter().all(|f| f.starts_with(&src)));
 }

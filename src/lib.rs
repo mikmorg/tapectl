@@ -67,14 +67,14 @@ pub mod util;
 /// mid-file included. One copy, `tests/common/source_walk.rs`, included here
 /// for the in-crate scans and by `#[path]` in the tests/ scans; included
 /// rather than declared by `#[path]`, so the walk never resolves a `mod x;`
-/// outside `src/`. Its own tests run here, once.
+/// outside `src/`. Its own tests run here, once: `source_walk_tests`,
+/// declared by `#[path]` so `cargo fmt` reaches it (the walk skips a test
+/// module whose file is outside `src/`).
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod source_walk {
     include!("../tests/common/source_walk.rs");
-
-    #[cfg(test)]
-    mod tests {
-        include!("../tests/common/source_walk_tests.rs");
-    }
 }
+#[cfg(test)]
+#[path = "../tests/common/source_walk_tests.rs"]
+mod source_walk_tests;
