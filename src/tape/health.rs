@@ -1333,97 +1333,85 @@ Read error counter page  [0x3]
         // in write.rs's own test module satisfied this for a kind no
         // production path writes: the test module is not a writer, and
         // neither is a doc comment naming the variant.
-        let full = source_of("volume/write.rs");
-        let prod = crate::source_walk::production_text(&full);
-        // `volume verify` and `volume identify`, moved out of write.rs (A5),
-        // cut the same way.
-        let verify_full = source_of("volume/verify.rs");
-        let verify_prod = crate::source_walk::production_text(&verify_full);
-        assert!(
-            verify_prod.len() < verify_full.len(),
-            "positive control: verify.rs's test module was separated from its production half"
-        );
-        // The recovery reader and compaction, moved out of write.rs (A5), the
-        // same.
-        let recovery_full = source_of("volume/recovery.rs");
-        let recovery_prod = crate::source_walk::production_text(&recovery_full);
-        assert!(
-            recovery_prod.len() < recovery_full.len(),
-            "positive control: recovery.rs's test module was separated from its production half"
-        );
-        // The two production writers: write.rs (every tape command's
-        // reading) and tape/poll.rs (`drive poll`'s, issue #309), each cut
-        // the same way: every `#[cfg(test)]` module dropped, wherever it
-        // stands (issue #654, the shared cut).
-        let poll_full = source_of("tape/poll.rs");
-        let poll_prod = crate::source_walk::production_text(&poll_full);
-        assert!(
-            poll_prod.len() < poll_full.len(),
-            "positive control: poll.rs's test module was separated from its production half"
-        );
-        // The third: volume/erase.rs, `cartridge erase`'s one sweep
-        // (ADR-0012 2026-10-12 item 51), cut the same way.
-        let erase_full = source_of("volume/erase.rs");
-        let erase_prod = crate::source_walk::production_text(&erase_full);
-        assert!(
-            erase_prod.len() < erase_full.len(),
-            "positive control: erase.rs's test module was separated from its production half"
-        );
-        // The fourth: cli/drive.rs, `drive eject`'s one sweep (issue #466),
-        // cut the same way.
-        let drive_full = source_of("cli/drive.rs");
-        let drive_prod = crate::source_walk::production_text(&drive_full);
-        assert!(
-            drive_prod.len() < drive_full.len(),
-            "positive control: drive.rs's test module was separated from its production half"
-        );
-        // The sixth (ADR-0012 item 343): tape/contact.rs's production half,
-        // whose `Operation::reading()` is the one place a command's reading
-        // kind is chosen. Its test module is `pub(crate) mod tests`, cut like
-        // any other. That match spells every kind, so since item 343
-        // half 2 below passes on it alone: what holds "every kind has a
-        // writer" is that every kind is some operation's reading (contact.rs's
+        //
+        // The writers, each file's production text from the shared walk
+        // (issue #654: every `#[cfg(test)]` module dropped, wherever it
+        // stands, and the files only `#[cfg(test)]` reaches skipped): the
+        // whole `volume/` tree (every tape command's reading — write.rs and
+        // the files split out of it, verify.rs, recovery.rs, quarantine.rs,
+        // recorded.rs, and erase.rs's `cartridge erase` sweep, ADR-0012
+        // 2026-10-12 item 51 — read without a list, so a file split out next
+        // is read too: review round 2's backlog), `tape/poll.rs` (`drive
+        // poll`'s, issue #309), `cli/drive.rs` (`drive eject`'s, issue #466),
+        // the contact runner where the sweep moved from write.rs (ADR-0012
+        // item 343), and `tape/contact.rs`, whose `Operation::reading()` is
+        // the one place a command's reading kind is chosen. That match
+        // spells every kind, so since item 343 half 2 below passes on it
+        // alone: what holds "every kind has a writer" is that every kind is
+        // some operation's reading (contact.rs's
         // `every_operation_has_its_reading_and_slot_operations_their_hook`),
         // every operation has a production writer (contact.rs's
         // `the_operation_vocabulary_is_what_code_actually_writes`), and the
         // runner sweeps every contact under its operation's reading.
-        let contact_full = source_of("tape/contact.rs");
-        let contact_prod = crate::source_walk::production_text(&contact_full);
-        assert!(
-            contact_prod.len() < contact_full.len(),
-            "positive control: contact.rs's test module was separated from its production half"
-        );
-        // The fifth (ADR-0012 item 343): the contact runner, where the sweep
-        // moved from write.rs. Its sweep has no test module; the runner's
-        // own is cut the same way.
-        let sweep = source_of("tape/contact_runner/sweep.rs");
-        let runner_full = source_of("tape/contact_runner.rs");
-        let runner_prod = crate::source_walk::production_text(&runner_full);
-        assert!(
-            runner_prod.len() < runner_full.len(),
-            "positive control: contact_runner.rs's test module was separated from its production half"
-        );
-        let corpus: String = prod
-            .lines()
-            .chain(verify_prod.lines())
-            .chain(recovery_prod.lines())
-            .chain(poll_prod.lines())
-            .chain(erase_prod.lines())
-            .chain(drive_prod.lines())
-            .chain(sweep.lines())
-            .chain(runner_prod.lines())
-            .chain(contact_prod.lines())
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .map(|l| format!("{l}\n"))
+        let sources = crate::source_walk::production_sources();
+        let is_writer = |path: &str| {
+            path.starts_with("volume/")
+                || path.starts_with("tape/contact_runner/")
+                || [
+                    "tape/poll.rs",
+                    "cli/drive.rs",
+                    "tape/contact_runner.rs",
+                    "tape/contact.rs",
+                ]
+                .contains(&path)
+        };
+        let read: Vec<&str> = sources
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .filter(|path| is_writer(path))
             .collect();
-        // Positive controls on the scan: the test half was really cut off,
-        // and the production half really holds the call sites — a corpus
-        // that read nothing would make every assertion below vacuous
-        // (issues #282/#284/#285).
+        // Positive controls on the scan: it read the writers, the files A5
+        // split out of write.rs included, and skipped a test-only file under
+        // `volume/`; and it read production text, not the whole file.
+        for writer in [
+            "volume/write.rs",
+            "volume/verify.rs",
+            "volume/recovery.rs",
+            "volume/quarantine.rs",
+            "volume/recorded.rs",
+            "volume/erase.rs",
+            "tape/poll.rs",
+            "cli/drive.rs",
+            "tape/contact_runner.rs",
+            "tape/contact_runner/sweep.rs",
+            "tape/contact.rs",
+        ] {
+            assert!(
+                read.contains(&writer),
+                "positive control: {writer} was read"
+            );
+        }
+        assert!(
+            !read.contains(&"volume/span_proofs.rs"),
+            "positive control: a test-only file is not a writer"
+        );
+        let full = source_of("volume/write.rs");
+        let prod = &sources
+            .iter()
+            .find(|(path, _)| path == "volume/write.rs")
+            .unwrap()
+            .1;
         assert!(
             prod.len() < full.len(),
             "positive control: write.rs's test module was separated from its production half"
         );
+        let corpus: String = sources
+            .iter()
+            .filter(|(path, _)| is_writer(path))
+            .flat_map(|(_, prod)| prod.lines())
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| format!("{l}\n"))
+            .collect();
         assert!(
             corpus.contains("collect_health_best_effort"),
             "positive control: the source scan must actually have read the call sites"
@@ -1432,7 +1420,7 @@ Read error counter page  [0x3]
             let variant = format!("Reading::{reading:?}");
             assert!(
                 crate::tape::contact::tests::contains_identifier(&corpus, &variant),
-                "{variant} has no PRODUCTION writer in src/volume/write.rs, src/volume/verify.rs, src/volume/recovery.rs, src/tape/poll.rs, src/volume/erase.rs, src/cli/drive.rs, src/tape/contact_runner or src/tape/contact.rs — a vocabulary \
+                "{variant} has no PRODUCTION writer in src/volume/, src/tape/poll.rs, src/cli/drive.rs, src/tape/contact_runner or src/tape/contact.rs — a vocabulary \
                  value with no writer is exactly the `read`/`clean` defect \
                  ADR-0013 §4 names, and it is a FINDING, not a row to add"
             );
