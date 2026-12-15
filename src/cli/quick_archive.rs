@@ -172,13 +172,23 @@ pub fn quick_archive(
         rusqlite::params![unit_id],
         |row| row.get(0),
     )?;
-    println!("unit \"{unit_name}\" initialized");
+    // Under `--json` the step lines go to stderr, so stdout keeps to the one
+    // document (ADR-0012 item 212; finding U1), as `collection run --init`'s
+    // interim line does.
+    let step = |line: String| {
+        if json_output {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
+    step(format!("unit \"{unit_name}\" initialized"));
     // Step 2: snapshot
     let snap_id = crate::staging::snapshot_create(conn, &unit_name, config)?;
-    println!("snapshot created (id={snap_id})");
+    step(format!("snapshot created (id={snap_id})"));
     // Step 3: stage
     let ss_id = crate::staging::stage_create(conn, paths, config, snap_id, assume_yes)?;
-    println!("staged (stage_set={ss_id})");
+    step(format!("staged (stage_set={ss_id})"));
     // Step 4: write
     // force=false: quick-archive writes to a caller-provided volume
     // label with no override surface of its own (issue #27 scopes
