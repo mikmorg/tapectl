@@ -325,7 +325,7 @@ fn sealed_front_index(
     // shared with `catalog rebuild` (#458, #420): a seal this tapectl may
     // not read, and a seal that binds nothing here, are both a seal that
     // does not seal THIS tape, for this adoption's purposes.
-    let located = tape_map::locate_and_judge_seal(store, file0, fi.true_bytes(), fi_pos, seal_pos);
+    let located = tape_map::locate_and_judge_seal(store, fi.true_bytes(), fi_pos, seal_pos);
     match located.verdict {
         format::SealVerdict::Sealed(seal) => Ok(SealedIndex {
             entries: fi.doc.files,
