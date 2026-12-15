@@ -671,7 +671,7 @@ fn run(
             cli::cartridge::run(&conn, &cfg, command, globals)?;
         }
         Commands::ArchiveSet { ref command } => {
-            cli::archive_set::run(&conn, &cfg, command, cli.json, cli.dry_run)?;
+            cli::archive_set::run(&conn, &cfg, command, globals)?;
         }
         Commands::Audit {
             action_plan,
