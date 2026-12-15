@@ -17,13 +17,8 @@ pub use crate::cli::export::export_unit;
 pub use crate::cli::snapshot::{snapshot_mark_reclaimable, snapshot_purge};
 pub use crate::cli::volume::{volume_retire, volume_unretire};
 
-// ── Commands moved out of `main.rs` (issue #112) ──
-//
-// The crate is a dual lib+bin target with `main.rs` as a thin wrapper for a
-// reason: integration tests import `tapectl::` and CANNOT reach anything
-// defined in the binary. Logic inlined in `main.rs` was therefore logic no
-// integration test could exercise. These two were the last such command
-// bodies alongside `db` and `config`.
+// `quick-archive` and `volume import`, moved out of `main.rs` (issue #112)
+// and then to their own modules (A6).
 pub use crate::cli::quick_archive::{quick_archive, QuickArchiveOptions};
 pub use crate::cli::volume::volume_import;
 

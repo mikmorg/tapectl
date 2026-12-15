@@ -23170,8 +23170,9 @@ mod tests {
             {
                 assert!(
                     !src.contains("ContactGuard::open") && !src.contains("ContactSite::new"),
-                    "cli::operations must open no contact of its own — volume_write's is the \
-                     one physical contact, and a second row would double-count it"
+                    "a command moved out of cli::operations (A6) must open no contact of its \
+                     own — volume_write's is the one physical contact, and a second row \
+                     would double-count it"
                 );
             }
         }

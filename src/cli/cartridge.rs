@@ -1767,9 +1767,11 @@ fn cartridge_rows(
 /// Retire a cartridge permanently: the medium must never be written again
 /// (ADR-0011, issue #148).
 ///
-/// This is the cartridge-level peer of [`volume_retire`], and ADR-0011 says
+/// This is the cartridge-level peer of
+/// [`volume_retire`](crate::cli::volume::volume_retire), and ADR-0011 says
 /// so explicitly — "it reuses that analysis rather than growing a second
-/// one". So the coverage question is answered by [`retire_impacts`], the
+/// one". So the coverage question is answered by
+/// [`retire_impacts`](crate::destructive::impacts::retire_impacts), the
 /// one derivation `volume retire`, `unit mark-tape-only`, `compact-finish`
 /// and ADR-0010's binding already share.
 ///
@@ -2065,7 +2067,9 @@ fn print_mark_erased_impact(
 /// erased writes every mounted volume `status='erased'`, which is exactly
 /// as capable of taking a unit's last live copy to zero as `volume retire`
 /// or `cartridge retire` retiring it — so it goes through the same
-/// absolute floor ([`retire_impacts`] → [`refuse_last_eligible_copy`]),
+/// absolute floor
+/// ([`retire_impacts`](crate::destructive::impacts::retire_impacts) →
+/// [`refuse_last_eligible_copy`]),
 /// per mounted volume, with no `force`/`--yes` parameter able to reach
 /// past it, exactly as those two commands enforce it.
 ///
