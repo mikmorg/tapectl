@@ -2322,7 +2322,9 @@ tapectl volume resume <label>
 
 A slice read back whose size is not the one the session recorded is refused
 before the drive is touched, naming the file and the read-back to run again;
-the session stays `interrupted`.
+the session stays `interrupted`. A slice of the session gone from staging
+(its file missing, not marked) fails the resume's revalidation; when a sealed
+copy holds it, that refusal names the same read-back, then `volume resume`.
 
 With no sealed copy of the slice, the session cannot go on: a slice staged
 again is new ciphertext, which cannot match the hash the session already

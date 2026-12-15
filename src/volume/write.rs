@@ -19878,6 +19878,51 @@ mod tests {
                 assert_eq!(write_statuses(&s.conn, s.volume_id), ["interrupted"]);
             }
 
+            /// Item 350 Q44's residual (review round 2): a staged slice the
+            /// session froze that is gone from staging, unmarked, fails the
+            /// resume's revalidation (`SliceFileMissing`). Where a sealed copy
+            /// holds that slice row, the refusal names the read-back from it,
+            /// then `volume resume`, which sends the slice from where the
+            /// catalog records it; following it, the resume seals.
+            #[test]
+            fn a_resume_missing_a_slice_a_copy_holds_names_read_back_then_resume() {
+                let label = "RI-GONE";
+                let mut store = Faulty {
+                    inner: MemStore::new(512 * 1024),
+                    fault: Fault::WriteIo,
+                };
+                let s = stopped(label, &mut store, false, StagedScope::Every.into());
+                assert!(
+                    matches!(s.r, Err(TapectlError::WriteInterrupted(_))),
+                    "{:?}",
+                    s.r
+                );
+                let frozen = catalog_path(&s.conn);
+                let good = fs::read(&frozen).unwrap();
+                fs::remove_file(&frozen).unwrap();
+                let mut copy = sealed_copy(&s.conn, "RI-COPY", &good);
+
+                let mut fresh = MemStore::new(512 * 1024);
+                let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                let msg = r.expect_err("a missing slice refuses").to_string();
+                assert!(msg.contains("revalidation failed"), "{msg}");
+                let read_at = msg
+                    .find("`tapectl volume read-slices photos --from RI-COPY --version 1`")
+                    .unwrap_or_else(|| panic!("names the read-back: {msg}"));
+                let resume_at = msg
+                    .rfind(&format!("`tapectl volume resume {label}`"))
+                    .unwrap_or_else(|| panic!("names the resume: {msg}"));
+                assert!(read_at < resume_at, "read back, then resume: {msg}");
+                assert!(fresh.files.is_empty(), "nothing was written");
+                assert_eq!(write_statuses(&s.conn, s.volume_id), ["interrupted"]);
+
+                // What it says: read back, then resume.
+                read_back(&s, &mut copy);
+                let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                r.unwrap_or_else(|e| panic!("the resume seals: {e}"));
+                assert_eq!(write_statuses(&s.conn, s.volume_id), ["completed"]);
+            }
+
             /// Item 215: a write under `--full-confirm --move-to vault` that a
             /// signal stops past its seal, then a BARE `volume resume`: the
             /// resume says it keeps both, the confirm it runs is the full

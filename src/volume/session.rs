@@ -2663,15 +2663,65 @@ impl InterruptedSession {
                     self.built.layout.label
                 )));
             }
+            // Item 350 Q44's residual (review round 2): a staged slice gone
+            // from staging that a sealed copy holds (that very row) is read
+            // back from it, and the resume then sends it from where the
+            // catalog records it ([`Self::follow_read_back`]). Not for a
+            // session whose seal is recorded, which sends nothing.
+            let label = &self.built.layout.label;
+            let missing_rows: Vec<i64> = self
+                .built
+                .layout
+                .entries
+                .iter()
+                .filter_map(|entry| match (&entry.kind, &entry.source) {
+                    (ZoneKind::Slice { stage_slice_id }, ContentSource::Staged(path))
+                        if errs.iter().any(
+                            |e| matches!(e, LayoutError::SliceFileMissing(p) if p == path),
+                        ) =>
+                    {
+                        Some(*stage_slice_id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let read_back = if self.confirm_only(conn)? {
+                None
+            } else {
+                read_back_of_rows(conn, &missing_rows)?
+            };
+            let gone = match read_back {
+                None => format!(
+                    "; or, if the inputs are genuinely gone, abandon the session deliberately \
+                     with `tapectl volume abort {label}`."
+                ),
+                Some(read_back) => {
+                    let others = errs
+                        .iter()
+                        .any(|e| !matches!(e, LayoutError::SliceFileMissing(_)));
+                    format!(
+                        ". A sealed copy holds each staged slice found missing: if one is \
+                         genuinely gone, read it back with `{read_back}`, which restores the \
+                         same ciphertext to a path of its own that the catalog records, then \
+                         run `tapectl volume resume {label}`, which sends it from there, \
+                         checked against the hash the session recorded.{}",
+                        if others {
+                            format!(
+                                " If the other inputs are genuinely gone, abandon the session \
+                                 deliberately with `tapectl volume abort {label}`."
+                            )
+                        } else {
+                            String::new()
+                        }
+                    )
+                }
+            };
             return Err(TapectlError::Other(format!(
                 "volume resume: revalidation failed, so nothing was written and the session was \
                  left untouched in the `interrupted` state — the cartridge is unharmed. Causes: \
                  {detail}. Fix the cause (a staging filesystem that is not mounted, or a key \
                  that is temporarily absent, are both transient and are indistinguishable here \
-                 from permanent loss) and run `tapectl volume resume {label}` again; or, if the \
-                 inputs are genuinely gone, abandon the session deliberately with \
-                 `tapectl volume abort {label}`.",
-                label = self.built.layout.label
+                 from permanent loss) and run `tapectl volume resume {label}` again{gone}"
             )));
         }
 
