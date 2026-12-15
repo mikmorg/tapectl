@@ -618,7 +618,7 @@ fn run(
             cli::tenant::run(&conn, &paths, command, cli.json, cli.dry_run)?;
         }
         Commands::Key { ref command } => {
-            cli::key::run(&conn, &paths, command, cli.json, cli.dry_run)?;
+            cli::key::run(&conn, &paths, command, globals)?;
         }
         Commands::Unit { ref command } => {
             // ADR-0012 item 220: `unit check-integrity` exits 1 on a damaged

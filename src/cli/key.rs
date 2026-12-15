@@ -5,6 +5,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use tabled::Tabled;
 
+use crate::cli::Globals;
 use crate::config::TapectlPaths;
 use crate::crypto::keys;
 use crate::db::models::EncryptionKey;
@@ -216,9 +217,13 @@ pub fn run(
     conn: &Connection,
     paths: &TapectlPaths,
     command: &KeyCommands,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     match command {
         KeyCommands::Generate {
             tenant,
@@ -516,13 +521,7 @@ pub fn run(
                     ImportPlan::Insert(full_alias) => full_alias,
                     ImportPlan::Reactivate(existing) => {
                         return reactivate_imported_key(
-                            conn,
-                            paths,
-                            &t,
-                            &existing,
-                            &pub_key,
-                            dry_run,
-                            json_output,
+                            conn, paths, &t, &existing, &pub_key, globals,
                         );
                     }
                 };
@@ -1163,9 +1162,13 @@ fn reactivate_imported_key(
     tenant: &crate::db::models::Tenant,
     existing: &crate::db::models::EncryptionKey,
     pub_key: &str,
-    dry_run: bool,
-    json_output: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     let alias = &existing.alias;
     if dry_run {
         if json_output {
@@ -1792,7 +1795,7 @@ mod tests {
             description: None,
             escrow: true,
         };
-        run(&conn, &paths, &escrow, false, false).unwrap();
+        run(&conn, &paths, &escrow, Globals::default()).unwrap();
         // What a failed rotation at serial 2 (alice has two rows) left.
         let orphan =
             crate::crypto::keys::generate_and_save(&paths.keys_dir, "alice", "rotated-primary-2")
@@ -1814,7 +1817,7 @@ mod tests {
         let rotate = KeyCommands::Rotate {
             tenant: "alice".to_string(),
         };
-        run(&conn, &paths, &rotate, false, false).unwrap();
+        run(&conn, &paths, &rotate, Globals::default()).unwrap();
         let active: Vec<String> = conn
             .prepare(
                 "SELECT k.alias FROM encryption_keys k JOIN tenants t ON t.id = k.tenant_id
