@@ -1073,7 +1073,14 @@ mod tests {
             runner_prod.len() < RUNNER.len() / 2,
             "positive control: contact_runner.rs's test module was separated"
         );
-        let prod = format!("{SWEEP}{write_prod}{runner_prod}");
+        // `volume verify`, moved out of write.rs (A5), is read the same way.
+        const VERIFY: &str = include_str!("../volume/verify.rs");
+        let verify_prod = crate::source_walk::production_text(VERIFY);
+        assert!(
+            verify_prod.len() < VERIFY.len(),
+            "positive control: verify.rs's test module was separated"
+        );
+        let prod = format!("{SWEEP}{write_prod}{verify_prod}{runner_prod}");
         assert!(
             prod.contains("fn collect_health_best_effort(")
                 && !prod.contains("warn!(\"{unattributed}\");\n            if let Ok(report)")
@@ -2596,7 +2603,7 @@ mod tests {
             "cli/volume.rs",
             "cli/restore.rs",
             "cli/catalog.rs",
-            "volume/write.rs",
+            "volume/verify.rs",
             "volume/rebuild.rs",
             "volume/rewrite.rs",
             "volume/restore/supply.rs",

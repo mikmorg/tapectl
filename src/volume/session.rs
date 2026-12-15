@@ -4200,7 +4200,7 @@ impl SealedPending {
         // through the same writer — write-time confirm is the OTHER producer
         // of an `Evidence`, and a quarantine that cannot say which position
         // failed is as unhelpful here as it was there.
-        super::write::record_verification_results(conn, vs_id, self.volume_id, &evidence)?;
+        super::verify::record_verification_results(conn, vs_id, self.volume_id, &evidence)?;
 
         if passed {
             // IMMEDIATE (issue #377: it reads snapshot statuses, then
@@ -10978,7 +10978,7 @@ mod tests {
     /// (`write::volume_verify_with_store`), recorded now.
     fn run_clean_full_verify(sa: &mut SealedAborted) {
         let config = crate::config::Config::default();
-        let report = super::super::write::volume_verify_with_store(
+        let report = super::super::verify::volume_verify_with_store(
             &sa.conn,
             &mut sa.store,
             "SESSTEST",

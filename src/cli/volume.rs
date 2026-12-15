@@ -6666,6 +6666,21 @@ mod tests {
                 !write_rs.contains("post_seal::follow"),
                 "volume::write must not follow its own seal: the command does, after an `Ok`"
             );
+            // volume::verify, moved out of volume::write (A5), the same.
+            let verify_rs =
+                crate::source_walk::production_text(include_str!("../volume/verify.rs"));
+            assert!(
+                verify_rs.contains("pub fn volume_verify("),
+                "positive control: the split kept volume::verify's production code"
+            );
+            assert!(
+                !verify_rs.contains("staging::release"),
+                "volume::verify must not release staging itself"
+            );
+            assert!(
+                !verify_rs.contains("post_seal::follow"),
+                "volume::verify must not follow a seal"
+            );
         }
     }
 

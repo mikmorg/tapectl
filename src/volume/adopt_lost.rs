@@ -1127,7 +1127,7 @@ mod tests {
 
         /// `volume verify` at `tier`, through its store seam.
         fn verify(&mut self, tier: Tier) {
-            crate::volume::write::volume_verify_with_store(
+            crate::volume::verify::volume_verify_with_store(
                 &self.conn,
                 &mut self.store,
                 LABEL,
@@ -2008,7 +2008,7 @@ mod tests {
                 [],
             )
             .unwrap();
-            let r = crate::volume::write::volume_verify_with_store(
+            let r = crate::volume::verify::volume_verify_with_store(
                 &conn,
                 store,
                 label,
@@ -2382,7 +2382,7 @@ mod tests {
             // `volume verify` reads the seal at ended_after + 1: the passing
             // full readback condition 2 asks for is reachable on a short tape
             // only because the rebuild recorded where it ended.
-            let r = crate::volume::write::volume_verify_with_store(
+            let r = crate::volume::verify::volume_verify_with_store(
                 &conn,
                 &mut t.store,
                 LABEL,

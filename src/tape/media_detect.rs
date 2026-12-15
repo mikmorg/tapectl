@@ -1310,6 +1310,17 @@ mod tests {
             !prod.contains("probe_no_medium("),
             "write.rs must use ensure_medium_loaded, not the bare probe"
         );
+        // volume/verify.rs, moved out of write.rs (A5), the same.
+        const VERIFY: &str = include_str!("../volume/verify.rs");
+        let verify_prod = crate::source_walk::production_text(VERIFY);
+        assert!(
+            verify_prod.len() < VERIFY.len(),
+            "positive control: split found verify.rs's tests"
+        );
+        assert!(
+            !verify_prod.contains("probe_no_medium("),
+            "verify.rs must use ensure_medium_loaded, not the bare probe"
+        );
     }
 
     // ---- issue #482: the article, and the medium line's pure wording ----

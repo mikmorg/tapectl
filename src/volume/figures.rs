@@ -339,7 +339,7 @@ mod tests {
     }
 
     fn full_verify(t: &mut ShortTape) {
-        let r = crate::volume::write::volume_verify_with_store(
+        let r = crate::volume::verify::volume_verify_with_store(
             &t.conn,
             &mut t.store,
             LABEL,
