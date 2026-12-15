@@ -129,7 +129,65 @@ pub(crate) struct Production {
     pub(crate) mods: Vec<(String, Option<String>, bool)>,
 }
 
-/// After `#[cfg(test)]` (or at any `mod`): the attributes, visibility and
+/// At `i`, a `cfg` attribute that holds only under `test`: `#[cfg(test)]`,
+/// or `#[cfg(all(..))]` with `test` among its arguments. Returns the index
+/// after its `]`. One that holds without `test` (`not(test)`,
+/// `any(test, ..)`) is not one.
+pub(crate) fn test_cfg_at(s: &[u8], i: usize) -> Option<usize> {
+    if !s[i..].starts_with(b"#[cfg(") {
+        return None;
+    }
+    let open = i + "#[cfg".len();
+    let (mut j, mut depth) = (open, 0);
+    while j < s.len() {
+        if let Some((end, _)) = non_code_at(s, j) {
+            j = end;
+            continue;
+        }
+        match s[j] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    if s.get(j + 1) != Some(&b']') {
+        return None;
+    }
+    let predicate: String = std::str::from_utf8(&s[open + 1..j])
+        .ok()?
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let test_only = predicate == "test"
+        || predicate
+            .strip_prefix("all(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|args| {
+                // `all`'s arguments, split at its own commas only.
+                let (mut depth, mut from, mut found) = (0, 0, false);
+                for (k, c) in args.char_indices().chain([(args.len(), ',')]) {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        ',' if depth == 0 => {
+                            found |= &args[from..k] == "test";
+                            from = k + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                found
+            });
+    test_only.then_some(j + 2)
+}
+
+/// After a test-only `cfg` (or at any `mod`): the attributes, visibility and
 /// `mod name` that follow, if they do. Returns the name, a `#[path]`, and
 /// the index of the `{` or `;` after the name.
 pub(crate) fn mod_decl_at(s: &[u8], mut j: usize) -> Option<(String, Option<String>, usize)> {
@@ -164,7 +222,8 @@ pub(crate) fn mod_decl_at(s: &[u8], mut j: usize) -> Option<(String, Option<Stri
 }
 
 /// `src`'s production text, the one cut every production-text source scan
-/// shares (issue #654): EVERY `#[cfg(test)]` module with a body dropped,
+/// shares (issue #654): EVERY `#[cfg(test)]` module with a body dropped
+/// (and every module behind another test-only `cfg`, [`test_cfg_at`]),
 /// whatever its name (`tests`, `density_tests`, `shared_place_log`) or
 /// visibility (`mod`, `pub(crate) mod`), wherever it stands (mid-file
 /// included, so the production after it is kept), braces matched past
@@ -185,8 +244,8 @@ pub(crate) fn production(src: &str) -> Production {
             continue;
         }
         let at_word = i == 0 || !is_ident(s[i - 1]);
-        if s[i..].starts_with(b"#[cfg(test)]") {
-            if let Some((name, path, k)) = mod_decl_at(s, i + "#[cfg(test)]".len()) {
+        if let Some(after) = test_cfg_at(s, i) {
+            if let Some((name, path, k)) = mod_decl_at(s, after) {
                 if s[k] == b';' {
                     mods.push((name, path, true));
                     i = k + 1;

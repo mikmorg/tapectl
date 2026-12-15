@@ -54,6 +54,56 @@ fn a_test_module_of_any_visibility_or_name_is_stripped() {
     }
 }
 
+/// A module that is compiled only under `test` and something else
+/// (`#[cfg(all(test, ..))]`, `test` anywhere among `all`'s arguments) is
+/// test code, cut like `#[cfg(test)]`'s, and so is a file it declares; a
+/// `cfg` that holds without `test` (`not(test)`, `any(test, ..)`) is not.
+/// Backlog #654: `cfg(all(test, ..))` was read as production.
+#[test]
+fn a_module_compiled_only_under_test_and_more_is_cut() {
+    for attr in [
+        "#[cfg(all(test, target_os = \"linux\"))]",
+        "#[cfg(all(unix, test))]",
+        "#[cfg( all( feature = \"x\", test ) )]",
+    ] {
+        let src = format!(
+            "fn prod() {{ planted_read(a); }}\n{attr}\nmod tests {{\n    \
+             fn t() {{ planted_test_only(b); }}\n}}\n{attr}\nmod on_disk;\n\
+             fn tail() {{ planted_read(z); }}\n"
+        );
+        let cut = production(&src);
+        assert!(
+            !cut.text.contains("planted_test_only("),
+            "{attr}: {}",
+            cut.text
+        );
+        assert!(cut.text.contains("planted_read(z)"), "{attr}: {}", cut.text);
+        assert_eq!(
+            cut.mods,
+            vec![("on_disk".to_string(), None, true)],
+            "{attr}: the file it declares is test-only"
+        );
+    }
+    // Positive control: these hold without `test`, so they are production.
+    for attr in [
+        "#[cfg(not(test))]",
+        "#[cfg(any(test, feature = \"x\"))]",
+        "#[cfg(all(unix, not(test)))]",
+        "#[cfg(feature = \"test\")]",
+    ] {
+        let src = format!(
+            "{attr}\nmod kept {{\n    fn t() {{ planted_read(b); }}\n}}\n{attr}\nmod on_disk;\n"
+        );
+        let cut = production(&src);
+        assert!(cut.text.contains("planted_read(b)"), "{attr}: {}", cut.text);
+        assert_eq!(
+            cut.mods,
+            vec![("on_disk".to_string(), None, false)],
+            "{attr}: the file it declares is production"
+        );
+    }
+}
+
 /// Braces inside the test module's strings, raw strings, chars and
 /// comments do not end it early (nor late): the code after it survives and
 /// nothing of it leaks.
