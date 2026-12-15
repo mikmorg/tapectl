@@ -748,12 +748,13 @@ const EXEMPT_RANGE: &[(&str, &str, usize, &str)] = &[
         1,
         "span_in_progress_findings' slice-on-a-sealed-volume test",
     ),
-    // `volume::write::recorded_ranges` and `keep_together`: the ranges the
+    // `volume::recorded::recorded_ranges` and `keep_together` (moved out of
+    // write.rs, A5): the ranges the
     // volume LABELLED here holds (no status asked), and the chain of ranges
     // on ELIGIBLE volumes that make one copy across tapes (item 134, a copy
     // question, `coverage::eligible`). Not the span in progress.
     (
-        "src/volume/write.rs",
+        "src/volume/recorded.rs",
         "w.status = 'range'",
         3,
         "recorded_ranges and keep_together: ranges by label and the copy chain",

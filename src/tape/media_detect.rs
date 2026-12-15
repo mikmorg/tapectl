@@ -1310,6 +1310,44 @@ mod tests {
             !prod.contains("probe_no_medium("),
             "write.rs must use ensure_medium_loaded, not the bare probe"
         );
+        // volume/verify.rs, moved out of write.rs (A5), the same.
+        const VERIFY: &str = include_str!("../volume/verify.rs");
+        let verify_prod = crate::source_walk::production_text(VERIFY);
+        assert!(
+            verify_prod.len() < VERIFY.len(),
+            "positive control: split found verify.rs's tests"
+        );
+        assert!(
+            !verify_prod.contains("probe_no_medium("),
+            "verify.rs must use ensure_medium_loaded, not the bare probe"
+        );
+        // volume/recovery.rs, moved out of write.rs (A5), the same.
+        const RECOVERY: &str = include_str!("../volume/recovery.rs");
+        let recovery_prod = crate::source_walk::production_text(RECOVERY);
+        assert!(
+            recovery_prod.len() < RECOVERY.len(),
+            "positive control: split found recovery.rs's tests"
+        );
+        assert!(
+            !recovery_prod.contains("probe_no_medium("),
+            "recovery.rs must use ensure_medium_loaded, not the bare probe"
+        );
+        // volume/quarantine.rs and volume/recorded.rs, moved out of write.rs
+        // (A5), the same.
+        for (name, text) in [
+            ("quarantine.rs", include_str!("../volume/quarantine.rs")),
+            ("recorded.rs", include_str!("../volume/recorded.rs")),
+        ] {
+            let moved_prod = crate::source_walk::production_text(text);
+            assert!(
+                moved_prod.len() < text.len(),
+                "positive control: split found {name}'s tests"
+            );
+            assert!(
+                !moved_prod.contains("probe_no_medium("),
+                "{name} must use ensure_medium_loaded, not the bare probe"
+            );
+        }
     }
 
     // ---- issue #482: the article, and the medium line's pure wording ----

@@ -14,8 +14,11 @@ pub mod layout;
 pub mod layout_model;
 pub(crate) mod loaded;
 pub mod manifest;
+pub mod quarantine;
 pub mod raw;
 pub mod rebuild;
+pub mod recorded;
+pub mod recovery;
 pub mod request;
 pub mod restore;
 pub mod restore_record;
@@ -25,4 +28,5 @@ pub mod slice_holders;
 #[cfg(test)]
 mod span_proofs;
 pub(crate) mod tape_map;
+pub mod verify;
 pub mod write;

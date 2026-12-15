@@ -127,6 +127,13 @@ mod tests {
         );
         // Only the assignment forms: a comment in write.rs explaining why the
         // build identity stays off the tape must not trip this.
+        // The files moved out of write.rs (A5) are read the same way.
+        let moved = [
+            ("volume/verify.rs", include_str!("volume/verify.rs")),
+            ("volume/recovery.rs", include_str!("volume/recovery.rs")),
+            ("volume/quarantine.rs", include_str!("volume/quarantine.rs")),
+            ("volume/recorded.rs", include_str!("volume/recorded.rs")),
+        ];
         for forbidden in [
             "tapectl_version: crate::build_info::VERSION",
             "tapectl_version: build_info::VERSION",
@@ -136,6 +143,13 @@ mod tests {
                 "volume/write.rs must never write build_info::VERSION to tape \
                  (ADR-0012 item 1): found `{forbidden}`"
             );
+            for (name, text) in moved {
+                assert!(
+                    !text.contains(forbidden),
+                    "{name} must never write build_info::VERSION to tape \
+                     (ADR-0012 item 1): found `{forbidden}`"
+                );
+            }
         }
     }
 }

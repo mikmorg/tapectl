@@ -401,7 +401,7 @@ impl Written {
                 } else {
                     Tier::Navigable
                 };
-                let r = crate::volume::write::volume_verify_with_store(
+                let r = crate::volume::verify::volume_verify_with_store(
                     &self.conn,
                     &mut store,
                     LABEL,
@@ -419,7 +419,7 @@ impl Written {
                 } else {
                     Tier::Navigable
                 };
-                let (found, r) = crate::volume::write::verify_loaded_with_store(
+                let (found, r) = crate::volume::verify::verify_loaded_with_store(
                     &self.conn,
                     &mut store,
                     BS as usize,

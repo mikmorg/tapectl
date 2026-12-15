@@ -219,6 +219,7 @@ fn the_scan_sees_the_reads_in_the_tape_map() {
     for reader in [
         "src/volume/session.rs",
         "src/volume/write.rs",
+        "src/volume/verify.rs",
         "src/volume/adopt_lost.rs",
     ] {
         assert!(scanned.iter().any(|f| f == reader), "{reader} not scanned");
