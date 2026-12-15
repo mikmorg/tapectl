@@ -1169,10 +1169,15 @@ impl ContactFacts {
     /// [`SealProbe::Unreadable`]; before #460 every failure read as "no
     /// seal", which is right for a blank tape (its positions do not read)
     /// and wrong for a sealed one whose seal does not.
-    fn probe_seal(&mut self, store: &mut dyn Store, planned: u32, medium_blank: bool) -> SealProbe {
+    fn probe_seal(
+        &mut self,
+        store: &mut dyn Store,
+        planned: u32,
+        medium_blank: Option<&tape_map::BlankAtBot>,
+    ) -> SealProbe {
         let find = self.seal_reads.entry(planned).or_insert_with(|| {
-            if medium_blank {
-                tape_map::find_seal_on_a_blank_medium(store, planned)
+            if let Some(blank) = medium_blank {
+                tape_map::find_seal_on_a_blank_medium(store, planned, blank)
             } else {
                 tape_map::find_seal(store, planned)
             }
@@ -1283,7 +1288,7 @@ pub(crate) fn contact_report(
                 if pointers.seal_marker >= 0 {
                     let position = pointers.seal_marker as u32;
                     // File 0 read, so the tape is not blank at BOT.
-                    match facts.probe_seal(store, position, false) {
+                    match facts.probe_seal(store, position, None) {
                         SealProbe::Parses { position } => {
                             return (
                                 ContactOutcome::AlreadySealed {
@@ -1337,12 +1342,14 @@ pub(crate) fn contact_report(
     // stays independent of it: a File-0-unreadable-but-sealed-tail tape is
     // exactly the front/tail damage asymmetry `volume-format-v3.md` §5
     // designs for.
-    let blank = file_zero_error.is_some() && store.blank_at_bot().unwrap_or(false);
+    let blank = file_zero_error
+        .as_ref()
+        .and_then(|_| tape_map::BlankAtBot::prove(store));
 
     // The caller's position — not read again when it is the tape's own
     // pointer, probed just above (issue #403).
     if let Some(seal_pos) = seal_position {
-        match facts.probe_seal(store, seal_pos, blank) {
+        match facts.probe_seal(store, seal_pos, blank.as_ref()) {
             SealProbe::Parses { position } => {
                 return (
                     ContactOutcome::AlreadySealed {
@@ -1360,7 +1367,7 @@ pub(crate) fn contact_report(
 
     let outcome = match file_zero_error {
         None => ContactOutcome::Matches,
-        Some(_) if blank => ContactOutcome::Blank,
+        Some(_) if blank.is_some() => ContactOutcome::Blank,
         Some(error) => ContactOutcome::FileZeroUnreadable { error },
     };
     (outcome, facts)

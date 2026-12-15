@@ -57,7 +57,8 @@
 //!   and a File 0 whose pointer disagrees with File 3's plan has its seal
 //!   looked for at both ([`judge_seal_by_both_plans`]). On a medium the
 //!   caller has proved blank at BOT, the seal is one bounded read at the
-//!   plan ([`find_seal_on_a_blank_medium`]): the write path's contact.
+//!   plan ([`find_seal_on_a_blank_medium`], which takes the medium's proof,
+//!   [`BlankAtBot`]): the write path's contact.
 
 use crate::error::Result;
 use crate::store::{self, SealLocation, SmallRead, Store};
@@ -308,12 +309,32 @@ pub(crate) fn find_seal(store: &mut dyn Store, planned: u32) -> SealFind {
     SealFind { planned, location }
 }
 
-/// Find the seal for the planned position `planned` on a medium the caller
-/// has already proved blank at BOT ([`Store::blank_at_bot`]; issue #400: it
-/// holds no file anywhere): one bounded read at `planned` and nothing else,
-/// a failed read [`SealLocation::Absent`]. On any other medium a failed read
-/// is not absent (#460): there, [`find_seal`].
-pub(crate) fn find_seal_on_a_blank_medium(store: &mut dyn Store, planned: u32) -> SealFind {
+/// The medium's own word that it is blank at BOT ([`Store::blank_at_bot`];
+/// issue #400: it holds no file anywhere): what
+/// [`find_seal_on_a_blank_medium`] asks for, so that only a caller that asked
+/// the medium can take a failed read there for an absent seal (#460). Made
+/// only by [`BlankAtBot::prove`].
+#[derive(Debug)]
+pub(crate) struct BlankAtBot(());
+
+impl BlankAtBot {
+    /// Ask the medium whether it is blank at BOT: `Some` when it says so;
+    /// `None` when it does not, or the question failed (no evidence is not
+    /// blank).
+    pub(crate) fn prove(store: &mut dyn Store) -> Option<Self> {
+        store.blank_at_bot().unwrap_or(false).then_some(Self(()))
+    }
+}
+
+/// Find the seal for the planned position `planned` on a medium proved blank
+/// at BOT (`_blank`, [`BlankAtBot::prove`]): one bounded read at `planned`
+/// and nothing else, a failed read [`SealLocation::Absent`]. On any other
+/// medium a failed read is not absent (#460): there, [`find_seal`].
+pub(crate) fn find_seal_on_a_blank_medium(
+    store: &mut dyn Store,
+    planned: u32,
+    _blank: &BlankAtBot,
+) -> SealFind {
     let location = match store::read_small(store, planned) {
         Ok(SmallRead::Bytes(bytes)) => SealLocation::File {
             position: planned,
@@ -1012,7 +1033,7 @@ pub(crate) mod tests {
         use crate::store::journal::{Call, StoreJournal};
         let bs = short_tape::BS as usize;
         let mut empty = StoreJournal::new(MemStore::new(bs));
-        let found = find_seal_on_a_blank_medium(&mut empty, 9);
+        let found = find_seal_on_a_blank_medium(&mut empty, 9, &BlankAtBot(()));
         assert_eq!(found.location, SealLocation::Absent);
         assert_eq!(found.planned, 9);
         assert_eq!(empty.calls, [Call::ReadFileHead(9)]);
@@ -1021,7 +1042,7 @@ pub(crate) mod tests {
         one.files = vec![Vec::new(), b"bytes".to_vec()];
         one.syncs = vec![false, false];
         let mut one = StoreJournal::new(one);
-        let found = find_seal_on_a_blank_medium(&mut one, 1);
+        let found = find_seal_on_a_blank_medium(&mut one, 1, &BlankAtBot(()));
         assert_eq!(
             found.location,
             SealLocation::File {
@@ -1035,7 +1056,7 @@ pub(crate) mod tests {
         big.files = vec![vec![b'x'; store::SMALL_FILE_CAP as usize + bs]];
         big.syncs = vec![false];
         let mut big = StoreJournal::new(big);
-        let found = find_seal_on_a_blank_medium(&mut big, 0);
+        let found = find_seal_on_a_blank_medium(&mut big, 0, &BlankAtBot(()));
         assert_eq!(found.location, SealLocation::Oversized { position: 0 });
         assert_eq!(found.accepted(), None);
         assert_eq!(big.calls, [Call::ReadFileHead(0)]);
