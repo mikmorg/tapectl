@@ -1164,8 +1164,7 @@ impl Setup<'_> {
                         key: "staging.directory".to_string(),
                         value: format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")),
                     },
-                    false,
-                    false,
+                    crate::cli::Globals::default(),
                 )?;
                 self.changed = true;
             }

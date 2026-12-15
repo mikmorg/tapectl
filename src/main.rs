@@ -500,7 +500,7 @@ fn run(
             | ConfigCommands::Remove { .. }),
     } = cli.command
     {
-        cli::config::run_edit(&paths, command, cli.json, cli.dry_run)?;
+        cli::config::run_edit(&paths, command, globals)?;
         return Ok(());
     }
 
@@ -722,7 +722,7 @@ fn run(
         Commands::Config { ref command } => {
             // `Check`, `Set`, `Add` and `Remove` are intercepted above, before
             // the strict `Config::load` (#173, #143); only `Show` and `Get` reach here.
-            let exit_code = cli::config::run(&conn, &paths, command, cli.json, cli.dry_run)?;
+            let exit_code = cli::config::run(&conn, &paths, command, globals)?;
             exit_if_nonzero(exit_code);
         }
         Commands::Init { .. }
