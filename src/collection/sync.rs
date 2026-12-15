@@ -14,7 +14,7 @@ use rusqlite::{params, Connection};
 use tracing::debug;
 use walkdir::WalkDir;
 
-use crate::config::{CollectionConfig, Config, TapectlPaths};
+use crate::config::{CollectionConfig, Config};
 use crate::db::{events, queries};
 use crate::error::{Result, TapectlError};
 use crate::unit::dotfile;
@@ -109,13 +109,14 @@ impl SyncReport {
 
 /// Sync one collection with BUILT-IN defaults (`Config::default()`) plus the
 /// given `global_excludes` -- see `sync_collection_with_config`, which this
-/// wraps, beside every problem's message. Kept for callers that hold no
-/// operator config (tests); a command that has the operator's `Config` must
-/// call `sync_collection_with_config`, or `[defaults] checksum_mode` is
-/// silently ignored for every unit this registers (issue #347).
+/// wraps, beside every problem's message. Test-only (item 347 A7): a command
+/// has the operator's `Config` and calls `sync_collection_with_config`, or
+/// `[defaults] checksum_mode` would be silently ignored for every unit this
+/// registers (issue #347).
+#[cfg(test)]
 pub fn sync_collection(
     conn: &Connection,
-    _paths: &TapectlPaths,
+    _paths: &crate::config::TapectlPaths,
     lib: &CollectionConfig,
     dry_run: bool,
     global_excludes: &[String],

@@ -888,7 +888,7 @@ pub fn journalled(conn: &Connection, page_code: u8) -> Result<Vec<JournalledPage
 /// that are not page 0x0D, a missing parameter, or 0xFF ("not available").
 ///
 /// Nothing parsed this page before #298 — it is here to prove historical
-/// journal rows are re-parseable ([`temperature_history`]).
+/// journal rows are re-parseable (`temperature_history`, test-only).
 pub fn parse_temperature(raw: &[u8]) -> Option<u8> {
     if raw.len() < 4 || raw[0] & 0x3f != 0x0d {
         return None;
@@ -913,7 +913,9 @@ pub type TemperatureReading = (i64, Option<i64>, Option<u8>);
 
 /// Every journalled temperature reading, oldest first. A failed read, or one
 /// that carried no temperature, is `None` rather than skipped — it was still
-/// a reading.
+/// a reading. Test-only (item 347 A9): no command or report shows it; it is
+/// the proof [`parse_temperature`] re-parses journalled rows.
+#[cfg(test)]
 pub fn temperature_history(conn: &Connection) -> Result<Vec<TemperatureReading>> {
     Ok(journalled(conn, 0x0d)?
         .into_iter()

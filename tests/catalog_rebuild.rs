@@ -616,7 +616,7 @@ fn build_tape(spec: TapeSpec<'_>) -> SealedVolume {
             history("HIST-A", "ok", 2, 8);
             history("HIST-Q", "quarantined", 0, 9);
         }
-        let files = tapectl::volume::index::generate_files(
+        let files = tapectl::volume::index::generate_files_for_ranges(
             &conn,
             &tapectl::policy::coverage::IndexThisTape {
                 label,
@@ -630,7 +630,7 @@ fn build_tape(spec: TapeSpec<'_>) -> SealedVolume {
                 },
                 generation: "LTO-6",
             },
-            &stage_set_ids,
+            &tapectl::policy::coverage::IndexRange::whole_sets(&stage_set_ids),
             &index_work.path().join("index"),
         )
         .unwrap();
@@ -6570,7 +6570,7 @@ mod tables {
         let units = write::staged_build_units(conn, cfg()).expect("the staged selection");
         let ids: Vec<i64> = units.iter().map(|u| u.stage_set_id).collect();
         let work = tempfile::tempdir().unwrap();
-        let index = index::generate_files(
+        let index = index::generate_files_for_ranges(
             conn,
             &IndexThisTape {
                 label,
@@ -6578,7 +6578,7 @@ mod tables {
                 cartridge_serial: "",
                 generation: "LTO-6",
             },
-            &ids,
+            &tapectl::policy::coverage::IndexRange::whole_sets(&ids),
             &work.path().join("index"),
         )
         .unwrap();

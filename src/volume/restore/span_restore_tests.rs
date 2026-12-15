@@ -22,8 +22,9 @@ use super::fixture::{
 };
 use super::repair_tests::tests::{Reply, TestBay};
 use super::{
-    plan_restore, plan_units, restore_unit, restore_units_from_bay, select_write_positions, span,
-    unit_requests, units_on_volume, RestoreOptions, RestoreTarget, SCRATCH_NAME,
+    plan_restore, plan_units, restore, restore_units_from_bay, select_write_positions, span,
+    unit_requests, units_on_volume, RestoreDrive, RestoreOptions, RestoreRequest, RestoreTarget,
+    SCRATCH_NAME,
 };
 use crate::error::Result;
 use crate::store::{MemStore, Store, TapeStore};
@@ -585,18 +586,16 @@ fn a_slice_on_no_live_volume_is_listed_and_the_rest_is_restored() {
 
     let dry_dest = TempDir::new().unwrap();
     let dry_str = dry_dest.path().to_string_lossy().into_owned();
-    let dry = restore_unit(
+    let dry = restore(
         &h.conn,
         &h.paths,
         &h.config,
-        UNIT,
-        A,
-        &dry_str,
-        "/nonexistent/tapectl-478-nst",
-        4096,
-        None,
-        true,
-        &RestoreOptions::default(),
+        &RestoreRequest {
+            from: Some(A),
+            dry_run: true,
+            ..RestoreRequest::unit(UNIT, &dry_str)
+        },
+        RestoreDrive::device("/nonexistent/tapectl-478-nst", 4096),
     )
     .expect("the dry run plans what the tape holds");
     // restore-3: it says what it would leave out, not a plain "would restore".

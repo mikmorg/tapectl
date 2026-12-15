@@ -425,18 +425,15 @@ fn write_volume(name: &str, label: &str, units: &[(&str, &str, usize)]) -> Harne
 
 fn restore_to(h: &Harness, unit_name: &str, label: &str, dest: &Path) {
     fs::create_dir_all(dest).unwrap();
-    volume::restore::restore_unit(
+    volume::restore::restore(
         &h.conn,
         &h.paths,
         &h.config,
-        unit_name,
-        label,
-        &dest.to_string_lossy(),
-        &tape_dev(),
-        BLOCK_SIZE,
-        None,
-        false,
-        &volume::restore::RestoreOptions::default(),
+        &volume::restore::RestoreRequest {
+            from: Some(label),
+            ..volume::restore::RestoreRequest::unit(unit_name, &dest.to_string_lossy())
+        },
+        volume::restore::RestoreDrive::device(&tape_dev(), BLOCK_SIZE),
     )
     .unwrap();
 }
@@ -638,18 +635,15 @@ fn mhvtl_tenant_isolation() {
     //     because the operator is a recipient on every slice.
     let bob_via_op = h.root.path().join("restored-bob-via-operator");
     fs::create_dir_all(&bob_via_op).unwrap();
-    volume::restore::restore_unit(
+    volume::restore::restore(
         &h.conn,
         &h.paths,
         &h.config,
-        "bob-u",
-        label,
-        &bob_via_op.to_string_lossy(),
-        &tape_dev(),
-        BLOCK_SIZE,
-        None,
-        false,
-        &volume::restore::RestoreOptions::default(),
+        &volume::restore::RestoreRequest {
+            from: Some(label),
+            ..volume::restore::RestoreRequest::unit("bob-u", &bob_via_op.to_string_lossy())
+        },
+        volume::restore::RestoreDrive::device(&tape_dev(), BLOCK_SIZE),
     )
     .expect("operator key must still recover bob-u — operator is a recipient on every slice");
 
@@ -658,18 +652,15 @@ fn mhvtl_tenant_isolation() {
     remove_secret_keys(&h.paths.keys_dir, "op");
     let bob_dest = h.root.path().join("restored-bob");
     fs::create_dir_all(&bob_dest).unwrap();
-    let res = volume::restore::restore_unit(
+    let res = volume::restore::restore(
         &h.conn,
         &h.paths,
         &h.config,
-        "bob-u",
-        label,
-        &bob_dest.to_string_lossy(),
-        &tape_dev(),
-        BLOCK_SIZE,
-        None,
-        false,
-        &volume::restore::RestoreOptions::default(),
+        &volume::restore::RestoreRequest {
+            from: Some(label),
+            ..volume::restore::RestoreRequest::unit("bob-u", &bob_dest.to_string_lossy())
+        },
+        volume::restore::RestoreDrive::device(&tape_dev(), BLOCK_SIZE),
     );
     assert!(
         res.is_err(),

@@ -739,11 +739,12 @@ fn dispatch(
             // Both of this path's MAM reads (this one and the pre-store read
             // inside `rebuild_from_volume`) are held and journalled against
             // the rebuild's contact (issue #297).
-            let reads = crate::tape::mam_journal::MamReads::new(
+            let check = crate::tape::contact_runner::ReadCheck::check(
                 conn,
+                config,
                 crate::tape::contact::Operation::CatalogRebuild,
-            );
-            reads.check_read_contact(config, &device)?;
+                &device,
+            )?;
             // Removed when `work` drops, on every path out, success or
             // failure, exactly as `RestoreScratch` does for decrypted slices
             // (#102): it holds decrypted MANIFEST/catalog.db copies.
@@ -758,15 +759,13 @@ fn dispatch(
             let scratch = work.path().to_path_buf();
             let report = crate::volume::rebuild::rebuild_from_volume(
                 conn,
-                config,
-                &device,
                 DEFAULT_BLOCK_SIZE,
                 &keys,
                 label.as_deref(),
                 tenant,
                 backend.map(|b| b.name.as_str()),
                 &scratch,
-                &reads,
+                &check,
             );
             drop(work);
             let report = report?;

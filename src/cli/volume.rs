@@ -7,8 +7,9 @@ use crate::cli::{read_device, write_device, Globals};
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
 use crate::staging::post_seal::{self, AfterSeal, MoveAfterWrite, StagingKeep, StagingRelease};
-use crate::store::{TapeStore, Tier};
-use crate::tape::contact::{ContactSite, Medium, Operation};
+use crate::store::Tier;
+use crate::tape::contact::Operation;
+use crate::tape::contact_runner::{DriveOpen, ReadCheck};
 use crate::volume::write::{self, Initialized};
 
 pub(crate) const DEFAULT_BLOCK_SIZE: usize = 512 * 1024; // 512 KB
@@ -1451,30 +1452,17 @@ fn identify_loaded_tape_read(
     // Issue #166: refuse before the store is opened if this drive cannot
     // read the loaded medium. Proceeds silently with no configured backend
     // (ADR-0010's DR-path leniency).
-    let reads = crate::tape::mam_journal::MamReads::new(conn, Operation::VolumeIdentify);
-    reads.check_read_contact(config, device)?;
-    // Before the store open: reading the MAM opens the device read-only and
-    // drops the fd, and the st driver refuses a second concurrent open.
-    let observed = crate::volume::binding::loaded_medium(config, device, &reads);
-    let chip_serial = observed
-        .as_ref()
+    let check = ReadCheck::check(conn, config, Operation::VolumeIdentify, device)?;
+    let mut drive = check.open(DEFAULT_BLOCK_SIZE, DriveOpen::Untimed)?;
+    let chip_serial = drive
+        .observed()
         .and_then(|(_, mam)| mam.serial.clone())
         .filter(|s| !s.is_empty());
-    let mut store = TapeStore::open_read(device, DEFAULT_BLOCK_SIZE)?;
+    let (store, site) = drive.parts();
     // Corroborated (ADR-0012, issue #193) where there is a catalog row to
     // compare against; the bare `volume_identify` stays the DB-less File 0
     // reader the heir path mirrors.
-    let id = write::volume_identify_corroborated(
-        conn,
-        &mut store,
-        ContactSite::new(
-            config,
-            Operation::VolumeIdentify,
-            device,
-            Medium::from_read(observed.as_ref().map(|(b, m)| (*b, m))),
-        )
-        .with_mam_reads(&reads),
-    )?;
+    let id = write::volume_identify_corroborated(conn, store, site)?;
     Ok((id, chip_serial))
 }
 
@@ -3157,25 +3145,10 @@ pub fn run(
             let device = read_device(config, device.as_deref())?;
             // Issue #166: same fact check as `Identify`, before the store
             // is opened.
-            let reads = crate::tape::mam_journal::MamReads::new(conn, Operation::VolumeReadSlices);
-            reads.check_read_contact(config, &device)?;
-            let observed = crate::volume::binding::loaded_medium(config, &device, &reads);
-            let mut store = TapeStore::open_read(&device, DEFAULT_BLOCK_SIZE)?;
-            let report = write::read_slices(
-                conn,
-                config,
-                from,
-                unit,
-                *version,
-                &mut store,
-                ContactSite::new(
-                    config,
-                    Operation::VolumeReadSlices,
-                    &device,
-                    Medium::from_read(observed.as_ref().map(|(b, m)| (*b, m))),
-                )
-                .with_mam_reads(&reads),
-            )?;
+            let check = ReadCheck::check(conn, config, Operation::VolumeReadSlices, &device)?;
+            let mut drive = check.open(DEFAULT_BLOCK_SIZE, DriveOpen::Untimed)?;
+            let (store, site) = drive.parts();
+            let report = write::read_slices(conn, config, from, unit, *version, store, site)?;
             if json_output {
                 crate::render::print_json(&serde_json::json!({
                     "from": from, "unit": unit,
@@ -3375,23 +3348,10 @@ pub fn run(
             let device = read_device(config, device.as_deref())?;
             // Issue #166: same fact check as `Identify`, before the store
             // is opened.
-            let reads = crate::tape::mam_journal::MamReads::new(conn, Operation::VolumeCompactRead);
-            reads.check_read_contact(config, &device)?;
-            let observed = crate::volume::binding::loaded_medium(config, &device, &reads);
-            let mut store = TapeStore::open_read(&device, DEFAULT_BLOCK_SIZE)?;
-            let report = write::compact_read(
-                conn,
-                config,
-                label,
-                &mut store,
-                ContactSite::new(
-                    config,
-                    Operation::VolumeCompactRead,
-                    &device,
-                    Medium::from_read(observed.as_ref().map(|(b, m)| (*b, m))),
-                )
-                .with_mam_reads(&reads),
-            )?;
+            let check = ReadCheck::check(conn, config, Operation::VolumeCompactRead, &device)?;
+            let mut drive = check.open(DEFAULT_BLOCK_SIZE, DriveOpen::Untimed)?;
+            let (store, site) = drive.parts();
+            let report = write::compact_read(conn, config, label, store, site)?;
             if json_output {
                 crate::render::print_json(
                     &serde_json::json!({"label": label, "slices_read": report.slices_read, "bytes_read": report.bytes_read}),
@@ -3515,34 +3475,21 @@ pub fn run(
             )?;
             // Issue #166: step 1 only reads, so it gets the same fact check
             // as every other read path, before its store is opened.
-            let reads = crate::tape::mam_journal::MamReads::new(conn, Operation::VolumeCompact);
-            reads.check_read_contact(config, &device)?;
+            //
+            // `Operation::VolumeCompact`, not `VolumeCompactRead`: this is
+            // step 1 of the interactive three-step command, and step 2 makes
+            // a SECOND, separate contact through `volume_write` (the
+            // read-only store must close first — the st driver refuses a
+            // second concurrent open), which is physically what happens.
+            let check = ReadCheck::check(conn, config, Operation::VolumeCompact, &device)?;
             println!("=== Step 1: Reading live slices from \"{label}\" ===");
             // Scoped so the read-only store (and its device fd) closes
             // before step 2 opens the same device for writing — the st
             // driver refuses a second concurrent open (EBUSY).
-            let observed = crate::volume::binding::loaded_medium(config, &device, &reads);
             let report = {
-                let mut store = TapeStore::open_read(&device, DEFAULT_BLOCK_SIZE)?;
-                // `Operation::VolumeCompact`, not `VolumeCompactRead`: this
-                // is step 1 of the interactive three-step command, and step 2
-                // makes a SECOND, separate contact through `volume_write`
-                // (the read-only store must close first — the st driver
-                // refuses a second concurrent open), which is physically
-                // what happens.
-                write::compact_read(
-                    conn,
-                    config,
-                    label,
-                    &mut store,
-                    ContactSite::new(
-                        config,
-                        Operation::VolumeCompact,
-                        &device,
-                        Medium::from_read(observed.as_ref().map(|(b, m)| (*b, m))),
-                    )
-                    .with_mam_reads(&reads),
-                )?
+                let mut drive = check.open(DEFAULT_BLOCK_SIZE, DriveOpen::Untimed)?;
+                let (store, site) = drive.parts();
+                write::compact_read(conn, config, label, store, site)?
             };
             println!(
                 "  Read {} ({})",
