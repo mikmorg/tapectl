@@ -873,7 +873,7 @@ pub fn plan_for_run_moving_to(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{LtoBackendConfig, TapectlPaths};
+    use crate::config::LtoBackendConfig;
     use crate::db;
     use rusqlite::params;
 
@@ -901,7 +901,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         // Two ~3 MiB units — both fit a 10 MiB tape as one batch.
         for name in ["alpha", "beta"] {
             let dir = root.path().join(name);
@@ -919,8 +918,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let config = config_with_tiny_backend();
         let (batches, refused) =
@@ -963,7 +961,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         for name in ["alpha", "beta"] {
             let dir = root.path().join(name);
             std::fs::create_dir_all(&dir).unwrap();
@@ -980,8 +977,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         // `alpha`: a current version (with no files recorded, so the disk
         // reads as changed) on two sealed volumes.
@@ -1074,7 +1070,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         let dir = root.path().join("huge");
         std::fs::create_dir_all(&dir).unwrap();
         // 4 KiB under 9 MiB, so the unit (its dotfile included) pads to
@@ -1091,8 +1086,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let mut config = config_with_tiny_backend();
         config.backends.lto[0].fill_ceiling = 0.9;
@@ -1129,7 +1123,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         for name in ["alpha", "beta", "gamma"] {
             let dir = root.path().join(name);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1146,8 +1139,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         // Two drives: a 10 MiB one (both units fit as one batch) and a 4 MiB
         // one (they cannot share a tape). The batch COUNT is the assertion,
@@ -1201,7 +1193,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         for name in ["alpha", "beta", "gamma"] {
             let dir = root.path().join(name);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1218,8 +1209,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let config = config_with_tiny_backend();
 
@@ -1273,7 +1263,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         for name in ["alpha", "beta", "gamma"] {
             let dir = root.path().join(name);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1290,8 +1279,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let config = config_with_tiny_backend();
 
@@ -1349,7 +1337,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         let dir = root.path().join("alpha");
         std::fs::create_dir_all(&dir).unwrap();
         // 20 MiB — bigger than `config_with_tiny_backend`'s 10 MiB
@@ -1372,8 +1359,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let config = config_with_tiny_backend();
 
@@ -1461,7 +1447,6 @@ mod tests {
             )
             .unwrap();
             let root = tempfile::tempdir().unwrap();
-            let home = tempfile::tempdir().unwrap();
             let dir = root.path().join("alpha");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("f.dat"), vec![0u8; 3 * 1024 * 1024]).unwrap();
@@ -1476,8 +1461,7 @@ mod tests {
                 snapshot_command: None,
                 release_command: None,
             };
-            let paths = TapectlPaths::new(home.path().to_path_buf());
-            super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+            super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
             let before: i64 = conn
                 .query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get(0))
@@ -1545,7 +1529,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         let dir = root.path().join("alpha");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("f.dat"), vec![0u8; 3 * 1024 * 1024]).unwrap();
@@ -1560,8 +1543,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let before: i64 = conn
             .query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get(0))
@@ -1656,7 +1638,6 @@ mod tests {
         .unwrap();
 
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         let dir = root.path().join("alpha");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("f.dat"), vec![0u8; 3 * 1024 * 1024]).unwrap();
@@ -1671,8 +1652,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let before: i64 = conn
             .query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get(0))
@@ -1858,7 +1838,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         let dir = root.path().join("alpha");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("f.dat"), vec![0u8; 3 * 1024 * 1024]).unwrap();
@@ -1873,8 +1852,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let config = config_with_tiny_backend();
         let (run, budget) = plan_for_run(
@@ -1922,7 +1900,6 @@ mod tests {
             .unwrap();
         }
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         let dir = root.path().join("alpha");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("f.dat"), vec![0u8; 3 * 1024 * 1024]).unwrap();
@@ -1937,8 +1914,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let config = config_with_tiny_backend();
 
@@ -2044,7 +2020,6 @@ mod tests {
         .unwrap();
 
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         for name in ["alpha", "beta", "gamma"] {
             let dir = root.path().join(name);
             std::fs::create_dir_all(&dir).unwrap();
@@ -2061,8 +2036,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let config = config_with_tiny_backend();
 
@@ -2114,7 +2088,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         let dir = root.path().join("alpha");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("f.dat"), vec![0u8; 3 * 1024 * 1024]).unwrap();
@@ -2129,8 +2102,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let config = config_with_tiny_backend();
 
@@ -2509,8 +2481,7 @@ compression = "bogus"
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(conn, &lib, false, &[]).unwrap();
         (lib, root, home)
     }
 
