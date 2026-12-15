@@ -991,6 +991,13 @@ fn remove_and_account(path: &Path, report: &mut CleanReport) {
 /// `archive_base_prefix` (issue #54): every slice is
 /// `{base}.{N}.tar.age`, so `{base}.` (not the bare base) is the real
 /// filesystem prefix, keeping `_s1` from prefix-matching `_s10.1.tar.age`.
+///
+/// And a slice `volume read-slices` brought back that no row names any more:
+/// `clone-<label>-<uuid>/slice_<id>.dat` for one of the set's own slice ids
+/// (item 350 Q44's residual, review round 2). A slice read back twice is
+/// recorded at the second read's path, and the first read's file (the path
+/// a write session froze, perhaps rotted and marked) is left behind; the
+/// slice id is the set's own, so nothing live of another set can match.
 fn find_prefix_orphans(
     conn: &Connection,
     staging_dir: &Path,
@@ -998,19 +1005,35 @@ fn find_prefix_orphans(
 ) -> Result<Vec<PathBuf>> {
     let resolved = conn
         .query_row(
-            "SELECT u.uuid, sn.version
+            "SELECT u.uuid, sn.version,
+                    (SELECT group_concat(sl.id) FROM stage_slices sl
+                      WHERE sl.stage_set_id = ss.id)
              FROM stage_sets ss
              JOIN snapshots sn ON sn.id = ss.snapshot_id
              JOIN units u ON u.id = sn.unit_id
              WHERE ss.id = ?1",
             params![stage_set_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
         )
         .ok();
 
-    let Some((uuid, version)) = resolved else {
+    let Some((uuid, version, slice_ids)) = resolved else {
         return Ok(Vec::new());
     };
+    // `slice_<id>.dat`, the name a recovery read gives each slice it stages.
+    let read_back_names: Vec<String> = slice_ids
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("slice_{id}.dat"))
+        .collect();
 
     let prefix = crate::staging::archive_base_prefix(&uuid, version, stage_set_id);
     let mut found = Vec::new();
@@ -1019,6 +1042,13 @@ fn find_prefix_orphans(
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with(&prefix) && name.ends_with(crate::staging::SLICE_SUFFIX) {
                 found.push(entry.path());
+            } else if name.starts_with("clone-") && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                for slice in &read_back_names {
+                    let path = entry.path().join(slice);
+                    if path.is_file() {
+                        found.push(path);
+                    }
+                }
             }
         }
     }
@@ -2105,6 +2135,51 @@ mod tests {
             params![stage_set_id, snapshot_id, volume_id, status],
         )
         .unwrap();
+    }
+
+    /// Item 350 Q44's residual (review round 2): a slice `volume
+    /// read-slices` brought back twice is recorded at the second read's
+    /// `clone-<label>-<uuid>/slice_<id>.dat`, and the first read's file
+    /// (the path a write session froze, rotted and marked) has no row. When
+    /// the set is released, that file and its mark go with it: the slice id
+    /// is the set's own. A file named for another slice id stays.
+    #[test]
+    fn a_released_set_takes_a_frozen_read_back_copy_of_its_slice_with_it() {
+        let (conn, stage_set_id, _path, dir) = seed_stage_set();
+        let id = slice_id(&conn, stage_set_id, 1);
+        let read_into = |clone: &str, name: &str| -> PathBuf {
+            let d = dir.path().join(clone);
+            fs::create_dir_all(&d).unwrap();
+            let p = d.join(name);
+            fs::write(&p, b"staged slice bytes").unwrap();
+            p
+        };
+        let frozen = read_into("clone-V-OLD-u-uuid", &format!("slice_{id}.dat"));
+        crate::staging::mark_hash_mismatch(&frozen, "volume \"V-PAUSED\" wrote it as tape file 9")
+            .unwrap();
+        let now = read_into("clone-V-NEW-u-uuid", &format!("slice_{id}.dat"));
+        let foreign = read_into("clone-V-OLD-u-uuid", &format!("slice_{}.dat", id + 1000));
+        conn.execute(
+            "UPDATE stage_slices SET staging_path = ?1 WHERE id = ?2",
+            params![now.to_string_lossy(), id],
+        )
+        .unwrap();
+        seed_write(&conn, stage_set_id, "V1", "completed");
+
+        let report =
+            clean_staging(&conn, &config_for(dir.path()), false, CleanScope::Whole).unwrap();
+        assert_eq!(report.sets_cleaned, 1, "{report:?}");
+        assert!(!now.exists(), "the recorded copy is released");
+        assert!(
+            !frozen.exists(),
+            "the frozen read-back copy goes with its set"
+        );
+        assert!(
+            !crate::staging::hash_mismatch_marker(&frozen).exists(),
+            "and its mark"
+        );
+        assert!(foreign.exists(), "another slice's file stays");
+        assert_eq!(report.files_removed, 2, "{report:?}");
     }
 
     #[test]
