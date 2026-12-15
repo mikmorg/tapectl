@@ -5,6 +5,7 @@
 //! the missing-backend failure self-explanatory and put a commented example in
 //! a fresh `init`; this is the command that fills it in.
 
+use crate::cli::Globals;
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
 
@@ -74,9 +75,13 @@ pub(crate) fn add(
     generation: &str,
     capacity_override: Option<&str>,
     enospc_buffer: Option<&str>,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     crate::naming::validate_backend_name(name)?;
     if device_sg.is_some_and(|sg| sg.trim().is_empty()) {
         return Err(TapectlError::Other(
@@ -449,8 +454,7 @@ mod tests {
             "LTO-6",
             None,
             None,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -485,8 +489,7 @@ mod tests {
             "LTO-6",
             None,
             None,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("drive-a"), "{err}");
@@ -513,8 +516,7 @@ mod tests {
             "LTO-6",
             None,
             None,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("drive-a"), "{err}");
@@ -537,8 +539,7 @@ mod tests {
             "LTO-6",
             None,
             None,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -562,8 +563,7 @@ mod tests {
             "LTO-6",
             None,
             None,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -598,8 +598,7 @@ mod tests {
             "LTO-7-M8",
             None,
             None,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -629,8 +628,7 @@ mod tests {
             "LTO-8",
             None,
             None,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -655,8 +653,7 @@ mod tests {
             "not-a-generation",
             None,
             None,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         assert!(!err.to_string().contains("LTO-7-M8"), "{err}");
@@ -681,8 +678,7 @@ mod tests {
             "LTO-6",
             None,
             None,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -708,8 +704,7 @@ mod tests {
             "LTO-6",
             None,
             None,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("--device-sg is empty"), "{err}");

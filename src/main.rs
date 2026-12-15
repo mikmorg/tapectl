@@ -586,7 +586,7 @@ fn run(
     // command holding the drive exits 75 having touched nothing at all; it
     // opens the catalog itself once it holds the lock.
     if let Commands::Drive { ref command } = cli.command {
-        let exit_code = cli::drive::run(&paths, &cfg, command, cli.json, cli.dry_run)?;
+        let exit_code = cli::drive::run(&paths, &cfg, command, globals)?;
         exit_if_nonzero(exit_code);
         return Ok(());
     }

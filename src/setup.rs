@@ -1252,8 +1252,7 @@ impl Setup<'_> {
             &generation.generation,
             None,
             None,
-            false,
-            false,
+            crate::cli::Globals::default(),
         )?;
         self.changed = true;
         Ok(())
