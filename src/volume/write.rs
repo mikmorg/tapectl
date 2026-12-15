@@ -9755,7 +9755,7 @@ fn check_staged_slices(conn: &Connection, only: Option<&[i64]>) -> Result<()> {
     let mut report = String::new();
     let mut mismatched = String::new();
     for (stage_set_id, unit_id, name, version, unit_status) in sets {
-        let problems = staging::staged_slice_problems_for_write(conn, stage_set_id)?;
+        let problems = staging::staged_slice_problems(conn, stage_set_id)?;
         if problems.on_disk.is_empty() && problems.mismatched.is_empty() {
             continue;
         }
@@ -14498,6 +14498,7 @@ mod tests {
         assert!(
             staging::staged_slice_problems(&conn, set_id)
                 .unwrap()
+                .listed()
                 .is_empty(),
             "the staged set is whole on disk"
         );
@@ -27085,9 +27086,7 @@ mod tests {
             /// slice rotted and marked since, and a sealed copy `RI-COPY`
             /// holding that slice row ([`sealed_copy`]): the stop, the
             /// frozen path, the bytes the slice should hold, and the copy.
-            fn rotted_with_a_copy(
-                label: &str,
-            ) -> (Stopped, std::path::PathBuf, Vec<u8>, MemStore) {
+            fn rotted_with_a_copy(label: &str) -> (Stopped, std::path::PathBuf, Vec<u8>, MemStore) {
                 let mut store = Faulty {
                     inner: MemStore::new(512 * 1024),
                     fault: Fault::WriteIo,
@@ -27169,7 +27168,11 @@ mod tests {
                         .find(&format!("`tapectl volume resume {label}`"))
                         .unwrap_or_else(|| panic!("names the resume: {text}"));
                     assert!(read_back < resume, "read back, then resume: {text}");
-                    for not in ["tapectl volume abort", "tapectl volume write", "stage clean"] {
+                    for not in [
+                        "tapectl volume abort",
+                        "tapectl volume write",
+                        "stage clean",
+                    ] {
                         assert!(!text.contains(not), "{not}: {text}");
                     }
                 }
@@ -27215,7 +27218,9 @@ mod tests {
                 let (s, frozen, good, _restored) = rotted_then_read_back(label);
                 let recorded: String = s
                     .conn
-                    .query_row("SELECT sha256_encrypted FROM stage_slices", [], |r| r.get(0))
+                    .query_row("SELECT sha256_encrypted FROM stage_slices", [], |r| {
+                        r.get(0)
+                    })
                     .unwrap();
 
                 let mut fresh = MemStore::new(512 * 1024);
@@ -27254,7 +27259,9 @@ mod tests {
                 let before = contacts(&s.conn);
                 let mut fresh = MemStore::new(512 * 1024);
                 let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
-                let msg = r.expect_err("a file of another size is refused").to_string();
+                let msg = r
+                    .expect_err("a file of another size is refused")
+                    .to_string();
                 assert!(
                     msg.contains(&restored.display().to_string())
                         && msg.contains(&format!("{} bytes", good.len() - 1))

@@ -335,7 +335,9 @@ pub(crate) fn stage_set_has_live_slices(status: &str) -> bool {
 /// `volume write` used to keep the slices that still had a path and write
 /// them as the whole unit, and coverage counts writes, not slices — a
 /// partial unit sealed as a full copy. One description per problem, each
-/// naming the slice; the caller names the set.
+/// naming the slice; the caller names the set. By kind
+/// ([`SliceProblems`]), with the slices named, so a remedy needs no second
+/// look at them ([`incomplete_set_remedy_knowing`]).
 ///
 /// **A slice released on its own is not missing** (1.7.0, issue #478;
 /// ADR-0012 item 129): a set that holds a range is released slice by slice
@@ -346,24 +348,13 @@ pub(crate) fn stage_set_has_live_slices(status: &str) -> bool {
 /// rules. Whether a released slice is one a write still needs is the
 /// planner's question (it refuses an owed slice that was released).
 ///
-/// **And a slice marked by a write's hash mismatch** that still does not
-/// match ([`staged_slice_problems_for_write`]'s `mismatched`, after the
-/// rest): what `volume write` refuses, `stage list` shows (ADR-0012 item 349
-/// Q38, #402's intent).
-pub(crate) fn staged_slice_problems(conn: &Connection, stage_set_id: i64) -> Result<Vec<String>> {
-    Ok(slice_problems(conn, stage_set_id, true)?.listed())
-}
-
-/// What is wrong with a `'staged'` set's slices, as `volume write` judges
-/// them before contact, by kind: missing, unrecorded or the wrong size, and
-/// each slice a write marked when its bytes did not match their recorded
-/// hash ([`mark_hash_mismatch`], W3, ADR-0012 item 347 Q18) that still does
-/// not. A marked slice is hashed again here (the only slice this check reads
-/// in full); one that matches now has its mark removed and is not a problem.
-pub(crate) fn staged_slice_problems_for_write(
-    conn: &Connection,
-    stage_set_id: i64,
-) -> Result<SliceProblems> {
+/// **And a slice marked by a write's hash mismatch** ([`mark_hash_mismatch`],
+/// W3, ADR-0012 item 347 Q18) that still does not match (`mismatched`): a
+/// marked slice is hashed again here (the only slice this check reads in
+/// full); one that matches now has its mark removed and is not a problem.
+/// What `volume write` refuses before contact, `stage list` shows (ADR-0012
+/// item 349 Q38, #402's intent).
+pub(crate) fn staged_slice_problems(conn: &Connection, stage_set_id: i64) -> Result<SliceProblems> {
     slice_problems(conn, stage_set_id, true)
 }
 
@@ -477,7 +468,7 @@ pub(crate) fn hash_mismatch_marker(slice: &Path) -> PathBuf {
 
 /// Mark `slice` as one whose bytes did not match their recorded hash, with
 /// `what` (the volume that wrote it and its tape file), so the next write
-/// refuses it before the tape moves ([`staged_slice_problems_for_write`]).
+/// refuses it before the tape moves ([`staged_slice_problems`]).
 /// Returns where the mark is.
 pub(crate) fn mark_hash_mismatch(slice: &Path, what: &str) -> std::io::Result<PathBuf> {
     let marker = hash_mismatch_marker(slice);
@@ -495,7 +486,7 @@ fn still_mismatched(number: i64, slice: &Path, sha256: &str) -> Option<String> {
 /// with the staged file `slice` when it is marked and its bytes still do not
 /// hash to `sha256`, worded after a `slice N: ` its caller puts first; `None`
 /// when it carries no mark, or matches again (the mark is then removed).
-/// [`staged_slice_problems_for_write`] asks it of a set's recorded paths;
+/// [`staged_slice_problems`] asks it of a set's recorded paths;
 /// `volume resume` of the paths its session froze (ADR-0012 item 349 Q38).
 pub(crate) fn marked_mismatch(slice: &Path, sha256: &str) -> Option<String> {
     let marker = hash_mismatch_marker(slice);
@@ -7369,7 +7360,7 @@ mod tests {
             .unwrap();
         }
 
-        let problems = staged_slice_problems(&conn, 1).unwrap();
+        let problems = staged_slice_problems(&conn, 1).unwrap().listed();
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(
             problems[0].starts_with("slice 2:"),
@@ -7382,7 +7373,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            staged_slice_problems(&conn, 1).unwrap(),
+            staged_slice_problems(&conn, 1).unwrap().listed(),
             ["slice 2: no staged file recorded"],
             "a NULL path with no released_at is still refused"
         );
@@ -7393,7 +7384,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            staged_slice_problems(&conn, 1).unwrap().is_empty(),
+            staged_slice_problems(&conn, 1).unwrap().listed().is_empty(),
             "released slices are accepted, and slice 3's file is whole"
         );
     }

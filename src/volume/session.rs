@@ -14831,7 +14831,11 @@ mod tests {
                     1,
                     "one resume: {text}"
                 );
-                for not in ["tapectl volume abort", "tapectl volume write", "stage clean"] {
+                for not in [
+                    "tapectl volume abort",
+                    "tapectl volume write",
+                    "stage clean",
+                ] {
                     assert!(!text.contains(not), "{not}: {text}");
                 }
             }
@@ -14891,7 +14895,12 @@ mod tests {
                 .layout
                 .entries
                 .iter()
-                .find(|e| e.kind == ZoneKind::Slice { stage_slice_id: slice.slice_id })
+                .find(|e| {
+                    e.kind
+                        == ZoneKind::Slice {
+                            stage_slice_id: slice.slice_id,
+                        }
+                })
                 .unwrap();
             let text = hash_mismatch_reason(
                 &s.conn,
@@ -14945,19 +14954,35 @@ mod tests {
 
             let mixed = refusal(&s);
             let abort = at(&mixed, &format!("`tapectl volume abort {label}`"));
-            let a_back = at(&mixed, "tapectl volume read-slices a --from COPY-A --version 1");
+            let a_back = at(
+                &mixed,
+                "tapectl volume read-slices a --from COPY-A --version 1",
+            );
             let b_again = at(&mixed, "tapectl stage clean --unit b --version 1 --force");
             let write = at(&mixed, &format!("`tapectl volume write {label}`"));
-            assert!(abort < a_back && a_back < b_again && b_again < write, "{mixed}");
+            assert!(
+                abort < a_back && a_back < b_again && b_again < write,
+                "{mixed}"
+            );
             assert!(!mixed.contains("tapectl volume resume"), "{mixed}");
 
             copy_holding(&s, b, &b.slices[0], "COPY-B");
             let both = refusal(&s);
-            let a_back = at(&both, "tapectl volume read-slices a --from COPY-A --version 1");
-            let b_back = at(&both, "tapectl volume read-slices b --from COPY-B --version 1");
+            let a_back = at(
+                &both,
+                "tapectl volume read-slices a --from COPY-A --version 1",
+            );
+            let b_back = at(
+                &both,
+                "tapectl volume read-slices b --from COPY-B --version 1",
+            );
             let resume = at(&both, &format!("`tapectl volume resume {label}`"));
             assert!(a_back < b_back && b_back < resume, "{both}");
-            for not in ["tapectl volume abort", "tapectl volume write", "stage clean"] {
+            for not in [
+                "tapectl volume abort",
+                "tapectl volume write",
+                "stage clean",
+            ] {
                 assert!(!both.contains(not), "{not}: {both}");
             }
         }

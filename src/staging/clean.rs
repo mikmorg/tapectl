@@ -1090,7 +1090,7 @@ pub fn staging_status(conn: &Connection) -> Result<Vec<StagingInfo>> {
                 }
             }
         }
-        let problems = crate::staging::staged_slice_problems_for_write(conn, info.stage_set_id)?;
+        let problems = crate::staging::staged_slice_problems(conn, info.stage_set_id)?;
         let bad = problems.bad.clone();
         info.on_disk_problems = problems.listed();
         if !info.on_disk_problems.is_empty() {
@@ -1166,8 +1166,14 @@ fn remedy_in_open_sessions(
             .iter()
             .map(|l| format!("tapectl volume abort {l}"))
             .collect();
-        parts.push(crate::staging::read_back_commands(unit_name, version, &from));
-        parts.extend(interrupted.iter().map(|l| format!("tapectl volume resume {l}")));
+        parts.push(crate::staging::read_back_commands(
+            unit_name, version, &from,
+        ));
+        parts.extend(
+            interrupted
+                .iter()
+                .map(|l| format!("tapectl volume resume {l}")),
+        );
         parts.extend(
             planned
                 .iter()
@@ -1218,7 +1224,10 @@ fn remedy_in_open_sessions(
 /// not open in this sense, nor is a finished one. [`release_blocker`]
 /// answers one volume per set for `stage clean`; this answers every one, per
 /// slice (ADR-0012 item 350 Q44).
-fn open_sessions_carrying(conn: &Connection, stage_slice_ids: &[i64]) -> Result<Vec<(String, bool)>> {
+fn open_sessions_carrying(
+    conn: &Connection,
+    stage_slice_ids: &[i64],
+) -> Result<Vec<(String, bool)>> {
     if stage_slice_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -3377,7 +3386,14 @@ mod tests {
         );
         crate::staging::mark_hash_mismatch(&files[0], "volume \"V-A\" wrote it as tape file 9")
             .unwrap();
-        seed_carrying(&conn, stage_set_id, "V-A", "interrupted", &[one, two], "pending");
+        seed_carrying(
+            &conn,
+            stage_set_id,
+            "V-A",
+            "interrupted",
+            &[one, two],
+            "pending",
+        );
         seed_carrying(&conn, stage_set_id, "V-C", "interrupted", &[two], "pending");
         seed_carrying(&conn, stage_set_id, "V-B", "interrupted", &[one], "pending");
         let remedy = |conn: &Connection| -> String {
