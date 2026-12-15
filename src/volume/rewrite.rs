@@ -1234,28 +1234,20 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
     }
 
     fn read(&self, source: &str) -> Result<CompactReadReport> {
-        use crate::store::TapeStore;
-        use crate::tape::contact::{ContactSite, Medium, Operation};
+        use crate::tape::contact::Operation;
+        use crate::tape::contact_runner::{DriveOpen, ReadCheck};
         // The same fact check every read path runs, before the store opens
         // (issue #166), and the contact `compact-read` makes — recorded as
         // this command's: `volume rewrite`.
-        let reads = crate::tape::mam_journal::MamReads::new(self.conn, Operation::VolumeRewrite);
-        reads.check_read_contact(self.config, self.device)?;
-        let observed = crate::volume::binding::loaded_medium(self.config, self.device, &reads);
-        let mut store = TapeStore::open_read(self.device, crate::cli::volume::DEFAULT_BLOCK_SIZE)?;
-        write::compact_read(
+        let check = ReadCheck::check(
             self.conn,
             self.config,
-            source,
-            &mut store,
-            ContactSite::new(
-                self.config,
-                Operation::VolumeRewrite,
-                self.device,
-                Medium::from_read(observed.as_ref().map(|(b, m)| (*b, m))),
-            )
-            .with_mam_reads(&reads),
-        )
+            Operation::VolumeRewrite,
+            self.device,
+        )?;
+        let mut drive = check.open(crate::cli::volume::DEFAULT_BLOCK_SIZE, DriveOpen::Untimed)?;
+        let (store, site) = drive.parts();
+        write::compact_read(self.conn, self.config, source, store, site)
     }
 
     fn erase(&self, confirm_label: &str, cartridge_serial: Option<&str>) -> Result<EraseReport> {

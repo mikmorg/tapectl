@@ -23,9 +23,7 @@ use tapectl::db;
 use tapectl::store::{MemStore, Tier};
 use tapectl::tape::contact::{ContactSite, Medium, Operation};
 use tapectl::volume::rebuild;
-use tapectl::volume::restore::{
-    restore_file_from_store_for_tests, restore_unit_from_store_for_tests, RestoreOptions,
-};
+use tapectl::volume::restore::{restore, RestoreDrive, RestoreOptions, RestoreRequest};
 use tapectl::volume::write::volume_verify_with_store;
 
 use crate::heir::Heir;
@@ -475,16 +473,17 @@ pub fn restore_unit_of_every_recorded_unit_gives_what_expected_says(f: &Fixture)
             keys: vec![key_file(f, key_name_of(f, &u.tenant))],
             ..RestoreOptions::default()
         };
-        let report = restore_unit_from_store_for_tests(
+        let report = restore(
             &home.conn,
             &home.paths,
             &home.config,
-            &u.name,
-            &want.tape.label,
-            u.version,
-            &dir,
-            &options,
-            &mut tape,
+            &RestoreRequest {
+                from: Some(&want.tape.label),
+                version: Some(u.version),
+                options,
+                ..RestoreRequest::unit(&u.name, &dir.to_string_lossy())
+            },
+            RestoreDrive::over("memstore", &mut tape),
         )
         .unwrap_or_else(|e| panic!("{}: restore unit {} failed: {e}", f.dir().display(), u.name));
         assert!(
@@ -511,17 +510,17 @@ pub fn restore_file_of_one_recorded_file_gives_what_expected_says(f: &Fixture) {
             keys: vec![key_file(f, key_name_of(f, &u.tenant))],
             ..RestoreOptions::default()
         };
-        let report = restore_file_from_store_for_tests(
+        let report = restore(
             &home.conn,
             &home.paths,
             &home.config,
-            &u.name,
-            name,
-            &want.tape.label,
-            u.version,
-            dest.path(),
-            &options,
-            &mut tape,
+            &RestoreRequest {
+                from: Some(&want.tape.label),
+                version: Some(u.version),
+                options,
+                ..RestoreRequest::file(&u.name, name, &dest.path().to_string_lossy())
+            },
+            RestoreDrive::over("memstore", &mut tape),
         )
         .unwrap_or_else(|er| panic!("{}: restore file {name} failed: {er}", f.dir().display()));
         assert!(report.success, "{}: restore file {name}", f.dir().display());

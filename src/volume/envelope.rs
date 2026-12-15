@@ -221,7 +221,7 @@ impl From<TapectlError> for OpenError {
 /// envelope carries `catalog.db` and is not bounded by anything small (the
 /// H9 whole-object class, issues #32/#35/#87). The tape's block padding is
 /// trimmed on the way out using the front index's `size_bytes`, exactly as
-/// `volume::raw::restore_raw` does — an envelope without a recorded size is
+/// `volume::raw::restore_raw_selected` does — an envelope without a recorded size is
 /// unreadable as ciphertext and reported as such rather than guessed at.
 ///
 /// The trimmed ciphertext is hashed as it streams and checked against the

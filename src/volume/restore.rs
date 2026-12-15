@@ -22,13 +22,16 @@ use crate::volume::restore_record::{self, RestoreRecord, TarReport};
 mod decode;
 mod fill;
 mod reader;
+mod request;
 #[cfg(test)]
 pub(crate) mod short_tape;
 mod span;
 mod supply;
+pub use request::{RestoreDrive, RestoreRequest, RestoreSetRequest, UnitSet};
+#[cfg(test)]
 use supply::FixedBay;
 pub use supply::Substitution;
-use supply::{Bay, DeviceBay, Supply};
+use supply::{Bay, Supply};
 
 /// What a restore through `restore unit`'s one drive path is FOR — the whole
 /// unit, or one file out of it (issue #306).
@@ -36,12 +39,12 @@ use supply::{Bay, DeviceBay, Supply};
 /// `restore file` reaches the drive through the same seam as `restore unit`
 /// (one contact, one health reading, `Operation::RestoreUnit`), and the
 /// `restores` row it writes says `kind = 'file'`. Carrying the target through
-/// the seam, rather than having `restore_file` copy the one entry out
+/// the seam, rather than having `restore file` copy the one entry out
 /// AFTER the seam returns, puts the placing of that entry INSIDE the
 /// recorded span: a "file not found in restored unit" is then a `failed`
 /// row, not an `ok` row beside a non-zero exit.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum RestoreTarget<'a> {
+pub enum RestoreTarget<'a> {
     /// The whole unit, extracted straight into `dest_dir`.
     Unit { dest_dir: &'a str },
     /// One entry: tar extracts just it (and a hard link's target) into the
@@ -203,7 +206,7 @@ struct RestoreTrace {
 }
 
 /// Removes the restore scratch directory when it goes out of scope, on every
-/// path out of [`restore_unit`] — success, `?`, panic (issue #102).
+/// path out of [`restore`] — success, `?`, panic (issue #102).
 ///
 /// The scratch directory holds **decrypted** plaintext: the one file `restore
 /// file` extracts before it places it, and what a repair from another copy
@@ -278,61 +281,75 @@ fn make_removable(dir: &Path) {
     }
 }
 
-/// Restore a unit from a volume to a destination directory.
-// 11 args reflects the CLI's flat shape (unit/volume/dest/device/block_size/
-// version/dry_run/options alongside conn/paths/config); interim allow. This used to carry a
-// comment blaming the count on "the store read seam in #71 (epic #20)" —
-// wrong: #71 was closed and scoped only to the write-side execute/confirm
-// seam. The read seam migrated here directly (issue #85): per-slice tape
-// access below now goes through `Store::read_file` via `read_slice`,
-// not a bespoke `TapeDevice` call.
-#[allow(clippy::too_many_arguments)]
-pub fn restore_unit(
+/// `restore unit` and `restore file`: the whole of a unit, or one file out of
+/// it, from the volume `req.from` names or, with none, from the tape that is
+/// loaded (issue #435), through `drive`.
+///
+/// A dry run with no volume named opens no drive, so it cannot read which
+/// tape is loaded: it previews from the one volume this catalog has holding
+/// the unit ([`sole_holder`], ADR-0012 item 220), and names it; several are
+/// refused, listed, for `--from` to pick one.
+///
+/// `restore file` takes the same drive path as `restore unit`, so it is one
+/// contact and one reading, never two: tar extracts the one entry into the
+/// restore's scratch directory and it is placed into its directory inside
+/// the same recorded span ([`RestoreTarget::File`], issue #306). It used to
+/// extract the WHOLE unit into a `tempfile` directory in $TMPDIR (issue
+/// #406).
+///
+/// Per-slice tape access goes through `Store::read_file` via `read_slice`
+/// (the read seam, issue #85), not a bespoke `TapeDevice` call.
+pub fn restore(
     conn: &Connection,
     paths: &TapectlPaths,
     config: &Config,
-    unit_name: &str,
-    volume_label: &str,
-    dest_dir: &str,
-    device: &str,
-    block_size: usize,
-    version: Option<i64>,
-    dry_run: bool,
-    options: &RestoreOptions,
+    req: &RestoreRequest<'_>,
+    drive: RestoreDrive<'_>,
 ) -> Result<RestoreReport> {
-    restore_through_drive(
-        conn,
-        paths,
-        config,
-        unit_name,
-        volume_label,
-        RestoreTarget::Unit { dest_dir },
-        options,
-        device,
-        block_size,
-        version,
-        dry_run,
-    )
+    let only_holder = match (req.from, req.dry_run) {
+        (None, true) => {
+            let label = sole_holder(conn, req.unit, req.version)?;
+            eprintln!(
+                "no --from given: previewing from {label}, the one volume this catalog has \
+                 holding \"{}\"",
+                req.unit
+            );
+            Some(label)
+        }
+        _ => None,
+    };
+    match only_holder.as_deref().or(req.from) {
+        Some(volume_label) => restore_through_drive(conn, paths, config, req, volume_label, drive),
+        None => drive.reach(conn, config, Operation::RestoreUnit, |bay, site| {
+            restore_unit_from_loaded_bay(
+                conn,
+                paths,
+                config,
+                req.unit,
+                req.target,
+                &req.options,
+                req.version,
+                bay,
+                site,
+            )
+        }),
+    }
 }
 
-/// [`restore_unit`] and [`restore_file`]'s one path to the drive: resolve
-/// the version, run the [`preflight`] that may refuse with no tape contact,
-/// take the two MAM reads, open the store, and hand off to the store seam
-/// with the [`RestoreTarget`] that says which of the two this is.
-#[allow(clippy::too_many_arguments)]
+/// [`restore`]'s one path to the drive for a named volume, `restore unit`'s
+/// and `restore file`'s alike: resolve the version, run the [`preflight`]
+/// that may refuse with no tape contact, then reach the drive
+/// ([`RestoreDrive::reach`]: the two MAM reads, the store) and hand off to the
+/// store seam with the [`RestoreTarget`] that says which of the two this is.
 fn restore_through_drive(
     conn: &Connection,
     paths: &TapectlPaths,
     config: &Config,
-    unit_name: &str,
+    req: &RestoreRequest<'_>,
     volume_label: &str,
-    target: RestoreTarget<'_>,
-    options: &RestoreOptions,
-    device: &str,
-    block_size: usize,
-    version: Option<i64>,
-    dry_run: bool,
+    drive: RestoreDrive<'_>,
 ) -> Result<RestoreReport> {
+    let (unit_name, target, options) = (req.unit, req.target, &req.options);
     let (selection, plan) = plan_before_tape(
         conn,
         config,
@@ -340,10 +357,10 @@ fn restore_through_drive(
         volume_label,
         target,
         options,
-        version,
+        req.version,
     )?;
 
-    if dry_run {
+    if req.dry_run {
         return Ok(RestoreReport {
             unit_name: unit_name.to_string(),
             volume_label: volume_label.to_string(),
@@ -361,25 +378,7 @@ fn restore_through_drive(
         });
     }
 
-    // Issue #166: refuse before the store is opened if this drive cannot
-    // read the loaded medium. Proceeds silently with no configured backend
-    // or nothing detected — the DR machine with keys and no `drive add`
-    // yet (ADR-0005), same leniency as the MAM read just below.
-    //
-    // Both MAM reads are held and journalled when the contact opens (issue
-    // #297). `DeviceBay::load` takes them, then opens the store read-only,
-    // positioned at BOT: reading the MAM opens the device read-only and drops
-    // the fd, and the st driver refuses a second concurrent open, so they
-    // come first. LENIENT — no configured backend yields an absence, which is
-    // the DR machine.
-    let mut bay = DeviceBay {
-        device,
-        block_size,
-        operation: Operation::RestoreUnit,
-        store: None,
-    };
-    let arrival = bay.load(conn, config)?;
-    arrival.with_site(config, Operation::RestoreUnit, device, |site| {
+    drive.reach(conn, config, Operation::RestoreUnit, |bay, site| {
         restore_unit_from_bay(
             conn,
             paths,
@@ -389,8 +388,8 @@ fn restore_through_drive(
             selection.version,
             target,
             options,
-            &mut bay,
-            *site,
+            bay,
+            site,
         )
     })
 }
@@ -444,109 +443,6 @@ fn plan_before_tape(
         check_restore_space(Path::new(target.destination()), &scratch, &plan)?;
     }
     Ok((selection, plan))
-}
-
-/// Open the drive for a restore that names no volume (issue #435) and hand
-/// `body` the bay and the contact site: the same four steps, in the same
-/// order, as [`restore_through_drive`] and [`restore_units`] take for a
-/// named volume — the no-medium check first, both MAM reads held for the
-/// contact, then the read-only store. One function so `restore unit`,
-/// `restore file` and `restore volume` cannot open the drive three ways.
-fn with_loaded_drive<R>(
-    conn: &Connection,
-    config: &Config,
-    device: &str,
-    block_size: usize,
-    operation: Operation,
-    body: impl FnOnce(&mut dyn Bay, ContactSite<'_>) -> Result<R>,
-) -> Result<R> {
-    let mut bay = DeviceBay {
-        device,
-        block_size,
-        operation,
-        store: None,
-    };
-    let arrival = bay.load(conn, config)?;
-    arrival.with_site(config, operation, device, |site| body(&mut bay, *site))
-}
-
-/// [`restore_unit`] for the tape that is loaded, named by no `--from` (issue
-/// #435): File 0 identifies the volume. Never a dry run — a preview that
-/// opens no drive cannot know the volume — so the CLI refuses that before
-/// it gets here.
-#[allow(clippy::too_many_arguments)]
-pub fn restore_unit_from_loaded(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    unit_name: &str,
-    dest_dir: &str,
-    device: &str,
-    block_size: usize,
-    version: Option<i64>,
-    options: &RestoreOptions,
-) -> Result<RestoreReport> {
-    with_loaded_drive(
-        conn,
-        config,
-        device,
-        block_size,
-        Operation::RestoreUnit,
-        |bay, site| {
-            restore_unit_from_loaded_bay(
-                conn,
-                paths,
-                config,
-                unit_name,
-                RestoreTarget::Unit { dest_dir },
-                options,
-                version,
-                bay,
-                site,
-            )
-        },
-    )
-}
-
-/// [`restore_file`] for the tape that is loaded; see
-/// [`restore_unit_from_loaded`]. Returns the report so the caller can name
-/// the volume that was chosen.
-#[allow(clippy::too_many_arguments)]
-pub fn restore_file_from_loaded(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    unit_name: &str,
-    file_path: &str,
-    dest_dir: &str,
-    device: &str,
-    block_size: usize,
-    version: Option<i64>,
-    options: &RestoreOptions,
-) -> Result<RestoreReport> {
-    with_loaded_drive(
-        conn,
-        config,
-        device,
-        block_size,
-        Operation::RestoreUnit,
-        |bay, site| {
-            restore_unit_from_loaded_bay(
-                conn,
-                paths,
-                config,
-                unit_name,
-                RestoreTarget::File {
-                    file_path,
-                    dest_dir,
-                },
-                options,
-                version,
-                bay,
-                site,
-            )
-        },
-    )
 }
 
 /// The loaded-tape restore, minus the drive: read File 0 ONCE off `store`,
@@ -963,7 +859,7 @@ fn restore_free_bytes(dir: &Path) -> Option<i64> {
 /// `restore raw-volume` over an already-open store — the heir/DR dump
 /// (ADR-0005), with its contact recorded.
 ///
-/// A thin wrapper around [`crate::volume::raw::restore_raw`], which stays
+/// A thin wrapper around [`crate::volume::raw::restore_raw_selected`], which stays
 /// `Connection`-free on purpose: it is the function an heir runs with no
 /// catalog at all, and giving it a database would be giving it the thing the
 /// whole path exists to do without. The contact is bookkeeping ABOUT that
@@ -995,26 +891,10 @@ fn restore_free_bytes(dir: &Path) -> Option<i64> {
 /// The site carries both MAM captures the CLI took before the store opened
 /// (`ContactSite::with_mam_reads`, issue #297), journalled against this
 /// contact when it opens.
+///
+/// `selection` names the files dumped (`--positions`, `--only`; issue #417):
+/// [`RawSelection::all`](crate::volume::raw::RawSelection::all) is every one.
 pub fn restore_raw_volume(
-    conn: &Connection,
-    store: &mut dyn Store,
-    dest: &Path,
-    expect_label: Option<&str>,
-    site: ContactSite<'_>,
-) -> Result<crate::volume::raw::RawRestoreReport> {
-    restore_raw_volume_selected(
-        conn,
-        store,
-        dest,
-        expect_label,
-        &crate::volume::raw::RawSelection::all(),
-        site,
-    )
-}
-
-/// [`restore_raw_volume`] dumping only the files `selection` names
-/// (`--positions`, `--only`; issue #417).
-pub fn restore_raw_volume_selected(
     conn: &Connection,
     store: &mut dyn Store,
     dest: &Path,
@@ -1052,7 +932,7 @@ pub fn restore_raw_volume_selected(
 }
 
 /// A raw dump's part of its contact besides the dump
-/// ([`restore_raw_volume_selected`]).
+/// ([`restore_raw_volume`]).
 struct RawFollow<'r> {
     conn: &'r Connection,
     started_at: String,
@@ -1115,15 +995,15 @@ impl Follow<crate::volume::raw::RawRestoreReport> for RawFollow<'_> {
     }
 }
 
-/// [`restore_unit`] minus the tape device — everything from the contact
-/// corroboration through the tar extract.
+/// [`restore`] of a named volume minus the tape device — everything from
+/// the contact corroboration through the tar extract.
 ///
 /// Split at the store seam for the reason ADR-0006 gives generally and
 /// [`crate::volume::write::volume_verify_with_store`] already demonstrates:
 /// with a `&mut dyn Store` the contact discipline is exercisable against a
 /// `MemStore` with no hardware, which is the only way to prove that restore
 /// actually corroborates (issue #193: "a contact that skips corroboration is
-/// the defect returning"). `restore_unit` keeps the drive-only parts.
+/// the defect returning"). [`restore`] keeps the drive-only parts.
 ///
 /// Re-runs the unit/tenant/position lookups rather than taking them as
 /// arguments: they are three indexed reads against an open connection, and a
@@ -1158,80 +1038,6 @@ pub(crate) fn restore_unit_from_store(
         options,
         &mut FixedBay(store),
         site,
-    )
-}
-
-/// Test seam for integration tests (tests/restore_memory.rs, #571): a whole-unit restore over
-/// any Store. Production code goes through restore_unit / restore_units.
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn restore_unit_from_store_for_tests(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    unit_name: &str,
-    volume_label: &str,
-    version: i64,
-    dest_dir: &Path,
-    options: &RestoreOptions,
-    store: &mut dyn Store,
-) -> Result<RestoreReport> {
-    let dest = dest_dir.to_string_lossy().into_owned();
-    restore_unit_from_bay(
-        conn,
-        paths,
-        config,
-        unit_name,
-        volume_label,
-        version,
-        RestoreTarget::Unit { dest_dir: &dest },
-        options,
-        &mut FixedBay(store),
-        ContactSite::new(
-            config,
-            Operation::RestoreUnit,
-            "memstore",
-            contact::Medium::NoBackend,
-        ),
-    )
-}
-
-/// Test seam for integration tests (tests/recorded_tape.rs, #552): a one-file restore over
-/// any Store. Production code goes through restore_file.
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn restore_file_from_store_for_tests(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    unit_name: &str,
-    file_path: &str,
-    volume_label: &str,
-    version: i64,
-    dest_dir: &Path,
-    options: &RestoreOptions,
-    store: &mut dyn Store,
-) -> Result<RestoreReport> {
-    let dest = dest_dir.to_string_lossy().into_owned();
-    restore_unit_from_bay(
-        conn,
-        paths,
-        config,
-        unit_name,
-        volume_label,
-        version,
-        RestoreTarget::File {
-            file_path,
-            dest_dir: &dest,
-        },
-        options,
-        &mut FixedBay(store),
-        ContactSite::new(
-            config,
-            Operation::RestoreUnit,
-            "memstore",
-            contact::Medium::NoBackend,
-        ),
     )
 }
 
@@ -1369,7 +1175,7 @@ fn restore_unit_contacted(
     let tenant = queries::get_tenant_by_id(conn, unit.tenant_id)?
         .ok_or_else(|| TapectlError::Other("tenant not found".into()))?;
     // ONE version's slices (issue #315). The version is resolved by the
-    // caller — `restore_unit` before it opens the drive — and passed here
+    // caller — `restore` before it opens the drive — and passed here
     // concretely, so the version counted and the version read are the same.
     let selection = select_write_positions(conn, unit_name, volume_label, Some(version))?;
 
@@ -2065,47 +1871,6 @@ impl<W: Write> Write for Detachable<W> {
     }
 }
 
-/// Restore a single file from a unit on a volume.
-// Same too-many-args shape as `restore_unit` (which this wraps); interim
-// allow.
-#[allow(clippy::too_many_arguments)]
-pub fn restore_file(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    unit_name: &str,
-    file_path: &str,
-    volume_label: &str,
-    dest_dir: &str,
-    device: &str,
-    block_size: usize,
-    version: Option<i64>,
-    options: &RestoreOptions,
-) -> Result<RestoreReport> {
-    // tar's extract of the one entry into the restore's scratch directory, then
-    // placed into `dest_dir`, inside the same recorded span
-    // (`RestoreTarget::File`, issue #306) — through the one drive path
-    // `restore unit` uses, so this is one contact and one reading, never two.
-    // It used to extract the WHOLE unit into a `tempfile` directory in
-    // $TMPDIR (issue #406).
-    restore_through_drive(
-        conn,
-        paths,
-        config,
-        unit_name,
-        volume_label,
-        RestoreTarget::File {
-            file_path,
-            dest_dir,
-        },
-        options,
-        device,
-        block_size,
-        version,
-        false,
-    )
-}
-
 /// One unit of a multi-unit restore (issue #398).
 #[derive(Debug, Clone)]
 pub struct UnitRequest {
@@ -2179,111 +1944,62 @@ impl UnitsReport {
 /// this is (ADR-0012 2026-10-06 item 23), not N `restore unit`s. The report lists every requested unit in tape order. `Err` is
 /// for a refusal before the tape, a drive that will not open, or a tape
 /// that is not the volume named.
-#[allow(clippy::too_many_arguments)]
+///
+/// With no volume named (`req.from` is `None`) the tape that is loaded names
+/// itself by File 0 (issue #435) and the set is planned once it has
+/// ([`restore_units_from_loaded_bay`]); a dry run, which opens no drive,
+/// cannot know that volume and is refused.
 pub fn restore_units(
     conn: &Connection,
     paths: &TapectlPaths,
     config: &Config,
-    volume_label: &str,
-    requests: &[UnitRequest],
-    options: &RestoreOptions,
-    fail_fast: bool,
-    device: &str,
-    block_size: usize,
-    dry_run: bool,
+    req: &RestoreSetRequest<'_>,
+    drive: RestoreDrive<'_>,
 ) -> Result<UnitsReport> {
-    restore_set(
-        conn,
-        paths,
-        config,
-        volume_label,
-        requests,
-        options,
-        fail_fast,
-        device,
-        block_size,
-        dry_run,
-        false,
-    )
-}
-
-/// [`restore_units`] for every unit the volume holds (`restore volume` with
-/// no unit named, #573): a unit that cannot be planned is listed as failed
-/// with its reason, and the others are restored.
-#[allow(clippy::too_many_arguments)]
-pub fn restore_every_unit(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    volume_label: &str,
-    dest_root: &str,
-    options: &RestoreOptions,
-    fail_fast: bool,
-    device: &str,
-    block_size: usize,
-    dry_run: bool,
-) -> Result<UnitsReport> {
-    let names = units_on_volume(conn, volume_label)?;
-    let requests = unit_requests(&names, dest_root)?;
-    restore_set(
-        conn,
-        paths,
-        config,
-        volume_label,
-        &requests,
-        options,
-        fail_fast,
-        device,
-        block_size,
-        dry_run,
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn restore_set(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    volume_label: &str,
-    requests: &[UnitRequest],
-    options: &RestoreOptions,
-    fail_fast: bool,
-    device: &str,
-    block_size: usize,
-    dry_run: bool,
-    every_unit: bool,
-) -> Result<UnitsReport> {
-    let planned = plan_set(conn, volume_label, requests, options, every_unit)?;
-    if dry_run {
+    let Some(volume_label) = req.from else {
+        if req.dry_run {
+            return Err(no_volume_dry_run("restore volume"));
+        }
+        return drive.reach(conn, config, Operation::RestoreVolume, |bay, site| {
+            restore_units_from_loaded_bay(conn, paths, config, req, bay, site)
+        });
+    };
+    let (requests, every_unit) = req.units.requests(conn, volume_label)?;
+    let planned = plan_set(conn, volume_label, &requests, &req.options, every_unit)?;
+    if req.dry_run {
         return Ok(UnitsReport {
             volume_label: volume_label.to_string(),
             dry_run: true,
             units: planned.iter().map(|p| p.outcome(None, false)).collect(),
         });
     }
-    // The drive, as `restore_through_drive` opens it: both MAM reads, then
-    // the store, once for the whole set.
-    let mut bay = DeviceBay {
-        device,
-        block_size,
-        operation: Operation::RestoreVolume,
-        store: None,
-    };
-    let arrival = bay.load(conn, config)?;
-    arrival.with_site(config, Operation::RestoreVolume, device, |site| {
+    // The drive, as [`restore`] reaches it: both MAM reads, then the store,
+    // once for the whole set.
+    drive.reach(conn, config, Operation::RestoreVolume, |bay, site| {
         restore_units_from_bay(
             conn,
             paths,
             config,
             volume_label,
             &planned,
-            options,
-            fail_fast,
-            &mut bay,
-            *site,
+            &req.options,
+            req.fail_fast,
+            bay,
+            site,
         )
     })
+}
+
+/// The refusal for `restore volume --dry-run` with no label (issue #435): a
+/// dry run opens no drive, and without a label the volume is whatever File 0
+/// on the loaded tape says. (`restore unit` asks the catalog for the unit's
+/// one holder instead, [`sole_holder`].)
+fn no_volume_dry_run(command: &str) -> TapectlError {
+    crate::cli::refuse_dry_run(
+        command,
+        "with no volume named the tape that is loaded names it, which means reading its \
+         File 0, and a dry run opens no drive. Name the volume (the label) to preview.",
+    )
 }
 
 /// The [`UnitRequest`]s for `names`, each restored to `<dest_root>/<name>`
@@ -2307,42 +2023,13 @@ pub fn unit_requests(names: &[String], dest_root: &str) -> Result<Vec<UnitReques
         .collect()
 }
 
-/// [`restore_units`] for the tape that is loaded, named by no label (issue
-/// #435). `unit_names` empty restores every unit held whole (#420) on the
-/// volume File 0 names. Never a dry run, as [`restore_unit_from_loaded`].
-#[allow(clippy::too_many_arguments)]
-pub fn restore_units_from_loaded(
-    conn: &Connection,
-    paths: &TapectlPaths,
-    config: &Config,
-    unit_names: &[String],
-    dest_root: &str,
-    options: &RestoreOptions,
-    fail_fast: bool,
-    device: &str,
-    block_size: usize,
-) -> Result<UnitsReport> {
-    with_loaded_drive(
-        conn,
-        config,
-        device,
-        block_size,
-        Operation::RestoreVolume,
-        |bay, site| {
-            restore_units_from_loaded_bay(
-                conn, paths, config, unit_names, dest_root, options, fail_fast, bay, site,
-            )
-        },
-    )
-}
-
-/// [`restore_units_from_loaded`] minus the drive; the multi-unit twin of
-/// [`restore_unit_from_loaded_store`], with the same order: File 0 once, the
-/// volume found, then the whole set planned and checked
-/// ([`plan_units`]), then the one pass over the tape. And the same contact
-/// (issue #442): opened before File 0 is read, the volume attached once
-/// resolved, closed `failed` by [`refuse_loaded_contact`] on any refusal
-/// before the set is restored, and handed on to
+/// [`restore_units`] for the tape that is loaded, minus the drive; the
+/// multi-unit twin of [`restore_unit_from_loaded_store`], with the same
+/// order: File 0 once, the volume found, then the whole set planned and
+/// checked ([`plan_units`]), then the one pass over the tape. And the same
+/// contact (issue #442): opened before File 0 is read, the volume attached
+/// once resolved, closed `failed` by [`refuse_loaded_contact`] on any
+/// refusal before the set is restored, and handed on to
 /// [`restore_units_in_contact`] when there is none.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -2357,29 +2044,30 @@ pub(crate) fn restore_units_from_loaded_store(
     store: &mut dyn Store,
     site: ContactSite<'_>,
 ) -> Result<UnitsReport> {
-    restore_units_from_loaded_bay(
-        conn,
-        paths,
-        config,
-        unit_names,
-        dest_root,
-        options,
+    let units = if unit_names.is_empty() {
+        UnitSet::Every { dest_root }
+    } else {
+        UnitSet::Named {
+            names: unit_names,
+            dest_root,
+        }
+    };
+    let req = RestoreSetRequest {
+        options: options.clone(),
         fail_fast,
-        &mut FixedBay(store),
-        site,
-    )
+        ..RestoreSetRequest::new(units)
+    };
+    restore_units_from_loaded_bay(conn, paths, config, &req, &mut FixedBay(store), site)
 }
 
-/// [`restore_units_from_loaded_store`] over a [`Bay`].
-#[allow(clippy::too_many_arguments)]
+/// [`restore_units_from_loaded_store`] over a [`Bay`]. The set's units are
+/// listed (with none named, every unit held whole, #420) from the volume
+/// File 0 names.
 fn restore_units_from_loaded_bay(
     conn: &Connection,
     paths: &TapectlPaths,
     config: &Config,
-    unit_names: &[String],
-    dest_root: &str,
-    options: &RestoreOptions,
-    fail_fast: bool,
+    req: &RestoreSetRequest<'_>,
     bay: &mut dyn Bay,
     site: ContactSite<'_>,
 ) -> Result<UnitsReport> {
@@ -2391,19 +2079,8 @@ fn restore_units_from_loaded_bay(
     open.record_volume(found.volume_id);
     crate::volume::loaded::announce("restoring from", &found);
     let planned = (|| {
-        let names = if unit_names.is_empty() {
-            units_on_volume(conn, &found.label)?
-        } else {
-            unit_names.to_vec()
-        };
-        let requests = unit_requests(&names, dest_root)?;
-        plan_set(
-            conn,
-            &found.label,
-            &requests,
-            options,
-            unit_names.is_empty(),
-        )
+        let (requests, every_unit) = req.units.requests(conn, &found.label)?;
+        plan_set(conn, &found.label, &requests, &req.options, every_unit)
     })();
     let planned = match planned {
         Ok(planned) => planned,
@@ -2417,8 +2094,8 @@ fn restore_units_from_loaded_bay(
         Some(found.volume_id),
         &found.label,
         &planned,
-        options,
-        fail_fast,
+        &req.options,
+        req.fail_fast,
         bay,
         primed,
         &site,
@@ -2832,8 +2509,8 @@ fn place_one_entry(extracted: &Path, file_path: &str, dest_dir: &Path) -> Result
 
 /// Put one restored entry at `dest`, preserving what it *is*.
 ///
-/// Split out of `restore_file` so the symlink rule is reachable without a tape:
-/// everything around it needs a full `restore_unit` first, which made this the
+/// Split out of a file restore so the symlink rule is reachable without a
+/// tape: everything around it needs a whole `restore` first, which made this the
 /// one restore behaviour no test could exercise.
 ///
 /// `fs::copy` follows symlinks and writes the *target's* bytes, so
@@ -3566,18 +3243,15 @@ mod tests {
         .unwrap();
 
         let dest_str = dest.path().to_string_lossy().to_string();
-        let result = restore_unit(
+        let result = restore(
             &conn,
             &paths,
             &Config::default(),
-            "photos",
-            "L6-0001",
-            &dest_str,
-            "/dev/null",
-            524288,
-            None,
-            false,
-            &RestoreOptions::default(),
+            &RestoreRequest {
+                from: Some("L6-0001"),
+                ..RestoreRequest::unit("photos", &dest_str)
+            },
+            RestoreDrive::device("/dev/null", 524288),
         );
 
         assert!(
@@ -4613,6 +4287,7 @@ mod tests {
                 &mut store,
                 dest.path(),
                 None,
+                &crate::volume::raw::RawSelection::all(),
                 ContactSite::new(config, Operation::RestoreRawVolume, "/dev/null", medium),
             );
             assert_eq!(only_contact(conn).0, "restore raw-volume");
@@ -4825,6 +4500,7 @@ mod tests {
                 &mut store,
                 dest.path(),
                 None,
+                &crate::volume::raw::RawSelection::all(),
                 ContactSite::new(
                     &config,
                     Operation::RestoreRawVolume,
@@ -5096,6 +4772,7 @@ mod tests {
                 &mut store,
                 dest.path(),
                 None,
+                &crate::volume::raw::RawSelection::all(),
                 ContactSite::new(
                     &config,
                     Operation::RestoreRawVolume,
@@ -5113,8 +4790,9 @@ mod tests {
             assert_one_reading_for(&conn, cid, "restore raw-volume", None, LISTED.len());
         }
 
-        /// `restore file` reaches the drive only through `restore_unit`,
-        /// whose store seam is the one place a read-path reading is taken —
+        /// `restore file` reaches the drive only through `restore`'s one
+        /// drive path, whose store seam is the one place a read-path reading
+        /// is taken —
         /// so one `restore file` is one contact and ONE sweep, never two.
         /// Pinned by source scan (the entry points need a drive), calibrated
         /// by finding each function first; the behaviour of the seam itself
@@ -5129,18 +4807,13 @@ mod tests {
                 let end = prod[start..].find("\n}\n").unwrap() + start;
                 &prod[start..end]
             };
-            // Both entry points reach the drive through ONE path
-            // (`restore_through_drive`, issue #306), and that path reaches
-            // the store seam exactly once.
-            let file = body("pub fn restore_file(");
+            // `restore unit` and `restore file` are one entry point
+            // (`restore`, finding A2), which reaches a named volume's drive
+            // through ONE path (`restore_through_drive`, issue #306), and
+            // that path reaches the store seam exactly once.
+            let entry = body("pub fn restore(");
             assert_eq!(
-                file.matches("restore_through_drive(").count(),
-                1,
-                "positive control"
-            );
-            let unit = body("pub fn restore_unit(");
-            assert_eq!(
-                unit.matches("restore_through_drive(").count(),
+                entry.matches("restore_through_drive(").count(),
                 1,
                 "positive control"
             );
@@ -5157,10 +4830,24 @@ mod tests {
             let opener = body("fn restore_unit_from_bay(");
             assert_eq!(opener.matches(".open_contact(conn").count(), 1);
             assert_eq!(opener.matches("restore_unit_in_contact(").count(), 1);
+            // The drive opening itself moved into `RestoreDrive::reach`
+            // (finding A2): held to the same list, so a second sanctioned
+            // contact there fails here too.
+            const REQUEST: &str = include_str!("restore/request.rs");
+            let request = REQUEST.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let reach = {
+                let start = request.find("fn reach<").expect("no fn reach<");
+                let end = request[start..].find("\n    }\n").unwrap() + start;
+                &request[start..end]
+            };
+            assert!(
+                reach.contains("bay.load(conn"),
+                "positive control: reach's body"
+            );
             for (name, b) in [
-                ("restore_file", file),
-                ("restore_unit", unit),
+                ("restore", entry),
                 ("restore_through_drive", drive),
+                ("RestoreDrive::reach", reach),
             ] {
                 for forbidden in [
                     "collect_health",
