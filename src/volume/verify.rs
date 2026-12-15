@@ -18,12 +18,13 @@ use super::binding;
 use super::format;
 use super::layout_model::{CapacityBudget, ContentSource, Layout, LayoutEntry, ZoneKind};
 use super::loaded;
+use super::quarantine::{
+    clear_condition_on_clean_full_verify, quarantine_on_medium_evidence, ConditionCleared,
+    QuarantineEffect,
+};
 use super::session;
 use super::tape_map;
-use super::write::{
-    clear_condition_on_clean_full_verify, quarantine_on_medium_evidence, readback_bytes,
-    ConditionCleared, QuarantineEffect,
-};
+use super::write::readback_bytes;
 
 /// Verify a volume via the v2 keyless chain walk
 /// (`docs/design/volume-format-v3.md` §6) — the same algorithm

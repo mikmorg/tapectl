@@ -1062,7 +1062,7 @@ fn validate_volume_status(value: &str) -> Result<()> {
 /// the three outcomes can be pinned by its own test without a live
 /// store/DB round trip through the whole `volume verify` command.
 ///
-/// `clear_condition_on_clean_full_verify` (`src/volume/write.rs`) only ever
+/// `clear_condition_on_clean_full_verify` (`src/volume/quarantine.rs`) only ever
 /// writes `observed_condition`; `volumes.status` never moves here or there
 /// — a medium observation never moves the operator's column (ADR-0012's
 /// 2026-09-23 amendment rejected exactly that). So "counts as a copy again"
