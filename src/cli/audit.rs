@@ -2410,9 +2410,9 @@ fn drive_alert_action(d: &crate::policy::tape_alerts::DriveAlerts) -> String {
 //   `written` positions are at or before it (confirm turns the ones after it
 //   `pending`). One past it is a slice the tape does not hold counted as a
 //   copy of that slice.
-// - `range_not_one_run`: a range's `written` slices are one unbroken run in
-//   slice order (item 122). A gap means the catalog does not say which slices
-//   the tape holds.
+// - `range_not_one_run`: a range's `written` slices are one unbroken stretch
+//   in slice order (item 122). A gap means the catalog does not say which
+//   slices the tape holds.
 // - `range_without_written_slice`: a range holds at least one slice; a write
 //   whose tape holds none of its set has no row at all.
 //
@@ -2434,7 +2434,7 @@ fn check_short_seal(ctx: &Ctx<'_>) -> Result<Findings> {
 
 fn short_seal_findings(conn: &Connection) -> Result<Vec<AuditFinding>> {
     // The written slices of the range `w`: their count, and the span of their
-    // slice numbers. Equal for one unbroken run; NULL span with none written.
+    // slice numbers. Equal for one unbroken range; NULL span with none written.
     let written = |what: &str| {
         format!(
             "(SELECT {what} FROM write_positions xp

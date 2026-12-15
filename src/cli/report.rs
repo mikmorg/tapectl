@@ -3880,10 +3880,10 @@ impl PlanGroup {
         all
     }
 
-    /// The runs of `extra` and of the members join: of each stage set they
-    /// hold slices of, the union is one unbroken run. A destination holds at
-    /// most one unbroken range of a stage set (item 122), so two sources
-    /// whose runs do not join are not paired.
+    /// The ranges of `extra` and of the members join: of each stage set they
+    /// hold slices of, the union is one unbroken range. A destination holds
+    /// at most one unbroken range of a stage set (item 122), so two sources
+    /// whose ranges do not join are not paired.
     fn joins(&self, extra: &PlanCandidate) -> bool {
         let mut sets: std::collections::BTreeMap<i64, std::collections::BTreeSet<i64>> =
             Default::default();
@@ -7744,9 +7744,9 @@ Read error counter page  [0x3]
         }
 
         /// T5.3: two sources are paired onto one destination only when their
-        /// runs of a staging join into one unbroken run (item 122). Runs 1-2
-        /// and 3-3 join; 1-2 and 4-4 do not, and are planned apart. A source
-        /// holding a different staging joins anything.
+        /// ranges of a staging join into one unbroken range (item 122).
+        /// Ranges 1-2 and 3-3 join; 1-2 and 4-4 do not, and are planned apart.
+        /// A source holding a different staging joins anything.
         #[test]
         fn sources_are_paired_only_when_their_runs_of_a_staging_join() {
             let a = numbered("A", &[(1, 10, 7, 1), (2, 10, 7, 2)], 50);
