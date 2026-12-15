@@ -2067,6 +2067,8 @@ impl InterruptedSession {
             .collect::<rusqlite::Result<_>>()?;
         let label = self.built.layout.label.clone();
         let mut wrong_size = Vec::new();
+        // Their slice rows: the read-back the refusal names.
+        let mut wrong_rows = Vec::new();
         for entry in &mut self.built.layout.entries {
             let (ZoneKind::Slice { stage_slice_id }, ContentSource::Staged(frozen)) =
                 (&entry.kind, &entry.source)
@@ -2099,6 +2101,7 @@ impl InterruptedSession {
                         .size_bytes
                         .map_or_else(|| "no size".to_string(), |b| b.to_string()),
                 ));
+                wrong_rows.push(*stage_slice_id);
                 continue;
             }
             // Told, not only traced: the operator sees the resume send a
@@ -2116,13 +2119,19 @@ impl InterruptedSession {
         if wrong_size.is_empty() {
             return Ok(());
         }
+        // The read-back by unit, `--from` the sealed copies that hold these
+        // very rows and `--version` (item 350 Q44, as the marked slice
+        // refusal names it); a bare `volume read-slices` where a row has no
+        // such copy.
+        let read_back = read_back_of_rows(conn, &wrong_rows)?
+            .unwrap_or_else(|| "tapectl volume read-slices".to_string());
         Err(TapectlError::Other(format!(
             "volume resume: refusing to resume volume \"{label}\": the catalog records these \
              staged slices of its session at a path other than the one the session froze \
              (where `volume read-slices` put them), and the resume sends a slice from there, \
              but they are not the size the session recorded:\n  - {}\n\
              Nothing was written and the drive was not touched; the session stays \
-             `interrupted`. Read each back again with `tapectl volume read-slices`, then run \
+             `interrupted`. Read each back again with `{read_back}`, then run \
              `tapectl volume resume {label}`; or clear the session with `tapectl volume abort \
              {label}`, then run `tapectl volume write {label}`, which writes the volume again \
              from the beginning.",
@@ -5134,6 +5143,39 @@ enum Stop {
     /// Protection armed, and this run has not retried yet: return to the
     /// file holding the first block it did not accept and write on.
     Retry(String),
+}
+
+/// `volume read-slices --from` the sealed copies that hold these very slice
+/// rows ([`staging::read_back_sources`]), by unit and `--version`, one
+/// command per (unit, version) in first-seen order chained with ` && `
+/// ([`staging::read_back_commands`]); `None` when there are no rows or any
+/// has no such copy. What lets an open session continue: the resume sends
+/// each slice read back from where the catalog records it (ADR-0012 item 350
+/// Q44, [`InterruptedSession::follow_read_back`]).
+fn read_back_of_rows(conn: &Connection, rows: &[i64]) -> Result<Option<String>> {
+    let mut groups: Vec<(staging::SliceOwner, Vec<i64>)> = Vec::new();
+    for id in rows {
+        let owner = staging::slice_owner(conn, *id)?;
+        match groups
+            .iter_mut()
+            .find(|(o, _)| o.unit_id == owner.unit_id && o.version == owner.version)
+        {
+            Some((_, ids)) => ids.push(*id),
+            None => groups.push((owner, vec![*id])),
+        }
+    }
+    let mut commands = Vec::new();
+    for (owner, ids) in &groups {
+        match staging::read_back_sources(conn, ids)? {
+            Some(from) => commands.push(staging::read_back_commands(
+                &owner.unit_name,
+                owner.version,
+                &from,
+            )),
+            None => return Ok(None),
+        }
+    }
+    Ok((!commands.is_empty()).then(|| commands.join(" && ")))
 }
 
 /// Why a session aborts at tri-layer L2's mismatch of `entry` (streamed from

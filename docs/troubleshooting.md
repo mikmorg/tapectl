@@ -2321,8 +2321,8 @@ tapectl volume resume <label>
 ```
 
 A slice read back whose size is not the one the session recorded is refused
-before the drive is touched, naming the file; the session stays
-`interrupted`.
+before the drive is touched, naming the file and the read-back to run again;
+the session stays `interrupted`.
 
 With no sealed copy of the slice, the session cannot go on: a slice staged
 again is new ciphertext, which cannot match the hash the session already

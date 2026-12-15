@@ -19852,6 +19852,32 @@ mod tests {
                 assert_eq!(write_statuses(&s.conn, s.volume_id), ["aborted"]);
             }
 
+            /// Item 350 Q44's residual (review round 2): the size refusal of a
+            /// slice read back names the read-back by unit, `--from` the
+            /// sealed copy holding that row and `--version`, as the marked
+            /// slice refusal does, not a bare `volume read-slices`.
+            #[test]
+            fn a_read_back_slice_of_the_wrong_size_names_the_whole_read_back() {
+                let label = "RI-SIZE2";
+                let (s, _frozen, good, restored) = rotted_then_read_back(label);
+                fs::write(&restored, &good[1..]).unwrap();
+                let mut fresh = MemStore::new(512 * 1024);
+                let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                let msg = r
+                    .expect_err("a file of another size is refused")
+                    .to_string();
+                let read_at = msg
+                    .find("`tapectl volume read-slices photos --from RI-COPY --version 1`")
+                    .unwrap_or_else(|| panic!("names the read-back in full: {msg}"));
+                let resume_at = msg
+                    .find(&format!("`tapectl volume resume {label}`"))
+                    .unwrap_or_else(|| panic!("names the resume: {msg}"));
+                assert!(read_at < resume_at, "read back, then resume: {msg}");
+                assert!(msg.contains("the drive was not touched"), "{msg}");
+                assert!(fresh.files.is_empty());
+                assert_eq!(write_statuses(&s.conn, s.volume_id), ["interrupted"]);
+            }
+
             /// Item 215: a write under `--full-confirm --move-to vault` that a
             /// signal stops past its seal, then a BARE `volume resume`: the
             /// resume says it keeps both, the confirm it runs is the full
