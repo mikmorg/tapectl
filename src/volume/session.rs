@@ -852,25 +852,26 @@ pub struct SealedSession {
     /// the slices this tape holds (#478, ADR-0012 items 121 and 288;
     /// `layout-session.md`, "Confirm of a short ending"): a unit with some,
     /// not all, of its stage set's slices on this tape. On a short seal the
-    /// unit the early warning ended inside; on either ending a run that
+    /// unit the early warning ended inside; on either ending a range that
     /// continues one.
     pub range_units: Vec<RangeUnit>,
 }
 
-/// A unit this tape holds as a range (CONTEXT.md "Range"): the run of its
-/// stage set's slices that are `written` here, at or before `ended_after`.
+/// A unit this tape holds as a range (CONTEXT.md "Range"): the unbroken
+/// stretch of its stage set's slices that are `written` here, at or before
+/// `ended_after`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeUnit {
     /// The unit's name.
     pub unit: String,
-    /// The lowest slice number of the run (1-based).
+    /// The lowest slice number of the range (1-based).
     pub first_slice: i64,
-    /// The highest slice number of the run.
+    /// The highest slice number of the range.
     pub last_slice: i64,
 }
 
 impl RangeUnit {
-    /// `name (slices F-L)`, or `name (slice F)` for a run of one.
+    /// `name (slices F-L)`, or `name (slice F)` for a range of one.
     fn describe(&self) -> String {
         if self.first_slice == self.last_slice {
             format!("{} (slice {})", self.unit, self.first_slice)
@@ -927,7 +928,7 @@ impl SealedSession {
     /// The `write_completed` event's `details` (#420, #478;
     /// `layout-session.md` "Confirm of a short ending": the event names the
     /// short ending and the units planned and not written, and the range
-    /// units with their slice runs). A short seal: `{"ending": "short",
+    /// units with their slice ranges). A short seal: `{"ending": "short",
     /// "ended_after": K, "unwritten_units": [..]}`, with `"range_units": [{"unit", "first_slice",
     /// "last_slice"}, ..]` after it when the tape holds a range. A full seal
     /// with a range: `{"ending": "full", "range_units": [..]}`. `None` on a
@@ -4257,7 +4258,7 @@ impl SealedPending {
                         )?,
                         Split::Range { .. } => {
                             // The range is the row's `written` positions
-                            // (item 121), and its run is read from them
+                            // (item 121), and its stretch is read from them
                             // (`coverage::index_versions_for_ranges`): a position past
                             // the tape's end is `pending`, never `written`.
                             tx.execute(

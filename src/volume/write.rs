@@ -6165,8 +6165,8 @@ struct SpanRow {
 ///   a sealed volume and slices still owed (a slice is owed while its copies,
 ///   [`coverage::slice_copies`], are below the set's copy floor): from the
 ///   lowest owed slice to the highest, inclusive, so a slice between them
-///   that is not owed is written too (a volume holds one unbroken run of a
-///   set, item 122). The rule is [`coverage::owed_run_carried`]'s, with the
+///   that is not owed is written too (a volume holds one unbroken range of
+///   a set, item 122). The rule is [`coverage::owed_run_carried`]'s, with the
 ///   sources this write carries from planned as holding nothing;
 /// - otherwise **the whole set** ([`PlanClass::Queued`]): a set with no
 ///   range yet, and a set whose every slice already meets the floor (kept
