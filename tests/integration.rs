@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use rusqlite::Connection;
+use tapectl::cli::Globals;
 use tempfile::TempDir;
 
 /// Set up a temp directory with initialized tapectl database.
@@ -184,9 +185,10 @@ impl StagedHome {
                 serial: None,
                 notes: None,
             },
-            false,
-            true,
-            false,
+            Globals {
+                yes: true,
+                ..Globals::default()
+            },
         )
         .unwrap();
         let mut tape = tapectl::store::MemStore::new(MEM_BLOCK);
@@ -249,12 +251,22 @@ fn test_snapshot_lifecycle() {
     assert_eq!(home.snapshot_status(1), "current", "volume write");
 
     // The unit's only current version: not without --force (nor --yes).
-    let refused =
-        snapshot_mark_reclaimable(conn, &home.config, "photos", 1, false, true, false).unwrap_err();
+    let refused = snapshot_mark_reclaimable(
+        conn,
+        &home.config,
+        "photos",
+        1,
+        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
+    )
+    .unwrap_err();
     assert!(refused.to_string().contains("--force"), "{refused}");
     assert_eq!(home.snapshot_status(1), "current");
 
-    snapshot_mark_reclaimable(conn, &home.config, "photos", 1, true, false, false).unwrap();
+    snapshot_mark_reclaimable(conn, &home.config, "photos", 1, true, Globals::default()).unwrap();
     assert_eq!(home.snapshot_status(1), "reclaimable", "mark-reclaimable");
 
     let files = || -> i64 {
@@ -380,9 +392,10 @@ fn test_cartridge_edit_generation_round_trip() {
             serial: Some("EW7VWMVKF6".to_string()),
             notes: None,
         },
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .unwrap();
 
@@ -394,9 +407,10 @@ fn test_cartridge_edit_generation_round_trip() {
             generation: Some("LTO-5".to_string()),
             serial: None,
         },
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .unwrap();
 
@@ -481,9 +495,10 @@ fn test_cartridge_edit_serial_round_trip() {
             serial: None,
             notes: None,
         },
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .unwrap();
 
@@ -498,9 +513,7 @@ fn test_cartridge_edit_serial_round_trip() {
             generation: None,
             serial: Some("EW7VWMVKF6".to_string()),
         },
-        false,
-        false,
-        false,
+        Globals::default(),
     );
     assert!(
         refused.is_err(),
@@ -516,9 +529,10 @@ fn test_cartridge_edit_serial_round_trip() {
             generation: None,
             serial: Some("EW7VWMVKF6".to_string()),
         },
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .unwrap();
 
@@ -710,7 +724,7 @@ fn test_key_rotate_twice_keeps_tenant_active() {
         description: None,
         escrow: true,
     };
-    tapectl::cli::key::run(&conn, &paths, &gen_escrow, false, false).unwrap();
+    tapectl::cli::key::run(&conn, &paths, &gen_escrow, Globals::default()).unwrap();
 
     let active = |name: &str| -> i64 {
         conn.query_row(
@@ -735,7 +749,7 @@ fn test_key_rotate_twice_keeps_tenant_active() {
     let rotate = KeyCommands::Rotate {
         tenant: "alice".to_string(),
     };
-    tapectl::cli::key::run(&conn, &paths, &rotate, false, false).unwrap();
+    tapectl::cli::key::run(&conn, &paths, &rotate, Globals::default()).unwrap();
     assert_eq!(
         active("alice"),
         2,
@@ -743,7 +757,7 @@ fn test_key_rotate_twice_keeps_tenant_active() {
     );
 
     // The H13 reproduction: a second rotation must not strand the tenant.
-    tapectl::cli::key::run(&conn, &paths, &rotate, false, false).unwrap();
+    tapectl::cli::key::run(&conn, &paths, &rotate, Globals::default()).unwrap();
     assert_eq!(
         active("alice"),
         2,
@@ -824,7 +838,7 @@ fn key_rotate_refuses_without_escrow() {
     let rotate = KeyCommands::Rotate {
         tenant: "alice".to_string(),
     };
-    let err = tapectl::cli::key::run(&conn, &paths, &rotate, false, false).unwrap_err();
+    let err = tapectl::cli::key::run(&conn, &paths, &rotate, Globals::default()).unwrap_err();
     assert!(
         format!("{err}").contains("escrow"),
         "expected an escrow-related refusal, got: {err}"
@@ -859,7 +873,7 @@ fn key_rotate_with_escrow_present_leaves_escrow_row_untouched() {
         description: None,
         escrow: true,
     };
-    tapectl::cli::key::run(&conn, &paths, &gen_escrow, false, false).unwrap();
+    tapectl::cli::key::run(&conn, &paths, &gen_escrow, Globals::default()).unwrap();
 
     let (escrow_id, escrow_pubkey_before): (i64, String) = conn
         .query_row(
@@ -875,7 +889,7 @@ fn key_rotate_with_escrow_present_leaves_escrow_row_untouched() {
     let rotate = KeyCommands::Rotate {
         tenant: "op".to_string(),
     };
-    tapectl::cli::key::run(&conn, &paths, &rotate, false, false).unwrap();
+    tapectl::cli::key::run(&conn, &paths, &rotate, Globals::default()).unwrap();
 
     let (escrow_active, escrow_pubkey_after): (bool, String) = conn
         .query_row(
@@ -934,9 +948,9 @@ fn second_escrow_registration_refuses() {
         description: None,
         escrow: true,
     };
-    tapectl::cli::key::run(&conn, &paths, &gen_escrow, false, false).unwrap();
+    tapectl::cli::key::run(&conn, &paths, &gen_escrow, Globals::default()).unwrap();
 
-    let err = tapectl::cli::key::run(&conn, &paths, &gen_escrow, false, false).unwrap_err();
+    let err = tapectl::cli::key::run(&conn, &paths, &gen_escrow, Globals::default()).unwrap_err();
     assert!(
         format!("{err}").contains("already registered"),
         "expected an already-registered refusal, got: {err}"
@@ -963,7 +977,7 @@ fn second_escrow_registration_refuses() {
         escrow: true,
         reactivate: false,
     };
-    let err2 = tapectl::cli::key::run(&conn, &paths, &import, false, false).unwrap_err();
+    let err2 = tapectl::cli::key::run(&conn, &paths, &import, Globals::default()).unwrap_err();
     assert!(
         format!("{err2}").contains("already registered"),
         "expected an already-registered refusal, got: {err2}"
@@ -1016,10 +1030,19 @@ fn test_tenant_reassignment() {
         source: "alice".to_string(),
         to: "bob".to_string(),
     };
-    tapectl::cli::tenant::run(&conn, &paths, &reassign, false, true).unwrap();
+    tapectl::cli::tenant::run(
+        &conn,
+        &paths,
+        &reassign,
+        Globals {
+            dry_run: true,
+            ..Globals::default()
+        },
+    )
+    .unwrap();
     assert_eq!(counts(), (2, 0, 1), "a dry run moves nothing");
 
-    tapectl::cli::tenant::run(&conn, &paths, &reassign, false, false).unwrap();
+    tapectl::cli::tenant::run(&conn, &paths, &reassign, Globals::default()).unwrap();
     assert_eq!(
         counts(),
         (0, 2, 1),
@@ -1047,8 +1070,10 @@ fn test_import_volume() {
             None,
             None,
             Some("Pre-existing tape"),
-            false,
-            dry_run,
+            Globals {
+                dry_run,
+                ..Globals::default()
+            },
         )
     };
     let row = || {
@@ -1618,8 +1643,13 @@ fn test_export_selects_single_stage_set() {
     let ss2 = mk_stage_set(2, "new");
 
     let dest = tmp.path().join("export-out");
-    tapectl::cli::operations::export_unit(&conn, "unit1", dest.to_str().unwrap(), false, false)
-        .unwrap();
+    tapectl::cli::operations::export_unit(
+        &conn,
+        "unit1",
+        dest.to_str().unwrap(),
+        Globals::default(),
+    )
+    .unwrap();
 
     let manifest = std::fs::read_to_string(dest.join("MANIFEST.toml")).unwrap();
     let parsed: toml::Value = manifest.parse().expect("MANIFEST.toml must be valid TOML");
@@ -3473,7 +3503,7 @@ fn volume_deposit_add_refuses_a_sealed_but_quarantined_volume() {
         },
     };
 
-    let err = tapectl::cli::volume::run(&conn, &paths, &config, &command, false, false, false)
+    let err = tapectl::cli::volume::run(&conn, &paths, &config, &command, Globals::default())
         .expect_err(
             "a verify-quarantined volume (status='sealed', observed_condition='quarantined') \
              must refuse a warehouse deposit",

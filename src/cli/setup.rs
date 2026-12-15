@@ -4,6 +4,7 @@
 
 use clap::Args;
 
+use crate::cli::Globals;
 use crate::error::Result;
 
 /// The end of the long help of `setup`: examples and the exit codes.
@@ -106,13 +107,12 @@ pub struct SetupArgs {
 }
 
 /// Run `tapectl setup` for `startup`'s home.
-pub fn run(
-    startup: &crate::startup::Startup,
-    args: &SetupArgs,
-    json_output: bool,
-    dry_run: bool,
-    assume_yes: bool,
-) -> Result<()> {
+pub fn run(startup: &crate::startup::Startup, args: &SetupArgs, globals: Globals) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
     crate::setup::run(
         startup,
         args,

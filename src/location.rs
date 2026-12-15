@@ -110,86 +110,54 @@ fn move_together(
     if loc_kind == "warehouse" {
         let hint = match volumes.first() {
             Some((vol_id, label)) => {
-                // Issue #231 (finding 1): the recipe below only ever runs
-                // when the volume is sealed -- `run_deposit`'s `Add` arm
-                // (src/cli/volume.rs) refuses unconditionally otherwise. An
-                // `active` volume (what `volume init` inserts) or a
-                // `retired` one (what `cartridge retire` leaves, mount
-                // deliberately open) must get a hint that actually runs.
-                //
-                // Issue #273: `run_deposit`'s OWN gate is
-                // `coverage::eligible` (`status = 'sealed' AND
-                // observed_condition = 'ok'`, issue #255) -- not `status`
-                // alone. Since #242 moved quarantine off `status` onto
-                // `observed_condition`, a verify-quarantined volume still
-                // reads `status = 'sealed'`, so a bare `status == "sealed"`
-                // check here told the operator "go ahead and deposit" for
-                // a volume `run_deposit` would then refuse. Query the same
-                // predicate `run_deposit` gates on -- not a second
-                // hand-written status/condition check (`coverage.rs` is
-                // the sole owner of every `volumes.status`/
-                // `observed_condition` predicate, issue #96).
-                //
-                // `eligible`, deliberately, not `in_service`: the question
-                // this hint answers is "would `volume deposit add` accept
-                // this volume", which is exactly what `eligible` decides
-                // (sealed-only). `in_service` also admits `active`,
-                // which `run_deposit` does not -- using it here would
-                // widen the "go ahead and deposit" branch to statuses
-                // `run_deposit` still refuses, regressing
-                // `move_refuses_a_warehouse_destination_for_an_active_volume`.
-                // The two predicates share `condition_ok`, so they agree on
-                // the quarantine case this issue is actually about; they
-                // diverge only on `active`, which is where the
-                // wrong choice would have shown up.
-                let eligible_expr = crate::policy::coverage::eligible("v");
-                let (status, condition, eligible): (String, String, bool) = conn.query_row(
-                    &format!(
-                        "SELECT v.status, v.observed_condition, {eligible_expr} \
-                         FROM volumes v WHERE v.id = ?1"
-                    ),
-                    params![vol_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )?;
-                if eligible {
-                    format!(
+                // Issue #231 (finding 1): the recipe below must be one that
+                // runs, so it is offered only when `volume deposit add`
+                // would accept the volume; an `active` volume (what `volume
+                // init` inserts) or a `retired` one gets a hint that runs.
+                // Issue #273: since #242 a quarantined volume still reads
+                // `status = 'sealed'`, so the question is the deposit's own
+                // gate, asked through the one verdict `run_deposit` reads
+                // (`coverage::deposit_verdict`, `coverage::eligible`
+                // underneath; review round 1, T12), never a second
+                // hand-written status/condition check (#96).
+                use crate::policy::coverage::{self, DepositRefusal, VolumeKey};
+                let (_, verdict) = coverage::deposit_verdict(conn, VolumeKey::Id(*vol_id))?;
+                match verdict {
+                    Ok(()) => format!(
                         "To record that a copy of this volume was uploaded to \
                          \"{location_name}\", use:\n    \
                          tapectl volume deposit add {label} --to {location_name}"
-                    )
-                } else if status == "sealed" {
-                    // Eligible is false but status is sealed: the only
-                    // other thing `coverage::eligible` checks is
-                    // `observed_condition` (issue #255) -- this medium was
-                    // quarantined, not merely unsealed.
-                    format!(
-                        "volume \"{label}\" is sealed but its observed_condition is \
-                         \"{condition}\" (ADR-0012, the 2026-09-17 amendment): a prior \
-                         verify or write-time contact check found evidence this medium \
-                         cannot be trusted, so a warehouse deposit must never be recorded \
-                         for it. Move the cartridge to a shelf location instead \
-                         (`tapectl location list` shows the shelves)."
-                    )
-                } else {
-                    // Not merely unrunnable for `retired` -- wrong: the
-                    // volume's bytes are condemned, so a warehouse copy of
-                    // them must never be recorded, sealed or not. Moving the
-                    // physical cartridge to another SHELF remains fine
-                    // (ADR-0011 licenses exactly that); only the warehouse
-                    // destination is refused, so that is the step named
-                    // here, and `location list` always runs.
-                    let condemned = if status == "retired" {
-                        " -- and because it is retired, its bytes are \
-                          condemned, so a warehouse deposit must never be \
-                          recorded for it even after that"
-                    } else {
-                        ""
-                    };
-                    format!(
-                        "volume \"{label}\" is {status}, not sealed, so no deposit can \
-                         be recorded for it{condemned}. Move the cartridge to a shelf \
-                         location instead (`tapectl location list` shows the shelves)."
-                    )
+                    ),
+                    Err(refusal @ DepositRefusal::Untrusted { .. }) => format!(
+                        "{reason}, so a warehouse deposit must never be recorded for it. \
+                         Move the cartridge to a shelf location instead \
+                         (`tapectl location list` shows the shelves).",
+                        reason = refusal.reason(label)
+                    ),
+                    Err(refusal @ DepositRefusal::NotSealed { .. }) => {
+                        // Not merely unrunnable for `retired` -- wrong: the
+                        // volume's bytes are condemned, so a warehouse copy
+                        // of them must never be recorded, sealed or not.
+                        // Moving the physical cartridge to another SHELF
+                        // remains fine (ADR-0011 licenses exactly that);
+                        // only the warehouse destination is refused, so that
+                        // is the step named here, and `location list` always
+                        // runs.
+                        let condemned = match &refusal {
+                            DepositRefusal::NotSealed { status } if status == "retired" => {
+                                " -- and because it is retired, its bytes are \
+                                  condemned, so a warehouse deposit must never be \
+                                  recorded for it even after that"
+                            }
+                            _ => "",
+                        };
+                        format!(
+                            "{reason}, so no deposit can be recorded for it{condemned}. \
+                             Move the cartridge to a shelf location instead \
+                             (`tapectl location list` shows the shelves).",
+                            reason = refusal.reason(label)
+                        )
+                    }
                 }
             }
             None => format!(

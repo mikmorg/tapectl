@@ -628,7 +628,7 @@ fn perf_rebuild_from_a_tape_carrying_a_184k_file_version() {
     let catalog_db_bytes = fs::metadata(&catalog_db).unwrap().len();
     // The cross-volume index, as `volume write` makes it (a rebuild refuses a
     // tape without one).
-    let index = tapectl::volume::index::generate_files_for_runs(
+    let index = tapectl::volume::index::generate_files_for_ranges(
         &src,
         &tapectl::policy::coverage::IndexThisTape {
             label: LABEL,
@@ -636,7 +636,7 @@ fn perf_rebuild_from_a_tape_carrying_a_184k_file_version() {
             cartridge_serial: "PERFSERIAL",
             generation: "LTO-6",
         },
-        &tapectl::policy::coverage::IndexRun::whole_sets(&[1]),
+        &tapectl::policy::coverage::IndexRange::whole_sets(&[1]),
         &root.path().join("index"),
     )
     .unwrap();

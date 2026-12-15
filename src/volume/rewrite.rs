@@ -4525,7 +4525,7 @@ mod tests {
     #[test]
     fn the_drive_steps_write_and_resume_do_not_ask_the_question_again() {
         const SRC: &str = include_str!("rewrite.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: split found tests"
@@ -4555,7 +4555,7 @@ mod tests {
     #[test]
     fn the_drive_steps_pass_allow_missing_escrow_to_every_write_they_run() {
         const SRC: &str = include_str!("rewrite.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: split found tests"
@@ -4659,9 +4659,17 @@ mod tests {
     fn every_other_retire_path_still_refuses_a_single_copy_volume() {
         let s = scene(1);
         let c = &s.w.conn;
-        let msg = crate::cli::operations::volume_retire(c, &s.w.config, "SRC", true, false, false)
-            .unwrap_err()
-            .to_string();
+        let msg = crate::cli::operations::volume_retire(
+            c,
+            &s.w.config,
+            "SRC",
+            crate::cli::Globals {
+                yes: true,
+                ..crate::cli::Globals::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
         assert!(msg.contains("LAST eligible copy"), "volume retire: {msg}");
         let msg = write::compact_finish(c, &s.w.config, "SRC", true)
             .unwrap_err()
@@ -4676,9 +4684,10 @@ mod tests {
             "CART-1",
             None,
             true,
-            true,
-            false,
-            false,
+            crate::cli::Globals {
+                yes: true,
+                ..crate::cli::Globals::default()
+            },
         )
         .unwrap_err()
         .to_string();
@@ -4686,10 +4695,17 @@ mod tests {
             msg.contains("LAST eligible copy"),
             "cartridge retire: {msg}"
         );
-        let msg =
-            crate::cli::operations::cartridge_mark_erased(c, "CART-1", true, true, false, false)
-                .unwrap_err()
-                .to_string();
+        let msg = crate::cli::operations::cartridge_mark_erased(
+            c,
+            "CART-1",
+            true,
+            crate::cli::Globals {
+                yes: true,
+                ..crate::cli::Globals::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             msg.contains("LAST eligible copy"),
             "cartridge mark-erased: {msg}"
@@ -5393,7 +5409,10 @@ mod tests {
             1
         );
         crate::cli::operations::cartridge_mark_erased(
-            &s.w.conn, "CART-1", false, false, false, false,
+            &s.w.conn,
+            "CART-1",
+            false,
+            crate::cli::Globals::default(),
         )
         .expect("accepted");
         assert_eq!(volume_status(&s.w.conn, "SRC"), "erased");

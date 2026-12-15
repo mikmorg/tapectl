@@ -18,6 +18,7 @@ use std::path::Path;
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 
+use tapectl::cli::Globals;
 use tapectl::crypto::keys::{generate_keypair, GeneratedKeypair};
 use tapectl::db;
 use tapectl::staging;
@@ -615,7 +616,7 @@ fn build_tape(spec: TapeSpec<'_>) -> SealedVolume {
             history("HIST-A", "ok", 2, 8);
             history("HIST-Q", "quarantined", 0, 9);
         }
-        let files = tapectl::volume::index::generate_files_for_runs(
+        let files = tapectl::volume::index::generate_files_for_ranges(
             &conn,
             &tapectl::policy::coverage::IndexThisTape {
                 label,
@@ -629,7 +630,7 @@ fn build_tape(spec: TapeSpec<'_>) -> SealedVolume {
                 },
                 generation: "LTO-6",
             },
-            &tapectl::policy::coverage::IndexRun::whole_sets(&stage_set_ids),
+            &tapectl::policy::coverage::IndexRange::whole_sets(&stage_set_ids),
             &index_work.path().join("index"),
         )
         .unwrap();
@@ -1610,24 +1611,27 @@ fn a_rebuilt_catalog_keeps_each_kind_and_link_target() {
 /// regular files. Rebuild used to leave `files.file_type` NULL, and staging
 /// validates only `file_type = 'regular'`, so it planned zero files: the
 /// size check and the sha256 baseline from the tape were both skipped and
-/// the stage went ahead on whatever the source held.
+/// the stage went ahead on whatever the source held. Driven through
+/// `stage_create` itself, so the check is the one an operator runs.
 #[test]
 fn a_rebuilt_version_restaged_from_source_validates_its_regular_files() {
     {
         let mut vol = build_sealed_volume_with(CatalogDb::New);
-        let dir = tempfile::tempdir().unwrap();
-        let conn = fresh_db(dir.path());
+        let home = tempfile::tempdir().unwrap();
+        let paths = tapectl::config::TapectlPaths::new(home.path().join("home"));
+        paths.ensure_dirs().unwrap();
+        let conn = db::open(&paths.db_file).unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let secret = vol.operator_secret.clone();
         rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
 
         let unit = UNITS[0].0;
-        let snapshot_id: i64 = conn
+        let (snapshot_id, tenant_id): (i64, i64) = conn
             .query_row(
-                "SELECT s.id FROM snapshots s JOIN units u ON u.id = s.unit_id
+                "SELECT s.id, u.tenant_id FROM snapshots s JOIN units u ON u.id = s.unit_id
                  WHERE u.name = ?1",
                 rusqlite::params![unit],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
 
@@ -1640,20 +1644,60 @@ fn a_rebuilt_version_restaged_from_source_validates_its_regular_files() {
             std::fs::write(&p, vec![b'x'; 100 + n as usize]).unwrap();
         }
 
-        let err = staging::validate::validate_source(
-            &conn,
-            snapshot_id,
-            src.path().to_str().unwrap(),
-            &[],
-        )
-        .err()
-        .unwrap_or_else(|| {
-            panic!(
-                "a rebuilt version must be content-validated against the tape's \
-                 sha256 baseline, so changed bytes are refused"
+        // What a rebuild cannot give back and a stage needs (#137: no tape
+        // records a recipient list): the tenant's key, an operator and the
+        // escrow recipient, as the operator registers them again. The
+        // version's source is where the operator put it back.
+        let key = |tenant: i64, alias: &str| {
+            let kp = generate_keypair();
+            conn.execute(
+                "INSERT INTO encryption_keys (tenant_id, alias, fingerprint, public_key,
+                                              key_type, is_active)
+                 VALUES (?1, ?2, ?3, ?4, 'primary', 1)",
+                rusqlite::params![tenant, alias, kp.fingerprint, kp.public_key],
             )
-        })
-        .to_string();
+            .unwrap();
+        };
+        key(tenant_id, "tenant-again");
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('op-again', 1, 'active')",
+            [],
+        )
+        .unwrap();
+        key(conn.last_insert_rowid(), "op-again");
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('escrow-again', 0, 'active')",
+            [],
+        )
+        .unwrap();
+        let escrow = generate_keypair();
+        db::queries::insert_escrow_key(
+            &conn,
+            conn.last_insert_rowid(),
+            "escrow-again",
+            &escrow.fingerprint,
+            &escrow.public_key,
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE snapshots SET source_path = ?1 WHERE id = ?2",
+            rusqlite::params![src.path().to_str().unwrap(), snapshot_id],
+        )
+        .unwrap();
+        let mut config = tapectl::config::Config::default();
+        config.staging.directory = home.path().join("staging").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&config.staging.directory).unwrap();
+
+        let err = staging::stage_create(&conn, &paths, &config, snapshot_id, true)
+            .err()
+            .unwrap_or_else(|| {
+                panic!(
+                    "a rebuilt version must be content-validated against the tape's \
+                     sha256 baseline, so changed bytes are refused"
+                )
+            })
+            .to_string();
         assert!(
             err.contains("BITROT") && err.contains(&format!("{unit}/file")),
             "the refusal names the file whose bytes changed: {err}"
@@ -2611,7 +2655,10 @@ fn the_already_sealed_recipe_reaches_a_rebuilt_tape_and_completes_once_coverage_
     // Half 1: the rebuilt row IS reachable, and the Tier-3 floor is what
     // stops the erase -- with `force = true`, which reaches nothing here.
     let err = tapectl::cli::operations::cartridge_mark_erased(
-        &conn, LABEL, true, false, false, false,
+        &conn,
+        LABEL,
+        true,
+        Globals::default(),
     )
     .expect_err(
         "erasing a rebuilt tape that is a unit's last eligible copy must be refused (issue #289)",
@@ -2641,7 +2688,7 @@ fn the_already_sealed_recipe_reaches_a_rebuilt_tape_and_completes_once_coverage_
         .unwrap();
 
     // Half 2: with nothing live at stake, the recipe completes.
-    tapectl::cli::operations::cartridge_mark_erased(&conn, LABEL, true, false, false, false)
+    tapectl::cli::operations::cartridge_mark_erased(&conn, LABEL, true, Globals::default())
         .expect("once no live version is at stake the rebuilt cartridge must be erasable");
     let status: String = conn
         .query_row(
@@ -5258,7 +5305,7 @@ fn write_span_tape(
     conn: &rusqlite::Connection,
     n: usize,
     units: &[BuildUnit],
-    runs: &[tapectl::policy::coverage::IndexRun],
+    runs: &[tapectl::policy::coverage::IndexRange],
     tenants: &[&TenantFixture],
     operator: &TenantFixture,
     escrow_public: &str,
@@ -5279,7 +5326,7 @@ fn write_span_tape(
     let catalog_db = work.path().join("catalog.db");
     let sets: Vec<i64> = units.iter().map(|u| u.stage_set_id).collect();
     db::catalog_snapshot::build_catalog_snapshot(conn, &sets, &catalog_db).unwrap();
-    let index = tapectl::volume::index::generate_files_for_runs(
+    let index = tapectl::volume::index::generate_files_for_ranges(
         conn,
         &tapectl::policy::coverage::IndexThisTape {
             label,
@@ -5553,7 +5600,7 @@ fn span_tapes() -> SpanTapes {
     };
     span.span = Some(every_slice);
     let set = span.stage_set_id;
-    let run = |first, last| tapectl::policy::coverage::IndexRun {
+    let run = |first, last| tapectl::policy::coverage::IndexRange {
         stage_set_id: set,
         slices: Some((first, last)),
     };
@@ -5567,7 +5614,7 @@ fn span_tapes() -> SpanTapes {
         0,
         &[whole.clone(), span.clone()],
         &[
-            tapectl::policy::coverage::IndexRun::whole(whole.stage_set_id),
+            tapectl::policy::coverage::IndexRange::whole(whole.stage_set_id),
             run(1, n),
         ],
         &[&alpha],
@@ -6523,7 +6570,7 @@ mod tables {
         let units = write::staged_build_units(conn, cfg()).expect("the staged selection");
         let ids: Vec<i64> = units.iter().map(|u| u.stage_set_id).collect();
         let work = tempfile::tempdir().unwrap();
-        let index = index::generate_files_for_runs(
+        let index = index::generate_files_for_ranges(
             conn,
             &IndexThisTape {
                 label,
@@ -6531,7 +6578,7 @@ mod tables {
                 cartridge_serial: "",
                 generation: "LTO-6",
             },
-            &tapectl::policy::coverage::IndexRun::whole_sets(&ids),
+            &tapectl::policy::coverage::IndexRange::whole_sets(&ids),
             &work.path().join("index"),
         )
         .unwrap();
@@ -7281,9 +7328,10 @@ fn an_unreadable_seal_row_changed_since_is_not_promoted() {
         &conn,
         &tapectl::config::Config::default(),
         LABEL,
-        true,
-        false,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .unwrap();
     let before = volume_state(&conn, LABEL);

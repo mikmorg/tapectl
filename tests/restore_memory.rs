@@ -33,6 +33,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use tapectl::cli::Globals;
 
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -202,9 +203,10 @@ fn measure(slice_size: &str, compression: &str, sizes: &[usize]) -> Measured {
             serial: None,
             notes: None,
         },
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .unwrap();
     let mut tape = MemStore::new(BS);

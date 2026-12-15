@@ -111,6 +111,32 @@ pub struct Cli {
     pub command: Commands,
 }
 
+/// The three global flags a command acts on, `--json`, `--dry-run` and
+/// `--yes`, as one value. Built once from the parsed [`Cli`] by
+/// [`Cli::globals`] and passed whole, so a call names each flag by field and
+/// two flags cannot trade places as loose `bool`s could (review finding A14).
+/// A command that reads only some of them ignores the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Globals {
+    /// `--json`: output, errors included, as JSON documents.
+    pub json: bool,
+    /// `--dry-run`: show what would be done and change nothing.
+    pub dry_run: bool,
+    /// `--yes`: answer yes to the confirmation prompts of acceptable risks.
+    pub yes: bool,
+}
+
+impl Cli {
+    /// The global flags this line set, as one [`Globals`].
+    pub fn globals(&self) -> Globals {
+        Globals {
+            json: self.json,
+            dry_run: self.dry_run,
+            yes: self.yes,
+        }
+    }
+}
+
 /// The heading the global options are listed under, after a command's own
 /// (ADR-0012 item 211).
 pub const GLOBAL_OPTIONS: &str = "Global options";

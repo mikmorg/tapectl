@@ -33,7 +33,7 @@
 
 use rusqlite::Connection;
 
-use crate::cli::ConfigCommands;
+use crate::cli::{ConfigCommands, Globals};
 use crate::config::TapectlPaths;
 use crate::error::{Result, EXIT_ERROR, EXIT_SUCCESS};
 
@@ -41,9 +41,11 @@ pub fn run(
     conn: &Connection,
     paths: &TapectlPaths,
     command: &ConfigCommands,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<i32> {
+    let Globals {
+        json: json_output, ..
+    } = globals;
     match command {
         ConfigCommands::Show => {
             let toml_str = std::fs::read_to_string(&paths.config_file)?;
@@ -65,7 +67,7 @@ pub fn run(
         ConfigCommands::Set { .. } | ConfigCommands::Add { .. } | ConfigCommands::Remove { .. } => {
             // `main.rs` dispatches these to `run_edit` before the strict
             // load (#143); reaching here means a caller skipped that.
-            run_edit(paths, command, json_output, dry_run)?;
+            run_edit(paths, command, globals)?;
             Ok(EXIT_SUCCESS)
         }
     }
@@ -76,12 +78,7 @@ pub fn run(
 /// writing nothing, an edit whose result would not load — then replace the
 /// file atomically. `--dry-run` plans (and so refuses) exactly as the real
 /// run does, and writes nothing.
-pub fn run_edit(
-    paths: &TapectlPaths,
-    command: &ConfigCommands,
-    json_output: bool,
-    dry_run: bool,
-) -> Result<()> {
+pub fn run_edit(paths: &TapectlPaths, command: &ConfigCommands, globals: Globals) -> Result<()> {
     use crate::config_edit::Edit;
     let edit = match command {
         ConfigCommands::Set { key, value } => Edit::Set {
@@ -103,7 +100,7 @@ pub fn run_edit(
     let file = &paths.config_file;
     let original = std::fs::read_to_string(file)?;
     let planned = crate::config_edit::plan(&original, file, &edit)?;
-    apply_planned(file, &original, &planned, json_output, dry_run)
+    apply_planned(file, &original, &planned, globals)
 }
 
 /// `config get KEY` (ADR-0012 item 214): the value in force and where it
@@ -149,9 +146,13 @@ fn apply_planned(
     file: &std::path::Path,
     original: &str,
     planned: &crate::config_edit::Planned,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     for w in &planned.warnings {
         eprintln!("{w}");
     }

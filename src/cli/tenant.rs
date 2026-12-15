@@ -3,6 +3,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use tabled::Tabled;
 
+use crate::cli::Globals;
 use crate::config::TapectlPaths;
 use crate::db::queries;
 use crate::error::Result;
@@ -95,9 +96,13 @@ pub fn run(
     conn: &Connection,
     paths: &TapectlPaths,
     command: &TenantCommands,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     match command {
         TenantCommands::Add {
             name,
@@ -105,15 +110,7 @@ pub fn run(
             adopt_key,
         } => {
             if let Some(path) = adopt_key {
-                return add_adopting(
-                    conn,
-                    paths,
-                    name,
-                    description.as_deref(),
-                    path,
-                    json_output,
-                    dry_run,
-                );
+                return add_adopting(conn, paths, name, description.as_deref(), path, globals);
             }
             // Issue #241: the same facts `add_tenant` itself checks first
             // (with #424's stray key file), reproduced here rather than
@@ -354,9 +351,13 @@ fn add_adopting(
     name: &str,
     description: Option<&str>,
     path: &std::path::Path,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     let identity = crate::crypto::keys::read_adoptable_identity(path)?;
     let alias = format!("{name}-primary");
     let public = &identity.public_key;
@@ -414,9 +415,17 @@ mod tests {
                 let delete = TenantCommands::Delete {
                     name: "family".to_string(),
                 };
-                let err = run(&conn, &paths, &delete, false, dry_run)
-                    .expect_err("a tenant with a unit is not deleted")
-                    .to_string();
+                let err = run(
+                    &conn,
+                    &paths,
+                    &delete,
+                    Globals {
+                        dry_run,
+                        ..Globals::default()
+                    },
+                )
+                .expect_err("a tenant with a unit is not deleted")
+                .to_string();
                 assert!(err.contains("tenant reassign"), "{status} {dry_run}: {err}");
                 let tenant_status: String = conn
                     .query_row("SELECT status FROM tenants WHERE id = ?1", [tid], |r| {
@@ -439,8 +448,17 @@ mod tests {
         let delete = TenantCommands::Delete {
             name: "family".to_string(),
         };
-        run(&conn, &paths, &delete, false, true).expect("the dry run passes");
-        run(&conn, &paths, &delete, false, false).expect("deleted");
+        run(
+            &conn,
+            &paths,
+            &delete,
+            Globals {
+                dry_run: true,
+                ..Globals::default()
+            },
+        )
+        .expect("the dry run passes");
+        run(&conn, &paths, &delete, Globals::default()).expect("deleted");
         let tenant_status: String = conn
             .query_row("SELECT status FROM tenants WHERE id = ?1", [tid], |r| {
                 r.get(0)
@@ -498,8 +516,7 @@ mod tests {
                 source: "acme".to_string(),
                 to: "othertenant".to_string(),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -555,8 +572,7 @@ mod tests {
                     source: "acme".to_string(),
                     to: "othertenant".to_string(),
                 },
-                false,
-                false,
+                Globals::default(),
             )
         };
         let owner = |conn: &Connection| -> String {
@@ -622,8 +638,7 @@ mod tests {
                 source: "acme".to_string(),
                 to: "othertenant".to_string(),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 

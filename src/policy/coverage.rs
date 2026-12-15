@@ -85,6 +85,92 @@ fn condition_ok(volume_alias: &str) -> String {
     format!("{volume_alias}.observed_condition = 'ok'")
 }
 
+/// The other side of [`condition_ok`], rendered as a SQL boolean
+/// expression: the volume tapectl QUARANTINED (`observed_condition =
+/// 'quarantined'`, ADR-0012's 2026-09-17 amendment, issue #242). Not
+/// `NOT condition_ok`: a NULL or any later value is neither, and the
+/// question asked of quarantine (`tape::cartridge_health`'s per-cartridge
+/// list) names this value alone. Owned here for the reason [`condition_ok`] is (#96;
+/// review round 1, T11).
+pub fn quarantined(volume_alias: &str) -> String {
+    format!("{volume_alias}.observed_condition = 'quarantined'")
+}
+
+/// The volume a [`deposit_verdict`] reads: by id or by label.
+#[derive(Debug, Clone, Copy)]
+pub enum VolumeKey<'a> {
+    Id(i64),
+    Label(&'a str),
+}
+
+/// Why `volume deposit add` refuses a volume ([`deposit_verdict`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepositRefusal {
+    /// Not sealed (the status it has): its bytes are not final.
+    NotSealed { status: String },
+    /// Sealed, but its observed condition (the value it has) is not `ok`:
+    /// a prior verify or write-time contact check quarantined the medium.
+    Untrusted { condition: String },
+}
+
+impl DepositRefusal {
+    /// The reason, as both its readers word it (`volume deposit add`'s
+    /// refusal and `volume move`'s warehouse hint); each adds its own end.
+    pub fn reason(&self, label: &str) -> String {
+        match self {
+            DepositRefusal::NotSealed { status } => {
+                format!("volume \"{label}\" is {status}, not sealed")
+            }
+            DepositRefusal::Untrusted { condition } => format!(
+                "volume \"{label}\" is sealed but its observed_condition is \
+                 \"{condition}\" (ADR-0012, the 2026-09-17 amendment): a prior verify or \
+                 write-time contact check found evidence this medium cannot be trusted"
+            ),
+        }
+    }
+}
+
+/// Would `volume deposit add` accept this volume (ADR-0006, issues #255,
+/// #273): the volume's id, and `Ok(())` when it passes [`eligible`] or the
+/// [`DepositRefusal`] that says why not. One statement; [`eligible`],
+/// evaluated by SQLite, decides, and `status`/`observed_condition` are read
+/// only to word the refusal (a sealed volume that fails `eligible` failed
+/// its condition half). `volume deposit add` asks it, and `volume move`'s
+/// warehouse hint asks it so it never recommends a deposit that command
+/// would refuse (review round 1, T12). No row is
+/// `QueryReturnedNoRows`, for the caller to read.
+///
+/// It asks [`eligible`], not `in_service`: `in_service` also admits an
+/// `active` volume, which a deposit refuses, so a hint built on it would
+/// recommend a deposit that fails (issue #273,
+/// `move_refuses_a_warehouse_destination_for_an_active_volume`).
+pub fn deposit_verdict(
+    conn: &Connection,
+    volume: VolumeKey<'_>,
+) -> rusqlite::Result<(i64, Result<(), DepositRefusal>)> {
+    let (key_sql, key): (&str, &dyn rusqlite::ToSql) = match &volume {
+        VolumeKey::Id(id) => ("v.id", id),
+        VolumeKey::Label(label) => ("v.label", label),
+    };
+    let (id, status, condition, eligible): (i64, String, String, bool) = conn.query_row(
+        &format!(
+            "SELECT v.id, v.status, v.observed_condition, {eligible} \
+             FROM volumes v WHERE {key_sql} = ?1",
+            eligible = eligible("v"),
+        ),
+        [key],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let verdict = if eligible {
+        Ok(())
+    } else if status == "sealed" {
+        Err(DepositRefusal::Untrusted { condition })
+    } else {
+        Err(DepositRefusal::NotSealed { status })
+    };
+    Ok((id, verdict))
+}
+
 /// The inventory predicate (issue #96), rendered as a SQL boolean
 /// expression against `{volume_alias}.status` AND
 /// `{volume_alias}.observed_condition` (see [`condition_ok`]).
@@ -2057,7 +2143,7 @@ pub struct ExistingCopy {
     /// The existing copy is a recorded warehouse deposit (ADR-0006), not the
     /// tape itself.
     pub deposit: bool,
-    /// The run of slices the volume holds, `(first, last)`, when it holds a
+    /// The slices the volume holds, `(first, last)`, when it holds a
     /// `range` of the version rather than the whole of it (#478); `None` for
     /// a whole copy.
     pub range: Option<(i64, i64)>,
@@ -3186,39 +3272,43 @@ pub struct IndexThisTape<'a> {
     pub generation: &'a str,
 }
 
-/// One stage set a write carries, and the run of its slices this tape's plan
-/// holds: what the `this-tape` row of the index says in `first_slice` and
-/// `last_slice` (`volume-format-v3.md` §1.5; ADR-0012 item 126). A whole set
-/// is the run 1 to its number of slices; a spannable set's range is the one
-/// unbroken run this tape plans (item 122), which the seal's `ended_after`
-/// may end sooner (§5.3).
+/// One stage set a write carries, and the range of its slices this tape's
+/// plan holds: what the `this-tape` row of the index says in `first_slice`
+/// and `last_slice` (`volume-format-v3.md` §1.5; ADR-0012 item 126). A whole
+/// set is the range 1 to its number of slices; a spannable set's range is the
+/// one unbroken range this tape plans (item 122), which the seal's
+/// `ended_after` may end sooner (§5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IndexRun {
+pub struct IndexRange {
     pub stage_set_id: i64,
-    /// The first and last slice of the run, by slice number; `None` for the
-    /// whole set.
+    /// The first and last slice of the range, by slice number; `None` for
+    /// the whole set.
     pub slices: Option<(i64, i64)>,
 }
 
-impl IndexRun {
+impl IndexRange {
     /// `stage_set_id`, whole.
     pub fn whole(stage_set_id: i64) -> Self {
-        IndexRun {
+        IndexRange {
             stage_set_id,
             slices: None,
         }
     }
 
-    /// Each of `stage_set_ids`, whole: the runs of a write that carries no
-    /// range.
+    /// Each of `stage_set_ids`, whole: a write's ranges when it carries every
+    /// set whole.
     pub fn whole_sets(stage_set_ids: &[i64]) -> Vec<Self> {
-        stage_set_ids.iter().copied().map(IndexRun::whole).collect()
+        stage_set_ids
+            .iter()
+            .copied()
+            .map(IndexRange::whole)
+            .collect()
     }
 }
 
-/// The run of a whole stage set of `num_slices` slices: 1 to `num_slices`,
+/// The range of a whole stage set of `num_slices` slices: 1 to `num_slices`,
 /// or `(0, 0)` ("not known") for a set with none recorded.
-fn whole_run(num_slices: i64) -> (i64, i64) {
+fn whole_range(num_slices: i64) -> (i64, i64) {
     if num_slices > 0 {
         (1, num_slices)
     } else {
@@ -3243,11 +3333,12 @@ pub struct IndexVersionRow {
     pub num_slices: i64,
     /// Their ciphertext bytes, all slices.
     pub version_bytes: i64,
-    /// The run of those slices the volume holds, by slice number (§1.5): `1`
-    /// and `num_slices` for a whole (`completed`) write; for a `range` write
-    /// the first and last slice the catalog records `written` there; on this
-    /// tape's row the run its plan holds ([`IndexRun`]). `0` when not known:
-    /// a stage set with no slices recorded, or a range with no slice written.
+    /// The range of those slices the volume holds, by slice number (§1.5):
+    /// `1` and `num_slices` for a whole (`completed`) write; for a `range`
+    /// write the first and last slice the catalog records `written` there; on
+    /// this tape's row the range its plan holds ([`IndexRange`]). `0` when
+    /// not known: a stage set with no slices recorded, or a range with no
+    /// slice written.
     pub first_slice: i64,
     pub last_slice: i64,
     pub volume: String,
@@ -3260,16 +3351,16 @@ pub struct IndexVersionRow {
     pub sealed_at: String,
 }
 
-/// [`index_versions_for_runs`] for a write that carries each of
+/// [`index_versions_for_ranges`] for a write that carries each of
 /// `write_stage_sets` whole: this tape's rows say 1 to each set's number of
-/// slices. Test-only (item 347 A7): the write asks the `_for_runs` form.
+/// slices. Test-only (item 347 A7): the write asks the `_for_ranges` form.
 #[cfg(test)]
 pub fn index_versions(
     conn: &Connection,
     this: &IndexThisTape<'_>,
     write_stage_sets: &[i64],
 ) -> crate::error::Result<Vec<IndexVersionRow>> {
-    index_versions_for_runs(conn, this, &IndexRun::whole_sets(write_stage_sets))
+    index_versions_for_ranges(conn, this, &IndexRange::whole_sets(write_stage_sets))
 }
 
 /// **The** cross-volume index query (ADR-0012 item 80, `volume-format-v3.md`
@@ -3277,15 +3368,16 @@ pub fn index_versions(
 ///
 /// The versions are every CURRENT version with at least one `completed` or
 /// `range` write on an [`index_holder`] volume, plus every version
-/// `write_runs` carries — by id, never by status: at build time this write's
-/// snapshots are `staged`, not yet `current`. The holders of a listed version
-/// are its `completed` and `range` writes on [`index_holder`] volumes
-/// (quarantined ones marked), each with the run of slices it holds, and this
-/// tape, as [`IndexHolderState::ThisTape`], for each version `write_runs`
-/// carries, with the run its plan holds (§1.5 "Ranges", 1.7.0; ADR-0012 items
-/// 121, 126 and 141). A holder of a range is listed with its run and is no
-/// copy on its own (item 127): the index never joins runs, a reader takes a
-/// slice from another tape only by its hash (§5.3 R8). A spanning version is
+/// `write_ranges` carries — by id, never by status: at build time this
+/// write's snapshots are `staged`, not yet `current`. The holders of a listed
+/// version are its `completed` and `range` writes on [`index_holder`] volumes
+/// (quarantined ones marked), each with the range of slices it holds, and
+/// this tape, as [`IndexHolderState::ThisTape`], for each version
+/// `write_ranges` carries, with the range its plan holds (§1.5 "Ranges",
+/// 1.7.0; ADR-0012 items 121, 126 and 141). A holder of a range is listed
+/// with its slices and is no copy on its own (item 127): the index never
+/// joins ranges, a reader takes a slice from another tape only by its hash
+/// (§5.3 R8). A spanning version is
 /// current only once every slice of a stage set of it is on a sealed volume
 /// (item 128), so until then it is listed only by a write that carries it.
 /// Unsealed, retired and erased volumes hold nothing here, and a reclaimable
@@ -3296,12 +3388,12 @@ pub fn index_versions(
 /// there are. One row per (snapshot, volume): a snapshot with two stage sets
 /// on one volume reports the lower stage set id's. Unordered;
 /// `volume::index` sorts.
-pub fn index_versions_for_runs(
+pub fn index_versions_for_ranges(
     conn: &Connection,
     this: &IndexThisTape<'_>,
-    write_runs: &[IndexRun],
+    write_ranges: &[IndexRange],
 ) -> crate::error::Result<Vec<IndexVersionRow>> {
-    let write_stage_sets: Vec<i64> = write_runs.iter().map(|r| r.stage_set_id).collect();
+    let write_stage_sets: Vec<i64> = write_ranges.iter().map(|r| r.stage_set_id).collect();
     // ?1 is this tape's label; ?2.. are the write's stage sets.
     let in_list = (0..write_stage_sets.len())
         .map(|i| format!("?{}", i + 2))
@@ -3314,8 +3406,8 @@ pub fn index_versions_for_runs(
                WHERE sl.stage_set_id = {stage_set})"
         )
     };
-    // A range's run: the lowest and highest slice it has `written`.
-    let written_run = |end: &str| {
+    // A range's ends: the lowest and highest slice it has `written`.
+    let range_end = |end: &str| {
         format!(
             "(SELECT {end}(sl.slice_number) FROM write_positions wp
                JOIN stage_slices sl ON sl.id = wp.stage_slice_id
@@ -3348,8 +3440,8 @@ pub fn index_versions_for_runs(
                 OR s.id IN (SELECT snapshot_id FROM stage_sets WHERE id IN ({in_list})))",
         holder_slices = slices("w.stage_set_id"),
         condition_ok = condition_ok("v"),
-        first = written_run("MIN"),
-        last = written_run("MAX"),
+        first = range_end("MIN"),
+        last = range_end("MAX"),
         holds = holds_slices("w"),
         holder = index_holder("v"),
     );
@@ -3366,7 +3458,7 @@ pub fn index_versions_for_runs(
 
     let mut bound: Vec<rusqlite::types::Value> = vec![this.label.to_string().into()];
     bound.extend(write_stage_sets.iter().map(|id| (*id).into()));
-    let planned: std::collections::HashMap<i64, Option<(i64, i64)>> = write_runs
+    let planned: std::collections::HashMap<i64, Option<(i64, i64)>> = write_ranges
         .iter()
         .map(|r| (r.stage_set_id, r.slices))
         .collect();
@@ -3384,7 +3476,7 @@ pub fn index_versions_for_runs(
                     r.get::<_, Option<i64>>(18)?.unwrap_or(0),
                 )
             } else {
-                whole_run(num_slices)
+                whole_range(num_slices)
             };
             Ok((
                 IndexVersionRow {
@@ -3423,8 +3515,8 @@ pub fn index_versions_for_runs(
             let num_slices: i64 = r.get(7)?;
             let stage_set_id: i64 = r.get(9)?;
             let (first_slice, last_slice) = match planned.get(&stage_set_id).copied().flatten() {
-                Some(run) => run,
-                None => whole_run(num_slices),
+                Some(range) => range,
+                None => whole_range(num_slices),
             };
             Ok((
                 IndexVersionRow {
@@ -7177,15 +7269,15 @@ pub(crate) mod tests {
         );
 
         // This write carries photos' slices 3..4 and the rest of docs.
-        let rows = index_versions_for_runs(
+        let rows = index_versions_for_ranges(
             &c.conn,
             &THIS,
             &[
-                IndexRun {
+                IndexRange {
                     stage_set_id: p1,
                     slices: Some((3, 4)),
                 },
-                IndexRun {
+                IndexRange {
                     stage_set_id: d1,
                     slices: Some((3, 3)),
                 },

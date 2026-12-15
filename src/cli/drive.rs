@@ -26,6 +26,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::Path;
 
+use crate::cli::Globals;
 use crate::config::{Config, LtoBackendConfig, TapectlPaths};
 use crate::error::{Result, TapectlError, EXIT_SUCCESS};
 use crate::staging::lock::{self, DriveLockState};
@@ -404,9 +405,13 @@ pub fn run(
     paths: &TapectlPaths,
     config: &Config,
     command: &DriveCommands,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<i32> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     match command {
         DriveCommands::Add {
             name,
@@ -429,8 +434,7 @@ pub fn run(
                 &added.generation,
                 capacity_override.as_deref(),
                 enospc_buffer.as_deref(),
-                json_output,
-                dry_run,
+                globals,
             )?;
             Ok(EXIT_SUCCESS)
         }

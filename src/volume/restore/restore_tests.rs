@@ -758,7 +758,7 @@ fn the_restore_code_never_uses_a_system_temp_directory() {
     ];
     let mut searched = 0;
     for (name, src) in SOURCES {
-        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(src);
         let code: Vec<&str> = prod
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))

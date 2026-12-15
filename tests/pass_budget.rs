@@ -386,7 +386,7 @@ fn a_prewrite_hash_is_one_more_pass_and_over_the_default_budget() {
 /// `stage create`: the source hashed once, beside tar (#364), and tar's
 /// output hashed once as plaintext and once as ciphertext; staging is
 /// written, never read back. A source written in the last two seconds costs
-/// one more pass of the files that recent (`validate::recheck`); this one
+/// one more pass of the files that recent (`archive::recheck`); this one
 /// is older.
 #[test]
 fn stage_create_hashes_source_plaintext_and_ciphertext_once_each() {
@@ -444,7 +444,7 @@ fn stage_create_hashes_source_plaintext_and_ciphertext_once_each() {
     )
     .unwrap();
     // A file changed within two seconds of its hash is hashed a second time
-    // after tar has read it (git's racy case, `validate::recheck`); a source
+    // after tar has read it (git's racy case, `archive::recheck`); a source
     // that has sat still is not. Production's sources have sat still.
     std::thread::sleep(std::time::Duration::from_millis(2_200));
     let snapshot = tapectl::staging::snapshot_create(&conn, "pass-stage", &config).unwrap();

@@ -477,7 +477,7 @@ fn unproven_failed_verifies(
 /// Quarantined volumes on cartridge `id`, split into medium evidence and
 /// session findings by the most recent event that quarantined each.
 fn quarantines(conn: &Connection, id: i64) -> Result<(Vec<String>, Vec<String>)> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT v.label,
                 (SELECT e.action || char(31) || COALESCE(e.new_value, '')
                    FROM events e
@@ -486,9 +486,10 @@ fn quarantines(conn: &Connection, id: i64) -> Result<(Vec<String>, Vec<String>)>
                   ORDER BY e.id DESC LIMIT 1)
            FROM cartridge_volumes cv
            JOIN volumes v ON v.id = cv.volume_id
-          WHERE cv.cartridge_id = ?1 AND v.observed_condition = 'quarantined'
+          WHERE cv.cartridge_id = ?1 AND {quarantined}
           ORDER BY v.label",
-    )?;
+        quarantined = crate::policy::coverage::quarantined("v"),
+    ))?;
     let rows = stmt
         .query_map([id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))

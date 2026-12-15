@@ -1231,7 +1231,7 @@ mod tests {
     #[test]
     fn check_read_contact_is_the_probed_variant() {
         const SRC: &str = include_str!("media_detect.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: split found tests"
@@ -1269,7 +1269,7 @@ mod tests {
     #[test]
     fn every_write_path_probes_for_an_empty_drive_before_detect() {
         const SRC: &str = include_str!("../volume/write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: split found tests"

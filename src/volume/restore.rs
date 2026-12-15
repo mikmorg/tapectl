@@ -4800,7 +4800,7 @@ mod tests {
         #[test]
         fn restore_file_takes_one_reading_through_restore_unit_not_a_second() {
             const SRC: &str = include_str!("restore.rs");
-            let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let prod = crate::source_walk::production_text(SRC);
             assert!(prod.len() < SRC.len(), "positive control: tests split off");
             let body = |f: &str| {
                 let start = prod.find(f).unwrap_or_else(|| panic!("no {f}"));
@@ -4834,7 +4834,7 @@ mod tests {
             // (finding A2): held to the same list, so a second sanctioned
             // contact there fails here too.
             const REQUEST: &str = include_str!("restore/request.rs");
-            let request = REQUEST.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let request = crate::source_walk::production_text(REQUEST);
             let reach = {
                 let start = request.find("fn reach<").expect("no fn reach<");
                 let end = request[start..].find("\n    }\n").unwrap() + start;
@@ -4904,7 +4904,7 @@ mod tests {
                 assert!(b.contains("refuse_loaded_contact("), "{opener}");
             }
             const SUPPLY: &str = include_str!("restore/supply.rs");
-            let supply = SUPPLY.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let supply = crate::source_walk::production_text(SUPPLY);
             assert_eq!(
                 supply.matches(".close(").count(),
                 3,
@@ -4937,8 +4937,8 @@ mod tests {
     }
 }
 
-// Declared last: the source-scan tests split this file at its first `#[cfg(test)]
-// mod`, and the production code must all lie before it.
+// The test-only modules, declared together at the end. The source scans drop
+// every `#[cfg(test)]` module wherever it stands (issue #654).
 #[cfg(test)]
 pub(crate) mod fixture;
 #[cfg(test)]

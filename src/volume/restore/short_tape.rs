@@ -275,7 +275,7 @@ mod tests {
             .unwrap();
         // The cross-volume index, as `volume write` makes it (a rebuild
         // refuses a tape without one).
-        let index = crate::volume::index::generate_files_for_runs(
+        let index = crate::volume::index::generate_files_for_ranges(
             &conn,
             &crate::policy::coverage::IndexThisTape {
                 label: LABEL,
@@ -283,7 +283,7 @@ mod tests {
                 cartridge_serial: "",
                 generation: "LTO-6",
             },
-            &crate::policy::coverage::IndexRun::whole_sets(&stage_set_ids),
+            &crate::policy::coverage::IndexRange::whole_sets(&stage_set_ids),
             &catalog_dir.path().join("index"),
         )
         .unwrap();

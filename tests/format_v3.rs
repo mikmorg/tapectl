@@ -253,7 +253,7 @@ fn build_tape(h: &Home) -> Built {
         write::staged_build_units(&h.conn, &Config::default()).expect("the staged selection");
     let ids: Vec<i64> = units.iter().map(|u| u.stage_set_id).collect();
     let work = tempfile::tempdir().unwrap();
-    let index = index::generate_files_for_runs(
+    let index = index::generate_files_for_ranges(
         &h.conn,
         &IndexThisTape {
             label: LABEL,
@@ -261,7 +261,7 @@ fn build_tape(h: &Home) -> Built {
             cartridge_serial: SERIAL,
             generation: "LTO-6",
         },
-        &tapectl::policy::coverage::IndexRun::whole_sets(&ids),
+        &tapectl::policy::coverage::IndexRange::whole_sets(&ids),
         &work.path().join("index"),
     )
     .unwrap();

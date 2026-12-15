@@ -1,8 +1,8 @@
 //! The source against its snapshot (issue #32/H6, #364): by metadata
-//! before anything is staged ([`plan`]), and in full, for a caller with no
-//! archiver beside it ([`validate_source`]). `stage create` takes each
-//! file's sha256 from the tar stream as it passes (ADR-0012 item 253) and
-//! compares it with the baselines [`plan`] gathers.
+//! before anything is staged ([`plan`]), and by content once tar has run
+//! ([`judge_against_baselines`]). `stage create` takes each file's sha256
+//! from the tar stream as it passes (ADR-0012 item 253) and compares it
+//! with the baselines [`plan`] gathers.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -10,19 +10,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rusqlite::{params, Connection};
-use tracing::info;
 
 use crate::db::files::FileKind;
 use crate::error::{Result, TapectlError};
 use crate::util::HashingReader;
+use crate::volume::filetable::Row;
 use crate::volume::index::on_disk;
-
-/// What [`validate_source`] establishes.
-#[derive(Debug)]
-pub struct SourceValidation {
-    /// `(relative_path, sha256_hex)` for every regular file in the snapshot.
-    pub checksums: Vec<(String, String)>,
-}
 
 /// One regular file of the snapshot, as the source walk found it.
 #[derive(Debug, Clone)]
@@ -34,8 +27,8 @@ pub(crate) struct PlannedFile {
     baseline: Option<String>,
 }
 
-/// The regular files [`hash_files`] reads, checked against the snapshot by
-/// metadata alone ([`plan`]).
+/// The regular files tar reads, checked against the snapshot by metadata
+/// alone ([`plan`]).
 #[derive(Debug)]
 pub(crate) struct SourcePlan {
     files: Vec<PlannedFile>,
@@ -51,7 +44,7 @@ impl SourcePlan {
             .collect()
     }
 
-    /// The bytes [`hash_files`] will read.
+    /// The bytes tar will read of the planned files.
     pub(crate) fn total_bytes(&self) -> u64 {
         self.files
             .iter()
@@ -222,7 +215,47 @@ fn named_files<S: AsRef<str>>(paths: &[S]) -> String {
     text
 }
 
-/// What a file's metadata said: what a recheck compares afterwards. A
+/// Each stream hash against the version's recorded sha256, for every path
+/// but the unit's dotfile (#562): `stage create`'s step 6, after
+/// `archive::recheck` has found every entry as it was before tar ran. This
+/// is the archival commitment point (issue #32/H6; design §2.13: "staging
+/// is the archival commitment point — full sha256 every time"): [`plan`]
+/// has refused a file at another size than the snapshot's, so a difference
+/// here is content drift at a constant size — BITROT suspected, not an
+/// edit — and refuses the stage:
+///
+///   - no baseline yet                  -> fine: `stage create` establishes
+///     it from the file table (`staging::backfill_checksums`, whose own
+///     `sha256 IS NULL` guard is what prevents overwriting a baseline)
+///   - baseline matches                 -> fine
+///   - baseline differs, SAME size      -> BITROT suspected: refuse to stage
+///   - baseline differs, size DIFFERS   -> DIRTY, refused earlier by [`plan`]
+///     (see [`check_source_size`])
+///   - a manifest file absent from disk -> MISSING, refused by [`plan`]
+pub(crate) fn judge_against_baselines(plan: &SourcePlan, rows: &[Row]) -> Result<()> {
+    let baselines = plan.baselines();
+    for row in rows {
+        let Some(sha) = row.sha256 else { continue };
+        if !crate::unit::dotfile::is_unit_dotfile(&row.path) {
+            if let Some(baseline) = baselines.get(row.path.as_str()) {
+                let hex = crate::db::files::sha256_to_hex(&sha);
+                if *baseline != hex {
+                    return Err(TapectlError::Other(format!(
+                        "BITROT suspected: {} — sha256 differs at an unchanged size ({} \
+                         bytes): baseline={baseline}, current={hex}. Refusing to stage; \
+                         investigate before re-staging (`tapectl unit check-integrity <unit>` \
+                         checks every file against its recorded baseline).",
+                        row.path, row.size
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a file's metadata said: what a recheck compares afterwards
+/// (`archive::recheck`). A
 /// write moves the change time, which no unprivileged writer can set back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Seen {
@@ -245,33 +278,6 @@ impl Seen {
     }
 }
 
-/// One hashed file.
-#[derive(Debug, Clone)]
-struct HashedFile {
-    rel_path: String,
-    sha256: String,
-    seen: Seen,
-    /// The wall-clock time the hash began, in ns since the epoch — on the
-    /// clock file times are stamped with.
-    started_ns: i128,
-}
-
-/// What [`hash_files`] read.
-#[derive(Debug)]
-pub(crate) struct Hashed {
-    files: Vec<HashedFile>,
-}
-
-impl Hashed {
-    /// `(relative_path, sha256_hex)` for every hashed file.
-    pub(crate) fn checksums(&self) -> Vec<(String, String)> {
-        self.files
-            .iter()
-            .map(|f| (f.rel_path.clone(), f.sha256.clone()))
-            .collect()
-    }
-}
-
 /// The DIRTY refusal for a file that changed while staging read it.
 pub(crate) fn changed_while_staging(rel_path: &str, what: &str) -> TapectlError {
     TapectlError::Other(format!(
@@ -289,194 +295,11 @@ pub(crate) fn now_ns() -> i128 {
         .unwrap_or(0)
 }
 
-/// Hash one planned file (see [`hash_files`]).
-fn hash_one(full_path: &Path, planned: &PlannedFile) -> Result<HashedFile> {
-    let rel_path = planned.rel_path.as_str();
-    let expected_size = planned.expected_size;
-    let started_ns = now_ns();
-    // Never follow, never open a non-regular file (issue #33/H7: opening a
-    // FIFO with no writer blocks forever).
-    let path_meta = std::fs::symlink_metadata(full_path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            TapectlError::Other(format!("source file missing: {rel_path}"))
-        } else {
-            TapectlError::Other(format!("cannot stat source file: {rel_path} ({e})"))
-        }
-    })?;
-    if !path_meta.is_file() {
-        return Err(TapectlError::Other(format!(
-            "refusing to read non-regular file: {rel_path} — symlinks/FIFOs/sockets/devices \
-             are never content-validated"
-        )));
-    }
-    let file = std::fs::File::open(full_path)
-        .map_err(|e| TapectlError::Other(format!("cannot open source file: {rel_path} ({e})")))?;
-    let before = file.metadata()?;
-    if before.ino() != path_meta.ino() || before.dev() != path_meta.dev() {
-        return Err(changed_while_staging(
-            rel_path,
-            "it was replaced as it was opened",
-        ));
-    }
-    if before.len() as i64 != expected_size {
-        return Err(TapectlError::Other(format!(
-            "DIRTY: source file size changed: {rel_path} (expected {expected_size} bytes, \
-             found {} bytes) — a real edit (size and content both differ) since the \
-             snapshot was taken. Take a new snapshot (`tapectl snapshot create <unit>`) \
-             and stage that instead.",
-            before.len()
-        )));
-    }
-    // Read no further than the planned size; growth is refused below: the
-    // second `fstat` sees the new size and change time.
-    let mut reader = HashingReader::new(file.take(expected_size as u64));
-    let mut buf = vec![0u8; VALIDATE_STREAM_BUFFER];
-    let mut streamed: i64 = 0;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        streamed += n as i64;
-    }
-    let hex = reader.finalize_hex();
-    let after = reader.into_inner().into_inner().metadata()?;
-    let seen = Seen::of(&after);
-    if Seen::of(&before) != seen || streamed != expected_size {
-        return Err(changed_while_staging(
-            rel_path,
-            "it changed while it was hashed",
-        ));
-    }
-
-    // Commitment-point comparison (issue #32/H6): the size equals the
-    // snapshot's, so a hash that differs from the baseline is content drift
-    // at a constant size — bitrot, not an edit.
-    if let Some(baseline) = planned.baseline.as_deref() {
-        if baseline != hex {
-            return Err(TapectlError::Other(format!(
-                "BITROT suspected: {rel_path} — sha256 differs at an unchanged \
-                 size ({expected_size} bytes): baseline={baseline}, current={hex}. \
-                 Refusing to stage; investigate before re-staging \
-                 (`tapectl unit check-integrity <unit>` checks every file against \
-                 its recorded baseline)."
-            )));
-        }
-    }
-    Ok(HashedFile {
-        rel_path: planned.rel_path.clone(),
-        sha256: hex,
-        seen,
-        started_ns,
-    })
-}
-
-/// Hash every planned file in turn, in the plan's order. For each: stat,
-/// open, `fstat`, hash its planned size and no more, `fstat` again. A file
-/// at another size than the snapshot's is DIRTY; one whose size, times or
-/// inode moved while it was read is DIRTY; a file whose hash differs from
-/// its baseline at the same size is BITROT suspected. What it saw is kept
-/// for [`recheck`].
-pub(crate) fn hash_files(base: &Path, plan: &SourcePlan) -> Result<Hashed> {
-    let total = plan.files.len();
-    info!(
-        files = total,
-        total_mb = plan.total_bytes() / (1024 * 1024),
-        "hashing source files"
-    );
-    let mut files = Vec::with_capacity(total);
-    for (done, planned) in plan.files.iter().enumerate() {
-        // Issue #404: hours on a large unit, so a signal stops it between
-        // files.
-        crate::signal::check(|| {
-            format!("stopped while checking the source ({done} of {total} files hashed)")
-        })?;
-        files.push(hash_one(&base.join(on_disk(&planned.rel_path)), planned)?);
-    }
-    info!(files = files.len(), "source files hashed");
-    Ok(Hashed { files })
-}
-
 /// A file whose change time is this close to (or after) the moment its
 /// hash began may have been written again within the same timestamp tick
 /// without its times moving — git's "racy" case. Two seconds covers the
 /// coarsest timestamps a source filesystem plausibly has.
 pub(crate) const RACY_WINDOW_NS: i128 = 2_000_000_000;
-
-/// After the hash: every hashed file must still be the file, at the size and
-/// change time, that was hashed (issue #364). A file whose change time was
-/// within [`RACY_WINDOW_NS`] of its hash is hashed again, and must hash the
-/// same.
-pub(crate) fn recheck(base: &Path, hashed: &Hashed) -> Result<()> {
-    let total = hashed.files.len();
-    for (done, f) in hashed.files.iter().enumerate() {
-        crate::signal::check(|| {
-            format!("stopped while re-checking the source ({done} of {total} files)")
-        })?;
-        let full_path = base.join(on_disk(&f.rel_path));
-        let meta = std::fs::symlink_metadata(&full_path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                changed_while_staging(&f.rel_path, "it was removed after it was hashed")
-            } else {
-                TapectlError::Other(format!("cannot stat source file: {} ({e})", f.rel_path))
-            }
-        })?;
-        let now = Seen::of(&meta);
-        if now.dev != f.seen.dev
-            || now.ino != f.seen.ino
-            || now.size != f.seen.size
-            || now.ctime_ns != f.seen.ctime_ns
-        {
-            return Err(changed_while_staging(
-                &f.rel_path,
-                "it changed after it was hashed",
-            ));
-        }
-        if f.seen.ctime_ns >= f.started_ns - RACY_WINDOW_NS {
-            let (again, _) = hash_source_file(&full_path, &f.rel_path)?;
-            if again != f.sha256 {
-                return Err(changed_while_staging(
-                    &f.rel_path,
-                    "it hashed differently a second time",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The whole source check with no archiver beside it: [`plan`],
-/// [`hash_files`] and [`recheck`] in turn — the archival **commitment
-/// point** (issue #32/H6; design §2.13: "staging is the archival commitment
-/// point — full sha256 every time"), the same verdicts `stage create` gives
-/// from the stream's hashes:
-///
-///   - no baseline yet                  -> establish it (normal, not an error)
-///   - baseline matches                 -> fine
-///   - baseline differs, SAME size      -> BITROT suspected: refuse to stage
-///   - baseline differs, size DIFFERS   -> DIRTY: a real edit (issue #36's
-///     scope, not bitrot — see `check_source_size`)
-///   - a manifest file absent from disk -> MISSING
-///
-/// Returns every regular file's `(relative_path, sha256_hex)`. It records
-/// nothing: `stage_create` establishes a missing baseline from its file
-/// table (`staging::backfill_checksums`, whose own `sha256 IS NULL` guard is
-/// what prevents overwriting an existing baseline).
-pub fn validate_source(
-    conn: &Connection,
-    snapshot_id: i64,
-    source_path: &str,
-    global_excludes: &[String],
-) -> Result<SourceValidation> {
-    let plan = plan(conn, snapshot_id, source_path, global_excludes)?;
-    crate::progress::set_total(plan.total_bytes());
-    let base = Path::new(source_path);
-    let hashed = hash_files(base, &plan)?;
-    recheck(base, &hashed)?;
-    Ok(SourceValidation {
-        checksums: hashed.checksums(),
-    })
-}
 
 /// Stat `full_path` and confirm its current size matches `expected_size`
 /// (the size recorded in the manifest at snapshot time) — a plain
@@ -488,7 +311,7 @@ pub fn validate_source(
 ///   - NotFound             -> MISSING (unchanged wording/behavior — this
 ///     already errored before #32; not touched here).
 ///   - size mismatch        -> DIRTY: a real edit changed both size and
-///     content. Deliberately kept out of `validate_source`'s BITROT
+///     content. Deliberately kept out of [`judge_against_baselines`]' BITROT
 ///     wording (and vice versa) so the two outcomes can never be
 ///     conflated — full dirty-detection machinery (`unit info --dirty`,
 ///     `mark-tape-only`'s guard) is issue #36's scope, not this one's.
@@ -526,15 +349,15 @@ const VALIDATE_STREAM_BUFFER: usize = 128 * 1024;
 /// holds more than `VALIDATE_STREAM_BUFFER` of the file in RAM regardless of
 /// its size. The byte count is returned alongside the hash (not just the
 /// hash) so the caller can detect a file that changed size during this very
-/// read — see the TOCTOU guard in `validate_source`.
+/// read.
 ///
 /// `pub(crate)` (issue #32/H6): `cli::operations::unit_check_integrity` was
 /// the last whole-file `fs::read` site (H9-class); it now streams through
 /// this exact function instead of growing a second implementation, so the
 /// two call sites can never disagree about what a file's sha256 is.
 ///
-/// Defense in depth (issue #33/H7): `validate_source`'s own `file_type`
-/// filter is the primary guard, but this function refuses to `File::open`
+/// Defense in depth (issue #33/H7): [`plan`]'s own `file_type` filter is
+/// the primary guard, but this function refuses to `File::open`
 /// anything that isn't confirmed a regular file, independent of any
 /// caller's filtering. `symlink_metadata` (never follows) runs first and
 /// unconditionally — a FIFO with no writer blocks `File::open` forever
@@ -545,9 +368,8 @@ pub(crate) fn hash_source_file(full_path: &Path, rel_path: &str) -> Result<(Stri
 }
 
 /// [`hash_source_file`]'s read loop, handing every chunk read to `chunk` as
-/// well, and returning the `symlink_metadata` it checked before opening —
-/// how `validate_source` counts non-zero bytes and recognises a hard-linked
-/// inode in the one read it already makes (issue #354).
+/// well, and returning the `symlink_metadata` it checked before opening
+/// (issue #354).
 fn stream_source_file(
     full_path: &Path,
     rel_path: &str,
@@ -631,66 +453,24 @@ mod tests {
         (conn, sid)
     }
 
-    /// Issue #404: the sha256 pass reads every byte of the unit, so a
-    /// signal stops it between files.
-    #[test]
-    fn validate_source_stops_between_files_on_a_signal() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
-        let (conn, sid) = setup_conn_with_snapshot(&[("a.txt", 5, None)]);
-        crate::signal::interrupt_this_thread(true);
-        let r = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[]);
-        crate::signal::interrupt_this_thread(false);
-        match r {
-            Err(TapectlError::Interrupted(at)) => {
-                assert_eq!(
-                    at,
-                    "stopped while checking the source (0 of 1 files hashed)"
-                )
-            }
-            Err(e) => panic!("expected an interruption, got {e:?}"),
-            Ok(_) => panic!("expected an interruption, got Ok"),
+    /// The paths [`plan`] will have tar read and judge by content.
+    fn planned(plan: &SourcePlan) -> Vec<&str> {
+        plan.files.iter().map(|f| f.rel_path.as_str()).collect()
+    }
+
+    /// A regular file's row as tar's stream fills it in (path, size and
+    /// sha256): what [`judge_against_baselines`] reads.
+    fn streamed(path: &str, content: &[u8]) -> Row {
+        Row {
+            kind: crate::volume::filetable::Kind::File,
+            slice: 1,
+            start: 0,
+            end: 1024,
+            size: content.len() as u64,
+            sha256: Some(Sha256::digest(content).into()),
+            path: path.to_string(),
+            link: None,
         }
-    }
-
-    /// Issue #364: a file written again after it was hashed — its change
-    /// time moves — fails the recheck that ties the hash to what was archived.
-    #[test]
-    fn recheck_refuses_a_file_changed_after_its_hash() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
-        let (conn, sid) = setup_conn_with_snapshot(&[("a.txt", 5, None)]);
-        let base = tmp.path();
-        let plan = plan(&conn, sid, base.to_str().unwrap(), &[]).unwrap();
-        let hashed = hash_files(base, &plan).unwrap();
-        recheck(base, &hashed).expect("unchanged: passes");
-
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(base.join("a.txt"), b"HELLO").unwrap();
-        let err = recheck(base, &hashed).unwrap_err().to_string();
-        assert!(err.contains("DIRTY") && err.contains("a.txt"), "{err}");
-    }
-
-    #[test]
-    fn validate_source_happy_path() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
-        std::fs::write(tmp.path().join("b.bin"), b"world!!").unwrap();
-
-        let (conn, sid) = setup_conn_with_snapshot(&[("a.txt", 5, None), ("b.bin", 7, None)]);
-        let result = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[])
-            .unwrap()
-            .checksums;
-        assert_eq!(result.len(), 2);
-        // Sha256 of "hello" is 2cf24d...
-        let hello = result
-            .iter()
-            .find(|(p, _)| p == "a.txt")
-            .expect("a.txt in results");
-        assert_eq!(
-            hello.1,
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
     }
 
     #[test]
@@ -702,7 +482,7 @@ mod tests {
 
         let (conn, sid) =
             setup_conn_with_snapshot(&[("present.txt", 2, None), ("missing.txt", 10, None)]);
-        let err = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[])
+        let err = plan(&conn, sid, tmp.path().to_str().unwrap(), &[])
             .err()
             .unwrap();
         let msg = format!("{err}");
@@ -718,7 +498,7 @@ mod tests {
         std::fs::write(tmp.path().join("growing.txt"), b"actually longer").unwrap();
 
         let (conn, sid) = setup_conn_with_snapshot(&[("growing.txt", 3, None)]);
-        let err = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[])
+        let err = plan(&conn, sid, tmp.path().to_str().unwrap(), &[])
             .err()
             .unwrap();
         let msg = format!("{err}");
@@ -734,9 +514,10 @@ mod tests {
 
     // --- Bitrot commitment point (issue #32/H6) ---------------------------
     //
-    // `validate_source` used to compute a fresh sha256 for every file and
+    // The source check used to compute a fresh sha256 for every file and
     // compare it against *nothing* — the query never even selected
-    // `sha256`. These tests drive the full classification the fix adds:
+    // `sha256`. These tests drive the full classification the fix adds
+    // ([`plan`] by size, [`judge_against_baselines`] by the stream's hash):
     // baseline-absent (commitment point), baseline-matches, baseline-differs
     // at the SAME size (bitrot — refuse to stage), baseline-differs at a
     // DIFFERENT size (dirty — #36's scope, not bitrot), and on-disk files
@@ -752,21 +533,23 @@ mod tests {
         std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
 
         let (conn, sid) = setup_conn_with_snapshot(&[("a.txt", 5, None)]);
-        let checksums = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[])
-            .unwrap()
-            .checksums;
-        assert_eq!(checksums.len(), 1);
-        let (path, hex) = &checksums[0];
-        assert_eq!(path, "a.txt");
+        let plan = plan(&conn, sid, tmp.path().to_str().unwrap(), &[]).unwrap();
+        assert_eq!(planned(&plan), vec!["a.txt"]);
+        let rows = [streamed("a.txt", b"hello")];
+        judge_against_baselines(&plan, &rows).unwrap();
+        let path = rows[0].path.as_str();
+        let hex = crate::db::files::sha256_to_hex(&rows[0].sha256.unwrap());
         assert_eq!(
             hex,
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+        let (on_disk_hex, _) = hash_source_file(&tmp.path().join("a.txt"), "a.txt").unwrap();
+        assert_eq!(hex, on_disk_hex, "the row's hash is the file's");
 
         // stage_create's backfill step, over a file table of this hash:
         // there is nothing to protect yet, so this must write.
         let set =
-            crate::staging::tests::stage_set_with_file_table(&conn, sid, &[(path, Some(hex))]);
+            crate::staging::tests::stage_set_with_file_table(&conn, sid, &[(path, Some(&hex))]);
         crate::staging::backfill_checksums(&conn, set).unwrap();
         let stored: Option<String> = crate::db::files::fixture::sha256(&conn, sid, "a.txt");
         assert_eq!(stored.as_deref(), Some(hex.as_str()));
@@ -779,14 +562,15 @@ mod tests {
         let baseline = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
         let (conn, sid) = setup_conn_with_snapshot(&[("a.txt", 5, Some(baseline))]);
-        let checksums = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[])
-            .unwrap()
-            .checksums;
-        assert_eq!(checksums[0].1, baseline);
+        let plan = plan(&conn, sid, tmp.path().to_str().unwrap(), &[]).unwrap();
+        let rows = [streamed("a.txt", b"hello")];
+        judge_against_baselines(&plan, &rows).unwrap();
+        let path = rows[0].path.as_str();
+        let hex = crate::db::files::sha256_to_hex(&rows[0].sha256.unwrap());
+        assert_eq!(hex, baseline);
 
-        let (path, hex) = &checksums[0];
         let set =
-            crate::staging::tests::stage_set_with_file_table(&conn, sid, &[(path, Some(hex))]);
+            crate::staging::tests::stage_set_with_file_table(&conn, sid, &[(path, Some(&hex))]);
         crate::staging::backfill_checksums(&conn, set).unwrap();
         let stored: Option<String> = crate::db::files::fixture::sha256(&conn, sid, "a.txt");
         assert_eq!(stored.as_deref(), Some(baseline));
@@ -809,7 +593,8 @@ mod tests {
         );
 
         let (conn, sid) = setup_conn_with_snapshot(&[("a.txt", 5, Some(stale_baseline.as_str()))]);
-        let err = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[])
+        let plan = plan(&conn, sid, tmp.path().to_str().unwrap(), &[]).unwrap();
+        let err = judge_against_baselines(&plan, &[streamed("a.txt", actual_content)])
             .err()
             .unwrap();
         let msg = format!("{err}");
@@ -834,8 +619,8 @@ mod tests {
             "must show the shared size, got: {msg}"
         );
 
-        // The baseline must survive completely untouched — validate_source
-        // itself never writes, but assert directly against the DB so this
+        // The baseline must survive completely untouched — the judge itself
+        // never writes, but assert directly against the DB so this
         // test also guards against a future refactor that calls backfill
         // unconditionally before checking the result.
         let stored: Option<String> = crate::db::files::fixture::sha256(&conn, sid, "a.txt");
@@ -852,7 +637,7 @@ mod tests {
         let baseline = direct_hash(b"hello");
 
         let (conn, sid) = setup_conn_with_snapshot(&[("a.txt", 5, Some(baseline.as_str()))]);
-        let err = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[])
+        let err = plan(&conn, sid, tmp.path().to_str().unwrap(), &[])
             .err()
             .unwrap();
         let msg = format!("{err}");
@@ -884,15 +669,16 @@ mod tests {
         let baseline = direct_hash(b"hello");
         let (conn, sid) = setup_conn_with_snapshot(&[("a.txt", 5, Some(baseline.as_str()))]);
 
-        let out = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[]);
+        let out = plan(&conn, sid, tmp.path().to_str().unwrap(), &[]);
         assert!(
             out.is_ok(),
             "a NEW file must warn, not refuse staging: {out:?}"
         );
-        let checksums = out.unwrap().checksums;
+        let plan = out.unwrap();
+        let checksums = planned(&plan);
         assert!(
-            checksums.iter().any(|(p, _)| p == "a.txt"),
-            "the manifest's own file must still be hashed and returned: {checksums:?}"
+            checksums.contains(&"a.txt"),
+            "the manifest's own file must still be planned: {checksums:?}"
         );
     }
 
@@ -900,7 +686,7 @@ mod tests {
     fn backfill_checksums_sql_guard_refuses_to_overwrite_an_existing_baseline() {
         // Defense in depth: even called directly with a hash that
         // disagrees with an existing baseline — bypassing
-        // `validate_source`'s own refusal entirely — the UPDATE's own
+        // `judge_against_baselines`' own refusal entirely — the UPDATE's own
         // `sha256 IS NULL` guard must still refuse the write. This is what
         // makes the "(first stage only)" comment literally true rather
         // than a promise nothing enforces.
@@ -946,8 +732,8 @@ mod tests {
         std::fs::create_dir(tmp.path().join("subdir")).unwrap();
         std::fs::write(tmp.path().join("subdir/f.txt"), b"x").unwrap();
 
-        // Insert a directory row alongside the file — validate_source
-        // must filter it out and not try to read it as a file.
+        // Insert a directory row alongside the file — plan must filter it
+        // out and not plan it as a file.
         // Full ordered migration chain (issue #44) — see setup_conn_with_snapshot.
         let conn = crate::db::open_memory().unwrap();
         conn.execute(
@@ -973,11 +759,10 @@ mod tests {
         crate::db::files::fixture::insert(&conn, sid, "subdir", 0, "dir", None);
         crate::db::files::fixture::insert(&conn, sid, "subdir/f.txt", 1, "regular", None);
 
-        let result = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[])
-            .unwrap()
-            .checksums;
+        let plan = plan(&conn, sid, tmp.path().to_str().unwrap(), &[]).unwrap();
+        let result = planned(&plan);
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].0, "subdir/f.txt");
+        assert_eq!(result[0], "subdir/f.txt");
     }
 
     // --- H9 remainder (issue #84): validate_source's per-file read used to
@@ -1100,14 +885,13 @@ mod tests {
 
     #[test]
     fn byte_count_guard_catches_a_file_that_changes_size_after_the_metadata_check() {
-        // `check_source_size` and `hash_source_file` are the exact two
-        // operations `validate_source` calls in order, with a gap between
-        // them — the TOCTOU window the byte-count guard exists for. A real
-        // wall-clock race between two threads landing precisely in that
-        // gap would be inherently timing-dependent (flaky); instead this
-        // drives the two calls directly with a real mutation performed in
-        // the gap, which is deterministic and exercises the exact same two
-        // functions in the exact same order `validate_source` uses.
+        // `check_source_size` then `hash_source_file`, with a gap between
+        // them — the TOCTOU window the byte count `hash_source_file`
+        // returns lets a caller see. A real wall-clock race between two
+        // threads landing precisely in that gap would be inherently
+        // timing-dependent (flaky); instead this drives the two calls
+        // directly with a real mutation performed in the gap, which is
+        // deterministic.
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("shifting.bin");
         std::fs::write(&path, vec![0xCDu8; 4096]).unwrap();
@@ -1121,9 +905,9 @@ mod tests {
         let (_hex, streamed) = hash_source_file(&path, "shifting.bin").unwrap();
 
         // The byte count actually streamed no longer matches what
-        // `check_source_size` verified moments before — exactly the
-        // condition `validate_source`'s guard checks after calling both
-        // functions, and it must not go unnoticed.
+        // `check_source_size` verified moments before: `hash_source_file`
+        // reports the bytes it read, not the size it was told, so the
+        // change does not go unnoticed.
         assert_ne!(
             streamed, 4096,
             "the guard's premise: streamed count must diverge from the pre-checked size"
@@ -1193,18 +977,19 @@ mod tests {
         // message for why).
         insert_nonregular_file(&conn, sid, "link-ok", 10, "symlink", Some("target.txt"));
 
-        let result = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[]);
+        let result = plan(&conn, sid, tmp.path().to_str().unwrap(), &[]);
         assert!(
             result.is_ok(),
             "a mismatched-length symlink must not produce a false DIRTY: {result:?}"
         );
-        let checksums = result.unwrap().checksums;
+        let plan = result.unwrap();
+        let checksums = planned(&plan);
         assert!(
-            checksums.iter().any(|(p, _)| p == "target.txt"),
+            checksums.contains(&"target.txt"),
             "the real regular file must still be validated: {checksums:?}"
         );
         assert!(
-            !checksums.iter().any(|(p, _)| p == "link-ok"),
+            !checksums.contains(&"link-ok"),
             "the symlink must be excluded from the validation set: {checksums:?}"
         );
     }
@@ -1225,14 +1010,15 @@ mod tests {
             Some("does-not-exist.txt"),
         );
 
-        let result = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[]);
+        let result = plan(&conn, sid, tmp.path().to_str().unwrap(), &[]);
         assert!(
             result.is_ok(),
             "a broken symlink must not error at all — excluded from validation: {result:?}"
         );
-        let checksums = result.unwrap().checksums;
+        let plan = result.unwrap();
+        let checksums = planned(&plan);
         assert!(
-            !checksums.iter().any(|(p, _)| p == "dangling"),
+            !checksums.contains(&"dangling"),
             "the broken symlink must be excluded from the validation set: {checksums:?}"
         );
     }
@@ -1240,8 +1026,8 @@ mod tests {
     #[test]
     fn special_file_excluded_from_validation_set_without_needing_a_live_fifo_on_disk() {
         // Deliberately does NOT create a real FIFO on disk at this path: if
-        // the exclusion filter (the `file_type = 'regular'` restriction on
-        // validate_source's SELECT) ever regresses on its own,
+        // the exclusion filter (the regular-files-only restriction in
+        // plan) ever regresses on its own,
         // hash_source_file's independent defense-in-depth guard would still
         // convert a reintroduced special-file lookup into a clean `Err`
         // (nothing exists at this path) — but this test's job is to prove
@@ -1258,15 +1044,14 @@ mod tests {
         let (conn, sid) = setup_conn_with_snapshot(&[("a.txt", 5, None)]);
         insert_nonregular_file(&conn, sid, "a.fifo", 0, "special", None);
 
-        let checksums = validate_source(&conn, sid, tmp.path().to_str().unwrap(), &[])
-            .unwrap()
-            .checksums;
+        let plan = plan(&conn, sid, tmp.path().to_str().unwrap(), &[]).unwrap();
+        let checksums = planned(&plan);
         assert_eq!(
             checksums.len(),
             1,
             "the special file must be excluded from the validation set: {checksums:?}"
         );
-        assert_eq!(checksums[0].0, "a.txt");
+        assert_eq!(checksums[0], "a.txt");
     }
 
     #[test]

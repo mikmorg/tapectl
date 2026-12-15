@@ -100,8 +100,7 @@ impl Home {
                     description: None,
                     kind: "shelf".into(),
                 },
-                false,
-                false,
+                crate::cli::Globals::default(),
             )
             .unwrap();
         }
@@ -154,9 +153,10 @@ impl Home {
                 serial: None,
                 notes: None,
             },
-            false,
-            true,
-            false,
+            crate::cli::Globals {
+                yes: true,
+                ..crate::cli::Globals::default()
+            },
         )
         .unwrap();
         let mut medium = MemStore::new(BS);

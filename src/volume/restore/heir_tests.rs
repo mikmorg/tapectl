@@ -557,13 +557,16 @@ fn dispatch(home: &Heir, line: &[&str]) -> Result<()> {
             &home.paths,
             cfg(),
             &command,
-            false,
-            false,
+            crate::cli::Globals::default(),
         ),
-        crate::cli::Commands::Restore { command } => {
-            crate::cli::restore::run(&home.conn, &home.paths, cfg(), &command, false, false)
-                .map(|_| ())
-        }
+        crate::cli::Commands::Restore { command } => crate::cli::restore::run(
+            &home.conn,
+            &home.paths,
+            cfg(),
+            &command,
+            crate::cli::Globals::default(),
+        )
+        .map(|_| ()),
         other => panic!("not a command under test: {other:?}"),
     }
 }

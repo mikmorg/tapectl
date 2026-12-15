@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use tabled::Tabled;
 
-use crate::cli::{read_device, write_device};
+use crate::cli::{read_device, write_device, Globals};
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
 use crate::staging::post_seal::{self, AfterSeal, MoveAfterWrite, StagingKeep, StagingRelease};
@@ -2344,27 +2344,6 @@ pub(crate) fn resume_done_json(label: &str, loaded: bool, done: &ResumeDone) -> 
     base
 }
 
-/// `volume rewrite`'s options as the library takes them.
-fn rewrite_options<'a>(
-    source: &'a str,
-    destination: &'a str,
-    device: &'a str,
-    only_copy_on_staging: Option<&'a str>,
-    assume_yes: bool,
-    with_staged: bool,
-    keep_staging: bool,
-) -> crate::volume::rewrite::RewriteOptions<'a> {
-    crate::volume::rewrite::RewriteOptions {
-        source,
-        destination,
-        device,
-        only_copy_on_staging,
-        assume_yes,
-        with_staged,
-        keep_staging,
-    }
-}
-
 /// Run a volume subcommand. Returns the process exit code (issue #45/H10),
 /// mirroring the `audit` convention (`src/cli/audit.rs`): 0=clean,
 /// 1=warning, 2=violation. Every arm but `Verify` has no exit-code
@@ -2376,10 +2355,13 @@ pub fn run(
     paths: &TapectlPaths,
     config: &Config,
     command: &VolumeCommands,
-    json_output: bool,
-    yes: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<i32> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes,
+    } = globals;
     let mut exit_code = crate::error::EXIT_SUCCESS;
     match command {
         VolumeCommands::Init {
@@ -3136,11 +3118,11 @@ pub fn run(
         }
 
         VolumeCommands::Retire { label } => {
-            crate::cli::operations::volume_retire(conn, config, label, yes, dry_run, json_output)?;
+            crate::cli::operations::volume_retire(conn, config, label, globals)?;
         }
 
         VolumeCommands::Unretire { label } => {
-            crate::cli::operations::volume_unretire(conn, label, dry_run, json_output)?;
+            crate::cli::operations::volume_unretire(conn, label, globals)?;
         }
 
         VolumeCommands::ReadSlices {
@@ -3627,18 +3609,16 @@ pub fn run(
             // Issue #391: `--fill-ceiling` for this command only (the
             // capacity check and the write).
             let config = &config.with_fill_ceiling(*fill_ceiling);
-            let opts = |src, dest| {
-                rewrite_options(
-                    src,
-                    dest,
-                    device.as_str(),
-                    only_copy_on_staging.as_deref(),
-                    // The global `--yes` answers the Tier-2 prompt and the
-                    // quiet-host question. It never reaches the typed consent.
-                    yes,
-                    *with_staged,
-                    *keep_staging,
-                )
+            let opts = |source, destination| rewrite::RewriteOptions {
+                source,
+                destination,
+                device: device.as_str(),
+                only_copy_on_staging: only_copy_on_staging.as_deref(),
+                // The global `--yes` answers the Tier-2 prompt and the
+                // quiet-host question. It never reaches the typed consent.
+                assume_yes: yes,
+                with_staged: *with_staged,
+                keep_staging: *keep_staging,
             };
             if dry_run {
                 let (Some(src), Some(dest)) = (source.as_deref(), label.as_deref()) else {
@@ -3723,7 +3703,7 @@ pub fn run(
             }
         }
 
-        VolumeCommands::Deposit { command } => run_deposit(conn, command, json_output, dry_run)?,
+        VolumeCommands::Deposit { command } => run_deposit(conn, command, globals)?,
 
         VolumeCommands::List { status } => {
             if let Some(s) = status {
@@ -3760,8 +3740,7 @@ pub fn run(
                 capacity.as_deref(),
                 device.as_deref(),
                 notes.as_deref(),
-                json_output,
-                dry_run,
+                globals,
             )?;
         }
 
@@ -3828,14 +3807,14 @@ fn compact_step3_outcome(
 ///    observed to be quarantined is not durable either, sealed or not
 ///    (issue #255): routed through `coverage::eligible` itself, not a
 ///    second hand-written `status`-only predicate (issue #96).
-fn run_deposit(
-    conn: &Connection,
-    command: &DepositCommands,
-    json_output: bool,
-    dry_run: bool,
-) -> Result<()> {
+fn run_deposit(conn: &Connection, command: &DepositCommands, globals: Globals) -> Result<()> {
     use crate::error::TapectlError;
     use rusqlite::{params, OptionalExtension};
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
 
     match command {
         DepositCommands::Add {
@@ -3845,29 +3824,19 @@ fn run_deposit(
             storage_class,
             notes,
         } => {
-            // Issue #255: route the refusal through `coverage::eligible`
-            // (both `status` AND `observed_condition`) rather than a
-            // hand-written `status != "sealed"` check -- migration 017
-            // moved quarantine off `status` onto `observed_condition`, so
-            // a verify-quarantined volume still reads `status = 'sealed'`
-            // and a status-only check no longer catches it (`coverage.rs`
-            // is the declared sole owner of every `volumes.status`/
-            // `observed_condition` predicate, issue #96). `status`/
-            // `condition` are fetched too, but only to WORD the refusal
-            // below -- `eligible_expr`, evaluated by SQLite itself, is
-            // what actually decides.
-            let eligible_expr = crate::policy::coverage::eligible("v");
-            let (vol_id, status, condition, eligible): (i64, String, String, bool) = conn
-                .query_row(
-                    &format!(
-                        "SELECT v.id, v.status, v.observed_condition, {eligible_expr} \
-                         FROM volumes v WHERE v.label = ?1"
-                    ),
-                    params![label],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .optional()?
-                .ok_or_else(|| TapectlError::VolumeNotFound(label.clone()))?;
+            // Issue #255: the refusal is `coverage::eligible`'s answer
+            // (both `status` AND `observed_condition`), asked through
+            // `coverage::deposit_verdict` (the one verdict `volume move`'s
+            // warehouse hint reads too; review round 1, T12), never a
+            // hand-written status-only check: migration 017 moved
+            // quarantine onto `observed_condition`, so a verify-quarantined
+            // volume still reads `status = 'sealed'` (#96).
+            let (vol_id, verdict) = crate::policy::coverage::deposit_verdict(
+                conn,
+                crate::policy::coverage::VolumeKey::Label(label),
+            )
+            .optional()?
+            .ok_or_else(|| TapectlError::VolumeNotFound(label.clone()))?;
 
             // T8: trimmed as `volume move`'s destination is (#231), and only
             // "no row" is "not found"; any other error is the catalog's.
@@ -3888,26 +3857,27 @@ fn run_deposit(
                      tapectl location add <NAME> --kind warehouse"
                 )));
             }
-            if !eligible {
-                if status != "sealed" {
+            match verdict {
+                Ok(()) => {}
+                Err(refusal @ crate::policy::coverage::DepositRefusal::NotSealed { .. }) => {
                     return Err(TapectlError::Other(format!(
-                        "volume \"{label}\" is {status}, not sealed; only a sealed volume's \
-                         bytes are final, so there is nothing durable to have deposited"
+                        "{reason}; only a sealed volume's bytes are final, so there is nothing \
+                         durable to have deposited",
+                        reason = refusal.reason(label)
                     )));
                 }
-                // `status == "sealed"` but `eligible` is still false: the
-                // only other thing `coverage::eligible` checks is
-                // `observed_condition` (issue #255) -- a prior verify or
+                // Sealed, but `eligible` is still false: a prior verify or
                 // write-time contact check quarantined this medium, so its
                 // bytes are not eligible for a durable warehouse claim even
                 // though the write itself completed and sealed.
-                return Err(TapectlError::Other(format!(
-                    "volume \"{label}\" is sealed but its observed_condition is \
-                     \"{condition}\" (ADR-0012, the 2026-09-17 amendment): a prior verify or \
-                     write-time contact check found evidence this medium cannot be trusted, so \
-                     there is nothing durable to have deposited. `--force` does not apply -- \
-                     this is a fact the catalog recorded, not a risk judgement."
-                )));
+                Err(refusal @ crate::policy::coverage::DepositRefusal::Untrusted { .. }) => {
+                    return Err(TapectlError::Other(format!(
+                        "{reason}, so there is nothing durable to have deposited. `--force` \
+                         does not apply -- this is a fact the catalog recorded, not a risk \
+                         judgement.",
+                        reason = refusal.reason(label)
+                    )));
+                }
             }
 
             // Issue #241: both refusals above are facts about the request,
@@ -5634,7 +5604,7 @@ fn plan_span_lines(span: &std::result::Result<write::PlanPreview, String>) -> Ve
         let (name, class, first, last) = plan_span_unit(preview, i);
         lines.push(format!(
             "  {name}: {class}, {}, {}",
-            write::slice_run(first, last),
+            write::slice_range(first, last),
             placed_words(preview.placement.placed[i])
         ));
     }
@@ -6340,7 +6310,7 @@ mod tests {
             assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
 
             let collection = include_str!("collection.rs");
-            let collection = collection.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let collection = crate::source_walk::production_text(collection);
             let ending = &collection[collection.find("fn cmd_run(").unwrap()..];
             assert!(
                 ending.contains("summary.line()")
@@ -6489,8 +6459,17 @@ mod tests {
                 keep_staging_for_locations: false,
             };
 
-            let err = run(&conn, &paths, &config, &cmd, false, true, false)
-                .expect_err("a sealed volume is not a write target");
+            let err = run(
+                &conn,
+                &paths,
+                &config,
+                &cmd,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("a sealed volume is not a write target");
             assert!(
                 matches!(err, TapectlError::VolumeNotWriteTarget { .. }),
                 "the write itself was reached and refused: {err:?}"
@@ -6542,8 +6521,18 @@ mod tests {
                     move_to: None,
                 },
             ] {
-                let err = run(&conn, &paths, &config, &cmd, false, true, true)
-                    .expect_err("--dry-run is refused");
+                let err = run(
+                    &conn,
+                    &paths,
+                    &config,
+                    &cmd,
+                    Globals {
+                        dry_run: true,
+                        yes: true,
+                        ..Globals::default()
+                    },
+                )
+                .expect_err("--dry-run is refused");
                 assert!(
                     err.to_string().contains("--dry-run is not supported"),
                     "{err}"
@@ -6664,10 +6653,7 @@ mod tests {
             // their own release step, so a release inside it would double up.
             // Its production code only: its tests may build a catalog with
             // the release module's fixtures (the copy summary's does).
-            let write_rs = include_str!("../volume/write.rs")
-                .split("#[cfg(test)]\nmod tests")
-                .next()
-                .unwrap();
+            let write_rs = crate::source_walk::production_text(include_str!("../volume/write.rs"));
             assert!(
                 write_rs.contains("pub fn volume_write<'c>("),
                 "positive control: the split kept volume::write's production code"
@@ -7458,9 +7444,10 @@ mod tests {
                 &paths,
                 &config,
                 &write_cmd(NEW, true, Some("offsite")),
-                false,
-                true,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .expect_err("no cartridge: the init is refused");
 
@@ -7492,9 +7479,10 @@ mod tests {
                 &paths,
                 &no_drive,
                 &write_cmd(NEW, true, Some("nowhere")),
-                false,
-                true,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .expect_err("unknown location");
 
@@ -7524,9 +7512,10 @@ mod tests {
                 &paths,
                 &config,
                 &write_cmd(&s.volumes[1], false, Some("offsite")),
-                false,
-                true,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .expect_err("a sealed volume is not a write target");
 
@@ -7549,9 +7538,18 @@ mod tests {
         fn write_error(conn: &Connection, config: &Config, cmd: &VolumeCommands) -> String {
             let tmp = tempfile::TempDir::new().unwrap();
             let paths = TapectlPaths::new(tmp.path().join("home"));
-            run(conn, &paths, config, cmd, false, true, false)
-                .expect_err("refused")
-                .to_string()
+            run(
+                conn,
+                &paths,
+                config,
+                cmd,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("refused")
+            .to_string()
         }
 
         /// #493 (ADR-0012 items 150 and 151): a tape written for X is moved
@@ -7622,9 +7620,10 @@ mod tests {
                 &paths,
                 &config,
                 &for_location_cmd(NEW, "offsite", None),
-                false,
-                true,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .expect_err("no such volume");
             assert!(matches!(err, TapectlError::VolumeNotFound(_)), "{err:?}");
@@ -7716,8 +7715,17 @@ mod tests {
                 crate::volume::write::shared_place_log::take();
                 let tmp = tempfile::TempDir::new().unwrap();
                 let paths = TapectlPaths::new(tmp.path().join("home"));
-                run(&self.conn, &paths, config, cmd, false, true, false)
-                    .expect_err("no key and no drive: the write stops after the check");
+                run(
+                    &self.conn,
+                    &paths,
+                    config,
+                    cmd,
+                    Globals {
+                        yes: true,
+                        ..Globals::default()
+                    },
+                )
+                .expect_err("no key and no drive: the write stops after the check");
                 crate::volume::write::shared_place_log::take()
             }
         }
@@ -7870,7 +7878,7 @@ mod tests {
             }
 
             const SRC: &str = include_str!("volume.rs");
-            let prod = SRC.split("#[cfg(test)]").next().unwrap();
+            let prod = crate::source_walk::production_text(SRC);
             let arm = &prod[prod.find("VolumeCommands::Write {\n").unwrap()
                 ..prod.find("VolumeCommands::Resume {\n").unwrap()];
             assert_eq!(
@@ -8086,8 +8094,17 @@ mod tests {
                     move_to: None,
                 },
             ] {
-                let err = run(&conn, &paths, &config, &cmd, false, true, false)
-                    .expect_err("no tape to read");
+                let err = run(
+                    &conn,
+                    &paths,
+                    &config,
+                    &cmd,
+                    Globals {
+                        yes: true,
+                        ..Globals::default()
+                    },
+                )
+                .expect_err("no tape to read");
                 let text = err.to_string();
                 assert!(!text.contains("takes a label or --loaded"), "{text}");
                 assert!(
@@ -8517,8 +8534,17 @@ mod tests {
                 full_confirm: false,
                 force: true,
             };
-            let err = run(&conn, &paths, &config, &cmd, false, true, false)
-                .expect_err("no terminal: nobody can swap the cartridges");
+            let err = run(
+                &conn,
+                &paths,
+                &config,
+                &cmd,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("no terminal: nobody can swap the cartridges");
             let msg = err.to_string();
             assert!(
                 msg.contains("tapectl volume compact-read L6-SRC"),
@@ -8618,7 +8644,8 @@ mod tests {
         #[test]
         fn run_routes_to_through_the_swap_unconditionally() {
             let src = include_str!("volume.rs");
-            let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+            assert!(src.contains("#[cfg(test)]\nmod tests"));
+            let prod = crate::source_walk::production_text(src);
             let start = prod
                 .find("        VolumeCommands::Compact {")
                 .expect("run's Compact arm");
@@ -8694,8 +8721,10 @@ mod tests {
                     storage_class: Some("DEEP_ARCHIVE".into()),
                     notes: None,
                 },
-                true,
-                false,
+                Globals {
+                    json: true,
+                    ..Globals::default()
+                },
             )
         }
 
@@ -8761,6 +8790,31 @@ mod tests {
             assert!(msg.contains("is a shelf, not a warehouse"), "{msg}");
         }
 
+        /// T12 (review round 1): `deposit add`'s two eligibility refusals,
+        /// whole, so the verdict it shares with `volume move`'s warehouse
+        /// hint (`coverage::deposit_verdict`) cannot move a byte of them.
+        #[test]
+        fn t12_the_eligibility_refusals_are_worded_for_each_deposit_verdict() {
+            let refusal = |update: &str| {
+                let conn = fixture();
+                conn.execute(update, []).unwrap();
+                add(&conn, "L6-0003", "glacier").unwrap_err().to_string()
+            };
+            assert_eq!(
+                refusal("UPDATE volumes SET status = 'active'"),
+                "volume \"L6-0003\" is active, not sealed; only a sealed volume's bytes are \
+                 final, so there is nothing durable to have deposited"
+            );
+            assert_eq!(
+                refusal("UPDATE volumes SET observed_condition = 'quarantined'"),
+                "volume \"L6-0003\" is sealed but its observed_condition is \"quarantined\" \
+                 (ADR-0012, the 2026-09-17 amendment): a prior verify or write-time contact \
+                 check found evidence this medium cannot be trusted, so there is nothing \
+                 durable to have deposited. `--force` does not apply -- this is a fact the \
+                 catalog recorded, not a risk judgement."
+            );
+        }
+
         #[test]
         fn refuses_a_volume_that_is_not_sealed() {
             let conn = fixture();
@@ -8792,8 +8846,10 @@ mod tests {
                     label: "L6-0003".into(),
                     from: "glacier".into(),
                 },
-                true,
-                false,
+                Globals {
+                    json: true,
+                    ..Globals::default()
+                },
             )
             .expect("a recorded deposit must be removable");
 
@@ -8819,8 +8875,10 @@ mod tests {
                     label: "L6-0003".into(),
                     from: "glacier".into(),
                 },
-                true,
-                false,
+                Globals {
+                    json: true,
+                    ..Globals::default()
+                },
             )
         }
 
@@ -8868,8 +8926,10 @@ mod tests {
                     label: "L6-0003".into(),
                     from: "glacier".into(),
                 },
-                true,
-                false,
+                Globals {
+                    json: true,
+                    ..Globals::default()
+                },
             )
             .expect_err("nothing was recorded there");
             assert!(err.to_string().contains("no recorded deposit"), "{err}");
@@ -8920,8 +8980,10 @@ mod tests {
                 &DepositCommands::List {
                     volume: Some("L6-0003".into()),
                 },
-                true,
-                false,
+                Globals {
+                    json: true,
+                    ..Globals::default()
+                },
             )
             .unwrap();
         }
