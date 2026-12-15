@@ -13395,9 +13395,18 @@ mod tests {
                 name: "mto-c1".into(),
                 force: false,
             };
-            let msg = crate::cli::unit::run(&h.conn, &h.paths, &config, &cmd, false, false, true)
-                .expect_err("--yes does not pass it")
-                .to_string();
+            let msg = crate::cli::unit::run(
+                &h.conn,
+                &h.paths,
+                &config,
+                &cmd,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("--yes does not pass it")
+            .to_string();
             refused_at_tier3(&msg);
             assert_eq!(status_of_unit(&h.conn, "mto-c1"), "active");
 

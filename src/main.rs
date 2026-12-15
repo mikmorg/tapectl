@@ -623,8 +623,7 @@ fn run(
         Commands::Unit { ref command } => {
             // ADR-0012 item 220: `unit check-integrity` exits 1 on a damaged
             // or missing file; every other unit command returns 0.
-            let exit_code =
-                cli::unit::run(&conn, &paths, &cfg, command, cli.json, cli.dry_run, cli.yes)?;
+            let exit_code = cli::unit::run(&conn, &paths, &cfg, command, globals)?;
             exit_if_nonzero(exit_code);
         }
         Commands::Collection { ref command } => {

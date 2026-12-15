@@ -253,10 +253,13 @@ pub fn run(
     _paths: &TapectlPaths,
     config: &Config,
     command: &UnitCommands,
-    json_output: bool,
-    dry_run: bool,
-    assume_yes: bool,
+    globals: Globals,
 ) -> Result<i32> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
     match command {
         UnitCommands::Init {
             path,
@@ -389,16 +392,7 @@ pub fn run(
         }
 
         UnitCommands::Export { unit, to } => {
-            crate::cli::operations::export_unit(
-                conn,
-                unit,
-                to,
-                Globals {
-                    json: json_output,
-                    dry_run,
-                    yes: assume_yes,
-                },
-            )?;
+            crate::cli::operations::export_unit(conn, unit, to, globals)?;
         }
 
         UnitCommands::Info { name, dirty } if *dirty => {
@@ -1103,7 +1097,7 @@ mod tag_tests {
     }
 
     fn run_cmd(conn: &Connection, paths: &TapectlPaths, cmd: UnitCommands) {
-        run(conn, paths, &Config::default(), &cmd, false, false, false).unwrap();
+        run(conn, paths, &Config::default(), &cmd, Globals::default()).unwrap();
     }
 
     #[test]
@@ -1181,9 +1175,10 @@ mod tag_tests {
                 add: vec!["new".into()],
                 remove: vec!["old".into()],
             },
-            false,
-            true,
-            false,
+            Globals {
+                dry_run: true,
+                ..Globals::default()
+            },
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&dotfile_path).unwrap(), before);
@@ -1273,9 +1268,7 @@ mod checksum_mode_tests {
                 tag: vec![],
                 archive_set: archive_set.map(str::to_string),
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
     }
@@ -1346,9 +1339,7 @@ mod checksum_mode_tests {
                 tenant: "alice".into(),
                 tag: vec![],
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         let units = queries::list_units(&conn, None, None).unwrap();
@@ -1393,9 +1384,7 @@ mod checksum_mode_tests {
             &paths,
             &config,
             &UnitCommands::Discover,
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(stored_mode(&conn, "found"), "sha256");
@@ -1435,9 +1424,7 @@ mod checksum_mode_tests {
             &paths,
             &config,
             &UnitCommands::Discover,
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(stored_mode(&conn, "found"), "mtime_size");
@@ -1486,9 +1473,10 @@ mod mark_tape_only_consent_tests {
                 name: "photos".into(),
                 force,
             },
-            false,
-            false,
-            assume_yes,
+            Globals {
+                yes: assume_yes,
+                ..Globals::default()
+            },
         )
         .map(|_| ())
     }
