@@ -15,6 +15,13 @@
 //! Comments, string literals and a `fn NAME` definition are not hits. A hit
 //! with a reason to stay is named in [`EXEMPT`], with its exact count, so a
 //! stale entry fails too.
+//!
+//! Two spellings go round those names, and the same scan catches them in
+//! code ([`scan_by_hand`]): a bounded read of File 0 or the front index by
+//! its position written out (`read_file_head(0, ..)`, `read_file_head(3,
+//! ..)`, `read_file_head(FRONT_INDEX_POSITION, ..)`), and rule 6's
+//! short-seal test written out (a `file_count` held equal, or unequal, to a
+//! position plus one, in one statement).
 
 use std::collections::BTreeMap;
 
@@ -78,6 +85,87 @@ fn scan_source(src: &str) -> Vec<(usize, &'static str)> {
     hits
 }
 
+/// A bounded read of File 0 or the front index by its position, written
+/// out: [`scan_by_hand`]'s name for the hit.
+const MAP_FILE_HEAD: &str = "read_file_head(0|3, ..)";
+
+/// Rule 6's short-seal test written out: [`scan_by_hand`]'s name for the hit.
+const RULE_6_BY_HAND: &str = "file_count == position + 1";
+
+/// `src` with its comments and literals blanked to spaces, newlines kept,
+/// so what is left is code and line numbers hold.
+fn code_only(src: &str) -> String {
+    let s = src.as_bytes();
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if let Some((end, _)) = non_code_at(s, i) {
+            out.extend(s[i..end].iter().map(|&b| if b == b'\n' { b'\n' } else { b' ' }));
+            i = end;
+            continue;
+        }
+        out.push(s[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What the tape map owns written out by hand in `src`'s code (test modules
+/// dropped), with its line: a `read_file_head` whose position argument is
+/// File 0's or the front index's (`0`, `3`, `FRONT_INDEX_POSITION`), and a
+/// statement that holds a `file_count` equal (or unequal) to something plus
+/// one (rule 6's short-seal test, `format::ParsedSeal::is_short_seal_at`).
+fn scan_by_hand(src: &str) -> Vec<(usize, &'static str)> {
+    hand_spellings(&code_only(&production(src).text))
+}
+
+/// [`scan_by_hand`] over text already reduced to code.
+fn hand_spellings(code: &str) -> Vec<(usize, &'static str)> {
+    let s = code.as_bytes();
+    let line_of = |at: usize| code[..at].matches('\n').count() + 1;
+    let mut hits = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        if (i == 0 || !is_ident(s[i - 1])) && is_ident(s[i]) {
+            let (word, end) = ident_at(s, i).unwrap();
+            if word == "read_file_head" {
+                let open = skip_ws(s, end);
+                if s.get(open) == Some(&b'(') {
+                    let from = open + 1;
+                    let to = from
+                        + s[from..]
+                            .iter()
+                            .position(|&b| b == b',' || b == b')')
+                            .unwrap_or(s.len() - from);
+                    let arg = code[from..to].trim();
+                    if matches!(arg, "0" | "3" | "0u32" | "3u32")
+                        || arg.ends_with("FRONT_INDEX_POSITION")
+                    {
+                        hits.push((line_of(i), MAP_FILE_HEAD));
+                    }
+                }
+            } else if word == "file_count" {
+                // The statement around it: from the last `;`, `{` or `}`
+                // before it to the next one after it.
+                let start = code[..i].rfind([';', '{', '}']).map_or(0, |p| p + 1);
+                let stop = code[end..].find([';', '{', '}']).map_or(code.len(), |p| end + p);
+                let statement: String = code[start..stop].split_whitespace().collect();
+                let compares = statement.contains("==") || statement.contains("!=");
+                let plus_one = statement
+                    .match_indices("+1")
+                    .any(|(at, _)| !statement[at + 2..].starts_with(|c: char| c.is_ascii_digit()));
+                if compares && (plus_one || statement.contains("checked_add(1)")) {
+                    hits.push((line_of(i), RULE_6_BY_HAND));
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    hits
+}
+
 /// Whether the identifier at `i` is a function's name in its definition:
 /// `fn` before it, whitespace between.
 fn defined_at(s: &[u8], i: usize) -> bool {
@@ -99,6 +187,7 @@ fn scan_tree(tree: &Tree) -> (Vec<(String, usize, &'static str)>, Vec<String>) {
         hits.extend(
             scan_source(src)
                 .into_iter()
+                .chain(scan_by_hand(src))
                 .map(|(line, name)| (file.clone(), line, name)),
         );
         scanned.push(file);
@@ -224,4 +313,91 @@ fn the_scan_sees_the_reads_in_the_tape_map() {
     ] {
         assert!(scanned.iter().any(|f| f == reader), "{reader} not scanned");
     }
+}
+
+/// The negative control for [`scan_by_hand`]: a planted read of File 0 and
+/// of the front index by position, and rule 6 written out, are caught, in
+/// each spelling; a read at a position the caller holds, the spellings in a
+/// comment or a string, a test module, and a `file_count` compared with no
+/// plus one, are not.
+#[test]
+fn the_scan_sees_a_planted_read_of_a_map_file_and_rule_6_by_hand() {
+    let planted = r##"
+fn a(store: &mut dyn Store, position: u32, seal: &ParsedSeal) -> bool {
+    let _ = store.read_file_head(0, CAP, &mut head);
+    let _ = store.read_file_head(
+        3,
+        CAP,
+        &mut head,
+    );
+    let _ = store.read_file_head(tape_map::FRONT_INDEX_POSITION, CAP, &mut head);
+    let _ = store.read_file_head(position, CAP, &mut head);
+    let _ = store.read_file_head(30, CAP, &mut head);
+    // store.read_file_head(0, CAP, &mut head) in a comment
+    let _ = "read_file_head(3, CAP, sink)";
+    let counts = i64::from(seal.file_count) == i64::from(position) + 1;
+    let also = seal.file_count as u32 != position
+        + 1;
+    let by_add = Some(seal.file_count as u32) == position.checked_add(1);
+    let not_rule_6 = seal.file_count == 0 || seal.file_count + 10 > position as i32;
+    // seal.file_count == position + 1 in a comment
+    counts && also && by_add && not_rule_6
+}
+
+#[cfg(test)]
+mod tests {
+    fn t(store: &mut dyn Store, seal: &ParsedSeal) -> bool {
+        let _ = store.read_file_head(0, CAP, &mut head);
+        seal.file_count == 4 + 1
+    }
+}
+"##;
+    let hits = scan_by_hand(planted);
+    let names: Vec<(usize, &str)> = hits.iter().map(|(l, n)| (*l, *n)).collect();
+    assert_eq!(
+        names,
+        [
+            (3, MAP_FILE_HEAD),
+            (4, MAP_FILE_HEAD),
+            (9, MAP_FILE_HEAD),
+            (14, RULE_6_BY_HAND),
+            (15, RULE_6_BY_HAND),
+            (17, RULE_6_BY_HAND),
+        ],
+        "{hits:?}"
+    );
+}
+
+/// The positive control for [`scan_by_hand`] on the tree itself: the one
+/// spelling of rule 6, `format.rs`'s `is_short_seal_at` (an owner, so not
+/// scanned for it), is what the scan sees there, and a bounded read of File
+/// 0 written out in `store.rs`'s own tests is seen when its test code is
+/// read, not dropped.
+#[test]
+fn the_scan_sees_rule_6_where_format_spells_it() {
+    let tree = tree();
+    let source = |file: &str| {
+        tree.files
+            .iter()
+            .find(|(p, _)| rel(p) == file)
+            .map(|(_, src)| src.as_str())
+            .unwrap_or_else(|| panic!("{file} not walked"))
+    };
+    let format_hits = scan_by_hand(source("src/volume/format.rs"));
+    assert_eq!(
+        format_hits.iter().filter(|(_, n)| *n == RULE_6_BY_HAND).count(),
+        1,
+        "is_short_seal_at: {format_hits:?}"
+    );
+    let store_all = hand_spellings(&code_only(source("src/store.rs")));
+    assert!(
+        store_all.iter().any(|(_, n)| *n == MAP_FILE_HEAD),
+        "store.rs's tests read File 0 by position: {store_all:?}"
+    );
+    assert!(
+        scan_by_hand(source("src/store.rs"))
+            .iter()
+            .all(|(_, n)| *n != MAP_FILE_HEAD),
+        "and only in its test code"
+    );
 }
