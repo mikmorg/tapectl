@@ -694,7 +694,7 @@ fn run(
             fill_ceiling,
             full_confirm,
         } => {
-            cli::operations::quick_archive(
+            cli::quick_archive::quick_archive(
                 &conn,
                 &paths,
                 // Issue #391: `--fill-ceiling` for this command's write only.
@@ -704,7 +704,7 @@ fn run(
                 volume,
                 tag,
                 device.as_deref(),
-                cli::operations::QuickArchiveOptions {
+                cli::quick_archive::QuickArchiveOptions {
                     prewrite_hash,
                     full_confirm,
                 },

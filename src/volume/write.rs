@@ -23112,15 +23112,22 @@ mod tests {
         }
 
         /// `quick-archive` is the third inheritor the `Operation::VolumeWrite`
-        /// doc names, and it reaches `volume_write` from `cli::operations`.
-        /// Same claim, same proof.
+        /// doc names, and it reaches `volume_write` from `cli::quick_archive`
+        /// (`cli::operations` until A6). Same claim, same proof.
         #[test]
         fn quick_archive_inherits_exactly_one_contact_from_volume_write() {
-            const SRC: &str = include_str!("../cli/operations.rs");
+            const SRC: &str = include_str!("../cli/quick_archive.rs");
             assert!(
                 SRC.contains("crate::volume::write::volume_write("),
                 "positive control: quick-archive must still reach the drive through \
                  volume_write, or this test proves nothing"
+            );
+            // What is left of `cli::operations` after A6: its re-exports and
+            // its tests, read as before.
+            const OPERATIONS: &str = include_str!("../cli/operations.rs");
+            assert!(
+                OPERATIONS.contains("pub use crate::cli::quick_archive::"),
+                "positive control: the scan must read what is left of cli/operations.rs"
             );
             // The catalog maintenance `cli::operations` held until A6, read
             // as the same file it was.
@@ -23129,8 +23136,8 @@ mod tests {
                 MAINTENANCE.contains("pub fn db_backup("),
                 "positive control: the scan must read the moved catalog maintenance"
             );
-            // The noun commands `cli::operations` held until A6 step 2, read
-            // whole as the files they moved to.
+            // The noun commands `cli::operations` held until A6 steps 2 and
+            // 3, read whole as the files they moved to.
             let moved: [(&str, &str); 6] = [
                 (include_str!("../cli/snapshot.rs"), "pub fn snapshot_purge("),
                 (
@@ -23157,7 +23164,7 @@ mod tests {
                     "positive control: the scan must read the moved {control}..)"
                 );
             }
-            for src in [SRC, MAINTENANCE]
+            for src in [SRC, OPERATIONS, MAINTENANCE]
                 .into_iter()
                 .chain(moved.iter().map(|(src, _)| *src))
             {
