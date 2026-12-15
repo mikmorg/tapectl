@@ -737,7 +737,6 @@ impl RebuildReport {
 #[allow(clippy::too_many_arguments)]
 pub fn rebuild_from_volume(
     conn: &Connection,
-    device: &str,
     block_size: usize,
     keys: &[crate::crypto::keys::KeyFile],
     expect_label: Option<&str>,
@@ -767,7 +766,7 @@ pub fn rebuild_from_volume(
         fallback_tenant,
         backend_name,
         scratch,
-        device,
+        check.device(),
         // The REAL reading, not the `MamInfo::default()` the rebuild hands
         // `mount_and_record` further down: that default exists so a
         // `total_load_count` COALESCE is a no-op rather than asserting a

@@ -756,7 +756,6 @@ fn dispatch(
             let scratch = work.path().to_path_buf();
             let report = crate::volume::rebuild::rebuild_from_volume(
                 conn,
-                &device,
                 DEFAULT_BLOCK_SIZE,
                 &keys,
                 label.as_deref(),

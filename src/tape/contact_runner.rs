@@ -435,6 +435,11 @@ pub struct ReadCheck<'c, 'a> {
 }
 
 impl<'c, 'a> ReadCheck<'c, 'a> {
+    /// The drive this check was taken on, the one [`ReadCheck::open`] opens.
+    pub(crate) fn device(&self) -> &str {
+        &self.device
+    }
+
     /// Refuse a drive that cannot read the loaded medium, or holds none.
     /// LENIENT (ADR-0010's read-path leniency, the DR path of ADR-0005): no
     /// configured backend, or nothing detected, proceeds.

@@ -230,7 +230,7 @@ pub fn restore_raw(
 /// label, refuses before dumping anything (the wrong-tape guard — an operator
 /// dumping to disk should not silently get a different volume).
 ///
-/// Streams every content file straight from tape to disk through a
+/// Streams every selected content file straight from tape to disk through a
 /// `TruncatingWriter<HashingWriter<BufWriter<File>>>` — never buffers a whole
 /// slice in memory (the H9 whole-object OOM class, issues #32/#35/#87). Peak
 /// memory is a fixed number of blocks — `TapeStore`'s read queue
@@ -1367,16 +1367,17 @@ pub(crate) mod tests {
 
     #[test]
     fn public_signature_takes_no_connection() {
-        // Compile-time proof, not a runtime assertion: `restore_raw`'s
-        // signature has no `rusqlite::Connection` parameter anywhere. If a
-        // future edit added one, this line would fail to compile, not just
-        // fail a test.
+        // Compile-time proof, not a runtime assertion: the public entry,
+        // `restore_raw_selected`, has no `rusqlite::Connection` parameter
+        // anywhere. If a future edit added one, this line would fail to
+        // compile, not just fail a test.
         fn _assert_signature(
             store: &mut dyn Store,
             dest: &Path,
             expect_label: Option<&str>,
+            selection: &RawSelection,
         ) -> Result<RawRestoreReport> {
-            restore_raw(store, dest, expect_label)
+            restore_raw_selected(store, dest, expect_label, selection)
         }
     }
 

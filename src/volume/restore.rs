@@ -2509,8 +2509,8 @@ fn place_one_entry(extracted: &Path, file_path: &str, dest_dir: &Path) -> Result
 
 /// Put one restored entry at `dest`, preserving what it *is*.
 ///
-/// Split out of `restore_file` so the symlink rule is reachable without a tape:
-/// everything around it needs a full `restore_unit` first, which made this the
+/// Split out of a file restore so the symlink rule is reachable without a
+/// tape: everything around it needs a whole `restore` first, which made this the
 /// one restore behaviour no test could exercise.
 ///
 /// `fs::copy` follows symlinks and writes the *target's* bytes, so
@@ -4790,8 +4790,9 @@ mod tests {
             assert_one_reading_for(&conn, cid, "restore raw-volume", None, LISTED.len());
         }
 
-        /// `restore file` reaches the drive only through `restore_unit`,
-        /// whose store seam is the one place a read-path reading is taken —
+        /// `restore file` reaches the drive only through `restore`'s one
+        /// drive path, whose store seam is the one place a read-path reading
+        /// is taken —
         /// so one `restore file` is one contact and ONE sweep, never two.
         /// Pinned by source scan (the entry points need a drive), calibrated
         /// by finding each function first; the behaviour of the seam itself
@@ -4829,7 +4830,25 @@ mod tests {
             let opener = body("fn restore_unit_from_bay(");
             assert_eq!(opener.matches(".open_contact(conn").count(), 1);
             assert_eq!(opener.matches("restore_unit_in_contact(").count(), 1);
-            for (name, b) in [("restore", entry), ("restore_through_drive", drive)] {
+            // The drive opening itself moved into `RestoreDrive::reach`
+            // (finding A2): held to the same list, so a second sanctioned
+            // contact there fails here too.
+            const REQUEST: &str = include_str!("restore/request.rs");
+            let request = REQUEST.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let reach = {
+                let start = request.find("fn reach<").expect("no fn reach<");
+                let end = request[start..].find("\n    }\n").unwrap() + start;
+                &request[start..end]
+            };
+            assert!(
+                reach.contains("bay.load(conn"),
+                "positive control: reach's body"
+            );
+            for (name, b) in [
+                ("restore", entry),
+                ("restore_through_drive", drive),
+                ("RestoreDrive::reach", reach),
+            ] {
                 for forbidden in [
                     "collect_health",
                     "log_pages::",
