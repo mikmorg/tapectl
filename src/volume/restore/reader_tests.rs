@@ -623,8 +623,18 @@ fn a_dry_run_through_the_cli_with_no_volume_named_previews_from_the_only_holder(
         key: Vec::new(),
         dry_run: true,
     };
-    run(&h.conn, &h.paths, &h.config, &command, true, true)
-        .expect("the dry run previews from RDR-A, the only holder");
+    run(
+        &h.conn,
+        &h.paths,
+        &h.config,
+        &command,
+        crate::cli::Globals {
+            json: true,
+            dry_run: true,
+            ..crate::cli::Globals::default()
+        },
+    )
+    .expect("the dry run previews from RDR-A, the only holder");
 }
 
 /// A restore is judged by the check on disk and never by tar's exit status

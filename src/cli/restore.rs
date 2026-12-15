@@ -1,6 +1,7 @@
 use clap::Subcommand;
 use rusqlite::Connection;
 
+use crate::cli::Globals;
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
 use crate::store::TapeStore;
@@ -466,15 +467,19 @@ pub fn run(
     paths: &TapectlPaths,
     config: &Config,
     command: &RestoreCommands,
-    json_output: bool,
+    globals: Globals,
+) -> Result<i32> {
     // Issue #241: `Unit` already honours the global flag on its own —
     // its local `dry_run` field shares clap's arg id with the global one
     // (same mechanism as `collection sync`'s characterisation test), so
-    // it shadows this parameter inside that arm and this value is unused
+    // it shadows this binding inside that arm and this value is unused
     // there. `File`/`RawVolume` have no local field of their own and read
-    // this parameter directly to refuse.
-    dry_run: bool,
-) -> Result<i32> {
+    // this binding directly to refuse.
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     match command {
         RestoreCommands::Unit {
             unit,

@@ -599,8 +599,14 @@ fn restore_volume_unit_restores_only_the_units_named() {
     if let RestoreCommands::Volume { dry_run, .. } = &mut dry {
         *dry_run = true;
     }
-    run(&h.conn, &h.paths, &h.config, &dry, false, false)
-        .expect("a dry run opens no drive: the device is a path nothing is at");
+    run(
+        &h.conn,
+        &h.paths,
+        &h.config,
+        &dry,
+        crate::cli::Globals::default(),
+    )
+    .expect("a dry run opens no drive: the device is a path nothing is at");
     assert_eq!(restore_contacts(&h.conn), 0);
     assert!(!to.exists(), "a dry run made nothing");
 
@@ -723,8 +729,7 @@ fn restore_volume_refuses_before_the_drive() {
             &h.paths,
             &h.config,
             &volume_command(label, root.path(), &[]),
-            false,
-            false,
+            crate::cli::Globals::default(),
         )
         .unwrap_err()
         .to_string()
