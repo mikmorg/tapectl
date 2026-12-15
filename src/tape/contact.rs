@@ -1019,6 +1019,7 @@ impl<'a> ContactGuard<'a> {
     /// `drives` row, so that second write agrees with the first. A contact
     /// whose drive gave no serial stays NULL: unknown is recorded by
     /// absence, never guessed.
+    #[cfg(test)]
     pub fn record_drive(&self, drive_id: i64) {
         let Some(id) = self.id else {
             return;

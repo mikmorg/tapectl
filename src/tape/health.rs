@@ -549,6 +549,7 @@ pub struct CartridgeReadings {
 /// no drive column of its own (§1). Readings that cannot be attributed — a
 /// pre-021 row with no contact, or a contact whose drive published no serial
 /// — are therefore absent from this grouping, not assigned a guessed drive.
+#[cfg(test)]
 pub fn readings_by_drive(conn: &Connection) -> Result<Vec<DriveReadings>> {
     let mut stmt = conn.prepare(
         "SELECT d.id, d.serial, COUNT(h.id), COUNT(DISTINCT cc.cartridge_id),

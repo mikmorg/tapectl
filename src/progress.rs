@@ -899,6 +899,7 @@ fn open_private_log(path: &Path) -> io::Result<File> {
 
 /// A recorder with no log file, no display and no ticker, installed on this
 /// thread — for tests that assert on the phases an operation records.
+#[cfg(test)]
 pub fn start_capture() -> SessionGuard {
     start_session(None, "capture", Display::Off, false)
 }
