@@ -13,6 +13,11 @@ use crate::config::TapectlPaths;
 use crate::db::events;
 use crate::error::{Result, TapectlError};
 
+/// The tracing target these events carried in `cli/operations.rs`, kept so a
+/// log filter or a reader of the log finds them where it always did: the
+/// move is not a change in what the log says (ADR-0012 item 347).
+const LOG_TARGET: &str = "tapectl::cli::operations";
+
 /// Where `db backup --include-keys` copies the private-key directory for a
 /// backup written to `dest`: `dest` with its extension replaced by `keys`
 /// (`/mnt/usb/tapectl.db` → `/mnt/usb/tapectl.keys/`; `backup` →
@@ -256,17 +261,18 @@ pub fn db_backup(
         if paths.keys_dir.exists() {
             keys_bytes = copy_dir_all(&paths.keys_dir, &keys_backup)?;
             warn!(
+                target: LOG_TARGET,
                 destination = %keys_backup.display(),
                 "private key material copied to backup destination — treat this location as secret"
             );
             keys_copied_to = Some(keys_backup);
         }
     } else {
-        info!("--include-keys not set; private keys were not copied to this backup");
+        info!(target: LOG_TARGET, "--include-keys not set; private keys were not copied to this backup");
     }
 
     let check_failure = backup_check_failure(&file);
-    info!(dest = %dest, bytes = db_bytes, "database backup complete");
+    info!(target: LOG_TARGET, dest = %dest, bytes = db_bytes, "database backup complete");
     Ok(Some(BackupReport {
         check_failure,
         file,
