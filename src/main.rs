@@ -633,8 +633,7 @@ fn run(
             // Volume/Config::Check arms, the established mechanism for
             // "work completed, non-zero status" (never an `Err`, which
             // would abort before the healthy units ran).
-            let exit_code =
-                cli::collection::run(&conn, &paths, &cfg, command, cli.json, cli.dry_run, cli.yes)?;
+            let exit_code = cli::collection::run(&conn, &paths, &cfg, command, globals)?;
             exit_if_nonzero(exit_code);
         }
         Commands::Snapshot { ref command } => {

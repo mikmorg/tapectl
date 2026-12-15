@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use clap::Subcommand;
 use rusqlite::Connection;
 
+use crate::cli::Globals;
 use crate::collection;
 use crate::collection::fingerprint::RefusedUnit;
 use crate::collection::outside::OutsideEntry;
@@ -469,10 +470,13 @@ pub fn run(
     paths: &TapectlPaths,
     config: &Config,
     command: &CollectionCommands,
-    json_output: bool,
-    global_dry_run: bool,
-    assume_yes: bool,
+    globals: Globals,
 ) -> Result<i32> {
+    let Globals {
+        json: json_output,
+        dry_run: global_dry_run,
+        yes: assume_yes,
+    } = globals;
     match command {
         CollectionCommands::Add {
             name,
@@ -495,12 +499,9 @@ pub fn run(
                 archive_set: archive_set.as_deref(),
                 dotfiles: !*no_dotfiles,
             },
-            json_output,
-            global_dry_run,
+            globals,
         ),
-        CollectionCommands::Remove { name } => {
-            cmd_remove(conn, paths, config, name, json_output, global_dry_run)
-        }
+        CollectionCommands::Remove { name } => cmd_remove(conn, paths, config, name, globals),
         // `Sync` declares its OWN `--dry-run` as well. The two are OR-ed,
         // but NOT because the global one was being dropped here: both args
         // carry the clap id `dry_run`, so clap propagates the global value
@@ -511,9 +512,14 @@ pub fn run(
         // The OR is here so the behaviour stops depending on that clap
         // detail: rename either field and the two spellings would silently
         // diverge. Neither can turn a dry run back into a real one.
-        CollectionCommands::Sync { dry_run } => {
-            cmd_sync(conn, config, *dry_run || global_dry_run, json_output)
-        }
+        CollectionCommands::Sync { dry_run } => cmd_sync(
+            conn,
+            config,
+            Globals {
+                dry_run: *dry_run || global_dry_run,
+                ..globals
+            },
+        ),
         CollectionCommands::Status => cmd_status(conn, config, json_output),
         CollectionCommands::Plan {
             copies,
@@ -573,9 +579,7 @@ pub fn run(
                 },
                 &device,
                 &drive,
-                json_output,
-                global_dry_run,
-                assume_yes,
+                globals,
             )
         }
     }
@@ -897,7 +901,12 @@ fn print_sync_plain(
     print_outside_plain(name, &r.outside);
 }
 
-fn cmd_sync(conn: &Connection, config: &Config, dry_run: bool, json_output: bool) -> Result<i32> {
+fn cmd_sync(conn: &Connection, config: &Config, globals: Globals) -> Result<i32> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     if config.collections.is_empty() {
         no_collections(json_output);
         return Ok(crate::error::EXIT_SUCCESS);
@@ -1125,9 +1134,13 @@ fn cmd_add(
     paths: &TapectlPaths,
     config: &Config,
     new: &NewCollection<'_>,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<i32> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     let refuse = |why: String| Err(TapectlError::Other(why));
     collection::validate_collection_name(new.name)?;
     if config.collections.iter().any(|c| c.name == new.name) {
@@ -1244,9 +1257,13 @@ fn cmd_remove(
     paths: &TapectlPaths,
     config: &Config,
     name: &str,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<i32> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     let lib = collection::find_collection(config, name)?;
     let root = collection::canonical_root(lib)
         .unwrap_or_else(|_| lib.root.trim_end_matches('/').to_string());
@@ -1664,7 +1681,6 @@ fn init_refusal_under_run(err: TapectlError, collection: &str, label: &str) -> T
 /// A run whose init succeeded and whose rest did not leaves the volume
 /// initialized, and says so with the next command ([`run_left_initialized`]),
 /// as `volume write --init` does; the exit code is the rest's.
-#[allow(clippy::too_many_arguments)]
 fn cmd_run(
     conn: &Connection,
     paths: &TapectlPaths,
@@ -1672,10 +1688,13 @@ fn cmd_run(
     req: &RunRequest<'_>,
     device: &str,
     drive: &dyn collection::batch::RunDrive,
-    json_output: bool,
-    dry_run: bool,
-    assume_yes: bool,
+    globals: Globals,
 ) -> Result<i32> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     // `--jobs` stands in for `[staging] jobs` for this run (issue #368).
     let mut with_jobs;
     let config = match req.jobs {
@@ -1700,19 +1719,7 @@ fn cmd_run(
         crate::cli::volume::check_move_destination(conn, to)?;
     }
     if !req.init {
-        return run_batch(
-            conn,
-            paths,
-            config,
-            lib,
-            req,
-            device,
-            drive,
-            None,
-            json_output,
-            dry_run,
-            assume_yes,
-        );
+        return run_batch(conn, paths, config, lib, req, device, drive, None, globals);
     }
 
     // `--init` (ADR-0012 item 210). What the catalog and the collection can
@@ -1791,9 +1798,7 @@ fn cmd_run(
         device,
         drive,
         Some(&init),
-        json_output,
-        dry_run,
-        assume_yes,
+        globals,
     );
     match ran {
         Err(e) => match run_left_initialized(conn, lib, req.label, &init, &e, json_output) {
@@ -1980,10 +1985,13 @@ fn run_batch(
     device: &str,
     drive: &dyn collection::batch::RunDrive,
     initialized: Option<&crate::volume::write::Initialized>,
-    json_output: bool,
-    dry_run: bool,
-    assume_yes: bool,
+    globals: Globals,
 ) -> Result<i32> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
     let collection_name = lib.name.as_str();
     let batch_idx = req.batch;
     let labels = [req.label.to_string()];
@@ -2353,9 +2361,7 @@ pattern = ["*.tmp"]
             &paths,
             &config,
             &CollectionCommands::Status,
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_ne!(
@@ -2431,9 +2437,7 @@ pattern = ["*.tmp"]
                 &paths,
                 &config,
                 &CollectionCommands::Sync { dry_run: false },
-                false,
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap();
             let names: Vec<String> = conn
@@ -2481,9 +2485,7 @@ pattern = ["*.tmp"]
             &paths,
             &config,
             &CollectionCommands::Status,
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(code, 0, "no unit was refused, so the command must exit 0");
@@ -2521,7 +2523,7 @@ pattern = ["*.tmp"]
             CollectionCommands::Status,
             CollectionCommands::Sync { dry_run: true },
         ] {
-            let code = run(&conn, &paths, &config, &command, false, false, false).unwrap();
+            let code = run(&conn, &paths, &config, &command, Globals::default()).unwrap();
             assert_ne!(code, 0, "{command:?} must exit non-zero");
         }
     }
@@ -2580,9 +2582,10 @@ pattern = ["*.tmp"]
             &paths,
             &config,
             &CollectionCommands::Status,
-            true,
-            false,
-            false,
+            Globals {
+                json: true,
+                ..Globals::default()
+            },
         )
         .unwrap();
         assert_eq!(code, 0, "what was left out does not change the exit status");
@@ -2640,9 +2643,7 @@ mod checksum_mode_tests {
             &paths,
             config,
             &CollectionCommands::Sync { dry_run: false },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(code, 0);
@@ -3109,7 +3110,17 @@ mod run_tests {
 
     fn run(h: &Home, drive: &MemDrive<'_>, req: &RunRequest<'_>, dry_run: bool) -> Result<i32> {
         cmd_run(
-            &h.conn, &h.paths, &h.config, req, DEVICE, drive, false, dry_run, true,
+            &h.conn,
+            &h.paths,
+            &h.config,
+            req,
+            DEVICE,
+            drive,
+            Globals {
+                dry_run,
+                yes: true,
+                ..Globals::default()
+            },
         )
     }
 
