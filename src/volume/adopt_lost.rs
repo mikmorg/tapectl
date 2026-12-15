@@ -285,12 +285,7 @@ fn sealed_front_index(
     // it is not a seal that seals this tape.
     let pointers = format::parse_id_thunk_layout_pointers(file0)
         .map_err(|e| (false, format!("File 0 records no layout pointers ({e})")))?;
-    let fi_pos = u32::try_from(pointers.front_index).map_err(|_| {
-        (
-            false,
-            format!("File 0 names front index position {}", pointers.front_index),
-        )
-    })?;
+    let fi_pos = tape_map::front_index_by_file0(&pointers).map_err(|why| (false, why))?;
     let seal_pos = u32::try_from(pointers.seal_marker).map_err(|_| {
         (
             false,

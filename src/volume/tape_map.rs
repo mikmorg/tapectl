@@ -146,6 +146,21 @@ pub(crate) fn seal_plan(entries: &[format::ParsedIndexEntry]) -> Option<u32> {
         .and_then(|e| u32::try_from(e.position).ok())
 }
 
+/// Where File 0's `[layout] front_index` pointer puts the front index, as a
+/// tape position; for a negative pointer, the sentence that names it (the
+/// one refusal `catalog rebuild` and the adoption of a lost write give).
+///
+/// The one way a reader that goes by File 0's pointer finds File 3. The
+/// readers of a tape whose File 0 may be damaged (`volume verify`, `restore
+/// raw-volume`, [`seal_by_front_index_plan`]) read File 3 where the format
+/// puts it, [`FRONT_INDEX_POSITION`], and do not ask this.
+pub(crate) fn front_index_by_file0(
+    pointers: &format::IdThunkLayoutPointers,
+) -> std::result::Result<u32, String> {
+    u32::try_from(pointers.front_index)
+        .map_err(|_| format!("File 0 names front index position {}", pointers.front_index))
+}
+
 /// What reading the front index at a position found: the map, or the
 /// damage, typed, for the reader to say in its own words.
 #[derive(Debug)]
