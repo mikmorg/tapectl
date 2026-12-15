@@ -68,7 +68,7 @@ pub fn eligible(volume_alias: &str) -> String {
 /// Before this amendment, quarantine worked by moving `status` OFF
 /// `sealed` — so [`eligible`] alone used to be sufficient. Now that the
 /// four quarantine writers (three in `volume::session`, one in
-/// `volume::write`'s `quarantine_on_medium_evidence`) target
+/// `volume::quarantine`'s `quarantine_on_medium_evidence`) target
 /// `observed_condition` instead and leave `status` untouched, `eligible`
 /// must consult BOTH columns or a quarantine silently stops reducing the
 /// copy count — the exact coverage-misstatement class issue #153 was.

@@ -1062,7 +1062,7 @@ fn validate_volume_status(value: &str) -> Result<()> {
 /// the three outcomes can be pinned by its own test without a live
 /// store/DB round trip through the whole `volume verify` command.
 ///
-/// `clear_condition_on_clean_full_verify` (`src/volume/write.rs`) only ever
+/// `clear_condition_on_clean_full_verify` (`src/volume/quarantine.rs`) only ever
 /// writes `observed_condition`; `volumes.status` never moves here or there
 /// — a medium observation never moves the operator's column (ADR-0012's
 /// 2026-09-23 amendment rejected exactly that). So "counts as a copy again"
@@ -6666,6 +6666,66 @@ mod tests {
                 !write_rs.contains("post_seal::follow"),
                 "volume::write must not follow its own seal: the command does, after an `Ok`"
             );
+            // volume::verify, moved out of volume::write (A5), the same.
+            let verify_rs =
+                crate::source_walk::production_text(include_str!("../volume/verify.rs"));
+            assert!(
+                verify_rs.contains("pub fn volume_verify("),
+                "positive control: the split kept volume::verify's production code"
+            );
+            assert!(
+                !verify_rs.contains("staging::release"),
+                "volume::verify must not release staging itself"
+            );
+            assert!(
+                !verify_rs.contains("post_seal::follow"),
+                "volume::verify must not follow a seal"
+            );
+            // volume::recovery, moved out of volume::write (A5), the same:
+            // `volume compact-write` reaches `volume_write` from there.
+            let recovery_rs =
+                crate::source_walk::production_text(include_str!("../volume/recovery.rs"));
+            assert!(
+                recovery_rs.contains("pub fn compact_write<'c>("),
+                "positive control: the split kept volume::recovery's production code"
+            );
+            assert!(
+                !recovery_rs.contains("staging::release"),
+                "volume::recovery must not release staging itself"
+            );
+            assert!(
+                !recovery_rs.contains("post_seal::follow"),
+                "volume::recovery must not follow a seal"
+            );
+            // volume::quarantine and volume::recorded, moved out of
+            // volume::write (A5), the same: quarantine is on the write path
+            // (the session records a quarantine through it).
+            for (name, text, control) in [
+                (
+                    "volume::quarantine",
+                    include_str!("../volume/quarantine.rs"),
+                    "pub(crate) fn quarantine_on_medium_evidence(",
+                ),
+                (
+                    "volume::recorded",
+                    include_str!("../volume/recorded.rs"),
+                    "pub fn recorded_ending(",
+                ),
+            ] {
+                let prod = crate::source_walk::production_text(text);
+                assert!(
+                    prod.contains(control),
+                    "positive control: the split kept {name}'s production code"
+                );
+                assert!(
+                    !prod.contains("staging::release"),
+                    "{name} must not release staging itself"
+                );
+                assert!(
+                    !prod.contains("post_seal::follow"),
+                    "{name} must not follow a seal"
+                );
+            }
         }
     }
 

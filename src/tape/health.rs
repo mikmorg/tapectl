@@ -1334,6 +1334,22 @@ Read error counter page  [0x3]
         // neither is a doc comment naming the variant.
         let full = source_of("volume/write.rs");
         let prod = crate::source_walk::production_text(&full);
+        // `volume verify` and `volume identify`, moved out of write.rs (A5),
+        // cut the same way.
+        let verify_full = source_of("volume/verify.rs");
+        let verify_prod = crate::source_walk::production_text(&verify_full);
+        assert!(
+            verify_prod.len() < verify_full.len(),
+            "positive control: verify.rs's test module was separated from its production half"
+        );
+        // The recovery reader and compaction, moved out of write.rs (A5), the
+        // same.
+        let recovery_full = source_of("volume/recovery.rs");
+        let recovery_prod = crate::source_walk::production_text(&recovery_full);
+        assert!(
+            recovery_prod.len() < recovery_full.len(),
+            "positive control: recovery.rs's test module was separated from its production half"
+        );
         // The two production writers: write.rs (every tape command's
         // reading) and tape/poll.rs (`drive poll`'s, issue #309), each cut
         // the same way: every `#[cfg(test)]` module dropped, wherever it
@@ -1388,6 +1404,8 @@ Read error counter page  [0x3]
         );
         let corpus: String = prod
             .lines()
+            .chain(verify_prod.lines())
+            .chain(recovery_prod.lines())
             .chain(poll_prod.lines())
             .chain(erase_prod.lines())
             .chain(drive_prod.lines())
@@ -1413,7 +1431,7 @@ Read error counter page  [0x3]
             let variant = format!("Reading::{reading:?}");
             assert!(
                 crate::tape::contact::tests::contains_identifier(&corpus, &variant),
-                "{variant} has no PRODUCTION writer in src/volume/write.rs, src/tape/poll.rs, src/volume/erase.rs, src/cli/drive.rs, src/tape/contact_runner or src/tape/contact.rs — a vocabulary \
+                "{variant} has no PRODUCTION writer in src/volume/write.rs, src/volume/verify.rs, src/volume/recovery.rs, src/tape/poll.rs, src/volume/erase.rs, src/cli/drive.rs, src/tape/contact_runner or src/tape/contact.rs — a vocabulary \
                  value with no writer is exactly the `read`/`clean` defect \
                  ADR-0013 §4 names, and it is a FINDING, not a row to add"
             );

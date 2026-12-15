@@ -5171,7 +5171,7 @@ mod tests {
                 }
             }
         }
-        // write.rs's recovery reads (read-slices, compact-read) share one
+        // recovery.rs's recovery reads (read-slices, compact-read) share one
         // call since S2 (ADR-0012 item 339): with verify's and restore's,
         // three.
         assert!(

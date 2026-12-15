@@ -141,9 +141,15 @@ fn the_real_tree_is_cut_at_every_test_module() {
     let write = include_str!("../../src/volume/write.rs");
     let prod = production_text(write);
     assert!(!prod.contains("pub(crate) mod shared_place_log"));
-    assert!(!prod.contains("mod seal_names_tests"));
     assert!(!prod.contains("mod layout_3_tables_tests"));
     assert!(prod.contains("fn plan_span_set("));
+    // verify.rs (A5) took write.rs's trailing `seal_names_tests` with it.
+    let verify = include_str!("../../src/volume/verify.rs");
+    let verify_prod = production_text(verify);
+    assert!(verify.contains("#[cfg(test)]\nmod seal_names_tests"));
+    assert!(!verify_prod.contains("mod seal_names_tests"));
+    assert!(!verify_prod.contains("mod tests"));
+    assert!(verify_prod.contains("fn seal_names("));
     let contact = include_str!("../../src/tape/contact.rs");
     assert!(contact.contains("#[cfg(test)]\npub(crate) mod tests"));
     let contact_prod = production_text(contact);
