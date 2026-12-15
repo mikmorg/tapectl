@@ -26916,9 +26916,7 @@ mod tests {
                     .unwrap();
 
                 let mut fresh = MemStore::new(512 * 1024);
-                let ((r, _), heard) = crate::progress::heard::during(|| {
-                    resume(&s, label, &mut fresh, &ResumeAsk::default())
-                });
+                let (r, heard) = resume(&s, label, &mut fresh, &ResumeAsk::default());
                 r.unwrap_or_else(|e| panic!("the resume sends the slice read back: {e}"));
                 assert_eq!(
                     heard.count("where the catalog records the slice now").0,
