@@ -552,10 +552,13 @@ pub fn run(
     conn: &Connection,
     config: &crate::config::Config,
     command: &CartridgeCommands,
-    json_output: bool,
-    yes: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     match command {
         CartridgeCommands::Register {
             barcode,
@@ -919,11 +922,7 @@ pub fn run(
                 barcode,
                 reason.as_deref(),
                 *force,
-                Globals {
-                    json: json_output,
-                    dry_run,
-                    yes,
-                },
+                globals,
             )?;
         }
         CartridgeCommands::Erase {
@@ -937,24 +936,14 @@ pub fn run(
                 device.as_deref(),
                 *long,
                 confirm_label.as_deref(),
-                json_output,
-                dry_run,
+                globals,
             )?;
         }
         CartridgeCommands::MarkErased { barcode, force } => {
             // ADR-0012 item 208: a barcode or the chip serial.
             let barcode = named(conn, barcode)?;
             let barcode = barcode.as_str();
-            crate::cli::operations::cartridge_mark_erased(
-                conn,
-                barcode,
-                *force,
-                Globals {
-                    json: json_output,
-                    dry_run,
-                    yes,
-                },
-            )?;
+            crate::cli::operations::cartridge_mark_erased(conn, barcode, *force, globals)?;
         }
         CartridgeCommands::Edit {
             barcode,
@@ -984,7 +973,7 @@ pub fn run(
                 .transpose()?;
             let serial_outcome = serial
                 .as_deref()
-                .map(|s| cartridge_edit_serial(conn, barcode, s, yes, dry_run))
+                .map(|s| cartridge_edit_serial(conn, barcode, s, globals))
                 .transpose()?;
 
             if json_output {
@@ -1159,15 +1148,7 @@ pub fn run(
             // ADR-0012 item 208: a barcode or the chip serial.
             let barcode = named(conn, barcode)?;
             let barcode = barcode.as_str();
-            crate::cli::operations::cartridge_unretire(
-                conn,
-                barcode,
-                Globals {
-                    json: json_output,
-                    dry_run,
-                    yes,
-                },
-            )?;
+            crate::cli::operations::cartridge_unretire(conn, barcode, globals)?;
         }
         CartridgeCommands::Journal {
             barcode,
@@ -1227,9 +1208,13 @@ fn cartridge_erase_command(
     device: Option<&str>,
     long: bool,
     confirm_label: Option<&str>,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     use crate::volume::erase::{self, EraseOptions, EraseOutcome};
     let device = crate::cli::write_device(config, device)?;
     // ADR-0012 item 216: the facts, once, before a refusal or the consent
@@ -1650,9 +1635,13 @@ fn cartridge_edit_serial(
     conn: &Connection,
     barcode: &str,
     serial: &str,
-    assume_yes: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<SerialEditOutcome> {
+    let Globals {
+        dry_run,
+        yes: assume_yes,
+        ..
+    } = globals;
     let serial = serial.trim();
     let (id, old_operator_serial, chip_confirmed): (i64, Option<String>, Option<String>) = conn
         .query_row(
@@ -1970,9 +1959,7 @@ mod tests {
                 barcode: "EW7VWMVKF6".to_string(),
                 new_barcode: "STICKER1".to_string(),
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         let barcode: String = conn
@@ -2029,9 +2016,7 @@ mod tests {
                     status: Some(bad.to_string()),
                     location: None,
                 },
-                false,
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap_err();
             let msg = err.to_string();
@@ -2181,9 +2166,10 @@ mod tests {
                 serial: serial.map(str::to_string),
                 notes: None,
             },
-            false,
-            true,
-            false,
+            Globals {
+                yes: true,
+                ..Globals::default()
+            },
         )
     }
 
@@ -2465,9 +2451,11 @@ mod tests {
                 barcode: barcode.to_string(),
                 new_barcode: new_barcode.to_string(),
             },
-            false,
-            true,
-            dry_run,
+            Globals {
+                dry_run,
+                yes: true,
+                ..Globals::default()
+            },
         )
     }
 
@@ -2606,9 +2594,10 @@ mod tests {
                 generation: Some(generation.to_string()),
                 serial: None,
             },
-            false,
-            true,
-            false,
+            Globals {
+                yes: true,
+                ..Globals::default()
+            },
         )
     }
 
@@ -2624,9 +2613,10 @@ mod tests {
                 generation: None,
                 serial: Some(serial.to_string()),
             },
-            false,
-            yes,
-            false,
+            Globals {
+                yes,
+                ..Globals::default()
+            },
         )
     }
 
@@ -2652,9 +2642,11 @@ mod tests {
                 generation: Some("LTO-5".to_string()),
                 serial: None,
             },
-            false,
-            true,
-            true,
+            Globals {
+                dry_run: true,
+                yes: true,
+                ..Globals::default()
+            },
         )
         .unwrap();
 
@@ -2875,9 +2867,10 @@ mod tests {
                 generation: None,
                 serial: None,
             },
-            false,
-            true,
-            false,
+            Globals {
+                yes: true,
+                ..Globals::default()
+            },
         )
         .unwrap_err();
         assert!(err.to_string().contains("nothing to do"));
@@ -2980,9 +2973,10 @@ mod tests {
                 generation: None,
                 serial: Some("SER-1".to_string()),
             },
-            false,
-            false,
-            true,
+            Globals {
+                dry_run: true,
+                ..Globals::default()
+            },
         )
         .unwrap();
         let (_, _, _, operator_serial) = stored_row(&conn, "B001");
@@ -3006,9 +3000,10 @@ mod tests {
                 generation: Some("LTO-5".to_string()),
                 serial: Some("SER-1".to_string()),
             },
-            false,
-            true,
-            false,
+            Globals {
+                yes: true,
+                ..Globals::default()
+            },
         )
         .unwrap();
         let (media_type, _, _, operator_serial) = stored_row(&conn, "B001");

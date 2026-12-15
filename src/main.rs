@@ -671,7 +671,7 @@ fn run(
             cli::drill::run(&conn, command, cli.json, cli.dry_run)?;
         }
         Commands::Cartridge { ref command } => {
-            cli::cartridge::run(&conn, &cfg, command, cli.json, cli.yes, cli.dry_run)?;
+            cli::cartridge::run(&conn, &cfg, command, globals)?;
         }
         Commands::ArchiveSet { ref command } => {
             cli::archive_set::run(&conn, &cfg, command, cli.json, cli.dry_run)?;

@@ -2997,9 +2997,10 @@ mod run_tests {
                 serial: None,
                 notes: None,
             },
-            false,
-            true,
-            false,
+            crate::cli::Globals {
+                yes: true,
+                ..crate::cli::Globals::default()
+            },
         )
         .unwrap();
         crate::cli::location::run(

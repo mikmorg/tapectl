@@ -185,9 +185,10 @@ impl StagedHome {
                 serial: None,
                 notes: None,
             },
-            false,
-            true,
-            false,
+            Globals {
+                yes: true,
+                ..Globals::default()
+            },
         )
         .unwrap();
         let mut tape = tapectl::store::MemStore::new(MEM_BLOCK);
@@ -391,9 +392,10 @@ fn test_cartridge_edit_generation_round_trip() {
             serial: Some("EW7VWMVKF6".to_string()),
             notes: None,
         },
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .unwrap();
 
@@ -405,9 +407,10 @@ fn test_cartridge_edit_generation_round_trip() {
             generation: Some("LTO-5".to_string()),
             serial: None,
         },
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .unwrap();
 
@@ -492,9 +495,10 @@ fn test_cartridge_edit_serial_round_trip() {
             serial: None,
             notes: None,
         },
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .unwrap();
 
@@ -509,9 +513,7 @@ fn test_cartridge_edit_serial_round_trip() {
             generation: None,
             serial: Some("EW7VWMVKF6".to_string()),
         },
-        false,
-        false,
-        false,
+        Globals::default(),
     );
     assert!(
         refused.is_err(),
@@ -527,9 +529,10 @@ fn test_cartridge_edit_serial_round_trip() {
             generation: None,
             serial: Some("EW7VWMVKF6".to_string()),
         },
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .unwrap();
 
