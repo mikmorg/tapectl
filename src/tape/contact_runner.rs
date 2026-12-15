@@ -1206,31 +1206,6 @@ mod tests {
     /// with no target, which shows this module's own.
     #[test]
     fn the_moved_health_events_keep_their_write_rs_target() {
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::prelude::*;
-
-        #[derive(Clone, Default)]
-        struct Buffer(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buffer {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let buffer = Buffer::default();
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer({
-                    let b = buffer.clone();
-                    move || b.clone()
-                })
-                .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG),
-        );
         let conn = crate::db::open_memory().unwrap();
         // A catalog whose two tables are gone: the health row's INSERT and
         // the drive's upsert each fail, and each warns.
@@ -1242,32 +1217,37 @@ mod tests {
             )
             .unwrap();
         let counters = health::HealthCounters::default();
-        tracing::subscriber::with_default(subscriber, || {
-            note_unattributed(health::Reading::Write, "R16-unattributed-warn");
-            note_unattributed(health::Reading::Restore, "R16-unattributed-debug");
-            record_health_and_drive(
-                &conn,
-                None,
-                None,
-                None,
-                health::Reading::Write,
-                None,
-                identity_with_serial(None),
-                "R16-no-serial-device",
-            );
-            record_health_and_drive(
-                &broken,
-                None,
-                None,
-                None,
-                health::Reading::Write,
-                Some((&counters, "raw")),
-                identity_with_serial(Some("R16-SERIAL")),
-                "R16-broken-device",
-            );
-            tracing::warn!("R16-control");
-        });
-        let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        // Through the shared capture (review round 2's A1): a plain
+        // `with_default` can hear nothing when another test's thread reaches
+        // one of these callsites first.
+        let ((), text) = crate::progress::heard::events_during(
+            tracing_subscriber::filter::LevelFilter::DEBUG,
+            || {
+                note_unattributed(health::Reading::Write, "R16-unattributed-warn");
+                note_unattributed(health::Reading::Restore, "R16-unattributed-debug");
+                record_health_and_drive(
+                    &conn,
+                    None,
+                    None,
+                    None,
+                    health::Reading::Write,
+                    None,
+                    identity_with_serial(None),
+                    "R16-no-serial-device",
+                );
+                record_health_and_drive(
+                    &broken,
+                    None,
+                    None,
+                    None,
+                    health::Reading::Write,
+                    Some((&counters, "raw")),
+                    identity_with_serial(Some("R16-SERIAL")),
+                    "R16-broken-device",
+                );
+                tracing::warn!("R16-control");
+            },
+        );
         let line_of = |needle: &str| -> String {
             text.lines()
                 .find(|l| l.contains(needle))
