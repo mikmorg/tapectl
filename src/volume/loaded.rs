@@ -987,11 +987,11 @@ mod tests {
     /// this test.
     #[test]
     fn delegates_every_store_method() {
-        const STORE: &str = include_str!("../store.rs");
-        const HERE: &str = include_str!("loaded.rs");
-        let trait_start = STORE.find("pub trait Store {").unwrap();
+        let store: &str = &crate::source_walk::production_text(include_str!("../store.rs"));
+        let here: &str = &crate::source_walk::production_text(include_str!("loaded.rs"));
+        let trait_start = store.find("pub trait Store {").unwrap();
         let trait_body =
-            &STORE[trait_start..trait_start + STORE[trait_start..].find("\n}\n").unwrap()];
+            &store[trait_start..trait_start + store[trait_start..].find("\n}\n").unwrap()];
         let methods: Vec<&str> = trait_body
             .lines()
             .filter_map(|l| l.strip_prefix("    fn "))
@@ -1001,8 +1001,8 @@ mod tests {
             methods.len() >= 10,
             "positive control: the trait's methods were found: {methods:?}"
         );
-        let impl_start = HERE.find("impl Store for Peeked").unwrap();
-        let impl_body = &HERE[impl_start..impl_start + HERE[impl_start..].find("\n}\n").unwrap()];
+        let impl_start = here.find("impl Store for Peeked").unwrap();
+        let impl_body = &here[impl_start..impl_start + here[impl_start..].find("\n}\n").unwrap()];
         for m in &methods {
             assert!(
                 impl_body.contains(&format!("    fn {m}(")),
