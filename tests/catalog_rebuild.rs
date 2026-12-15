@@ -5301,7 +5301,7 @@ fn write_span_tape(
     conn: &rusqlite::Connection,
     n: usize,
     units: &[BuildUnit],
-    runs: &[tapectl::policy::coverage::IndexRun],
+    runs: &[tapectl::policy::coverage::IndexRange],
     tenants: &[&TenantFixture],
     operator: &TenantFixture,
     escrow_public: &str,
@@ -5322,7 +5322,7 @@ fn write_span_tape(
     let catalog_db = work.path().join("catalog.db");
     let sets: Vec<i64> = units.iter().map(|u| u.stage_set_id).collect();
     db::catalog_snapshot::build_catalog_snapshot(conn, &sets, &catalog_db).unwrap();
-    let index = tapectl::volume::index::generate_files_for_runs(
+    let index = tapectl::volume::index::generate_files_for_ranges(
         conn,
         &tapectl::policy::coverage::IndexThisTape {
             label,
@@ -5596,7 +5596,7 @@ fn span_tapes() -> SpanTapes {
     };
     span.span = Some(every_slice);
     let set = span.stage_set_id;
-    let run = |first, last| tapectl::policy::coverage::IndexRun {
+    let run = |first, last| tapectl::policy::coverage::IndexRange {
         stage_set_id: set,
         slices: Some((first, last)),
     };
@@ -5610,7 +5610,7 @@ fn span_tapes() -> SpanTapes {
         0,
         &[whole.clone(), span.clone()],
         &[
-            tapectl::policy::coverage::IndexRun::whole(whole.stage_set_id),
+            tapectl::policy::coverage::IndexRange::whole(whole.stage_set_id),
             run(1, n),
         ],
         &[&alpha],

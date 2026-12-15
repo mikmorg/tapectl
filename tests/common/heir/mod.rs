@@ -34,7 +34,7 @@ use rusqlite::{params, Connection};
 
 use tapectl::config::{Config, TapectlPaths};
 use tapectl::db;
-use tapectl::policy::coverage::{IndexRun, IndexThisTape};
+use tapectl::policy::coverage::{IndexRange, IndexThisTape};
 use tapectl::store::{MemStore, Tier};
 use tapectl::volume::build::{self, BuildInputs, TenantInfo};
 use tapectl::volume::format;
@@ -522,19 +522,19 @@ fn write_tape(
     let idx = if shape.no_index {
         None
     } else {
-        // As `index_runs` does for a write: a unit that may span states the
+        // As `index_ranges` does for a write: a unit that may span states the
         // run its plan holds, any other the whole set.
-        let runs: Vec<IndexRun> = bu
+        let runs: Vec<IndexRange> = bu
             .iter()
             .map(|u| match (&u.span, u.slices.first(), u.slices.last()) {
-                (Some(_), Some(first), Some(last)) => IndexRun {
+                (Some(_), Some(first), Some(last)) => IndexRange {
                     stage_set_id: u.stage_set_id,
                     slices: Some((first.slice_number, last.slice_number)),
                 },
-                _ => IndexRun::whole(u.stage_set_id),
+                _ => IndexRange::whole(u.stage_set_id),
             })
             .collect();
-        let idx = index::generate_files_for_runs(
+        let idx = index::generate_files_for_ranges(
             &h.conn,
             &IndexThisTape {
                 label: &label,

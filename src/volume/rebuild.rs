@@ -583,7 +583,7 @@ pub struct SpanInProgress {
     pub missing: Vec<i64>,
     /// The volumes other than this tape that this tape's cross-volume index
     /// (`index/units.tsv`, §1.5) names as holding one of [`Self::missing`],
-    /// with the run each holds. Empty when the tape's index is unreadable or
+    /// with the range each holds. Empty when the tape's index is unreadable or
     /// names none (a tape never names a tape written after it,
     /// ADR-0001).
     pub holders: Vec<SpanHolder>,
@@ -605,14 +605,14 @@ pub struct SpanHolder {
     pub cartridge_serial: String,
     /// `sealed` or `quarantined`, as the index marked it.
     pub state: String,
-    /// The run it holds, as the index states it (`first_slice`,
+    /// The range it holds, as the index states it (`first_slice`,
     /// `last_slice`); `None` where the index does not say.
     pub first_slice: Option<i64>,
     pub last_slice: Option<i64>,
 }
 
 impl SpanHolder {
-    /// `L6-0001 (slices 1-2)`, or the label alone when the run is unknown.
+    /// `L6-0001 (slices 1-2)`, or the label alone when the range is unknown.
     pub fn describe(&self) -> String {
         match (self.first_slice, self.last_slice) {
             (Some(first), Some(last)) => {

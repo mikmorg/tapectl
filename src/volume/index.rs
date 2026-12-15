@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 
 use crate::error::{Result, TapectlError};
-use crate::policy::coverage::{self, IndexRun, IndexThisTape, IndexVersionRow};
+use crate::policy::coverage::{self, IndexRange, IndexThisTape, IndexVersionRow};
 
 /// The tar member names, in the tenant and operator envelopes.
 pub const UNITS_MEMBER: &str = "index/units.tsv";
@@ -284,10 +284,11 @@ fn write_units_row<W: Write + ?Sized>(
     field(w, &r.unit)?;
     field(w, &r.unit_uuid)?;
     write!(w, "{}\t", r.version)?;
-    // The run of the slices this volume holds (§1.5): 1..=num_slices for a
-    // whole version, a range's own run (1.7.0, §5.3). A stage set with none
-    // recorded has no run and no size to state, and a run the catalog does
-    // not know is not stated either (an empty field is "not known").
+    // The range of the slices this volume holds (§1.5): 1..=num_slices for
+    // a whole version, a range's own slices (1.7.0, §5.3). A stage set with
+    // none recorded has no range and no size to state, and a range the
+    // catalog does not know is not stated either (an empty field is "not
+    // known").
     if r.num_slices > 0 {
         write!(w, "{}\t", r.num_slices)?;
         if r.first_slice > 0 && r.last_slice > 0 {
@@ -461,20 +462,20 @@ pub struct TenantIndexFiles {
     pub paths: PathBuf,
 }
 
-/// Generate the index for the write that carries `write_runs` (each stage set
-/// and the run of its slices this tape's plan holds, which this tape's rows
+/// Generate the index for the write that carries `write_ranges` (each stage
+/// set and the range of its slices this tape's plan holds, which this tape's rows
 /// state: §1.5, ADR-0012 item 126), handing each file to the writer `open`
-/// returns for it. Facts: [`coverage::index_versions_for_runs`]; per tenant,
+/// returns for it. Facts: [`coverage::index_versions_for_ranges`]; per tenant,
 /// the paths of the versions it lists. A tenant gets files only when this
 /// write carries one of its units, since only such a tenant has an envelope
 /// on this tape; the operator's `units.tsv` lists every tenant.
 pub fn generate(
     conn: &Connection,
     this: &IndexThisTape<'_>,
-    write_runs: &[IndexRun],
+    write_ranges: &[IndexRange],
     open: &mut dyn FnMut(Member) -> io::Result<Box<dyn Write>>,
 ) -> Result<Generated> {
-    let mut rows = coverage::index_versions_for_runs(conn, this, write_runs)?;
+    let mut rows = coverage::index_versions_for_ranges(conn, this, write_ranges)?;
     rows.sort_by(units_order);
 
     let mut generated = Generated::default();
@@ -542,7 +543,7 @@ pub fn generate(
     Ok(generated)
 }
 
-/// [`generate_files_for_runs`] for a write that carries each of
+/// [`generate_files_for_ranges`] for a write that carries each of
 /// `write_stage_sets` whole (this tape's rows say 1 to each set's number of
 /// slices): what `volume write` hands `build()` for a write with no range.
 pub fn generate_files(
@@ -551,15 +552,15 @@ pub fn generate_files(
     write_stage_sets: &[i64],
     dir: &Path,
 ) -> Result<IndexFiles> {
-    generate_files_for_runs(conn, this, &IndexRun::whole_sets(write_stage_sets), dir)
+    generate_files_for_ranges(conn, this, &IndexRange::whole_sets(write_stage_sets), dir)
 }
 
 /// [`generate`] into files under `dir` (created if absent): what `volume
 /// write` hands `build()`. `dir` belongs in the tapectl home's work dir.
-pub fn generate_files_for_runs(
+pub fn generate_files_for_ranges(
     conn: &Connection,
     this: &IndexThisTape<'_>,
-    write_runs: &[IndexRun],
+    write_ranges: &[IndexRange],
     dir: &Path,
 ) -> Result<IndexFiles> {
     std::fs::create_dir_all(dir)?;
@@ -567,7 +568,7 @@ pub fn generate_files_for_runs(
     // work directory it sits in already is.
     crate::config::secure_path(dir, 0o700);
     let mut paths: BTreeMap<Member, PathBuf> = BTreeMap::new();
-    let generated = generate(conn, this, write_runs, &mut |member| {
+    let generated = generate(conn, this, write_ranges, &mut |member| {
         let name = match member {
             Member::OperatorUnits => "operator_units.tsv".to_string(),
             Member::TenantUnits(id) => format!("tenant_{id}_units.tsv"),
@@ -604,7 +605,7 @@ pub fn generate_files_for_runs(
     })
 }
 
-/// [`measure_for_runs`] for a write that carries each of `write_stage_sets`
+/// [`measure_for_ranges`] for a write that carries each of `write_stage_sets`
 /// whole: `volume plan`'s estimate, which counts everything staged as one
 /// tape.
 pub fn measure(
@@ -612,18 +613,18 @@ pub fn measure(
     this: &IndexThisTape<'_>,
     write_stage_sets: &[i64],
 ) -> Result<Generated> {
-    measure_for_runs(conn, this, &IndexRun::whole_sets(write_stage_sets))
+    measure_for_ranges(conn, this, &IndexRange::whole_sets(write_stage_sets))
 }
 
-/// The size of the index [`generate`] would write for `write_runs`, by
+/// The size of the index [`generate`] would write for `write_ranges`, by
 /// running the real generator into a sink: nothing is written to disk, but
 /// every row is read (one pass over the listed versions' paths).
-pub fn measure_for_runs(
+pub fn measure_for_ranges(
     conn: &Connection,
     this: &IndexThisTape<'_>,
-    write_runs: &[IndexRun],
+    write_ranges: &[IndexRange],
 ) -> Result<Generated> {
-    generate(conn, this, write_runs, &mut |_| Ok(Box::new(io::sink())))
+    generate(conn, this, write_ranges, &mut |_| Ok(Box::new(io::sink())))
 }
 
 // ── reading ──
@@ -1590,10 +1591,10 @@ mod tests {
         c.write(p1, whole, "completed");
 
         let dir = tempfile::tempdir().unwrap();
-        let files = generate_files_for_runs(
+        let files = generate_files_for_ranges(
             &c.conn,
             &THIS,
-            &[IndexRun {
+            &[IndexRange {
                 stage_set_id: p1,
                 slices: Some((3, 5)),
             }],

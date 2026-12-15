@@ -5678,7 +5678,7 @@ fn plan_span_lines(span: &std::result::Result<write::PlanPreview, String>) -> Ve
         let (name, class, first, last) = plan_span_unit(preview, i);
         lines.push(format!(
             "  {name}: {class}, {}, {}",
-            write::slice_run(first, last),
+            write::slice_range(first, last),
             placed_words(preview.placement.placed[i])
         ));
     }

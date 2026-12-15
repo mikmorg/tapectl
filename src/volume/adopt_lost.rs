@@ -1864,14 +1864,14 @@ mod tests {
             let extras_dir = tempfile::tempdir().unwrap();
             let catalog_db = extras_dir.path().join("catalog.db");
             db::ontape_catalog::write(&w.src, &[unit.stage_set_id], &catalog_db).unwrap();
-            let run = crate::policy::coverage::IndexRun {
+            let run = crate::policy::coverage::IndexRange {
                 stage_set_id: unit.stage_set_id,
                 slices: Some((
                     unit.slices.first().unwrap().slice_number,
                     unit.slices.last().unwrap().slice_number,
                 )),
             };
-            let index = crate::volume::index::generate_files_for_runs(
+            let index = crate::volume::index::generate_files_for_ranges(
                 &w.src,
                 &crate::policy::coverage::IndexThisTape {
                     label,

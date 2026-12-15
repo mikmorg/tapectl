@@ -1628,7 +1628,7 @@ fn span_plan_notices(label: &str, plan: &SpanPlan, units: &[BuildUnit]) -> Vec<S
              (ADR-0012 item 289). The rest stays staged, and an ordinary `tapectl volume write` \
              onto another cartridge of the same generation continues it",
             cut.unit,
-            slice_run(cut.first, cut.last),
+            slice_range(cut.first, cut.last),
         ));
     }
     if let Some(waiting) = waiting_preview(label, &plan.deferred) {
@@ -1993,7 +1993,7 @@ fn continuation_generation_refusal(
                     this = named(generation),
                     unit = unit.unit_name,
                     version = unit.snapshot_version,
-                    run = slice_run(first.slice_number, last.slice_number),
+                    run = slice_range(first.slice_number, last.slice_number),
                     that = named(range_generation.as_deref()),
                 )));
             }
@@ -2013,7 +2013,7 @@ fn continuation_generation_refusal(
                 this = named(generation),
                 unit = unit.unit_name,
                 version = unit.snapshot_version,
-                run = slice_run(first.slice_number, last.slice_number),
+                run = slice_range(first.slice_number, last.slice_number),
                 that = named(range_generation.as_deref()),
             )));
         }
@@ -2109,9 +2109,9 @@ fn build_write_layout(
     // it like every other byte. This tape is described as File 0 will say it
     // (the binding that gives the catalog its serial runs after the build):
     // an operator-named cartridge's barcode is not a chip serial.
-    // #478 (ADR-0012 item 126): this tape's `units.tsv` rows say the run of
-    // each set its plan holds, a range's slices for a set that may span.
-    let index = crate::volume::index::generate_files_for_runs(
+    // #478 (ADR-0012 item 126): this tape's `units.tsv` rows say the range
+    // of each set its plan holds, a range's slices for a set that may span.
+    let index = crate::volume::index::generate_files_for_ranges(
         conn,
         &crate::policy::coverage::IndexThisTape {
             label,
@@ -2123,7 +2123,7 @@ fn build_write_layout(
             },
             generation: &media_type,
         },
-        &index_runs(&units),
+        &index_ranges(&units),
         &catalog_work.path().join("index"),
     )?;
     // Each staging's file table and id map (§1.6; ADR-0012 items 265, 276):
@@ -2233,8 +2233,8 @@ fn placement_is_the_plan(
     })
 }
 
-/// `slices 1-2`, or `slice 3` for a run of one: a range as a message names it.
-pub(crate) fn slice_run(first: i64, last: i64) -> String {
+/// `slices 1-2`, or `slice 3` for a range of one: a range as a message names it.
+pub(crate) fn slice_range(first: i64, last: i64) -> String {
     if first == last {
         format!("slice {first}")
     } else {
@@ -2242,19 +2242,19 @@ pub(crate) fn slice_run(first: i64, last: i64) -> String {
     }
 }
 
-/// The run of each unit's slices this tape's plan holds, as the index's
+/// The range of each unit's slices this tape's plan holds, as the index's
 /// `this-tape` rows state it (`volume-format-v3.md` §1.5; ADR-0012 item
-/// 126): the run [`BuildUnit::slices`] plans, by slice number; a unit built
+/// 126): the range [`BuildUnit::slices`] plans, by slice number; a unit built
 /// without its span (a test's) is its whole set.
-fn index_runs(units: &[BuildUnit]) -> Vec<coverage::IndexRun> {
+fn index_ranges(units: &[BuildUnit]) -> Vec<coverage::IndexRange> {
     units
         .iter()
         .map(|u| match (&u.span, u.slices.first(), u.slices.last()) {
-            (Some(_), Some(first), Some(last)) => coverage::IndexRun {
+            (Some(_), Some(first), Some(last)) => coverage::IndexRange {
                 stage_set_id: u.stage_set_id,
                 slices: Some((first.slice_number, last.slice_number)),
             },
-            _ => coverage::IndexRun::whole(u.stage_set_id),
+            _ => coverage::IndexRange::whole(u.stage_set_id),
         })
         .collect()
 }
@@ -5261,7 +5261,7 @@ fn full_seal_range_report(sealed: &session::SealedSession) -> Option<String> {
     let ranges: Vec<String> = sealed
         .range_units
         .iter()
-        .map(|r| format!("{} ({})", r.unit, slice_run(r.first_slice, r.last_slice)))
+        .map(|r| format!("{} ({})", r.unit, slice_range(r.first_slice, r.last_slice)))
         .collect();
     Some(format!(
         "volume \"{}\" sealed full and holds as a range: {}. A range is a run of a unit's slices, \
@@ -5276,7 +5276,7 @@ fn full_seal_range_report(sealed: &session::SealedSession) -> Option<String> {
 /// The `write_completed` event's `details` (#420, #478; `layout-session.md`
 /// "Confirm of a short ending"): [`session::SealedSession::write_completed_details`],
 /// which names the short ending and the units planned and not written, and
-/// the range units with their slice runs. `None` on a full seal with no range, whose
+/// the range units with their slices. `None` on a full seal with no range, whose
 /// event is what it was before 1.6.0. Shared with the adoption of a lost write
 /// (`adopt_lost::record_adoption`), which writes the same event.
 pub(crate) fn write_completed_details(sealed: &session::SealedSession) -> Option<String> {
@@ -5293,7 +5293,7 @@ pub struct RecordedEnding {
     /// `volumes.ended_after`: the short seal's K, `None` on a full seal.
     pub ended_after: Option<i64>,
     /// The units whose `writes` rows on the volume are `range`, in plan
-    /// order, with their runs ([`recorded_ranges`]).
+    /// order, with their slices ([`recorded_ranges`]).
     pub range_units: Vec<RecordedRange>,
     /// The staged units with no write on the volume ([`waiting_units`]): a
     /// span tape's deferred units, which wait for the next tape.
@@ -5425,7 +5425,7 @@ pub fn units_planned_onto(conn: &Connection, label: &str) -> Result<Vec<i64>> {
 }
 
 /// A unit a volume holds as a range (#478, `writes.status = 'range'`): the
-/// run of its stage set's slices `written` there, by slice number.
+/// first and last of its stage set's slices `written` there, by slice number.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RecordedRange {
     pub unit: String,
@@ -5435,18 +5435,18 @@ pub struct RecordedRange {
 }
 
 impl RecordedRange {
-    /// `"b" v1 (slices 1-2)`, or `(slice 3)` for a run of one.
+    /// `"b" v1 (slices 1-2)`, or `(slice 3)` for a range of one.
     pub fn describe(&self) -> String {
         format!(
             "\"{}\" v{} ({})",
             self.unit,
             self.version,
-            slice_run(self.first_slice, self.last_slice)
+            slice_range(self.first_slice, self.last_slice)
         )
     }
 }
 
-/// One volume of a whole copy held across tapes, with the run it holds.
+/// One volume of a whole copy held across tapes, with the range it holds.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CopyTape {
     pub label: String,
@@ -5456,7 +5456,7 @@ pub struct CopyTape {
 
 /// A whole copy of a spanning version held across tapes, which this volume's
 /// range completes (ADR-0012 item 134, "keep these together"): the tapes in
-/// slice order, each with its run. Together they are one copy, and its
+/// slice order, each with its range. Together they are one copy, and its
 /// restore needs every one of them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct KeepTogether {
@@ -5471,7 +5471,7 @@ impl KeepTogether {
         let tapes: Vec<String> = self
             .tapes
             .iter()
-            .map(|t| format!("{} ({})", t.label, slice_run(t.first_slice, t.last_slice)))
+            .map(|t| format!("{} ({})", t.label, slice_range(t.first_slice, t.last_slice)))
             .collect();
         let tapes = match tapes.split_last() {
             Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
@@ -5486,7 +5486,7 @@ impl KeepTogether {
 }
 
 /// The units the volume labelled `label` holds as a range, in plan order,
-/// each with the run of its slices `written` there.
+/// each with the first and last of its slices `written` there.
 pub fn recorded_ranges(conn: &Connection, label: &str) -> Result<Vec<RecordedRange>> {
     Ok(conn
         .prepare(
@@ -5517,8 +5517,8 @@ pub fn recorded_ranges(conn: &Connection, label: &str) -> Result<Vec<RecordedRan
 /// Every whole copy across tapes that a range on the volume labelled
 /// `label` makes up with ranges on other eligible volumes (ADR-0012 item
 /// 134): for each range of the volume, the chain of ranges of the same stage
-/// set whose runs follow one another, `first == previous last + 1`, from
-/// slice 1 to the set's last slice. A volume holds one unbroken run of a set
+/// set that follow one another, `first == previous last + 1`, from slice 1
+/// to the set's last slice. A volume holds one unbroken range of a set
 /// (item 122), and a span's owed run begins where the range before it ended,
 /// so the tapes of one copy chain exactly. Where two ranges could follow,
 /// the one written first is taken. Empty when no range of the volume
@@ -5545,7 +5545,7 @@ pub fn keep_together(conn: &Connection, label: &str) -> Result<Vec<KeepTogether>
     for (stage_set_id, unit, version, slices) in mine {
         // Every range of the set on an eligible volume, this one included
         // (sealed by the confirm that ran), in the order they were written.
-        let runs: Vec<CopyTape> = conn
+        let ranges: Vec<CopyTape> = conn
             .prepare(&format!(
                 "SELECT v.label, MIN(sl.slice_number), MAX(sl.slice_number)
                  FROM writes w
@@ -5565,13 +5565,13 @@ pub fn keep_together(conn: &Connection, label: &str) -> Result<Vec<KeepTogether>
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let Some(this) = runs.iter().find(|r| r.label == label) else {
+        let Some(this) = ranges.iter().find(|r| r.label == label) else {
             continue;
         };
         let mut chain = vec![this.clone()];
         while chain[0].first_slice > 1 {
             let want = chain[0].first_slice - 1;
-            match runs
+            match ranges
                 .iter()
                 .find(|r| r.last_slice == want && !chain.iter().any(|c| c.label == r.label))
             {
@@ -5581,7 +5581,7 @@ pub fn keep_together(conn: &Connection, label: &str) -> Result<Vec<KeepTogether>
         }
         while chain[chain.len() - 1].last_slice < slices {
             let want = chain[chain.len() - 1].last_slice + 1;
-            match runs
+            match ranges
                 .iter()
                 .find(|r| r.first_slice == want && !chain.iter().any(|c| c.label == r.label))
             {
@@ -30382,17 +30382,17 @@ mod tests {
                     let mut units = plan_units();
                     units[1].slices.remove(0);
                     assert_eq!(
-                        index_runs(&units),
+                        index_ranges(&units),
                         [
-                            coverage::IndexRun {
+                            coverage::IndexRange {
                                 stage_set_id: 1,
                                 slices: Some((1, 1)),
                             },
-                            coverage::IndexRun {
+                            coverage::IndexRange {
                                 stage_set_id: 1,
                                 slices: Some((2, 3)),
                             },
-                            coverage::IndexRun {
+                            coverage::IndexRange {
                                 stage_set_id: 1,
                                 slices: Some((1, 1)),
                             },
