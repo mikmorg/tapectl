@@ -1235,7 +1235,7 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
 
     fn read(&self, source: &str) -> Result<CompactReadReport> {
         use crate::tape::contact::Operation;
-        use crate::tape::contact_runner::{DriveOpen, ReadCheck};
+        use crate::tape::contact_runner::ReadCheck;
         // The same fact check every read path runs, before the store opens
         // (issue #166), and the contact `compact-read` makes — recorded as
         // this command's: `volume rewrite`.
@@ -1245,7 +1245,7 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
             Operation::VolumeRewrite,
             self.device,
         )?;
-        let mut drive = check.open(crate::cli::volume::DEFAULT_BLOCK_SIZE, DriveOpen::Untimed)?;
+        let mut drive = check.open(crate::cli::volume::DEFAULT_BLOCK_SIZE)?;
         let (store, site) = drive.parts();
         write::compact_read(self.conn, self.config, source, store, site)
     }

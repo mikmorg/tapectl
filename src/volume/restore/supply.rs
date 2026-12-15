@@ -118,9 +118,7 @@ use crate::progress;
 use crate::staging::pack::Algorithm;
 use crate::store::{Store, TapeStore};
 use crate::tape::contact::{self, ContactSite, Operation};
-use crate::tape::contact_runner::{
-    read_site, DriveOpen, Ending, Follow, OpenContact, ReadCheck, Timings,
-};
+use crate::tape::contact_runner::{read_site, Ending, Follow, OpenContact, ReadCheck, Timings};
 use crate::tape::mam::MamInfo;
 use crate::tape::mam_journal::MamReads;
 use crate::util::{HashingWriter, TruncatingWriter};
@@ -303,7 +301,7 @@ impl Bay for DeviceBay<'_> {
         // (issue #166, #297): refuse a medium this drive cannot read, then
         // learn the cartridge's serial.
         let check = ReadCheck::check(conn, config, self.operation, self.device)?;
-        let (store, observed) = check.open(self.block_size, DriveOpen::Timed)?.into_store();
+        let (store, observed) = check.open(self.block_size)?.into_store();
         self.store = Some(store);
         Ok(Arrival::read(check.into_reads(), observed))
     }
