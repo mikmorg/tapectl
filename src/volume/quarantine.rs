@@ -127,43 +127,6 @@ fn describe_medium_evidence(proof: &[&crate::store::Mismatch]) -> String {
     )
 }
 
-/// **ADR-0012, amendment of 2026-09-17 (issue #234): quarantine a volume a
-/// verify PROVED unreadable — and only then.**
-///
-/// The ADR names a failed verify twice as the escape from its own Tier-3
-/// refusal (`destructive::refuse_last_eligible_copy`, which takes no
-/// flag by construction), and from the rule that an operator's `status` is
-/// never overwritten by anything tapectl merely observes. No verify path
-/// wrote a status at all before issue #234, so the escape did not exist: an
-/// operator holding the only copy of a tape they had proved unreadable met
-/// a refusal that named no flag and had no command that changed anything.
-///
-/// The predicate is [`crate::store::Evidence::medium_evidence`], never
-/// "the verify failed": a dirty drive, a wrong block size, a transient SCSI
-/// error or a tape not loaded must leave the volume exactly as it was,
-/// because `quarantined` is precisely what makes a volume stop counting as
-/// a copy and a false one silently takes real coverage to zero.
-///
-/// **Never returns `Err` for the quarantine itself.** A propagated error
-/// from `volume_verify` means verify did not complete, which is not
-/// evidence about the medium; and `volume verify` reports failure through
-/// [`VerifyReport`](super::verify::VerifyReport), never through `Err` (the
-/// mhvtl corruption-parity test pins that). Only a database failure can error here.
-///
-/// **The column, since ADR-0012's later 2026-09-17 amendment ("the status
-/// column is the operator's; a medium's condition is its own fact", issue
-/// #242): `observed_condition`, never `status`.** Verifying a `retired`
-/// volume is a reasonable thing to do (before disposal, before trusting a
-/// warehouse deposit, or simply to learn whether a condemned tape is still
-/// readable), and under ADR-0011 `retired` means unfit-to-write, not
-/// unreadable — so a verify that overwrote it would destroy the operator's
-/// own fact for one tapectl merely observed. The `UPDATE` is unconditional
-/// on the volume's current CONDITION (matching `session.rs`'s three
-/// quarantine writers, which target the same column for the same reason),
-/// but `status` itself is never touched here. The condition it replaced is
-/// recorded in the `events` row and returned, so nothing is lost: the
-/// catalog carries "the operator tried to read this and it failed", which
-/// is the fact the amendment says must exist.
 /// What a clean full verify did to `volumes.observed_condition`
 /// (ADR-0012's 2026-09-18 amendment, issue #268).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,6 +210,43 @@ pub(crate) fn clear_condition_on_clean_full_verify(
     Ok(Some(ConditionCleared { previous_condition }))
 }
 
+/// **ADR-0012, amendment of 2026-09-17 (issue #234): quarantine a volume a
+/// verify PROVED unreadable — and only then.**
+///
+/// The ADR names a failed verify twice as the escape from its own Tier-3
+/// refusal (`destructive::refuse_last_eligible_copy`, which takes no
+/// flag by construction), and from the rule that an operator's `status` is
+/// never overwritten by anything tapectl merely observes. No verify path
+/// wrote a status at all before issue #234, so the escape did not exist: an
+/// operator holding the only copy of a tape they had proved unreadable met
+/// a refusal that named no flag and had no command that changed anything.
+///
+/// The predicate is [`crate::store::Evidence::medium_evidence`], never
+/// "the verify failed": a dirty drive, a wrong block size, a transient SCSI
+/// error or a tape not loaded must leave the volume exactly as it was,
+/// because `quarantined` is precisely what makes a volume stop counting as
+/// a copy and a false one silently takes real coverage to zero.
+///
+/// **Never returns `Err` for the quarantine itself.** A propagated error
+/// from `volume_verify` means verify did not complete, which is not
+/// evidence about the medium; and `volume verify` reports failure through
+/// [`VerifyReport`](super::verify::VerifyReport), never through `Err` (the
+/// mhvtl corruption-parity test pins that). Only a database failure can error here.
+///
+/// **The column, since ADR-0012's later 2026-09-17 amendment ("the status
+/// column is the operator's; a medium's condition is its own fact", issue
+/// #242): `observed_condition`, never `status`.** Verifying a `retired`
+/// volume is a reasonable thing to do (before disposal, before trusting a
+/// warehouse deposit, or simply to learn whether a condemned tape is still
+/// readable), and under ADR-0011 `retired` means unfit-to-write, not
+/// unreadable — so a verify that overwrote it would destroy the operator's
+/// own fact for one tapectl merely observed. The `UPDATE` is unconditional
+/// on the volume's current CONDITION (matching `session.rs`'s three
+/// quarantine writers, which target the same column for the same reason),
+/// but `status` itself is never touched here. The condition it replaced is
+/// recorded in the `events` row and returned, so nothing is lost: the
+/// catalog carries "the operator tried to read this and it failed", which
+/// is the fact the amendment says must exist.
 pub(crate) fn quarantine_on_medium_evidence(
     conn: &Connection,
     volume_id: i64,
