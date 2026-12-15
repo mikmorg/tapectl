@@ -1175,13 +1175,14 @@ fn remedy_in_open_sessions(
         );
         return Ok(chain(parts));
     }
-    let remedy = crate::staging::incomplete_set_remedy(
+    let remedy = crate::staging::incomplete_set_remedy_knowing(
         conn,
         unit_id,
         unit_name,
         version,
         unit_status,
         None,
+        bad,
     )?;
     if sessions.is_empty() {
         return Ok(remedy);

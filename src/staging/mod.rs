@@ -582,6 +582,34 @@ pub(crate) fn incomplete_set_remedy(
     unit_status: &str,
     failed_volume_id: Option<i64>,
 ) -> Result<String> {
+    incomplete_set_remedy_knowing(
+        conn,
+        unit_id,
+        unit_name,
+        version,
+        unit_status,
+        failed_volume_id,
+        &[],
+    )
+}
+
+/// [`incomplete_set_remedy`] from a caller that has just judged some slices
+/// itself (ADR-0012 item 350, Q14's nits): `known_bad` are `stage_slices`
+/// ids the caller found missing, the wrong size or marked and still not
+/// matching ([`SliceProblems::bad`], or the slice a send just failed to
+/// hash). [`span_slice_sources`] counts them missing without reading them
+/// again: a marked slice is not hashed a second time, and a mark a send
+/// just made is not removed under the text that names it when the file
+/// happens to hash right again.
+pub(crate) fn incomplete_set_remedy_knowing(
+    conn: &Connection,
+    unit_id: i64,
+    unit_name: &str,
+    version: i64,
+    unit_status: &str,
+    failed_volume_id: Option<i64>,
+    known_bad: &[i64],
+) -> Result<String> {
     let whole = crate::policy::coverage::in_service_copy_of_version_excluding(
         conn,
         unit_id,
@@ -590,7 +618,7 @@ pub(crate) fn incomplete_set_remedy(
     )?;
     let from = match whole {
         Some(from) => vec![from],
-        None => span_slice_sources(conn, unit_id, version, failed_volume_id)?,
+        None => span_slice_sources(conn, unit_id, version, failed_volume_id, known_bad)?,
     };
     Ok(match from.as_slice() {
         [_, ..] => read_back_commands(unit_name, version, &from),
@@ -619,18 +647,21 @@ pub(crate) fn incomplete_set_remedy(
 /// [`crate::volume::slice_holders::holders_of`]'s in-service holders, a
 /// range holder included, never `failed_volume_id`. In slice order, each
 /// slice not yet covered takes the source that holds the most of the slices
-/// still uncovered, the first such in `holders_of`'s order.
+/// still uncovered, the first such in `holders_of`'s order. A slice in
+/// `known_bad` is missing without a look at its file
+/// ([`incomplete_set_remedy_knowing`]).
 fn span_slice_sources(
     conn: &Connection,
     unit_id: i64,
     version: i64,
     failed_volume_id: Option<i64>,
+    known_bad: &[i64],
 ) -> Result<Vec<String>> {
     use crate::volume::slice_holders::{self, Standing};
 
-    let slices: Vec<(i64, Option<String>, String)> = conn
+    let slices: Vec<(i64, i64, Option<String>, String)> = conn
         .prepare(
-            "SELECT sl.encrypted_bytes, sl.staging_path, sl.sha256_encrypted
+            "SELECT sl.id, sl.encrypted_bytes, sl.staging_path, sl.sha256_encrypted
              FROM stage_slices sl
              JOIN stage_sets ss ON ss.id = sl.stage_set_id
              JOIN snapshots s ON s.id = ss.snapshot_id
@@ -640,11 +671,12 @@ fn span_slice_sources(
              ORDER BY ss.id, sl.slice_number",
         )?
         .query_map(params![unit_id, version], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
         .collect::<std::result::Result<_, _>>()?;
     // Whole by size, and not marked by a write's hash mismatch that still
-    // stands ([`marked_mismatch`] hashes only a marked slice).
+    // stands ([`marked_mismatch`] hashes only a marked slice); a slice the
+    // caller judged bad is not looked at again.
     let staged_whole = |path: &Option<String>, expected: i64, sha256: &str| {
         path.as_deref().is_some_and(|p| {
             fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() as i64 == expected)
@@ -654,8 +686,8 @@ fn span_slice_sources(
 
     // Each missing slice and the labels of the volumes that may source it.
     let mut missing: Vec<Vec<String>> = Vec::new();
-    for (expected, path, sha256) in &slices {
-        if staged_whole(path, *expected, sha256) {
+    for (id, expected, path, sha256) in &slices {
+        if !known_bad.contains(id) && staged_whole(path, *expected, sha256) {
             continue;
         }
         let sources: Vec<String> = slice_holders::holders_of(conn, sha256)?

@@ -9759,8 +9759,15 @@ fn check_staged_slices(conn: &Connection, only: Option<&[i64]>) -> Result<()> {
         if problems.on_disk.is_empty() && problems.mismatched.is_empty() {
             continue;
         }
-        let remedy =
-            staging::incomplete_set_remedy(conn, unit_id, &name, version, &unit_status, None)?;
+        let remedy = staging::incomplete_set_remedy_knowing(
+            conn,
+            unit_id,
+            &name,
+            version,
+            &unit_status,
+            None,
+            &problems.bad,
+        )?;
         for (found, out) in [
             (&problems.on_disk, &mut report),
             (&problems.mismatched, &mut mismatched),

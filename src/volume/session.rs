@@ -2214,14 +2214,15 @@ impl InterruptedSession {
             ))));
         }
         let mut remedies = Vec::new();
-        for (owner, _, _) in &found {
-            remedies.push(staging::incomplete_set_remedy(
+        for (owner, _, ids) in &found {
+            remedies.push(staging::incomplete_set_remedy_knowing(
                 conn,
                 owner.unit_id,
                 &owner.unit_name,
                 owner.version,
                 &owner.unit_status,
                 None,
+                ids,
             )?);
         }
         let write = crate::error::write_again_command(conn, label);
@@ -5280,13 +5281,17 @@ fn mismatch_head(
             }),
         );
     };
-    let remedy = staging::incomplete_set_remedy(
+    // The verdict this send holds (the slice did not hash): the remedy does
+    // not hash it again, nor remove the mark just made should the file hash
+    // right now (ADR-0012 item 350, Q14's nits).
+    let remedy = staging::incomplete_set_remedy_knowing(
         conn,
         owner.unit_id,
         &owner.unit_name,
         owner.version,
         &owner.unit_status,
         None,
+        &[stage_slice_id],
     )
     .unwrap_or_else(|e| format!("(the remedy could not be worked out: {e})"));
     let read_back = staging::read_back_sources(conn, &[stage_slice_id])
@@ -14839,6 +14844,72 @@ mod tests {
                     .any(|(p, st)| *p == e && st == "pending"),
                 "the mismatched file stays owed: {:?}",
                 position_statuses(&s)
+            );
+        }
+
+        /// Item 350 (Q14 under Q44, the nits on `mismatch_head`): the
+        /// remedy a mismatch gives is worked out from the verdict the send
+        /// already holds, so it does not hash the slice again. The case
+        /// that showed it: a slice whose stream did not match although the
+        /// file hashes right now (a fault on the way), of a set a range
+        /// holds. Before, the remedy's own check of the mark hashed the file,
+        /// found it whole, removed the mark and counted the slice as not
+        /// missing: the text said "It is marked (…)" of a mark that was gone,
+        /// and named re-staging, not the range holder. Now the mark stays,
+        /// as the text says, and the remedy reads it back from the holder.
+        #[test]
+        fn a_mismatch_text_names_a_mark_that_is_there_and_the_range_holder() {
+            let s = short_fixture(&[("a", &[SLICE])]);
+            let (unit, slice) = (&s.units[0], &s.units[0].slices[0]);
+            s.conn
+                .execute(
+                    "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                          capacity_bytes, status, sealed_at)
+                     VALUES ('RANGE-1', 'lto', 'lto8', 'LTO-6', 2500000000000, 'sealed',
+                             datetime('now'))",
+                    [],
+                )
+                .unwrap();
+            let volume_id = s.conn.last_insert_rowid();
+            s.conn
+                .execute(
+                    "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                     VALUES (?1, ?2, ?3, 'range')",
+                    params![unit.stage_set_id, unit.snapshot_id, volume_id],
+                )
+                .unwrap();
+            let write_id = s.conn.last_insert_rowid();
+            s.conn
+                .execute(
+                    "INSERT INTO write_positions (write_id, stage_slice_id, position, status)
+                     VALUES (?1, ?2, '8', 'written')",
+                    params![write_id, slice.slice_id],
+                )
+                .unwrap();
+            let entry = s
+                .built
+                .layout
+                .entries
+                .iter()
+                .find(|e| e.kind == ZoneKind::Slice { stage_slice_id: slice.slice_id })
+                .unwrap();
+            let text = hash_mismatch_reason(
+                &s.conn,
+                "SHORT01",
+                entry,
+                &slice.staging_path,
+                Some(&slice.sha256_encrypted),
+                "0000",
+            );
+            let marker = crate::staging::hash_mismatch_marker(&slice.staging_path);
+            assert!(
+                text.contains(&format!("It is marked ({})", marker.display())),
+                "{text}"
+            );
+            assert!(marker.exists(), "the mark the text names is there: {text}");
+            assert!(
+                text.contains("tapectl volume read-slices a --from RANGE-1 --version 1"),
+                "{text}"
             );
         }
 
