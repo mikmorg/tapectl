@@ -51,13 +51,16 @@
 //! some live volume they reach, so it is raised exactly where the volumes'
 //! findings were before, and a passed full verify still answers it.
 //!
-//! **A recorded cleaning answers a cleaning flag** (Q36, ADR-0012 item 349).
-//! A `drive cleaned` event ([`cleaning`]) on the sighting's drive, at or
-//! after the sighting, answers that sighting's cleaning-class flags: they
-//! drop out of the drive's finding, and a drive finding left with no flag
-//! is not raised. A drive-failure flag keeps the verify rule, and a
-//! cleaning answers nothing on another drive, nor a sighting whose contact
-//! named no drive.
+//! **A recorded cleaning answers a request to clean** (Q36, ADR-0012 item
+//! 349, narrowed by item 350 Q45). A `drive cleaned` event ([`cleaning`]) on
+//! the sighting's drive, at or after the sighting, answers that sighting's
+//! flags 20 (cleaning required) and 21 (cleaning requested): they drop out
+//! of the drive's finding, and a drive finding left with no flag is not
+//! raised. Flags 22 (expired cleaning media) and 23 (invalid cleaning tape)
+//! are raised when a cleaning did NOT happen, so a recorded cleaning does
+//! not answer them: they keep the verify rule, as a drive-failure flag
+//! does. A cleaning answers nothing on another drive, nor a sighting whose
+//! contact named no drive.
 
 use std::collections::BTreeMap;
 
@@ -216,16 +219,19 @@ fn about_the_drive(code: u8) -> bool {
 }
 
 /// Whether flag `code` asks for a cleaning, which a recorded cleaning of the
-/// drive answers (Q36).
+/// drive answers (Q36): 20 (cleaning required) and 21 (cleaning requested)
+/// only. 22 (expired cleaning media) and 23 (invalid cleaning tape) say a
+/// cleaning did not happen, and a recorded one does not answer them (Q45,
+/// ADR-0012 item 350).
 fn asks_for_cleaning(code: u8) -> bool {
-    alert_flags::class_of(u16::from(code)) == alert_flags::AlertClass::Cleaning
+    matches!(code, 0x14 | 0x15)
 }
 
 /// Every raised TapeAlert not logged before the last passed full verify of
 /// a live volume it reaches started: its medium and unclassed flags as each
 /// such volume's finding, its cleaning and drive flags as its drive's, less
-/// the cleaning flags a recorded cleaning of that drive at or after the
-/// sighting answers (Q36).
+/// the flags 20 and 21 a recorded cleaning of that drive at or after the
+/// sighting answers (Q36, Q45).
 pub(crate) fn raised(conn: &Connection) -> Result<Raised> {
     let mut by_volume: BTreeMap<String, Vec<TapeAlertSighting>> = BTreeMap::new();
     let mut by_drive: BTreeMap<Option<String>, Vec<TapeAlertSighting>> = BTreeMap::new();
@@ -238,7 +244,8 @@ pub(crate) fn raised(conn: &Connection) -> Result<Raised> {
             .partition(|(n, _)| about_the_drive(*n));
         let reach = live_volumes_of(conn, &sighting)?;
         // At or after: a cleaning recorded in the sighting's own second
-        // answers it (Q36). A drive flag keeps the verify rule.
+        // answers it (Q36). Only flags 20 and 21 (Q45): 22, 23 and a drive
+        // flag keep the verify rule.
         if reach
             .last_cleaned
             .as_deref()
@@ -295,7 +302,7 @@ struct Reach {
     /// full verify.
     volumes: Vec<(String, Option<String>)>,
     /// The newest `drive cleaned` event on the sighting's contact's drive
-    /// (Q36); `None` with no such event, no drive named, or no live volume
+    /// (Q36), which answers its flags 20 and 21 (Q45); `None` with no such event, no drive named, or no live volume
     /// reached (where the drive's flags are not news anyway).
     last_cleaned: Option<String>,
 }
@@ -549,5 +556,22 @@ mod tests {
              poll\" with cartridge CART08L6 loaded (1 earlier contact(s) raised such alerts \
              too)"
         );
+    }
+
+    /// Q45 (ADR-0012 item 350): of every flag, a recorded cleaning answers
+    /// exactly 20 and 21, the two that ask the drive to be cleaned (the ones
+    /// whose action is to clean the drive); 22 and 23, the cleaning
+    /// cartridge's, and every other class are not answered by it.
+    #[test]
+    fn q45_a_cleaning_answers_flags_20_and_21_only() {
+        let answered: Vec<u8> = (1u8..=64).filter(|n| asks_for_cleaning(*n)).collect();
+        assert_eq!(answered, [20, 21]);
+        for n in 1u8..=64 {
+            assert_eq!(
+                asks_for_cleaning(n),
+                alert_flags::cleaning_action(u16::from(n)) == Some(CLEAN_THE_DRIVE),
+                "flag {n}"
+            );
+        }
     }
 }

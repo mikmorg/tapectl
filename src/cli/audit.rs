@@ -2308,8 +2308,9 @@ fn volume_verify_age_findings(
 // TAPE ALERT (#308). One warning per live volume whose cartridge raised a
 // medium or unclassed TapeAlert no passed full verify STARTED after, and one
 // per drive for its cleaning and drive flags (T5, ADR-0012 item 347 Q23),
-// whose fix is the class's verdict, less the cleaning flags a `drive cleaned`
-// at or after them answers (Q36, item 349); the rules are in
+// whose fix is the class's verdict, less the flags 20 and 21 a `drive
+// cleaned` at or after them answers (Q36, item 349; Q45, item 350: not 22 or
+// 23, raised when a cleaning did not happen); the rules are in
 // `policy::tape_alerts`.
 // A warning, never a violation (ADR-0004): the copy still counts.
 fn check_tape_alert(ctx: &Ctx<'_>) -> Result<Findings> {
@@ -7073,7 +7074,7 @@ mod tests {
     }
 
     /// Q36 (ADR-0012 item 349): a `drive cleaned` event for the drive, at
-    /// or after the sighting, answers that drive's cleaning-class flags, so
+    /// or after the sighting, answers that drive's flags 20 and 21 (Q45), so
     /// the drive finding no longer reports them, and audit, with nothing
     /// else to say, exits 0. Positive control: the same catalog before the
     /// cleaning is recorded warns (exit 1). A cleaning in the sighting's own
@@ -7152,6 +7153,61 @@ mod tests {
             .unwrap();
         assert!(
             drive.message.contains("36 Drive temperature") && !drive.message.contains("Cleaning"),
+            "{}",
+            drive.message
+        );
+    }
+
+    /// Q45 (ADR-0012 item 350, narrowing Q36): flags 22 (expired cleaning
+    /// media) and 23 (invalid cleaning tape) are raised when a cleaning did
+    /// NOT happen, so a later recorded cleaning of the same drive does not
+    /// answer them: each keeps its drive finding, with its own action.
+    /// Positive control: before the cleaning, the same finding is there.
+    #[test]
+    fn q45_a_cleaning_does_not_answer_expired_or_invalid_cleaning_media() {
+        for code in [22u8, 23] {
+            let want = [(
+                "drive:HUJ808A5L4".to_string(),
+                crate::tape::alert_flags::cleaning_action(u16::from(code))
+                    .unwrap()
+                    .to_string(),
+            )];
+            let (conn, a, _) = q36_catalog(&[code]);
+            assert_eq!(q36_found(&conn), want, "positive control: flag {code}");
+            q36_cleaned(&conn, a, "HUJ808A5L4", "2026-10-06 09:00:00");
+            assert_eq!(q36_found(&conn), want, "flag {code} after a cleaning");
+            assert_eq!(
+                run(&conn, &Config::default(), None, false, true).unwrap(),
+                1,
+                "flag {code}: audit still warns"
+            );
+        }
+    }
+
+    /// Q45: a sighting of 20 and 22 followed by a cleaning keeps 22 only:
+    /// the cleaning answers the request to clean, never the spent cleaning
+    /// cartridge beside it.
+    #[test]
+    fn q45_a_cleaning_answers_20_and_keeps_22_beside_it() {
+        let (conn, a, _) = q36_catalog(&[20, 22]);
+        q36_cleaned(&conn, a, "HUJ808A5L4", "2026-10-06 09:00:00");
+        assert_eq!(
+            q36_found(&conn),
+            [(
+                "drive:HUJ808A5L4".to_string(),
+                crate::tape::alert_flags::cleaning_action(0x16)
+                    .unwrap()
+                    .to_string()
+            )]
+        );
+        let (_, warnings) = collect_findings(&conn, &Config::default(), None).unwrap();
+        let drive = warnings
+            .iter()
+            .find(|f| f.unit == "drive:HUJ808A5L4")
+            .unwrap();
+        assert!(
+            drive.message.contains("about itself — 22 ")
+                && !drive.message.contains("Cleaning required"),
             "{}",
             drive.message
         );

@@ -3041,8 +3041,10 @@ tapectl drive cleaned                         # the cartridge in the drive, if i
 ```
 
 Each cleaning is one `cleaned` event on the drive, naming the cartridge. It answers the
-cleaning TapeAlerts that drive raised at or before it, so `audit` stops warning of them; a
-drive-failure flag is not answered by a cleaning. Each cleaning
+TapeAlerts 20 (cleaning required) and 21 (cleaning requested) that drive raised at or before
+it, so `audit` stops warning of them. It does not answer 22 (expired cleaning media) or 23
+(invalid cleaning tape), raised when a cleaning did not happen, nor a drive-failure flag:
+those stay until the volumes' passed full verifies answer them. Each cleaning
 cartridge's uses and each drive's last cleaning are counted from those events, and
 `tapectl report health` shows them once a cleaning cartridge is registered or a cleaning
 recorded. A cartridge within 5 uses of its rating is flagged NEAR ITS RATED LIFE; at or past
@@ -3116,8 +3118,10 @@ passed full verify started, and names the flags; the remedy is `tapectl volume v
 not the volume: it is one warning about the drive (`drive:<serial>`), whose
 remedy is what the flag asks (clean the drive; replace the cleaning cartridge;
 stop writing on a failing drive). Recording the cleaning with `tapectl drive
-cleaned` clears the cleaning flags that drive raised up to then (ADR-0012 item
-349); a drive flag stays until the volumes' passed full verifies answer it.
+cleaned` clears the flags 20 and 21 that drive raised up to then (ADR-0012
+items 349 and 350); 22 and 23 (the cleaning cartridge's, raised when a cleaning
+did not happen) and a drive flag stay until the volumes' passed full verifies
+answer them.
 
 The timer runs daily at 06:30 (30 minutes' jitter, `Persistent=true`): a poll
 costs seconds and no tape motion, and a drive idle for months is the one whose
