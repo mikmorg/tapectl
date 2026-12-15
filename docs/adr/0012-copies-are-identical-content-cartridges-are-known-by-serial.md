@@ -5304,3 +5304,24 @@ The CTO answered all five as recommended (Q44 to Q48).
        `a_verify_of_a_damaged_file3_reads_file0_again_then_the_seal_is_pinned` loses one rewind
        and one File 0 read, in a commit of its own that gives this item as the reason. It is
        built in review round 2.
+
+## Amendment, 2026-12-15 (later): what wave 1's review left to rule
+
+Two more questions came out of review round 1's simplification wave. The CTO answered both as
+recommended (Q49, Q50).
+
+351. **The drive-open phase, and RECOVERY.md's word for a Range.** (2026-12-15.)
+     - **Every read path times its drive open (Q49).** Before this item, three of the ten read
+       paths recorded opening the drive as a `drive-open` phase: verify, verify-loaded and
+       restore's `DeviceBay::load`. Seven did not: identify, read-slices, compact-read, compact,
+       raw-volume, rewrite's read and catalog rebuild. Now all ten record it. `ReadCheck::open`
+       always times the open, and `DriveOpen::{Timed, Untimed}` is deleted. The change is
+       built after A5 (item 347): A5 moved verify, and verify is one of the paths this changes.
+       The phase is recorded in `phase_timings` and the session log, as the other phases are.
+       No tape motion, budget pin or command spelling changes.
+     - **RECOVERY.md keeps "one unbroken run of its slices" for now (Q50).** The operator texts
+       call a Range "an unbroken stretch" since item 350, so that it is not confused with a
+       Run (CONTEXT.md). RECOVERY.md is generated on-tape text, and `tests/on_tape_golden.rs`
+       pins it. Rewording it now would change the bytes written to tape, which under item 201
+       makes the release 2.5.0, and would need a CTO-ruled re-pin. So 2.4.1 leaves it as it is.
+       The next on-tape format change rewords it, in that change's own pin commit.
