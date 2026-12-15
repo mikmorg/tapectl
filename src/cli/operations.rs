@@ -793,13 +793,6 @@ pub(crate) mod tests {
         crate::db::files::fixture::insert(conn, snapshot_id, path, size, "regular", Some(sha256));
     }
 
-    pub(crate) fn unit_status(conn: &Connection) -> String {
-        conn.query_row("SELECT status FROM units WHERE name = 'unit1'", [], |r| {
-            r.get(0)
-        })
-        .unwrap()
-    }
-
     /// Issue #38/H12: `volume_retire`'s ADR-0008 Tier-2 consent gate.
     ///
     /// None of these tests call `volume_retire` with `assume_yes: false`

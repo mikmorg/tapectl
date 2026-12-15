@@ -2107,7 +2107,7 @@ pub(crate) mod command_tests {
     //! `fs::read` + `Sha256::digest` path it replaces (the same equivalence
     //! trap issue #84 hit), then exercise the function end-to-end.
     use super::*;
-    use crate::cli::operations::tests::{as_main_reports_it, insert_file, json_keys, unit_status};
+    use crate::cli::operations::tests::{as_main_reports_it, insert_file, json_keys};
     use crate::destructive::unit::thinnest_current_version;
     use crate::destructive::BEFORE_THE_COMMIT;
     use tempfile::TempDir;
@@ -2813,6 +2813,13 @@ pub(crate) mod command_tests {
         config.defaults.min_copies = 0;
         config.defaults.min_locations = 0;
         config
+    }
+
+    fn unit_status(conn: &Connection) -> String {
+        conn.query_row("SELECT status FROM units WHERE name = 'unit1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
     }
 
     /// The unit is written first (#606 C-1, the CTO's ruling of 2026-11-24:
