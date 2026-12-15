@@ -3523,10 +3523,11 @@ mod tests {
         // through the tape map, and unchanged by it: the tape's motions and
         // the questions asked of the store that move no tape, in order.
 
-        /// DI-5: File 3 reads and does not parse, so File 0 is read again for
-        /// the seal's plan, and the walk reads File 3 and the seal whole.
+        /// DI-5: File 3 reads and does not parse, so the seal is planned from
+        /// the contact's one File 0 read (ADR-0012 item 350, Q48: File 0 is not
+        /// read again), and the walk reads File 3 and the seal whole.
         #[test]
-        fn a_verify_of_a_damaged_file3_reads_file0_again_then_the_seal_is_pinned() {
+        fn a_verify_of_a_damaged_file3_reads_file0_once_then_the_seal_is_pinned() {
             use crate::store::journal::{Call, StoreJournal};
             let (conn, volume_id, fake) = fixture("RQ-PIN3", STATED);
             {
@@ -3554,7 +3555,6 @@ mod tests {
                 [
                     Call::ReadFileHead(0),
                     Call::ReadFileHead(3),
-                    Call::ReadFileHead(0),
                     Call::ReadFile(3),
                     Call::ReadFile(seal),
                 ]
@@ -3566,8 +3566,7 @@ mod tests {
                     Op::Space(2),
                     Op::ReadHead(3),
                     Op::Rewind,
-                    Op::ReadHead(0),
-                    Op::Space(2),
+                    Op::Space(3),
                     Op::Read(3),
                     Op::Space(1),
                     Op::Read(5),
