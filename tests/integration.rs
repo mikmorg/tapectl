@@ -3494,7 +3494,7 @@ fn volume_deposit_add_refuses_a_sealed_but_quarantined_volume() {
         },
     };
 
-    let err = tapectl::cli::volume::run(&conn, &paths, &config, &command, false, false, false)
+    let err = tapectl::cli::volume::run(&conn, &paths, &config, &command, Globals::default())
         .expect_err(
             "a verify-quarantined volume (status='sealed', observed_condition='quarantined') \
              must refuse a warehouse deposit",

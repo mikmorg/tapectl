@@ -649,8 +649,7 @@ fn run(
             // bad and quarantined, 3 = inconclusive); every other
             // subcommand returns EXIT_SUCCESS. Mirrors the Audit arm below.
             // A verify's ERRORS exit 3 too — see `cli::error_contract`.
-            let exit_code =
-                cli::volume::run(&conn, &paths, &cfg, command, cli.json, cli.yes, cli.dry_run)?;
+            let exit_code = cli::volume::run(&conn, &paths, &cfg, command, globals)?;
             exit_if_nonzero(exit_code);
         }
         Commands::Restore { ref command } => {

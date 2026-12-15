@@ -308,9 +308,10 @@ fn volume_move_is_refused_while_a_session_holds_the_volume() {
         &paths,
         &Config::default(),
         &command,
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .expect_err("moving a volume under a live session must be refused");
     assert_busy(err, "move volume");
@@ -323,9 +324,11 @@ fn volume_move_is_refused_while_a_session_holds_the_volume() {
         &paths,
         &Config::default(),
         &command,
-        false,
-        true,
-        true,
+        Globals {
+            dry_run: true,
+            yes: true,
+            ..Globals::default()
+        },
     )
     .expect("a dry run takes no lock");
     assert_eq!(f.location(), None);
@@ -336,9 +339,10 @@ fn volume_move_is_refused_while_a_session_holds_the_volume() {
         &paths,
         &Config::default(),
         &command,
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .expect("a free lock does not refuse");
     assert!(f.location().is_some(), "now it moved");
