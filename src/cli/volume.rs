@@ -12,6 +12,11 @@ use crate::tape::contact::Operation;
 use crate::tape::contact_runner::{DriveOpen, ReadCheck};
 use crate::volume::write::{self, Initialized};
 
+pub(crate) mod import;
+pub(crate) mod retire;
+pub use import::volume_import;
+pub use retire::{volume_retire, volume_unretire};
+
 pub(crate) const DEFAULT_BLOCK_SIZE: usize = 512 * 1024; // 512 KB
 
 /// `volume write --help`'s examples (ADR-0012 items 211 and 218): the one
@@ -3118,11 +3123,11 @@ pub fn run(
         }
 
         VolumeCommands::Retire { label } => {
-            crate::cli::operations::volume_retire(conn, config, label, globals)?;
+            volume_retire(conn, config, label, globals)?;
         }
 
         VolumeCommands::Unretire { label } => {
-            crate::cli::operations::volume_unretire(conn, label, globals)?;
+            volume_unretire(conn, label, globals)?;
         }
 
         VolumeCommands::ReadSlices {
@@ -3732,7 +3737,7 @@ pub fn run(
             device,
             notes,
         } => {
-            crate::cli::operations::volume_import(
+            volume_import(
                 conn,
                 config,
                 label,
@@ -4174,7 +4179,7 @@ fn swap_to_destination_with(
 
 /// ADR-0004 Tier 1: print the remaining-coverage evidence for every unit
 /// `compact_finish` retired coverage for. Display-only, matching
-/// `cli::operations::print_retire_impact`'s evidence lines -- compaction
+/// `cli::volume::retire::print_retire_impact`'s evidence lines -- compaction
 /// retires the source volume exactly like `volume retire` does.
 fn print_compact_finish_evidence(report: &[write::CompactFinishReport]) {
     let now = chrono::Utc::now().naive_utc();

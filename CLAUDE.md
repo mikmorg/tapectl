@@ -218,8 +218,8 @@ said `ok`, and a gate run turns an on-media skip into a failure (#471).
 **Three-phase pipeline:** `snapshot create` (fast metadata) → `stage create` (tar + sha256 + compress + encrypt) → `volume write` (tape I/O)
 
 **Key subsystems:**
-- **CLI layer** (`src/cli/`): clap derive-based subcommands (tenant, unit, snapshot, stage, volume, catalog, restore, audit, etc.)
-- **Database** (`src/db/`): SQLite with WAL mode, forward-only numbered migrations, full audit trail; `ontape_catalog.rs` is the operator envelope's `catalog.db` — schema, generation probe, read and write in one place
+- **CLI layer** (`src/cli/`): clap derive-based subcommands (tenant, unit, snapshot, stage, volume, catalog, restore, audit, etc.); each command lives with its noun (item 347 A6 emptied `operations.rs` of production code: what is left there are re-exports of the old paths and cross-command tests)
+- **Database** (`src/db/`): SQLite with WAL mode, forward-only numbered migrations, full audit trail; `ontape_catalog.rs` is the operator envelope's `catalog.db` — schema, generation probe, read and write in one place; `maintenance.rs` is `db backup`, `db import` and `db fsck` (item 347 A6)
 - **Unit management** (`src/unit/`): archival entities tracked via `.tapectl-unit.toml` dotfiles in each directory
 - **tar** (`src/tar/`): the GNU tar writer (`writer.rs`), the pax stream reader and its checks (`pax.rs`, `stream.rs`), the version probe (`probe.rs`)
 - **Staging** (`src/staging/`): sha256 beside tar's single read of the source; the stream cut at member starts into slices (`cut.rs`), each compressed alone (`pack.rs`) and age-encrypted in memory (no plaintext on the staging device, #370); the file table and id map (`files.rs`); `release.rs` is the policy gate in front of `clean_staging`, shared by `collection run`, `volume write` and `volume resume` (#440); `post_seal.rs` is the follow-through after a seal, the move then the release, written once and called by `volume write`, `volume resume`, `volume rewrite` and `collection run` (item 343; the CLI only prints what it did)

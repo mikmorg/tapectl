@@ -52,7 +52,7 @@ pub fn run(
             // ADR-0012 item 210 (OQ20): PATH may be a directory, where the
             // backup gets a dated name, so every line names the file the
             // report says was written, never the argument.
-            let report = crate::cli::operations::db_backup(paths, to, *include_keys, globals)?;
+            let report = crate::db::maintenance::db_backup(paths, to, *include_keys, globals)?;
             if let Some(report) = report {
                 // ADR-0012 item 250: one event per real backup, so `status`
                 // can tell a reporting tool the newest backup's age and check.
@@ -126,7 +126,7 @@ pub fn run(
             // job is just to word "would repair" instead of "repaired" via
             // `report.dry_run`. A plain `fsck` (no `--repair`) already never
             // mutates, matching every other `Verdict::ReadOnly` leaf.
-            let report = crate::cli::operations::db_fsck(conn, *repair, dry_run)?;
+            let report = crate::db::maintenance::db_fsck(conn, *repair, dry_run)?;
             // Issue #233: `conn` here may be `db::open_for_repair`'s
             // connection — opened deliberately WITHOUT running `migrate()`,
             // so a repair against it leaves the schema exactly where it
@@ -306,7 +306,7 @@ pub fn run(
 /// when the live catalog is missing or will not open, the two states a
 /// catalog is put back in.
 pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Result<()> {
-    crate::cli::operations::db_import(paths, import_path, globals)
+    crate::db::maintenance::db_import(paths, import_path, globals)
 }
 
 /// Decide the process exit code for `db fsck` from its report (issue
@@ -322,7 +322,7 @@ pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Resu
 ///   this ticket exists to kill. It just isn't tape/DB corruption, so it's
 ///   1, not 2.
 /// - No issues at all is genuinely clean.
-pub fn fsck_exit_code(report: &crate::cli::operations::FsckReport) -> i32 {
+pub fn fsck_exit_code(report: &crate::db::maintenance::FsckReport) -> i32 {
     if !report.integrity_ok {
         crate::error::EXIT_ERROR
     } else if !report.issues.is_empty() {
@@ -335,7 +335,7 @@ pub fn fsck_exit_code(report: &crate::cli::operations::FsckReport) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::operations::FsckReport;
+    use crate::db::maintenance::FsckReport;
 
     #[test]
     fn fsck_exit_code_clean_is_success() {

@@ -2472,7 +2472,7 @@ thread_local! {
 
 /// Test-only: pretend the staging filesystem has `bytes` free, on this
 /// test's thread, until dropped. Crate-visible so that a caller's own tests
-/// (`cli::stage`, `collection::batch`, `cli::operations`'s quick-archive)
+/// (`cli::stage`, `collection::batch`, `cli::quick_archive`)
 /// can drive the staging-space consent gate through that caller, proving the
 /// global `--yes` reaches it (issue #354) — `stage_create` runs on the
 /// calling thread, so the override is seen.

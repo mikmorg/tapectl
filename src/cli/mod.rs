@@ -9,10 +9,17 @@ pub mod consent;
 pub mod db;
 pub mod drill;
 pub mod drive;
+pub mod export;
 pub mod host;
 pub mod key;
 pub mod location;
 pub mod operations;
+pub mod quick_archive;
+/// Test support for remedy strings (#468): a message that tells the operator
+/// to run a command is only right if the CLI's own definition accepts that
+/// command line, and a substring pin cannot say so.
+#[cfg(test)]
+pub(crate) mod remedy_commands;
 pub mod report;
 pub mod restore;
 pub mod setup;

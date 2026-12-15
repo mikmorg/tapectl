@@ -1,7 +1,7 @@
 //! `unit mark-tape-only` (R3, #618; ADR-0012 items 329 and 331): a `plan`
 //! that reads every fact the command decides on, its Tier-3 refusals
 //! returned where they are read, and an `apply` that commits the status
-//! with its audit row. The CLI (`cli::operations`) builds the Tier-2 facts
+//! with its audit row. The CLI (`cli::unit`) builds the Tier-2 facts
 //! from the plan, asks, and keeps the prints and the `--json`.
 //!
 //! No lock. The Tier-3 check is read before the prompt and again inside

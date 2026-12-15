@@ -226,7 +226,7 @@ impl fmt::Display for Generation {
 /// before deciding how to report it); this wraps it for the two CLI call
 /// sites that need a `Result` and must not let their wording drift apart —
 /// `cartridge register --generation` ([`crate::cli::cartridge`]) and `import
-/// --generation` ([`crate::cli::operations::volume_import`]), per ADR-0012's
+/// --generation` ([`crate::cli::volume::volume_import`]), per ADR-0012's
 /// "`import` requires `--generation`" ruling (issue #169).
 pub fn parse_generation_or_error(s: &str) -> Result<Generation> {
     Generation::parse(s).ok_or_else(|| {
@@ -340,7 +340,7 @@ pub fn resolve_capacity(
 ///
 /// The three callers that resolve a CARTRIDGE's capacity use this parser:
 /// `cartridge register --capacity` ([`crate::cli::cartridge`]), `import
-/// --capacity` ([`crate::cli::operations::volume_import`]), and a drive's
+/// --capacity` ([`crate::cli::volume::volume_import`]), and a drive's
 /// `capacity_override` ([`crate::config::LtoBackendConfig::planning_capacity_bytes`]).
 /// Everything else that parses an operator size string stays on the binary
 /// parser.

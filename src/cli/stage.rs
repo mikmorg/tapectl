@@ -1676,7 +1676,7 @@ mod tests {
     /// refusal names the command for ITS state, and the CLI accepts it.
     #[test]
     fn a_live_write_refusal_names_the_command_for_its_state() {
-        use crate::cli::operations::remedy_commands::assert_names_parsing_commands;
+        use crate::cli::remedy_commands::assert_names_parsing_commands;
         let planned = refusal_with_write_status("planned");
         assert!(!planned.contains("db fsck"), "{planned}");
         assert_names_parsing_commands(&planned, &[], &["tapectl volume abort L6-0007"]);

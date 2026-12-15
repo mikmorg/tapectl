@@ -9569,7 +9569,7 @@ mod tests {
             "the #360 refusal names the rebuild, then the verify: {msg}"
         );
         // #468: `catalog rebuild` refuses to parse without `--key`.
-        crate::cli::operations::remedy_commands::assert_names_parsing_commands(
+        crate::cli::remedy_commands::assert_names_parsing_commands(
             &msg,
             &[("<operator or escrow secret key file>", "op.key")],
             &[
@@ -9707,7 +9707,7 @@ mod tests {
             "{msg}"
         );
         // #468: `catalog rebuild` refuses to parse without `--key`.
-        crate::cli::operations::remedy_commands::assert_names_parsing_commands(
+        crate::cli::remedy_commands::assert_names_parsing_commands(
             &msg,
             &[("<operator or escrow secret key file>", "op.key")],
             &[
@@ -15917,21 +15917,69 @@ mod tests {
         }
 
         /// `quick-archive` is the third inheritor the `Operation::VolumeWrite`
-        /// doc names, and it reaches `volume_write` from `cli::operations`.
-        /// Same claim, same proof.
+        /// doc names, and it reaches `volume_write` from `cli::quick_archive`
+        /// (`cli::operations` until A6). Same claim, same proof.
         #[test]
         fn quick_archive_inherits_exactly_one_contact_from_volume_write() {
-            const SRC: &str = include_str!("../cli/operations.rs");
+            const SRC: &str = include_str!("../cli/quick_archive.rs");
             assert!(
                 SRC.contains("crate::volume::write::volume_write("),
                 "positive control: quick-archive must still reach the drive through \
                  volume_write, or this test proves nothing"
             );
+            // What is left of `cli::operations` after A6: its re-exports and
+            // its tests, read as before.
+            const OPERATIONS: &str = include_str!("../cli/operations.rs");
             assert!(
-                !SRC.contains("ContactGuard::open") && !SRC.contains("ContactSite::new"),
-                "cli::operations must open no contact of its own — volume_write's is the \
-                 one physical contact, and a second row would double-count it"
+                OPERATIONS.contains("pub use crate::cli::quick_archive::"),
+                "positive control: the scan must read what is left of cli/operations.rs"
             );
+            // The catalog maintenance `cli::operations` held until A6, read
+            // as the same file it was.
+            const MAINTENANCE: &str = include_str!("../db/maintenance.rs");
+            assert!(
+                MAINTENANCE.contains("pub fn db_backup("),
+                "positive control: the scan must read the moved catalog maintenance"
+            );
+            // The noun commands `cli::operations` held until A6 steps 2 and
+            // 3, read whole as the files they moved to.
+            let moved: [(&str, &str); 6] = [
+                (include_str!("../cli/snapshot.rs"), "pub fn snapshot_purge("),
+                (
+                    include_str!("../cli/unit.rs"),
+                    "pub fn unit_mark_tape_only(",
+                ),
+                (
+                    include_str!("../cli/volume/retire.rs"),
+                    "pub fn volume_retire(",
+                ),
+                (
+                    include_str!("../cli/cartridge.rs"),
+                    "pub fn cartridge_retire(",
+                ),
+                (include_str!("../cli/export.rs"), "pub fn export_unit("),
+                (
+                    include_str!("../cli/volume/import.rs"),
+                    "pub fn volume_import(",
+                ),
+            ];
+            for (src, control) in moved {
+                assert!(
+                    src.contains(control),
+                    "positive control: the scan must read the moved {control}..)"
+                );
+            }
+            for src in [SRC, OPERATIONS, MAINTENANCE]
+                .into_iter()
+                .chain(moved.iter().map(|(src, _)| *src))
+            {
+                assert!(
+                    !src.contains("ContactGuard::open") && !src.contains("ContactSite::new"),
+                    "a command moved out of cli::operations (A6) must open no contact of its \
+                     own — volume_write's is the one physical contact, and a second row \
+                     would double-count it"
+                );
+            }
         }
 
         // ── issue #297: the MAM journal rows each contact leaves ──
@@ -18406,7 +18454,7 @@ mod tests {
         /// it (`confirm_resume_hint_names_what_the_session_does_not_record`).
         #[test]
         fn the_resume_a_stopped_confirm_names_matches_the_tier_it_was_stopped_at() {
-            use crate::cli::operations::remedy_commands::assert_names_parsing_commands;
+            use crate::cli::remedy_commands::assert_names_parsing_commands;
             fn events_refuse_inconclusive(conn: &Connection) {
                 conn.execute_batch(
                     "CREATE TRIGGER refuse_inconclusive_event BEFORE INSERT ON events
@@ -18495,7 +18543,7 @@ mod tests {
         /// it), and one whose write recorded them names the bare command.
         #[test]
         fn confirm_resume_hint_names_what_the_session_does_not_record() {
-            use crate::cli::operations::remedy_commands::assert_names_parsing_commands;
+            use crate::cli::remedy_commands::assert_names_parsing_commands;
             use crate::volume::session::WriteIntent;
             let told = ResumeAsk {
                 full_confirm: true,
@@ -20078,7 +20126,7 @@ mod tests {
             /// flags; a record without it prints what it always printed.
             #[test]
             fn the_recorded_waiver_is_named_in_the_flags_a_hint_prints() {
-                use crate::cli::operations::remedy_commands::assert_names_parsing_commands;
+                use crate::cli::remedy_commands::assert_names_parsing_commands;
                 let waived = WriteIntent {
                     full_confirm: true,
                     move_to: Some("vault".into()),
@@ -20165,7 +20213,7 @@ mod tests {
                 let line = left_initialized_line(&conn, "L", volume_id, &copy_flags());
                 let named = "tapectl volume write L --full-confirm --move-to vault";
                 assert!(line.contains(&format!("`{named}`")), "{line}");
-                crate::cli::operations::remedy_commands::assert_parses(named);
+                crate::cli::remedy_commands::assert_parses(named);
 
                 fs::write(&path, good).unwrap();
                 write(&mut MemStore::new(512 * 1024)).expect("the command as printed seals");
@@ -20194,9 +20242,7 @@ mod tests {
                     "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to vault";
                 assert!(line.contains(&format!("`{named}`")), "{line}");
                 assert!(!line.contains("`tapectl volume write L"), "{line}");
-                crate::cli::operations::remedy_commands::assert_parses(
-                    &named.replace("<NEW-LABEL>", "NEW"),
-                );
+                crate::cli::remedy_commands::assert_parses(&named.replace("<NEW-LABEL>", "NEW"));
 
                 // The trace: the same label, the same full cartridge (its
                 // end of data after the last file it took, as a drive
@@ -20400,7 +20446,7 @@ mod tests {
                         "{msg}"
                     );
                     assert!(!msg.contains("physically unharmed"), "{msg}");
-                    crate::cli::operations::remedy_commands::assert_parses(
+                    crate::cli::remedy_commands::assert_parses(
                         "tapectl volume write NEW --init --full-confirm --move-to vault",
                     );
 
@@ -23442,7 +23488,7 @@ mod tests {
             },
         )
         .expect("the first step as printed");
-        crate::cli::operations::cartridge_mark_erased(
+        crate::cli::cartridge::cartridge_mark_erased(
             &conn,
             "L6-CART",
             false,

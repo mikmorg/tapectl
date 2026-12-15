@@ -14462,7 +14462,7 @@ mod tests {
                     "{msg}"
                 );
                 assert!(msg.contains("Nothing was written"), "{msg}");
-                crate::cli::operations::remedy_commands::assert_names_parsing_commands(
+                crate::cli::remedy_commands::assert_names_parsing_commands(
                     &msg,
                     &[],
                     &[

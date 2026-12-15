@@ -1,0 +1,2398 @@
+//! Catalog maintenance over the catalog file: the backup, the import that
+//! puts a backup back in its place, and the integrity and foreign-key check
+//! with its repair. `cli::db` calls these.
+
+use std::fs;
+use std::path::Path;
+
+use rusqlite::{params, Connection};
+use tracing::{info, warn};
+
+use crate::cli::Globals;
+use crate::config::TapectlPaths;
+use crate::db::events;
+use crate::error::{Result, TapectlError};
+
+/// The tracing target these events carried in `cli/operations.rs`, kept so a
+/// log filter or a reader of the log finds them where it always did: the
+/// move is not a change in what the log says (ADR-0012 item 347).
+const LOG_TARGET: &str = "tapectl::cli::operations";
+
+/// Where `db backup --include-keys` copies the private-key directory for a
+/// backup written to `dest`: `dest` with its extension replaced by `keys`
+/// (`/mnt/usb/tapectl.db` → `/mnt/usb/tapectl.keys/`; `backup` →
+/// `backup.keys/`). Every backup made so far has this layout, so it is kept
+/// as the rule (issue #350) — the help text used to say `<dest>.keys`, which
+/// is only right for a backup file with no extension.
+pub fn keys_backup_path(dest: &Path) -> std::path::PathBuf {
+    dest.with_extension("keys")
+}
+
+/// The file `db backup PATH` writes (ADR-0012 item 210, OQ20): `path`
+/// itself, or, when `path` is a directory, `tapectl-YYYYmmddTHHMMSSZ.db`
+/// inside it (`now`, UTC) — the name the scheduled backup gives its copies.
+/// A directory used to be refused with a file name to use instead.
+pub fn backup_file(path: &Path, now: chrono::DateTime<chrono::Utc>) -> std::path::PathBuf {
+    if path.is_dir() {
+        path.join(format!("tapectl-{}.db", now.format("%Y%m%dT%H%M%SZ")))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// The refusal of a backup over `path`, which exists: a backup is never
+/// written over another file, and never renamed aside (OQ20).
+fn backup_exists_refusal(path: &Path) -> TapectlError {
+    TapectlError::Other(format!(
+        "db backup refuses: {} exists: name another file (a backup never overwrites one), \
+         or a directory, where it gets a dated name",
+        path.display()
+    ))
+}
+
+/// Refuse, by name, a backup file that cannot be written (issue #350), or
+/// that exists (OQ20), before anything is opened. SQLite's own answer to
+/// each of the first kind was a bare `unable to open database file`.
+///
+/// A missing directory is refused rather than created: the backup usually
+/// goes to removable or network media, and a mistyped or unmounted path
+/// would otherwise quietly grow a directory tree on the local disk and put
+/// the backup — with `--include-keys`, the private keys — where nobody will
+/// look for it.
+fn check_backup_destination(dest: &Path, include_keys: bool) -> Result<()> {
+    let dir = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !dir.exists() {
+        return Err(TapectlError::Other(format!(
+            "db backup refuses: the destination directory {} does not exist — create it, \
+             or mount the medium it lives on, and run again (db backup does not create \
+             directories)",
+            dir.display()
+        )));
+    }
+    if !dir.is_dir() {
+        return Err(TapectlError::Other(format!(
+            "db backup refuses: {} is not a directory, so {} cannot be written",
+            dir.display(),
+            dest.display()
+        )));
+    }
+    if include_keys && keys_backup_path(dest) == dest {
+        return Err(TapectlError::Other(format!(
+            "db backup refuses: {} ends in .keys, which is exactly where --include-keys \
+             puts the private-key directory — the database file and the key directory would \
+             be the same path; give the backup file another extension, e.g. .db",
+            dest.display()
+        )));
+    }
+    // A dangling symlink is there too: `symlink_metadata`, not `exists`.
+    if dest.symlink_metadata().is_ok() {
+        return Err(backup_exists_refusal(dest));
+    }
+    let keys = keys_backup_path(dest);
+    if include_keys && keys.symlink_metadata().is_ok() {
+        return Err(TapectlError::Other(format!(
+            "db backup refuses: {} exists, and --include-keys copies the private keys there: \
+             name another backup file",
+            keys.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Create `path` empty with mode 0600, so SQLite opens an inode that was
+/// never readable by anyone else (and gives its journal the same mode).
+/// `create_new`: a file that appeared after [`check_backup_destination`]
+/// is refused too, never written over (OQ20). Any other failure is left to
+/// SQLite's own open, which reports an unwritable destination by name.
+/// Whether this call created the file.
+fn precreate_private_file(path: &Path) -> Result<bool> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(backup_exists_refusal(path)),
+        Err(_) => Ok(false),
+    }
+}
+
+/// What a real `db backup` copied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupReport {
+    /// The file written: `PATH`, or the dated file in the directory `PATH`
+    /// named ([`backup_file`]).
+    pub file: std::path::PathBuf,
+    /// Where the private keys went — `None` without `--include-keys`, or
+    /// when there was no key directory to copy — so the caller can name it
+    /// (issue #350).
+    pub keys_dir: Option<std::path::PathBuf>,
+    /// The size of the database file written (issue #310): what
+    /// grows with the never-pruned journals is the time this copy takes.
+    pub db_bytes: u64,
+    /// The summed size of the key files copied; 0 when none were.
+    pub keys_bytes: u64,
+    /// Why the copy fails SQLite's integrity check, or `None` when it
+    /// passes (ADR-0012 item 250: a reporting tool learns the check from
+    /// `status --json`). A failing copy is kept, never removed.
+    pub check_failure: Option<String>,
+}
+
+/// SQLite's integrity check on a backup, opened read only so no sidecar is
+/// left beside it. `None` is a pass. The env hook
+/// `TAPECTL_TEST_BACKUP_CHECK_FAILS` makes a test copy fail.
+fn backup_check_failure(file: &Path) -> Option<String> {
+    if crate::test_hook::read("TAPECTL_TEST_BACKUP_CHECK_FAILS").is_some() {
+        return Some("integrity check failed (test hook)".to_string());
+    }
+    let rows = crate::db::with_read_only(file, |conn| {
+        let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    });
+    match rows {
+        Ok(rows) if rows.len() == 1 && rows[0] == "ok" => None,
+        Ok(rows) => Some(rows.into_iter().take(3).collect::<Vec<_>>().join("; ")),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// DB backup using SQLite backup API.
+///
+/// `dry_run` (issue #247) is checked before EITHER `Connection::open` call
+/// below: `rusqlite`/SQLite creates its target file the instant `open` is
+/// called, before a single page is copied, so even opening `dest` would
+/// already be the side effect a dry run promises not to have — a half-built
+/// or zero-byte backup file is worse than none. The destination checks run
+/// first, dry run included, so a preview refuses exactly what a real run
+/// would.
+///
+/// Returns what was copied ([`BackupReport`]); a dry run copies nothing
+/// and returns `None`.
+pub fn db_backup(
+    paths: &TapectlPaths,
+    dest: &str,
+    include_keys: bool,
+    globals: Globals,
+) -> Result<Option<BackupReport>> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
+    let file = backup_file(Path::new(dest), chrono::Utc::now());
+    check_backup_destination(&file, include_keys)?;
+    let keys_backup = keys_backup_path(&file);
+    let dest = file.display().to_string();
+
+    if dry_run {
+        let keys_dir = (include_keys && paths.keys_dir.exists()).then_some(&keys_backup);
+        if json_output {
+            crate::render::print_json(&serde_json::json!({
+                "backup": dest, "keys_included": include_keys,
+                "keys_dir": keys_dir, "dry_run": true,
+            }));
+        } else if let Some(keys_dir) = keys_dir {
+            println!(
+                "would back up database to {dest} and private keys to {}/ (DRY RUN — no \
+                 changes made)",
+                keys_dir.display()
+            );
+        } else if include_keys {
+            println!(
+                "would back up database to {dest} (DRY RUN — no changes made; there is no \
+                 key directory at {} to copy)",
+                paths.keys_dir.display()
+            );
+        } else {
+            println!(
+                "would back up database to {dest} (DRY RUN — no changes made; private keys \
+                 not included — pass --include-keys to copy them)"
+            );
+        }
+        return Ok(None);
+    }
+
+    let src_conn = rusqlite::Connection::open(&paths.db_file)?;
+    // Issue #459 item 4: the backup is the whole catalog — every tenant's
+    // unit names and paths — so it is private like the live one (`db::open`
+    // makes the live file 0600). The file is created 0600 FROM THE FIRST
+    // byte rather than at the process umask and tightened afterwards (and
+    // tightened again below). Best effort, as `secure_path` is: the
+    // destination may be removable or foreign-owned media that cannot be
+    // chmod'ed, and that is no reason to fail a backup. Only a file that is
+    // there already refuses (OQ20).
+    let created = precreate_private_file(&file)?;
+    // The file is this run's own from here: a copy that fails (a busy
+    // catalog, a full disk) removes the file this run created, so running
+    // the same command again is not refused as "exists" by what the failure
+    // left. The connection is closed with the closure, before the file is
+    // measured, so the size is the finished file's.
+    let copied = rusqlite::Connection::open(&file)
+        .map_err(TapectlError::from)
+        .and_then(|mut dst_conn| copy_database_in_one_step(&src_conn, &mut dst_conn));
+    if let Err(e) = copied {
+        if created {
+            let _ = fs::remove_file(&file);
+        }
+        return Err(e);
+    }
+    crate::config::secure_path(&file, 0o600);
+    let db_bytes = fs::metadata(&file)?.len();
+
+    // Issue #40: unconditionally copying every private key to an arbitrary
+    // operator-chosen destination (USB stick, network share, cloud-synced
+    // folder) with no flag and no warning made that destination a silent
+    // key-escrow point. `--include-keys` is opt-in (default off — the DB
+    // alone is the common case), and the copy path still ONLY existed
+    // because ADR-0005's Heir Kit (#69) is deferred and unbuilt: gating +
+    // warning is the right call today, not deprecating the only key-export
+    // path there is.
+    let mut keys_copied_to = None;
+    let mut keys_bytes = 0;
+    if include_keys {
+        if paths.keys_dir.exists() {
+            keys_bytes = copy_dir_all(&paths.keys_dir, &keys_backup)?;
+            warn!(
+                target: LOG_TARGET,
+                destination = %keys_backup.display(),
+                "private key material copied to backup destination — treat this location as secret"
+            );
+            keys_copied_to = Some(keys_backup);
+        }
+    } else {
+        info!(target: LOG_TARGET, "--include-keys not set; private keys were not copied to this backup");
+    }
+
+    let check_failure = backup_check_failure(&file);
+    info!(target: LOG_TARGET, dest = %dest, bytes = db_bytes, "database backup complete");
+    Ok(Some(BackupReport {
+        check_failure,
+        file,
+        keys_dir: keys_copied_to,
+        db_bytes,
+        keys_bytes,
+    }))
+}
+
+/// DB import: restore a backup file over the live database.
+///
+/// Always destructive — the live database's entire contents are replaced
+/// with `import_path`'s. Always gated on consent (ADR-0008 Tier 2: `--yes`
+/// overrides; a non-interactive session with no `--yes` refuses rather
+/// than assuming consent — see `cli::consent`). `--dry-run` reports what
+/// would happen and changes nothing.
+///
+/// Issue #530, in this order:
+/// 1. **The source is checked** ([`crate::db::check_import_source`]): it is
+///    an SQLite database that passes its integrity check, a tapectl
+///    catalog, and of a schema version this binary can open. A refusal
+///    replaces nothing, and a dry run refuses the same.
+/// 2. **The live catalog is never opened as a database.** `main.rs` lets
+///    this command past the initialization gate, the config load and
+///    `db::open`, so it runs when `tapectl.db` is missing, empty, not a
+///    database, or failing its integrity check: the four states a catalog
+///    to be replaced is in.
+/// 3. **What it replaces is kept**, byte for byte, beside it as
+///    `tapectl-replaced-<UTC stamp>.db` ([`kept_catalog_path`]), with its
+///    `-wal` (the commits not yet checkpointed into the file) or a hot
+///    `-journal` as the kept copy's own. Both are synced, and the directory, before
+///    anything is replaced: a process killed between the two leaves the
+///    live catalog as it was and the copy whole.
+/// 4. **The replacement is a rename.** The source is copied into a new file
+///    beside the catalog, synced, and renamed over it, after the old
+///    `-wal`/`-shm` are removed: a stale `-wal` beside the new file would
+///    be replayed into it.
+pub fn db_import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Result<()> {
+    db_import_stepping(paths, import_path, globals, &mut || Ok(()))
+}
+
+/// The file `db import` keeps the catalog it replaces in: beside it, named
+/// `tapectl-replaced-<YYYYmmddTHHMMSSZ>.db` (`now`, UTC), in the dated form
+/// `db backup` gives a directory's copies.
+pub fn kept_catalog_path(db_file: &Path, now: chrono::DateTime<chrono::Utc>) -> std::path::PathBuf {
+    let stem = db_file
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tapectl".to_string());
+    db_file.with_file_name(format!(
+        "{stem}-replaced-{}.db",
+        now.format("%Y%m%dT%H%M%SZ")
+    ))
+}
+
+/// `path` with SQLite's sidecar `suffix` (`-wal`, `-shm`) appended to the
+/// whole file name, as SQLite names them.
+fn with_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+/// `fsync` the directory `file` is in, so a rename or a new name in it is
+/// on the disk.
+fn sync_parent_dir(file: &Path) -> Result<()> {
+    let dir = match file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Copy `from` to `to`, a name that must not exist yet, created 0600, and
+/// sync it to the disk.
+fn copy_file_synced(from: &Path, to: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut src = fs::File::open(from)?;
+    let mut dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)
+        .map_err(|e| TapectlError::Other(format!("cannot create {}: {e}", to.display())))?;
+    std::io::copy(&mut src, &mut dst)?;
+    dst.sync_all()?;
+    Ok(())
+}
+
+/// [`db_import`] with `after_keep` run between the kept copy and the
+/// replacement — the point a test stops it at, as a killed process would
+/// stop (issue #530). An `Err` from it returns at once, as a death there
+/// would: nothing after it runs.
+fn db_import_stepping(
+    paths: &TapectlPaths,
+    import_path: &str,
+    globals: Globals,
+    after_keep: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
+    let source = Path::new(import_path);
+    if !source.exists() {
+        return Err(TapectlError::Other(format!(
+            "import source not found: {import_path}"
+        )));
+    }
+    if !paths.home.is_dir() {
+        return Err(TapectlError::Other(format!(
+            "db import refuses: there is no tapectl home at {}. It puts a catalog back into a \
+             home that exists, beside its config.toml and keys/: put the home back first \
+             (install.md §8), then import",
+            paths.home.display()
+        )));
+    }
+    let live = &paths.db_file;
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(source), fs::canonicalize(live)) {
+        if a == b {
+            return Err(TapectlError::Other(format!(
+                "db import refuses: {import_path} is the live catalog itself"
+            )));
+        }
+    }
+    let checked = crate::db::check_import_source(source)?;
+    let live_exists = live.symlink_metadata().is_ok();
+    let kept = kept_catalog_path(live, chrono::Utc::now());
+    if live_exists && kept.symlink_metadata().is_ok() {
+        return Err(TapectlError::Other(format!(
+            "db import refuses: {} exists, where the catalog it replaces would be kept; \
+             run it again in a second",
+            kept.display()
+        )));
+    }
+
+    let dest_display = live.display().to_string();
+    let kept_display = kept.display().to_string();
+    let version_fact = if checked.schema_version < checked.latest {
+        format!(
+            "{import_path} is a catalog of schema version {}, older than this tapectl's {}: \
+             the next command migrates it",
+            checked.schema_version, checked.latest
+        )
+    } else {
+        format!(
+            "{import_path} is a catalog of schema version {}, this tapectl's own, and passes \
+             SQLite's integrity check",
+            checked.schema_version
+        )
+    };
+    let kept_fact = if live_exists {
+        format!("the catalog it replaces is kept, as it is, at {kept_display}")
+    } else {
+        format!("there is no catalog at {dest_display} to replace")
+    };
+
+    if dry_run {
+        if json_output {
+            crate::render::print_json(&serde_json::json!({
+                "source": import_path, "destination": dest_display, "dry_run": true,
+                "source_schema_version": checked.schema_version,
+                "kept": live_exists.then_some(&kept_display),
+            }));
+        } else {
+            println!(
+                "would import {import_path} over the live database at {dest_display} — no changes made"
+            );
+            println!("  {version_fact}");
+            println!("  {}", kept_fact.replacen("is kept", "would be kept", 1));
+        }
+        return Ok(());
+    }
+
+    // A-3 (#613; ADR-0012 items 316 and 326): a session running against the
+    // catalog would go on committing to the file this replaces, and what it
+    // records would be in neither the new catalog nor the kept copy. So the
+    // locks every session holds are taken here, without waiting, before
+    // anything is asked or kept, and held until the new catalog is in place:
+    // a probe alone would let a session start between it and the rename.
+    let _session_locks = take_the_session_locks(live)?;
+
+    let action = format!("import \"{import_path}\" over the live database");
+    let facts = vec![
+        format!(
+            "this OVERWRITES the entire live database at {dest_display} with the contents of {import_path}"
+        ),
+        version_fact,
+        kept_fact,
+    ];
+
+    if let Err(e) = crate::cli::consent::confirm(&action, &facts, assume_yes) {
+        let reason = e.to_string();
+        if json_output {
+            return Err(TapectlError::with_json(
+                serde_json::json!({
+                    "source": import_path, "consent": "refused", "reason": reason,
+                }),
+                e,
+            ));
+        }
+        return Err(e);
+    }
+
+    // Keep what is replaced, synced, before anything is replaced.
+    let live_wal = with_sidecar(live, "-wal");
+    if live_exists {
+        copy_file_synced(live, &kept)?;
+        for suffix in ["-wal", "-journal"] {
+            let sidecar = with_sidecar(live, suffix);
+            if sidecar.exists() {
+                copy_file_synced(&sidecar, &with_sidecar(&kept, suffix))?;
+            }
+        }
+        sync_parent_dir(&kept)?;
+    }
+    after_keep()?;
+
+    // The new catalog, whole and synced, beside the old one.
+    let incoming = with_sidecar(live, &format!(".import-{}", std::process::id()));
+    for path in [incoming.clone(), with_sidecar(&incoming, "-journal")] {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    precreate_private_file(&incoming)?;
+    let built = crate::db::with_read_only(source, |src_conn| {
+        let mut dst_conn = rusqlite::Connection::open(&incoming)?;
+        copy_database_in_one_step(src_conn, &mut dst_conn)?;
+        drop(dst_conn);
+        fs::File::open(&incoming)?.sync_all()?;
+        Ok(())
+    });
+    if let Err(e) = built {
+        let _ = fs::remove_file(&incoming);
+        return Err(e);
+    }
+
+    // A `-wal`, `-shm` or hot `-journal` of the old catalog beside the new
+    // file would be replayed (or rolled back) into it: they go first (the
+    // `-wal` is in the kept copy).
+    for sidecar in [
+        live_wal,
+        with_sidecar(live, "-shm"),
+        with_sidecar(live, "-journal"),
+    ] {
+        match fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    fs::rename(&incoming, live)?;
+    sync_parent_dir(live)?;
+    crate::config::secure_path(live, 0o600);
+
+    if json_output {
+        crate::render::print_json(&serde_json::json!({
+            "source": import_path, "status": "imported",
+            "source_schema_version": checked.schema_version,
+            "kept": live_exists.then_some(&kept_display),
+        }));
+    } else {
+        for line in
+            db_import_closing_lines(import_path, live_exists.then_some(kept_display.as_str()))
+        {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+/// Take every session lock of the catalog at `live` for `db import`
+/// ([`crate::staging::lock::take_every_session_lock`]): the volumes are the
+/// ones the live catalog names ([`volumes_the_live_catalog_names`]), and
+/// none when it will not read (it may be missing or damaged, the states it
+/// is replaced in; the lockfiles already there are taken either way). One
+/// held refuses, naming it and its holder, before anything is asked, kept or
+/// replaced.
+fn take_the_session_locks(live: &Path) -> Result<crate::staging::lock::SessionLocks> {
+    let volumes = volumes_the_live_catalog_names(live);
+    match crate::staging::lock::take_every_session_lock(live, &volumes)? {
+        Ok(locks) => Ok(locks),
+        Err(held) => Err(TapectlError::Other(format!(
+            "db import refused: {} ({}) is held{}. A tapectl command is running against this \
+             catalog right now, and it would go on recording into the catalog this import \
+             replaces: what it records would be in neither the new catalog nor the kept copy. \
+             Nothing was changed. Run `db import` again once that command has finished; if it \
+             was killed, the kernel has already let its lock go.",
+            held.what,
+            held.path.display(),
+            held.holders
+        ))),
+    }
+}
+
+/// The `(id, label)` of every volume the live catalog at `live` names, read
+/// as an IMMUTABLE file (`immutable=1`): no lock taken, and no `-wal` or
+/// `-shm` made beside it, which a read-only open makes and then removes
+/// ([`crate::db::with_read_only`]), and which a session opening the catalog
+/// in that moment would be using. The main file alone is read: a volume
+/// still only in a live `-wal` is missed, and is found by its lockfile. Any
+/// failure (no file, not a database, a page torn by a writer) reads as none.
+fn volumes_the_live_catalog_names(live: &Path) -> Vec<(i64, String)> {
+    use rusqlite::OpenFlags;
+    if !live.is_file() {
+        return Vec::new();
+    }
+    let path = live.to_string_lossy();
+    let escaped = path
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    let read = || -> rusqlite::Result<Vec<(i64, String)>> {
+        let conn = Connection::open_with_flags(
+            format!("file:{escaped}?immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut stmt = conn.prepare("SELECT id, label FROM volumes ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    };
+    read().unwrap_or_default()
+}
+
+/// What `db import` says when it has put `import_path` in the catalog's
+/// place, `kept` naming where the catalog it replaced is kept, and (ADR-0012
+/// item 316) how a tape written after the backup comes back.
+fn db_import_closing_lines(import_path: &str, kept: Option<&str>) -> Vec<String> {
+    let mut lines = vec![format!("database imported from {import_path}")];
+    if let Some(kept) = kept {
+        lines.push(format!("the catalog it replaced is kept at {kept}"));
+    }
+    // ADR-0012 item 316: a tape written after the backup was made is this
+    // catalog's own, and the catalog now does not hold it.
+    lines.push(
+        "a tape written after this backup was made is not in it: for each, `tapectl catalog \
+         rebuild --from-volume --device <DEVICE> --key <KEY>` puts its volume back from the tape"
+            .to_string(),
+    );
+    lines
+}
+
+/// SQLite's online backup of `src` into `dst` in ONE step (issue #377).
+/// `step(-1)` copies every page under a single read transaction on `src`,
+/// which in WAL mode never blocks a writer and cannot be restarted by one.
+/// The 100-pages-per-step loop it replaces restarted the copy on every
+/// commit another process made (about 220 steps today, 2,560 at 1 GB), so a
+/// backup during a busy session could chase the catalog indefinitely.
+/// rusqlite's `run_to_completion` refuses a non-positive page count, hence
+/// the loop here; it retries only a busy or locked step.
+fn copy_database_in_one_step(
+    src: &rusqlite::Connection,
+    dst: &mut rusqlite::Connection,
+) -> Result<()> {
+    use rusqlite::backup::{Backup, StepResult};
+    let backup = Backup::new(src, dst)?;
+    loop {
+        match backup.step(-1).map_err(TapectlError::Database)? {
+            StepResult::Done => return Ok(()),
+            _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+}
+
+/// DB fsck: integrity check with optional repair.
+///
+/// Issue #104 fixed three defects here, all worth not reintroducing:
+///
+/// 1. `PRAGMA integrity_check` returns **many** rows on a damaged database
+///    — one per problem, up to SQLite's built-in cap of 100. The old code
+///    read it with `query_row`, so a corrupt catalog reported exactly one
+///    issue no matter how bad it was, and `fsck` looked *more* reassuring
+///    the worse things got. Every row is collected now. The clean case is
+///    not "empty" and not "contains ok": a healthy database returns
+///    exactly one row whose text is `ok`, so that is the predicate.
+/// 2. `--repair`'s DELETEs ran unwrapped, so a failure between them left
+///    the catalog half-repaired. Both now share one transaction.
+/// 3. A repair deletes records of what is on tape and logged nothing. It
+///    now writes an `events` row — **inside** the transaction, so an event
+///    can never outlive a rolled-back repair.
+/// 4. Issue #177: reporting covered 2 of 35 declared FK edges via two
+///    hand-rolled `writes`/`stage_slices` scans, and `--repair`'s DELETEs
+///    ran under immediate FK enforcement, so any orphan with children of
+///    its own (a `writes` row with `write_positions`, a `stage_slices` row
+///    with `write_positions`/`verification_results`)
+///    tripped the very constraint it was trying to close and rolled the
+///    whole repair back. Reporting now runs `pragma_foreign_key_check`,
+///    which is schema-derived and covers every edge without hand-keeping
+///    a table list. Repair sets `PRAGMA defer_foreign_keys = ON` for the
+///    transaction and loops (check → delete each distinct offending row →
+///    check again) until the graph is closed, then commits — deferred
+///    checks mean deletion order inside the loop does not matter, only
+///    that nothing dangling is left by COMMIT. A **static leaf-first
+///    table list was considered and rejected**: it is the same defect
+///    (two scans vs. 35 edges) waiting for the next migration to add a
+///    36th edge nobody remembers to add to the list.
+///
+/// `repaired` counts deleted **rows**, not categories (it is rendered as
+/// "repaired=N", where a category count is close to meaningless).
+///
+/// `dry_run` (issue #247) only changes anything when `repair` is also true:
+/// the violation report above is computed either way (it is itself the
+/// "genuinely useful preview" issue #247 asks for), and a dry run simply
+/// stops there instead of calling `repair_foreign_key_violations` — no
+/// transaction is even opened, so there is nothing to roll back and no
+/// `db_fsck_repair` audit event is written. `report.dry_run` records which
+/// happened so `cli::db::run` can word "would repair" instead of
+/// "repaired".
+pub fn db_fsck(conn: &Connection, repair: bool, dry_run: bool) -> Result<FsckReport> {
+    let mut report = FsckReport::default();
+
+    // Run integrity check — collect every row, not just the first.
+    let integrity: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    report.integrity_ok = integrity.len() == 1 && integrity[0] == "ok";
+    if !report.integrity_ok {
+        for line in &integrity {
+            report.issues.push(format!("integrity_check: {line}"));
+        }
+    }
+
+    // Foreign-key check — schema-derived, covers every declared edge (issue
+    // #177). Run regardless of the integrity_check outcome above.
+    report.issues.extend(foreign_key_check_issues(conn)?);
+
+    // Issue #530 (ADR-0012 item 249): a repair deletes every row
+    // `pragma_foreign_key_check` names, and on a catalog SQLite itself calls
+    // damaged that check can name rows whose parent is there (a damaged
+    // index), so the repair would delete records of tapes that are fine.
+    // Refused, dry run included, with every finding in the refusal; nothing
+    // is deleted. The way back is a backup, which `db import` takes over a
+    // damaged catalog.
+    if repair && !report.integrity_ok {
+        let refusal = TapectlError::Other(format!(
+            "db fsck --repair refuses: the catalog fails SQLite's integrity check, and a \
+             repair that deletes rows by what a damaged catalog reports could delete the \
+             records of tapes that are fine. Nothing was deleted. Put a backup back instead \
+             (`tapectl db import <backup>`, which keeps this catalog beside it), then run \
+             `tapectl db fsck` again. Findings: {}",
+            report.issues.join("; ")
+        ));
+        return Err(TapectlError::with_json(
+            serde_json::json!({
+                "integrity_ok": false,
+                "issues": report.issues,
+                "repaired": 0,
+                "refused": true,
+            }),
+            refusal,
+        ));
+    }
+
+    if repair && dry_run {
+        report.dry_run = true;
+    } else if repair {
+        match repair_foreign_key_violations(conn) {
+            Ok((repaired, deleted)) => {
+                report.repaired = repaired;
+                report.deleted = deleted;
+            }
+            Err(e) => {
+                // The pre-repair findings are already in `report.issues` —
+                // attach them so a failed repair never surfaces a bare
+                // "FOREIGN KEY constraint failed" with no context (issue
+                // #177 Defect 3). After the fix above this path should be
+                // unreachable for FK reasons; it stays as the belt.
+                let issues_text = if report.issues.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    report.issues.join("; ")
+                };
+                return Err(TapectlError::Other(format!(
+                    "db fsck --repair failed: {e}. pre-repair issues: {issues_text}"
+                )));
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Read `pragma_foreign_key_check` and render one `issues` line per
+/// (child table, parent table, constraint index) group — issue #177.
+/// Grouping by constraint index (not just child+parent) keeps two
+/// different columns on the same child that both reference the same
+/// parent table (e.g. `volume_movements.from_location` and
+/// `.to_location`, both -> `locations`) as separate findings, while a
+/// single row with several dangling columns still contributes to
+/// several groups without inflating the reported row COUNT within any
+/// one group beyond that row's single appearance in it.
+fn foreign_key_check_issues(conn: &Connection) -> Result<Vec<String>> {
+    // `rowid` is NULL for a WITHOUT ROWID table (`file_versions`, migration
+    // 030): such a row is counted, and named by its table's key columns
+    // instead of a rowid it does not have.
+    let rows: Vec<(String, Option<i64>, String, i64)> = {
+        let mut stmt =
+            conn.prepare("SELECT \"table\", rowid, parent, fkid FROM pragma_foreign_key_check")?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        mapped
+    };
+
+    let mut groups: std::collections::BTreeMap<(String, String, i64), (Vec<i64>, usize)> =
+        std::collections::BTreeMap::new();
+    for (table, rowid, parent, fkid) in rows {
+        let group = groups.entry((table, parent, fkid)).or_default();
+        match rowid {
+            Some(id) => group.0.push(id),
+            None => group.1 += 1,
+        }
+    }
+
+    let mut issues = Vec::with_capacity(groups.len());
+    for ((table, parent, fkid), (mut rowids, keyless)) in groups {
+        rowids.sort_unstable();
+        rowids.dedup();
+        let count = rowids.len() + keyless;
+        let (noun, verb) = if count == 1 {
+            ("row", "references")
+        } else {
+            ("rows", "reference")
+        };
+        let named = if keyless > 0 {
+            format!("by {}", fk_columns(conn, &table, fkid)?.join(", "))
+        } else {
+            let shown: Vec<String> = rowids.iter().take(5).map(i64::to_string).collect();
+            let more = if rowids.len() > shown.len() {
+                ", ..."
+            } else {
+                ""
+            };
+            format!("rowids {}{more}", shown.join(", "))
+        };
+        issues.push(format!(
+            "foreign_key_check: {count} {noun} in {table} {verb} missing {parent} ({named})"
+        ));
+    }
+    Ok(issues)
+}
+
+/// The child columns of foreign key `fkid` on `table`, in key order, and the
+/// parent columns they point at (`None` where the key names the parent's
+/// primary key implicitly).
+fn fk_column_pairs(
+    conn: &Connection,
+    table: &str,
+    fkid: i64,
+) -> Result<Vec<(String, Option<String>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT \"from\", \"to\" FROM pragma_foreign_key_list(?1) WHERE id = ?2 ORDER BY seq",
+    )?;
+    let pairs = stmt
+        .query_map(params![table, fkid], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(pairs)
+}
+
+fn fk_columns(conn: &Connection, table: &str, fkid: i64) -> Result<Vec<String>> {
+    Ok(fk_column_pairs(conn, table, fkid)?
+        .into_iter()
+        .map(|(from, _)| from)
+        .collect())
+}
+
+/// Delete the rows of WITHOUT ROWID `table` whose foreign key `fkid` names a
+/// missing `parent` row: `pragma_foreign_key_check` gives such a row no
+/// rowid to delete by, so the key itself selects them. Returns each deleted
+/// row named by its primary key (issue #530), `(col1, col2)=(v1, v2)`.
+fn delete_keyless_orphans(
+    conn: &Connection,
+    table: &str,
+    parent: &str,
+    fkid: i64,
+) -> Result<Vec<String>> {
+    let pairs = fk_column_pairs(conn, table, fkid)?;
+    let matches = pairs
+        .iter()
+        .map(|(from, to)| format!("p.\"{}\" = c.\"{from}\"", to.as_deref().unwrap_or("rowid")))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let not_null = pairs
+        .iter()
+        .map(|(from, _)| format!("c.\"{from}\" IS NOT NULL"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let key: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")?
+        .query_map([table], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let returning = key
+        .iter()
+        .map(|c| format!("quote(\"{c}\")"))
+        .collect::<Vec<_>>()
+        .join(" || ', ' || ");
+    let mut stmt = conn.prepare(&format!(
+        "DELETE FROM \"{table}\" AS c WHERE {not_null}
+           AND NOT EXISTS (SELECT 1 FROM \"{parent}\" p WHERE {matches})
+         RETURNING {returning}"
+    ))?;
+    let values: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(values
+        .into_iter()
+        .map(|v| format!("({})=({v})", key.join(", ")))
+        .collect())
+}
+
+/// Delete every row `pragma_foreign_key_check` names, children first in
+/// effect (not by a hand-kept order — see `db_fsck`'s issue #177 note),
+/// inside one transaction with `PRAGMA defer_foreign_keys = ON` so
+/// deleting a row that is still referenced does not itself trip
+/// immediate FK enforcement mid-transaction. Loops: check -> delete each
+/// distinct (table, rowid) it named -> check again -> until empty, then
+/// commits. A row named for three dangling columns is one row, deleted
+/// once. Returns the total distinct rows deleted and each one named
+/// (`<table> rowid <n>`, or `<table> (<key>)=(<values>)` for a WITHOUT ROWID
+/// table); on any failure the transaction is dropped (rolled back) and the
+/// error is returned to the caller, who attaches the pre-repair findings.
+///
+/// Issue #530: the `db_fsck_repair` event names every row deleted, not
+/// per-table counts, so what a repair removed can be identified afterwards
+/// (and found in a backup taken before it).
+fn repair_foreign_key_violations(conn: &Connection) -> Result<(usize, Vec<String>)> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+
+    let mut deleted: Vec<String> = Vec::new();
+    loop {
+        // A WITHOUT ROWID table's violations come back with a NULL rowid
+        // and are deleted by their foreign key instead (migration 030).
+        let violations: Vec<(String, Option<i64>, String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT \"table\", rowid, parent, fkid FROM pragma_foreign_key_check",
+            )?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            mapped
+        };
+        if violations.is_empty() {
+            break;
+        }
+        let mut keyless_done = std::collections::BTreeSet::new();
+        for (table, rowid, parent, fkid) in violations {
+            match rowid {
+                Some(rowid) => {
+                    let n = tx.execute(
+                        &format!("DELETE FROM \"{table}\" WHERE rowid = ?1"),
+                        params![rowid],
+                    )?;
+                    if n > 0 {
+                        deleted.push(format!("{table} rowid {rowid}"));
+                    }
+                }
+                None if keyless_done.insert((table.clone(), fkid)) => {
+                    for key in delete_keyless_orphans(&tx, &table, &parent, fkid)? {
+                        deleted.push(format!("{table} {key}"));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    let repaired = deleted.len();
+    if repaired > 0 {
+        events::log_event(
+            &tx,
+            "system",
+            0,
+            None,
+            "db_fsck_repair",
+            None,
+            None,
+            None,
+            Some(&format!("deleted {repaired}: {}", deleted.join("; "))),
+            None,
+        )?;
+    }
+    tx.commit()?;
+    Ok((repaired, deleted))
+}
+
+#[derive(Debug, Default)]
+pub struct FsckReport {
+    pub integrity_ok: bool,
+    pub issues: Vec<String>,
+    /// Number of rows deleted by `--repair` (0 when `--repair` was not
+    /// passed, and always 0 when `dry_run` is true — see below).
+    pub repaired: usize,
+    /// Each row `--repair` deleted, named (`<table> rowid <n>`, or the key
+    /// of a WITHOUT ROWID table's row), as the `db_fsck_repair` event
+    /// records them (issue #530). Empty without `--repair`.
+    pub deleted: Vec<String>,
+    /// Issue #247: `--repair --dry-run` stopped at the violation report
+    /// (`issues`, above) rather than calling `repair_foreign_key_violations`
+    /// — `repaired` stays 0 the way it does for a plain `fsck` with no
+    /// `--repair` at all, so this is the one field that tells `cli::db::run`
+    /// which of those two zero-repair cases it is looking at.
+    pub dry_run: bool,
+}
+
+/// Recursively copy `src` into `dst`, creating `dst` and every directory
+/// under it 0700 as it goes (issue #41 addendum on #40: `db backup`'s
+/// `<dest>.keys/` directory used to be created with no mode of its own,
+/// even though the `.key` files inside stay 0600 via `fs::copy` preserving
+/// source permissions). `secure_path` is best-effort — an operator-chosen
+/// backup destination can be a non-Unix filesystem (FAT/exFAT USB stick),
+/// and a chmod failing there must not sink an otherwise-good backup.
+///
+/// Returns the summed size of the files copied (issue #310).
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<u64> {
+    fs::create_dir_all(dst)?;
+    crate::config::secure_path(dst, 0o700);
+    let mut bytes = 0;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let dest = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            bytes += copy_dir_all(&entry.path(), &dest)?;
+        } else {
+            bytes += fs::copy(entry.path(), &dest)?;
+        }
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    /// Issue #38/H12: `db_import`'s always-on ADR-0008 Tier-2 consent
+    /// gate. Only the `assume_yes: true` path is exercised at this level
+    /// (safe -- short-circuits before stdin); the refusal path itself is
+    /// proven, with dependency-injected stdin, in `cli::consent`'s tests.
+    mod db_import_consent {
+        use super::*;
+
+        /// A fresh tapectl home (real files, not `:memory:` -- `db_import`
+        /// opens the destination and source by path) with one tenant row
+        /// named `marker_name`, so a test can tell before/after content
+        /// apart with a single SELECT.
+        fn temp_home_with_marker_tenant(
+            marker_name: &str,
+        ) -> (tempfile::TempDir, crate::config::TapectlPaths) {
+            let tmp = TempDir::new().unwrap();
+            let paths = crate::config::TapectlPaths::new(tmp.path().to_path_buf());
+            paths.ensure_dirs().unwrap();
+            let conn = crate::db::open(&paths.db_file).unwrap();
+            conn.execute(
+                "INSERT INTO tenants (name, is_operator, status) VALUES (?1, 0, 'active')",
+                params![marker_name],
+            )
+            .unwrap();
+            drop(conn);
+            (tmp, paths)
+        }
+
+        fn marker_tenant_name(paths: &crate::config::TapectlPaths) -> String {
+            let conn = crate::db::open(&paths.db_file).unwrap();
+            conn.query_row("SELECT name FROM tenants LIMIT 1", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        #[test]
+        fn dry_run_does_not_touch_the_destination_database() {
+            let (_dest_tmp, dest_paths) = temp_home_with_marker_tenant("dest-original");
+            let (_src_tmp, src_paths) = temp_home_with_marker_tenant("source-marker");
+
+            db_import(
+                &dest_paths,
+                src_paths.db_file.to_str().unwrap(),
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("dry-run must succeed");
+
+            assert_eq!(
+                marker_tenant_name(&dest_paths),
+                "dest-original",
+                "dry-run must not touch the destination database"
+            );
+        }
+
+        #[test]
+        fn assume_yes_overwrites_the_destination_with_the_source() {
+            let (_dest_tmp, dest_paths) = temp_home_with_marker_tenant("dest-original");
+            let (_src_tmp, src_paths) = temp_home_with_marker_tenant("source-marker");
+
+            db_import(
+                &dest_paths,
+                src_paths.db_file.to_str().unwrap(),
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("assume_yes must let the import proceed");
+
+            assert_eq!(
+                marker_tenant_name(&dest_paths),
+                "source-marker",
+                "the destination must now hold the source's content"
+            );
+        }
+
+        /// Issue #530: the copy of what `db import` replaces is made and
+        /// synced BEFORE the replacement. Stopped between the two, as a
+        /// killed process stops there, the live catalog is as it was and
+        /// the kept copy is whole; nothing half-built is left beside them.
+        #[test]
+        fn stopped_between_the_kept_copy_and_the_replacement_loses_nothing() {
+            let (_dest_tmp, dest_paths) = temp_home_with_marker_tenant("dest-original");
+            let (_src_tmp, src_paths) = temp_home_with_marker_tenant("source-marker");
+
+            let err = db_import_stepping(
+                &dest_paths,
+                src_paths.db_file.to_str().unwrap(),
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+                &mut || Err(TapectlError::Other("killed here".to_string())),
+            )
+            .expect_err("the import was stopped");
+            assert!(err.to_string().contains("killed here"), "{err}");
+
+            let names: Vec<String> = fs::read_dir(&dest_paths.home)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            let kept: Vec<&String> = names
+                .iter()
+                .filter(|n| n.starts_with("tapectl-replaced-") && n.ends_with(".db"))
+                .collect();
+            assert_eq!(kept.len(), 1, "{names:?}");
+            assert!(
+                !names.iter().any(|n| n.contains(".import-")),
+                "nothing half-built: {names:?}"
+            );
+            let kept_conn = rusqlite::Connection::open_with_flags(
+                dest_paths.home.join(kept[0]),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let kept_name: String = kept_conn
+                .query_row("SELECT name FROM tenants LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kept_name, "dest-original", "the kept copy is whole");
+            assert_eq!(
+                marker_tenant_name(&dest_paths),
+                "dest-original",
+                "the live catalog is as it was"
+            );
+        }
+
+        #[test]
+        fn missing_source_errors_before_touching_anything() {
+            let (_dest_tmp, dest_paths) = temp_home_with_marker_tenant("dest-original");
+            let err = db_import(
+                &dest_paths,
+                "/nonexistent/path/to/nowhere.db",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("a missing import source must error");
+            assert!(err.to_string().contains("not found"), "{err}");
+            assert_eq!(
+                marker_tenant_name(&dest_paths),
+                "dest-original",
+                "a rejected import must not touch the destination"
+            );
+        }
+    }
+
+    /// A-3 (#613; ADR-0012 items 316 and 326): `db import` takes and holds
+    /// the locks a session holds (the staging admission lock, every drive
+    /// lock, the session lock of every volume and the staging lock of every
+    /// stage set) across the replace, and refuses, changing nothing, while
+    /// any of them is held. A held lock here is a second open file
+    /// description's `flock`, which conflicts with the import's even inside
+    /// one process, as a second process's would.
+    mod db_import_locks {
+        use super::*;
+        use crate::staging::lock;
+        use nix::fcntl::{Flock, FlockArg};
+
+        const LABEL: &str = "L6-LIVE";
+
+        /// A home whose catalog names one volume, `LABEL`, and one tenant
+        /// `marker`; returns its volume id too.
+        fn home(marker: &str) -> (TempDir, TapectlPaths, i64) {
+            let tmp = TempDir::new().unwrap();
+            let paths = TapectlPaths::new(tmp.path().to_path_buf());
+            paths.ensure_dirs().unwrap();
+            let conn = crate::db::open(&paths.db_file).unwrap();
+            conn.execute(
+                "INSERT INTO tenants (name, is_operator, status) VALUES (?1, 0, 'active')",
+                params![marker],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                      capacity_bytes, status)
+                 VALUES (?1, 'lto', 'lto0', 'LTO-6', 2500000000000, 'initialized')",
+                params![LABEL],
+            )
+            .unwrap();
+            let volume_id = conn.last_insert_rowid();
+            drop(conn);
+            (tmp, paths, volume_id)
+        }
+
+        fn marker(paths: &TapectlPaths) -> String {
+            let conn = rusqlite::Connection::open_with_flags(
+                &paths.db_file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            conn.query_row("SELECT name FROM tenants LIMIT 1", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        fn kept_copies(paths: &TapectlPaths) -> Vec<String> {
+            fs::read_dir(&paths.home)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("tapectl-replaced-") || n.contains(".import-"))
+                .collect()
+        }
+
+        /// An exclusive `flock` on `path` (created) through a file
+        /// description of its own: a session's hold, as another process has it.
+        fn hold(path: &Path) -> Flock<fs::File> {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let f = fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+                .unwrap();
+            Flock::lock(f, FlockArg::LockExclusiveNonblock).unwrap()
+        }
+
+        /// Whether `path`'s lock can be taken now (and is let go at once).
+        fn free(path: &Path) -> bool {
+            let f = fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+                .unwrap();
+            Flock::lock(f, FlockArg::LockExclusiveNonblock).is_ok()
+        }
+
+        fn import(dest: &TapectlPaths, src: &TapectlPaths) -> Result<()> {
+            db_import(
+                dest,
+                src.db_file.to_str().unwrap(),
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+        }
+
+        /// The refusal: names the lock and this process as its holder, says
+        /// nothing changed; the live catalog is as it was and no kept copy
+        /// was made.
+        fn assert_refused(err: TapectlError, dest: &TapectlPaths, names: &str) {
+            let text = err.to_string();
+            assert!(text.contains("db import refused"), "{text}");
+            assert!(text.contains(names), "names the lock: {text}");
+            assert!(
+                text.contains(&format!("pid {}", std::process::id())),
+                "names the holder: {text}"
+            );
+            assert!(text.contains("Nothing was changed"), "{text}");
+            assert_eq!(marker(dest), "dest-original", "the catalog is unchanged");
+            assert!(kept_copies(dest).is_empty(), "{:?}", kept_copies(dest));
+        }
+
+        /// A `volume write` holds its volume's session lock for the whole
+        /// session: the import is refused.
+        #[test]
+        fn a_held_volume_lock_refuses_and_changes_nothing() {
+            let (_d, dest, volume_id) = home("dest-original");
+            let (_s, src, _) = home("source-marker");
+            let holder = crate::db::open(&dest.db_file).unwrap();
+            let held = lock::acquire_volume(&holder, volume_id, LABEL).unwrap();
+            let err = import(&dest, &src).expect_err("a live session refuses the import");
+            assert_refused(err, &dest, LABEL);
+            drop(held);
+            drop(holder);
+            import(&dest, &src).expect("the lock let go, the import runs");
+            assert_eq!(marker(&dest), "source-marker");
+        }
+
+        /// A `stage create` passes the admission lock: held, the import is
+        /// refused.
+        #[test]
+        fn a_held_admission_lock_refuses_and_changes_nothing() {
+            let (_d, dest, _) = home("dest-original");
+            let (_s, src, _) = home("source-marker");
+            let held = hold(&lock::admission_lock_path(&dest.db_file));
+            let err = import(&dest, &src).expect_err("a stage being admitted refuses it");
+            assert_refused(err, &dest, "admission");
+            drop(held);
+            import(&dest, &src).expect("the lock let go, the import runs");
+        }
+
+        /// Every tape session holds its drive's lock: held, the import is
+        /// refused.
+        #[test]
+        fn a_held_drive_lock_refuses_and_changes_nothing() {
+            let (_d, dest, _) = home("dest-original");
+            let (_s, src, _) = home("source-marker");
+            let held = hold(&lock::drive_lock_path(&dest.db_file, "/dev/nst7"));
+            let err = import(&dest, &src).expect_err("a tape session refuses it");
+            assert_refused(err, &dest, "drive-nst7.lock");
+            drop(held);
+            import(&dest, &src).expect("the lock let go, the import runs");
+        }
+
+        /// A `stage create` holds its stage set's lock while it stages.
+        #[test]
+        fn a_held_stage_lock_refuses_and_changes_nothing() {
+            let (_d, dest, _) = home("dest-original");
+            let (_s, src, _) = home("source-marker");
+            let held = lock::acquire(&dest.db_file, 41).unwrap();
+            let err = import(&dest, &src).expect_err("a stage in progress refuses it");
+            assert_refused(err, &dest, "stage set 41");
+            drop(held);
+            import(&dest, &src).expect("the lock let go, the import runs");
+        }
+
+        /// The control: every kind of lockfile is there and none is held;
+        /// the import runs.
+        #[test]
+        fn lockfiles_nobody_holds_do_not_refuse() {
+            let (_d, dest, volume_id) = home("dest-original");
+            let (_s, src, _) = home("source-marker");
+            drop(hold(&lock::admission_lock_path(&dest.db_file)));
+            drop(hold(&lock::drive_lock_path(&dest.db_file, "/dev/nst7")));
+            drop(hold(&lock::volume_lock_path(&dest.db_file, volume_id)));
+            drop(lock::acquire(&dest.db_file, 41).unwrap());
+            import(&dest, &src).expect("no live session, no refusal");
+            assert_eq!(marker(&dest), "source-marker");
+            assert_eq!(kept_copies(&dest).len(), 1);
+        }
+
+        /// The locks are held across the replace: at the seam between the
+        /// kept copy and the rename, a second take of each fails; once the
+        /// import is done, each is free again.
+        #[test]
+        fn the_locks_are_held_across_the_replace() {
+            let (_d, dest, volume_id) = home("dest-original");
+            let (_s, src, _) = home("source-marker");
+            let drive = lock::drive_lock_path(&dest.db_file, "/dev/nst7");
+            drop(hold(&drive));
+            drop(lock::acquire(&dest.db_file, 41).unwrap());
+            let paths = [
+                lock::admission_lock_path(&dest.db_file),
+                drive,
+                lock::volume_lock_path(&dest.db_file, volume_id),
+                lock::lock_path(&dest.db_file, 41),
+            ];
+            let mut seen = Vec::new();
+            db_import_stepping(
+                &dest,
+                src.db_file.to_str().unwrap(),
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+                &mut || {
+                    seen = paths.iter().map(|p| free(p)).collect();
+                    Ok(())
+                },
+            )
+            .expect("imported");
+            assert_eq!(seen, [false; 4], "held at the seam: {paths:?}");
+            assert_eq!(marker(&dest), "source-marker");
+            for p in &paths {
+                assert!(free(p), "let go after the import: {}", p.display());
+            }
+        }
+
+        /// The live catalog is read as an immutable file: the volumes it
+        /// names are found, under a path with `%`, `?` and `#` too, and no
+        /// `-wal` or `-shm` is made (and removed) beside a catalog a session
+        /// may be opening in that moment.
+        #[test]
+        fn the_live_catalog_is_read_without_a_sidecar() {
+            let tmp = TempDir::new().unwrap();
+            let paths = TapectlPaths::new(tmp.path().join("odd %3f?#home"));
+            paths.ensure_dirs().unwrap();
+            let conn = crate::db::open(&paths.db_file).unwrap();
+            conn.execute(
+                "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                      capacity_bytes, status)
+                 VALUES (?1, 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed')",
+                params![LABEL],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            drop(conn);
+            let listing = || {
+                let mut names: Vec<String> = fs::read_dir(&paths.home)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            };
+            let before = listing();
+            assert_eq!(
+                volumes_the_live_catalog_names(&paths.db_file),
+                vec![(id, LABEL.to_string())]
+            );
+            assert_eq!(listing(), before, "nothing made beside the catalog");
+            assert!(
+                volumes_the_live_catalog_names(&paths.home.join("none.db")).is_empty(),
+                "no catalog names no volume"
+            );
+        }
+
+        /// Item 316: `db import`'s closing lines name `catalog rebuild
+        /// --from-volume`, for the tapes written after the imported backup.
+        #[test]
+        fn the_closing_lines_name_catalog_rebuild_for_later_tapes() {
+            let lines = db_import_closing_lines("old.db", Some("/h/tapectl-replaced-x.db"));
+            let text = lines.join("\n");
+            assert!(text.contains("database imported from old.db"), "{text}");
+            assert!(text.contains("/h/tapectl-replaced-x.db"), "{text}");
+            assert!(
+                text.contains("tapectl catalog rebuild --from-volume --device"),
+                "{text}"
+            );
+            assert!(text.contains("written after"), "{text}");
+            let lines = db_import_closing_lines("old.db", None);
+            assert!(
+                lines.join("\n").contains("catalog rebuild --from-volume"),
+                "{lines:?}"
+            );
+        }
+    }
+
+    /// Issue #40: `db backup` used to copy the entire private-key
+    /// directory to `<dest>.keys` unconditionally — no flag, no warning,
+    /// no way to get a keys-free backup. `--include-keys` makes that
+    /// opt-in (default off). Paired with issue #41's directory-mode fix:
+    /// the `.keys` destination directory itself must be 0700 (the `.key`
+    /// files inside were already 0600 even before this fix, since
+    /// `fs::copy` preserves `crypto::keys::save_secret_key`'s mode).
+    mod db_backup_keys {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn mode_of(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        /// A fresh tapectl home with one real generated tenant keypair, so
+        /// there's actual key material under `keys_dir` to (not) copy, and
+        /// a real sqlite `tapectl.db` for `db_backup`'s `Connection::open`
+        /// to read from.
+        fn temp_home_with_a_key() -> (TempDir, TapectlPaths) {
+            let tmp = TempDir::new().unwrap();
+            let paths = TapectlPaths::new(tmp.path().join(".tapectl"));
+            paths.ensure_dirs().unwrap();
+            crate::crypto::keys::generate_and_save(&paths.keys_dir, "alice", "primary").unwrap();
+            drop(crate::db::open(&paths.db_file).unwrap());
+            (tmp, paths)
+        }
+
+        #[test]
+        fn without_include_keys_copies_the_db_but_no_keys() {
+            let (_tmp, paths) = temp_home_with_a_key();
+            let dest_tmp = TempDir::new().unwrap();
+            let dest = dest_tmp.path().join("backup.db");
+
+            let report = db_backup(&paths, dest.to_str().unwrap(), false, Globals::default())
+                .unwrap()
+                .expect("a real backup reports what it copied");
+
+            assert!(dest.exists(), "the database copy itself must still happen");
+            assert_eq!(
+                report.keys_dir, None,
+                "no keys directory to report without --include-keys"
+            );
+            // #310: the size of what was copied is the file it wrote.
+            assert_eq!(report.db_bytes, fs::metadata(&dest).unwrap().len());
+            assert!(report.db_bytes > 0);
+            assert_eq!(report.keys_bytes, 0);
+            let keys_backup = dest.with_extension("keys");
+            assert!(
+                !keys_backup.exists(),
+                "without --include-keys, no .keys directory should be created at all"
+            );
+        }
+
+        #[test]
+        fn with_include_keys_copies_keys_dir_0700_and_key_files_stay_0600() {
+            let (_tmp, paths) = temp_home_with_a_key();
+            let dest_tmp = TempDir::new().unwrap();
+            let dest = dest_tmp.path().join("backup.db");
+
+            let report = db_backup(&paths, dest.to_str().unwrap(), true, Globals::default())
+                .unwrap()
+                .expect("a real backup reports what it copied");
+
+            let keys_backup = dest.with_extension("keys");
+            assert!(keys_backup.is_dir(), ".keys directory should be created");
+            assert_eq!(
+                report.keys_dir.as_deref(),
+                Some(keys_backup.as_path()),
+                "db_backup must report the directory it copied the keys to (issue #350)"
+            );
+            // #310: the keys' size is the sum of the files copied.
+            let on_disk: u64 = fs::read_dir(&keys_backup)
+                .unwrap()
+                .map(|e| e.unwrap().metadata().unwrap().len())
+                .sum();
+            assert!(on_disk > 0);
+            assert_eq!(report.keys_bytes, on_disk);
+            assert_eq!(report.db_bytes, fs::metadata(&dest).unwrap().len());
+            assert_eq!(
+                mode_of(&keys_backup),
+                0o700,
+                ".keys directory should be 0700"
+            );
+
+            let mut found_key_file = false;
+            for entry in fs::read_dir(&keys_backup).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name().to_string_lossy().ends_with(".age.key") {
+                    found_key_file = true;
+                    assert_eq!(
+                        mode_of(&entry.path()),
+                        0o600,
+                        "{:?} should be 0600",
+                        entry.file_name()
+                    );
+                }
+            }
+            assert!(
+                found_key_file,
+                "fixture should have produced at least one .age.key file to check"
+            );
+        }
+
+        /// OQ20 (ADR-0012 item 210): a backup never overwrites a file. Until
+        /// 1.9.0 an existing destination was written over (and tightened to
+        /// 0600, issue #459 item 4); it is refused now, by name, and left
+        /// exactly as it was, dry run included.
+        #[test]
+        fn an_existing_backup_file_is_refused_and_left_as_it_was() {
+            let (_tmp, paths) = temp_home_with_a_key();
+            let dest_tmp = TempDir::new().unwrap();
+            let dest = dest_tmp.path().join("backup.db");
+            fs::write(&dest, b"an older backup").unwrap();
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
+
+            for dry_run in [true, false] {
+                let err = db_backup(
+                    &paths,
+                    dest.to_str().unwrap(),
+                    false,
+                    Globals {
+                        dry_run,
+                        ..Globals::default()
+                    },
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    err.contains(&format!("{} exists: name another file", dest.display())),
+                    "dry_run={dry_run}: {err}"
+                );
+            }
+            assert_eq!(fs::read(&dest).unwrap(), b"an older backup");
+            assert_eq!(mode_of(&dest), 0o644, "not touched at all");
+
+            // A dangling symlink is a file there too.
+            let link = dest_tmp.path().join("link.db");
+            std::os::unix::fs::symlink(dest_tmp.path().join("nowhere"), &link).unwrap();
+            let err = db_backup(&paths, link.to_str().unwrap(), false, Globals::default())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("exists: name another file"), "{err}");
+            assert!(!dest_tmp.path().join("nowhere").exists());
+        }
+
+        /// A copy that fails removes the file it created, so running the
+        /// same command again is not refused as "exists" by the leftover.
+        #[test]
+        fn a_failed_copy_leaves_no_file_behind() {
+            let (_tmp, paths) = temp_home_with_a_key();
+            fs::write(&paths.db_file, b"not a database at all, and long enough").unwrap();
+            let dest_tmp = TempDir::new().unwrap();
+            let dest = dest_tmp.path().join("backup.db");
+
+            let err = db_backup(&paths, dest.to_str().unwrap(), false, Globals::default())
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("exists"), "the copy itself failed: {err}");
+            assert!(!dest.exists(), "the failed copy's file was removed");
+        }
+
+        /// ...and with `--include-keys`, neither is the keys directory
+        /// beside it.
+        #[test]
+        fn an_existing_keys_directory_is_refused_with_include_keys() {
+            let (_tmp, paths) = temp_home_with_a_key();
+            let dest_tmp = TempDir::new().unwrap();
+            let dest = dest_tmp.path().join("backup.db");
+            fs::create_dir(dest_tmp.path().join("backup.keys")).unwrap();
+
+            let err = db_backup(&paths, dest.to_str().unwrap(), true, Globals::default())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("backup.keys exists"), "{err}");
+            assert!(!dest.exists(), "nothing was written");
+            // Without the flag the keys directory is not the backup's.
+            db_backup(&paths, dest.to_str().unwrap(), false, Globals::default())
+                .unwrap()
+                .expect("a real backup");
+            assert!(dest.exists());
+        }
+
+        /// OQ20: a directory gets `tapectl-YYYYmmddTHHMMSSZ.db`, the
+        /// scheduled backup's name; a file path is itself.
+        #[test]
+        fn a_directory_gets_the_scheduled_backups_dated_name() {
+            use chrono::TimeZone;
+            let dir = TempDir::new().unwrap();
+            let at = chrono::Utc
+                .with_ymd_and_hms(2026, 11, 4, 10, 30, 5)
+                .unwrap();
+            assert_eq!(
+                backup_file(dir.path(), at),
+                dir.path().join("tapectl-20261104T103005Z.db")
+            );
+            let file = dir.path().join("mine.db");
+            assert_eq!(backup_file(&file, at), file);
+
+            let (_tmp, paths) = temp_home_with_a_key();
+            let report = db_backup(
+                &paths,
+                dir.path().to_str().unwrap(),
+                true,
+                Globals::default(),
+            )
+            .unwrap()
+            .expect("a real backup");
+            let name = report
+                .file
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(report.file.parent(), Some(dir.path()));
+            assert!(
+                name.len() == "tapectl-YYYYmmddTHHMMSSZ.db".len()
+                    && name.starts_with("tapectl-")
+                    && name.ends_with("Z.db"),
+                "{name}"
+            );
+            assert!(report.file.is_file());
+            assert_eq!(mode_of(&report.file), 0o600);
+            assert_eq!(
+                report.keys_dir.as_deref(),
+                Some(report.file.with_extension("keys").as_path())
+            );
+        }
+
+        /// Issue #459 item 4: `db backup X` wrote X at the process umask
+        /// (0644 under the usual 022), the whole catalog readable by every
+        /// local user. The file is created 0600, with the private-key
+        /// directory beside it 0700 (it already was: `copy_dir_all`).
+        #[test]
+        fn a_new_backup_file_is_0600_and_so_is_its_key_directory_0700() {
+            let (_tmp, paths) = temp_home_with_a_key();
+            let dest_tmp = TempDir::new().unwrap();
+            let dest = dest_tmp.path().join("fresh.db");
+            assert!(!dest.exists());
+
+            db_backup(&paths, dest.to_str().unwrap(), true, Globals::default())
+                .unwrap()
+                .expect("a real backup");
+
+            assert_eq!(mode_of(&dest), 0o600);
+            assert_eq!(mode_of(&dest.with_extension("keys")), 0o700);
+            let siblings: Vec<String> = fs::read_dir(dest_tmp.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                !siblings.iter().any(|n| n.ends_with("-journal")),
+                "no journal sidecar is left behind: {siblings:?}"
+            );
+        }
+
+        /// A dry run copies nothing, so it has no size to report.
+        #[test]
+        fn a_dry_run_reports_no_copy() {
+            let (_tmp, paths) = temp_home_with_a_key();
+            let dest_tmp = TempDir::new().unwrap();
+            let dest = dest_tmp.path().join("backup.db");
+            let report = db_backup(
+                &paths,
+                dest.to_str().unwrap(),
+                true,
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .unwrap();
+            assert!(report.is_none());
+            assert!(!dest.exists());
+        }
+
+        #[test]
+        fn with_include_keys_but_no_keys_dir_present_does_not_error() {
+            let tmp = TempDir::new().unwrap();
+            let paths = TapectlPaths::new(tmp.path().join(".tapectl"));
+            paths.ensure_dirs().unwrap();
+            drop(crate::db::open(&paths.db_file).unwrap());
+            // keys_dir legitimately doesn't exist — e.g. an operator tenant
+            // with keys generated some other way, or a very fresh home.
+            fs::remove_dir_all(&paths.keys_dir).unwrap();
+
+            let dest_tmp = TempDir::new().unwrap();
+            let dest = dest_tmp.path().join("backup.db");
+
+            let report = db_backup(&paths, dest.to_str().unwrap(), true, Globals::default())
+                .expect("a missing keys_dir must not turn --include-keys into an error")
+                .expect("a real backup reports what it copied");
+
+            assert!(dest.exists());
+            assert_eq!(
+                report.keys_dir, None,
+                "nothing was copied, so no directory to name"
+            );
+            assert_eq!(report.keys_bytes, 0);
+            assert!(!dest.with_extension("keys").exists());
+        }
+
+        /// ADR-0012 item 347: the events `db_backup` brought here from
+        /// `cli/operations.rs` print the target they always printed. `main`'s
+        /// stderr layer and the session-log tee both print an event's target,
+        /// so a target that followed the move would change these lines (the
+        /// WARN one on stderr at the default level). Each event is driven for
+        /// real, under a subscriber built as `main`'s is; the positive control
+        /// is an event with no target, which shows this module's own.
+        #[test]
+        fn the_moved_backup_events_keep_their_operations_rs_target() {
+            use std::sync::{Arc, Mutex};
+            use tracing_subscriber::prelude::*;
+
+            #[derive(Clone, Default)]
+            struct Buffer(Arc<Mutex<Vec<u8>>>);
+            impl std::io::Write for Buffer {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let buffer = Buffer::default();
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer({
+                        let b = buffer.clone();
+                        move || b.clone()
+                    })
+                    .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG),
+            );
+            let (_tmp, paths) = temp_home_with_a_key();
+            let dest_tmp = TempDir::new().unwrap();
+            let with_keys = dest_tmp.path().join("with-keys.db");
+            let without_keys = dest_tmp.path().join("without-keys.db");
+            // The other db_backup tests run these same events on other
+            // threads. While this subscriber is the only dispatcher
+            // registered, tracing-core rebuilds a callsite's interest from
+            // the registering thread's own default (none on those threads)
+            // and caches "never", which drops the event here too. A second
+            // live dispatcher makes every rebuild ask all of them, this one
+            // included; the rebuild inside the scope fixes any callsite
+            // cached before it.
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::callsite::rebuild_interest_cache();
+                db_backup(
+                    &paths,
+                    with_keys.to_str().unwrap(),
+                    true,
+                    Globals::default(),
+                )
+                .unwrap()
+                .expect("a real backup");
+                db_backup(
+                    &paths,
+                    without_keys.to_str().unwrap(),
+                    false,
+                    Globals::default(),
+                )
+                .unwrap()
+                .expect("a real backup");
+                tracing::warn!("A6-control");
+            });
+            let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            let line_of = |needle: &str| -> String {
+                text.lines()
+                    .find(|l| l.contains(needle))
+                    .unwrap_or_else(|| panic!("no event says {needle:?}:\n{text}"))
+                    .to_string()
+            };
+            for needle in [
+                "private key material copied to backup destination",
+                "--include-keys not set; private keys were not copied",
+                "database backup complete",
+            ] {
+                let line = line_of(needle);
+                assert!(
+                    line.contains(" tapectl::cli::operations: "),
+                    "{needle}: printed under another target: {line}"
+                );
+            }
+            let control = line_of("A6-control");
+            assert!(
+                control.contains(" tapectl::db::maintenance::tests::db_backup_keys: "),
+                "positive control: an event with no target prints its module: {control}"
+            );
+        }
+    }
+
+    /// Issue #177: the pre-fix `db_fsck` hand-rolled exactly two orphan
+    /// scans (`writes.volume_id`, `stage_slices.stage_set_id`) out of 35
+    /// FK edges the schema declares, so a database with orphans anywhere
+    /// else reported clean. This fixture orphans four OTHER edges the old
+    /// scans never looked at.
+    ///
+    /// Negative control (pre-fix HEAD): `db_fsck(&conn, false).unwrap()`
+    /// returns `issues.is_empty() == true` for this exact fixture.
+    #[test]
+    fn fsck_reports_orphans_on_edges_the_old_scans_ignored() {
+        let conn = crate::db::open_memory().unwrap();
+
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+
+        // A valid cartridge and location so only the ONE targeted column
+        // on each orphan row dangles -- never two edges confused as one.
+        conn.execute(
+            "INSERT INTO cartridges (barcode, media_type, nominal_capacity)
+             VALUES ('BC-ORPHAN', 'LTO-6', 2500000000000)",
+            [],
+        )
+        .unwrap();
+        let cart_id = conn.last_insert_rowid();
+
+        conn.execute("INSERT INTO locations (name) VALUES ('loc-orphan')", [])
+            .unwrap();
+        let loc_id = conn.last_insert_rowid();
+
+        // snapshots.unit_id -> units: dangling.
+        conn.execute(
+            "INSERT INTO snapshots (unit_id, version, source_path)
+             VALUES (99999, 1, '/nonexistent')",
+            [],
+        )
+        .unwrap();
+
+        // file_versions.snapshot_id -> snapshots: dangling, on a WITHOUT
+        // ROWID table, whose violations `pragma_foreign_key_check` reports
+        // with a NULL rowid (migration 030). (This edge was files ->
+        // snapshots until 030, and manifest_entries -> manifests until 027
+        // dropped both tables, issue #372.)
+        conn.execute(
+            "INSERT INTO file_versions (snapshot_id, path_id, kind, size_bytes)
+             VALUES (99999, 99999, 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        // cartridge_volumes.volume_id -> volumes: dangling.
+        conn.execute(
+            "INSERT INTO cartridge_volumes (cartridge_id, volume_id) VALUES (?1, 99999)",
+            [cart_id],
+        )
+        .unwrap();
+
+        // volume_deposits.volume_id -> volumes: dangling.
+        conn.execute(
+            "INSERT INTO volume_deposits (volume_id, location_id) VALUES (99999, ?1)",
+            [loc_id],
+        )
+        .unwrap();
+
+        conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+
+        let report = db_fsck(&conn, false, false).unwrap();
+        assert!(report.integrity_ok);
+        assert_eq!(report.repaired, 0, "a dry run must delete nothing");
+
+        let has_edge = |child: &str, parent: &str| {
+            report
+                .issues
+                .iter()
+                .any(|i| i.contains(child) && i.contains(parent))
+        };
+        assert!(
+            has_edge("snapshots", "units"),
+            "issues: {:?}",
+            report.issues
+        );
+        assert!(
+            has_edge("file_versions", "snapshots"),
+            "issues: {:?}",
+            report.issues
+        );
+        assert!(
+            has_edge("file_versions", "paths"),
+            "issues: {:?}",
+            report.issues
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.contains("file_versions") && i.contains("(by snapshot_id)")),
+            "a WITHOUT ROWID table's orphan is named by its key: {:?}",
+            report.issues
+        );
+
+        // And `--repair` removes it, by its key.
+        let repaired = db_fsck(&conn, true, false).unwrap();
+        assert_eq!(repaired.repaired, 4, "the four orphans: {repaired:?}");
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM file_versions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "the orphaned file_versions row is deleted");
+        assert!(
+            db_fsck(&conn, false, false).unwrap().issues.is_empty(),
+            "clean after the repair"
+        );
+        assert!(
+            has_edge("cartridge_volumes", "volumes"),
+            "issues: {:?}",
+            report.issues
+        );
+        assert!(
+            has_edge("volume_deposits", "volumes"),
+            "issues: {:?}",
+            report.issues
+        );
+    }
+
+    /// Issue #177: `--repair`'s naive DELETEs failed with a bare
+    /// `FOREIGN KEY constraint failed` whenever an orphan row had children
+    /// of its own -- exactly the shape a real corrupt catalog has, and the
+    /// only shape `--repair` exists to fix. This fixture builds a `writes`
+    /// row orphaned on `volumes` with a `write_positions` child and a
+    /// `verification_results` grandchild (via that child), plus a
+    /// `stage_slices` row orphaned on `stage_sets` referenced by a second
+    /// `write_positions` row.
+    ///
+    /// Negative control (pre-fix HEAD): `db_fsck(&conn, true)` returns
+    /// `Err` whose text contains `FOREIGN KEY constraint failed`, and every
+    /// orphan row is left in place.
+    #[test]
+    fn fsck_repair_deletes_children_before_parents() {
+        let conn = crate::db::open_memory().unwrap();
+
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator) VALUES ('t1', 0)",
+            [],
+        )
+        .unwrap();
+        let tenant_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO units (uuid, name, tenant_id) VALUES ('u-1', 'unit1', ?1)",
+            [tenant_id],
+        )
+        .unwrap();
+        let unit_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO snapshots (unit_id, version, source_path) VALUES (?1, 1, '/src')",
+            [unit_id],
+        )
+        .unwrap();
+        let snap_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO stage_sets (snapshot_id, slice_size) VALUES (?1, 1048576)",
+            [snap_id],
+        )
+        .unwrap();
+        let stage_set_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes,
+                                       encrypted_bytes, sha256_plain, sha256_encrypted)
+             VALUES (?1, 0, 1, 1, 'aa', 'bb')",
+            [stage_set_id],
+        )
+        .unwrap();
+        let slice_valid_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status)
+             VALUES ('vol1', 'lto', 'drive0', 1000000, 'sealed')",
+            [],
+        )
+        .unwrap();
+        let volume_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO verification_sessions (volume_id, verify_type, outcome)
+             VALUES (?1, 'full', 'passed')",
+            [volume_id],
+        )
+        .unwrap();
+        let session_id = conn.last_insert_rowid();
+
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+
+        // An orphan stage_slices row -- its OWN stage_set_id dangles.
+        conn.execute(
+            "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes,
+                                       encrypted_bytes, sha256_plain, sha256_encrypted)
+             VALUES (88888, 0, 1, 1, 'cc', 'dd')",
+            [],
+        )
+        .unwrap();
+        let slice_orphan_id = conn.last_insert_rowid();
+
+        // An orphan writes row -- its OWN volume_id dangles.
+        conn.execute(
+            "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+             VALUES (?1, ?2, 99999, 'completed')",
+            params![stage_set_id, snap_id],
+        )
+        .unwrap();
+        let write_orphan_id = conn.last_insert_rowid();
+
+        // write_positions child of the orphan write, pointing at the VALID
+        // slice -- it only dangles once its parent write is deleted.
+        conn.execute(
+            "INSERT INTO write_positions (write_id, stage_slice_id, position)
+             VALUES (?1, ?2, '1')",
+            params![write_orphan_id, slice_valid_id],
+        )
+        .unwrap();
+        let wp_child_id = conn.last_insert_rowid();
+
+        // A second write_positions row referencing the orphan slice
+        // directly -- it only dangles once the orphan slice is deleted.
+        conn.execute(
+            "INSERT INTO write_positions (write_id, stage_slice_id, position)
+             VALUES (?1, ?2, '2')",
+            params![write_orphan_id, slice_orphan_id],
+        )
+        .unwrap();
+        let wp_slice_ref_id = conn.last_insert_rowid();
+
+        // verification_results grandchild of the orphan write, via
+        // wp_child -- only dangles once wp_child is deleted.
+        conn.execute(
+            "INSERT INTO verification_results (session_id, write_position_id, stage_slice_id, result)
+             VALUES (?1, ?2, ?3, 'passed')",
+            params![session_id, wp_child_id, slice_valid_id],
+        )
+        .unwrap();
+        let vr_id = conn.last_insert_rowid();
+
+        conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+
+        let report = db_fsck(&conn, true, false).unwrap();
+        assert!(report.integrity_ok);
+        assert_eq!(
+            report.repaired, 5,
+            "must delete write_orphan, slice_orphan, both write_positions \
+             rows, and the verification_results row -- report: {report:?}"
+        );
+
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "the FK graph must be fully closed after repair"
+        );
+
+        for (table, id) in [
+            ("writes", write_orphan_id),
+            ("stage_slices", slice_orphan_id),
+            ("write_positions", wp_child_id),
+            ("write_positions", wp_slice_ref_id),
+            ("verification_results", vr_id),
+        ] {
+            let left: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE rowid = {id}"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 0, "{table} rowid {id} should have been deleted");
+        }
+
+        let events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE action = 'db_fsck_repair'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1, "a repair must leave exactly one audit event");
+    }
+
+    /// Issue #104: insert orphans into BOTH tables `db_fsck` repairs, then
+    /// repair. Three properties at once: `repaired` is a row count (3, not
+    /// the old category count of 2), both tables are actually emptied by
+    /// the one transaction, and exactly one `events` row records it.
+    ///
+    /// This is the test that fails against pre-#104 code: it asserted
+    /// `repaired == 2` there, and found no event at all.
+    ///
+    /// Issue #177 strengthens this test's `issues` expectation (2 -> 4):
+    /// `pragma_foreign_key_check` reports one line per (child, parent,
+    /// constraint) group, and these two `writes` rows dangle on THREE
+    /// parents (volumes, stage_sets, snapshots) while the `stage_slices`
+    /// row dangles on one (stage_sets) -- four groups, not the old two
+    /// hand-kept categories. `repaired == 3` and the single-event
+    /// assertion are unchanged.
+    #[test]
+    fn fsck_repair_is_transactional_row_counted_and_audited() {
+        let conn = crate::db::open_memory().unwrap();
+
+        // Two writes and one stage slice, all pointing at ids that do not
+        // exist. Deliberately asymmetric so a category count (2) and a row
+        // count (3) cannot be confused for each other.
+        //
+        // `db::open*` sets `PRAGMA foreign_keys = ON`, so orphans of this
+        // shape cannot be *created* through tapectl today — they arrive
+        // from an older database, a hand-edited one, or a partial restore,
+        // which is exactly the population `fsck` exists to serve. The
+        // pragma is dropped only to build the fixture, then restored so
+        // the repair itself runs under production FK semantics.
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        for set_id in [9001, 9002] {
+            conn.execute(
+                "INSERT INTO writes (volume_id, stage_set_id, snapshot_id, status)
+                 VALUES (9999, ?1, 9999, 'completed')",
+                params![set_id],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes,
+                                       encrypted_bytes, sha256_plain, sha256_encrypted,
+                                       staging_path)
+             VALUES (9999, 0, 1, 1, 'aa', 'bb', '/nonexistent/orphan.age')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+
+        // Without --repair: reported, not touched.
+        let dry = db_fsck(&conn, false, false).unwrap();
+        assert!(dry.integrity_ok, "in-memory db must pass integrity_check");
+        assert_eq!(dry.issues.len(), 4, "issues: {:?}", dry.issues);
+        assert_eq!(dry.repaired, 0, "a dry run must delete nothing");
+
+        let report = db_fsck(&conn, true, false).unwrap();
+        assert!(report.integrity_ok);
+        assert_eq!(
+            report.repaired, 3,
+            "`repaired` counts deleted rows (2 writes + 1 slice), not the \
+             two categories they fall into"
+        );
+
+        for table in ["writes", "stage_slices"] {
+            let left: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "{table} still holds orphans after repair");
+        }
+
+        let events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE action = 'db_fsck_repair'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1, "a repair must leave exactly one audit event");
+
+        // A repair that finds nothing must not log an event.
+        let noop = db_fsck(&conn, true, false).unwrap();
+        assert_eq!(noop.repaired, 0);
+        let events_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE action = 'db_fsck_repair'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(events_after, 1, "a no-op repair must not log an event");
+    }
+
+    /// The clean-database predicate, pinned on its own. A healthy SQLite
+    /// database returns exactly one `integrity_check` row reading `ok` —
+    /// never zero rows — so `integrity_ok` must not be derived from
+    /// emptiness. The genuinely-corrupt multi-row path is NOT covered here:
+    /// it needs a real damaged file, which the ungated suite cannot
+    /// synthesize portably.
+    #[test]
+    fn fsck_integrity_ok_on_a_clean_database() {
+        let conn = crate::db::open_memory().unwrap();
+        let report = db_fsck(&conn, false, false).unwrap();
+        assert!(report.integrity_ok);
+        assert!(report.issues.is_empty(), "issues: {:?}", report.issues);
+    }
+
+    /// A catalog at `db_file` that opens but fails SQLite's integrity check,
+    /// holding one orphan `units` row (its tenant is gone): two indexes are
+    /// given each other's b-tree. Returned on a plain connection, as
+    /// `db::open_for_repair` gives `db fsck --repair` one.
+    fn damaged_catalog_with_an_orphan(db_file: &Path) -> (Connection, i64) {
+        {
+            let conn = crate::db::open(db_file).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            conn.execute(
+                "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
+                 VALUES ('u-orphan', 'orphan-unit', 99999, 'mtime_size', 1, 'active')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE zz_a (x); CREATE INDEX zz_ai ON zz_a (x);
+                 INSERT INTO zz_a VALUES (1), (2), (3);
+                 CREATE TABLE zz_b (y); CREATE INDEX zz_bi ON zz_b (y);
+                 INSERT INTO zz_b VALUES ('p'), ('q');",
+            )
+            .unwrap();
+            let root = |name: &str| -> i64 {
+                conn.query_row(
+                    "SELECT rootpage FROM sqlite_master WHERE name = ?1",
+                    [name],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            let (a, b) = (root("zz_ai"), root("zz_bi"));
+            conn.execute_batch("PRAGMA writable_schema = ON").unwrap();
+            conn.execute(
+                "UPDATE sqlite_master SET rootpage = ?1 WHERE name = 'zz_ai'",
+                [b],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sqlite_master SET rootpage = ?1 WHERE name = 'zz_bi'",
+                [a],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA writable_schema = OFF").unwrap();
+        }
+        let conn = Connection::open(db_file).unwrap();
+        let orphan: i64 = conn
+            .query_row("SELECT id FROM units WHERE name = 'orphan-unit'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        (conn, orphan)
+    }
+
+    /// Issue #530 (ADR-0012 item 249): `db fsck --repair` refuses on a
+    /// catalog that fails SQLite's integrity check, its dry run too, and
+    /// deletes nothing: the orphan it reports is still there, and no repair
+    /// event is written. A plain `db fsck` still reports both findings. On
+    /// the parent the repair ran and deleted the orphan.
+    #[test]
+    fn fsck_repair_refuses_on_a_failed_integrity_check() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, orphan) = damaged_catalog_with_an_orphan(&tmp.path().join("tapectl.db"));
+
+        let report = db_fsck(&conn, false, false).unwrap();
+        assert!(
+            !report.integrity_ok,
+            "the fixture must fail the integrity check"
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.starts_with("foreign_key_check: 1 row in units")),
+            "{:?}",
+            report.issues
+        );
+
+        for dry_run in [false, true] {
+            let err = db_fsck(&conn, true, dry_run).expect_err("a repair must be refused");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("db fsck --repair refuses")
+                    && msg.contains("fails SQLite's integrity check")
+                    && msg.contains("Nothing was deleted")
+                    && msg.contains("foreign_key_check: 1 row in units"),
+                "dry_run={dry_run}: {msg}"
+            );
+            crate::cli::remedy_commands::assert_names_parsing_commands(
+                &msg,
+                &[("<backup>", "/b/t.db")],
+                &["tapectl db import /b/t.db", "tapectl db fsck"],
+            );
+        }
+        let left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM units WHERE id = ?1",
+                params![orphan],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 1, "a refused repair deletes nothing");
+        let events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE action = 'db_fsck_repair'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 0);
+    }
+
+    /// Issue #530: what a repair deleted can be identified afterwards. The
+    /// report and the `db_fsck_repair` event name each row (the parent's
+    /// event held per-table counts only), a WITHOUT ROWID table's by its
+    /// key.
+    #[test]
+    fn fsck_repair_names_each_row_it_deleted() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        for set_id in [9001, 9002] {
+            conn.execute(
+                "INSERT INTO writes (volume_id, stage_set_id, snapshot_id, status)
+                 VALUES (9999, ?1, 9999, 'completed')",
+                params![set_id],
+            )
+            .unwrap();
+        }
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM writes ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+
+        let report = db_fsck(&conn, true, false).unwrap();
+        let mut deleted = report.deleted.clone();
+        deleted.sort();
+        assert_eq!(
+            deleted,
+            ids.iter()
+                .map(|id| format!("writes rowid {id}"))
+                .collect::<Vec<_>>()
+        );
+        let detail: String = conn
+            .query_row(
+                "SELECT details FROM events WHERE action = 'db_fsck_repair'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for id in &ids {
+            assert!(
+                detail.contains(&format!("writes rowid {id}")),
+                "the event names each deleted row: {detail}"
+            );
+        }
+    }
+}

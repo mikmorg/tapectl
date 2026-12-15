@@ -2904,7 +2904,7 @@ mod tests {
     /// completed-written to two volumes: `{name}-SEALED` (always
     /// `sealed`) and `{name}-OTHER` (status = `second_volume_status`).
     /// Returns (conn, unit_id). Mirrors
-    /// `operations::tests::adr0004_copy_eligibility::setup_unit_with_two_volumes`
+    /// `unit::command_tests::adr0004_copy_eligibility::setup_unit_with_two_volumes`
     /// — duplicated rather than shared across files, consistent with this
     /// crate's existing per-file test-fixture convention.
     fn setup_unit_with_two_volumes(name: &str, second_volume_status: &str) -> (Connection, i64) {
