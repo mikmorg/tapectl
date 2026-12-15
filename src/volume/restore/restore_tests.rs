@@ -747,13 +747,14 @@ fn restore_file_extracts_only_its_file_with_scratch_inside_to() {
 /// path is scanned.
 #[test]
 fn the_restore_code_never_uses_a_system_temp_directory() {
-    const SOURCES: [(&str, &str); 6] = [
+    const SOURCES: [(&str, &str); 7] = [
         ("restore.rs", include_str!("../restore.rs")),
         ("reader.rs", include_str!("reader.rs")),
         ("supply.rs", include_str!("supply.rs")),
         ("fill.rs", include_str!("fill.rs")),
         ("span.rs", include_str!("span.rs")),
         ("decode.rs", include_str!("decode.rs")),
+        ("request.rs", include_str!("request.rs")),
     ];
     let mut searched = 0;
     for (name, src) in SOURCES {
