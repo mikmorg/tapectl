@@ -244,14 +244,16 @@ stage sets and archive sets), split (a unit is never split by hand), allow
 spanning (Layout 2's opt-in, gone)
 
 **Range**:
-The run of one stage set's slices on one volume (1.7.0, ADR-0012 items
+The unbroken stretch of one stage set's slices on one volume (1.7.0, ADR-0012 items
 121-127). A Spanning version is held as ranges on several volumes, each tape
 holding at most one unbroken range of a stage set, in slice order. Its
 `writes` row is `range`: it counts towards a Copy slice by slice, and the
 version is as covered as its least-covered slice.
-_Avoid_: piece, part, fragment, chunk (an age chunk is 64 KiB of ciphertext)
+_Avoid_: run (a Run is one member's slices), piece, part, fragment, chunk (an age chunk is 64 KiB
+of ciphertext)
 
 **Owed run**:
+(The ruled name, item 343, though it is a stretch of a stage set's slices, not a Run.)
 The slices of a spanning stage set that a tape still owes: from its lowest
 slice short of the copy floor to its highest, inclusive, once the set has a
 Range on a sealed volume (a slice between them that is not owed is written
