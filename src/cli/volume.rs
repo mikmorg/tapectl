@@ -12,7 +12,9 @@ use crate::tape::contact::Operation;
 use crate::tape::contact_runner::{DriveOpen, ReadCheck};
 use crate::volume::write::{self, Initialized};
 
+pub(crate) mod import;
 pub(crate) mod retire;
+pub use import::volume_import;
 pub use retire::{volume_retire, volume_unretire};
 
 pub(crate) const DEFAULT_BLOCK_SIZE: usize = 512 * 1024; // 512 KB
@@ -3735,7 +3737,7 @@ pub fn run(
             device,
             notes,
         } => {
-            crate::cli::operations::volume_import(
+            volume_import(
                 conn,
                 config,
                 label,

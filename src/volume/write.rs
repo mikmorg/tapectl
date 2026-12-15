@@ -23131,7 +23131,7 @@ mod tests {
             );
             // The noun commands `cli::operations` held until A6 step 2, read
             // whole as the files they moved to.
-            let moved: [(&str, &str); 5] = [
+            let moved: [(&str, &str); 6] = [
                 (include_str!("../cli/snapshot.rs"), "pub fn snapshot_purge("),
                 (
                     include_str!("../cli/unit.rs"),
@@ -23146,6 +23146,10 @@ mod tests {
                     "pub fn cartridge_retire(",
                 ),
                 (include_str!("../cli/export.rs"), "pub fn export_unit("),
+                (
+                    include_str!("../cli/volume/import.rs"),
+                    "pub fn volume_import(",
+                ),
             ];
             for (src, control) in moved {
                 assert!(
