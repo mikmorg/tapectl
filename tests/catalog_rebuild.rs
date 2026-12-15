@@ -6695,7 +6695,8 @@ mod tables {
             &from.paths.keys_dir,
             OPERATOR,
         )
-        .unwrap();
+        .unwrap()
+        .identities;
         let scratch = tempfile::tempdir().unwrap();
         rebuild::rebuild_from_store(
             dr,
@@ -6882,7 +6883,8 @@ mod tables {
 
         let tenant =
             tapectl::crypto::keys::load_tenant_identities(&h.conn, &h.paths.keys_dir, TENANT)
-                .unwrap();
+                .unwrap()
+                .identities;
         let of_a = envelopes(&layout_a, &store_a, &tenant);
         let of_b = envelopes(&layout_b, &store_b, &tenant);
         assert_eq!(of_a.len(), 2, "the envelope and its backup");
@@ -6897,7 +6899,8 @@ mod tables {
         // The second copy's operator `catalog.db` carries the same rows.
         let operator =
             tapectl::crypto::keys::load_tenant_identities(&h.conn, &h.paths.keys_dir, OPERATOR)
-                .unwrap();
+                .unwrap()
+                .identities;
         let operator_b = envelopes(&layout_b, &store_b, &operator);
         let (_, _, members) = operator_b
             .iter()

@@ -25641,6 +25641,7 @@ mod layout_3_tables_tests {
         fn identities(&self, tenant: &str) -> Vec<crate::crypto::identity::AnyIdentity> {
             crate::crypto::keys::load_tenant_identities(&self.conn, &self.paths.keys_dir, tenant)
                 .unwrap()
+                .identities
         }
     }
 

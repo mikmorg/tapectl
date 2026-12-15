@@ -1354,10 +1354,10 @@ fn load_identities(
 ) -> Result<Vec<AnyIdentity>> {
     // A key file that cannot be read or parsed is skipped while another
     // identity loads, and named in the refusal when none does (T7).
-    let mut loaded = keys::load_tenant_identities_reporting(conn, &paths.keys_dir, &tenant.name)?;
+    let mut loaded = keys::load_tenant_identities(conn, &paths.keys_dir, &tenant.name)?;
     if !tenant.is_operator {
         if let Some(operator) = queries::get_operator_tenant(conn)? {
-            let op = keys::load_tenant_identities_reporting(conn, &paths.keys_dir, &operator.name)?;
+            let op = keys::load_tenant_identities(conn, &paths.keys_dir, &operator.name)?;
             loaded.identities.extend(op.identities);
             loaded.skipped.extend(op.skipped);
         }

@@ -331,7 +331,8 @@ impl Home {
     fn operator_identities(&self) -> Vec<crate::crypto::identity::AnyIdentity> {
         let ids =
             crate::crypto::keys::load_tenant_identities(&self.conn, &self.paths.keys_dir, OPERATOR)
-                .unwrap();
+                .unwrap()
+                .identities;
         assert!(!ids.is_empty(), "the operator has a key");
         ids
     }

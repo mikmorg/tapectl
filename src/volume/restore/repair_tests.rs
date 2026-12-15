@@ -318,7 +318,9 @@ pub(crate) mod tests {
     fn plain_at(h: &Home, label: &str, set: i64, n: i64) -> Vec<u8> {
         let position = h.position_in(label, set, n);
         let (_, encrypted) = slice_sizes(h, set, n);
-        let identities = keys::load_tenant_identities(&h.conn, &h.paths.keys_dir, TENANT).unwrap();
+        let identities = keys::load_tenant_identities(&h.conn, &h.paths.keys_dir, TENANT)
+            .unwrap()
+            .identities;
         let cipher = &h.tapes[label].files[position][..encrypted];
         let decryptor = age::Decryptor::new(cipher).unwrap();
         let mut reader = decryptor
