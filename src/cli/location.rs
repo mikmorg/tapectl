@@ -3,6 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use tabled::Tabled;
 
+use crate::cli::Globals;
 use crate::db::events;
 use crate::error::{Result, TapectlError};
 
@@ -163,12 +164,12 @@ fn cartridges_at(
 /// it to this dispatcher at all, so `location add`/`location rename`
 /// accepted the flag clap advertises on every subcommand and wrote the row
 /// anyway. `List`/`Info` are reads and have nothing to suppress.
-pub fn run(
-    conn: &Connection,
-    command: &LocationCommands,
-    json_output: bool,
-    dry_run: bool,
-) -> Result<()> {
+pub fn run(conn: &Connection, command: &LocationCommands, globals: Globals) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     match command {
         LocationCommands::Add {
             name,
@@ -734,8 +735,7 @@ mod tests {
                 current: "home".into(),
                 new: "house".into(),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         let req = |name: &str| -> Option<String> {
@@ -828,8 +828,7 @@ mod tests {
                 current: "home".into(),
                 new: "house".into(),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -1519,8 +1518,7 @@ mod tests {
                 description: None,
                 kind: "shelf".to_string(),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -1539,8 +1537,7 @@ mod tests {
                 description: None,
                 kind: "shelf".to_string(),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .expect_err("a duplicate name (once trimmed) must be refused");
         assert!(

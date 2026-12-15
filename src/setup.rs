@@ -1522,8 +1522,7 @@ impl Setup<'_> {
                     description: None,
                     kind: "shelf".to_string(),
                 },
-                false,
-                false,
+                crate::cli::Globals::default(),
             )?;
             self.changed = true;
         }

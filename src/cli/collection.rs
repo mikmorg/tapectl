@@ -3011,8 +3011,7 @@ mod run_tests {
                 description: None,
                 kind: "shelf".into(),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         Home {

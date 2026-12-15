@@ -100,8 +100,7 @@ impl Home {
                     description: None,
                     kind: "shelf".into(),
                 },
-                false,
-                false,
+                crate::cli::Globals::default(),
             )
             .unwrap();
         }

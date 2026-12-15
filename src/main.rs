@@ -662,7 +662,7 @@ fn run(
             cli::catalog::run_with_paths(&conn, &paths, &cfg, command, globals)?;
         }
         Commands::Location { ref command } => {
-            cli::location::run(&conn, command, cli.json, cli.dry_run)?;
+            cli::location::run(&conn, command, globals)?;
         }
         Commands::Drill { ref command } => {
             cli::drill::run(&conn, command, globals)?;
