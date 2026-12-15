@@ -1649,12 +1649,26 @@ pub(crate) struct RunRequest<'a> {
     pub policy_aware: bool,
 }
 
-/// `--init`'s refusal, under `collection run`: a contact refusal `--force`
-/// overrides ends "re-run with --force", but `collection run` has no
-/// `--force` (finding U4, ADR-0012 item 347). That tail becomes the way on
-/// that parses: `volume init LABEL --force` on its own, then the run again
-/// without `--init`. Every other error passes unchanged.
+/// `--init`'s refusal, under `collection run`, which has none of `volume
+/// init`'s own flags (finding U4, ADR-0012 item 347; round 2's U4):
+///
+/// - A contact refusal `--force` overrides ends "re-run with --force". That
+///   tail becomes the way on that parses: `volume init LABEL --force` on its
+///   own, then the run again without `--init`.
+/// - A refusal that names one of [`INIT_ONLY_FLAGS`] alone in backticks (a
+///   barcode another cartridge already wears: `--barcode <sticker>`, or
+///   `--cartridge B` for a cartridge registered by hand) names it as the
+///   `volume init LABEL` line that takes it, then the run again without
+///   `--init`.
+///
+/// Every other error passes unchanged.
 fn init_refusal_under_run(err: TapectlError, collection: &str, label: &str) -> TapectlError {
+    let names_an_init_only_flag = |msg: &str| {
+        msg.split('`')
+            .skip(1)
+            .step_by(2)
+            .any(|span| INIT_ONLY_FLAGS.iter().any(|f| span.starts_with(f)))
+    };
     match err {
         TapectlError::Other(msg) if msg.ends_with(crate::volume::write::RERUN_WITH_FORCE) => {
             let head = &msg[..msg.len() - crate::volume::write::RERUN_WITH_FORCE.len()];
@@ -1664,9 +1678,32 @@ fn init_refusal_under_run(err: TapectlError, collection: &str, label: &str) -> T
                  flags and without --init: `collection run` has no --force."
             ))
         }
+        TapectlError::Other(msg) if names_an_init_only_flag(&msg) => {
+            let named: Vec<String> = msg
+                .split('`')
+                .enumerate()
+                .map(|(i, part)| {
+                    if i % 2 == 1 && INIT_ONLY_FLAGS.iter().any(|f| part.starts_with(f)) {
+                        format!("tapectl volume init {label} {part}")
+                    } else {
+                        part.to_string()
+                    }
+                })
+                .collect();
+            TapectlError::Other(format!(
+                "{} Initialize it on its own that way, and then run `tapectl collection run \
+                 {collection} --label {label}` with this run's other flags and without --init: \
+                 `collection run` names no cartridge or barcode of its own.",
+                named.join("`")
+            ))
+        }
         other => other,
     }
 }
+
+/// The flags `volume init` takes and `collection run` does not, which an
+/// init refusal may name ([`init_refusal_under_run`]).
+const INIT_ONLY_FLAGS: &[&str] = &["--barcode", "--cartridge", "--generation"];
 
 /// `collection run`: the collection, then `--move-to`'s destination, checked
 /// before anything is read or staged; with `--init` the batch planned against
@@ -3375,6 +3412,55 @@ mod run_tests {
             0,
             "nothing staged"
         );
+    }
+
+    /// Finding U4 (round 2; ADR-0012 item 347 Q14): `--init` under
+    /// `collection run` names no barcode and no cartridge, so a chip the
+    /// catalog does not know takes the label as its first barcode, and when
+    /// a cartridge already wears that barcode `volume init`'s refusal says
+    /// `--barcode <sticker>`, or `--cartridge LABEL`, flags `collection run`
+    /// does not have. Under the run each becomes the `volume init` line that
+    /// takes it, then the run again without `--init`. The refusal is the real
+    /// one (`binding::plan_first_barcode`), for a registered row with a chip
+    /// serial of its own and for one hand-registered with none.
+    #[test]
+    fn an_init_refused_for_a_taken_barcode_names_volume_init_with_the_flag() {
+        for serial in [Some("THEIRS0001"), None] {
+            let conn = crate::db::open_memory().unwrap();
+            conn.execute(
+                "INSERT INTO cartridges (barcode, media_type, serial_number, nominal_capacity)
+                 VALUES ('RUN1', 'LTO-6', ?1, 2500000000000)",
+                rusqlite::params![serial],
+            )
+            .unwrap();
+            let refusal = crate::volume::binding::plan_first_barcode(
+                &conn,
+                "RUN1",
+                None,
+                None,
+                Some("MINE0001"),
+                None,
+            )
+            .expect_err("the barcode the label gives is taken");
+            assert!(
+                refusal.to_string().contains("`--barcode <sticker>`"),
+                "positive control, {serial:?}: {refusal}"
+            );
+            let err = init_refusal_under_run(refusal, "keep", "RUN1").to_string();
+            let spans: Vec<&str> = err.split('`').skip(1).step_by(2).collect();
+            assert!(
+                spans.iter().all(|span| !span.starts_with("--")),
+                "{serial:?}: no flag is named alone, as if `collection run` took it: {err}"
+            );
+            let mut expected = vec![
+                "tapectl volume init RUN1 --barcode placeholder",
+                "tapectl collection run keep --label RUN1",
+            ];
+            if serial.is_none() {
+                expected.push("tapectl volume init RUN1 --cartridge RUN1");
+            }
+            crate::cli::remedy_commands::assert_names_parsing_commands(&err, &[], &expected);
+        }
     }
 
     /// A run whose write stops after its init leaves the volume initialized
