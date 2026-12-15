@@ -6328,7 +6328,7 @@ fn carrying_sources(conn: &Connection, rows: &[SpanRow]) -> Result<Vec<(i64, Str
 
 /// The refusal of a slice this tape plans whose staged file was released
 /// (X18; `layout-session.md` "Refusals"): never skipped, because a range
-/// that left it out would not be one unbroken run. It names `volume
+/// that left it out would not be one unbroken stretch. It names `volume
 /// read-slices --from` a volume that holds the slice (#402's shape), and
 /// when none does, the remedy #402 gives an incomplete staged set.
 fn released_slice_refusal(

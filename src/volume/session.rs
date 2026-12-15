@@ -5619,7 +5619,7 @@ pub(crate) enum Split {
 /// `volume-format-v3.md` §5.3): of every slice of `write_id`'s stage set, 1
 /// to N, those `written` on this volume at a position at or before
 /// `ended_after` (K on a short seal, M-1 on a full one). All N: `completed`
-/// (item 93's middle tape). At least one: `range`, the run from the lowest
+/// (item 93's middle tape). At least one: `range`, the stretch from the lowest
 /// to the highest of them. None: [`Split::Unwritten`]. A set with no slice
 /// rows has every slice here.
 pub(crate) fn span_split(conn: &Connection, write_id: i64, ended_after: u32) -> Result<Split> {
