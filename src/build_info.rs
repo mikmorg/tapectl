@@ -129,6 +129,8 @@ mod tests {
         // build identity stays off the tape must not trip this.
         // volume/verify.rs, moved out of write.rs (A5), is read the same way.
         let verify_rs = include_str!("volume/verify.rs");
+        // And volume/recovery.rs, moved out of write.rs (A5) too.
+        let recovery_rs = include_str!("volume/recovery.rs");
         for forbidden in [
             "tapectl_version: crate::build_info::VERSION",
             "tapectl_version: build_info::VERSION",
@@ -141,6 +143,11 @@ mod tests {
             assert!(
                 !verify_rs.contains(forbidden),
                 "volume/verify.rs must never write build_info::VERSION to tape \
+                 (ADR-0012 item 1): found `{forbidden}`"
+            );
+            assert!(
+                !recovery_rs.contains(forbidden),
+                "volume/recovery.rs must never write build_info::VERSION to tape \
                  (ADR-0012 item 1): found `{forbidden}`"
             );
         }

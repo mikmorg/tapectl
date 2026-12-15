@@ -1080,7 +1080,14 @@ mod tests {
             verify_prod.len() < VERIFY.len(),
             "positive control: verify.rs's test module was separated"
         );
-        let prod = format!("{SWEEP}{write_prod}{verify_prod}{runner_prod}");
+        // And the recovery reader and compaction, moved out of write.rs (A5).
+        const RECOVERY: &str = include_str!("../volume/recovery.rs");
+        let recovery_prod = crate::source_walk::production_text(RECOVERY);
+        assert!(
+            recovery_prod.len() < RECOVERY.len(),
+            "positive control: recovery.rs's test module was separated"
+        );
+        let prod = format!("{SWEEP}{write_prod}{verify_prod}{recovery_prod}{runner_prod}");
         assert!(
             prod.contains("fn collect_health_best_effort(")
                 && !prod.contains("warn!(\"{unattributed}\");\n            if let Ok(report)")

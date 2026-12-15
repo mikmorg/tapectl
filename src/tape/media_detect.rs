@@ -1321,6 +1321,17 @@ mod tests {
             !verify_prod.contains("probe_no_medium("),
             "verify.rs must use ensure_medium_loaded, not the bare probe"
         );
+        // volume/recovery.rs, moved out of write.rs (A5), the same.
+        const RECOVERY: &str = include_str!("../volume/recovery.rs");
+        let recovery_prod = crate::source_walk::production_text(RECOVERY);
+        assert!(
+            recovery_prod.len() < RECOVERY.len(),
+            "positive control: split found recovery.rs's tests"
+        );
+        assert!(
+            !recovery_prod.contains("probe_no_medium("),
+            "recovery.rs must use ensure_medium_loaded, not the bare probe"
+        );
     }
 
     // ---- issue #482: the article, and the medium line's pure wording ----

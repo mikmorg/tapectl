@@ -609,6 +609,11 @@ mod tests {
                 "volume/verify.rs",
                 production("volume/verify.rs", include_str!("../volume/verify.rs")),
             ),
+            // volume/recovery.rs, moved out of write.rs (A5).
+            (
+                "volume/recovery.rs",
+                production("volume/recovery.rs", include_str!("../volume/recovery.rs")),
+            ),
         ];
         for (name, src) in &callers {
             for primitive in ["unit_ids_written_to(", "release_if_covered_holding("] {

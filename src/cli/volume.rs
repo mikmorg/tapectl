@@ -6681,6 +6681,22 @@ mod tests {
                 !verify_rs.contains("post_seal::follow"),
                 "volume::verify must not follow a seal"
             );
+            // volume::recovery, moved out of volume::write (A5), the same:
+            // `volume compact-write` reaches `volume_write` from there.
+            let recovery_rs =
+                crate::source_walk::production_text(include_str!("../volume/recovery.rs"));
+            assert!(
+                recovery_rs.contains("pub fn compact_write<'c>("),
+                "positive control: the split kept volume::recovery's production code"
+            );
+            assert!(
+                !recovery_rs.contains("staging::release"),
+                "volume::recovery must not release staging itself"
+            );
+            assert!(
+                !recovery_rs.contains("post_seal::follow"),
+                "volume::recovery must not follow a seal"
+            );
         }
     }
 
