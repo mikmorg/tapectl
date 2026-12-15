@@ -5463,7 +5463,7 @@ fn entry_path(entry: &LayoutEntry) -> Result<&Path> {
 /// 2026-09-23). All three commit together or not at all: a crash can no
 /// longer leave `aborted` rows with no recorded abort, which `volume resume`
 /// would refuse forever (`AbortedAdoption::NoRecordedAbort`). The event's
-/// text has one writer, `write::log_quarantine`, called here on the
+/// text has one writer, `quarantine::log_quarantine`, called here on the
 /// transaction.
 fn record_quarantine(
     conn: &Connection,
@@ -5481,7 +5481,7 @@ fn record_quarantine(
             params![volume_id],
         )?;
         mark_writes_on(&tx, write_ids, "aborted")?;
-        super::write::log_quarantine(&tx, volume_id, label, &reason)?;
+        super::quarantine::log_quarantine(&tx, volume_id, label, &reason)?;
         tx.commit()?;
         Ok(())
     })?;
@@ -10946,7 +10946,7 @@ mod tests {
     /// Issue #324: confirm's Quarantined arm records its own abort — the
     /// `write_quarantined` event lands with `writes.status = 'aborted'`,
     /// with no second call from the caller. Before the fix it was written
-    /// later, by `write::log_quarantine`, so a crash between the two left
+    /// later, by `quarantine::log_quarantine`, so a crash between the two left
     /// `adopt_aborted` with no recorded abort to be later than, forever.
     #[test]
     fn confirm_quarantine_records_its_abort_event_with_the_status_change() {
@@ -10999,7 +10999,7 @@ mod tests {
 
         // And the report path the caller takes afterwards writes nothing
         // more: one abort, one row.
-        let _ = super::super::write::quarantine_error(&q.label, &q.reason);
+        let _ = super::super::quarantine::quarantine_error(&q.label, &q.reason);
         assert_eq!(quarantine_event_count(&sa.conn, sa.volume_id), 1);
     }
 
@@ -11082,7 +11082,7 @@ mod tests {
     }
 
     /// A clean FULL verify, through the production verify path
-    /// (`write::volume_verify_with_store`), recorded now.
+    /// (`verify::volume_verify_with_store`), recorded now.
     fn run_clean_full_verify(sa: &mut SealedAborted) {
         let config = crate::config::Config::default();
         let report = super::super::verify::volume_verify_with_store(

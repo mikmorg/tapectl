@@ -2130,7 +2130,7 @@ fn run_batch(
         report.cleaned.as_ref().map_or(0, |c| c.sets_cleaned) + report.slices.sets_cleaned;
     // ADR-0012 item 216: the run ends as `volume write` does, with what the
     // copy holds and the next copy's command. Best-effort: the copy stands.
-    let summary = crate::volume::write::copy_summary(conn, destination).ok();
+    let summary = crate::volume::recorded::copy_summary(conn, destination).ok();
     let next = crate::cli::volume::next_copy_after(conn, config, destination);
     if json_output {
         let mut doc = serde_json::json!({

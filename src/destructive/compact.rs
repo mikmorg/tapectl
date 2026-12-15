@@ -1,6 +1,6 @@
 //! `volume compact-finish` (R3, #618; ADR-0012 items 329 and 331): a `plan`
 //! that reads the facts and writes nothing, and an `apply` that commits
-//! them. `volume::write::compact_finish` keeps the prompt and the report.
+//! them. `volume::recovery::compact_finish` keeps the prompt and the report.
 
 use rusqlite::{params, Connection};
 

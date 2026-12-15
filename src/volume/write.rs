@@ -19,24 +19,12 @@ use crate::tape::media_detect::MediumDecision;
 
 use crate::store::{OpenMode, Store, TapeStore, Tier};
 
-pub(crate) use super::quarantine::{log_quarantine, quarantine_error};
-pub use super::quarantine::{ConditionCleared, QuarantineEffect};
-pub use super::recorded::{
-    copy_summary, keep_together, recorded_ending, recorded_ranges, units_planned_onto,
-    waiting_units, CopySummary, CopyTape, KeepTogether, RecordedEnding, RecordedRange,
-};
-pub(crate) use super::recovery::{check_recovery_read_space, live_recovery_slices, RecoverySlice};
-pub use super::recovery::{
-    compact_finish, compact_read, compact_write, read_slices, CompactFinishReport,
-    CompactReadReport, ReadSlicesReport, StagedSlice,
-};
+// The write family's request values are re-exported here, beside the three
+// entry points that take them (`write::volume_init(write::InitRequest ..)`),
+// as `volume::restore` re-exports its own (item 347 A2): tests/ and the CLI
+// name them through this path as one public API.
 pub use super::request::{
     CartridgeNaming, InitRequest, ResumeRequest, WriteDrive, WriteFlags, WriteRequest,
-};
-pub(crate) use super::verify::volume_verify_loaded;
-pub use super::verify::{
-    last_full_read_line, volume_identify, volume_identify_corroborated, volume_verify,
-    volume_verify_with_store, Identified, LastFullRead, VerifyReport,
 };
 
 use super::adopt_lost;
@@ -49,6 +37,8 @@ use super::layout_model::{
     PlanClass, PlanItem, SliceCheck, ZoneKind,
 };
 use super::loaded;
+use super::quarantine::quarantine_error;
+use super::recorded::{copy_summary, keep_together};
 use super::session::{
     self, AbortedAdoption, ConfirmOutcome, ContactOutcome, QuarantineReason, ResumeAdmission,
     ResumeOutcome,
@@ -6827,8 +6817,15 @@ mod tests {
     use crate::tape::drive_identity;
     use crate::tape::mam::MamInfo;
     use crate::tape::mam_journal::MamReads;
+    use crate::volume::recorded::{
+        recorded_ending, recorded_ranges, waiting_units, RecordedEnding, RecordedRange,
+    };
+    use crate::volume::recovery::{compact_read, compact_write, read_slices};
     use crate::volume::tape_map;
-    use crate::volume::verify::verify_loaded_with_store;
+    use crate::volume::verify::{
+        verify_loaded_with_store, volume_identify_corroborated, volume_verify_with_store,
+        Identified, VerifyReport,
+    };
     use sha2::{Digest, Sha256};
 
     /// A device path for tests. NOT `/dev/null` and not `/dev/nstN`: no

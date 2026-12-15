@@ -1660,7 +1660,8 @@ pub(crate) mod tests {
         fn compact_finish_refuses_when_the_other_copy_went_before_the_commit() {
             let (conn, db_file, a, other, cart, _tmp) = world();
             retire_the_other_copy_before_the_commit(&db_file);
-            let run = crate::volume::write::compact_finish(&conn, &Config::default(), "L6-A", true);
+            let run =
+                crate::volume::recovery::compact_finish(&conn, &Config::default(), "L6-A", true);
             BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
             let msg = run
                 .expect_err("both last copies retired: the floor must be read again")

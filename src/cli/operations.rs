@@ -618,7 +618,8 @@ pub(crate) mod tests {
             assert_eq!(status_of(&conn, "cartridges", cart), "available");
 
             let (conn, _db, a, _, cart, _tmp) = world();
-            crate::volume::write::compact_finish(&conn, &Config::default(), "L6-A", true).unwrap();
+            crate::volume::recovery::compact_finish(&conn, &Config::default(), "L6-A", true)
+                .unwrap();
             assert_eq!(status_of(&conn, "volumes", a), "retired");
             assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
         }
@@ -719,7 +720,8 @@ pub(crate) mod tests {
                 &db_file,
                 "UPDATE volumes SET status = 'active' WHERE label = 'L6-A'",
             );
-            let run = crate::volume::write::compact_finish(&conn, &Config::default(), "L6-A", true);
+            let run =
+                crate::volume::recovery::compact_finish(&conn, &Config::default(), "L6-A", true);
             take_the_hook();
             let err = run.expect_err("L6-A changed: the write matches nothing");
             assert_the_row_changed(
@@ -801,7 +803,8 @@ pub(crate) mod tests {
 
             let (conn, db_file, a, _, _, _tmp) = world();
             before_the_commit_run(&db_file, unrelated);
-            crate::volume::write::compact_finish(&conn, &Config::default(), "L6-A", true).unwrap();
+            crate::volume::recovery::compact_finish(&conn, &Config::default(), "L6-A", true)
+                .unwrap();
             take_the_hook();
             assert_eq!(status_of(&conn, "volumes", a), "retired");
 
@@ -916,7 +919,8 @@ pub(crate) mod tests {
             refused(&conn, "`cartridge retire`");
 
             let (conn, _, _) = setup("sealed");
-            crate::volume::write::compact_finish(&conn, &Config::default(), LABEL, true).unwrap();
+            crate::volume::recovery::compact_finish(&conn, &Config::default(), LABEL, true)
+                .unwrap();
             refused(&conn, "`volume compact-finish`");
 
             // `volume rewrite`'s own record of retiring its source.

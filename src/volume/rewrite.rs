@@ -89,7 +89,8 @@ use crate::error::{Result, TapectlError};
 use crate::policy::coverage;
 use crate::progress;
 use crate::volume::erase::EraseReport;
-use crate::volume::write::{self, CompactReadReport, Initialized, StagedSlice};
+use crate::volume::recovery::{self, CompactReadReport, StagedSlice};
+use crate::volume::write::{self, Initialized};
 
 // ── The record ──────────────────────────────────────────────────────────────
 
@@ -448,7 +449,7 @@ pub(crate) struct Plan {
     pub source_id: i64,
     pub cartridge_barcode: String,
     pub cartridge_serial: Option<String>,
-    pub slices: Vec<write::RecoverySlice>,
+    pub slices: Vec<recovery::RecoverySlice>,
     pub live_bytes: i64,
     /// Bytes of reclaimable/purged versions on the source: what the rewrite
     /// frees on the cartridge.
@@ -742,7 +743,7 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
         capacity,
     )?;
 
-    let slices = write::live_recovery_slices(conn, source_id)?;
+    let slices = recovery::live_recovery_slices(conn, source_id)?;
     if slices.is_empty() {
         return Err(TapectlError::Other(format!(
             "volume rewrite refused: volume \"{source}\" has no live slices — everything on \
@@ -803,7 +804,7 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
     // Staging has room for the live slices, before a block is read.
     let staging_dir = PathBuf::from(&config.staging.directory);
     let compact_dir = staging_dir.join(format!("compact-{source}"));
-    write::check_recovery_read_space(
+    recovery::check_recovery_read_space(
         &staging_dir,
         &compact_dir,
         &slices,
@@ -1257,7 +1258,7 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
         )?;
         let mut drive = check.open(crate::cli::volume::DEFAULT_BLOCK_SIZE)?;
         let (store, site) = drive.parts();
-        write::compact_read(self.conn, self.config, source, store, site)
+        recovery::compact_read(self.conn, self.config, source, store, site)
     }
 
     fn erase(&self, confirm_label: &str, cartridge_serial: Option<&str>) -> Result<EraseReport> {
@@ -3015,7 +3016,7 @@ mod tests {
                     .execute(&mut Cursor::new(bytes.clone()), bytes.len() as u64, false)
                     .unwrap();
             }
-            let report = write::compact_read(
+            let report = recovery::compact_read(
                 &self.w.conn,
                 &self.w.config,
                 source,
@@ -4814,7 +4815,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(msg.contains("LAST eligible copy"), "volume retire: {msg}");
-        let msg = write::compact_finish(c, &s.w.config, "SRC", true)
+        let msg = recovery::compact_finish(c, &s.w.config, "SRC", true)
             .unwrap_err()
             .to_string();
         assert!(

@@ -11,6 +11,7 @@ use crate::store::Tier;
 use crate::tape::contact::Operation;
 use crate::tape::contact_runner::ReadCheck;
 use crate::volume::write::{self, Initialized};
+use crate::volume::{recorded, recovery, verify};
 
 pub(crate) mod import;
 pub(crate) mod retire;
@@ -1458,7 +1459,7 @@ fn identify_loaded_tape(
     conn: &Connection,
     config: &Config,
     device: &str,
-) -> Result<write::Identified> {
+) -> Result<verify::Identified> {
     identify_loaded_tape_read(conn, config, device).map(|(id, _)| id)
 }
 
@@ -1469,7 +1470,7 @@ fn identify_loaded_tape_read(
     conn: &Connection,
     config: &Config,
     device: &str,
-) -> Result<(write::Identified, Option<String>)> {
+) -> Result<(verify::Identified, Option<String>)> {
     // Issue #166: refuse before the store is opened if this drive cannot
     // read the loaded medium. Proceeds silently with no configured backend
     // (ADR-0010's DR-path leniency).
@@ -1483,7 +1484,7 @@ fn identify_loaded_tape_read(
     // Corroborated (ADR-0012, issue #193) where there is a catalog row to
     // compare against; the bare `volume_identify` stays the DB-less File 0
     // reader the heir path mirrors.
-    let id = write::volume_identify_corroborated(conn, store, site)?;
+    let id = verify::volume_identify_corroborated(conn, store, site)?;
     Ok((id, chip_serial))
 }
 
@@ -1511,7 +1512,7 @@ fn identify_contradiction() -> TapectlError {
 /// keys (ADR-0012 items 212 and 220, finding U2).
 fn identify_json_outcome(
     conn: &Connection,
-    id: &write::Identified,
+    id: &verify::Identified,
     chip_serial: Option<&str>,
 ) -> Result<serde_json::Value> {
     let doc = identify_json(conn, id, chip_serial)?;
@@ -1523,7 +1524,7 @@ fn identify_json_outcome(
 
 fn identify_json(
     conn: &Connection,
-    id: &write::Identified,
+    id: &verify::Identified,
     chip_serial: Option<&str>,
 ) -> Result<serde_json::Value> {
     use crate::volume::loaded::{locate, Located};
@@ -1547,7 +1548,7 @@ fn identify_json(
             let sealed = match sealed_at {
                 None => serde_json::Value::Null,
                 Some(at) => {
-                    let copy = write::copy_summary(conn, &v.label)?;
+                    let copy = recorded::copy_summary(conn, &v.label)?;
                     serde_json::json!({
                         "sealed_at": crate::render::json_time(&at),
                         "short": ended_after.is_some(),
@@ -1989,12 +1990,12 @@ struct WriteDone {
     initialized: Option<Initialized>,
     /// How the tape ended (#420): a short seal's `ended_after` and the units
     /// it cut, read from the catalog once the write returned `Ok`.
-    ending: write::RecordedEnding,
+    ending: recorded::RecordedEnding,
     release: StagingRelease,
     moved: MoveAfterWrite,
     /// What the volume holds, for the summary after `write completed`
     /// (ADR-0012 item 216); `None` when the catalog could not say.
-    summary: Option<write::CopySummary>,
+    summary: Option<recorded::CopySummary>,
     /// What the units the write was for still need, for the next command
     /// it ends with (item 216); `None` when the catalog could not say.
     next: Option<crate::policy::coverage::NextCopy>,
@@ -2088,7 +2089,7 @@ fn write_and_follow(
     // release (which changes no `writes` row) and the move. A catalog that
     // cannot answer is an empty answer, never a failed write: the copy
     // stands (ADR-0012 2026-10-07 item 33).
-    let ending = write::recorded_ending(conn, req.label).unwrap_or_default();
+    let ending = recorded::recorded_ending(conn, req.label).unwrap_or_default();
     // The move as asked (X under `--for-location X`, else `--move-to` as
     // typed), then the release: post_seal's order.
     let post_seal::Followed { moved, release } = post_seal::follow(
@@ -2103,7 +2104,7 @@ fn write_and_follow(
     // ADR-0012 item 216: the summary and the next command, read after the
     // move and the release so the next command judges the tape where it
     // now sits. Best-effort: the copy stands whatever these read.
-    let summary = write::copy_summary(conn, req.label).ok();
+    let summary = recorded::copy_summary(conn, req.label).ok();
     let next = next_copy_after(conn, config, req.label);
     Ok(WriteDone {
         loaded: req.loaded,
@@ -2118,7 +2119,7 @@ fn write_and_follow(
 
 /// What the units a write of `label` was for still need
 /// ([`crate::policy::coverage::next_copy`] over
-/// [`write::units_planned_onto`], the cut ones included): the next command a
+/// [`recorded::units_planned_onto`], the cut ones included): the next command a
 /// copy ends with (ADR-0012 item 216). `None` when the catalog could not
 /// say: the copy stands, and nothing is printed for it.
 pub(crate) fn next_copy_after(
@@ -2126,7 +2127,7 @@ pub(crate) fn next_copy_after(
     config: &Config,
     label: &str,
 ) -> Option<crate::policy::coverage::NextCopy> {
-    write::units_planned_onto(conn, label)
+    recorded::units_planned_onto(conn, label)
         .and_then(|ids| crate::policy::coverage::next_copy(conn, config, &ids))
         .ok()
 }
@@ -2742,7 +2743,7 @@ pub fn run(
             // always was.
             let (label, loaded, report) = match label {
                 Some(label) => {
-                    let report = write::volume_verify(
+                    let report = verify::volume_verify(
                         conn,
                         config,
                         label,
@@ -2753,7 +2754,7 @@ pub fn run(
                     (label.clone(), false, report)
                 }
                 None => {
-                    let (found, report) = write::volume_verify_loaded(
+                    let (found, report) = verify::volume_verify_loaded(
                         conn,
                         config,
                         &device,
@@ -3171,7 +3172,7 @@ pub fn run(
             let check = ReadCheck::check(conn, config, Operation::VolumeReadSlices, &device)?;
             let mut drive = check.open(DEFAULT_BLOCK_SIZE)?;
             let (store, site) = drive.parts();
-            let report = write::read_slices(conn, config, from, unit, *version, store, site)?;
+            let report = recovery::read_slices(conn, config, from, unit, *version, store, site)?;
             if json_output {
                 crate::render::print_json(&serde_json::json!({
                     "from": from, "unit": unit,
@@ -3374,7 +3375,7 @@ pub fn run(
             let check = ReadCheck::check(conn, config, Operation::VolumeCompactRead, &device)?;
             let mut drive = check.open(DEFAULT_BLOCK_SIZE)?;
             let (store, site) = drive.parts();
-            let report = write::compact_read(conn, config, label, store, site)?;
+            let report = recovery::compact_read(conn, config, label, store, site)?;
             if json_output {
                 crate::render::print_json(
                     &serde_json::json!({"label": label, "slices_read": report.slices_read, "bytes_read": report.bytes_read}),
@@ -3409,7 +3410,7 @@ pub fn run(
             let device = write_device(config, device.as_deref())?;
             // Issue #391: `--fill-ceiling` for this write only.
             let config = &config.with_fill_ceiling(*fill_ceiling);
-            write::compact_write(
+            recovery::compact_write(
                 conn,
                 paths,
                 config,
@@ -3448,7 +3449,7 @@ pub fn run(
                      mutating anything; run it interactively (without --force/--yes) to see it.",
                 ));
             }
-            let report = write::compact_finish(conn, config, label, *force || yes)?;
+            let report = recovery::compact_finish(conn, config, label, *force || yes)?;
             if json_output {
                 crate::render::print_json(&serde_json::json!({
                     "label": label,
@@ -3512,7 +3513,7 @@ pub fn run(
             let report = {
                 let mut drive = check.open(DEFAULT_BLOCK_SIZE)?;
                 let (store, site) = drive.parts();
-                write::compact_read(conn, config, label, store, site)?
+                recovery::compact_read(conn, config, label, store, site)?
             };
             println!(
                 "  Read {} ({})",
@@ -3527,7 +3528,7 @@ pub fn run(
             let dest_label = dest_label.as_str();
 
             println!("=== Step 2: Writing compaction slices to \"{dest_label}\" ===");
-            write::compact_write(
+            recovery::compact_write(
                 conn,
                 paths,
                 // Issue #391: `--fill-ceiling` for step 2's write only.
@@ -3568,7 +3569,7 @@ pub fn run(
             // forward — the copy does not stand in item 33's sense — so it
             // keeps its error and its non-zero exit
             // (`compact_step3_outcome`).
-            match write::compact_finish(conn, config, label, *force || yes) {
+            match recovery::compact_finish(conn, config, label, *force || yes) {
                 Ok(report) => {
                     println!("  Volume \"{label}\" retired");
                     if json_output {
@@ -4199,7 +4200,7 @@ fn swap_to_destination_with(
 /// `compact_finish` retired coverage for. Display-only, matching
 /// `cli::volume::retire::print_retire_impact`'s evidence lines -- compaction
 /// retires the source volume exactly like `volume retire` does.
-fn print_compact_finish_evidence(report: &[write::CompactFinishReport]) {
+fn print_compact_finish_evidence(report: &[recovery::CompactFinishReport]) {
     let now = chrono::Utc::now().naive_utc();
     for unit in report {
         if let Some(line) = crate::policy::evidence::describe(&unit.unit_name, &unit.evidence, now)
@@ -4212,7 +4213,9 @@ fn print_compact_finish_evidence(report: &[write::CompactFinishReport]) {
 /// JSON shape for `compact_finish`'s per-unit evidence, mirroring
 /// `destructive::retire_impacts_json`'s `evidence`/`evidence_summary`
 /// fields.
-fn compact_finish_evidence_json(report: &[write::CompactFinishReport]) -> Vec<serde_json::Value> {
+fn compact_finish_evidence_json(
+    report: &[recovery::CompactFinishReport],
+) -> Vec<serde_json::Value> {
     let now = chrono::Utc::now().naive_utc();
     report
         .iter()
@@ -4295,7 +4298,7 @@ pub fn error_contract(command: &VolumeCommands) -> crate::error::ErrorContract {
 /// declined a third code as "a CLI contract nobody asked for", and the
 /// systemd timers' health ping and `first-run.sh` step 13 turned out to be
 /// the ones asking.
-fn verify_exit_code(report: &write::VerifyReport) -> i32 {
+fn verify_exit_code(report: &verify::VerifyReport) -> i32 {
     if report.quarantine.is_some() {
         crate::error::EXIT_VERIFY_MEDIUM_BAD
     } else if report.failed > 0 {
@@ -4619,7 +4622,7 @@ struct VolumeInfo {
     /// The units this volume holds as a range (#478, `writes.status =
     /// 'range'`), each with the run of its slices written here: not a copy
     /// on its own (ADR-0012 item 127). Empty when it holds none.
-    range_units: Vec<write::RecordedRange>,
+    range_units: Vec<recorded::RecordedRange>,
     notes: Option<String>,
     unit_count: i64,
     unit_total_bytes: i64,
@@ -4767,7 +4770,7 @@ fn volume_info(conn: &Connection, label: &str, include_units: bool) -> Result<Vo
         rusqlite::params![vol_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    let range_units = write::recorded_ranges(conn, label)?;
+    let range_units = recorded::recorded_ranges(conn, label)?;
 
     // Units carried: one row per unit, aggregated across every completed
     // write of it that landed on THIS volume. Sorted largest-first so the
@@ -5109,14 +5112,14 @@ fn render_ending_line(ended_after: Option<i64>, whole_units: i64) -> Option<Stri
 /// range, each with its run of slices. Not "Units carried", which counts
 /// whole copies: a range is a copy only together with the tapes that hold
 /// the unit's other slices (ADR-0012 item 127). `None` when it holds none.
-fn render_range_line(ranges: &[write::RecordedRange]) -> Option<String> {
+fn render_range_line(ranges: &[recorded::RecordedRange]) -> Option<String> {
     (!ranges.is_empty()).then(|| {
         format!(
             "  Ranges:      {} (unbroken stretches of a unit's slices, each a copy only with the \
              tapes that hold the rest)",
             ranges
                 .iter()
-                .map(write::RecordedRange::describe)
+                .map(recorded::RecordedRange::describe)
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -5474,10 +5477,10 @@ fn planned_index_bytes(
 /// `volume verify`'s line per mismatch, with its classification (issue
 /// #234): without it the operator has to know which kind names are
 /// quarantine-grade to read the summary below them. The classification is
-/// the verdict's own ([`write::VerifyReport::proves_medium_bad`]): on a
+/// the verdict's own ([`verify::VerifyReport::proves_medium_bad`]): on a
 /// verify whose seal and catalog disagree about where the tape ended (#420)
 /// every line says "not medium evidence", as the verify quarantined nothing.
-fn verify_mismatch_lines(report: &write::VerifyReport) -> Vec<String> {
+fn verify_mismatch_lines(report: &verify::VerifyReport) -> Vec<String> {
     report
         .mismatches
         .iter()
@@ -5506,7 +5509,7 @@ fn verify_mismatch_lines(report: &write::VerifyReport) -> Vec<String> {
 /// drift — by the verdict's own classification, so `proves_medium_bad` is
 /// false throughout when the seal and the catalog disagree about where the
 /// tape ended (#420).
-fn verify_mismatches_json(report: &write::VerifyReport) -> Vec<serde_json::Value> {
+fn verify_mismatches_json(report: &verify::VerifyReport) -> Vec<serde_json::Value> {
     report
         .mismatches
         .iter()
@@ -5752,7 +5755,7 @@ mod tests {
             created_at: "2026-11-04T00:00:00Z",
             cartridge_identity_source: Some("mam"),
         });
-        let id = write::Identified {
+        let id = verify::Identified {
             text: file0.clone(),
             contradiction: None,
             catalog_note: Some("catalog: this tape is volume \"L6-0001\" (status sealed)".into()),
@@ -5817,7 +5820,7 @@ mod tests {
     #[test]
     fn identify_json_with_a_contradiction_is_one_document() {
         let conn = crate::db::open_memory().unwrap();
-        let id = write::Identified {
+        let id = verify::Identified {
             text: "[volume]\nlabel = \"L6-0001\"\n".into(),
             contradiction: Some("File 0 names another volume".into()),
             catalog_note: None,
@@ -5839,7 +5842,7 @@ mod tests {
             .unwrap()
             .contains("the loaded tape and the catalog disagree"));
 
-        let quiet = write::Identified {
+        let quiet = verify::Identified {
             contradiction: None,
             ..id
         };
@@ -5869,7 +5872,7 @@ mod tests {
             actual: "11".into(),
         };
 
-        let alone = write::VerifyReport {
+        let alone = verify::VerifyReport {
             mismatches: vec![hash.clone()],
             ..Default::default()
         };
@@ -5881,7 +5884,7 @@ mod tests {
         );
         assert_eq!(verify_mismatches_json(&alone)[0]["proves_medium_bad"], true);
 
-        let disagreeing = write::VerifyReport {
+        let disagreeing = verify::VerifyReport {
             mismatches: vec![hash, ending],
             ..Default::default()
         };
@@ -5943,7 +5946,7 @@ mod tests {
         use super::*;
         use crate::volume::build::{BuildSlice, BuildUnit, UnitSpan};
         use crate::volume::layout_model::{Placed, Placement, PlanClass};
-        use crate::volume::write::{CopyTape, KeepTogether, RecordedEnding, RecordedRange};
+        use crate::volume::recorded::{CopyTape, KeepTogether, RecordedEnding, RecordedRange};
 
         fn unit(name: &str, slices: std::ops::RangeInclusive<i64>) -> BuildUnit {
             BuildUnit {
@@ -8296,7 +8299,9 @@ mod tests {
             let start = SRC.find("VolumeCommands::Compact {\n").unwrap();
             let arm = &SRC[start..start + SRC[start..].find("VolumeCommands::Deposit").unwrap()];
             assert!(
-                arm.contains("match write::compact_finish(conn, config, label, *force || yes) {"),
+                arm.contains(
+                    "match recovery::compact_finish(conn, config, label, *force || yes) {"
+                ),
                 "{arm}"
             );
             assert!(
@@ -8691,9 +8696,9 @@ mod tests {
                 return Err("the swap is not an unconditional statement of the arm".into());
             }
             let (read, swap, write) = (
-                code.find("write::compact_read(").ok_or("no step 1")?,
+                code.find("recovery::compact_read(").ok_or("no step 1")?,
                 code.find(SWAP).unwrap(),
-                code.find("write::compact_write(").ok_or("no step 2")?,
+                code.find("recovery::compact_write(").ok_or("no step 2")?,
             );
             if !(read < swap && swap < write) {
                 return Err("the swap is not between step 1's read and step 2's write".into());
@@ -8747,9 +8752,9 @@ mod tests {
             // three ways back to the bug.
             let good = "        VolumeCommands::Compact {\n            to,\n        } => {\n            \
                         let to = refuse_unattended_compact(tty, label, to.as_deref())?;\n            \
-                        let report = write::compact_read(conn)?;\n            \
+                        let report = recovery::compact_read(conn)?;\n            \
                         let dest_label = swap_to_destination(to.as_deref(), label, &device)?;\n            \
-                        write::compact_write(conn, &dest_label)?;\n        }\n";
+                        recovery::compact_write(conn, &dest_label)?;\n        }\n";
             assert_eq!(swap_is_unconditional(good), Ok(()), "calibration");
             for (shape, bad) in [
                 (
@@ -9110,7 +9115,7 @@ mod tests {
 
     #[test]
     fn verify_exit_code_clean_report_is_success() {
-        let report = write::VerifyReport {
+        let report = verify::VerifyReport {
             checked: 10,
             passed: 10,
             failed: 0,
@@ -9126,7 +9131,7 @@ mod tests {
     /// verify that could read nothing must not report success) stands.
     #[test]
     fn verify_exit_code_a_failure_that_proved_nothing_is_inconclusive() {
-        let report = write::VerifyReport {
+        let report = verify::VerifyReport {
             checked: 10,
             passed: 9,
             failed: 1,
@@ -9141,7 +9146,7 @@ mod tests {
 
     #[test]
     fn verify_exit_code_all_failed_without_medium_evidence_is_inconclusive() {
-        let report = write::VerifyReport {
+        let report = verify::VerifyReport {
             checked: 3,
             passed: 0,
             failed: 3,
@@ -9166,12 +9171,12 @@ mod tests {
     /// verify outcome whose remedy is another cartridge.
     #[test]
     fn verify_exit_code_a_quarantine_is_medium_bad() {
-        let report = write::VerifyReport {
+        let report = verify::VerifyReport {
             checked: 10,
             passed: 9,
             failed: 1,
             mismatches: vec![a_proving_mismatch()],
-            quarantine: Some(write::QuarantineEffect {
+            quarantine: Some(crate::volume::quarantine::QuarantineEffect {
                 previous_condition: "ok".into(),
                 proof: vec![a_proving_mismatch()],
             }),
@@ -9189,12 +9194,12 @@ mod tests {
     /// change this time.
     #[test]
     fn verify_exit_code_a_reconfirmed_quarantine_is_still_medium_bad() {
-        let report = write::VerifyReport {
+        let report = verify::VerifyReport {
             checked: 10,
             passed: 9,
             failed: 1,
             mismatches: vec![a_proving_mismatch()],
-            quarantine: Some(write::QuarantineEffect {
+            quarantine: Some(crate::volume::quarantine::QuarantineEffect {
                 previous_condition: "quarantined".into(),
                 proof: vec![a_proving_mismatch()],
             }),
@@ -9210,7 +9215,7 @@ mod tests {
     fn verify_exit_code_empty_report_is_success() {
         // A volume with zero checkable slices (degenerate but not a
         // failure) must not be reported as a violation.
-        let report = write::VerifyReport::default();
+        let report = verify::VerifyReport::default();
         assert_eq!(verify_exit_code(&report), crate::error::EXIT_SUCCESS);
     }
 

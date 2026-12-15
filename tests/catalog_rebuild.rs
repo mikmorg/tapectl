@@ -6453,7 +6453,7 @@ mod tables {
     use tapectl::volume::format;
     use tapectl::volume::layout_model::{KeyAvailability, Layout, SliceCheck, ZoneKind};
     use tapectl::volume::session::{ConfirmOutcome, ExecuteOutcome};
-    use tapectl::volume::{index, write};
+    use tapectl::volume::{index, recovery, write};
 
     use super::*;
 
@@ -6719,7 +6719,7 @@ mod tables {
     /// `volume read-slices` of the rebuilt unit from `store` into a staging
     /// directory of its own.
     fn stage_again(dr: &Connection, store: &mut MemStore, label: &str, staging: &std::path::Path) {
-        write::read_slices(
+        recovery::read_slices(
             dr,
             &config(staging),
             label,
@@ -7349,14 +7349,14 @@ fn an_unreadable_seal_row_changed_since_is_not_promoted() {
 fn full_verify(
     conn: &rusqlite::Connection,
     vol: &mut SealedVolume,
-) -> tapectl::volume::write::VerifyReport {
+) -> tapectl::volume::verify::VerifyReport {
     let site = ContactSite::new(
         cfg(),
         Operation::VolumeVerify,
         "memstore",
         Medium::NoBackend,
     );
-    tapectl::volume::write::volume_verify_with_store(
+    tapectl::volume::verify::volume_verify_with_store(
         conn,
         &mut vol.store,
         LABEL,

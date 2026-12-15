@@ -999,7 +999,7 @@ impl Follow<crate::volume::raw::RawRestoreReport> for RawFollow<'_> {
 /// the contact corroboration through the tar extract.
 ///
 /// Split at the store seam for the reason ADR-0006 gives generally and
-/// [`crate::volume::write::volume_verify_with_store`] already demonstrates:
+/// [`crate::volume::verify::volume_verify_with_store`] already demonstrates:
 /// with a `&mut dyn Store` the contact discipline is exercisable against a
 /// `MemStore` with no hardware, which is the only way to prove that restore
 /// actually corroborates (issue #193: "a contact that skips corroboration is
