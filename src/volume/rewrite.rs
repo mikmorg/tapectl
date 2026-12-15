@@ -3449,7 +3449,7 @@ mod tests {
     fn snapshot_delete_still_refuses_a_held_sets_snapshot() {
         let s = scene(1);
         held_after_erase(&s, &s.keepsake, "NEW");
-        let err = crate::cli::operations::snapshot_delete(&s.w.conn, "keepsake", 1, true, false)
+        let err = crate::cli::snapshot::snapshot_delete(&s.w.conn, "keepsake", 1, true, false)
             .expect_err("a snapshot with a completed write cannot be deleted");
         assert!(err.to_string().contains("completed write"), "{err}");
         assert_eq!(set_status(&s.w.conn, s.keepsake.stage_set_id), "staged");
