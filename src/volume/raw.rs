@@ -3,7 +3,7 @@
 //! emergency path (`tapectl-design-v4_0.md` §5, lines 1223/1929/1943).
 //!
 //! Deliberately mirrors `volume::write::volume_identify`'s DB-less shape:
-//! `restore_raw` takes no `rusqlite::Connection` anywhere in its call chain.
+//! `restore_raw_selected` takes no `rusqlite::Connection` anywhere in its call chain.
 //! That is the entire point of this command existing — `volume::write::
 //! read_slices` already reads slices off a volume, but it is DB-dependent
 //! (looks up the volume by label, the unit, and `write_positions` rows); this
@@ -209,7 +209,20 @@ impl RawSelection {
     }
 }
 
-/// Dump every file off a tape verbatim into `dest`, using only what File 0
+/// [`restore_raw_selected`] with every file selected ([`RawSelection::all`]).
+/// Test-only (item 347 A7): `restore raw-volume` calls the `_selected` form,
+/// through [`crate::volume::restore::restore_raw_volume`].
+#[cfg(test)]
+pub fn restore_raw(
+    store: &mut dyn Store,
+    dest: &Path,
+    expect_label: Option<&str>,
+) -> Result<RawRestoreReport> {
+    restore_raw_selected(store, dest, expect_label, &RawSelection::all())
+}
+
+/// Dump the files `selection` names ([`RawSelection::all`] is every one)
+/// off a tape verbatim into `dest`, using only what File 0
 /// (the ID thunk) and File 3 (the front index) self-report. No `Connection`,
 /// no DB lookup of any kind.
 ///
@@ -227,17 +240,9 @@ impl RawSelection {
 /// caller opens `TapeStore::open_read` (or, in tests, hands in a `MemStore`
 /// built by [`tests::build_synthetic_tape`]), so this function's own logic is
 /// the test surface directly, with no private twin re-implementing the walk.
-pub fn restore_raw(
-    store: &mut dyn Store,
-    dest: &Path,
-    expect_label: Option<&str>,
-) -> Result<RawRestoreReport> {
-    restore_raw_selected(store, dest, expect_label, &RawSelection::all())
-}
-
-/// [`restore_raw`], dumping only the files `selection` names (issue #417).
-/// A listed position the plan does not have is refused after the plan is
-/// read and before anything is written.
+///
+/// A position `selection` lists (issue #417) that the plan does not have is
+/// refused after the plan is read and before anything is written.
 ///
 /// RAW-1 (ADR-0012 item 341): a damaged tape dumps what it can, as every
 /// other reader of it reads on (`volume-format-v3.md` §1.2 rule 2). A File 0

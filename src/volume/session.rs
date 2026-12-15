@@ -4124,7 +4124,7 @@ impl SealedPending {
                         Split::Range { .. } => {
                             // The range is the row's `written` positions
                             // (item 121), and its run is read from them
-                            // (`coverage::index_versions`): a position past
+                            // (`coverage::index_versions_for_runs`): a position past
                             // the tape's end is `pending`, never `written`.
                             tx.execute(
                                 "UPDATE write_positions

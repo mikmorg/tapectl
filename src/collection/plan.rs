@@ -26,7 +26,7 @@
 //! (ADR-0010 decision 3: decided once at init, config never consulted for
 //! it again) — using the drive's generation there is exactly issue #175
 //! (an LTO-5 cartridge in an LTO-6 drive gets planned as a 2.5 TB batch).
-//! [`plan_for_collection`] is the first (unchanged); [`plan_for_run`] +
+//! [`plan_for_collection_with_budget`] is the first (unchanged); [`plan_for_run`] +
 //! [`destination_budget`] are the second. Both funnel through the same
 //! budget-agnostic core, [`batches_for_budget`], so the packing logic itself
 //! never has to know which kind of budget it was handed.
@@ -56,14 +56,14 @@ const BLOCK_SIZE: u64 = 512 * 1024;
 /// The budget-agnostic core: pack one collection's pending units against an
 /// already-resolved per-tape budget in bytes. Neither the pending-unit
 /// lookup nor `selector::plan_batches`' next-fit packing cares where the
-/// budget came from — that seam is exactly what lets [`plan_for_collection`]
+/// budget came from — that seam is exactly what lets [`plan_for_collection_with_budget`]
 /// (a media generation) and [`plan_for_run`] (a destination volume's own
 /// row) share one implementation instead of two copies that could drift.
 ///
 /// Issue #285 / ADR-0012's 2026-09-22 amendment: `pending_units_for_collection`
 /// now refuses a per-unit dotfile fault instead of aborting the whole scan,
 /// so its `refused` list is carried straight through here rather than
-/// dropped — every caller of this function (`plan_for_collection`,
+/// dropped — every caller of this function (`plan_for_collection_with_budget`,
 /// `plan_for_run`) must keep reporting it and exit non-zero.
 ///
 /// `packing` (ADR-0012 items 113, 288 and 289, D19): batches are packed
@@ -298,11 +298,32 @@ fn staging_refusal(
     TapectlError::Other(format!("collection \"{collection}\": {units}"))
 }
 
+/// [`plan_for_collection_with_budget`]'s batches and refusals alone, without
+/// the budget: test-only (item 347 A7), since `collection plan` calls the
+/// `_with_budget` form.
+#[cfg(test)]
+pub fn plan_for_collection(
+    conn: &Connection,
+    config: &Config,
+    lib: &CollectionConfig,
+    media: Option<&str>,
+    device: Option<&str>,
+    policy_aware: bool,
+) -> Result<(Vec<Batch>, Vec<RefusedUnit>)> {
+    let (packed, _tape) =
+        plan_for_collection_with_budget(conn, config, lib, media, device, policy_aware)?;
+    Ok((packed.batches, packed.refused))
+}
+
 /// Compute one collection's batches against its resolved LTO backend
 /// capacity — `collection plan`'s budget: a media generation, since no
 /// cartridge need be loaded to plan ahead of one. Behaviour unchanged by
 /// issue #175; `collection run` no longer calls this (see [`plan_for_run`]).
-pub fn plan_for_collection(
+/// With the batches, the per-tape budget it packed against, for
+/// `collection plan`'s report of how big the largest unit is beside it
+/// (issue #456, [`largest_unit`]), with where each unit sits on its batch's
+/// tape ([`Packed::placement`]).
+pub fn plan_for_collection_with_budget(
     conn: &Connection,
     config: &Config,
     lib: &CollectionConfig,
@@ -318,23 +339,6 @@ pub fn plan_for_collection(
     // asking which one was meant.
     device: Option<&str>,
     // `--policy-aware` (issue #144): see `batches_for_budget`.
-    policy_aware: bool,
-) -> Result<(Vec<Batch>, Vec<RefusedUnit>)> {
-    let (packed, _tape) =
-        plan_for_collection_with_budget(conn, config, lib, media, device, policy_aware)?;
-    Ok((packed.batches, packed.refused))
-}
-
-/// [`plan_for_collection`] and the per-tape budget it packed against, for
-/// `collection plan`'s report of how big the largest unit is beside it
-/// (issue #456, [`largest_unit`]), with where each unit sits on its batch's
-/// tape ([`Packed::placement`]).
-pub fn plan_for_collection_with_budget(
-    conn: &Connection,
-    config: &Config,
-    lib: &CollectionConfig,
-    media: Option<&str>,
-    device: Option<&str>,
     policy_aware: bool,
 ) -> Result<(Packed, TapeBudget)> {
     // ADR-0012 item 214: a plan needs no drive, so the drive is resolved from
@@ -402,7 +406,7 @@ pub fn largest_unit(batches: &[Batch], tape: &TapeBudget) -> Option<LargestUnit>
 /// `collection run`'s per-tape budget (issue #175): resolved from the
 /// destination volumes it will actually write to, never the drive's
 /// generation — the type that replaces threading `None` through
-/// `plan_for_collection`'s `media` parameter and landing on
+/// `plan_for_collection_with_budget`'s `media` parameter and landing on
 /// `planning_capacity_bytes` by default.
 ///
 /// `bytes` is the number `batches_for_budget` packs against. The rest is
@@ -1767,7 +1771,7 @@ mod tests {
     /// before staging anything, a destination on the cartridge that already
     /// holds a copy of a stage set that would ride along to it — two copies
     /// on one cartridge are one copy. The same predicate `volume write`
-    /// applies (`coverage::copy_distinctness`), so this is never stricter.
+    /// applies (`coverage::copy_distinctness_at`), so this is never stricter.
     ///
     /// The fixture's raw INSERTs leave two open mounts on one cartridge with
     /// the copy still sealed, a state no tapectl path produces (binding

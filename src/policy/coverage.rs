@@ -1158,7 +1158,7 @@ pub fn every_slice_on_sealed_volume_sql(set_expr: &str, also_sealed: Option<&str
 
 // ── Named required locations (issue #348; ADR-0012 2026-10-07 items 15, 34) ──
 
-/// Whose coverage [`short_of_copies_at`], [`copies_at_every_location`] and
+/// Whose coverage [`short_of_copies_at`], [`copies_at_location`] and
 /// [`short_of_location_floor`] judge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NamedScope {
@@ -1453,7 +1453,9 @@ fn named_query(scope: NamedScope, exclude: bool) -> (CoverageQuery<'static>, i64
 /// The copies `scope` holds at EVERY registered location, by name (item
 /// 150), 0 where it holds none, in one statement. [`NamedScope::Unit`] is the
 /// unit's current coverage, the fewest copies any current version has at
-/// each place; [`NamedScope::Snapshot`] is one version.
+/// each place; [`NamedScope::Snapshot`] is one version. Test-only (item 347
+/// A7): no command asks it; reports take [`copies_at_every_location_by_unit`].
+#[cfg(test)]
 pub fn copies_at_every_location(
     conn: &Connection,
     scope: NamedScope,
@@ -1499,8 +1501,8 @@ fn copies_at_location_sql(scope: NamedScope, exclude: bool) -> (String, i64) {
 
 /// Every unit's copies at every registered location, keyed by unit id then
 /// location name (item 150), from ONE statement: the whole-catalog form for a
-/// report, where [`copies_at_every_location`] is the one-unit form for a
-/// command. Each unit's current coverage, as [`NamedScope::Unit`]: a unit
+/// report; a command asks one location at a time ([`copies_at_location`]).
+/// Each unit's current coverage, as [`NamedScope::Unit`]: a unit
 /// with no current version reads 0 at every place.
 pub fn copies_at_every_location_by_unit(
     conn: &Connection,
@@ -2179,6 +2181,18 @@ impl Distinctness {
     }
 }
 
+/// [`copy_distinctness_at`] with the destination judged where it is
+/// (`moved_to = None`). Test-only (item 347 A7): `volume write` and
+/// `collection run` call the `_at` form.
+#[cfg(test)]
+pub fn copy_distinctness(
+    conn: &Connection,
+    dest_volume_id: i64,
+    stage_set_ids: &[i64],
+) -> crate::error::Result<Distinctness> {
+    copy_distinctness_at(conn, dest_volume_id, None, stage_set_ids)
+}
+
 /// [`Distinctness`] for writing the stage sets `stage_set_ids` to the volume
 /// `dest_volume_id`: the existing copies of each one's VERSION (any stage
 /// set of the same snapshot — ADR-0012 counts copies per version) that are
@@ -2199,7 +2213,7 @@ impl Distinctness {
 /// union [`location_count_expr`] counts: an eligible copy's own
 /// `location_id`, and a warehouse deposit of it. A destination with no
 /// location shares none. A write whose tape is moved once it is sealed and
-/// confirmed is judged where it goes instead ([`copy_distinctness_at`]).
+/// confirmed is judged where it goes instead (`moved_to`, below).
 ///
 /// **A set that spans (#478; ADR-0012 items 122, 127 and 134).** Two holders
 /// of the SAME slice must not share a place (item 127's per-slice location
@@ -2218,21 +2232,14 @@ impl Distinctness {
 /// different bytes of the same version (slices of two stage sets never
 /// combine, item 102), and is named as before. A range holder is named with
 /// its slice run.
-pub fn copy_distinctness(
-    conn: &Connection,
-    dest_volume_id: i64,
-    stage_set_ids: &[i64],
-) -> crate::error::Result<Distinctness> {
-    copy_distinctness_at(conn, dest_volume_id, None, stage_set_ids)
-}
-
-/// [`copy_distinctness`], its location half judged at `moved_to` when that is
+///
+/// **`moved_to`**: the location half is judged at `moved_to` when that is
 /// `Some`: the location (`locations.id`) the destination is moved to once it
 /// is sealed and confirmed (`volume write --for-location X`, `--move-to Y`;
 /// ADR-0012 2026-10-07 item 26 names "the destination volume's location", and
 /// a moved tape's is where it goes). `None` is the destination's own
-/// location, exactly [`copy_distinctness`]. The cartridge half does not move
-/// with it: the cartridge goes where the tape goes.
+/// location. The cartridge half does not move with it: the cartridge goes
+/// where the tape goes.
 ///
 /// Copies at the destination's present shelf are then not named, since the
 /// tape will not be there; copies already at `moved_to` are, and
@@ -3255,7 +3262,8 @@ pub struct IndexVersionRow {
 
 /// [`index_versions_for_runs`] for a write that carries each of
 /// `write_stage_sets` whole: this tape's rows say 1 to each set's number of
-/// slices.
+/// slices. Test-only (item 347 A7): the write asks the `_for_runs` form.
+#[cfg(test)]
 pub fn index_versions(
     conn: &Connection,
     this: &IndexThisTape<'_>,

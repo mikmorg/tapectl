@@ -9,7 +9,7 @@
 //! - **`index/units.tsv`**, one row per (version, holding volume). A tenant
 //!   envelope carries its own tenant's rows; the operator envelope carries
 //!   every tenant's, with a leading `tenant` column. The rows and who holds
-//!   them are [`coverage::index_versions`]'s.
+//!   them are [`coverage::index_versions_for_runs`]'s.
 //! - **`index/paths.tsv`**, tenant envelopes only: one row per path of each
 //!   version listed in that tenant's `units.tsv`, with a regular file's
 //!   recorded sha256 (1.3.0, ADR-0012 item 103: RESTORE.sh checks every file
@@ -444,7 +444,7 @@ impl Generated {
     }
 }
 
-/// The index's files on disk, for `build()`. Built by [`generate_files`] in
+/// The index's files on disk, for `build()`. Built by [`generate_files_for_runs`] in
 /// the tapectl home's work dir.
 #[derive(Debug, Clone)]
 pub struct IndexFiles {
@@ -540,18 +540,6 @@ pub fn generate(
         })?;
     }
     Ok(generated)
-}
-
-/// [`generate_files_for_runs`] for a write that carries each of
-/// `write_stage_sets` whole (this tape's rows say 1 to each set's number of
-/// slices): what `volume write` hands `build()` for a write with no range.
-pub fn generate_files(
-    conn: &Connection,
-    this: &IndexThisTape<'_>,
-    write_stage_sets: &[i64],
-    dir: &Path,
-) -> Result<IndexFiles> {
-    generate_files_for_runs(conn, this, &IndexRun::whole_sets(write_stage_sets), dir)
 }
 
 /// [`generate`] into files under `dir` (created if absent): what `volume
@@ -1165,7 +1153,7 @@ mod tests {
     }
 
     fn generate_to(dir: &Path, c: &IndexCatalog, stage_sets: &[i64]) -> IndexFiles {
-        generate_files(&c.conn, &THIS, stage_sets, dir).unwrap()
+        generate_files_for_runs(&c.conn, &THIS, &IndexRun::whole_sets(stage_sets), dir).unwrap()
     }
 
     fn read(path: &Path) -> String {

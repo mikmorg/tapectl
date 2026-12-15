@@ -1011,7 +1011,7 @@ mod tests {
         let extras_dir = tempfile::tempdir().unwrap();
         let catalog_db = extras_dir.path().join("catalog.db");
         db::ontape_catalog::write(&src, &[stage_set_id], &catalog_db).unwrap();
-        let index = crate::volume::index::generate_files(
+        let index = crate::volume::index::generate_files_for_runs(
             &src,
             &crate::policy::coverage::IndexThisTape {
                 label: LABEL,
@@ -1019,7 +1019,7 @@ mod tests {
                 cartridge_serial: "",
                 generation: "LTO-6",
             },
-            &[stage_set_id],
+            &crate::policy::coverage::IndexRun::whole_sets(&[stage_set_id]),
             &extras_dir.path().join("index"),
         )
         .unwrap();

@@ -9090,7 +9090,7 @@ pub(crate) fn write_catalog_preflight(
 /// verdicts and their words are the write's), with the same
 /// `--allow-missing-escrow` waiver. Two checks of the write are not here,
 /// each for its own reason: copy distinctness
-/// (`coverage::copy_distinctness`) compares the batch with a volume's
+/// (`coverage::copy_distinctness_at`) compares the batch with a volume's
 /// cartridge and location, and this volume has neither until `volume init`
 /// binds it — its cartridge half only ever fires on an inconsistent catalog
 /// (init erased any copy on the cartridge), its location half is a warning;

@@ -766,7 +766,7 @@ pub fn run(
                 crate::tape::contact_runner::DriveOpen::Untimed,
             )?;
             // Through `volume::restore` rather than `volume::raw` directly:
-            // `raw::restore_raw` stays `Connection`-free (it is what an heir
+            // `raw::restore_raw_selected` stays `Connection`-free (it is what an heir
             // runs with no catalog at all), and the contact record is
             // bookkeeping ABOUT the dump, not part of it.
             let (store, site) = drive.parts();

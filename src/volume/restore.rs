@@ -859,7 +859,7 @@ fn restore_free_bytes(dir: &Path) -> Option<i64> {
 /// `restore raw-volume` over an already-open store — the heir/DR dump
 /// (ADR-0005), with its contact recorded.
 ///
-/// A thin wrapper around [`crate::volume::raw::restore_raw`], which stays
+/// A thin wrapper around [`crate::volume::raw::restore_raw_selected`], which stays
 /// `Connection`-free on purpose: it is the function an heir runs with no
 /// catalog at all, and giving it a database would be giving it the thing the
 /// whole path exists to do without. The contact is bookkeeping ABOUT that
