@@ -2482,7 +2482,7 @@ pub(crate) mod command_tests {
                 && msg.contains("cannot delete"),
             "{msg}"
         );
-        crate::cli::operations::remedy_commands::assert_names_parsing_commands(
+        crate::cli::remedy_commands::assert_names_parsing_commands(
             &msg,
             &[],
             &[

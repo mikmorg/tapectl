@@ -16493,7 +16493,7 @@ mod tests {
             "the #360 refusal names the rebuild, then the verify: {msg}"
         );
         // #468: `catalog rebuild` refuses to parse without `--key`.
-        crate::cli::operations::remedy_commands::assert_names_parsing_commands(
+        crate::cli::remedy_commands::assert_names_parsing_commands(
             &msg,
             &[("<operator or escrow secret key file>", "op.key")],
             &[
@@ -16631,7 +16631,7 @@ mod tests {
             "{msg}"
         );
         // #468: `catalog rebuild` refuses to parse without `--key`.
-        crate::cli::operations::remedy_commands::assert_names_parsing_commands(
+        crate::cli::remedy_commands::assert_names_parsing_commands(
             &msg,
             &[("<operator or escrow secret key file>", "op.key")],
             &[
@@ -25636,7 +25636,7 @@ mod tests {
         /// it (`confirm_resume_hint_names_what_the_session_does_not_record`).
         #[test]
         fn the_resume_a_stopped_confirm_names_matches_the_tier_it_was_stopped_at() {
-            use crate::cli::operations::remedy_commands::assert_names_parsing_commands;
+            use crate::cli::remedy_commands::assert_names_parsing_commands;
             fn events_refuse_inconclusive(conn: &Connection) {
                 conn.execute_batch(
                     "CREATE TRIGGER refuse_inconclusive_event BEFORE INSERT ON events
@@ -25725,7 +25725,7 @@ mod tests {
         /// it), and one whose write recorded them names the bare command.
         #[test]
         fn confirm_resume_hint_names_what_the_session_does_not_record() {
-            use crate::cli::operations::remedy_commands::assert_names_parsing_commands;
+            use crate::cli::remedy_commands::assert_names_parsing_commands;
             use crate::volume::session::WriteIntent;
             let told = ResumeAsk {
                 full_confirm: true,
@@ -27307,7 +27307,7 @@ mod tests {
             /// flags; a record without it prints what it always printed.
             #[test]
             fn the_recorded_waiver_is_named_in_the_flags_a_hint_prints() {
-                use crate::cli::operations::remedy_commands::assert_names_parsing_commands;
+                use crate::cli::remedy_commands::assert_names_parsing_commands;
                 let waived = WriteIntent {
                     full_confirm: true,
                     move_to: Some("vault".into()),
@@ -27394,7 +27394,7 @@ mod tests {
                 let line = left_initialized_line(&conn, "L", volume_id, &copy_flags());
                 let named = "tapectl volume write L --full-confirm --move-to vault";
                 assert!(line.contains(&format!("`{named}`")), "{line}");
-                crate::cli::operations::remedy_commands::assert_parses(named);
+                crate::cli::remedy_commands::assert_parses(named);
 
                 fs::write(&path, good).unwrap();
                 write(&mut MemStore::new(512 * 1024)).expect("the command as printed seals");
@@ -27423,9 +27423,7 @@ mod tests {
                     "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to vault";
                 assert!(line.contains(&format!("`{named}`")), "{line}");
                 assert!(!line.contains("`tapectl volume write L"), "{line}");
-                crate::cli::operations::remedy_commands::assert_parses(
-                    &named.replace("<NEW-LABEL>", "NEW"),
-                );
+                crate::cli::remedy_commands::assert_parses(&named.replace("<NEW-LABEL>", "NEW"));
 
                 // The trace: the same label, the same full cartridge (its
                 // end of data after the last file it took, as a drive
@@ -27629,7 +27627,7 @@ mod tests {
                         "{msg}"
                     );
                     assert!(!msg.contains("physically unharmed"), "{msg}");
-                    crate::cli::operations::remedy_commands::assert_parses(
+                    crate::cli::remedy_commands::assert_parses(
                         "tapectl volume write NEW --init --full-confirm --move-to vault",
                     );
 

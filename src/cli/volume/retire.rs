@@ -799,7 +799,7 @@ pub(crate) mod tests {
                     && !msg.contains("stage create"),
                 "a current version's recipe is not a span's: {msg}"
             );
-            crate::cli::operations::remedy_commands::assert_names_parsing_commands(
+            crate::cli::remedy_commands::assert_names_parsing_commands(
                 &msg,
                 &[("<OTHER-LABEL>", "SPAN-2"), ("<location>", "offsite")],
                 &[

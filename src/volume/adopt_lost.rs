@@ -1669,7 +1669,7 @@ mod tests {
             "{rebuild}"
         );
         // #468: `catalog rebuild` refuses to parse without `--key`.
-        crate::cli::operations::remedy_commands::assert_names_parsing_commands(
+        crate::cli::remedy_commands::assert_names_parsing_commands(
             &rebuild,
             &[("<operator or escrow secret key file>", "op.key")],
             &[

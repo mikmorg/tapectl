@@ -3858,7 +3858,7 @@ pub(crate) mod command_tests {
                         .unwrap();
                     assert_eq!(status, "active", "{released}, force {force}");
                     // The remedy is a recipe the CLI accepts as printed.
-                    let lines = crate::cli::operations::remedy_commands::named_commands(&msg, &[]);
+                    let lines = crate::cli::remedy_commands::named_commands(&msg, &[]);
                     assert!(
                         lines
                             .iter()
@@ -3868,7 +3868,7 @@ pub(crate) mod command_tests {
                         "{lines:?}"
                     );
                     for line in &lines {
-                        crate::cli::operations::remedy_commands::assert_parses(line);
+                        crate::cli::remedy_commands::assert_parses(line);
                     }
                 }
             }
@@ -4421,7 +4421,7 @@ pub(crate) mod command_tests {
                     .to_string();
                 refused_at_tier3(&msg);
                 assert!(msg.contains("v1 is staged and not yet written"), "{msg}");
-                crate::cli::operations::remedy_commands::assert_names_parsing_commands(
+                crate::cli::remedy_commands::assert_names_parsing_commands(
                     &msg,
                     &[("<LABEL>", "L6-0001")],
                     &["tapectl volume write L6-0001"],
@@ -4468,7 +4468,7 @@ pub(crate) mod command_tests {
                 .to_string();
             refused_at_tier3(&msg);
             assert!(msg.contains("v1 was snapshotted and never staged"), "{msg}");
-            crate::cli::operations::remedy_commands::assert_names_parsing_commands(
+            crate::cli::remedy_commands::assert_names_parsing_commands(
                 &msg,
                 &[("<LABEL>", "L6-0001")],
                 &[

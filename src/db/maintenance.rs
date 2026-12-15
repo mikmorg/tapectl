@@ -2323,7 +2323,7 @@ mod tests {
                     && msg.contains("foreign_key_check: 1 row in units"),
                 "dry_run={dry_run}: {msg}"
             );
-            crate::cli::operations::remedy_commands::assert_names_parsing_commands(
+            crate::cli::remedy_commands::assert_names_parsing_commands(
                 &msg,
                 &[("<backup>", "/b/t.db")],
                 &["tapectl db import /b/t.db", "tapectl db fsck"],
