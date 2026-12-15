@@ -30,7 +30,7 @@ use std::ffi::OsString;
 
 use anyhow::{bail, Context};
 
-use cli::{Cli, Commands, ConfigCommands};
+use cli::{Cli, Commands, ConfigCommands, Globals};
 use config::{Config, TapectlPaths};
 
 fn main() {
@@ -352,8 +352,7 @@ fn run(
             no_escrow,
             escrow_public_key.as_deref(),
             operator_key.as_deref(),
-            cli.json,
-            cli.dry_run,
+            globals,
         );
     }
 
@@ -745,9 +744,13 @@ fn cmd_init(
     no_escrow: bool,
     escrow_public_key_arg: Option<&str>,
     operator_key: Option<&std::path::Path>,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> anyhow::Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     if paths.is_initialized() {
         bail!("tapectl is already initialized at {}", paths.home.display());
     }
