@@ -5215,7 +5215,7 @@ fn resend_mismatch(
         Ok(marker) => format!("It is marked ({}).", marker.display()),
         Err(e) => format!("It could not be marked ({e})."),
     };
-    if let Some(read_back) = &slice.read_back {
+    if let Some(read_back) = slice.read_back(conn) {
         return TapectlError::WriteInterrupted(format!(
             "{RESEND}{head}. {named} {marked} Volume \"{label}\"'s write session is left open, \
              and a sealed copy holds the slice: read it back with `{read_back}`, which \
@@ -5284,7 +5284,8 @@ fn mismatch_head(
                 named: String::new(),
                 marked,
                 remedy: None,
-                read_back: None,
+                stage_slice_id,
+                owner: None,
             }),
         );
     };
@@ -5301,10 +5302,6 @@ fn mismatch_head(
         &[stage_slice_id],
     )
     .unwrap_or_else(|e| format!("(the remedy could not be worked out: {e})"));
-    let read_back = staging::read_back_sources(conn, &[stage_slice_id])
-        .ok()
-        .flatten()
-        .map(|from| staging::read_back_commands(&owner.unit_name, owner.version, &from));
     let named = format!(
         "That file is slice {} of \"{}\" v{}, staged at {staged}: its bytes no longer match \
          the hash recorded when it was staged.",
@@ -5317,7 +5314,8 @@ fn mismatch_head(
             named,
             marked,
             remedy: Some(remedy),
-            read_back,
+            stage_slice_id,
+            owner: Some(owner),
         }),
     )
 }
@@ -5333,10 +5331,25 @@ struct MismatchedSlice {
     marked: std::result::Result<std::path::PathBuf, String>,
     /// [`staging::incomplete_set_remedy`]'s command, when the owner was read.
     remedy: Option<String>,
+    /// The slice row (`stage_slices.id`).
+    stage_slice_id: i64,
+    /// Its owner, when it could be read.
+    owner: Option<staging::SliceOwner>,
+}
+
+impl MismatchedSlice {
     /// `volume read-slices --from` a sealed copy that holds this very slice
     /// row ([`staging::read_back_sources`]), when there is one and the owner
     /// was read: what lets an open session continue (ADR-0012 item 350 Q44).
-    read_back: Option<String>,
+    /// Asked by [`resend_mismatch`] alone: the first send's abort
+    /// ([`hash_mismatch_reason`]) does not name it.
+    fn read_back(&self, conn: &Connection) -> Option<String> {
+        let owner = self.owner.as_ref()?;
+        staging::read_back_sources(conn, &[self.stage_slice_id])
+            .ok()
+            .flatten()
+            .map(|from| staging::read_back_commands(&owner.unit_name, owner.version, &from))
+    }
 }
 
 fn entry_path(entry: &LayoutEntry) -> Result<&Path> {
