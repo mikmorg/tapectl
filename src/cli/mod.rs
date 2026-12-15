@@ -615,7 +615,8 @@ Examples:
     /// Check database integrity
     ///
     /// Exit status: 0 = clean; 1 = problems found, repaired or not; 2 = the
-    /// database's integrity is broken (or an error).
+    /// database's integrity is broken (or an error); 75 = the catalog was
+    /// busy, run it again.
     Fsck {
         /// Delete rows whose foreign-key parent is missing
         ///

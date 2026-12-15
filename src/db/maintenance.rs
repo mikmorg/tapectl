@@ -756,9 +756,16 @@ pub fn db_fsck(conn: &Connection, repair: bool, dry_run: bool) -> Result<FsckRep
                 } else {
                     report.issues.join("; ")
                 };
-                return Err(TapectlError::Other(format!(
-                    "db fsck --repair failed: {e}. pre-repair issues: {issues_text}"
-                )));
+                let text =
+                    format!("db fsck --repair failed: {e}. pre-repair issues: {issues_text}");
+                // Finding T6, `db::busy` rule 4: a busy catalog is not a
+                // verdict, and `main` exits 75 ("run it again") for it only
+                // when it stays a busy error. The repair rolled back.
+                return Err(if crate::db::busy::is_busy_error(&e) {
+                    TapectlError::CatalogBusy(text)
+                } else {
+                    TapectlError::Other(text)
+                });
             }
         }
     }
@@ -917,7 +924,11 @@ fn delete_keyless_orphans(
 /// per-table counts, so what a repair removed can be identified afterwards
 /// (and found in a backup taken before it).
 fn repair_foreign_key_violations(conn: &Connection) -> Result<(usize, Vec<String>)> {
-    let tx = conn.unchecked_transaction()?;
+    // IMMEDIATE (`db::busy` rule 2; finding T6): the repair reads
+    // `pragma_foreign_key_check` and then deletes. A DEFERRED transaction
+    // would fail its first DELETE at once, without `busy_timeout`'s wait,
+    // when another process committed after that read.
+    let tx = crate::db::busy::immediate_tx(conn)?;
     tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
 
     let mut deleted: Vec<String> = Vec::new();
@@ -2394,5 +2405,102 @@ mod tests {
                 "the event names each deleted row: {detail}"
             );
         }
+    }
+
+    /// A file-backed catalog at `db_file` holding two `writes` rows whose
+    /// parents do not exist, for the busy tests below (the orphans of
+    /// [`fsck_repair_is_transactional_row_counted_and_audited`]).
+    fn file_catalog_with_orphans(db_file: &Path) -> Connection {
+        let conn = crate::db::open(db_file).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        for set_id in [9001, 9002] {
+            conn.execute(
+                "INSERT INTO writes (volume_id, stage_set_id, snapshot_id, status)
+                 VALUES (9999, ?1, 9999, 'completed')",
+                params![set_id],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        conn
+    }
+
+    /// Another connection to `db_file` takes the write lock, writes, and
+    /// holds it for `hold` before it commits; returns once the lock is held.
+    fn hold_the_write_lock(
+        db_file: &Path,
+        hold: std::time::Duration,
+    ) -> std::thread::JoinHandle<()> {
+        let path = db_file.to_path_buf();
+        let (ready, held) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("BEGIN IMMEDIATE").unwrap();
+            c.execute(
+                "INSERT INTO tenants (name, is_operator, status) VALUES ('holder', 0, 'active')",
+                [],
+            )
+            .unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(hold);
+            c.execute_batch("COMMIT").unwrap();
+        });
+        held.recv().unwrap();
+        holder
+    }
+
+    /// Finding T6, busy.rs rule 2: the repair reads `pragma_foreign_key_check`
+    /// and then deletes, so it starts IMMEDIATE. A DEFERRED one read under a
+    /// snapshot, and the first DELETE failed at once (`SQLITE_BUSY_SNAPSHOT`,
+    /// or busy with the writer still in) when another process wrote in
+    /// between, with no `busy_timeout` wait. Here another connection holds
+    /// the write lock for 300 ms, well inside the 5 s `busy_timeout`: the
+    /// repair waits for it and runs.
+    #[test]
+    fn fsck_repair_waits_out_a_writer_instead_of_failing_busy() {
+        let tmp = TempDir::new().unwrap();
+        let db_file = tmp.path().join("tapectl.db");
+        let conn = file_catalog_with_orphans(&db_file);
+        let holder = hold_the_write_lock(&db_file, std::time::Duration::from_millis(300));
+        let report = db_fsck(&conn, true, false);
+        holder.join().unwrap();
+        let report = report.expect("the repair waits for the lock, then runs");
+        assert_eq!(report.repaired, 2, "both orphans deleted");
+        let tenants: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tenants WHERE name = 'holder'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tenants, 1, "the other writer's row landed too");
+    }
+
+    /// Finding T6, busy.rs rule 4: a repair that cannot get the write lock
+    /// within `busy_timeout` fails as a busy catalog, which `main` exits 75
+    /// for ("run it again"), never as a plain error (2). The pre-repair
+    /// findings stay in its text (issue #177).
+    #[test]
+    fn fsck_repair_that_cannot_get_the_lock_is_a_busy_catalog() {
+        let tmp = TempDir::new().unwrap();
+        let db_file = tmp.path().join("tapectl.db");
+        let conn = file_catalog_with_orphans(&db_file);
+        conn.pragma_update(None, "busy_timeout", 50).unwrap();
+        let holder = hold_the_write_lock(&db_file, std::time::Duration::from_millis(1500));
+        let err = db_fsck(&conn, true, false).expect_err("the lock is held throughout");
+        holder.join().unwrap();
+        let msg = err.to_string();
+        assert!(
+            crate::db::busy::is_catalog_busy(&anyhow::Error::from(err)),
+            "a busy repair is a busy catalog (exit 75): {msg}"
+        );
+        assert!(
+            msg.contains("pre-repair issues") && msg.contains("writes"),
+            "the pre-repair findings are named: {msg}"
+        );
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM writes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 2, "nothing was deleted");
     }
 }
