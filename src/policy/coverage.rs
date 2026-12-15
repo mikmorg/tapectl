@@ -96,6 +96,76 @@ pub fn quarantined(volume_alias: &str) -> String {
     format!("{volume_alias}.observed_condition = 'quarantined'")
 }
 
+/// The volume a [`deposit_verdict`] reads: by id or by label.
+#[derive(Debug, Clone, Copy)]
+pub enum VolumeKey<'a> {
+    Id(i64),
+    Label(&'a str),
+}
+
+/// Why `volume deposit add` refuses a volume ([`deposit_verdict`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepositRefusal {
+    /// Not sealed (the status it has): its bytes are not final.
+    NotSealed { status: String },
+    /// Sealed, but its observed condition (the value it has) is not `ok`:
+    /// a prior verify or write-time contact check quarantined the medium.
+    Untrusted { condition: String },
+}
+
+impl DepositRefusal {
+    /// The reason, as both its readers word it (`volume deposit add`'s
+    /// refusal and `volume move`'s warehouse hint); each adds its own end.
+    pub fn reason(&self, label: &str) -> String {
+        match self {
+            DepositRefusal::NotSealed { status } => {
+                format!("volume \"{label}\" is {status}, not sealed")
+            }
+            DepositRefusal::Untrusted { condition } => format!(
+                "volume \"{label}\" is sealed but its observed_condition is \
+                 \"{condition}\" (ADR-0012, the 2026-09-17 amendment): a prior verify or \
+                 write-time contact check found evidence this medium cannot be trusted"
+            ),
+        }
+    }
+}
+
+/// Would `volume deposit add` accept this volume (ADR-0006, issues #255,
+/// #273): the volume's id, and `Ok(())` when it passes [`eligible`] or the
+/// [`DepositRefusal`] that says why not. One statement; [`eligible`],
+/// evaluated by SQLite, decides, and `status`/`observed_condition` are read
+/// only to word the refusal (a sealed volume that fails `eligible` failed
+/// its condition half). `volume deposit add` asks it, and `volume move`'s
+/// warehouse hint asks it so it never recommends a deposit that command
+/// would refuse (review round 1, T12). No row is
+/// `QueryReturnedNoRows`, for the caller to read.
+pub fn deposit_verdict(
+    conn: &Connection,
+    volume: VolumeKey<'_>,
+) -> rusqlite::Result<(i64, Result<(), DepositRefusal>)> {
+    let (key_sql, key): (&str, &dyn rusqlite::ToSql) = match &volume {
+        VolumeKey::Id(id) => ("v.id", id),
+        VolumeKey::Label(label) => ("v.label", label),
+    };
+    let (id, status, condition, eligible): (i64, String, String, bool) = conn.query_row(
+        &format!(
+            "SELECT v.id, v.status, v.observed_condition, {eligible} \
+             FROM volumes v WHERE {key_sql} = ?1",
+            eligible = eligible("v"),
+        ),
+        [key],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let verdict = if eligible {
+        Ok(())
+    } else if status == "sealed" {
+        Err(DepositRefusal::Untrusted { condition })
+    } else {
+        Err(DepositRefusal::NotSealed { status })
+    };
+    Ok((id, verdict))
+}
+
 /// The inventory predicate (issue #96), rendered as a SQL boolean
 /// expression against `{volume_alias}.status` AND
 /// `{volume_alias}.observed_condition` (see [`condition_ok`]).

@@ -1553,6 +1553,56 @@ mod tests {
     /// and `location_rows`'s Volumes column has no status predicate, so an
     /// erased volume's stale row inflates the count of a shelf that
     /// physically holds nothing at all.
+    /// T12 (review round 1): the warehouse hint's whole text, pinned for
+    /// each answer of `coverage::deposit_verdict` it words (sealed and ok,
+    /// sealed but quarantined, active, retired), so the one verdict both it
+    /// and `volume deposit add` read cannot move a byte of either.
+    #[test]
+    fn t12_the_warehouse_hint_is_worded_for_each_deposit_verdict() {
+        let head = "\"glacier\" is a warehouse location, and a physical cartridge cannot be \
+                    moved into one — `location_id` records where to go to FETCH the tape. ";
+        let shelves = "Move the cartridge to a shelf location instead \
+                       (`tapectl location list` shows the shelves).";
+        let refusal = |update: &str| {
+            let conn = setup();
+            conn.execute(update, []).unwrap();
+            move_volume(&conn, "L6-0001", "glacier", false)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            refusal("UPDATE volumes SET observed_condition = 'ok'"),
+            format!(
+                "{head}To record that a copy of this volume was uploaded to \"glacier\", \
+                 use:\n    tapectl volume deposit add L6-0001 --to glacier"
+            )
+        );
+        assert_eq!(
+            refusal("UPDATE volumes SET observed_condition = 'quarantined'"),
+            format!(
+                "{head}volume \"L6-0001\" is sealed but its observed_condition is \
+                 \"quarantined\" (ADR-0012, the 2026-09-17 amendment): a prior verify or \
+                 write-time contact check found evidence this medium cannot be trusted, so a \
+                 warehouse deposit must never be recorded for it. {shelves}"
+            )
+        );
+        assert_eq!(
+            refusal("UPDATE volumes SET status = 'active'"),
+            format!(
+                "{head}volume \"L6-0001\" is active, not sealed, so no deposit can be \
+                 recorded for it. {shelves}"
+            )
+        );
+        assert_eq!(
+            refusal("UPDATE volumes SET status = 'retired'"),
+            format!(
+                "{head}volume \"L6-0001\" is retired, not sealed, so no deposit can be \
+                 recorded for it -- and because it is retired, its bytes are condemned, so a \
+                 warehouse deposit must never be recorded for it even after that. {shelves}"
+            )
+        );
+    }
+
     #[test]
     fn location_rows_does_not_count_an_erased_volume() {
         let conn = setup();

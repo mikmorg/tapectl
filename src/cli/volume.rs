@@ -3898,29 +3898,19 @@ fn run_deposit(
             storage_class,
             notes,
         } => {
-            // Issue #255: route the refusal through `coverage::eligible`
-            // (both `status` AND `observed_condition`) rather than a
-            // hand-written `status != "sealed"` check -- migration 017
-            // moved quarantine off `status` onto `observed_condition`, so
-            // a verify-quarantined volume still reads `status = 'sealed'`
-            // and a status-only check no longer catches it (`coverage.rs`
-            // is the declared sole owner of every `volumes.status`/
-            // `observed_condition` predicate, issue #96). `status`/
-            // `condition` are fetched too, but only to WORD the refusal
-            // below -- `eligible_expr`, evaluated by SQLite itself, is
-            // what actually decides.
-            let eligible_expr = crate::policy::coverage::eligible("v");
-            let (vol_id, status, condition, eligible): (i64, String, String, bool) = conn
-                .query_row(
-                    &format!(
-                        "SELECT v.id, v.status, v.observed_condition, {eligible_expr} \
-                         FROM volumes v WHERE v.label = ?1"
-                    ),
-                    params![label],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .optional()?
-                .ok_or_else(|| TapectlError::VolumeNotFound(label.clone()))?;
+            // Issue #255: the refusal is `coverage::eligible`'s answer
+            // (both `status` AND `observed_condition`), asked through
+            // `coverage::deposit_verdict` (the one verdict `volume move`'s
+            // warehouse hint reads too; review round 1, T12), never a
+            // hand-written status-only check: migration 017 moved
+            // quarantine onto `observed_condition`, so a verify-quarantined
+            // volume still reads `status = 'sealed'` (#96).
+            let (vol_id, verdict) = crate::policy::coverage::deposit_verdict(
+                conn,
+                crate::policy::coverage::VolumeKey::Label(label),
+            )
+            .optional()?
+            .ok_or_else(|| TapectlError::VolumeNotFound(label.clone()))?;
 
             // T8: trimmed as `volume move`'s destination is (#231), and only
             // "no row" is "not found"; any other error is the catalog's.
@@ -3941,26 +3931,27 @@ fn run_deposit(
                      tapectl location add <NAME> --kind warehouse"
                 )));
             }
-            if !eligible {
-                if status != "sealed" {
+            match verdict {
+                Ok(()) => {}
+                Err(refusal @ crate::policy::coverage::DepositRefusal::NotSealed { .. }) => {
                     return Err(TapectlError::Other(format!(
-                        "volume \"{label}\" is {status}, not sealed; only a sealed volume's \
-                         bytes are final, so there is nothing durable to have deposited"
+                        "{reason}; only a sealed volume's bytes are final, so there is nothing \
+                         durable to have deposited",
+                        reason = refusal.reason(label)
                     )));
                 }
-                // `status == "sealed"` but `eligible` is still false: the
-                // only other thing `coverage::eligible` checks is
-                // `observed_condition` (issue #255) -- a prior verify or
+                // Sealed, but `eligible` is still false: a prior verify or
                 // write-time contact check quarantined this medium, so its
                 // bytes are not eligible for a durable warehouse claim even
                 // though the write itself completed and sealed.
-                return Err(TapectlError::Other(format!(
-                    "volume \"{label}\" is sealed but its observed_condition is \
-                     \"{condition}\" (ADR-0012, the 2026-09-17 amendment): a prior verify or \
-                     write-time contact check found evidence this medium cannot be trusted, so \
-                     there is nothing durable to have deposited. `--force` does not apply -- \
-                     this is a fact the catalog recorded, not a risk judgement."
-                )));
+                Err(refusal @ crate::policy::coverage::DepositRefusal::Untrusted { .. }) => {
+                    return Err(TapectlError::Other(format!(
+                        "{reason}, so there is nothing durable to have deposited. `--force` \
+                         does not apply -- this is a fact the catalog recorded, not a risk \
+                         judgement.",
+                        reason = refusal.reason(label)
+                    )));
+                }
             }
 
             // Issue #241: both refusals above are facts about the request,
@@ -8810,6 +8801,31 @@ mod tests {
             );
             let msg = err.to_string();
             assert!(msg.contains("is a shelf, not a warehouse"), "{msg}");
+        }
+
+        /// T12 (review round 1): `deposit add`'s two eligibility refusals,
+        /// whole, so the verdict it shares with `volume move`'s warehouse
+        /// hint (`coverage::deposit_verdict`) cannot move a byte of them.
+        #[test]
+        fn t12_the_eligibility_refusals_are_worded_for_each_deposit_verdict() {
+            let refusal = |update: &str| {
+                let conn = fixture();
+                conn.execute(update, []).unwrap();
+                add(&conn, "L6-0003", "glacier").unwrap_err().to_string()
+            };
+            assert_eq!(
+                refusal("UPDATE volumes SET status = 'active'"),
+                "volume \"L6-0003\" is active, not sealed; only a sealed volume's bytes are \
+                 final, so there is nothing durable to have deposited"
+            );
+            assert_eq!(
+                refusal("UPDATE volumes SET observed_condition = 'quarantined'"),
+                "volume \"L6-0003\" is sealed but its observed_condition is \"quarantined\" \
+                 (ADR-0012, the 2026-09-17 amendment): a prior verify or write-time contact \
+                 check found evidence this medium cannot be trusted, so there is nothing \
+                 durable to have deposited. `--force` does not apply -- this is a fact the \
+                 catalog recorded, not a risk judgement."
+            );
         }
 
         #[test]
