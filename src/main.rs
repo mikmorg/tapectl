@@ -659,7 +659,7 @@ fn run(
             exit_if_nonzero(exit_code);
         }
         Commands::Catalog { ref command } => {
-            cli::catalog::run_with_paths(&conn, &paths, &cfg, command, cli.json, cli.dry_run)?;
+            cli::catalog::run_with_paths(&conn, &paths, &cfg, command, globals)?;
         }
         Commands::Location { ref command } => {
             cli::location::run(&conn, command, cli.json, cli.dry_run)?;

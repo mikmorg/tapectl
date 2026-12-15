@@ -8,6 +8,7 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 use tabled::Tabled;
 
+use crate::cli::Globals;
 use crate::error::{Result, TapectlError};
 use crate::volume::rebuild::RebuildReport;
 
@@ -528,10 +529,9 @@ pub fn run(
     conn: &Connection,
     config: &crate::config::Config,
     command: &CatalogCommands,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
-    dispatch(conn, None, config, command, json_output, dry_run)
+    dispatch(conn, None, config, command, globals)
 }
 
 /// Run any `catalog` command, `catalog rebuild` included, in the tapectl home
@@ -541,10 +541,9 @@ pub fn run_with_paths(
     paths: &crate::config::TapectlPaths,
     config: &crate::config::Config,
     command: &CatalogCommands,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
-    dispatch(conn, Some(paths), config, command, json_output, dry_run)
+    dispatch(conn, Some(paths), config, command, globals)
 }
 
 fn dispatch(
@@ -552,9 +551,13 @@ fn dispatch(
     paths: Option<&crate::config::TapectlPaths>,
     config: &crate::config::Config,
     command: &CatalogCommands,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     match command {
         CatalogCommands::List { unit, version } => {
             let unit_row = crate::db::queries::get_unit_by_name(conn, unit)?

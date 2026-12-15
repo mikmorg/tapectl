@@ -29,6 +29,7 @@ use std::path::Path;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{params, Connection};
 use tapectl::cli::catalog::CatalogCommands;
+use tapectl::cli::Globals;
 use tapectl::config::{CollectionConfig, Config};
 use tapectl::db::files::{FileEntry, FileKind};
 
@@ -276,7 +277,16 @@ const COMMANDS: [Command; 8] = [
 
 fn run(command: Command, conn: &Connection, config: &Config) {
     let catalog = |c: CatalogCommands| {
-        tapectl::cli::catalog::run(conn, config, &c, true, false).unwrap();
+        tapectl::cli::catalog::run(
+            conn,
+            config,
+            &c,
+            Globals {
+                json: true,
+                ..Globals::default()
+            },
+        )
+        .unwrap();
     };
     match command {
         Command::Ls => catalog(CatalogCommands::List {
