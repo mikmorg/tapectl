@@ -56,7 +56,7 @@ pub(crate) fn snapshot_on_tape_refusal(
             crate::render::plural(n, "completed write", "completed writes")
         )),
         (0, r) => Some(format!(
-            "snapshot v{version} has {}: a run of its slices is on tape, part of a version \
+            "snapshot v{version} has {}: a range of its slices is on tape, part of a version \
              across tapes — cannot delete",
             crate::render::plural(r, "range write", "range writes")
         )),

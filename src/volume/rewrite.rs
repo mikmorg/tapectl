@@ -2203,7 +2203,7 @@ fn short_at_the_destination(
          slices that still need a copy, these among them), then `tapectl volume rewrite \
          --resume {destination}` closes the rewrite and releases staging.",
         ended_after.map_or_else(
-            || "its plan ended before the end of the run it was given".to_string(),
+            || "its plan ended before the end of the slices it was given".to_string(),
             |k| format!("its tape ended after file {k}"),
         ),
         crate::render::plural(units.len() as i64, "unit", "units"),

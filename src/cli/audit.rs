@@ -2472,8 +2472,8 @@ fn short_seal_findings(conn: &Connection) -> Result<Vec<AuditFinding>> {
                 ),
                 "range_not_one_run" => format!(
                     "volume \"{label}\" has {writes} recorded `range` whose `written` slices are \
-                     not one unbroken run: a volume holds at most one unbroken range of a stage \
-                     set, so this catalog does not say which slices the tape holds"
+                     not one unbroken stretch: a volume holds at most one unbroken range of a \
+                     stage set, so this catalog does not say which slices the tape holds"
                 ),
                 _ => format!(
                     "volume \"{label}\" has {writes} recorded `range` with no slice \

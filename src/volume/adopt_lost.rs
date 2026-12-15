@@ -569,7 +569,7 @@ fn span_matches(
     {
         return Ok(Err(format!(
             "stage set {stage_set_id} has slice {} at file {} and slice {} at file {} on this \
-             volume: a volume holds one unbroken run of a stage set, in slice order at \
+             volume: a volume holds one unbroken range of a stage set, in slice order at \
              consecutive positions",
             pair[0].0, pair[0].1, pair[1].0, pair[1].1
         )));
