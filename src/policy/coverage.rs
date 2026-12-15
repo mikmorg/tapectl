@@ -139,6 +139,11 @@ impl DepositRefusal {
 /// warehouse hint asks it so it never recommends a deposit that command
 /// would refuse (review round 1, T12). No row is
 /// `QueryReturnedNoRows`, for the caller to read.
+///
+/// It asks [`eligible`], not `in_service`: `in_service` also admits an
+/// `active` volume, which a deposit refuses, so a hint built on it would
+/// recommend a deposit that fails (issue #273,
+/// `move_refuses_a_warehouse_destination_for_an_active_volume`).
 pub fn deposit_verdict(
     conn: &Connection,
     volume: VolumeKey<'_>,

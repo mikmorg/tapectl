@@ -2339,7 +2339,7 @@ mod tests {
     /// about through `cli::consent::confirm`, whose non-interactive refusal
     /// says "re-run with --yes to proceed". That is true only if the global
     /// `--yes` reaches `stage_create`, so this goes through `cli::stage::run`
-    /// — the dispatch `main` calls with `cli.yes` — not `stage_create`
+    /// — the dispatch `main` calls with the `Globals` it builds from `cli.yes` — not `stage_create`
     /// itself. With compression on, the question comes before the source is
     /// read, so the refused run leaves no stage set behind. (`cfg(test)`
     /// makes stdin a non-terminal, so the refusal never prompts.)

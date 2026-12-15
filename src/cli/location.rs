@@ -1546,10 +1546,6 @@ mod tests {
         );
     }
 
-    /// Finding 3: `cartridge mark-erased` never clears `volumes.location_id`,
-    /// and `location_rows`'s Volumes column has no status predicate, so an
-    /// erased volume's stale row inflates the count of a shelf that
-    /// physically holds nothing at all.
     /// T12 (review round 1): the warehouse hint's whole text, pinned for
     /// each answer of `coverage::deposit_verdict` it words (sealed and ok,
     /// sealed but quarantined, active, retired), so the one verdict both it
@@ -1600,6 +1596,10 @@ mod tests {
         );
     }
 
+    /// Finding 3: `cartridge mark-erased` never clears `volumes.location_id`,
+    /// and `location_rows`'s Volumes column has no status predicate, so an
+    /// erased volume's stale row inflates the count of a shelf that
+    /// physically holds nothing at all.
     #[test]
     fn location_rows_does_not_count_an_erased_volume() {
         let conn = setup();

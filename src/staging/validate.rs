@@ -678,7 +678,7 @@ mod tests {
         let checksums = planned(&plan);
         assert!(
             checksums.contains(&"a.txt"),
-            "the manifest's own file must still be hashed and returned: {checksums:?}"
+            "the manifest's own file must still be planned: {checksums:?}"
         );
     }
 

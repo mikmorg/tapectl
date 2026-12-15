@@ -2146,8 +2146,9 @@ mod tests {
     /// Whole files that are test modules: declared `#[cfg(test)]` from their
     /// parent (or by `#[path]` from such a file), so they carry no `mod
     /// tests` of their own to cut at, and would read as production. The
-    /// scans skip them; R13 checks each is there and was skipped. A new one
-    /// not listed reads as production, which errs strict, never vacuous.
+    /// scans skip them; R13 checks each is there and was skipped, and that
+    /// this list is the shared walk's test-only set, so a new one not listed
+    /// fails R13.
     /// (A `#[cfg(test)]` module inline in a file's production region, such
     /// as write.rs's `shared_place_log`, is cut like any other, issue #654.)
     const TEST_ONLY_FILES: &[&str] = &[

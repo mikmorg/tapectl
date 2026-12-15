@@ -1437,7 +1437,7 @@ mod mark_tape_only_consent_tests {
     //! through `cli::consent::confirm`, whose non-interactive refusal says
     //! "re-run with --yes to proceed". That is true only if the global
     //! `--yes` reaches the handler, so these go through `cli::unit::run` —
-    //! the dispatch `main` calls with `cli.yes` — not the handler directly.
+    //! the dispatch `main` calls with the `Globals` it builds from `cli.yes` — not the handler directly.
     //! (`cfg(test)` makes stdin a non-terminal, so a refusal never prompts.)
     use super::*;
     use tempfile::TempDir;

@@ -1358,19 +1358,22 @@ mod tests {
         // wherever it stands), or the scan stops short of the production code
         // after the inline item.
         let archive = crate::source_walk::production_text(include_str!("archive.rs"));
+        // The cut blanks a dropped module to its newlines, so a line count
+        // cannot tell the cuts apart: a production needle placed after the
+        // inline item can (`went_quiet`, past the first `#[cfg(test)]`).
+        const PAST_INLINE: &str = "fn went_quiet(";
         assert!(
-            archive.lines().count() > 400 && archive.contains(".create_slice("),
+            archive.contains(PAST_INLINE) && archive.contains(".create_slice("),
             "positive control: the scan covers archive.rs's production code past its \
-             inline cfg(test) item ({} lines)",
-            archive.lines().count()
+             inline cfg(test) item"
         );
         let early = include_str!("archive.rs")
             .split("#[cfg(test)]")
             .next()
             .unwrap();
         assert!(
-            early.lines().count() < archive.lines().count(),
-            "positive control: the old split, at the first #[cfg(test)], was the short one"
+            !early.contains(PAST_INLINE),
+            "positive control: the old split, at the first #[cfg(test)], stopped short of it"
         );
         // And the cut's own control: a creation placed after the inline
         // item and before the test-only modules is inside what is scanned.

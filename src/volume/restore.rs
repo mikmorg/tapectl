@@ -5250,8 +5250,8 @@ mod tests {
     }
 }
 
-// Declared last: the source-scan tests split this file at its first `#[cfg(test)]
-// mod`, and the production code must all lie before it.
+// The test-only modules, declared together at the end. The source scans drop
+// every `#[cfg(test)]` module wherever it stands (issue #654).
 #[cfg(test)]
 pub(crate) mod fixture;
 #[cfg(test)]

@@ -7421,7 +7421,7 @@ mod tests {
         /// Issue #348: the consent gate's non-interactive refusal says
         /// "re-run with --yes to proceed", which is true only if the global
         /// `--yes` reaches the handler — so this goes through
-        /// `cli::snapshot::run`, the dispatch `main` calls with `cli.yes`,
+        /// `cli::snapshot::run`, the dispatch `main` calls with the `Globals` it builds from `cli.yes`,
         /// not the handler. (`cfg(test)` makes stdin a non-terminal.)
         #[test]
         fn mark_reclaimable_through_dispatch_takes_the_global_yes() {
