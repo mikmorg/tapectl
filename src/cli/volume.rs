@@ -1058,6 +1058,19 @@ fn validate_volume_status(value: &str) -> Result<()> {
         .map_err(TapectlError::Other)
 }
 
+/// What [`clean_clear_message`] is told of the volume whose condition a
+/// clean full verify just cleared: three facts, named at the call so none
+/// can take another's place (review round 1 A14).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CleanClearFacts {
+    /// `volumes.sealed_at` is set: the seal marker is on the tape.
+    pub sealed_at_set: bool,
+    /// `policy::coverage::counts_as_copy`'s answer for the volume.
+    pub counts_as_copy: bool,
+    /// `volume::session::resume_would_reconfirm`'s answer for the volume.
+    pub resume_would_reconfirm: bool,
+}
+
 /// The three things a clean FULL verify's clearing of
 /// `volumes.observed_condition` can honestly be told to the operator
 /// (issue #280), chosen by `counts_as_copy` — the exact answer
@@ -1086,10 +1099,13 @@ pub(crate) fn clean_clear_message(
     label: &str,
     previous_condition: &str,
     status: &str,
-    sealed_at_set: bool,
-    counts_as_copy: bool,
-    resume_would_reconfirm: bool,
+    facts: CleanClearFacts,
 ) -> String {
+    let CleanClearFacts {
+        sealed_at_set,
+        counts_as_copy,
+        resume_would_reconfirm,
+    } = facts;
     if counts_as_copy {
         format!(
             "volume \"{label}\" RETURNED TO SERVICE: a full verify read every file back and \
@@ -2962,9 +2978,11 @@ pub fn run(
                                     label,
                                     &c.previous_condition,
                                     &current_volume_status,
-                                    volume_sealed_at_set,
-                                    volume_counts_as_copy,
-                                    volume_resume_would_reconfirm,
+                                    CleanClearFacts {
+                                        sealed_at_set: volume_sealed_at_set,
+                                        counts_as_copy: volume_counts_as_copy,
+                                        resume_would_reconfirm: volume_resume_would_reconfirm,
+                                    },
                                 )
                             );
                         }
@@ -10373,7 +10391,16 @@ mod tests {
         /// function CAN say RETURNED TO SERVICE at all.
         #[test]
         fn sealed_and_cleared_says_returned_to_service_and_counts_as_a_copy() {
-            let msg = clean_clear_message("L6-0001", "quarantined", "sealed", true, true, false);
+            let msg = clean_clear_message(
+                "L6-0001",
+                "quarantined",
+                "sealed",
+                CleanClearFacts {
+                    sealed_at_set: true,
+                    counts_as_copy: true,
+                    resume_would_reconfirm: false,
+                },
+            );
             assert!(
                 msg.contains("RETURNED TO SERVICE"),
                 "a sealed volume that now counts as a copy must say so: {msg}"
@@ -10395,7 +10422,16 @@ mod tests {
         /// and a medium observation does not undo that.
         #[test]
         fn retired_and_cleared_does_not_claim_returned_to_service() {
-            let msg = clean_clear_message("L6-0002", "quarantined", "retired", true, false, false);
+            let msg = clean_clear_message(
+                "L6-0002",
+                "quarantined",
+                "retired",
+                CleanClearFacts {
+                    sealed_at_set: true,
+                    counts_as_copy: false,
+                    resume_would_reconfirm: false,
+                },
+            );
             assert!(
                 !msg.contains("RETURNED TO SERVICE"),
                 "a retired volume must never be told it returned to service: {msg}"
@@ -10430,8 +10466,16 @@ mod tests {
         /// resume succeeds.
         #[test]
         fn initialized_sealed_and_resumable_names_volume_resume_without_claiming_service() {
-            let msg =
-                clean_clear_message("L6-0003", "quarantined", "initialized", true, false, true);
+            let msg = clean_clear_message(
+                "L6-0003",
+                "quarantined",
+                "initialized",
+                CleanClearFacts {
+                    sealed_at_set: true,
+                    counts_as_copy: false,
+                    resume_would_reconfirm: true,
+                },
+            );
             assert!(
                 !msg.contains("RETURNED TO SERVICE"),
                 "an initialized, unconfirmed volume must never be told it returned to \
@@ -10462,8 +10506,16 @@ mod tests {
         /// operator a command that refuses -- so it is not named.
         #[test]
         fn initialized_sealed_but_not_resumable_does_not_name_resume() {
-            let msg =
-                clean_clear_message("L6-0003", "quarantined", "initialized", true, false, false);
+            let msg = clean_clear_message(
+                "L6-0003",
+                "quarantined",
+                "initialized",
+                CleanClearFacts {
+                    sealed_at_set: true,
+                    counts_as_copy: false,
+                    resume_would_reconfirm: false,
+                },
+            );
             assert!(
                 !msg.to_lowercase().contains("resume"),
                 "resume would refuse here, so it must not be named: {msg}"
@@ -10476,8 +10528,16 @@ mod tests {
         /// is actually said, not just that nothing false is said.
         #[test]
         fn initialized_sealed_but_unconfirmed_says_the_tape_is_physically_sealed() {
-            let msg =
-                clean_clear_message("L6-0003", "quarantined", "initialized", true, false, false);
+            let msg = clean_clear_message(
+                "L6-0003",
+                "quarantined",
+                "initialized",
+                CleanClearFacts {
+                    sealed_at_set: true,
+                    counts_as_copy: false,
+                    resume_would_reconfirm: false,
+                },
+            );
             assert!(
                 msg.to_lowercase().contains("physically sealed"),
                 "sealed_at is set -- the tape really does carry the seal marker and bytes, \

@@ -11059,9 +11059,11 @@ mod tests {
             "SESSTEST",
             "quarantined",
             "initialized",
-            true,
-            false,
-            resume_would_reconfirm(&sa.conn, sa.volume_id).unwrap(),
+            crate::cli::volume::CleanClearFacts {
+                sealed_at_set: true,
+                counts_as_copy: false,
+                resume_would_reconfirm: resume_would_reconfirm(&sa.conn, sa.volume_id).unwrap(),
+            },
         );
         assert!(
             msg.contains("tapectl volume resume SESSTEST"),
