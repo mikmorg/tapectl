@@ -1030,10 +1030,19 @@ fn test_tenant_reassignment() {
         source: "alice".to_string(),
         to: "bob".to_string(),
     };
-    tapectl::cli::tenant::run(&conn, &paths, &reassign, false, true).unwrap();
+    tapectl::cli::tenant::run(
+        &conn,
+        &paths,
+        &reassign,
+        Globals {
+            dry_run: true,
+            ..Globals::default()
+        },
+    )
+    .unwrap();
     assert_eq!(counts(), (2, 0, 1), "a dry run moves nothing");
 
-    tapectl::cli::tenant::run(&conn, &paths, &reassign, false, false).unwrap();
+    tapectl::cli::tenant::run(&conn, &paths, &reassign, Globals::default()).unwrap();
     assert_eq!(
         counts(),
         (0, 2, 1),

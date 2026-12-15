@@ -615,7 +615,7 @@ fn run(
 
     match cli.command {
         Commands::Tenant { ref command } => {
-            cli::tenant::run(&conn, &paths, command, cli.json, cli.dry_run)?;
+            cli::tenant::run(&conn, &paths, command, globals)?;
         }
         Commands::Key { ref command } => {
             cli::key::run(&conn, &paths, command, globals)?;
