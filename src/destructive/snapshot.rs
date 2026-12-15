@@ -1,9 +1,9 @@
 //! `snapshot delete` (R3, #618; ADR-0012 items 329 and 331): a `plan` that
 //! reads what the delete checks and collects, inside the IMMEDIATE
 //! transaction that deletes (A-5, #613), and an `apply` that cascades,
-//! commits and unlinks. The CLI (`cli::operations`) keeps the prints and
-//! the `--json`; `cli::snapshot`'s dry run asks the same refusals
-//! ([`snapshot_on_tape_refusal`], [`snapshot_write_hold_refusal`]).
+//! commits and unlinks. The CLI (`cli::snapshot`) keeps the prints and
+//! the `--json`; its dry run asks the same checks ([`delete_refusal`],
+//! which [`plan_delete`] runs inside its transaction).
 //!
 //! And `snapshot purge` and `snapshot mark-reclaimable` (R3 step 3) in the
 //! same shape: [`plan_purge`] and [`plan_mark_reclaimable`] read and
@@ -137,6 +137,68 @@ pub(crate) fn snapshot_write_hold_refusal(
     Ok(None)
 }
 
+/// What `snapshot delete` refuses, read without the transaction the delete
+/// takes: `snapshot delete --dry-run`'s check (issue #241: a dry run refuses
+/// exactly what the real delete would). The same reads, in the same order,
+/// as [`plan_delete`] makes inside its transaction ([`delete_checks`]), so
+/// the two cannot drift apart. A refusal is the `Err`.
+pub(crate) fn delete_refusal(
+    conn: &Connection,
+    unit_name: &str,
+    version: i64,
+    force: bool,
+) -> Result<()> {
+    let unit = queries::get_unit_by_name(conn, unit_name)?
+        .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
+    delete_checks(conn, unit.id, unit_name, version, force).map(|_| ())
+}
+
+/// `snapshot delete`'s checks on unit `unit_id`'s version `version`, over
+/// whatever `conn` is: [`plan_delete`]'s transaction, or the dry run's
+/// plain read ([`delete_refusal`]). Returns the snapshot's id and status.
+fn delete_checks(
+    conn: &Connection,
+    unit_id: i64,
+    unit_name: &str,
+    version: i64,
+    force: bool,
+) -> Result<(i64, String)> {
+    let (snap_id, status): (i64, String) = conn
+        .query_row(
+            "SELECT id, status FROM snapshots WHERE unit_id = ?1 AND version = ?2",
+            params![unit_id, version],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| {
+            TapectlError::Other(format!("snapshot v{version} not found for \"{unit_name}\""))
+        })?;
+
+    // Check if snapshot has been written to tape: a completed write, or a
+    // range of one (#478), whose slices are on its tape as surely.
+    if let Some(refusal) = snapshot_on_tape_refusal(conn, snap_id, version)? {
+        return Err(TapectlError::Other(refusal));
+    }
+    // Issue #540: a write session that holds the staged slices, running now
+    // or one that can be taken up again, before the cascade and whatever
+    // `--force` says.
+    if let Some(refusal) = snapshot_write_hold_refusal(conn, snap_id, unit_name, version)? {
+        return Err(TapectlError::Other(refusal));
+    }
+
+    // Check if staged (allow with --force)
+    let staged_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM stage_sets WHERE snapshot_id = ?1 AND status = 'staged'",
+        params![snap_id],
+        |row| row.get(0),
+    )?;
+    if staged_count > 0 && !force {
+        return Err(TapectlError::Other(format!(
+            "snapshot v{version} has staged data — use --force to delete anyway"
+        )));
+    }
+    Ok((snap_id, status))
+}
+
 /// `snapshot delete`'s plan: the transaction its facts were read in, held
 /// open to [`apply_delete`], and what the cascade and the unlinks need.
 pub(crate) struct SnapshotDelete<'c> {
@@ -171,39 +233,7 @@ pub(crate) fn plan_delete<'c>(
     // transaction, which rolls back nothing written.
     let tx = crate::db::busy::immediate_tx(conn)?;
 
-    let (snap_id, status): (i64, String) = tx
-        .query_row(
-            "SELECT id, status FROM snapshots WHERE unit_id = ?1 AND version = ?2",
-            params![unit.id, version],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|_| {
-            TapectlError::Other(format!("snapshot v{version} not found for \"{unit_name}\""))
-        })?;
-
-    // Check if snapshot has been written to tape: a completed write, or a
-    // range of one (#478), whose slices are on its tape as surely.
-    if let Some(refusal) = snapshot_on_tape_refusal(&tx, snap_id, version)? {
-        return Err(TapectlError::Other(refusal));
-    }
-    // Issue #540: a write session that holds the staged slices, running now
-    // or one that can be taken up again, before the cascade and whatever
-    // `--force` says.
-    if let Some(refusal) = snapshot_write_hold_refusal(&tx, snap_id, unit_name, version)? {
-        return Err(TapectlError::Other(refusal));
-    }
-
-    // Check if staged (allow with --force)
-    let staged_count: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM stage_sets WHERE snapshot_id = ?1 AND status = 'staged'",
-        params![snap_id],
-        |row| row.get(0),
-    )?;
-    if staged_count > 0 && !force {
-        return Err(TapectlError::Other(format!(
-            "snapshot v{version} has staged data — use --force to delete anyway"
-        )));
-    }
+    let (snap_id, status) = delete_checks(&tx, unit.id, unit_name, version, force)?;
 
     // The `stage_slices.staging_path` rows about to be deleted are the ONLY
     // handle anything has on the encrypted `.age` files in staging:

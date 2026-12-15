@@ -586,46 +586,13 @@ pub fn run(
             version,
             force,
         } => {
-            // Issue #241: reproduces `snapshot_delete`'s refusals (on tape,
-            // `destructive::snapshot::snapshot_on_tape_refusal`: a completed write or a
-            // range; a write session holding the staged slices, running or
-            // resumable, `destructive::snapshot::snapshot_write_hold_refusal`, #540;
-            // staged data without --force) so a dry run
-            // refuses exactly what the real delete would refuse, without
-            // touching a row or a staged file.
+            // Issue #241: a dry run refuses exactly what the real delete
+            // would refuse (on tape, a write session holding the staged
+            // slices, staged data without --force): `delete_refusal` is the
+            // checks `plan_delete` makes in its transaction, read here
+            // without one, touching no row and no staged file.
             if dry_run {
-                let unit = crate::db::queries::get_unit_by_name(conn, name)?
-                    .ok_or_else(|| TapectlError::UnitNotFound(name.clone()))?;
-                let (snap_id, _status): (i64, String) = conn
-                    .query_row(
-                        "SELECT id, status FROM snapshots WHERE unit_id = ?1 AND version = ?2",
-                        params![unit.id, version],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .map_err(|_| {
-                        TapectlError::Other(format!("snapshot v{version} not found for \"{name}\""))
-                    })?;
-                if let Some(refusal) =
-                    crate::destructive::snapshot::snapshot_on_tape_refusal(conn, snap_id, *version)?
-                {
-                    return Err(TapectlError::Other(refusal));
-                }
-                if let Some(refusal) = crate::destructive::snapshot::snapshot_write_hold_refusal(
-                    conn, snap_id, name, *version,
-                )? {
-                    return Err(TapectlError::Other(refusal));
-                }
-                let staged_count: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM stage_sets WHERE snapshot_id = ?1 AND status = \
-                     'staged'",
-                    params![snap_id],
-                    |row| row.get(0),
-                )?;
-                if staged_count > 0 && !force {
-                    return Err(TapectlError::Other(format!(
-                        "snapshot v{version} has staged data — use --force to delete anyway"
-                    )));
-                }
+                crate::destructive::snapshot::delete_refusal(conn, name, *version, *force)?;
                 if json_output {
                     crate::render::print_json(
                         &serde_json::json!({"unit": name, "version": version, "dry_run": true}),
@@ -639,27 +606,10 @@ pub fn run(
         }
 
         SnapshotCommands::Purge { name, version } => {
-            // Issue #241: reproduces `snapshot_purge`'s own precondition
-            // (status must be 'reclaimable') so a dry run refuses exactly
-            // what the real purge would refuse.
+            // Issue #241: a dry run refuses exactly what the real purge
+            // would refuse: it asks the purge's own plan, which only reads.
             if dry_run {
-                let unit = crate::db::queries::get_unit_by_name(conn, name)?
-                    .ok_or_else(|| TapectlError::UnitNotFound(name.clone()))?;
-                let status: String = conn
-                    .query_row(
-                        "SELECT status FROM snapshots WHERE unit_id = ?1 AND version = ?2",
-                        params![unit.id, version],
-                        |row| row.get(0),
-                    )
-                    .map_err(|_| {
-                        TapectlError::Other(format!("snapshot v{version} not found for \"{name}\""))
-                    })?;
-                if status != "reclaimable" {
-                    return Err(TapectlError::Other(format!(
-                        "snapshot v{version} status is \"{status}\", must be \"reclaimable\" \
-                         to purge"
-                    )));
-                }
+                crate::destructive::snapshot::plan_purge(conn, name, *version)?;
                 if json_output {
                     crate::render::print_json(
                         &serde_json::json!({"unit": name, "version": version, "dry_run": true}),
