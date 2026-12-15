@@ -385,6 +385,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// Issue #38/H12: `volume_retire`'s ADR-0008 Tier-2 consent gate.
+    ///
+    /// None of these tests call `volume_retire` with `assume_yes: false`
+    /// in a scenario that would actually reach `cli::consent::confirm` --
+    /// doing so would read the REAL `std::io::stdin().is_terminal()`, and
+    /// on a dev box running `cargo test` attached to an actual terminal
+    /// that could attempt a real prompt and hang the suite (the exact
+    /// issue #33 class of bug consent.rs's own tests exist to rule out).
+    /// So every test here is constructed so the gate either isn't reached
+    /// at all (no at-risk units) or is bypassed via `assume_yes`/`--force`
+    /// (which short-circuit before any stdin interaction). The "refuses
+    /// without consent" behavior itself is proven exhaustively, with
+    /// dependency-injected stdin, in `cli::consent`'s own test module.
     pub(crate) mod volume_retire_consent {
         use super::*;
         pub(crate) use crate::cli::operations::tests::volume_retire_consent::{
