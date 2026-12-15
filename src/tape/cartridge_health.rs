@@ -263,7 +263,7 @@ pub fn fleet(conn: &Connection, rise_factor: f64) -> Result<Fleet> {
         .collect();
     #[allow(clippy::type_complexity)]
     let mut alerts: BTreeMap<String, (Vec<(u8, String)>, Vec<(u8, String)>)> = BTreeMap::new();
-    for s in crate::cli::report::tape_alert_sightings(conn)? {
+    for s in crate::tape::alert_sightings::tape_alert_sightings(conn)? {
         let Some(barcode) = s.cartridge_barcode.clone() else {
             let flags: Vec<(u8, String)> = s
                 .flags

@@ -82,12 +82,12 @@ pub fn parse_volume_statistics(decoded: &str) -> VolumeStatistics {
 /// The medium flags one journalled page 0x2E raised, by name, in page
 /// order: every flag `alert_flags::class_of` puts in
 /// [`AlertClass::Medium`], read by code through `report health`'s and
-/// `audit`'s one flag reader ([`crate::cli::report::journal_flags`]: the
+/// `audit`'s one flag reader ([`crate::tape::alert_sightings::journal_flags`]: the
 /// bytes when whole, else the decode's line order), so the worn-cartridge
 /// warning judges a cartridge by the flags `report health` does (T1,
 /// ADR-0012 item 347 Q17).
 pub fn raised_medium_alerts(raw: Option<&[u8]>, decoded: Option<&str>) -> Vec<String> {
-    crate::cli::report::journal_flags(raw, decoded)
+    crate::tape::alert_sightings::journal_flags(raw, decoded)
         .0
         .into_iter()
         .filter(|(code, _)| alert_flags::class_of(u16::from(*code)) == AlertClass::Medium)
