@@ -3885,7 +3885,9 @@ impl SealedPending {
     /// Whether the drive's early warning came in a data slice of this
     /// session (§5.2 W4's first two cases), so its confirm owes the readback
     /// of the entry at `ended_after` and the seal under every tier (§5.2 W9,
-    /// ADR-0012 item 114).
+    /// ADR-0012 item 114). Test-only (item 347 A9): `confirm` reads the
+    /// field itself.
+    #[cfg(test)]
     pub fn readback_past_warning(&self) -> bool {
         self.warning_in_data
     }

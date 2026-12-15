@@ -231,7 +231,8 @@ impl Manifest {
     }
 
     /// Whether an envelope `MANIFEST.toml` states `[manifest] may_end_early =
-    /// true` (§1.8). It decides nothing.
+    /// true` (§1.8). It decides nothing. Test-only (item 347 A9).
+    #[cfg(test)]
     pub fn declares_may_end_early(text: &str) -> Result<bool> {
         Ok(Self::from_toml(text)?.may_end_early)
     }
