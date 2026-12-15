@@ -4678,7 +4678,7 @@ mod tests {
             msg.contains("no copy on another volume"),
             "compact-finish: {msg}"
         );
-        let msg = crate::cli::operations::cartridge_retire(
+        let msg = crate::cli::cartridge::cartridge_retire(
             c,
             &s.w.config,
             "CART-1",
@@ -4695,7 +4695,7 @@ mod tests {
             msg.contains("LAST eligible copy"),
             "cartridge retire: {msg}"
         );
-        let msg = crate::cli::operations::cartridge_mark_erased(
+        let msg = crate::cli::cartridge::cartridge_mark_erased(
             c,
             "CART-1",
             true,
@@ -5408,7 +5408,7 @@ mod tests {
             ),
             1
         );
-        crate::cli::operations::cartridge_mark_erased(
+        crate::cli::cartridge::cartridge_mark_erased(
             &s.w.conn,
             "CART-1",
             false,

@@ -3375,7 +3375,7 @@ mod tests {
             "{err}"
         );
         assert!(
-            crate::cli::operations::cartridge_mark_erased(
+            crate::cli::cartridge::cartridge_mark_erased(
                 &conn,
                 "BC002",
                 false,
@@ -3384,7 +3384,7 @@ mod tests {
             .is_err(),
             "unattended, the bare spelling is refused"
         );
-        crate::cli::operations::cartridge_mark_erased(
+        crate::cli::cartridge::cartridge_mark_erased(
             &conn,
             "BC002",
             true,

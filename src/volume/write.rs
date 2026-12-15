@@ -30645,7 +30645,7 @@ mod tests {
             },
         )
         .expect("the first step as printed");
-        crate::cli::operations::cartridge_mark_erased(
+        crate::cli::cartridge::cartridge_mark_erased(
             &conn,
             "L6-CART",
             false,
