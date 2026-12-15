@@ -220,19 +220,23 @@ pub fn adopt(
             })
         }
     };
+    // The same File 0, asked what it says about the reader it needs (#476,
+    // ADR-0012 2026-10-06 item 15): before the front index or the seal is
+    // read, so a tape this tapectl cannot show is whole is never adopted as
+    // a sealed copy. Asked before its uuid is compared, as every other
+    // reader asks rule 1 first (backlog P3): a tape this tapectl cannot read
+    // is refused as one, whatever volume it names. A File 0 that does not
+    // read or parse was refused above, as it always was (so no rule 2
+    // warning reads on past a File 0 adoption refuses); this is only for one
+    // that does and says no.
+    if let Err(e) = format::check_id_thunk_readable(&file0) {
+        return Ok(LostAdoption::UnreadableFile0 { why: e.to_string() });
+    }
     if identity.uuid != expected_uuid {
         return Ok(LostAdoption::IdentityMismatch {
             expected_uuid,
             found: format!("label {:?}, uuid {:?}", identity.label, identity.uuid),
         });
-    }
-    // The same File 0, asked what it says about the reader it needs (#476,
-    // ADR-0012 2026-10-06 item 15): before the front index or the seal is
-    // read, so a tape this tapectl cannot show is whole is never adopted as
-    // a sealed copy. A File 0 that does not read or parse was refused above,
-    // as it always was; this is only for one that does and says no.
-    if let Err(e) = format::check_id_thunk_readable(&file0) {
-        return Ok(LostAdoption::UnreadableFile0 { why: e.to_string() });
     }
 
     // Condition 1, second half: actually written — a seal binds File 3.
@@ -1333,6 +1337,33 @@ mod tests {
                 .all(|o| matches!(o, Op::Rewind | Op::ReadHead(0))),
             "the front index and the seal were not read: {ops:?}"
         );
+    }
+
+    /// Backlog P3 (PR #668's preserved latent issues): adoption asks rule 1
+    /// (`volume-format-v3.md` §1.2, ADR-0012 item 15) of the File 0 it read
+    /// before it compares File 0's uuid with the catalog's, as every other
+    /// reader asks it first: a File 0 that states a feature this tapectl does
+    /// not know is refused as one this tapectl cannot read, whatever volume
+    /// it names, not as another volume's.
+    #[test]
+    fn condition_1_asks_rule_1_before_it_compares_the_uuid() {
+        let lost = Lost::ready();
+        let (fake, mut tape) = on_fake_tape(&lost, "\nrequires = [\"unknown-feature\"]\n");
+        lost.conn
+            .execute(
+                "UPDATE volumes SET uuid = 'another-uuid' WHERE id = ?1",
+                params![lost.volume_id],
+            )
+            .unwrap();
+
+        let verdict = adopt(&lost.conn, &mut tape, lost.volume_id, LABEL, BS).unwrap();
+
+        let expected =
+            format::check_id_thunk_readable(&String::from_utf8_lossy(&fake.state().files[0]))
+                .unwrap_err()
+                .to_string();
+        assert_eq!(verdict, LostAdoption::UnreadableFile0 { why: expected });
+        assert_refused_untouched(&lost, &verdict);
     }
 
     /// A `requires` that is not a list cannot be shown to be readable.
