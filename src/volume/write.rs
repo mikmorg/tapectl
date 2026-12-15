@@ -2993,10 +2993,8 @@ pub fn volume_resume<'c>(
         req.label,
         device,
         block_size,
-        SliceCheck::from_prewrite_hash(req.flags.prewrite_hash),
+        req.flags,
         &req.asked(),
-        req.flags.assume_yes,
-        req.flags.allow_missing_escrow,
         &mut contact,
         store,
     )
@@ -3011,20 +3009,29 @@ fn volume_resume_contacted<'c>(
     label: &str,
     device: &str,
     block_size: usize,
-    slice_check: SliceCheck,
+    // The request's flags, read here as on `volume_write_contacted`.
+    flags: WriteFlags,
     asked: &ResumeAsk,
-    // The global `--yes`: it answers the quiet-host question, as on
-    // `volume_write_contacted`, and nothing else.
-    assume_yes: bool,
-    // `--allow-missing-escrow` as this resume was told it (`volume rewrite`
-    // passes its own); the waiver the interrupted write recorded applies
-    // whatever this says (W1, ADR-0012 item 347 Q15).
-    allow_missing_escrow: bool,
     contact: &mut ContactSlot<'c>,
     // `Device` in production; a test's store stands in for the drive, as on
     // `volume_write_contacted`.
     store: ContactStore<'_>,
 ) -> Result<PostSeal> {
+    let WriteFlags {
+        // A resume has no `--force`.
+        force: _,
+        // `--allow-missing-escrow` as this resume was told it (`volume
+        // rewrite` passes its own); the waiver the interrupted write
+        // recorded applies whatever this says (W1, ADR-0012 item 347 Q15).
+        allow_missing_escrow,
+        prewrite_hash,
+        // Arrives through `asked` ([`ResumeRequest::asked`]).
+        full_confirm: _,
+        // The global `--yes`: it answers the quiet-host question, as on
+        // `volume_write_contacted`, and nothing else.
+        assume_yes,
+    } = flags;
+    let slice_check = SliceCheck::from_prewrite_hash(prewrite_hash);
     let (volume_id, volume_status, observed_condition): (i64, String, String) = conn
         .query_row(
             "SELECT id, status, observed_condition FROM volumes WHERE label = ?1",
@@ -7719,7 +7726,7 @@ mod tests {
         // The `--yes` reaches both routes from the request.
         let entry = body_of("pub fn volume_resume<'c>(");
         assert!(
-            entry.contains("req.flags.assume_yes"),
+            entry.contains("req.flags,"),
             "volume_resume passes the request's --yes on"
         );
     }
