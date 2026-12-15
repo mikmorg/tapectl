@@ -26907,13 +26907,16 @@ mod tests {
             /// way leaves its session open; a staged slice of that session
             /// marked by a hash mismatch, that still does not match, refuses
             /// `volume resume` before the drive is touched, naming the slice.
-            /// The resume sends each slice from the path its session froze,
-            /// so no slice replaced now is what it would send: the remedy is
-            /// `volume abort`, then the slice replaced (read back from a
-            /// sealed copy with `read-slices` when there is one, else staged
-            /// again), then a fresh `volume write`, never `volume resume`.
-            /// The control: the slice whole again, the same resume seals and
-            /// the mark is gone.
+            /// No sealed copy holds that slice row (item 350 Q44: the copy
+            /// here holds the version but records none of its slices on its
+            /// tape), and a slice staged again cannot match the hash the
+            /// session recorded: the remedy is `volume abort`, then the slice
+            /// replaced (`read-slices` from the version's sealed copy when
+            /// there is one, else staged again), then a fresh `volume write`,
+            /// never `volume resume`
+            /// ([`a_resume_refused_on_a_slice_a_copy_holds_names_read_back_then_resume`]
+            /// is the copy that holds it). The control: the slice whole
+            /// again, the same resume seals and the mark is gone.
             #[test]
             fn a_resume_refuses_a_marked_slice_before_the_drive_and_names_abort_then_write() {
                 for sealed_copy in [false, true] {
@@ -27072,13 +27075,12 @@ mod tests {
             }
 
             /// A write `label` the drive stopped part way, its one staged
-            /// slice rotted and marked since, then `volume read-slices
-            /// --from` a sealed copy run for real: the stop, the frozen
-            /// path, the bytes the slice should hold, and the path the
-            /// catalog now records.
-            fn rotted_then_read_back(
+            /// slice rotted and marked since, and a sealed copy `RI-COPY`
+            /// holding that slice row ([`sealed_copy`]): the stop, the
+            /// frozen path, the bytes the slice should hold, and the copy.
+            fn rotted_with_a_copy(
                 label: &str,
-            ) -> (Stopped, std::path::PathBuf, Vec<u8>, std::path::PathBuf) {
+            ) -> (Stopped, std::path::PathBuf, Vec<u8>, MemStore) {
                 let mut store = Faulty {
                     inner: MemStore::new(512 * 1024),
                     fault: Fault::WriteIo,
@@ -27099,24 +27101,85 @@ mod tests {
                     &format!("volume \"{label}\" wrote it as tape file 9"),
                 )
                 .unwrap();
-                let mut copy = sealed_copy(&s.conn, "RI-COPY", &good);
+                let copy = sealed_copy(&s.conn, "RI-COPY", &good);
+                (s, frozen, good, copy)
+            }
+
+            /// `volume read-slices photos --from RI-COPY --version 1`, run
+            /// for real over `copy`: the path the catalog now records.
+            fn read_back(s: &Stopped, copy: &mut MemStore) -> std::path::PathBuf {
                 read_slices(
                     &s.conn,
                     &s.config,
                     "RI-COPY",
                     "photos",
                     Some(1),
-                    &mut copy,
+                    copy,
                     site(Operation::VolumeReadSlices),
                 )
                 .unwrap();
-                let restored = catalog_path(&s.conn);
+                catalog_path(&s.conn)
+            }
+
+            /// [`rotted_with_a_copy`], then [`read_back`]: the stop, the
+            /// frozen path, the bytes the slice should hold, and the path
+            /// read-slices restored it to.
+            fn rotted_then_read_back(
+                label: &str,
+            ) -> (Stopped, std::path::PathBuf, Vec<u8>, std::path::PathBuf) {
+                let (s, frozen, good, mut copy) = rotted_with_a_copy(label);
+                let restored = read_back(&s, &mut copy);
                 assert_ne!(
                     restored, frozen,
                     "premise: read-slices restores to a path of its own"
                 );
                 assert_eq!(fs::read(&restored).unwrap(), good);
                 (s, frozen, good, restored)
+            }
+
+            /// ADR-0012 item 350 (Q44, amending Q38's remedy): a marked
+            /// slice that a sealed copy holds (that very slice row) refuses
+            /// the resume before the drive, naming `volume read-slices
+            /// --from` the copy and then `volume resume`; no abort, no fresh
+            /// write. Following it, the resume seals.
+            #[test]
+            fn a_resume_refused_on_a_slice_a_copy_holds_names_read_back_then_resume() {
+                let label = "RI-RBR";
+                let (s, _frozen, good, mut copy) = rotted_with_a_copy(label);
+                let mut fresh = MemStore::new(512 * 1024);
+                let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                let err = match r {
+                    Err(e) => e,
+                    Ok(_) => panic!("a marked slice must refuse the resume"),
+                };
+                let msg = err.to_string();
+                let rendered = crate::error::render(&anyhow::Error::from(err), Some(&s.conn));
+                for text in [&msg, &rendered] {
+                    let read_back = text
+                        .find("tapectl volume read-slices photos --from RI-COPY --version 1")
+                        .unwrap_or_else(|| panic!("names the read-back: {text}"));
+                    let resume = text
+                        .find(&format!("`tapectl volume resume {label}`"))
+                        .unwrap_or_else(|| panic!("names the resume: {text}"));
+                    assert!(read_back < resume, "read back, then resume: {text}");
+                    for not in ["tapectl volume abort", "tapectl volume write", "stage clean"] {
+                        assert!(!text.contains(not), "{not}: {text}");
+                    }
+                }
+                assert!(
+                    msg.contains("slice 1: ") && msg.contains("the drive was not touched"),
+                    "{msg}"
+                );
+                assert!(fresh.files.is_empty(), "nothing was written");
+                assert_eq!(write_statuses(&s.conn, s.volume_id), ["interrupted"]);
+
+                // What it says: read back, then resume.
+                read_back(&s, &mut copy);
+                let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                r.unwrap_or_else(|e| panic!("the resume seals: {e}"));
+                assert_eq!(write_statuses(&s.conn, s.volume_id), ["completed"]);
+                let (position, _) = session_slice(&s.conn, s.volume_id);
+                assert_eq!(&fresh.files[position][..good.len()], &good[..]);
             }
 
             /// The session's one slice on `volume_id`: its tape file and the

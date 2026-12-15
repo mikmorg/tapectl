@@ -77,6 +77,27 @@ pub struct Holder {
 /// slice written), in-service ones first, each tier in volume order. A
 /// volume the catalog has given up (retired, erased) holds nothing.
 pub fn holders_of(conn: &Connection, sha256_encrypted: &str) -> Result<Vec<Holder>> {
+    holders_where(conn, "sl.sha256_encrypted = ?1", &sha256_encrypted)
+}
+
+/// Every volume whose write holds the slice row `stage_slice_id` itself
+/// ([`holds`]), in-service ones first, each tier in volume order: where
+/// `volume read-slices --from` brings back that very row (it reads the
+/// source volume's own `write_positions` and records the path it wrote on
+/// the row each names), as `volume resume` needs it to send the slice read
+/// back (ADR-0012 item 350 Q44). [`holders_of`] matches by ciphertext hash,
+/// which may be another row of the same bytes.
+pub fn holders_of_row(conn: &Connection, stage_slice_id: i64) -> Result<Vec<Holder>> {
+    holders_where(conn, "sl.id = ?1", &stage_slice_id)
+}
+
+/// [`holders_of`] and [`holders_of_row`]: the holders of the slice rows
+/// `sl` that `slice_is` (over `sl`, with `?1` bound to `value`) picks.
+fn holders_where(
+    conn: &Connection,
+    slice_is: &str,
+    value: &dyn rusqlite::ToSql,
+) -> Result<Vec<Holder>> {
     let in_service = coverage::in_service("v");
     let mut stmt = conn.prepare(&format!(
         "SELECT v.id, v.label, wp.position, {in_service} AS in_service
@@ -84,12 +105,12 @@ pub fn holders_of(conn: &Connection, sha256_encrypted: &str) -> Result<Vec<Holde
            JOIN writes w ON w.id = wp.write_id
            JOIN stage_slices sl ON sl.id = wp.stage_slice_id
            JOIN volumes v ON v.id = w.volume_id
-          WHERE sl.sha256_encrypted = ?1
+          WHERE {slice_is}
             AND {holds}
           ORDER BY (NOT {in_service}), v.id",
         holds = holds(),
     ))?;
-    let rows = stmt.query_map(params![sha256_encrypted], |r| {
+    let rows = stmt.query_map([value], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,

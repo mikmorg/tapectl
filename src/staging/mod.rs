@@ -578,16 +578,7 @@ pub(crate) fn incomplete_set_remedy(
         None => span_slice_sources(conn, unit_id, version, failed_volume_id)?,
     };
     Ok(match from.as_slice() {
-        [_, ..] => from
-            .iter()
-            .map(|from| {
-                format!(
-                    "tapectl volume read-slices {unit_name} --from {from} --version \
-                     {version}"
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" && "),
+        [_, ..] => read_back_commands(unit_name, version, &from),
         [] if unit_status == "active" => format!(
             "tapectl stage clean --unit {unit_name} --version {version} --force && \
              tapectl stage create {unit_name} --version {version}"
@@ -664,8 +655,16 @@ fn span_slice_sources(
         missing.push(sources);
     }
 
+    Ok(cover(&missing))
+}
+
+/// The sources that cover every slice of `missing` (each slice's possible
+/// sources): in slice order, each slice not yet covered takes the source
+/// that holds the most of the slices still uncovered, the first such in its
+/// own order.
+fn cover(missing: &[Vec<String>]) -> Vec<String> {
     let mut chosen: Vec<String> = Vec::new();
-    for sources in &missing {
+    for sources in missing {
         if sources.iter().any(|s| chosen.contains(s)) {
             continue;
         }
@@ -684,7 +683,47 @@ fn span_slice_sources(
             .cloned();
         chosen.extend(best);
     }
-    Ok(chosen)
+    chosen
+}
+
+/// `volume read-slices --from` each of `from`, for `unit_name`'s version
+/// `version`: one command per volume, chained with ` && `.
+pub(crate) fn read_back_commands(unit_name: &str, version: i64, from: &[String]) -> String {
+    from.iter()
+        .map(|from| {
+            format!("tapectl volume read-slices {unit_name} --from {from} --version {version}")
+        })
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
+/// The volumes `volume read-slices --from` brings these very slice rows back
+/// from (ADR-0012 item 350 Q44), chosen as [`span_slice_sources`] chooses:
+/// each row's in-service holders
+/// ([`crate::volume::slice_holders::holders_of_row`], a range holder
+/// included). `None` when any of them has none. An interrupted write
+/// session sends each slice from where the catalog records it once
+/// read-slices has brought it back to a path of its own, so with these the
+/// session can be continued; a copy of another stage set of the same version
+/// restores other rows, which the session does not send.
+pub(crate) fn read_back_sources(
+    conn: &Connection,
+    stage_slice_ids: &[i64],
+) -> Result<Option<Vec<String>>> {
+    use crate::volume::slice_holders::{self, Standing};
+    let mut missing: Vec<Vec<String>> = Vec::new();
+    for id in stage_slice_ids {
+        let sources: Vec<String> = slice_holders::holders_of_row(conn, *id)?
+            .into_iter()
+            .filter(|h| h.standing == Standing::InService)
+            .map(|h| h.label)
+            .collect();
+        if sources.is_empty() {
+            return Ok(None);
+        }
+        missing.push(sources);
+    }
+    Ok(Some(cover(&missing)))
 }
 
 /// Full stage pipeline: validate → tar → cut → pack → encrypt → checksums.

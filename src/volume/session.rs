@@ -2132,20 +2132,25 @@ impl InterruptedSession {
     /// Asked before contact, so the tape does not move: the resume would send
     /// the same file again and stop at the same place.
     ///
-    /// Scoped to this session: its Layout's slices, at the paths it froze,
-    /// which are what it sends ([`staging::marked_mismatch`], the one reader
-    /// of the mark, judges each). For the same reason the remedy never
-    /// continues the session: a slice replaced now, staged again or read back
-    /// by `volume read-slices` (to a path of its own), is not what the
-    /// session would send. So it names `volume abort`, then the slice
-    /// replaced ([`staging::incomplete_set_remedy`]: read back from a sealed
-    /// copy when there is one, else staged again), then a fresh `volume
-    /// write`, as [`resend_mismatch`] does after a re-send.
+    /// Scoped to this session: its Layout's slices, at the paths it sends
+    /// ([`Self::follow_read_back`] first: the catalog's path where `volume
+    /// read-slices` put one), each judged by [`staging::marked_mismatch`],
+    /// the one reader of the mark.
+    ///
+    /// The remedy (ADR-0012 item 350 Q44, amending Q38's): when a sealed copy
+    /// holds every such slice row ([`staging::read_back_sources`]), `volume
+    /// read-slices --from` it, then `volume resume`, which sends each slice
+    /// read back from where the catalog records it, against the hash the
+    /// session recorded. Otherwise the session cannot be continued (a slice
+    /// staged again is new ciphertext, which cannot match the hash its front
+    /// index already recorded on tape), so `volume abort`, then the slice
+    /// replaced ([`staging::incomplete_set_remedy`]), then a fresh `volume
+    /// write`, as [`resend_mismatch`] says after a re-send.
     pub(crate) fn marked_slice_refusal(&self, conn: &Connection) -> Result<Option<TapectlError>> {
         let label = &self.built.layout.label;
-        // (unit, version) in first-seen order, with each one's problems and
-        // its remedy.
-        let mut found: Vec<((String, i64), Vec<String>, String)> = Vec::new();
+        // Each (unit, version) in first-seen order: its owner, its problems
+        // and the slice rows they are.
+        let mut found: Vec<(staging::SliceOwner, Vec<String>, Vec<i64>)> = Vec::new();
         for entry in &self.built.layout.entries {
             let (ZoneKind::Slice { stage_slice_id }, ContentSource::Staged(path), Some(sha256)) =
                 (&entry.kind, &entry.source, entry.sha256.as_deref())
@@ -2156,33 +2161,68 @@ impl InterruptedSession {
                 continue;
             };
             let owner = staging::slice_owner(conn, *stage_slice_id)?;
-            let key = (owner.unit_name.clone(), owner.version);
             let line = format!("slice {}: {problem}", owner.slice_number);
-            match found.iter_mut().find(|(k, ..)| *k == key) {
-                Some((_, lines, _)) => lines.push(line),
-                None => {
-                    let remedy = staging::incomplete_set_remedy(
-                        conn,
-                        owner.unit_id,
-                        &owner.unit_name,
-                        owner.version,
-                        &owner.unit_status,
-                        None,
-                    )?;
-                    found.push((key, vec![line], remedy));
+            match found
+                .iter_mut()
+                .find(|(o, ..)| o.unit_id == owner.unit_id && o.version == owner.version)
+            {
+                Some((_, lines, ids)) => {
+                    lines.push(line);
+                    ids.push(*stage_slice_id);
                 }
+                None => found.push((owner, vec![line], vec![*stage_slice_id])),
             }
         }
         if found.is_empty() {
             return Ok(None);
         }
-        let mut report = String::new();
-        for ((name, version), lines, remedy) in &found {
-            report.push_str(&format!("\n  {name} v{version}:"));
-            for line in lines {
-                report.push_str(&format!("\n    - {line}"));
+        let mut read_back = Vec::new();
+        for (owner, _, ids) in &found {
+            match staging::read_back_sources(conn, ids)? {
+                Some(from) => read_back.push(staging::read_back_commands(
+                    &owner.unit_name,
+                    owner.version,
+                    &from,
+                )),
+                None => break,
             }
-            report.push_str(&format!("\n    replace it: {remedy}"));
+        }
+        const HEAD: &str = "these staged slices of its session did not match their recorded \
+             hash when a write last streamed them to tape, and still do not, so the resume \
+             would send the same file again and stop there. Nothing was written and the drive \
+             was not touched; the session stays `interrupted`.";
+        let report = |remedies: &[String], said: &str| {
+            let mut report = String::new();
+            for ((owner, lines, _), remedy) in found.iter().zip(remedies) {
+                report.push_str(&format!("\n  {} v{}:", owner.unit_name, owner.version));
+                for line in lines {
+                    report.push_str(&format!("\n    - {line}"));
+                }
+                report.push_str(&format!("\n    {said}: {remedy}"));
+            }
+            report
+        };
+        if read_back.len() == found.len() {
+            return Ok(Some(TapectlError::Other(format!(
+                "volume resume: refusing to resume volume \"{label}\": {HEAD} A sealed copy \
+                 holds each of them: read it back as its `read it back:` line says. `volume \
+                 read-slices` restores the same ciphertext to a path of its own, which the \
+                 catalog records, and the resume sends the slice from there, checked against \
+                 the hash the session recorded:{}\n\
+                 Then run `tapectl volume resume {label}`, which continues the session.",
+                report(&read_back, "read it back")
+            ))));
+        }
+        let mut remedies = Vec::new();
+        for (owner, _, _) in &found {
+            remedies.push(staging::incomplete_set_remedy(
+                conn,
+                owner.unit_id,
+                &owner.unit_name,
+                owner.version,
+                &owner.unit_status,
+                None,
+            )?);
         }
         let mut write = format!("tapectl volume write {label}");
         for flag in crate::error::newest_session_flags(conn, label) {
@@ -2190,15 +2230,13 @@ impl InterruptedSession {
             write.push_str(&flag);
         }
         Ok(Some(TapectlError::Other(format!(
-            "volume resume: refusing to resume volume \"{label}\": these staged slices of its \
-             session did not match their recorded hash when a write last streamed them to \
-             tape, and still do not, so the resume would send the same file again and stop \
-             there. Nothing was written and the drive was not touched; the session stays \
-             `interrupted`. The session sends each slice from the path it froze, so a slice \
-             replaced now (staged again, or read back by `volume read-slices` to a path of \
-             its own) is not what it would send. So clear the session with `tapectl volume \
-             abort {label}`, then replace each slice as its `replace it:` line says:{report}\n\
-             Then run `{write}`, which writes the volume again from the beginning."
+            "volume resume: refusing to resume volume \"{label}\": {HEAD} No sealed copy holds \
+             every one of them to read back, and a slice staged again is new ciphertext, which \
+             cannot match the hash the session already recorded on its tape, so the session \
+             cannot be continued. Clear it with `tapectl volume abort {label}`, then replace \
+             each slice as its `replace it:` line says:{}\n\
+             Then run `{write}`, which writes the volume again from the beginning.",
+            report(&remedies, "replace it")
         ))))
     }
 
@@ -5140,11 +5178,12 @@ fn hash_mismatch_reason(
 /// marked as on the first send, but what comes next differs (item 347 Q14):
 /// the session is left open, and `volume resume` refuses the marked slice
 /// before contact ([`InterruptedSession::marked_slice_refusal`], ADR-0012
-/// item 349 Q38); and the session sends each slice from the path it froze,
-/// so a slice replaced now (staged again, or read back by `volume
-/// read-slices` to a path of its own) is not what it would send. So the
-/// text names `volume abort`, then the remedy, then `volume write` of the
-/// label, as the resume's refusal does, and is
+/// item 349 Q38). So the text says what that refusal says (item 350 Q44):
+/// when a sealed copy holds the slice row ([`staging::read_back_sources`]),
+/// `volume read-slices --from` it, then `volume resume`, which sends the
+/// slice read back from where the catalog records it; otherwise `volume
+/// abort`, then the remedy, then `volume write` of the label (a slice staged
+/// again cannot match the hash the session recorded on tape). It is
 /// classified here, as the interrupted write it always was, so that
 /// [`TapectlError::in_write_session`] leaves it as it is rather than adding
 /// the `volume resume` tail. Any other file's mismatch is the bare reason,
@@ -5172,6 +5211,16 @@ fn resend_mismatch(
         Ok(marker) => format!("It is marked ({}).", marker.display()),
         Err(e) => format!("It could not be marked ({e})."),
     };
+    if let Some(read_back) = &slice.read_back {
+        return TapectlError::WriteInterrupted(format!(
+            "{RESEND}{head}. {named} {marked} Volume \"{label}\"'s write session is left open, \
+             and a sealed copy holds the slice: read it back with `{read_back}`, which \
+             restores the same ciphertext to a path of its own that the catalog records; \
+             `volume resume` sends the slice from there, checked against the hash the \
+             session recorded. Then run `tapectl volume resume {label}`, which continues the \
+             session."
+        ));
+    }
     let replace = match &slice.remedy {
         Some(remedy) => format!("replace the slice: {remedy}"),
         None => "replace the slice".to_string(),
@@ -5192,10 +5241,10 @@ fn resend_mismatch(
     };
     TapectlError::WriteInterrupted(format!(
         "{RESEND}{head}. {named} {marked} Volume \"{label}\"'s write session is left open, but \
-         `volume resume` refuses to send the slice while it is marked and does not match, and \
-         the session sends each slice from the path it froze, so a slice replaced now (staged \
-         again, or read back by `volume read-slices` to a path of its own) is not what it would \
-         send. So clear the session with `tapectl volume abort {label}`, then {replace}. {then}"
+         `volume resume` refuses to send the slice while it is marked and does not match, no \
+         sealed copy holds it to read back, and a slice staged again is new ciphertext, which \
+         cannot match the hash the session already recorded on its tape. So clear the session \
+         with `tapectl volume abort {label}`, then {replace}. {then}"
     ))
 }
 
@@ -5235,6 +5284,7 @@ fn mismatch_head(
                 named: String::new(),
                 marked,
                 remedy: None,
+                read_back: None,
             }),
         );
     };
@@ -5247,6 +5297,10 @@ fn mismatch_head(
         None,
     )
     .unwrap_or_else(|e| format!("(the remedy could not be worked out: {e})"));
+    let read_back = staging::read_back_sources(conn, &[stage_slice_id])
+        .ok()
+        .flatten()
+        .map(|from| staging::read_back_commands(&owner.unit_name, owner.version, &from));
     let named = format!(
         "That file is slice {} of \"{}\" v{}, staged at {staged}: its bytes no longer match \
          the hash recorded when it was staged.",
@@ -5259,6 +5313,7 @@ fn mismatch_head(
             named,
             marked,
             remedy: Some(remedy),
+            read_back,
         }),
     )
 }
@@ -5274,6 +5329,10 @@ struct MismatchedSlice {
     marked: std::result::Result<std::path::PathBuf, String>,
     /// [`staging::incomplete_set_remedy`]'s command, when the owner was read.
     remedy: Option<String>,
+    /// `volume read-slices --from` a sealed copy that holds this very slice
+    /// row ([`staging::read_back_sources`]), when there is one and the owner
+    /// was read: what lets an open session continue (ADR-0012 item 350 Q44).
+    read_back: Option<String>,
 }
 
 fn entry_path(entry: &LayoutEntry) -> Result<&Path> {
@@ -14625,11 +14684,12 @@ mod tests {
         /// was the re-send, the hashes, the slice named (number, unit,
         /// version, staged path) with the remedy, the mark beside the staged
         /// file, and that file still owed. And what comes next (item 347
-        /// Q14, review round 1; item 349 Q38): `volume resume` refuses the
-        /// marked slice, and sends each slice from the path its session
-        /// froze, so no slice replaced now is what it would send; the text names
-        /// `volume abort`, then the remedy, then `volume write`, never the
-        /// resume, and still as the interrupted write it always was. `err`
+        /// Q14, review round 1; item 349 Q38; item 350 Q44): `volume resume`
+        /// refuses the marked slice, no sealed copy holds it here to read
+        /// back, and a slice staged again cannot match the hash the session
+        /// recorded; the text names `volume abort`, then the remedy, then
+        /// `volume write`, never the resume, and still as the interrupted
+        /// write it always was. `err`
         /// is the error as the operator's command has it (`in_write_session`
         /// applied, as `volume_write` and the resume do).
         fn assert_resend_mismatch_named(s: &Short, err: TapectlError, slice: &BuildSlice, at: u32) {
@@ -14662,7 +14722,8 @@ mod tests {
                 assert!(abort < remedy && remedy < write, "in that order: {text}");
                 assert!(
                     text.contains("`volume resume` refuses to send the slice while it is marked")
-                        && text.contains("from the path it froze"),
+                        && text.contains("no sealed copy holds it to read back")
+                        && text.contains("cannot match the hash the session already recorded"),
                     "says why not resume: {text}"
                 );
             }
@@ -14694,6 +14755,148 @@ mod tests {
                 "the mismatched file stays owed: {:?}",
                 position_statuses(s)
             );
+        }
+
+        /// A sealed volume `copy` whose completed write of `unit`'s stage
+        /// set holds `slice`'s row at tape file 4: a copy `volume read-slices
+        /// --from` brings that very row back from (ADR-0012 item 350 Q44).
+        fn copy_holding(s: &Short, unit: &BuildUnit, slice: &BuildSlice, copy: &str) {
+            s.conn
+                .execute(
+                    "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                          capacity_bytes, status, sealed_at)
+                     VALUES (?1, 'lto', 'lto8', 'LTO-6', 2500000000000, 'sealed',
+                             datetime('now'))",
+                    [copy],
+                )
+                .unwrap();
+            let volume_id = s.conn.last_insert_rowid();
+            s.conn
+                .execute(
+                    "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                     VALUES (?1, ?2, ?3, 'completed')",
+                    params![unit.stage_set_id, unit.snapshot_id, volume_id],
+                )
+                .unwrap();
+            let write_id = s.conn.last_insert_rowid();
+            s.conn
+                .execute(
+                    "INSERT INTO write_positions (write_id, stage_slice_id, position, status,
+                                                  sha256_on_volume)
+                     VALUES (?1, ?2, '4', 'written', ?3)",
+                    params![write_id, slice.slice_id, slice.sha256_encrypted],
+                )
+                .unwrap();
+        }
+
+        /// Item 350 (Q44): the re-send's mismatch of a slice a sealed copy
+        /// holds says what the resume's refusal says on its read-back
+        /// route: `volume read-slices --from` the copy, then `volume
+        /// resume`, which continues the session; no abort, no fresh write.
+        /// The slice is still named and marked, and stays owed.
+        #[test]
+        fn a_hash_mismatch_in_the_resend_of_a_slice_a_copy_holds_names_read_back_then_resume() {
+            let (s, mut store, _, _, e) = refused_after_the_warning(false);
+            let slice = &s.units[0].slices[1];
+            copy_holding(&s, &s.units[0], slice, "COPY-1");
+            rot_in_place(&slice.staging_path);
+            let label = s.built.layout.label.clone();
+            let interrupted = InterruptedSession::rehydrate(&s.conn, s.volume_id)
+                .unwrap()
+                .unwrap();
+            let err = match interrupted.resume_checking(
+                &s.conn,
+                &s.keys,
+                SliceCheck::Size,
+                &mut store,
+                || false,
+            ) {
+                Err(e) => e,
+                Ok(_) => panic!("the rotted slice must stop the resume's re-send"),
+            };
+            assert_eq!(
+                err.write_outcome(),
+                Some(crate::error::WriteOutcome::Interrupted),
+                "{err}"
+            );
+            let msg = err.to_string();
+            let rendered = crate::error::render(&anyhow::Error::from(err), Some(&s.conn));
+            for text in [&msg, &rendered] {
+                let read_back = text
+                    .find("`tapectl volume read-slices a --from COPY-1 --version 1`")
+                    .unwrap_or_else(|| panic!("names the read-back: {text}"));
+                let resume = text
+                    .find(&format!("`tapectl volume resume {label}`"))
+                    .unwrap_or_else(|| panic!("names the resume: {text}"));
+                assert!(read_back < resume, "in that order: {text}");
+                assert_eq!(
+                    text.matches("tapectl volume resume").count(),
+                    1,
+                    "one resume: {text}"
+                );
+                for not in ["tapectl volume abort", "tapectl volume write", "stage clean"] {
+                    assert!(!text.contains(not), "{not}: {text}");
+                }
+            }
+            let marker = crate::staging::hash_mismatch_marker(&slice.staging_path);
+            assert!(msg.contains(&marker.display().to_string()), "{msg}");
+            assert!(marker.exists());
+            assert!(
+                position_statuses(&s)
+                    .iter()
+                    .any(|(p, st)| *p == e && st == "pending"),
+                "the mismatched file stays owed: {:?}",
+                position_statuses(&s)
+            );
+        }
+
+        /// Item 350 (Q44): the resume's refusal of marked slices takes the
+        /// read-back route only when a sealed copy holds every one of them.
+        /// Unit a's slice has a copy and unit b's has none: the session
+        /// cannot be continued, so the remedy is the abort, each replaced
+        /// (a read back, b staged again), then the write. With a copy of
+        /// b's too: read each back, then `volume resume`, and no abort.
+        #[test]
+        fn the_resume_refusal_reads_back_only_when_a_copy_holds_every_marked_slice() {
+            let (s, _store, _, _, _) = refused_after_the_warning(false);
+            let label = s.built.layout.label.clone();
+            let (a, b) = (&s.units[0], &s.units[1]);
+            for slice in [&a.slices[0], &b.slices[0]] {
+                rot_in_place(&slice.staging_path);
+                crate::staging::mark_hash_mismatch(&slice.staging_path, "a test").unwrap();
+            }
+            copy_holding(&s, a, &a.slices[0], "COPY-A");
+            let refusal = |s: &Short| -> String {
+                InterruptedSession::rehydrate(&s.conn, s.volume_id)
+                    .unwrap()
+                    .unwrap()
+                    .marked_slice_refusal(&s.conn)
+                    .unwrap()
+                    .expect("the marked slices refuse the resume")
+                    .to_string()
+            };
+            let at = |text: &str, what: &str| {
+                text.find(what)
+                    .unwrap_or_else(|| panic!("names {what}: {text}"))
+            };
+
+            let mixed = refusal(&s);
+            let abort = at(&mixed, &format!("`tapectl volume abort {label}`"));
+            let a_back = at(&mixed, "tapectl volume read-slices a --from COPY-A --version 1");
+            let b_again = at(&mixed, "tapectl stage clean --unit b --version 1 --force");
+            let write = at(&mixed, &format!("`tapectl volume write {label}`"));
+            assert!(abort < a_back && a_back < b_again && b_again < write, "{mixed}");
+            assert!(!mixed.contains("tapectl volume resume"), "{mixed}");
+
+            copy_holding(&s, b, &b.slices[0], "COPY-B");
+            let both = refusal(&s);
+            let a_back = at(&both, "tapectl volume read-slices a --from COPY-A --version 1");
+            let b_back = at(&both, "tapectl volume read-slices b --from COPY-B --version 1");
+            let resume = at(&both, &format!("`tapectl volume resume {label}`"));
+            assert!(a_back < b_back && b_back < resume, "{both}");
+            for not in ["tapectl volume abort", "tapectl volume write", "stage clean"] {
+                assert!(!both.contains(not), "{not}: {both}");
+            }
         }
 
         /// W3 on the resume's re-send (#531): a slice that rotted between
