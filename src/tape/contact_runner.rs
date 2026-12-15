@@ -231,7 +231,7 @@ impl Timings<'_> {
                 let _ = progress::drain();
             }
             (Timings::DrainOwn, _) => {
-                let _ = crate::progress::drain_from(mark);
+                let _ = progress::drain_from(mark);
             }
             (Timings::None, _) => {}
         }
