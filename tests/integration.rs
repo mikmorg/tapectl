@@ -1055,7 +1055,8 @@ fn test_tenant_reassignment() {
 /// `volume import` records a tape this catalog has never seen: its label,
 /// the canonical generation, the generation's capacity when none is given,
 /// and the operator's notes. Its dry run records nothing. Driven through
-/// `tapectl::cli::operations::volume_import`, which `volume import` calls.
+/// `volume_import` (`cli::volume::import`, reached here by its old
+/// `cli::operations` path), which `volume import` calls.
 #[test]
 fn test_import_volume() {
     use rusqlite::OptionalExtension;
@@ -2844,7 +2845,7 @@ fn volume_retire_tier3_refuses_the_last_eligible_copy() {
         // state where `stage create --version` is REFUSED. The recipe says
         // so and points at the write instead (issue #147). Asserted
         // negatively below; all three shapes are pinned as unit tests in
-        // `cli::operations::tests::volume_retire_consent`.
+        // `cli::volume::retire::tests::volume_retire_consent`.
         "slices in staging",
         "tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to <location>",
         "tapectl snapshot mark-reclaimable photos --version 3",

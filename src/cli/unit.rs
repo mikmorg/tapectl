@@ -576,9 +576,8 @@ pub fn run(
         }
 
         UnitCommands::MarkTapeOnly { name, force } => {
-            // Issue #241: `unit_mark_tape_only` (cli::operations, outside
-            // this fix's file scope) enforces the copy floor, the copy
-            // targets and min_locations —
+            // Issue #241: `unit_mark_tape_only` (below in this file)
+            // enforces the copy floor, the copy targets and min_locations —
             // a gate a dry run must reproduce exactly or it lies about
             // what the real run would refuse. Refuse rather than risk
             // that divergence.

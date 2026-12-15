@@ -1222,7 +1222,7 @@ fn report_needs(
 /// directly assertable in tests without capturing stdout (same pattern as
 /// `dirty_rows` above `report_dirty`).
 ///
-/// `pub(crate)` so `cli::operations`'s tests can call this directly
+/// `pub(crate)` so `cli::unit`'s tests can call this directly
 /// against the same fixture a gate is tested with, proving `report
 /// copies` and the gates agree on the count — see
 /// `cli::audit::copy_count_for_unit`'s doc comment for why that
@@ -1238,7 +1238,7 @@ fn report_needs(
 /// field's labels that are `in_service` but not currently ADR-0004-eligible
 /// (not sealed) -- appended at the end, never inserted between existing
 /// fields, so an out-of-fence positional consumer (`cli::volume`'s `(name,
-/// ..)`, `cli::operations`'s `.1`) keeps working unchanged. Kept as a
+/// ..)`, `cli::unit`'s `.1`) keeps working unchanged. Kept as a
 /// SIBLING list rather than baked into the 4th field as a `*` marker: a
 /// `*`-suffixed label inside `--json`'s `"volumes"` string is exactly the
 /// #205/finding-5 defect this fix must not reintroduce (a raw fact must

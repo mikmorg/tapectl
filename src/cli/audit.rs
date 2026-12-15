@@ -641,7 +641,7 @@ fn collect_findings(
 // existing content. An unchanged unit whose stage set has since been
 // released (`stage clean`) then cycles between two commands that each
 // report success and change nothing, exactly as issue #209 (and its
-// precedent, `operations::refuse_last_eligible_copy`, issue #147)
+// precedent, `destructive::refuse_last_eligible_copy`, issue #147)
 // describes.
 //
 // The remedies below read the unit's actual current-snapshot state and
@@ -1962,7 +1962,8 @@ fn escrow_kit_findings(conn: &Connection) -> Result<Vec<AuditFinding>> {
 
 /// A unit's current copy count for `audit`'s `copy_count` check.
 ///
-/// `pub(crate)` (not private) so `cli::operations`' tests can call this
+/// `pub(crate)` (not private) so other modules' tests (`cli::unit`'s,
+/// `volume::rebuild`'s) can call this
 /// directly against the same fixture a gate (`unit mark-tape-only`,
 /// `snapshot mark-reclaimable`) is tested with, proving `audit` and the
 /// gates agree on the number rather than merely asserting each in
@@ -3230,7 +3231,7 @@ mod tests {
     /// The sibling of the test above: the SAME shortfall, but the stage
     /// set was never cleaned after the write that produced it (`volume
     /// write` leaves the row `staged`, matching the state
-    /// `operations::refuse_last_eligible_copy`'s own "already staged"
+    /// `destructive::refuse_last_eligible_copy`'s own "already staged"
     /// branch documents). Nothing needs restaging or reading back — the
     /// bytes are already sitting in staging, so the remedy is just another
     /// write.
