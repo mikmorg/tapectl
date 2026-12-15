@@ -5294,7 +5294,7 @@ mod tests {
         /// completed-written to two volumes: `{name}-SEALED` (always
         /// `sealed`) and `{name}-OTHER` (status = `second_volume_status`).
         /// Mirrors
-        /// `operations::tests::adr0004_copy_eligibility::setup_unit_with_two_volumes`
+        /// `unit::command_tests::adr0004_copy_eligibility::setup_unit_with_two_volumes`
         /// and `audit::tests::setup_unit_with_two_volumes` — duplicated
         /// rather than shared, consistent with this crate's existing
         /// per-file test-fixture convention.
