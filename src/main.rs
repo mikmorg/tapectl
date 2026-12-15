@@ -665,7 +665,7 @@ fn run(
             cli::location::run(&conn, command, cli.json, cli.dry_run)?;
         }
         Commands::Drill { ref command } => {
-            cli::drill::run(&conn, command, cli.json, cli.dry_run)?;
+            cli::drill::run(&conn, command, globals)?;
         }
         Commands::Cartridge { ref command } => {
             cli::cartridge::run(&conn, &cfg, command, globals)?;
