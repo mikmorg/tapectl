@@ -2590,7 +2590,16 @@ mod tests {
             let c = add_cartridge(&conn, "L6-0001", SERIAL, "in_use");
             let v = add_volume(&conn, "L6-0001", UUID, "sealed");
             mount(&conn, c, v);
-            volume_retire(&conn, &Config::default(), "L6-0001", true, false, false).unwrap();
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-0001",
+                crate::cli::Globals {
+                    yes: true,
+                    ..crate::cli::Globals::default()
+                },
+            )
+            .unwrap();
             assert_eq!(status_of(&conn, "cartridges", c), "pending_erase");
 
             let fake = sealed_tape("L6-0001");
@@ -2606,7 +2615,7 @@ mod tests {
                 contact(&conn),
                 ("cartridge erase".into(), Some("failed".into()), Some(c))
             );
-            let unretired = volume_unretire(&conn, "L6-0001", false, false);
+            let unretired = volume_unretire(&conn, "L6-0001", crate::cli::Globals::default());
             if fails_part_way {
                 assert!(err.to_string().contains("part-way"), "{err}");
                 let refusal = unretired.expect_err("the tape may be partly erased");
@@ -2650,13 +2659,23 @@ mod tests {
                     "BC0001",
                     None,
                     true,
-                    true,
-                    false,
-                    false,
+                    crate::cli::Globals {
+                        yes: true,
+                        ..crate::cli::Globals::default()
+                    },
                 )
                 .unwrap();
             } else {
-                volume_retire(&conn, &Config::default(), "L6-0001", true, false, false).unwrap();
+                volume_retire(
+                    &conn,
+                    &Config::default(),
+                    "L6-0001",
+                    crate::cli::Globals {
+                        yes: true,
+                        ..crate::cli::Globals::default()
+                    },
+                )
+                .unwrap();
             }
 
             let fake = sealed_tape("L6-0001");
@@ -2672,9 +2691,9 @@ mod tests {
             assert!(!writes(&fake).is_empty(), "the erase reached the tape");
 
             let unretired = if by_cartridge {
-                cartridge_unretire(&conn, "BC0001", false, false)
+                cartridge_unretire(&conn, "BC0001", crate::cli::Globals::default())
             } else {
-                volume_unretire(&conn, "L6-0001", false, false)
+                volume_unretire(&conn, "L6-0001", crate::cli::Globals::default())
             };
             let refusal = unretired.expect_err("the tape may be partly erased");
             assert!(
@@ -3177,11 +3196,19 @@ mod tests {
         assert!(msg.contains("mark-erased L6-0009 --force"), "{msg}");
 
         let unforced = crate::cli::operations::cartridge_mark_erased(
-            &conn, "L6-0009", false, false, false, false,
+            &conn,
+            "L6-0009",
+            false,
+            crate::cli::Globals::default(),
         );
         assert!(unforced.is_err(), "the flag is needed from in_use");
-        crate::cli::operations::cartridge_mark_erased(&conn, "L6-0009", true, false, false, false)
-            .expect("the remedy as printed");
+        crate::cli::operations::cartridge_mark_erased(
+            &conn,
+            "L6-0009",
+            true,
+            crate::cli::Globals::default(),
+        )
+        .expect("the remedy as printed");
         assert_eq!(status_of(&conn, "volumes", v), "erased");
 
         let report = run(
@@ -3235,7 +3262,10 @@ mod tests {
         assert!(msg.contains("mark-erased L6-0009 --force"), "{msg}");
 
         let floor = crate::cli::operations::cartridge_mark_erased(
-            &conn, "L6-0009", true, false, false, false,
+            &conn,
+            "L6-0009",
+            true,
+            crate::cli::Globals::default(),
         )
         .expect_err("the floor refuses the only copy")
         .to_string();
@@ -3869,5 +3899,34 @@ mod tests {
                 "{what}: {err}"
             );
         }
+    }
+
+    /// `cartridge erase` is a WRITE-family path that also opens the drive
+    /// read-only (to identify, and to read its erase back), so it takes no
+    /// read path's check (`contact_runner::ReadCheck`): its probe is the
+    /// write family's `ensure_medium_loaded`, then its first chip read,
+    /// then every store it opens — in that order (issue #355). Moved
+    /// unchanged from write.rs's read-path order scan (ADR-0012 item 347,
+    /// A1), which the read check made structurally true for the read paths.
+    #[test]
+    fn erase_probes_for_an_empty_drive_before_its_chip_read_and_every_store() {
+        const SRC: &str = include_str!("erase.rs");
+        // Every `#[cfg(test)]` module dropped, wherever it stands (issue
+        // #654, the shared cut).
+        let erase_prod = crate::source_walk::production_text(SRC);
+        let at = |needle: &str| {
+            erase_prod
+                .find(needle)
+                .unwrap_or_else(|| panic!("erase.rs no longer has {needle:?}"))
+        };
+        let probe = at("ensure_medium_loaded(device)?;");
+        assert!(
+            probe < at("let before = chip();"),
+            "probe before the chip read"
+        );
+        assert!(
+            probe < at("TapeStore::open_read(") && probe < at("TapeStore::open("),
+            "probe before any store"
+        );
     }
 }

@@ -607,7 +607,9 @@ pub(crate) fn incomplete_set_remedy(
 ///
 /// A slice is missing as [`staged_slice_problems`] sees it: not released
 /// (`released_at` unset; a released slice is the planner's question) and
-/// with no staged file of its recorded size. Its sources are
+/// with no staged file of its recorded size, or one a write marked when its
+/// bytes did not match their recorded hash and that still does not
+/// ([`marked_mismatch`]; ADR-0012 item 347 Q14). Its sources are
 /// [`crate::volume::slice_holders::holders_of`]'s in-service holders, a
 /// range holder included, never `failed_volume_id`. In slice order, each
 /// slice not yet covered takes the source that holds the most of the slices
@@ -635,16 +637,19 @@ fn span_slice_sources(
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<std::result::Result<_, _>>()?;
-    let staged_whole = |path: &Option<String>, expected: i64| {
-        path.as_deref()
-            .and_then(|p| fs::metadata(p).ok())
-            .is_some_and(|m| m.is_file() && m.len() as i64 == expected)
+    // Whole by size, and not marked by a write's hash mismatch that still
+    // stands ([`marked_mismatch`] hashes only a marked slice).
+    let staged_whole = |path: &Option<String>, expected: i64, sha256: &str| {
+        path.as_deref().is_some_and(|p| {
+            fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() as i64 == expected)
+                && marked_mismatch(Path::new(p), sha256).is_none()
+        })
     };
 
     // Each missing slice and the labels of the volumes that may source it.
     let mut missing: Vec<Vec<String>> = Vec::new();
     for (expected, path, sha256) in &slices {
-        if staged_whole(path, *expected) {
+        if staged_whole(path, *expected, sha256) {
             continue;
         }
         let sources: Vec<String> = slice_holders::holders_of(conn, sha256)?
@@ -1383,29 +1388,11 @@ fn stage_create_inner(
         .filter_map(|r| r.sha256.map(|h| (r.path.as_str(), h)))
         .collect();
     archive::recheck(Path::new(&read_root), &scan, &stream_sha)?;
-    // Step 6: each stream hash against the version's recorded sha256, for
-    // every path but the unit's dotfile (#562; issue #32/H6's commitment
-    // point): the size equals the snapshot's, so a difference is content
-    // drift at a constant size — bitrot, not an edit. A hash not yet
-    // recorded is filled in at step 7, from the file table.
-    let baselines = plan.baselines();
-    for row in &rows {
-        let Some(sha) = row.sha256 else { continue };
-        if !crate::unit::dotfile::is_unit_dotfile(&row.path) {
-            if let Some(baseline) = baselines.get(row.path.as_str()) {
-                let hex = crate::db::files::sha256_to_hex(&sha);
-                if *baseline != hex {
-                    return Err(TapectlError::Other(format!(
-                        "BITROT suspected: {} — sha256 differs at an unchanged size ({} \
-                         bytes): baseline={baseline}, current={hex}. Refusing to stage; \
-                         investigate before re-staging (`tapectl unit check-integrity <unit>` \
-                         checks every file against its recorded baseline).",
-                        row.path, row.size
-                    )));
-                }
-            }
-        }
-    }
+    // Step 6: each stream hash against the version's recorded sha256 (issue
+    // #32/H6's commitment point): a difference at the snapshot's size is
+    // BITROT suspected. A hash not yet recorded is filled in at step 7, from
+    // the file table.
+    validate::judge_against_baselines(&plan, &rows)?;
     busy::retry(BusyPolicy::DEFAULT, "the source check", || {
         Ok(conn.execute(
             "UPDATE stage_sets SET source_validated_at = datetime('now') WHERE id = ?1",

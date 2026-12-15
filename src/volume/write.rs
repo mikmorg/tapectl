@@ -12,10 +12,11 @@ use crate::error::{Result, TapectlError};
 use crate::policy::coverage;
 use crate::progress;
 use crate::staging;
-use crate::tape::contact::{self, ContactSite, ContactSlot, Medium, Operation};
-use crate::tape::contact_runner::{AtRead, Ending, OpenContact, Plain, Swept, Timings};
+use crate::tape::contact::{self, ContactSite, ContactSlot, Operation};
+use crate::tape::contact_runner::{
+    AtRead, DriveOpen, Ending, OpenContact, Plain, ReadCheck, Swept, Timings,
+};
 use crate::tape::feed_ratio;
-use crate::tape::mam_journal::MamReads;
 use crate::tape::media_detect::MediumDecision;
 use crate::util::{HashingWriter, TruncatingWriter};
 
@@ -1628,7 +1629,7 @@ fn span_plan_notices(label: &str, plan: &SpanPlan, units: &[BuildUnit]) -> Vec<S
              (ADR-0012 item 289). The rest stays staged, and an ordinary `tapectl volume write` \
              onto another cartridge of the same generation continues it",
             cut.unit,
-            slice_run(cut.first, cut.last),
+            slice_range(cut.first, cut.last),
         ));
     }
     if let Some(waiting) = waiting_preview(label, &plan.deferred) {
@@ -1993,7 +1994,7 @@ fn continuation_generation_refusal(
                     this = named(generation),
                     unit = unit.unit_name,
                     version = unit.snapshot_version,
-                    run = slice_run(first.slice_number, last.slice_number),
+                    run = slice_range(first.slice_number, last.slice_number),
                     that = named(range_generation.as_deref()),
                 )));
             }
@@ -2013,7 +2014,7 @@ fn continuation_generation_refusal(
                 this = named(generation),
                 unit = unit.unit_name,
                 version = unit.snapshot_version,
-                run = slice_run(first.slice_number, last.slice_number),
+                run = slice_range(first.slice_number, last.slice_number),
                 that = named(range_generation.as_deref()),
             )));
         }
@@ -2109,9 +2110,9 @@ fn build_write_layout(
     // it like every other byte. This tape is described as File 0 will say it
     // (the binding that gives the catalog its serial runs after the build):
     // an operator-named cartridge's barcode is not a chip serial.
-    // #478 (ADR-0012 item 126): this tape's `units.tsv` rows say the run of
-    // each set its plan holds, a range's slices for a set that may span.
-    let index = crate::volume::index::generate_files_for_runs(
+    // #478 (ADR-0012 item 126): this tape's `units.tsv` rows say the range
+    // of each set its plan holds, a range's slices for a set that may span.
+    let index = crate::volume::index::generate_files_for_ranges(
         conn,
         &crate::policy::coverage::IndexThisTape {
             label,
@@ -2123,7 +2124,7 @@ fn build_write_layout(
             },
             generation: &media_type,
         },
-        &index_runs(&units),
+        &index_ranges(&units),
         &catalog_work.path().join("index"),
     )?;
     // Each staging's file table and id map (§1.6; ADR-0012 items 265, 276):
@@ -2233,8 +2234,8 @@ fn placement_is_the_plan(
     })
 }
 
-/// `slices 1-2`, or `slice 3` for a run of one: a range as a message names it.
-pub(crate) fn slice_run(first: i64, last: i64) -> String {
+/// `slices 1-2`, or `slice 3` for a range of one: a range as a message names it.
+pub(crate) fn slice_range(first: i64, last: i64) -> String {
     if first == last {
         format!("slice {first}")
     } else {
@@ -2242,19 +2243,19 @@ pub(crate) fn slice_run(first: i64, last: i64) -> String {
     }
 }
 
-/// The run of each unit's slices this tape's plan holds, as the index's
+/// The range of each unit's slices this tape's plan holds, as the index's
 /// `this-tape` rows state it (`volume-format-v3.md` §1.5; ADR-0012 item
-/// 126): the run [`BuildUnit::slices`] plans, by slice number; a unit built
+/// 126): the range [`BuildUnit::slices`] plans, by slice number; a unit built
 /// without its span (a test's) is its whole set.
-fn index_runs(units: &[BuildUnit]) -> Vec<coverage::IndexRun> {
+fn index_ranges(units: &[BuildUnit]) -> Vec<coverage::IndexRange> {
     units
         .iter()
         .map(|u| match (&u.span, u.slices.first(), u.slices.last()) {
-            (Some(_), Some(first), Some(last)) => coverage::IndexRun {
+            (Some(_), Some(first), Some(last)) => coverage::IndexRange {
                 stage_set_id: u.stage_set_id,
                 slices: Some((first.slice_number, last.slice_number)),
             },
-            _ => coverage::IndexRun::whole(u.stage_set_id),
+            _ => coverage::IndexRange::whole(u.stage_set_id),
         })
         .collect()
 }
@@ -5261,7 +5262,7 @@ fn full_seal_range_report(sealed: &session::SealedSession) -> Option<String> {
     let ranges: Vec<String> = sealed
         .range_units
         .iter()
-        .map(|r| format!("{} ({})", r.unit, slice_run(r.first_slice, r.last_slice)))
+        .map(|r| format!("{} ({})", r.unit, slice_range(r.first_slice, r.last_slice)))
         .collect();
     Some(format!(
         "volume \"{}\" sealed full and holds as a range: {}. A range is an unbroken stretch of a \
@@ -5276,7 +5277,7 @@ fn full_seal_range_report(sealed: &session::SealedSession) -> Option<String> {
 /// The `write_completed` event's `details` (#420, #478; `layout-session.md`
 /// "Confirm of a short ending"): [`session::SealedSession::write_completed_details`],
 /// which names the short ending and the units planned and not written, and
-/// the range units with their slice runs. `None` on a full seal with no range, whose
+/// the range units with their slices. `None` on a full seal with no range, whose
 /// event is what it was before 1.6.0. Shared with the adoption of a lost write
 /// (`adopt_lost::record_adoption`), which writes the same event.
 pub(crate) fn write_completed_details(sealed: &session::SealedSession) -> Option<String> {
@@ -5293,7 +5294,7 @@ pub struct RecordedEnding {
     /// `volumes.ended_after`: the short seal's K, `None` on a full seal.
     pub ended_after: Option<i64>,
     /// The units whose `writes` rows on the volume are `range`, in plan
-    /// order, with their runs ([`recorded_ranges`]).
+    /// order, with their slices ([`recorded_ranges`]).
     pub range_units: Vec<RecordedRange>,
     /// The staged units with no write on the volume ([`waiting_units`]): a
     /// span tape's deferred units, which wait for the next tape.
@@ -5425,7 +5426,7 @@ pub fn units_planned_onto(conn: &Connection, label: &str) -> Result<Vec<i64>> {
 }
 
 /// A unit a volume holds as a range (#478, `writes.status = 'range'`): the
-/// run of its stage set's slices `written` there, by slice number.
+/// first and last of its stage set's slices `written` there, by slice number.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RecordedRange {
     pub unit: String,
@@ -5435,18 +5436,18 @@ pub struct RecordedRange {
 }
 
 impl RecordedRange {
-    /// `"b" v1 (slices 1-2)`, or `(slice 3)` for a run of one.
+    /// `"b" v1 (slices 1-2)`, or `(slice 3)` for a range of one.
     pub fn describe(&self) -> String {
         format!(
             "\"{}\" v{} ({})",
             self.unit,
             self.version,
-            slice_run(self.first_slice, self.last_slice)
+            slice_range(self.first_slice, self.last_slice)
         )
     }
 }
 
-/// One volume of a whole copy held across tapes, with the run it holds.
+/// One volume of a whole copy held across tapes, with the range it holds.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CopyTape {
     pub label: String,
@@ -5456,7 +5457,7 @@ pub struct CopyTape {
 
 /// A whole copy of a spanning version held across tapes, which this volume's
 /// range completes (ADR-0012 item 134, "keep these together"): the tapes in
-/// slice order, each with its run. Together they are one copy, and its
+/// slice order, each with its range. Together they are one copy, and its
 /// restore needs every one of them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct KeepTogether {
@@ -5471,7 +5472,7 @@ impl KeepTogether {
         let tapes: Vec<String> = self
             .tapes
             .iter()
-            .map(|t| format!("{} ({})", t.label, slice_run(t.first_slice, t.last_slice)))
+            .map(|t| format!("{} ({})", t.label, slice_range(t.first_slice, t.last_slice)))
             .collect();
         let tapes = match tapes.split_last() {
             Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
@@ -5486,7 +5487,7 @@ impl KeepTogether {
 }
 
 /// The units the volume labelled `label` holds as a range, in plan order,
-/// each with the run of its slices `written` there.
+/// each with the first and last of its slices `written` there.
 pub fn recorded_ranges(conn: &Connection, label: &str) -> Result<Vec<RecordedRange>> {
     Ok(conn
         .prepare(
@@ -5517,8 +5518,8 @@ pub fn recorded_ranges(conn: &Connection, label: &str) -> Result<Vec<RecordedRan
 /// Every whole copy across tapes that a range on the volume labelled
 /// `label` makes up with ranges on other eligible volumes (ADR-0012 item
 /// 134): for each range of the volume, the chain of ranges of the same stage
-/// set whose runs follow one another, `first == previous last + 1`, from
-/// slice 1 to the set's last slice. A volume holds one unbroken run of a set
+/// set that follow one another, `first == previous last + 1`, from slice 1
+/// to the set's last slice. A volume holds one unbroken range of a set
 /// (item 122), and a span's owed run begins where the range before it ended,
 /// so the tapes of one copy chain exactly. Where two ranges could follow,
 /// the one written first is taken. Empty when no range of the volume
@@ -5545,7 +5546,7 @@ pub fn keep_together(conn: &Connection, label: &str) -> Result<Vec<KeepTogether>
     for (stage_set_id, unit, version, slices) in mine {
         // Every range of the set on an eligible volume, this one included
         // (sealed by the confirm that ran), in the order they were written.
-        let runs: Vec<CopyTape> = conn
+        let ranges: Vec<CopyTape> = conn
             .prepare(&format!(
                 "SELECT v.label, MIN(sl.slice_number), MAX(sl.slice_number)
                  FROM writes w
@@ -5565,13 +5566,13 @@ pub fn keep_together(conn: &Connection, label: &str) -> Result<Vec<KeepTogether>
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let Some(this) = runs.iter().find(|r| r.label == label) else {
+        let Some(this) = ranges.iter().find(|r| r.label == label) else {
             continue;
         };
         let mut chain = vec![this.clone()];
         while chain[0].first_slice > 1 {
             let want = chain[0].first_slice - 1;
-            match runs
+            match ranges
                 .iter()
                 .find(|r| r.last_slice == want && !chain.iter().any(|c| c.label == r.label))
             {
@@ -5581,7 +5582,7 @@ pub fn keep_together(conn: &Connection, label: &str) -> Result<Vec<KeepTogether>
         }
         while chain[chain.len() - 1].last_slice < slices {
             let want = chain[chain.len() - 1].last_slice + 1;
-            match runs
+            match ranges
                 .iter()
                 .find(|r| r.first_slice == want && !chain.iter().any(|c| c.label == r.label))
             {
@@ -6738,44 +6739,22 @@ pub fn volume_verify(
     // backend, or nothing detected, and this proceeds (ADR-0010's read-path
     // leniency / the DR path, ADR-0005).
     //
-    // Both of this path's MAM reads are HELD in `reads` and journalled when
+    // Both of this path's MAM reads are HELD in `check` and journalled when
     // the contact opens inside `volume_verify_with_store` (issue #297); a
     // refusal before then journals them with no contact, on drop.
-    let reads = MamReads::new(conn, Operation::VolumeVerify);
-    reads.check_read_contact(config, device)?;
-
-    // Before `TapeStore::open_read`: reading the MAM opens the device
-    // read-only and drops the fd, and the st driver refuses a second
-    // concurrent open. LENIENT — an unconfigured backend yields `None`,
-    // which is an absence and proceeds (ADR-0010's read-path leniency).
-    let observed = binding::loaded_medium(config, device, &reads);
+    let check = ReadCheck::check(conn, config, Operation::VolumeVerify, device)?;
     // READ-ONLY (issue #407), like every other read path. Verify only ever
     // reads, and a sealed tape is rightly shelved with its write-protect tab
     // set: the read-write open this used (plus a compression MODE SELECT)
     // was refused by st with EROFS on exactly such a tape.
-    let phase = progress::phase("drive-open", None);
-    let mut store = TapeStore::open_read(device, block_size)?;
-    phase.done();
+    let mut drive = check.open(block_size, DriveOpen::Timed)?;
+    let (store, site) = drive.parts();
 
     // The post-command sweep is INSIDE the seam since issue #342 — see
     // `volume_verify_with_store`. Nothing here may run between the seam
     // returning and this function returning that could shadow its result:
     // the sweep already ran on whichever outcome the `?` propagates.
-    volume_verify_with_store(
-        conn,
-        &mut store,
-        label,
-        volume_id,
-        block_size,
-        tier,
-        ContactSite::new(
-            config,
-            Operation::VolumeVerify,
-            device,
-            Medium::from_read(observed.as_ref().map(|(b, m)| (*b, m))),
-        )
-        .with_mam_reads(&reads),
-    )
+    volume_verify_with_store(conn, store, label, volume_id, block_size, tier, site)
 }
 
 /// [`volume_verify`] for the tape that is loaded, named by no label (issue
@@ -6802,25 +6781,10 @@ pub(crate) fn volume_verify_loaded(
     // The holder, the MAM read and the store open are `volume_verify`'s own,
     // in its order: the no-medium check first, so an empty drive is refused
     // before the first touch of it.
-    let reads = MamReads::new(conn, Operation::VolumeVerify);
-    reads.check_read_contact(config, device)?;
-    let observed = binding::loaded_medium(config, device, &reads);
-    let phase = progress::phase("drive-open", None);
-    let mut store = TapeStore::open_read(device, block_size)?;
-    phase.done();
-    verify_loaded_with_store(
-        conn,
-        &mut store,
-        block_size,
-        tier,
-        ContactSite::new(
-            config,
-            Operation::VolumeVerify,
-            device,
-            Medium::from_read(observed.as_ref().map(|(b, m)| (*b, m))),
-        )
-        .with_mam_reads(&reads),
-    )
+    let check = ReadCheck::check(conn, config, Operation::VolumeVerify, device)?;
+    let mut drive = check.open(block_size, DriveOpen::Timed)?;
+    let (store, site) = drive.parts();
+    verify_loaded_with_store(conn, store, block_size, tier, site)
 }
 
 /// [`volume_verify_loaded`] minus the tape device, for a `MemStore` or a
@@ -9126,7 +9090,7 @@ pub(crate) fn write_catalog_preflight(
 /// verdicts and their words are the write's), with the same
 /// `--allow-missing-escrow` waiver. Two checks of the write are not here,
 /// each for its own reason: copy distinctness
-/// (`coverage::copy_distinctness`) compares the batch with a volume's
+/// (`coverage::copy_distinctness_at`) compares the batch with a volume's
 /// cartridge and location, and this volume has neither until `volume init`
 /// binds it — its cartridge half only ever fires on an inconsistent catalog
 /// (init erased any copy on the cartridge), its location half is a warning;
@@ -10022,6 +9986,7 @@ mod tests {
     use super::*;
     use crate::db::phase_timings;
     use crate::store::{Evidence, Mismatch, MismatchKind};
+    use crate::tape::contact::Medium;
     use crate::tape::drive_identity;
     use crate::tape::mam::MamInfo;
     use crate::tape::mam_journal::MamReads;
@@ -12766,7 +12731,7 @@ mod tests {
     #[test]
     fn the_wear_notice_follows_the_mam_read_and_precedes_the_session() {
         const SRC: &str = include_str!("write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         let f = "fn volume_write_contacted<'c>(";
         let start = prod.find(f).unwrap_or_else(|| panic!("no {f}"));
         let end = prod[start..].find("\n}\n").unwrap() + start;
@@ -12795,7 +12760,7 @@ mod tests {
     #[test]
     fn the_host_preflight_sits_between_the_fact_checks_and_the_drive() {
         const SRC: &str = include_str!("write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         let f = "fn volume_write_contacted<'c>(";
         let start = prod.find(f).unwrap_or_else(|| panic!("no {f}"));
         let end = prod[start..].find("\n}\n").unwrap() + start;
@@ -12836,7 +12801,7 @@ mod tests {
     #[test]
     fn volume_resume_asks_the_host_preflight_between_its_refusals_and_the_drive() {
         const SRC: &str = include_str!("write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: split found tests"
@@ -12916,7 +12881,7 @@ mod tests {
     #[test]
     fn every_health_writer_passes_its_contact() {
         const SRC: &str = include_str!("write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: the production half was separated from the tests"
@@ -13007,7 +12972,7 @@ mod tests {
     #[test]
     fn the_feed_ratio_is_assessed_once_after_the_write_sweep_recorded_always_warned_unsuppressed() {
         const SRC: &str = include_str!("write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: production half separated"
@@ -23344,298 +23309,6 @@ mod tests {
             assert_eq!(journal(&intact).len(), 2, "positive control");
         }
 
-        /// Every production read path routes BOTH its MAM reads through a
-        /// holder and hands the holder to its contact. Counted by name so a
-        /// new read path that forgets is caught; the positive control is
-        /// that the scan found all eight.
-        #[test]
-        fn every_read_path_holds_both_reads_for_its_contact() {
-            let files: [(&str, &str); 7] = [
-                ("volume/write.rs", include_str!("write.rs")),
-                ("volume/restore.rs", include_str!("restore.rs")),
-                (
-                    "volume/restore/supply.rs",
-                    include_str!("restore/supply.rs"),
-                ),
-                ("volume/rebuild.rs", include_str!("rebuild.rs")),
-                ("cli/volume.rs", include_str!("../cli/volume.rs")),
-                ("cli/restore.rs", include_str!("../cli/restore.rs")),
-                ("cli/catalog.rs", include_str!("../cli/catalog.rs")),
-            ];
-            let production = |src: &'static str| -> &'static str {
-                match src.find("#[cfg(test)]\nmod tests") {
-                    Some(i) => &src[..i],
-                    None => src,
-                }
-            };
-            let mut checks = 0;
-            let mut with_reads = 0;
-            for (name, src) in files {
-                let src = production(src);
-                assert!(
-                    !src.contains("media_detect::check_read_contact("),
-                    "{name} calls check_read_contact directly — its MAM capture is lost"
-                );
-                assert!(
-                    !src.contains("loaded_medium(config, device)")
-                        && !src.contains("loaded_medium(config, &device)"),
-                    "{name} calls loaded_medium without a holder"
-                );
-                checks += src.matches("reads.check_read_contact(").count();
-                with_reads += src.matches("with_mam_reads(").count();
-            }
-            assert_eq!(
-                checks, 9,
-                "verify, catalog rebuild, restore raw-volume, identify, read-slices, \
-                 compact-read, compact — the one for verify of the loaded tape (#435) — and the \
-                 restore supply's `DeviceBay::load` (issue #480), the ONE drive-opening behind \
-                 restore unit, file and volume, named or loaded, and behind every cartridge \
-                 swapped in mid-restore (it was three: restore unit, restore of several \
-                 units, and the loaded-tape helper)"
-            );
-            assert_eq!(
-                with_reads, 9,
-                "each of the nine hands its holder to its contact"
-            );
-        }
-
-        /// One drive-touching step of a command, as the source-order scan
-        /// below sees it.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum DriveStep {
-            /// `reads.check_read_contact(` — the no-medium probe is its first
-            /// act (issue #355; pinned in `tape::media_detect`).
-            Check,
-            /// `::loaded_medium(` — the pre-store MAM read, which opens the
-            /// st node.
-            Medium,
-            /// `TapeStore::open_read(` — a read path's store, `volume
-            /// verify`'s included since issue #407.
-            OpenRead,
-            /// `TapeStore::open(` — a write path's store; and
-            /// `TapeStore::open_as(` — `volume resume`'s, read-only when
-            /// its seal is recorded (issue #407) but still a write path's
-            /// store, whose probe runs in its `_contacted` function.
-            Open,
-            /// `::rebuild_from_volume(` — the catalog rebuild, whose callee
-            /// takes its own `Medium` and `OpenRead`.
-            Rebuild,
-        }
-
-        /// The drive steps of `prod` (a production half), in source order.
-        /// Comment lines are dropped, so a doc naming `TapeStore::open_read`
-        /// is not a call.
-        fn drive_steps(prod: &str) -> Vec<DriveStep> {
-            const PATTERNS: [(&str, DriveStep); 6] = [
-                ("reads.check_read_contact(", DriveStep::Check),
-                ("::loaded_medium(", DriveStep::Medium),
-                ("TapeStore::open_read(", DriveStep::OpenRead),
-                ("TapeStore::open(", DriveStep::Open),
-                ("TapeStore::open_as(", DriveStep::Open),
-                ("::rebuild_from_volume(", DriveStep::Rebuild),
-            ];
-            let code: String = prod
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .flat_map(|l| [l, "\n"])
-                .collect();
-            let mut found: Vec<(usize, DriveStep)> = PATTERNS
-                .iter()
-                .flat_map(|(p, step)| code.match_indices(p).map(|(i, _)| (i, *step)))
-                .collect();
-            found.sort_by_key(|(i, _)| *i);
-            found.into_iter().map(|(_, step)| step).collect()
-        }
-
-        /// Parse `steps` into paths: a READ path is its check, then its MAM
-        /// read, then its store (or its check, then the rebuild that holds
-        /// the other two); a lone `TapeStore::open(` is a WRITE path's store,
-        /// whose probe runs in `volume_*_contacted` before `detect` (pinned
-        /// by `every_write_path_probes_for_an_empty_drive_before_detect`).
-        /// Anything else — a store or a MAM read with no
-        /// check in front of it — is the shape that stalls on an empty drive.
-        /// Returns `(read paths, write-path stores)`.
-        fn drive_paths(steps: &[DriveStep]) -> std::result::Result<(usize, usize), String> {
-            use DriveStep::*;
-            let (mut reads, mut writes, mut i) = (0, 0, 0);
-            while i < steps.len() {
-                match &steps[i..] {
-                    [Check, Medium, OpenRead | Open, ..] => {
-                        reads += 1;
-                        i += 3;
-                    }
-                    [Check, Rebuild, ..] => {
-                        reads += 1;
-                        i += 2;
-                    }
-                    [Open, ..] => {
-                        writes += 1;
-                        i += 1;
-                    }
-                    rest => {
-                        return Err(format!(
-                            "after {reads} read path(s) in order: {:?} — a drive touch with \
-                             no no-medium check in front of it",
-                            &rest[..rest.len().min(3)]
-                        ))
-                    }
-                }
-            }
-            Ok((reads, writes))
-        }
-
-        /// Issue #355's gap, found by its review: the no-medium probe is the
-        /// first act of `check_read_contact`, so it spares a read path the
-        /// blocking open only if the check comes BEFORE the path's first
-        /// touch of the drive — its pre-store MAM read (`loaded_medium`) and
-        /// its store open. `every_read_path_holds_both_reads_for_its_contact`
-        /// counts the checks but not where they sit; a check moved below its
-        /// `TapeStore::open_read` would stall on an empty drive again with
-        /// every other test green.
-        ///
-        /// Walks the production half of every file under `src/`, so a NEW
-        /// read path that opens the drive without a check fails here too,
-        /// not only a reordered old one. `volume/rebuild.rs` is the one
-        /// callee: `catalog rebuild` checks in `cli/catalog.rs` and then
-        /// calls `rebuild_from_volume`, which takes the MAM read and opens
-        /// the store — so there the pair must come alone and in order.
-        #[test]
-        fn every_read_path_checks_for_a_cartridge_before_it_touches_the_drive() {
-            use DriveStep::*;
-
-            // Negative controls first: the parser rejects each shape that
-            // stalls, so the green below is not a parser that accepts all.
-            const CHECK: &str = "reads.check_read_contact(c, d)?;\n";
-            const MEDIUM: &str = "let m = binding::loaded_medium(c, d, &reads);\n";
-            const OPEN_READ: &str = "let s = TapeStore::open_read(d, b)?;\n";
-            const OPEN: &str = "let s = TapeStore::open(d, b, u)?;\n";
-            const REBUILD: &str = "let r = rebuild::rebuild_from_volume(c, d);\n";
-            for (shape, bad) in [
-                (
-                    "store opened before the check",
-                    [OPEN_READ, CHECK, MEDIUM].concat(),
-                ),
-                (
-                    "MAM read before the check",
-                    [MEDIUM, CHECK, OPEN_READ].concat(),
-                ),
-                (
-                    "check between MAM read and store",
-                    [MEDIUM, CHECK, OPEN].concat(),
-                ),
-                ("rebuild with no check", REBUILD.to_string()),
-                ("a check with no store", CHECK.to_string()),
-            ] {
-                assert!(
-                    drive_paths(&drive_steps(&bad)).is_err(),
-                    "negative control not rejected: {shape}"
-                );
-            }
-            // The same parser accepts the shapes the production paths take.
-            assert_eq!(
-                drive_paths(&drive_steps(
-                    &[CHECK, MEDIUM, OPEN_READ, OPEN, CHECK, REBUILD, CHECK, MEDIUM, OPEN].concat()
-                )),
-                Ok((3, 1))
-            );
-            // ...and a commented-out call is not a call.
-            assert_eq!(
-                drive_steps("// TapeStore::open_read(d, b)\n    /// `x::loaded_medium(`\n"),
-                vec![]
-            );
-
-            let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-            let rebuild = src.join("volume").join("rebuild.rs");
-            // `cartridge erase` (ADR-0012 2026-10-12) is a WRITE-family path
-            // that also opens the drive read-only (to identify, and to read
-            // its erase back): its probe is the write family's
-            // `ensure_medium_loaded`, pinned in order below, not a read
-            // path's `check_read_contact`.
-            let erase = src.join("volume").join("erase.rs");
-            let production = |text: &str| -> String {
-                match text.find("#[cfg(test)]\nmod tests") {
-                    Some(i) => text[..i].to_string(),
-                    None => text.to_string(),
-                }
-            };
-            let (mut reads, mut writes) = (0, 0);
-            let mut files = Vec::new();
-            for entry in walkdir::WalkDir::new(&src)
-                .into_iter()
-                .filter_map(|e| e.ok())
-            {
-                let path = entry.path();
-                if path == rebuild || path == erase || path.extension().is_none_or(|x| x != "rs") {
-                    continue;
-                }
-                let text = std::fs::read_to_string(path).unwrap();
-                let steps = drive_steps(&production(&text));
-                if steps.is_empty() {
-                    continue;
-                }
-                let (r, w) =
-                    drive_paths(&steps).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                reads += r;
-                writes += w;
-                files.push(path.strip_prefix(&src).unwrap().display().to_string());
-            }
-            files.sort();
-
-            // Positive control on the walk: it found every read path the
-            // count test names, in the files they live in.
-            assert_eq!(
-                reads, 10,
-                "verify, catalog rebuild, restore raw-volume, identify, read-slices, \
-                 compact-read, compact — verify of the loaded tape (#435) — and the restore \
-                 supply's one `DeviceBay::load` behind restore unit, file and volume, named \
-                 or loaded, and every cartridge swapped in mid-restore (#480), and `volume \
-                 rewrite`'s read of the source's live slices (#483: the same checks, in the \
-                 same order, as compact-read's) — found in {files:?}"
-            );
-            assert_eq!(
-                writes, 4,
-                "init, write, resume, resume's lost-write adoption (read-only, behind the \
-                 write family's empty-drive probe) — found in {files:?}"
-            );
-            assert_eq!(
-                files,
-                [
-                    "cli/catalog.rs",
-                    "cli/restore.rs",
-                    "cli/volume.rs",
-                    "volume/restore/supply.rs",
-                    "volume/rewrite.rs",
-                    "volume/write.rs"
-                ]
-            );
-
-            let callee = drive_steps(&production(&std::fs::read_to_string(&rebuild).unwrap()));
-            assert_eq!(
-                callee,
-                vec![Medium, OpenRead],
-                "rebuild_from_volume takes its MAM read, then opens its store — its caller's \
-                 check covers both"
-            );
-
-            // `cartridge erase`: the no-medium probe, then its first chip
-            // read, then every store it opens — in that order.
-            let erase_prod = production(&std::fs::read_to_string(&erase).unwrap());
-            let at = |needle: &str| {
-                erase_prod
-                    .find(needle)
-                    .unwrap_or_else(|| panic!("erase.rs no longer has {needle:?}"))
-            };
-            let probe = at("ensure_medium_loaded(device)?;");
-            assert!(
-                probe < at("let before = chip();"),
-                "probe before the chip read"
-            );
-            assert!(
-                probe < at("TapeStore::open_read(") && probe < at("TapeStore::open("),
-                "probe before any store"
-            );
-        }
-
         /// `volume resume` is the one write path no ungated test can drive
         /// past its own MAM read: `InterruptedSession::rehydrate` runs
         /// BEFORE `detect()` and needs a real session directory with the
@@ -26618,11 +26291,24 @@ mod tests {
                 "a read-write open that ignores the recorded seal is back in resume"
             );
 
+            // Verify opens its drive through the read paths' one opener
+            // (ADR-0012 item 347, A1), whose store is the read-only one.
             let verify = code_of("pub fn volume_verify(");
-            assert!(verify.contains("TapeStore::open_read(device, block_size)?"));
+            assert!(
+                verify.contains("ReadCheck::check(conn, config, Operation::VolumeVerify, device)?")
+            );
+            assert!(verify.contains("check.open(block_size, DriveOpen::Timed)?"));
             assert!(
                 !verify.contains("TapeStore::open("),
                 "volume verify opens the drive read-write again (issue #407)"
+            );
+            let runner = include_str!("../tape/contact_runner.rs");
+            let open_at = runner.find("pub(crate) fn open(&self, block_size").unwrap();
+            let opener = &runner[open_at..open_at + runner[open_at..].find("\n    }\n").unwrap()];
+            assert!(opener.contains("TapeStore::open_read(&self.device, block_size)?"));
+            assert!(
+                !opener.contains("TapeStore::open(") && !opener.contains("TapeStore::open_as("),
+                "the read paths' opener opens the drive read-write again (issue #407)"
             );
         }
 
@@ -27641,8 +27327,16 @@ mod tests {
                     );
 
                     // The retire it names, run in that state, does not refuse.
-                    crate::cli::operations::volume_retire(&conn, &config, "L", true, false, false)
-                        .expect("`volume retire L` as printed");
+                    crate::cli::operations::volume_retire(
+                        &conn,
+                        &config,
+                        "L",
+                        crate::cli::Globals {
+                            yes: true,
+                            ..crate::cli::Globals::default()
+                        },
+                    )
+                    .expect("`volume retire L` as printed");
                     let status: String = conn
                         .query_row(
                             "SELECT status FROM volumes WHERE id = ?1",
@@ -30165,6 +29859,58 @@ mod tests {
                     );
                 }
 
+                /// ADR-0012 item 347 Q14 (item 349 Q38's worker found it): a
+                /// staged slice of a set that holds only a range, whole by size
+                /// but marked by a write's hash mismatch and still not matching
+                /// (`staging::marked_mismatch`), is missing as surely as a
+                /// slice gone from staging. With no volume holding the version
+                /// whole, the remedy names `volume read-slices --from` the range
+                /// that holds it, not the stage-again a set with no holder gets.
+                #[test]
+                fn the_402_remedy_for_a_marked_slice_of_a_span_names_the_range_holding_it() {
+                    let mut f = fixture(B3, &["SM-1", "SM-2"]);
+                    f.config.defaults.min_copies = 2;
+                    let mut store = ArmedAt::new(9, warning);
+                    write(&f, "SM-1", &mut store, false)
+                        .0
+                        .expect("tape 1 seals short");
+                    assert_eq!(
+                        recorded_ranges(&f.conn, "SM-1").unwrap(),
+                        [range("b", 1, 2)]
+                    );
+                    let (path, released) = slice_row(&f, "b", 1);
+                    assert_eq!(released, None, "slice 1 was never released");
+                    let path = PathBuf::from(path.expect("slice 1 is staged"));
+                    let remedy = || {
+                        staging::incomplete_set_remedy(
+                            &f.conn,
+                            unit_id(&f, "b"),
+                            "b",
+                            1,
+                            "active",
+                            None,
+                        )
+                        .unwrap()
+                    };
+                    assert_eq!(
+                        remedy(),
+                        "tapectl stage clean --unit b --version 1 --force && tapectl stage \
+                         create b --version 1",
+                        "positive control: every slice whole, so no read is named"
+                    );
+
+                    // Rot one byte: the same size, another hash.
+                    let mut bytes = fs::read(&path).unwrap();
+                    bytes[0] ^= 0xff;
+                    fs::write(&path, &bytes).unwrap();
+                    staging::mark_hash_mismatch(&path, "volume \"SM-2\" wrote it as tape file 7")
+                        .unwrap();
+                    assert_eq!(
+                        remedy(),
+                        "tapectl volume read-slices b --from SM-1 --version 1"
+                    );
+                }
+
                 /// Two missing slices held by two ranges: the remedy names each
                 /// volume once, in slice order. Tape 1 holds `b`'s range 1-2 and
                 /// tape 2 its continuation 3-3, so slices 1 and 3 come back
@@ -30336,17 +30082,17 @@ mod tests {
                     let mut units = plan_units();
                     units[1].slices.remove(0);
                     assert_eq!(
-                        index_runs(&units),
+                        index_ranges(&units),
                         [
-                            coverage::IndexRun {
+                            coverage::IndexRange {
                                 stage_set_id: 1,
                                 slices: Some((1, 1)),
                             },
-                            coverage::IndexRun {
+                            coverage::IndexRange {
                                 stage_set_id: 1,
                                 slices: Some((2, 3)),
                             },
-                            coverage::IndexRun {
+                            coverage::IndexRange {
                                 stage_set_id: 1,
                                 slices: Some((1, 1)),
                             },
@@ -30612,13 +30358,19 @@ mod tests {
             &conn,
             &Config::default(),
             "L6-SEALED",
-            true,
-            false,
-            false,
+            crate::cli::Globals {
+                yes: true,
+                ..crate::cli::Globals::default()
+            },
         )
         .expect("the first step as printed");
-        crate::cli::operations::cartridge_mark_erased(&conn, "L6-CART", false, false, false, false)
-            .expect("the second step as printed, unattended and without a flag");
+        crate::cli::operations::cartridge_mark_erased(
+            &conn,
+            "L6-CART",
+            false,
+            crate::cli::Globals::default(),
+        )
+        .expect("the second step as printed, unattended and without a flag");
         let status: String = conn
             .query_row(
                 "SELECT status FROM volumes WHERE id = ?1",
@@ -32479,7 +32231,7 @@ mod tests {
         #[test]
         fn the_rehearsal_and_the_write_build_through_the_same_function() {
             const SRC: &str = include_str!("write.rs");
-            let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let prod = crate::source_walk::production_text(SRC);
             assert_eq!(
                 prod.matches("build::build(").count()
                     + prod.matches("build::build_with_plan_bound(").count(),
@@ -32716,9 +32468,10 @@ mod layout_3_tables_tests {
                     serial: None,
                     notes: None,
                 },
-                false,
-                true,
-                false,
+                crate::cli::Globals {
+                    yes: true,
+                    ..crate::cli::Globals::default()
+                },
             )
             .unwrap();
             let mut medium = MemStore::new(BS);

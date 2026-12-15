@@ -20,9 +20,9 @@ use super::fixture::{
     assert_restored, copy_of, listing, noise, Home, Item, What, BS, DEVICE, TENANT,
 };
 use super::{
-    check_restore_space, existing, load_identities, plan_restore, restore_file, restore_raw_volume,
-    restore_unit, scratch_dir, select_write_positions, space_needs, RestoreFreeOverride,
-    RestoreOptions, RestorePlan, RestoreReport, RestoreTarget, SCRATCH_NAME,
+    check_restore_space, existing, load_identities, plan_restore, restore, restore_raw_volume,
+    scratch_dir, select_write_positions, space_needs, RestoreDrive, RestoreFreeOverride,
+    RestoreOptions, RestorePlan, RestoreReport, RestoreRequest, RestoreTarget, SCRATCH_NAME,
 };
 use crate::error::Result;
 use crate::store::injected::InjectedDrive;
@@ -139,34 +139,30 @@ impl Rig {
     }
 
     fn unit(&self, label: &str, dest: &Path, options: &RestoreOptions) -> Result<RestoreReport> {
-        restore_unit(
+        restore(
             &self.h.conn,
             &self.h.paths,
             &self.h.config,
-            UNIT,
-            label,
-            &dest.to_string_lossy(),
-            DEVICE,
-            BS,
-            None,
-            false,
-            options,
+            &RestoreRequest {
+                from: Some(label),
+                options: options.clone(),
+                ..RestoreRequest::unit(UNIT, &dest.to_string_lossy())
+            },
+            RestoreDrive::device(DEVICE, BS),
         )
     }
 
     fn dry_unit(&self, label: &str, dest: &Path) -> Result<RestoreReport> {
-        restore_unit(
+        restore(
             &self.h.conn,
             &self.h.paths,
             &self.h.config,
-            UNIT,
-            label,
-            &dest.to_string_lossy(),
-            DEVICE,
-            BS,
-            None,
-            true,
-            &RestoreOptions::default(),
+            &RestoreRequest {
+                from: Some(label),
+                dry_run: true,
+                ..RestoreRequest::unit(UNIT, &dest.to_string_lossy())
+            },
+            RestoreDrive::device(DEVICE, BS),
         )
     }
 
@@ -177,18 +173,16 @@ impl Rig {
         dest: &Path,
         options: &RestoreOptions,
     ) -> Result<RestoreReport> {
-        restore_file(
+        restore(
             &self.h.conn,
             &self.h.paths,
             &self.h.config,
-            UNIT,
-            path,
-            label,
-            &dest.to_string_lossy(),
-            DEVICE,
-            BS,
-            None,
-            options,
+            &RestoreRequest {
+                from: Some(label),
+                options: options.clone(),
+                ..RestoreRequest::file(UNIT, path, &dest.to_string_lossy())
+            },
+            RestoreDrive::device(DEVICE, BS),
         )
     }
 
@@ -631,7 +625,15 @@ fn raw_volume(conn: &Connection, h: &Home, store: &mut MemStore, dest: &Path) ->
         DEVICE,
         Medium::NoBackend,
     );
-    restore_raw_volume(conn, store, dest, None, site).is_ok()
+    restore_raw_volume(
+        conn,
+        store,
+        dest,
+        None,
+        &crate::volume::raw::RawSelection::all(),
+        site,
+    )
+    .is_ok()
 }
 
 /// `restore raw-volume`: a clean dump of a tape the real write made is an
@@ -745,17 +747,18 @@ fn restore_file_extracts_only_its_file_with_scratch_inside_to() {
 /// path is scanned.
 #[test]
 fn the_restore_code_never_uses_a_system_temp_directory() {
-    const SOURCES: [(&str, &str); 6] = [
+    const SOURCES: [(&str, &str); 7] = [
         ("restore.rs", include_str!("../restore.rs")),
         ("reader.rs", include_str!("reader.rs")),
         ("supply.rs", include_str!("supply.rs")),
         ("fill.rs", include_str!("fill.rs")),
         ("span.rs", include_str!("span.rs")),
         ("decode.rs", include_str!("decode.rs")),
+        ("request.rs", include_str!("request.rs")),
     ];
     let mut searched = 0;
     for (name, src) in SOURCES {
-        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(src);
         let code: Vec<&str> = prod
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
@@ -770,7 +773,7 @@ fn the_restore_code_never_uses_a_system_temp_directory() {
         }
     }
     assert!(
-        SOURCES[0].1.contains("fn restore_file("),
+        SOURCES[0].1.contains("pub fn restore("),
         "positive control: the restore module is the one scanned"
     );
     assert!(

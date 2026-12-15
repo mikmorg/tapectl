@@ -213,9 +213,10 @@ pub fn probe_no_medium(device_tape: &str) -> bool {
 /// `tape I/O error` that never says the drive is simply empty.
 ///
 /// Where it runs, so that nothing a command does precedes it:
-/// - every READ path: as the first act of [`check_read_contact`], which all
-///   eight of them call before anything else touches the drive
-///   (`every_read_path_holds_both_reads_for_its_contact` counts them) — and
+/// - every READ path: as the first act of [`check_read_contact`], which
+///   each takes before anything else touches the drive, through the one
+///   opener `contact_runner::ReadCheck` (held by its
+///   `only_the_read_check_opens_a_read_paths_drive`) — and
 ///   before that function's no-backend early return, so the DR machine with
 ///   keys and no `drive add` (ADR-0005) is covered too;
 /// - every WRITE path (`volume init`, `volume write` and everything built on
@@ -1230,7 +1231,7 @@ mod tests {
     #[test]
     fn check_read_contact_is_the_probed_variant() {
         const SRC: &str = include_str!("media_detect.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: split found tests"
@@ -1268,7 +1269,7 @@ mod tests {
     #[test]
     fn every_write_path_probes_for_an_empty_drive_before_detect() {
         const SRC: &str = include_str!("../volume/write.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: split found tests"

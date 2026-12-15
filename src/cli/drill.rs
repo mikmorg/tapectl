@@ -7,6 +7,7 @@
 use clap::Subcommand;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::cli::Globals;
 use crate::db::events;
 use crate::error::{Result, TapectlError};
 
@@ -111,12 +112,12 @@ pub fn record(
     Ok(rec)
 }
 
-pub fn run(
-    conn: &Connection,
-    command: &DrillCommands,
-    json_output: bool,
-    dry_run: bool,
-) -> Result<()> {
+pub fn run(conn: &Connection, command: &DrillCommands, globals: Globals) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     match command {
         DrillCommands::Record { label, note } => {
             let rec = record(

@@ -260,9 +260,10 @@ impl Home {
                 serial: None,
                 notes: None,
             },
-            false,
-            true,
-            false,
+            crate::cli::Globals {
+                yes: true,
+                ..crate::cli::Globals::default()
+            },
         )
         .unwrap();
         let mut medium = MemStore::new(BS);
@@ -1766,8 +1767,7 @@ fn a_short_seal_leaves_a_range_and_a_set_planned_and_not_written() {
             name: SET0.into(),
             policy: Default::default(),
         },
-        false,
-        false,
+        crate::cli::Globals::default(),
     )
     .unwrap();
     h.unit_in(

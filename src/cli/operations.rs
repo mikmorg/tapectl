@@ -4,6 +4,7 @@ use std::path::Path;
 use rusqlite::{params, Connection, OptionalExtension};
 use tracing::{info, warn};
 
+use crate::cli::Globals;
 use crate::config::{Config, TapectlPaths};
 use crate::db::{events, queries};
 use crate::destructive::cartridge::CartridgeRetirePlan;
@@ -437,10 +438,13 @@ pub fn volume_retire(
     conn: &Connection,
     config: &Config,
     label: &str,
-    assume_yes: bool,
-    dry_run: bool,
-    json_output: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
     // The volume, its lock (none on a dry run), the impact analysis.
     let retire = crate::destructive::volume::plan_retire(conn, label, dry_run)?;
     let (vol_id, status, condition) = (retire.vol_id, &retire.status, &retire.condition);
@@ -604,12 +608,12 @@ pub fn volume_retire(
 /// ([`crate::staging::lock::acquire_volume_to_change`]) before it reads
 /// anything, as `volume retire` does; a dry run takes none. No floor and no prompt: returning a volume to
 /// service removes no copy (ADR-0008 Tier 1, as `cartridge unretire`).
-pub fn volume_unretire(
-    conn: &Connection,
-    label: &str,
-    dry_run: bool,
-    json_output: bool,
-) -> Result<()> {
+pub fn volume_unretire(conn: &Connection, label: &str, globals: Globals) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     let unretire = crate::destructive::volume::plan_unretire(conn, label, dry_run)?;
     if dry_run {
         let plan = &unretire.plan;
@@ -784,17 +788,19 @@ fn print_retire_impact(
 /// gone (ADR-0011, corrected 2026-09-14; the command landed with #163 after
 /// this branch was written, which is why the tier rewrite below still named
 /// mark-erased as the only route back).
-#[allow(clippy::too_many_arguments)]
 pub fn cartridge_retire(
     conn: &Connection,
     config: &Config,
     barcode: &str,
     reason: Option<&str>,
     force: bool,
-    assume_yes: bool,
-    dry_run: bool,
-    json_output: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
     let retire = match crate::destructive::cartridge::plan_retire(conn, barcode, dry_run)? {
         CartridgeRetirePlan::AlreadyRetired { status } => {
             if json_output {
@@ -1094,10 +1100,13 @@ pub fn cartridge_mark_erased(
     conn: &Connection,
     barcode: &str,
     force: bool,
-    assume_yes: bool,
-    dry_run: bool,
-    json_output: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
     let erase = crate::destructive::cartridge::plan_mark_erased(conn, barcode, dry_run)?;
     let (status, volume_labels) = (&erase.status, &erase.volume_labels);
     let (merged, at_risk) = (&erase.merged, &erase.at_risk);
@@ -1266,12 +1275,12 @@ pub fn cartridge_mark_erased(
 /// subquery, 017-style, since it only ever needs the legal/illegal
 /// distinction), or -- when no such row exists -- 017's own documented
 /// fallback, `'initialized'`.
-pub fn cartridge_unretire(
-    conn: &Connection,
-    barcode: &str,
-    dry_run: bool,
-    json_output: bool,
-) -> Result<()> {
+pub fn cartridge_unretire(conn: &Connection, barcode: &str, globals: Globals) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     let unretire = crate::destructive::cartridge::plan_unretire(conn, barcode, dry_run)?;
     let (status, restored_cartridge_status, cartridge_event_found) = (
         &unretire.status,
@@ -1587,9 +1596,13 @@ pub fn export_unit(
     conn: &Connection,
     unit_name: &str,
     dest_dir: &str,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     let unit = queries::get_unit_by_name(conn, unit_name)?
         .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
 
@@ -1818,9 +1831,13 @@ pub fn snapshot_mark_reclaimable(
     unit_name: &str,
     version: i64,
     force: bool,
-    assume_yes: bool,
-    json_output: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        yes: assume_yes,
+        ..
+    } = globals;
     let reclaim =
         crate::destructive::snapshot::plan_mark_reclaimable(conn, config, unit_name, version)?;
     let status = &reclaim.status;
@@ -2148,9 +2165,13 @@ pub fn db_backup(
     paths: &TapectlPaths,
     dest: &str,
     include_keys: bool,
-    dry_run: bool,
-    json_output: bool,
+    globals: Globals,
 ) -> Result<Option<BackupReport>> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     let file = backup_file(Path::new(dest), chrono::Utc::now());
     check_backup_destination(&file, include_keys)?;
     let keys_backup = keys_backup_path(&file);
@@ -2273,21 +2294,8 @@ pub fn db_backup(
 ///    beside the catalog, synced, and renamed over it, after the old
 ///    `-wal`/`-shm` are removed: a stale `-wal` beside the new file would
 ///    be replayed into it.
-pub fn db_import(
-    paths: &TapectlPaths,
-    import_path: &str,
-    assume_yes: bool,
-    dry_run: bool,
-    json_output: bool,
-) -> Result<()> {
-    db_import_stepping(
-        paths,
-        import_path,
-        assume_yes,
-        dry_run,
-        json_output,
-        &mut || Ok(()),
-    )
+pub fn db_import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Result<()> {
+    db_import_stepping(paths, import_path, globals, &mut || Ok(()))
 }
 
 /// The file `db import` keeps the catalog it replaces in: beside it, named
@@ -2346,11 +2354,14 @@ fn copy_file_synced(from: &Path, to: &Path) -> Result<()> {
 fn db_import_stepping(
     paths: &TapectlPaths,
     import_path: &str,
-    assume_yes: bool,
-    dry_run: bool,
-    json_output: bool,
+    globals: Globals,
     after_keep: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
     let source = Path::new(import_path);
     if !source.exists() {
         return Err(TapectlError::Other(format!(
@@ -3038,9 +3049,13 @@ pub fn volume_import(
     capacity: Option<&str>,
     device: Option<&str>,
     notes: Option<&str>,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     let parsed = crate::media::parse_generation_or_error(generation)?;
     let canonical_generation = parsed.as_str();
     let (cap_bytes, capacity_display) = match capacity {
@@ -3195,6 +3210,17 @@ fn volume_exists(conn: &Connection, label: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
+/// quick-archive's own write flags, `--prewrite-hash` and `--full-confirm`,
+/// named by field rather than passed as loose `bool`s beside the globals
+/// (review finding A14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuickArchiveOptions {
+    /// `--prewrite-hash`; see `volume write --prewrite-hash`.
+    pub prewrite_hash: bool,
+    /// `--full-confirm`; see `volume write --full-confirm`.
+    pub full_confirm: bool,
+}
+
 /// `tapectl quick-archive`: unit init -> snapshot -> stage -> write.
 #[allow(clippy::too_many_arguments)]
 pub fn quick_archive(
@@ -3206,12 +3232,18 @@ pub fn quick_archive(
     volume: &str,
     tag: &[String],
     device: Option<&str>,
-    prewrite_hash: bool,
-    full_confirm: bool,
-    json_output: bool,
-    dry_run: bool,
-    assume_yes: bool,
+    options: QuickArchiveOptions,
+    globals: Globals,
 ) -> Result<()> {
+    let QuickArchiveOptions {
+        prewrite_hash,
+        full_confirm,
+    } = options;
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
     // Issue #247: quick-archive is unit init -> snapshot -> stage -> `volume
     // write`. A real preview would have to stage the unit for real and
     // re-derive the write-session layout to know what would land on tape —
@@ -3450,11 +3482,11 @@ mod tests {
             "VOL-Q",
             &[],
             Some(&device),
-            false,
-            false, // --full-confirm
-            false,
-            false,
-            true,
+            QuickArchiveOptions::default(),
+            Globals {
+                yes: true,
+                ..Globals::default()
+            },
         )
         .expect_err("a sealed volume is not a write target");
         assert!(
@@ -3489,11 +3521,11 @@ mod tests {
                 "VOL-Q",
                 &[],
                 Some(&device),
-                false,
-                false, // --full-confirm
-                false,
-                false,
-                assume_yes,
+                QuickArchiveOptions::default(),
+                Globals {
+                    yes: assume_yes,
+                    ..Globals::default()
+                },
             )
             .expect_err("either refused at staging or at the sealed volume");
             let staged: i64 = conn
@@ -5089,8 +5121,7 @@ mod tests {
                 Some("2500G"),
                 Some("/dev/zero"),
                 None,
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap();
             assert_eq!(backend_name_of(&conn, "L6-IMP"), "lto-b");
@@ -5112,8 +5143,7 @@ mod tests {
                     Some("2500G"),
                     None,
                     None,
-                    false,
-                    false,
+                    Globals::default(),
                 )
             };
             let volumes = |conn: &Connection| -> i64 {
@@ -5144,8 +5174,7 @@ mod tests {
                 Some("2500G"),
                 None,
                 None,
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap();
             assert_eq!(backend_name_of(&conn, "L6-IMP"), "lto-a");
@@ -5170,8 +5199,7 @@ mod tests {
                 Some("2500G"),
                 None,
                 None,
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap();
             assert_eq!(backend_name_of(&conn, "L6-IMP"), "lto");
@@ -5193,8 +5221,7 @@ mod tests {
                 Some("2500G"),
                 Some("/dev/nst9"),
                 None,
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap();
             assert_eq!(backend_name_of(&conn, "L6-IMP"), "lto");
@@ -5230,8 +5257,7 @@ mod tests {
                 Some("2.5T"),
                 None,
                 None,
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap();
             assert_eq!(
@@ -5285,8 +5311,7 @@ mod tests {
                 Some("2500G"),
                 None,
                 None,
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap_err();
             let msg = err.to_string();
@@ -5313,8 +5338,7 @@ mod tests {
                 Some("2500G"),
                 None,
                 None,
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap();
             assert_eq!(media_type_of(&conn, "LC-IMP"), "LTO-6");
@@ -5327,7 +5351,14 @@ mod tests {
             let conn = crate::db::open_memory().unwrap();
             let config = Config::default();
             volume_import(
-                &conn, &config, "L6-DEF", "LTO-6", None, None, None, false, false,
+                &conn,
+                &config,
+                "L6-DEF",
+                "LTO-6",
+                None,
+                None,
+                None,
+                Globals::default(),
             )
             .unwrap();
             assert_eq!(capacity_bytes_of(&conn, "L6-DEF"), 2_500_000_000_000);
@@ -5338,7 +5369,14 @@ mod tests {
             let conn = crate::db::open_memory().unwrap();
             let config = Config::default();
             volume_import(
-                &conn, &config, "L7-DEF", "LTO-7", None, None, None, false, false,
+                &conn,
+                &config,
+                "L7-DEF",
+                "LTO-7",
+                None,
+                None,
+                None,
+                Globals::default(),
             )
             .unwrap();
             assert_eq!(capacity_bytes_of(&conn, "L7-DEF"), 6_000_000_000_000);
@@ -5357,7 +5395,14 @@ mod tests {
             {
                 let label = format!("INV-{i}");
                 volume_import(
-                    &conn, &config, &label, spelling, None, None, None, false, false,
+                    &conn,
+                    &config,
+                    &label,
+                    spelling,
+                    None,
+                    None,
+                    None,
+                    Globals::default(),
                 )
                 .unwrap();
                 let stored = media_type_of(&conn, &label);
@@ -5474,8 +5519,16 @@ mod tests {
         #[test]
         fn dry_run_mutates_nothing_even_when_a_unit_is_at_risk() {
             let (conn, vol_id) = setup_volume_with_one_unit("L6-DRYRUN", false);
-            volume_retire(&conn, &Config::default(), "L6-DRYRUN", false, true, false)
-                .expect("dry-run must succeed");
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-DRYRUN",
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("dry-run must succeed");
 
             assert_eq!(
                 volume_status(&conn, vol_id),
@@ -5505,8 +5558,16 @@ mod tests {
             // Safe: assume_yes=true short-circuits confirm() before any
             // stdin interaction, regardless of the test process's TTY-ness.
             let (conn, vol_id) = setup_volume_with_one_unit("L6-FORCED", false);
-            volume_retire(&conn, &Config::default(), "L6-FORCED", true, false, false)
-                .expect("--yes must override the zero-copy consent gate");
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-FORCED",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("--yes must override the zero-copy consent gate");
             assert_eq!(volume_status(&conn, vol_id), "retired");
         }
 
@@ -5518,7 +5579,7 @@ mod tests {
             // unit drops to zero copies, so `confirm()` (and therefore any
             // stdin interaction) is never reached at all.
             let (conn, vol_id) = setup_volume_with_one_unit("L6-SAFE", true);
-            volume_retire(&conn, &Config::default(), "L6-SAFE", false, false, false)
+            volume_retire(&conn, &Config::default(), "L6-SAFE", Globals::default())
                 .expect("no at-risk units must retire without any consent gate");
             assert_eq!(volume_status(&conn, vol_id), "retired");
         }
@@ -5660,7 +5721,7 @@ mod tests {
         fn recipe_offers_a_plain_write_when_the_slices_are_still_staged() {
             let (conn, _) = setup_sealed("L6-STAGED", 0);
             set_all_stage_sets(&conn, "staged");
-            let err = volume_retire(&conn, &Config::default(), "L6-STAGED", false, false, false)
+            let err = volume_retire(&conn, &Config::default(), "L6-STAGED", Globals::default())
                 .expect_err("Tier 3 must fire");
             let msg = err.to_string();
             assert!(
@@ -5679,7 +5740,7 @@ mod tests {
         fn recipe_offers_a_restage_when_staging_has_been_released() {
             let (conn, _) = setup_sealed("L6-CLEANED", 0);
             set_all_stage_sets(&conn, "cleaned");
-            let err = volume_retire(&conn, &Config::default(), "L6-CLEANED", false, false, false)
+            let err = volume_retire(&conn, &Config::default(), "L6-CLEANED", Globals::default())
                 .expect_err("Tier 3 must fire");
             let msg = err.to_string();
             assert!(
@@ -5733,7 +5794,7 @@ mod tests {
             )
             .unwrap();
 
-            let err = volume_retire(&conn, &Config::default(), "L6-MIXED", false, false, false)
+            let err = volume_retire(&conn, &Config::default(), "L6-MIXED", Globals::default())
                 .expect_err("Tier 3 must fire");
             let msg = err.to_string();
             assert!(
@@ -5806,7 +5867,7 @@ mod tests {
         #[test]
         fn tier3_refuses_the_last_eligible_copy_of_a_current_version() {
             let (conn, vol_id) = setup_sealed("L6-LAST", 0);
-            let err = volume_retire(&conn, &Config::default(), "L6-LAST", false, false, false)
+            let err = volume_retire(&conn, &Config::default(), "L6-LAST", Globals::default())
                 .expect_err("the last eligible copy of a live version must be refused");
             assert!(
                 err.to_string().contains("LAST eligible copy"),
@@ -5828,8 +5889,16 @@ mod tests {
             let t1 = c.volume("SPAN-1", None);
             c.range(set, t1, 1, 2, 6);
 
-            let err = volume_retire(&c.conn, &Config::default(), "SPAN-1", true, false, false)
-                .expect_err("the only copy of a span's slices is Tier 3");
+            let err = volume_retire(
+                &c.conn,
+                &Config::default(),
+                "SPAN-1",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("the only copy of a span's slices is Tier 3");
             let msg = err.to_string();
             assert!(msg.contains("LAST eligible copy"), "{msg}");
             assert!(
@@ -5864,8 +5933,16 @@ mod tests {
         #[test]
         fn tier3_is_not_defeated_by_assume_yes() {
             let (conn, vol_id) = setup_sealed("L6-LAST-YES", 0);
-            let err = volume_retire(&conn, &Config::default(), "L6-LAST-YES", true, false, false)
-                .expect_err("no flag may defeat ADR-0008 Tier 3");
+            let err = volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-LAST-YES",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("no flag may defeat ADR-0008 Tier 3");
             assert!(err.to_string().contains("LAST eligible copy"), "got: {err}");
             assert!(
                 err.to_string().contains("no --force for this"),
@@ -5884,9 +5961,10 @@ mod tests {
                 &conn,
                 &config_with_min_copies(0),
                 "L6-LAST-ZERO",
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .expect_err("Tier 3 is not a policy threshold");
             assert!(err.to_string().contains("LAST eligible copy"), "got: {err}");
@@ -5929,8 +6007,16 @@ mod tests {
             )
             .unwrap();
 
-            let err = volume_retire(&conn, &Config::default(), "L6-V2", true, false, false)
-                .expect_err("v2 is only here; a newer version is not a copy of an older one");
+            let err = volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-V2",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("v2 is only here; a newer version is not a copy of an older one");
             let msg = err.to_string();
             assert!(
                 msg.contains("v2"),
@@ -5967,9 +6053,18 @@ mod tests {
             }
             // assume_yes: this is a Tier-2 case (the unit reads zero-copy),
             // and Tier 2 is exactly what a flag is allowed to waive.
-            volume_retire(&conn, &Config::default(), label, true, false, false).unwrap_or_else(
-                |e| panic!("a {status} volume removes nothing and must not hit the floor: {e}"),
-            );
+            volume_retire(
+                &conn,
+                &Config::default(),
+                label,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .unwrap_or_else(|e| {
+                panic!("a {status} volume removes nothing and must not hit the floor: {e}")
+            });
             assert_eq!(volume_status(&conn, vol_id), "retired");
         }
 
@@ -5998,9 +6093,17 @@ mod tests {
         fn tier3_release_line_runs_in_the_state_that_printed_it() {
             use clap::Parser;
             let (conn, vol_id) = setup_sealed("L6-GIVEUP", 0);
-            let msg = volume_retire(&conn, &Config::default(), "L6-GIVEUP", true, false, false)
-                .expect_err("Tier 3 must fire")
-                .to_string();
+            let msg = volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-GIVEUP",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("Tier 3 must fire")
+            .to_string();
             assert!(msg.contains("There is no --force for this"), "{msg}");
             let line = crate::cli::operations::remedy_commands::named_commands(&msg, &[])
                 .into_iter()
@@ -6025,12 +6128,19 @@ mod tests {
                 &name,
                 version,
                 force,
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap_or_else(|e| panic!("`{line}` was refused: {e}"));
-            volume_retire(&conn, &Config::default(), "L6-GIVEUP", true, false, false)
-                .expect("with the version given up, nothing is at stake");
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-GIVEUP",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("with the version given up, nothing is at stake");
             assert_eq!(volume_status(&conn, vol_id), "retired");
         }
 
@@ -6079,9 +6189,17 @@ mod tests {
                 .unwrap();
             }
 
-            let msg = volume_retire(&conn, &Config::default(), "L6-OLDER", true, false, false)
-                .expect_err("v1's last copy is Tier 3")
-                .to_string();
+            let msg = volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-OLDER",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("v1's last copy is Tier 3")
+            .to_string();
             let line = crate::cli::operations::remedy_commands::named_commands(&msg, &[])
                 .into_iter()
                 .find(|c| c.starts_with("tapectl snapshot mark-reclaimable"))
@@ -6106,12 +6224,19 @@ mod tests {
                 &name,
                 version,
                 force,
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap_or_else(|e| panic!("`{line}` was refused: {e}"));
-            volume_retire(&conn, &Config::default(), "L6-OLDER", true, false, false)
-                .expect("with v1 given up, nothing is at stake");
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-OLDER",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("with v1 given up, nothing is at stake");
             assert_eq!(volume_status(&conn, vol_id), "retired");
         }
 
@@ -6123,8 +6248,16 @@ mod tests {
             let (conn, vol_id) = setup_sealed("L6-RELEASED", 0);
             conn.execute("UPDATE snapshots SET status = 'reclaimable'", [])
                 .unwrap();
-            volume_retire(&conn, &Config::default(), "L6-RELEASED", true, false, false)
-                .expect("mark-reclaimable is the escape the refusal names; it must work");
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-RELEASED",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("mark-reclaimable is the escape the refusal names; it must work");
             assert_eq!(volume_status(&conn, vol_id), "retired");
         }
 
@@ -6142,9 +6275,17 @@ mod tests {
             // pins the other. Before that split this assertion passed by
             // pinning the very defect it now guards against.
             set_all_stage_sets(&conn, "cleaned");
-            let msg = volume_retire(&conn, &Config::default(), "L6-TEXT", true, false, false)
-                .expect_err("must refuse")
-                .to_string();
+            let msg = volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-TEXT",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("must refuse")
+            .to_string();
             for needle in [
                 "tapectl volume read-slices unitA --from L6-TEXT",
                 "tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to <location>",
@@ -6178,7 +6319,7 @@ mod tests {
         #[test]
         fn tier2_gates_when_a_version_is_left_below_min_copies() {
             let (conn, vol_id) = setup_sealed("L6-THIN", 1);
-            let err = volume_retire(&conn, &Config::default(), "L6-THIN", false, false, false)
+            let err = volume_retire(&conn, &Config::default(), "L6-THIN", Globals::default())
                 .expect_err("one copy against min_copies = 2 must gate");
             assert!(err.to_string().contains("refused"), "got: {err}");
             assert_eq!(
@@ -6192,8 +6333,16 @@ mod tests {
         #[test]
         fn tier2_below_policy_is_waived_by_assume_yes() {
             let (conn, vol_id) = setup_sealed("L6-THIN-YES", 1);
-            volume_retire(&conn, &Config::default(), "L6-THIN-YES", true, false, false)
-                .expect("--yes waives Tier 2, which is the whole distinction");
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-THIN-YES",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("--yes waives Tier 2, which is the whole distinction");
             assert_eq!(volume_status(&conn, vol_id), "retired");
         }
 
@@ -6203,7 +6352,7 @@ mod tests {
         #[test]
         fn no_gate_at_all_when_every_version_stays_at_or_above_policy() {
             let (conn, vol_id) = setup_sealed("L6-FAT", 2);
-            volume_retire(&conn, &Config::default(), "L6-FAT", false, false, false)
+            volume_retire(&conn, &Config::default(), "L6-FAT", Globals::default())
                 .expect("two copies left against min_copies = 2 is within policy");
             assert_eq!(volume_status(&conn, vol_id), "retired");
         }
@@ -6220,7 +6369,7 @@ mod tests {
                 .unwrap();
             let mut config = Config::default();
             config.compaction.tape_only_safety_multiplier = 3;
-            let msg = volume_retire(&conn, &config, "L6-TO", false, false, false)
+            let msg = volume_retire(&conn, &config, "L6-TO", Globals::default())
                 .expect_err("two copies left against 2 x 3 must gate")
                 .to_string();
             assert!(
@@ -6259,7 +6408,7 @@ mod tests {
                 "the age must be rendered, not just the volume: {summary}"
             );
 
-            volume_retire(&conn, &Config::default(), "L6-ANCIENT", false, false, false)
+            volume_retire(&conn, &Config::default(), "L6-ANCIENT", Globals::default())
                 .expect("ADR-0004: evidence age is shown, never a gate");
             assert_eq!(volume_status(&conn, vol_id), "retired");
         }
@@ -6269,8 +6418,16 @@ mod tests {
         #[test]
         fn dry_run_names_the_versions_the_floor_would_refuse_on() {
             let (conn, vol_id) = setup_sealed("L6-DRY3", 0);
-            volume_retire(&conn, &Config::default(), "L6-DRY3", false, true, false)
-                .expect("dry-run reports, it does not gate");
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-DRY3",
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("dry-run reports, it does not gate");
             assert_eq!(volume_status(&conn, vol_id), "sealed");
             let impacts = retire_impacts(&conn, vol_id).unwrap();
             let json = retire_impacts_json(&impacts);
@@ -6302,7 +6459,7 @@ mod tests {
             )
             .unwrap();
 
-            let err = volume_retire(&conn, &Config::default(), "L6-WHERE", false, false, false)
+            let err = volume_retire(&conn, &Config::default(), "L6-WHERE", Globals::default())
                 .expect_err("zero locations against two required must gate");
             let msg = err.to_string();
             // Issue #463: judged by NAME, the way `audit` judges it — not
@@ -6342,7 +6499,7 @@ mod tests {
             let mut config = Config::default();
             config.compaction.tape_only_safety_multiplier = 3;
 
-            let msg = volume_retire(&conn, &config, "L6-WHERE-TO", false, false, false)
+            let msg = volume_retire(&conn, &config, "L6-WHERE-TO", Globals::default())
                 .expect_err("below both floors must gate")
                 .to_string();
             assert!(
@@ -6445,13 +6602,21 @@ mod tests {
                  offsite (policy requires home, offsite)"
             );
 
-            let err = volume_retire(&conn, &Config::default(), "L6-OFF", false, false, false)
+            let err = volume_retire(&conn, &Config::default(), "L6-OFF", Globals::default())
                 .expect_err("a required name left empty must prompt, and a script must refuse");
             assert!(err.to_string().contains("offsite"), "{err}");
             assert_eq!(volume_status(&conn, vol_id), "sealed");
             // Tier 2 is what `--yes` waives.
-            volume_retire(&conn, &Config::default(), "L6-OFF", true, false, false)
-                .expect("--yes confirms a Tier-2 fact");
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-OFF",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("--yes confirms a Tier-2 fact");
             assert_eq!(volume_status(&conn, vol_id), "retired");
         }
 
@@ -6475,7 +6640,7 @@ mod tests {
                 facts_for(&conn, &Config::default(), "L6-GARAGE"),
                 Vec::<String>::new()
             );
-            volume_retire(&conn, &Config::default(), "L6-GARAGE", false, false, false)
+            volume_retire(&conn, &Config::default(), "L6-GARAGE", Globals::default())
                 .expect("a compliant retirement needs no consent");
             assert_eq!(volume_status(&conn, vol_id), "retired");
         }
@@ -6606,7 +6771,7 @@ mod tests {
                         .to_string()
                 ]
             );
-            volume_retire(&conn, &config, "L6-FLOOR", false, false, false)
+            volume_retire(&conn, &config, "L6-FLOOR", Globals::default())
                 .expect_err("a place floor shortfall is a consent gate (item 47)");
             assert_eq!(volume_status(&conn, vol_id), "sealed");
 
@@ -7113,9 +7278,18 @@ mod tests {
             .unwrap();
             let config = Config::default();
 
-            let err =
-                snapshot_mark_reclaimable(&conn, &config, "only-version", 1, false, true, false)
-                    .expect_err("--yes must not release the only current version");
+            let err = snapshot_mark_reclaimable(
+                &conn,
+                &config,
+                "only-version",
+                1,
+                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("--yes must not release the only current version");
             assert!(
                 err.to_string().contains("only an explicit --force"),
                 "{err}"
@@ -7129,7 +7303,7 @@ mod tests {
                 .unwrap();
             assert_eq!(status, "current", "a refused mark must change nothing");
 
-            snapshot_mark_reclaimable(&conn, &config, "only-version", 1, true, false, false)
+            snapshot_mark_reclaimable(&conn, &config, "only-version", 1, true, Globals::default())
                 .expect("an explicit --force still overrides it");
             let status: String = conn
                 .query_row(
@@ -7149,7 +7323,7 @@ mod tests {
             // precondition under test can refuse.
             let config = Config::default();
             let (conn, _unit_id) = setup_reclaimable_fixture(&name, status);
-            let err = snapshot_mark_reclaimable(&conn, &config, &name, 1, false, false, false).expect_err(
+            let err = snapshot_mark_reclaimable(&conn, &config, &name, 1, false, Globals::default()).expect_err(
                 &format!(
                     "a {status} second volume must not count toward the superseding snapshot's coverage"
                 ),
@@ -7180,8 +7354,15 @@ mod tests {
         fn mark_reclaimable_counts_two_sealed_volumes_as_two() {
             let (conn, _unit_id) = setup_reclaimable_fixture("rec-both-sealed", "sealed");
             let config = Config::default();
-            snapshot_mark_reclaimable(&conn, &config, "rec-both-sealed", 1, false, false, false)
-                .expect("two sealed volumes on the superseding snapshot must satisfy min_copies=2");
+            snapshot_mark_reclaimable(
+                &conn,
+                &config,
+                "rec-both-sealed",
+                1,
+                false,
+                Globals::default(),
+            )
+            .expect("two sealed volumes on the superseding snapshot must satisfy min_copies=2");
         }
 
         /// Issue #348: a failed precondition is ADR-0008 Tier 2, asked
@@ -7196,7 +7377,7 @@ mod tests {
             let name = "rec-forced";
             let (conn, unit_id) = setup_reclaimable_fixture(name, "retired");
             let config = Config::default();
-            snapshot_mark_reclaimable(&conn, &config, name, 1, true, false, false)
+            snapshot_mark_reclaimable(&conn, &config, name, 1, true, Globals::default())
                 .expect("--force confirms a Tier-2 shortfall in advance");
             let status: String = conn
                 .query_row(
@@ -7221,7 +7402,7 @@ mod tests {
             let (conn, unit_id) = setup_reclaimable_fixture(name, "retired");
             let mut config = Config::default();
             config.defaults.slice_size = "not-a-size".to_string();
-            let err = snapshot_mark_reclaimable(&conn, &config, name, 1, true, false, false)
+            let err = snapshot_mark_reclaimable(&conn, &config, name, 1, true, Globals::default())
                 .expect_err("an unresolvable policy is not waived by --force");
             assert!(
                 matches!(err, TapectlError::PolicyUnresolvable { .. }),
@@ -7240,7 +7421,7 @@ mod tests {
         /// Issue #348: the consent gate's non-interactive refusal says
         /// "re-run with --yes to proceed", which is true only if the global
         /// `--yes` reaches the handler — so this goes through
-        /// `cli::snapshot::run`, the dispatch `main` calls with `cli.yes`,
+        /// `cli::snapshot::run`, the dispatch `main` calls with the `Globals` it builds from `cli.yes`,
         /// not the handler. (`cfg(test)` makes stdin a non-terminal.)
         #[test]
         fn mark_reclaimable_through_dispatch_takes_the_global_yes() {
@@ -7260,9 +7441,7 @@ mod tests {
                 &paths,
                 &config,
                 &mark("rec-no-yes"),
-                false,
-                false,
-                false,
+                Globals::default(),
             )
             .expect_err("neither --force nor --yes: a non-interactive run refuses");
             let msg = err.to_string();
@@ -7275,8 +7454,17 @@ mod tests {
             );
 
             let (conn, unit_id) = setup_reclaimable_fixture("rec-yes", "retired");
-            run(&conn, &paths, &config, &mark("rec-yes"), false, false, true)
-                .expect("the global --yes confirms the shortfall in advance");
+            run(
+                &conn,
+                &paths,
+                &config,
+                &mark("rec-yes"),
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("the global --yes confirms the shortfall in advance");
             let status: String = conn
                 .query_row(
                     "SELECT status FROM snapshots WHERE unit_id = ?1 AND version = 1",
@@ -7486,9 +7674,15 @@ mod tests {
                 other => panic!("expected Blocked, got {other:?}"),
             };
 
-            let err =
-                snapshot_mark_reclaimable(&conn, &config, "agree-blocked", 1, false, false, false)
-                    .expect_err("assess said Blocked, so the gate must refuse");
+            let err = snapshot_mark_reclaimable(
+                &conn,
+                &config,
+                "agree-blocked",
+                1,
+                false,
+                Globals::default(),
+            )
+            .expect_err("assess said Blocked, so the gate must refuse");
             let msg = err.to_string();
             assert!(
                 msg.contains(&format!("\n{reason}\n")),
@@ -7511,7 +7705,7 @@ mod tests {
                 ),
                 "fixture must be releasable"
             );
-            snapshot_mark_reclaimable(&conn, &config, "agree-ok", 1, false, false, false)
+            snapshot_mark_reclaimable(&conn, &config, "agree-ok", 1, false, Globals::default())
                 .expect("assess said Releasable, so the gate must accept");
         }
 
@@ -7548,7 +7742,7 @@ mod tests {
                 "superseding v2 has copies in 1 location, needs 2 ([defaults] min_locations)"
             );
 
-            let err = snapshot_mark_reclaimable(&conn, &config, name, 1, false, false, false)
+            let err = snapshot_mark_reclaimable(&conn, &config, name, 1, false, Globals::default())
                 .expect_err("one place is short of min_locations 2");
             let msg = err.to_string();
             assert!(msg.contains(&format!("\n{reason}\n")), "{msg}");
@@ -7561,7 +7755,7 @@ mod tests {
             };
             assert_eq!(status(&conn), "current");
 
-            snapshot_mark_reclaimable(&conn, &config, name, 1, true, false, false)
+            snapshot_mark_reclaimable(&conn, &config, name, 1, true, Globals::default())
                 .expect("Tier 2: --force confirms the shortfall in advance");
             assert_eq!(status(&conn), "reclaimable");
         }
@@ -7672,8 +7866,16 @@ mod tests {
             BEFORE_THE_COMMIT.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
                     let other = crate::db::open(&db_file).unwrap();
-                    volume_retire(&other, &Config::default(), "OTHER-VOL", true, false, false)
-                        .expect("the other retirement passes its own floor: L6-A still counts");
+                    volume_retire(
+                        &other,
+                        &Config::default(),
+                        "OTHER-VOL",
+                        Globals {
+                            yes: true,
+                            ..Globals::default()
+                        },
+                    )
+                    .expect("the other retirement passes its own floor: L6-A still counts");
                 }));
             });
         }
@@ -7714,7 +7916,15 @@ mod tests {
         fn volume_retire_refuses_when_the_other_copy_went_before_the_commit() {
             let (conn, db_file, a, other, cart, _tmp) = world();
             retire_the_other_copy_before_the_commit(&db_file);
-            let run = volume_retire(&conn, &Config::default(), "L6-A", true, false, false);
+            let run = volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-A",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            );
             BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
             let msg = run
                 .expect_err("both last copies retired: the floor must be read again")
@@ -7741,9 +7951,10 @@ mod tests {
                 "BC-RET",
                 Some("worn"),
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             );
             BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
             let msg = run
@@ -7773,7 +7984,7 @@ mod tests {
             retire_the_other_copy_before_the_commit(&db_file);
             // `--force`: the cartridge is `in_use`, so the Tier-2 prompt is
             // asked and answered.
-            let run = cartridge_mark_erased(&conn, "BC-RET", true, false, false, false);
+            let run = cartridge_mark_erased(&conn, "BC-RET", true, Globals::default());
             BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
             let msg = run
                 .expect_err("both last copies gone: the floor must be read again")
@@ -7815,9 +8026,11 @@ mod tests {
                 "BC-RET",
                 Some("worn"),
                 false,
-                true,
-                false,
-                true,
+                Globals {
+                    json: true,
+                    yes: true,
+                    ..Globals::default()
+                },
             );
             BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
             let err = run.expect_err("both last copies retired: the floor must be read again");
@@ -7880,7 +8093,15 @@ mod tests {
             retire_the_other_copy_before_the_commit(&db_file);
             // `--force`: the cartridge is `in_use`, so the Tier-2 prompt is
             // asked and answered.
-            let run = cartridge_mark_erased(&conn, "BC-RET", true, false, false, true);
+            let run = cartridge_mark_erased(
+                &conn,
+                "BC-RET",
+                true,
+                Globals {
+                    json: true,
+                    ..Globals::default()
+                },
+            );
             BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
             let err = run.expect_err("both last copies gone: the floor must be read again");
             let reason = err.to_string();
@@ -7956,7 +8177,16 @@ mod tests {
         #[test]
         fn with_no_change_before_the_commit_each_command_commits_as_before() {
             let (conn, _db, a, other, cart, _tmp) = world();
-            volume_retire(&conn, &Config::default(), "L6-A", true, false, false).unwrap();
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-A",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .unwrap();
             assert_eq!(status_of(&conn, "volumes", a), "retired");
             assert_eq!(status_of(&conn, "volumes", other), "sealed");
             assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
@@ -7969,16 +8199,17 @@ mod tests {
                 "BC-RET",
                 None,
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .unwrap();
             assert_eq!(status_of(&conn, "volumes", a), "retired");
             assert_eq!(status_of(&conn, "cartridges", cart), "retired_permanent");
 
             let (conn, _db, a, _, cart, _tmp) = world();
-            cartridge_mark_erased(&conn, "BC-RET", true, false, false, false).unwrap();
+            cartridge_mark_erased(&conn, "BC-RET", true, Globals::default()).unwrap();
             assert_eq!(status_of(&conn, "volumes", a), "erased");
             assert_eq!(status_of(&conn, "cartridges", cart), "available");
 
@@ -8260,7 +8491,15 @@ mod tests {
                 &db_file,
                 "UPDATE volumes SET status = 'active' WHERE label = 'L6-A'",
             );
-            let run = volume_retire(&conn, &Config::default(), "L6-A", true, false, false);
+            let run = volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-A",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            );
             take_the_hook();
             let err = run.expect_err("L6-A changed: the write matches nothing");
             assert_the_row_changed(
@@ -8290,7 +8529,16 @@ mod tests {
                 &db_file,
                 "UPDATE volumes SET status = 'active' WHERE label = 'L6-A'",
             );
-            let run = volume_retire(&conn, &Config::default(), "L6-A", true, false, true);
+            let run = volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-A",
+                Globals {
+                    json: true,
+                    yes: true,
+                    ..Globals::default()
+                },
+            );
             take_the_hook();
             let err = run.expect_err("L6-A changed: the write matches nothing");
             let reason = err.to_string();
@@ -8323,9 +8571,10 @@ mod tests {
                 "BC-RET",
                 Some("worn"),
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             );
             take_the_hook();
             let err = run.expect_err("BC-RET changed: the write matches nothing");
@@ -8357,9 +8606,10 @@ mod tests {
                 "BC-RET",
                 Some("worn"),
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             );
             take_the_hook();
             let msg = run.expect_err("L6-A changed").to_string();
@@ -8398,7 +8648,7 @@ mod tests {
                 &db_file,
                 "UPDATE cartridges SET status = 'pending_erase' WHERE barcode = 'BC-RET'",
             );
-            let run = cartridge_mark_erased(&conn, "BC-RET", true, false, false, false);
+            let run = cartridge_mark_erased(&conn, "BC-RET", true, Globals::default());
             take_the_hook();
             let err = run.expect_err("BC-RET changed: the write matches nothing");
             assert_the_row_changed(
@@ -8433,7 +8683,7 @@ mod tests {
                 &db_file,
                 "UPDATE volumes SET status = 'active' WHERE label = 'L6-A'",
             );
-            let run = cartridge_mark_erased(&conn, "BC-RET", true, false, false, false);
+            let run = cartridge_mark_erased(&conn, "BC-RET", true, Globals::default());
             take_the_hook();
             let msg = run.expect_err("L6-A changed").to_string();
             assert_the_row_changed(
@@ -8485,14 +8735,23 @@ mod tests {
         #[test]
         fn volume_unretire_refuses_when_its_volume_changed_before_the_commit() {
             let (conn, db_file, a, _, cart, _tmp) = world();
-            volume_retire(&conn, &Config::default(), "L6-A", true, false, false).unwrap();
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-A",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .unwrap();
             assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
             let events_before = events(&conn);
             before_the_commit_run(
                 &db_file,
                 "UPDATE volumes SET status = 'sealed' WHERE label = 'L6-A'",
             );
-            let run = volume_unretire(&conn, "L6-A", false, false);
+            let run = volume_unretire(&conn, "L6-A", Globals::default());
             take_the_hook();
             let err = run.expect_err("L6-A is no longer retired");
             let msg = err.to_string();
@@ -8519,9 +8778,10 @@ mod tests {
                     "BC-RET",
                     None,
                     false,
-                    true,
-                    false,
-                    false,
+                    Globals {
+                        yes: true,
+                        ..Globals::default()
+                    },
                 )
                 .unwrap();
                 (conn, db_file, a, cart, tmp)
@@ -8532,14 +8792,14 @@ mod tests {
             // the other is refused, exit 75, and this one commits.
             let (conn, db_file, a, cart, _tmp) = retired();
             before_the_commit_on_another_connection(&db_file, |other| {
-                let busy = cartridge_unretire(other, "BC-RET", false, false)
+                let busy = cartridge_unretire(other, "BC-RET", Globals::default())
                     .expect_err("the other unretire waits for the lock");
                 assert!(
                     matches!(busy, TapectlError::VolumeBusy { .. }),
                     "the volume's lock refuses it: {busy}"
                 );
             });
-            let run = cartridge_unretire(&conn, "BC-RET", false, false);
+            let run = cartridge_unretire(&conn, "BC-RET", Globals::default());
             take_the_hook();
             run.expect("this one holds the locks and commits");
             assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
@@ -8558,7 +8818,7 @@ mod tests {
                 &db_file,
                 "UPDATE cartridges SET status = 'in_use' WHERE barcode = 'BC-RET'",
             );
-            let run = cartridge_unretire(&conn, "BC-RET", false, false);
+            let run = cartridge_unretire(&conn, "BC-RET", Globals::default());
             take_the_hook();
             let err = run.expect_err("BC-RET changed: the write matches nothing");
             assert_the_row_changed(
@@ -8590,7 +8850,7 @@ mod tests {
                 &db_file,
                 "UPDATE volumes SET status = 'erased' WHERE label = 'L6-A'",
             );
-            let run = cartridge_unretire(&conn, "BC-RET", false, false);
+            let run = cartridge_unretire(&conn, "BC-RET", Globals::default());
             take_the_hook();
             let msg = run.expect_err("L6-A changed").to_string();
             assert_the_row_changed(
@@ -8658,8 +8918,7 @@ mod tests {
                     "unitA",
                     1,
                     true,
-                    false,
-                    false,
+                    Globals::default(),
                 )
                 .expect("the other marking");
             });
@@ -8669,8 +8928,7 @@ mod tests {
                 "unitA",
                 1,
                 true,
-                false,
-                false,
+                Globals::default(),
             );
             take_the_hook();
             let err = run.expect_err("v1 changed: the write matches nothing");
@@ -8713,8 +8971,15 @@ mod tests {
                 .query_row("SELECT id FROM snapshots", [], |r| r.get(0))
                 .unwrap();
             crate::db::files::fixture::insert(&conn, snap, "a.txt", 5, "regular", None);
-            snapshot_mark_reclaimable(&conn, &Config::default(), "unitA", 1, true, false, false)
-                .unwrap();
+            snapshot_mark_reclaimable(
+                &conn,
+                &Config::default(),
+                "unitA",
+                1,
+                true,
+                Globals::default(),
+            )
+            .unwrap();
             let events_before = events(&conn);
             before_the_commit_run(&db_file, "UPDATE snapshots SET status = 'current'");
             let run = snapshot_purge(&conn, "unitA", 1, false);
@@ -8760,12 +9025,21 @@ mod tests {
 
             let (conn, db_file, a, _, cart, _tmp) = world();
             before_the_commit_run(&db_file, unrelated);
-            volume_retire(&conn, &Config::default(), "L6-A", true, false, false).unwrap();
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-A",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .unwrap();
             take_the_hook();
             assert_eq!(status_of(&conn, "volumes", a), "retired");
             assert_eq!(status_of(&conn, "cartridges", cart), "pending_erase");
             before_the_commit_run(&db_file, unrelated);
-            volume_unretire(&conn, "L6-A", false, false).unwrap();
+            volume_unretire(&conn, "L6-A", Globals::default()).unwrap();
             take_the_hook();
             assert_eq!(status_of(&conn, "volumes", a), "sealed");
             assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
@@ -8778,23 +9052,24 @@ mod tests {
                 "BC-RET",
                 None,
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .unwrap();
             take_the_hook();
             assert_eq!(status_of(&conn, "cartridges", cart), "retired_permanent");
             assert_eq!(status_of(&conn, "volumes", a), "retired");
             before_the_commit_run(&db_file, unrelated);
-            cartridge_unretire(&conn, "BC-RET", false, false).unwrap();
+            cartridge_unretire(&conn, "BC-RET", Globals::default()).unwrap();
             take_the_hook();
             assert_eq!(status_of(&conn, "cartridges", cart), "in_use");
             assert_eq!(status_of(&conn, "volumes", a), "sealed");
 
             let (conn, db_file, a, _, cart, _tmp) = world();
             before_the_commit_run(&db_file, unrelated);
-            cartridge_mark_erased(&conn, "BC-RET", true, false, false, false).unwrap();
+            cartridge_mark_erased(&conn, "BC-RET", true, Globals::default()).unwrap();
             take_the_hook();
             assert_eq!(status_of(&conn, "cartridges", cart), "available");
             assert_eq!(status_of(&conn, "volumes", a), "erased");
@@ -8811,8 +9086,15 @@ mod tests {
             take_the_hook();
             assert_eq!(status_of_unit(&conn, "unitA"), "tape_only");
             before_the_commit_run(&db_file, unrelated);
-            snapshot_mark_reclaimable(&conn, &Config::default(), "unitA", 1, true, false, false)
-                .unwrap();
+            snapshot_mark_reclaimable(
+                &conn,
+                &Config::default(),
+                "unitA",
+                1,
+                true,
+                Globals::default(),
+            )
+            .unwrap();
             take_the_hook();
             assert_eq!(snapshot_status(&conn), "reclaimable");
             before_the_commit_run(&db_file, unrelated);
@@ -8851,7 +9133,14 @@ mod tests {
             let (conn, _) =
                 super::volume_retire_consent::setup_volume_with_one_unit("L6-REC", true);
             let mark = |conn: &Connection| {
-                snapshot_mark_reclaimable(conn, &Config::default(), "unitA", 1, true, false, false)
+                snapshot_mark_reclaimable(
+                    conn,
+                    &Config::default(),
+                    "unitA",
+                    1,
+                    true,
+                    Globals::default(),
+                )
             };
             refuse_audit_rows(&conn);
             let err = mark(&conn).expect_err("the audit row is refused");
@@ -8922,7 +9211,7 @@ mod tests {
         #[test]
         fn retiring_the_last_live_volume_moves_the_cartridge_to_pending_erase() {
             let (conn, cart_id, _) = setup();
-            volume_retire(&conn, &Config::default(), "L6-CART", false, false, false).unwrap();
+            volume_retire(&conn, &Config::default(), "L6-CART", Globals::default()).unwrap();
             assert_eq!(cartridge_status(&conn, cart_id), "pending_erase");
 
             // With an event, so the lifecycle is auditable rather than a
@@ -8945,7 +9234,7 @@ mod tests {
         #[test]
         fn the_mount_is_left_open_for_mark_erased_to_close() {
             let (conn, cart_id, vol_id) = setup();
-            volume_retire(&conn, &Config::default(), "L6-CART", false, false, false).unwrap();
+            volume_retire(&conn, &Config::default(), "L6-CART", Globals::default()).unwrap();
             let open: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM cartridge_volumes
@@ -8963,7 +9252,7 @@ mod tests {
         fn another_live_volume_on_the_cartridge_leaves_it_in_use() {
             let (conn, cart_id, _) = setup();
             add_volume_on(&conn, cart_id, "L6-OTHER", "sealed");
-            volume_retire(&conn, &Config::default(), "L6-CART", false, false, false).unwrap();
+            volume_retire(&conn, &Config::default(), "L6-CART", Globals::default()).unwrap();
             assert_eq!(cartridge_status(&conn, cart_id), "in_use");
         }
 
@@ -8974,7 +9263,7 @@ mod tests {
         fn an_already_retired_neighbour_does_not_hold_the_cartridge() {
             let (conn, cart_id, _) = setup();
             add_volume_on(&conn, cart_id, "L6-DEAD", "retired");
-            volume_retire(&conn, &Config::default(), "L6-CART", false, false, false).unwrap();
+            volume_retire(&conn, &Config::default(), "L6-CART", Globals::default()).unwrap();
             assert_eq!(cartridge_status(&conn, cart_id), "pending_erase");
         }
 
@@ -8990,7 +9279,7 @@ mod tests {
                 params![cart_id],
             )
             .unwrap();
-            volume_retire(&conn, &Config::default(), "L6-CART", false, false, false).unwrap();
+            volume_retire(&conn, &Config::default(), "L6-CART", Globals::default()).unwrap();
             assert_eq!(cartridge_status(&conn, cart_id), "retired_permanent");
         }
 
@@ -9000,7 +9289,7 @@ mod tests {
         fn an_unbound_volume_retires_with_no_cartridge_to_free() {
             let (conn, vol_id) =
                 super::volume_retire_consent::setup_volume_with_one_unit("L6-LOOSE", true);
-            volume_retire(&conn, &Config::default(), "L6-LOOSE", false, false, false).unwrap();
+            volume_retire(&conn, &Config::default(), "L6-LOOSE", Globals::default()).unwrap();
             let status: String = conn
                 .query_row(
                     "SELECT status FROM volumes WHERE id = ?1",
@@ -9016,7 +9305,16 @@ mod tests {
         #[test]
         fn dry_run_does_not_free_the_cartridge() {
             let (conn, cart_id, _) = setup();
-            volume_retire(&conn, &Config::default(), "L6-CART", false, true, false).unwrap();
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-CART",
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .unwrap();
             assert_eq!(cartridge_status(&conn, cart_id), "in_use");
         }
     }
@@ -9076,9 +9374,10 @@ mod tests {
                 "BC-RET",
                 None,
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .expect("--yes must satisfy the gate");
 
@@ -9102,9 +9401,10 @@ mod tests {
                 "BC-RET",
                 None,
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .unwrap();
             let open: i64 = conn
@@ -9134,9 +9434,7 @@ mod tests {
                 "BC-RET",
                 None,
                 false,
-                false,
-                false,
-                false,
+                Globals::default(),
             )
             .expect_err("no consent in a non-interactive session must refuse");
             assert!(err.to_string().contains("refused"), "got: {err}");
@@ -9163,9 +9461,7 @@ mod tests {
                 "BC-RET",
                 None,
                 true,
-                false,
-                false,
-                false,
+                Globals::default(),
             )
             .expect("--force must override a zero-copy impact");
             assert_eq!(status_of(&conn, "cartridges", cart_id), "retired_permanent");
@@ -9198,9 +9494,7 @@ mod tests {
                 "BC-RET",
                 None,
                 false,
-                false,
-                false,
-                false,
+                Globals::default(),
             )
             .expect_err("the last eligible copy of a live version must be refused");
             assert!(err.to_string().contains("LAST eligible copy"), "got: {err}");
@@ -9220,9 +9514,10 @@ mod tests {
                 "BC-RET",
                 None,
                 true,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .expect_err("no flag may defeat ADR-0008 Tier 3");
             assert!(
@@ -9243,9 +9538,10 @@ mod tests {
                 "BC-RET",
                 None,
                 true,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .expect_err("must refuse")
             .to_string();
@@ -9273,9 +9569,7 @@ mod tests {
                 "BC-RET",
                 None,
                 true,
-                false,
-                false,
-                false,
+                Globals::default(),
             )
             .expect("a quarantined volume removes nothing; this must stay Tier 2");
             assert_eq!(status_of(&conn, "cartridges", cart_id), "retired_permanent");
@@ -9291,9 +9585,10 @@ mod tests {
                 "BC-RET",
                 None,
                 false,
-                false,
-                true,
-                false,
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
             )
             .expect("dry-run reports, it does not gate");
             assert_eq!(status_of(&conn, "cartridges", cart_id), "in_use");
@@ -9309,9 +9604,10 @@ mod tests {
                 "BC-RET",
                 None,
                 false,
-                false,
-                true,
-                false,
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
             )
             .expect("dry-run must succeed before any consent gate");
             assert_eq!(status_of(&conn, "cartridges", cart_id), "in_use");
@@ -9343,9 +9639,10 @@ mod tests {
                 "BC-RET",
                 Some("read errors on 3 consecutive verifies"),
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .unwrap();
             let notes: String = conn
@@ -9370,9 +9667,10 @@ mod tests {
                 "BC-RET",
                 Some("worn"),
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .unwrap();
             let notes: String = conn
@@ -9397,9 +9695,10 @@ mod tests {
                 "BC-RET",
                 Some("worn"),
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .unwrap();
             let before: i64 = conn
@@ -9411,9 +9710,10 @@ mod tests {
                 "BC-RET",
                 Some("worn again"),
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .expect("a second retire is a no-op, not an error");
             let after: i64 = conn
@@ -9439,9 +9739,10 @@ mod tests {
                 "NOPE",
                 None,
                 true,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .unwrap_err();
             assert!(err.to_string().contains("NOPE"));
@@ -9468,9 +9769,10 @@ mod tests {
                 "BC-RET",
                 None,
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .expect("--yes must satisfy the gate");
             (conn, cart_id, vol_id)
@@ -9494,7 +9796,7 @@ mod tests {
             assert_eq!(status_of(&conn, "cartridges", cart_id), "retired_permanent");
             assert_eq!(status_of(&conn, "volumes", vol_id), "retired");
 
-            cartridge_unretire(&conn, "BC-RET", false, false).unwrap();
+            cartridge_unretire(&conn, "BC-RET", Globals::default()).unwrap();
 
             assert_eq!(
                 status_of(&conn, "cartridges", cart_id),
@@ -9514,7 +9816,7 @@ mod tests {
         #[test]
         fn unretire_logs_reversal_events_for_the_cartridge_and_the_volume() {
             let (conn, cart_id, vol_id) = setup_retired();
-            cartridge_unretire(&conn, "BC-RET", false, false).unwrap();
+            cartridge_unretire(&conn, "BC-RET", Globals::default()).unwrap();
 
             let (action, old_value, new_value): (String, Option<String>, Option<String>) = conn
                 .query_row(
@@ -9548,7 +9850,7 @@ mod tests {
         #[test]
         fn unretire_on_a_non_retired_cartridge_refuses_naming_the_status() {
             let (conn, _cart_id, _vol_id) = super::cartridge_retire::setup(true);
-            let err = cartridge_unretire(&conn, "BC-RET", false, false).unwrap_err();
+            let err = cartridge_unretire(&conn, "BC-RET", Globals::default()).unwrap_err();
             let msg = err.to_string();
             assert!(msg.contains("in_use"), "must name the actual status: {msg}");
             assert!(msg.contains("BC-RET"));
@@ -9565,7 +9867,7 @@ mod tests {
             let (conn, cart_id, vol_id) = setup_retired();
             conn.execute("DELETE FROM events", []).unwrap();
 
-            cartridge_unretire(&conn, "BC-RET", false, false).expect(
+            cartridge_unretire(&conn, "BC-RET", Globals::default()).expect(
                 "a missing history must not be an error -- it is an honest partial restore",
             );
 
@@ -9595,8 +9897,15 @@ mod tests {
                 .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
                 .unwrap();
             for dry_run in [true, false] {
-                let err = cartridge_unretire(&conn, "BC-RET", dry_run, false)
-                    .expect_err("the tape may be partly erased");
+                let err = cartridge_unretire(
+                    &conn,
+                    "BC-RET",
+                    Globals {
+                        dry_run,
+                        ..Globals::default()
+                    },
+                )
+                .expect_err("the tape may be partly erased");
                 let text = err.to_string();
                 assert!(
                     text.contains(ERASE_BEGAN)
@@ -9616,7 +9925,7 @@ mod tests {
             // wrote.
             let (conn, cart_id, vol_id) = setup_retired();
             erase_contact(&conn, cart_id, "+0 seconds", true, false);
-            cartridge_unretire(&conn, "BC-RET", false, false).expect("nothing was written");
+            cartridge_unretire(&conn, "BC-RET", Globals::default()).expect("nothing was written");
             assert_eq!(status_of(&conn, "cartridges", cart_id), "in_use");
             assert_eq!(status_of(&conn, "volumes", vol_id), "active");
         }
@@ -9624,7 +9933,15 @@ mod tests {
         #[test]
         fn dry_run_mutates_nothing() {
             let (conn, cart_id, vol_id) = setup_retired();
-            cartridge_unretire(&conn, "BC-RET", true, false).expect("dry-run must succeed");
+            cartridge_unretire(
+                &conn,
+                "BC-RET",
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("dry-run must succeed");
             assert_eq!(status_of(&conn, "cartridges", cart_id), "retired_permanent");
             assert_eq!(status_of(&conn, "volumes", vol_id), "retired");
             let unretired_events: i64 = conn
@@ -9674,7 +9991,15 @@ mod tests {
             )
             .unwrap();
 
-            cartridge_unretire(&conn, "BC-RET", true, false).expect("dry-run must succeed");
+            cartridge_unretire(
+                &conn,
+                "BC-RET",
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("dry-run must succeed");
 
             assert_eq!(status_of(&conn, "cartridges", cart_id), "retired_permanent");
             assert_eq!(status_of(&conn, "volumes", vol_id), "retired");
@@ -9702,7 +10027,7 @@ mod tests {
         #[test]
         fn an_unknown_barcode_says_so() {
             let conn = crate::db::open_memory().unwrap();
-            let err = cartridge_unretire(&conn, "NOPE", false, false).unwrap_err();
+            let err = cartridge_unretire(&conn, "NOPE", Globals::default()).unwrap_err();
             assert!(err.to_string().contains("NOPE"));
         }
 
@@ -9726,14 +10051,15 @@ mod tests {
                 "BC-RET",
                 None,
                 false,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .unwrap();
             assert_eq!(status_of(&conn, "volumes", vol_id), "retired");
 
-            cartridge_unretire(&conn, "BC-RET", false, false).unwrap();
+            cartridge_unretire(&conn, "BC-RET", Globals::default()).unwrap();
 
             assert_eq!(
                 status_of(&conn, "cartridges", cart_id),
@@ -9812,7 +10138,7 @@ mod tests {
             )
             .unwrap();
 
-            cartridge_unretire(&conn, "BC-RET", false, false).expect(
+            cartridge_unretire(&conn, "BC-RET", Globals::default()).expect(
                 "a recovered 'quarantined' old_value must never be written back to \
                  volumes.status -- if this panics, read the panic message for \
                  'CHECK constraint failed'",
@@ -9900,7 +10226,7 @@ mod tests {
             )
             .unwrap();
 
-            cartridge_unretire(&conn, "BC-RET", false, false)
+            cartridge_unretire(&conn, "BC-RET", Globals::default())
                 .expect("must recover via the documented fallback, not hit the CHECK");
 
             assert_eq!(status_of(&conn, "volumes", vol_id), "initialized");
@@ -9964,7 +10290,7 @@ mod tests {
             )
             .unwrap();
 
-            cartridge_unretire(&conn, "BC-RET", false, false).unwrap();
+            cartridge_unretire(&conn, "BC-RET", Globals::default()).unwrap();
 
             assert_eq!(
                 status_of(&conn, "volumes", vol_id),
@@ -9988,7 +10314,7 @@ mod tests {
             )
             .unwrap();
 
-            cartridge_unretire(&conn, "BC-RET", false, false).unwrap();
+            cartridge_unretire(&conn, "BC-RET", Globals::default()).unwrap();
 
             assert_eq!(status_of(&conn, "cartridges", cart_id), "in_use");
             assert_eq!(
@@ -10085,7 +10411,7 @@ mod tests {
             // erase -> mark-erased lifecycle), so the gate is never
             // reached.
             let (conn, cart_id, vol_id) = setup_cartridge("pending_erase", true);
-            cartridge_mark_erased(&conn, "BC001", false, false, false, false)
+            cartridge_mark_erased(&conn, "BC001", false, Globals::default())
                 .expect("pending_erase must mark-erased without any consent gate");
 
             assert_eq!(cartridge_status(&conn, cart_id), "available");
@@ -10106,7 +10432,7 @@ mod tests {
         fn mark_erased_logs_each_volume_with_its_old_status() {
             let (conn, cart_id, vol_id) = setup_cartridge("in_use", true);
             let vol_id = vol_id.unwrap();
-            cartridge_mark_erased(&conn, "BC001", true, false, false, false)
+            cartridge_mark_erased(&conn, "BC001", true, Globals::default())
                 .expect("--force passes the lifecycle gate; the volume holds nothing live");
             assert_eq!(volume_status(&conn, vol_id), "erased");
             let rows: Vec<(String, Option<String>, String, String, String, String)> = conn
@@ -10151,7 +10477,7 @@ mod tests {
         #[test]
         fn force_overrides_a_cartridge_not_in_pending_erase() {
             let (conn, cart_id, _vol_id) = setup_cartridge("in_use", false);
-            cartridge_mark_erased(&conn, "BC001", true, false, false, false)
+            cartridge_mark_erased(&conn, "BC001", true, Globals::default())
                 .expect("--force must override the pending_erase precondition");
             assert_eq!(cartridge_status(&conn, cart_id), "available");
         }
@@ -10161,16 +10487,32 @@ mod tests {
             // Proves the OR: the global --yes suffices on its own, not
             // only the command-local --force.
             let (conn, cart_id, _vol_id) = setup_cartridge("in_use", false);
-            cartridge_mark_erased(&conn, "BC001", false, true, false, false)
-                .expect("the global --yes must also override, not just --force");
+            cartridge_mark_erased(
+                &conn,
+                "BC001",
+                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("the global --yes must also override, not just --force");
             assert_eq!(cartridge_status(&conn, cart_id), "available");
         }
 
         #[test]
         fn dry_run_mutates_nothing() {
             let (conn, cart_id, vol_id) = setup_cartridge("in_use", true);
-            cartridge_mark_erased(&conn, "BC001", false, false, true, false)
-                .expect("dry-run must succeed");
+            cartridge_mark_erased(
+                &conn,
+                "BC001",
+                false,
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("dry-run must succeed");
             assert_eq!(
                 cartridge_status(&conn, cart_id),
                 "in_use",
@@ -10239,7 +10581,7 @@ mod tests {
         #[test]
         fn refusal_message_names_the_cartridge_being_marked_erased() {
             let (conn, _cart_id, _vol_id) = setup_cartridge("in_use", true);
-            let err = cartridge_mark_erased(&conn, "BC001", false, false, false, false)
+            let err = cartridge_mark_erased(&conn, "BC001", false, Globals::default())
                 .expect_err("non-interactive with no consent must refuse");
             assert!(err.to_string().contains("BC001"));
         }
@@ -10259,7 +10601,7 @@ mod tests {
         #[test]
         fn retired_permanent_is_refused_and_never_becomes_available() {
             let (conn, cart_id, vol_id) = setup_cartridge("retired_permanent", true);
-            let err = cartridge_mark_erased(&conn, "BC001", false, false, false, false)
+            let err = cartridge_mark_erased(&conn, "BC001", false, Globals::default())
                 .expect_err("a retired_permanent cartridge must refuse mark-erased outright");
             assert_eq!(
                 cartridge_status(&conn, cart_id),
@@ -10285,8 +10627,16 @@ mod tests {
         #[test]
         fn retired_permanent_is_refused_even_with_force_and_global_yes() {
             let (conn, cart_id, _vol_id) = setup_cartridge("retired_permanent", false);
-            let err = cartridge_mark_erased(&conn, "BC001", true, true, false, false)
-                .expect_err("--force/--yes must not defeat the retired_permanent refusal");
+            let err = cartridge_mark_erased(
+                &conn,
+                "BC001",
+                true,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("--force/--yes must not defeat the retired_permanent refusal");
             assert_eq!(cartridge_status(&conn, cart_id), "retired_permanent");
             assert!(err.to_string().contains("unretire"));
         }
@@ -10325,7 +10675,7 @@ mod tests {
         #[test]
         fn mark_erased_refuses_at_tier3_when_force_would_discard_a_last_copy() {
             let (conn, cart_id, vol_id) = setup_sealed_for_mark_erased(false);
-            let err = cartridge_mark_erased(&conn, "BC-RET", true, false, false, false)
+            let err = cartridge_mark_erased(&conn, "BC-RET", true, Globals::default())
                 .expect_err("--force must not defeat ADR-0008 Tier 3 (issue #289)");
             let msg = err.to_string();
             assert!(msg.contains("LAST eligible copy"), "got: {msg}");
@@ -10354,8 +10704,16 @@ mod tests {
         #[test]
         fn mark_erased_refuses_at_tier3_when_yes_would_discard_a_last_copy() {
             let (conn, cart_id, vol_id) = setup_sealed_for_mark_erased(false);
-            let err = cartridge_mark_erased(&conn, "BC-RET", false, true, false, false)
-                .expect_err("--yes must not defeat ADR-0008 Tier 3 (issue #289)");
+            let err = cartridge_mark_erased(
+                &conn,
+                "BC-RET",
+                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("--yes must not defeat ADR-0008 Tier 3 (issue #289)");
             let msg = err.to_string();
             assert!(msg.contains("LAST eligible copy"), "got: {msg}");
             assert!(
@@ -10382,8 +10740,16 @@ mod tests {
             // retiring `L6-CART` removes nothing at Tier 3 and `--yes`
             // clears Tier 2 -- reaching `pending_erase` through the REAL
             // lifecycle, not a hand-set status.
-            volume_retire(&conn, &Config::default(), "L6-CART", true, false, false)
-                .expect("retiring the volume with a copy elsewhere must succeed");
+            volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-CART",
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("retiring the volume with a copy elsewhere must succeed");
             assert_eq!(
                 cartridge_status(&conn, cart_id),
                 "pending_erase",
@@ -10391,7 +10757,7 @@ mod tests {
                  `free_cartridge_if_last_live`"
             );
 
-            cartridge_mark_erased(&conn, "BC-RET", false, false, false, false).expect(
+            cartridge_mark_erased(&conn, "BC-RET", false, Globals::default()).expect(
                 "the ordinary pending_erase lifecycle must still complete after the Tier-3 \
                  floor was made unconditional (issue #289)",
             );
@@ -10413,7 +10779,7 @@ mod tests {
         #[test]
         fn mark_erased_succeeds_when_another_eligible_copy_exists() {
             let (conn, cart_id, vol_id) = setup_sealed_for_mark_erased(true);
-            cartridge_mark_erased(&conn, "BC-RET", true, false, false, false)
+            cartridge_mark_erased(&conn, "BC-RET", true, Globals::default())
                 .expect("a real other copy must let the floor pass through (issue #289)");
             assert_eq!(cartridge_status(&conn, cart_id), "available");
             assert_eq!(volume_status(&conn, vol_id), "erased");
@@ -10461,9 +10827,10 @@ mod tests {
             db_import(
                 &dest_paths,
                 src_paths.db_file.to_str().unwrap(),
-                false,
-                true,
-                false,
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
             )
             .expect("dry-run must succeed");
 
@@ -10482,9 +10849,10 @@ mod tests {
             db_import(
                 &dest_paths,
                 src_paths.db_file.to_str().unwrap(),
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .expect("assume_yes must let the import proceed");
 
@@ -10507,9 +10875,10 @@ mod tests {
             let err = db_import_stepping(
                 &dest_paths,
                 src_paths.db_file.to_str().unwrap(),
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
                 &mut || Err(TapectlError::Other("killed here".to_string())),
             )
             .expect_err("the import was stopped");
@@ -10550,9 +10919,10 @@ mod tests {
             let err = db_import(
                 &dest_paths,
                 "/nonexistent/path/to/nowhere.db",
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .expect_err("a missing import source must error");
             assert!(err.to_string().contains("not found"), "{err}");
@@ -10654,7 +11024,16 @@ mod tests {
         }
 
         fn retire(conn: &Connection) {
-            volume_retire(conn, &Config::default(), LABEL, true, false, false).expect("retired");
+            volume_retire(
+                conn,
+                &Config::default(),
+                LABEL,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("retired");
         }
 
         fn refused(conn: &Connection, says: &str) {
@@ -10666,7 +11045,7 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            let err = volume_unretire(conn, LABEL, false, false)
+            let err = volume_unretire(conn, LABEL, Globals::default())
                 .expect_err("refused")
                 .to_string();
             assert!(err.contains(says), "{err}");
@@ -10697,11 +11076,19 @@ mod tests {
                 // A dry run says and changes nothing.
                 let retired = rows(&conn, v, c);
                 let n = events(&conn).len();
-                volume_unretire(&conn, LABEL, true, false).expect("a dry run");
+                volume_unretire(
+                    &conn,
+                    LABEL,
+                    Globals {
+                        dry_run: true,
+                        ..Globals::default()
+                    },
+                )
+                .expect("a dry run");
                 assert_eq!(rows(&conn, v, c), retired);
                 assert_eq!(events(&conn).len(), n);
 
-                volume_unretire(&conn, LABEL, false, false).expect("returned to service");
+                volume_unretire(&conn, LABEL, Globals::default()).expect("returned to service");
                 assert_eq!(rows(&conn, v, c), before, "{status}");
                 let audit = events(&conn);
                 assert_eq!(
@@ -10749,7 +11136,7 @@ mod tests {
         fn a_volume_whose_cartridge_was_marked_erased_is_refused() {
             let (conn, _, _) = setup("sealed");
             retire(&conn);
-            cartridge_mark_erased(&conn, BARCODE, true, false, false, false).unwrap();
+            cartridge_mark_erased(&conn, BARCODE, true, Globals::default()).unwrap();
             refused(&conn, "is erased");
         }
 
@@ -10795,9 +11182,10 @@ mod tests {
                 BARCODE,
                 None,
                 true,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .unwrap();
             refused(&conn, "`cartridge retire`");
@@ -10848,9 +11236,10 @@ mod tests {
                 BARCODE,
                 None,
                 true,
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .unwrap();
             refused(&conn, "cartridge unretire");
@@ -10859,7 +11248,7 @@ mod tests {
         #[test]
         fn an_unknown_label_is_volume_not_found() {
             let conn = crate::db::open_memory().unwrap();
-            let err = volume_unretire(&conn, "NOPE", false, false).unwrap_err();
+            let err = volume_unretire(&conn, "NOPE", Globals::default()).unwrap_err();
             assert!(matches!(err, TapectlError::VolumeNotFound(_)), "{err}");
         }
 
@@ -10916,7 +11305,7 @@ mod tests {
             retire(&conn);
             erase_contact(&conn, c, "+0 seconds", true, true);
             refused(&conn, ERASE_BEGAN);
-            let err = volume_unretire(&conn, LABEL, false, false).unwrap_err();
+            let err = volume_unretire(&conn, LABEL, Globals::default()).unwrap_err();
             let text = err.to_string();
             assert!(
                 text.contains(&format!(
@@ -10930,7 +11319,15 @@ mod tests {
             assert_eq!(code, 2, "an ordinary refusal, as its siblings");
             assert_eq!(payload, None, "a plain error, as its siblings");
             // A dry run reads the same facts and refuses the same.
-            let dry = volume_unretire(&conn, LABEL, true, false).unwrap_err();
+            let dry = volume_unretire(
+                &conn,
+                LABEL,
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .unwrap_err();
             assert!(dry.to_string().contains(ERASE_BEGAN), "{dry}");
             assert_eq!(status_of(&conn, "volumes", v), "retired");
             assert_eq!(status_of(&conn, "cartridges", c), "pending_erase");
@@ -10977,7 +11374,7 @@ mod tests {
             let (conn, _, c) = setup("sealed");
             retire(&conn);
             erase_contact(&conn, c, "+0 seconds", true, false);
-            volume_unretire(&conn, LABEL, false, false).expect("nothing was written");
+            volume_unretire(&conn, LABEL, Globals::default()).expect("nothing was written");
             assert_eq!(status_of(&conn, "cartridges", c), "in_use");
         }
 
@@ -10988,7 +11385,7 @@ mod tests {
             let (conn, _, c) = setup("sealed");
             erase_contact(&conn, c, "-1 hour", true, true);
             retire(&conn);
-            volume_unretire(&conn, LABEL, false, false).expect("an older contact");
+            volume_unretire(&conn, LABEL, Globals::default()).expect("an older contact");
         }
 
         /// A full verify of the volume that passed, started after the erase
@@ -11022,7 +11419,7 @@ mod tests {
                 [v],
             )
             .unwrap();
-            volume_unretire(&conn, LABEL, false, false).expect("proved whole");
+            volume_unretire(&conn, LABEL, Globals::default()).expect("proved whole");
             assert_eq!(status_of(&conn, "volumes", v), "sealed");
         }
     }
@@ -11108,7 +11505,14 @@ mod tests {
         }
 
         fn import(dest: &TapectlPaths, src: &TapectlPaths) -> Result<()> {
-            db_import(dest, src.db_file.to_str().unwrap(), true, false, false)
+            db_import(
+                dest,
+                src.db_file.to_str().unwrap(),
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
         }
 
         /// The refusal: names the lock and this process as its holder, says
@@ -11216,9 +11620,10 @@ mod tests {
             db_import_stepping(
                 &dest,
                 src.db_file.to_str().unwrap(),
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
                 &mut || {
                     seen = paths.iter().map(|p| free(p)).collect();
                     Ok(())
@@ -11326,7 +11731,7 @@ mod tests {
             let dest_tmp = TempDir::new().unwrap();
             let dest = dest_tmp.path().join("backup.db");
 
-            let report = db_backup(&paths, dest.to_str().unwrap(), false, false, false)
+            let report = db_backup(&paths, dest.to_str().unwrap(), false, Globals::default())
                 .unwrap()
                 .expect("a real backup reports what it copied");
 
@@ -11352,7 +11757,7 @@ mod tests {
             let dest_tmp = TempDir::new().unwrap();
             let dest = dest_tmp.path().join("backup.db");
 
-            let report = db_backup(&paths, dest.to_str().unwrap(), true, false, false)
+            let report = db_backup(&paths, dest.to_str().unwrap(), true, Globals::default())
                 .unwrap()
                 .expect("a real backup reports what it copied");
 
@@ -11409,9 +11814,17 @@ mod tests {
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
 
             for dry_run in [true, false] {
-                let err = db_backup(&paths, dest.to_str().unwrap(), false, dry_run, false)
-                    .unwrap_err()
-                    .to_string();
+                let err = db_backup(
+                    &paths,
+                    dest.to_str().unwrap(),
+                    false,
+                    Globals {
+                        dry_run,
+                        ..Globals::default()
+                    },
+                )
+                .unwrap_err()
+                .to_string();
                 assert!(
                     err.contains(&format!("{} exists: name another file", dest.display())),
                     "dry_run={dry_run}: {err}"
@@ -11423,7 +11836,7 @@ mod tests {
             // A dangling symlink is a file there too.
             let link = dest_tmp.path().join("link.db");
             std::os::unix::fs::symlink(dest_tmp.path().join("nowhere"), &link).unwrap();
-            let err = db_backup(&paths, link.to_str().unwrap(), false, false, false)
+            let err = db_backup(&paths, link.to_str().unwrap(), false, Globals::default())
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("exists: name another file"), "{err}");
@@ -11439,7 +11852,7 @@ mod tests {
             let dest_tmp = TempDir::new().unwrap();
             let dest = dest_tmp.path().join("backup.db");
 
-            let err = db_backup(&paths, dest.to_str().unwrap(), false, false, false)
+            let err = db_backup(&paths, dest.to_str().unwrap(), false, Globals::default())
                 .unwrap_err()
                 .to_string();
             assert!(!err.contains("exists"), "the copy itself failed: {err}");
@@ -11455,13 +11868,13 @@ mod tests {
             let dest = dest_tmp.path().join("backup.db");
             fs::create_dir(dest_tmp.path().join("backup.keys")).unwrap();
 
-            let err = db_backup(&paths, dest.to_str().unwrap(), true, false, false)
+            let err = db_backup(&paths, dest.to_str().unwrap(), true, Globals::default())
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("backup.keys exists"), "{err}");
             assert!(!dest.exists(), "nothing was written");
             // Without the flag the keys directory is not the backup's.
-            db_backup(&paths, dest.to_str().unwrap(), false, false, false)
+            db_backup(&paths, dest.to_str().unwrap(), false, Globals::default())
                 .unwrap()
                 .expect("a real backup");
             assert!(dest.exists());
@@ -11484,9 +11897,14 @@ mod tests {
             assert_eq!(backup_file(&file, at), file);
 
             let (_tmp, paths) = temp_home_with_a_key();
-            let report = db_backup(&paths, dir.path().to_str().unwrap(), true, false, false)
-                .unwrap()
-                .expect("a real backup");
+            let report = db_backup(
+                &paths,
+                dir.path().to_str().unwrap(),
+                true,
+                Globals::default(),
+            )
+            .unwrap()
+            .expect("a real backup");
             let name = report
                 .file
                 .file_name()
@@ -11520,7 +11938,7 @@ mod tests {
             let dest = dest_tmp.path().join("fresh.db");
             assert!(!dest.exists());
 
-            db_backup(&paths, dest.to_str().unwrap(), true, false, false)
+            db_backup(&paths, dest.to_str().unwrap(), true, Globals::default())
                 .unwrap()
                 .expect("a real backup");
 
@@ -11542,7 +11960,16 @@ mod tests {
             let (_tmp, paths) = temp_home_with_a_key();
             let dest_tmp = TempDir::new().unwrap();
             let dest = dest_tmp.path().join("backup.db");
-            let report = db_backup(&paths, dest.to_str().unwrap(), true, true, false).unwrap();
+            let report = db_backup(
+                &paths,
+                dest.to_str().unwrap(),
+                true,
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .unwrap();
             assert!(report.is_none());
             assert!(!dest.exists());
         }
@@ -11560,7 +11987,7 @@ mod tests {
             let dest_tmp = TempDir::new().unwrap();
             let dest = dest_tmp.path().join("backup.db");
 
-            let report = db_backup(&paths, dest.to_str().unwrap(), true, false, false)
+            let report = db_backup(&paths, dest.to_str().unwrap(), true, Globals::default())
                 .expect("a missing keys_dir must not turn --include-keys into an error")
                 .expect("a real backup reports what it copied");
 
@@ -11828,9 +12255,10 @@ mod tests {
                 version: 1,
                 force: true,
             },
-            false,
-            true,
-            false,
+            Globals {
+                dry_run: true,
+                ..Globals::default()
+            },
         )
         .unwrap_err();
         assert_eq!(
@@ -12141,9 +12569,10 @@ mod tests {
                 version: 1,
                 force: true,
             },
-            false,
-            true,
-            false,
+            Globals {
+                dry_run: true,
+                ..Globals::default()
+            },
         )
     }
 
@@ -12255,7 +12684,16 @@ mod tests {
         assert_eq!(dry, msg);
         assert!(slices.iter().all(|f| f.exists()));
 
-        volume_retire(&conn, &Config::default(), "VOL-SEALED", true, false, false).unwrap();
+        volume_retire(
+            &conn,
+            &Config::default(),
+            "VOL-SEALED",
+            Globals {
+                yes: true,
+                ..Globals::default()
+            },
+        )
+        .unwrap();
         snapshot_delete(&conn, "unit1", 1, true, false)
             .expect("once that tape is given up, the delete goes through");
         assert_eq!(snapshot_rows(&conn, snap_id), 0);
@@ -12956,9 +13394,18 @@ mod tests {
                 name: "mto-c1".into(),
                 force: false,
             };
-            let msg = crate::cli::unit::run(&h.conn, &h.paths, &config, &cmd, false, false, true)
-                .expect_err("--yes does not pass it")
-                .to_string();
+            let msg = crate::cli::unit::run(
+                &h.conn,
+                &h.paths,
+                &config,
+                &cmd,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("--yes does not pass it")
+            .to_string();
             refused_at_tier3(&msg);
             assert_eq!(status_of_unit(&h.conn, "mto-c1"), "active");
 
@@ -13002,54 +13449,20 @@ mod tests {
     mod one_open_mount_per_cartridge {
         use super::*;
 
-        /// Every production `.rs` file under `src/`, cut at its first
-        /// `#[cfg(test)]` module (the convention the other source scans hold
-        /// to: production code all lies before it).
+        /// Every production `.rs` file under `src/` (the files only
+        /// `#[cfg(test)]` reaches skipped), every `#[cfg(test)]` module
+        /// dropped wherever it stands (issue #654, the shared cut), and
+        /// comment lines dropped: only statements count.
         fn production_sources() -> Vec<(String, String)> {
-            fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-                for e in std::fs::read_dir(dir).unwrap().flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        walk(&p, out);
-                    } else if p.extension().is_some_and(|x| x == "rs") {
-                        out.push(p);
-                    }
-                }
-            }
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-            let mut files = Vec::new();
-            walk(&root, &mut files);
-            files
+            crate::source_walk::production_sources()
                 .into_iter()
-                .filter(|p| {
-                    let name = p.file_name().unwrap().to_string_lossy();
-                    // Whole files that are test modules.
-                    !name.ends_with("_tests.rs")
-                        && !["fixture.rs", "cost_budget.rs"].contains(&name.as_ref())
-                })
-                .map(|p| {
-                    let text = std::fs::read_to_string(&p).unwrap();
-                    // Cut at the first `#[cfg(test)]` on a module (`mod`,
-                    // `pub(crate) mod`), and comment lines dropped: only
-                    // statements count.
-                    let cut = text
-                        .match_indices("\n#[cfg(test)]\n")
-                        .find(|(at, m)| {
-                            let next = text[at + m.len()..].lines().next().unwrap_or("");
-                            ["mod ", "pub(crate) mod ", "pub mod "]
-                                .iter()
-                                .any(|p| next.starts_with(p))
-                        })
-                        .map_or(text.len(), |(at, _)| at);
-                    let production = text[..cut]
+                .map(|(path, text)| {
+                    let production = text
                         .lines()
                         .filter(|l| !l.trim_start().starts_with("//"))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    (
-                        p.strip_prefix(&root).unwrap().display().to_string(),
-                        production,
-                    )
+                    (path, production)
                 })
                 .collect()
         }

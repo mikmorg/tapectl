@@ -1164,8 +1164,7 @@ impl Setup<'_> {
                         key: "staging.directory".to_string(),
                         value: format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")),
                     },
-                    false,
-                    false,
+                    crate::cli::Globals::default(),
                 )?;
                 self.changed = true;
             }
@@ -1252,8 +1251,7 @@ impl Setup<'_> {
             &generation.generation,
             None,
             None,
-            false,
-            false,
+            crate::cli::Globals::default(),
         )?;
         self.changed = true;
         Ok(())
@@ -1524,8 +1522,7 @@ impl Setup<'_> {
                     description: None,
                     kind: "shelf".to_string(),
                 },
-                false,
-                false,
+                crate::cli::Globals::default(),
             )?;
             self.changed = true;
         }
@@ -1666,9 +1663,10 @@ impl Setup<'_> {
                 archive_set: None,
                 no_dotfiles: false,
             },
-            false,
-            dry,
-            false,
+            crate::cli::Globals {
+                dry_run: dry,
+                ..crate::cli::Globals::default()
+            },
         )?;
         if !dry {
             self.changed = true;
@@ -1697,9 +1695,7 @@ impl Setup<'_> {
             paths,
             &cfg,
             &CollectionCommands::Sync { dry_run: false },
-            false,
-            false,
-            false,
+            crate::cli::Globals::default(),
         )?;
         self.changed = true;
         // SETUP-1 (ADR-0012 item 341): the sync's exit status is

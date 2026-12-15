@@ -8,6 +8,7 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 use tabled::Tabled;
 
+use crate::cli::Globals;
 use crate::error::{Result, TapectlError};
 use crate::volume::rebuild::RebuildReport;
 
@@ -528,10 +529,9 @@ pub fn run(
     conn: &Connection,
     config: &crate::config::Config,
     command: &CatalogCommands,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
-    dispatch(conn, None, config, command, json_output, dry_run)
+    dispatch(conn, None, config, command, globals)
 }
 
 /// Run any `catalog` command, `catalog rebuild` included, in the tapectl home
@@ -541,10 +541,9 @@ pub fn run_with_paths(
     paths: &crate::config::TapectlPaths,
     config: &crate::config::Config,
     command: &CatalogCommands,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
-    dispatch(conn, Some(paths), config, command, json_output, dry_run)
+    dispatch(conn, Some(paths), config, command, globals)
 }
 
 fn dispatch(
@@ -552,9 +551,13 @@ fn dispatch(
     paths: Option<&crate::config::TapectlPaths>,
     config: &crate::config::Config,
     command: &CatalogCommands,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     match command {
         CatalogCommands::List { unit, version } => {
             let unit_row = crate::db::queries::get_unit_by_name(conn, unit)?
@@ -736,11 +739,12 @@ fn dispatch(
             // Both of this path's MAM reads (this one and the pre-store read
             // inside `rebuild_from_volume`) are held and journalled against
             // the rebuild's contact (issue #297).
-            let reads = crate::tape::mam_journal::MamReads::new(
+            let check = crate::tape::contact_runner::ReadCheck::check(
                 conn,
+                config,
                 crate::tape::contact::Operation::CatalogRebuild,
-            );
-            reads.check_read_contact(config, &device)?;
+                &device,
+            )?;
             // Removed when `work` drops, on every path out, success or
             // failure, exactly as `RestoreScratch` does for decrypted slices
             // (#102): it holds decrypted MANIFEST/catalog.db copies.
@@ -755,15 +759,13 @@ fn dispatch(
             let scratch = work.path().to_path_buf();
             let report = crate::volume::rebuild::rebuild_from_volume(
                 conn,
-                config,
-                &device,
                 DEFAULT_BLOCK_SIZE,
                 &keys,
                 label.as_deref(),
                 tenant,
                 backend.map(|b| b.name.as_str()),
                 &scratch,
-                &reads,
+                &check,
             );
             drop(work);
             let report = report?;
@@ -2060,7 +2062,7 @@ mod tests {
     #[test]
     fn the_rebuild_arm_takes_its_scratch_from_the_home_not_the_system_temp_directory() {
         const SRC: &str = include_str!("catalog.rs");
-        let prod = SRC.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let prod = crate::source_walk::production_text(SRC);
         assert!(
             prod.len() < SRC.len(),
             "positive control: production half separated"

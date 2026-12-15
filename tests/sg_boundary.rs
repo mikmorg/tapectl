@@ -23,6 +23,10 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+#[path = "common/source_walk.rs"]
+#[allow(dead_code)]
+mod source_walk;
+
 /// The sg3-utils tools tapectl may run, and the SCSI command each sends.
 /// `sg_wr_mode` sends a MODE SENSE before its MODE SELECT, of the Control
 /// Data Protection page only (`lbp_page_argv_is_pinned_and_never_saves`).
@@ -262,13 +266,11 @@ fn lbp_page_argv_is_pinned_and_never_saves() {
 
 /// The program each `Command::new(…)` in `text` starts, as written (a
 /// literal with its quotes, or the expression), outside the file's test
-/// module and outside comments: what the binary itself can run.
+/// modules and outside comments: what the binary itself can run.
 fn spawned_programs(text: &str) -> Vec<String> {
-    // The crate keeps a file's tests in a trailing `#[cfg(test)] mod tests`.
-    let shipped = text
-        .find("#[cfg(test)]\nmod tests")
-        .or_else(|| text.find("#[cfg(test)]\npub(crate) mod tests"))
-        .map_or(text, |i| &text[..i]);
+    // Every `#[cfg(test)]` module dropped, whatever its name or visibility
+    // and wherever it stands (issue #654, the shared cut).
+    let shipped = source_walk::production_text(text);
     let mut found = Vec::new();
     for line in shipped.lines() {
         if line.trim_start().starts_with("//") {

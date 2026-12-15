@@ -11,7 +11,7 @@
 
 use rusqlite::Connection;
 
-use crate::cli::DbCommands;
+use crate::cli::{DbCommands, Globals};
 use crate::config::TapectlPaths;
 use crate::error::Result;
 
@@ -22,10 +22,13 @@ pub fn run(
     conn: &Connection,
     paths: &TapectlPaths,
     command: &DbCommands,
-    json_output: bool,
-    yes: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<i32> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     let mut exit_code = crate::error::EXIT_SUCCESS;
     match command {
         DbCommands::Backup {
@@ -49,8 +52,7 @@ pub fn run(
             // ADR-0012 item 210 (OQ20): PATH may be a directory, where the
             // backup gets a dated name, so every line names the file the
             // report says was written, never the argument.
-            let report =
-                crate::cli::operations::db_backup(paths, to, *include_keys, dry_run, json_output)?;
+            let report = crate::cli::operations::db_backup(paths, to, *include_keys, globals)?;
             if let Some(report) = report {
                 // ADR-0012 item 250: one event per real backup, so `status`
                 // can tell a reporting tool the newest backup's age and check.
@@ -205,7 +207,7 @@ pub fn run(
             crate::db::export::export_json(conn, &mut writer)?;
         }
         DbCommands::Import { path: import_path } => {
-            import(paths, import_path, json_output, yes, dry_run)?;
+            import(paths, import_path, globals)?;
         }
         DbCommands::Stats => {
             let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
@@ -303,14 +305,8 @@ pub fn run(
 /// dispatches it before the initialization gate and `db::open`, so it runs
 /// when the live catalog is missing or will not open, the two states a
 /// catalog is put back in.
-pub fn import(
-    paths: &TapectlPaths,
-    import_path: &str,
-    json_output: bool,
-    yes: bool,
-    dry_run: bool,
-) -> Result<()> {
-    crate::cli::operations::db_import(paths, import_path, yes, dry_run, json_output)
+pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Result<()> {
+    crate::cli::operations::db_import(paths, import_path, globals)
 }
 
 /// Decide the process exit code for `db fsck` from its report (issue

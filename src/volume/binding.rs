@@ -3376,13 +3376,21 @@ mod tests {
         );
         assert!(
             crate::cli::operations::cartridge_mark_erased(
-                &conn, "BC002", false, false, false, false
+                &conn,
+                "BC002",
+                false,
+                crate::cli::Globals::default()
             )
             .is_err(),
             "unattended, the bare spelling is refused"
         );
-        crate::cli::operations::cartridge_mark_erased(&conn, "BC002", true, false, false, false)
-            .expect("the remedy as printed");
+        crate::cli::operations::cartridge_mark_erased(
+            &conn,
+            "BC002",
+            true,
+            crate::cli::Globals::default(),
+        )
+        .expect("the remedy as printed");
         let volume: String = conn
             .query_row(
                 "SELECT status FROM volumes WHERE label = 'L6-SEALED'",
@@ -5134,29 +5142,17 @@ mod tests {
     #[test]
     fn every_production_read_of_file0_facts_asks_for_its_claims() {
         const NOT_REFUSING: &[(&str, &str)] = &[];
-        fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    rs_files(&path, out);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    out.push(path);
-                }
-            }
-        }
-        let mut files = Vec::new();
-        rs_files(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut files,
+        // Every production file's production text (issue #654): every
+        // `#[cfg(test)]` module dropped wherever it stands, and the files
+        // only `#[cfg(test)]` reaches (`cost_budget.rs` among them) skipped.
+        let sources = crate::source_walk::production_sources();
+        assert!(
+            !sources.iter().any(|(p, _)| p == "volume/cost_budget.rs"),
+            "positive control: the test-only cost_budget.rs is skipped"
         );
         let (mut calls, mut unasked) = (0, Vec::new());
-        for path in files {
-            // `cost_budget` is declared `#[cfg(test)] mod cost_budget;` whole.
-            if path.file_name().is_some_and(|n| n == "cost_budget.rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            let production = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        for (path, production) in &sources {
+            let path = std::path::Path::new(path);
             for (at, _) in production.match_indices("read_file0_facts(") {
                 let line_start = production[..at].rfind('\n').map_or(0, |i| i + 1);
                 let line = production[line_start..]

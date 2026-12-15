@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use tabled::Tabled;
 
+use crate::cli::Globals;
 use crate::config::Config;
 use crate::db::events;
 use crate::error::{Result, TapectlError};
@@ -826,9 +827,13 @@ pub fn run(
     conn: &Connection,
     config: &Config,
     command: &ArchiveSetCommands,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     match command {
         ArchiveSetCommands::Create { name, policy } => {
             let write = PolicyWrite::from_args(conn, policy)?;
@@ -1184,8 +1189,7 @@ mod tests {
             &conn,
             &config,
             &create_cmd("cold", None, Some("not-a-real-codec")),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -1219,7 +1223,7 @@ mod tests {
         } else {
             unreachable!("create_cmd always returns Create");
         }
-        let err = run(&conn, &config, &cmd, false, false).unwrap_err();
+        let err = run(&conn, &config, &cmd, Globals::default()).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("not-a-real-mode"),
@@ -1250,8 +1254,7 @@ mod tests {
                 &conn,
                 &config,
                 &create_cmd("cold", None, Some(value)),
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap_err();
             let msg = err.to_string();
@@ -1283,8 +1286,7 @@ mod tests {
             &conn,
             &config,
             &create_cmd("cold", None, Some("bogus")),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -1302,8 +1304,7 @@ mod tests {
                 &conn,
                 &config,
                 &create_cmd(&name, None, Some(value)),
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap();
             assert_eq!(
@@ -1357,8 +1358,10 @@ mod tests {
                 &conn,
                 &config,
                 &create_with_locations("cold", "home-rack, offsite"),
-                false,
-                dry_run,
+                Globals {
+                    dry_run,
+                    ..Globals::default()
+                },
             )
             .unwrap_err()
             .to_string();
@@ -1385,8 +1388,7 @@ mod tests {
             &conn,
             &config,
             &create_with_locations("cold", "home-rack"),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(
@@ -1409,8 +1411,7 @@ mod tests {
             &conn,
             &config,
             &create_with_locations("cold", "home-rack"),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         let events_before: i64 = conn
@@ -1420,7 +1421,7 @@ mod tests {
             name: "cold".to_string(),
             policy: PolicyArgs::default(),
         };
-        let err = run(&conn, &config, &bare, false, false)
+        let err = run(&conn, &config, &bare, Globals::default())
             .unwrap_err()
             .to_string();
         assert!(
@@ -1443,8 +1444,7 @@ mod tests {
             &conn,
             &config,
             &create_with_locations("cold", "home-rack"),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -1455,16 +1455,21 @@ mod tests {
                 ..PolicyArgs::default()
             },
         };
-        let err = run(&conn, &config, &edit("home-rack,ofsite"), false, false)
-            .unwrap_err()
-            .to_string();
+        let err = run(
+            &conn,
+            &config,
+            &edit("home-rack,ofsite"),
+            Globals::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("\"ofsite\""), "{err}");
         assert_eq!(
             stored_locations(&conn, "cold").as_deref(),
             Some(r#"["home-rack"]"#)
         );
 
-        run(&conn, &config, &edit("home-rack,bank"), false, false).unwrap();
+        run(&conn, &config, &edit("home-rack,bank"), Globals::default()).unwrap();
         assert_eq!(
             stored_locations(&conn, "cold").as_deref(),
             Some(r#"["home-rack","bank"]"#)
@@ -1491,9 +1496,14 @@ mod tests {
         config.archive_sets.push(first);
         config.archive_sets.push(cold);
 
-        let err = run(&conn, &config, &ArchiveSetCommands::Sync, false, false)
-            .unwrap_err()
-            .to_string();
+        let err = run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("\"nowhere\""),
             "must name the unknown one: {err}"
@@ -1517,14 +1527,25 @@ mod tests {
 
         // An empty name can only be a typo; it is refused too.
         config.archive_sets[1].required_locations = Some(vec![String::new()]);
-        let err = run(&conn, &config, &ArchiveSetCommands::Sync, false, false)
-            .unwrap_err()
-            .to_string();
+        let err = run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("empty location name"), "{err}");
 
         // Positive control: registered names sync and are stored.
         config.archive_sets[1].required_locations = Some(vec!["home-rack".to_string()]);
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(
             stored_locations(&conn, "cold").as_deref(),
             Some(r#"["home-rack"]"#)
@@ -1575,11 +1596,16 @@ mod tests {
             &conn,
             &config,
             &create_with_locations("cold", "home-rack"),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         run(
             &conn,
             &config,
@@ -1590,12 +1616,17 @@ mod tests {
                     ..PolicyArgs::default()
                 },
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(column_i64(&conn, "cold", "verify_interval_days"), Some(180));
         assert_eq!(
             stored_locations(&conn, "cold").as_deref(),
@@ -1607,7 +1638,13 @@ mod tests {
         // Positive control: a key the TOML DOES name overwrites the DB.
         config.archive_sets[0].verify_interval_days = Some(30);
         config.archive_sets[0].min_copies = Some(4);
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(column_i64(&conn, "cold", "verify_interval_days"), Some(30));
         assert_eq!(column_i64(&conn, "cold", "min_copies"), Some(4));
     }
@@ -1627,7 +1664,13 @@ mod tests {
         media.dirty_on_metadata_change = Some(true);
         config.archive_sets.push(media);
 
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         for (column, want) in [
             ("preserve_xattrs", 0),
             ("preserve_acls", 0),
@@ -1642,7 +1685,13 @@ mod tests {
 
         config.archive_sets[0].preserve_acls = Some(true);
         config.archive_sets[0].dirty_on_metadata_change = Some(false);
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(
             column_i64(&conn, "media", "preserve_acls"),
             Some(1),
@@ -1670,7 +1719,7 @@ mod tests {
             policy.preserve_acls = Some(false);
             policy.dirty_on_metadata_change = Some(true);
         }
-        run(&conn, &config, &cmd, false, false).unwrap();
+        run(&conn, &config, &cmd, Globals::default()).unwrap();
         for (column, want) in [
             ("preserve_xattrs", 0),
             ("preserve_acls", 0),
@@ -1690,8 +1739,7 @@ mod tests {
                     ..PolicyArgs::default()
                 },
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(column_i64(&conn, "media", "preserve_xattrs"), Some(1));
@@ -1744,8 +1792,20 @@ mod tests {
         cold.preserve_acls = Some(false);
         config.archive_sets.push(cold);
 
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         let synced = |conn: &Connection| -> Vec<(String, Option<String>, String)> {
             conn.prepare(
                 "SELECT field, old_value, new_value FROM events
@@ -1760,7 +1820,13 @@ mod tests {
         assert!(synced(&conn).is_empty(), "{:?}", synced(&conn));
 
         config.archive_sets[0].min_copies = Some(4);
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(
             synced(&conn),
             vec![(
@@ -1844,8 +1910,7 @@ mod tests {
             &conn,
             &config,
             &create_cmd("cold", Some(3), None),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -1887,15 +1952,26 @@ mod tests {
         // The real CLI handlers must also run cleanly end-to-end against
         // this now-linked state (List and Info both run the identical
         // shape of subquery just proven above).
-        run(&conn, &config, &ArchiveSetCommands::List, true, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::List,
+            Globals {
+                json: true,
+                ..Globals::default()
+            },
+        )
+        .unwrap();
         run(
             &conn,
             &config,
             &ArchiveSetCommands::Info {
                 name: "cold".to_string(),
             },
-            true,
-            false,
+            Globals {
+                json: true,
+                ..Globals::default()
+            },
         )
         .unwrap();
     }
@@ -1911,8 +1987,7 @@ mod tests {
             &conn,
             &config,
             &create_cmd("cold", Some(2), Some("none")),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -1927,8 +2002,7 @@ mod tests {
                     ..PolicyArgs::default()
                 },
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -1976,8 +2050,7 @@ mod tests {
             &conn,
             &config,
             &create_cmd("cold", Some(2), None),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         conn.execute(
@@ -2009,8 +2082,7 @@ mod tests {
                     ..PolicyArgs::default()
                 },
             },
-            false,
-            false,
+            Globals::default(),
         );
         assert!(
             result.is_err(),
@@ -2082,9 +2154,17 @@ mod tests {
                     name: "cold".to_string(),
                     policy: with_verify_days(days),
                 };
-                let err = run(&conn, &config, &cmd, false, dry_run)
-                    .unwrap_err()
-                    .to_string();
+                let err = run(
+                    &conn,
+                    &config,
+                    &cmd,
+                    Globals {
+                        dry_run,
+                        ..Globals::default()
+                    },
+                )
+                .unwrap_err()
+                .to_string();
                 assert!(
                     err.contains("--verify-interval-days"),
                     "must name the flag ({days}, dry run {dry_run}): {err}"
@@ -2104,7 +2184,7 @@ mod tests {
             name: "cold".to_string(),
             policy: with_verify_days(1),
         };
-        run(&conn, &config, &cmd, false, false).unwrap();
+        run(&conn, &config, &cmd, Globals::default()).unwrap();
         assert_eq!(column_i64(&conn, "cold", "verify_interval_days"), Some(1));
     }
 
@@ -2118,7 +2198,7 @@ mod tests {
             name: "cold".to_string(),
             policy: with_verify_days(90),
         };
-        run(&conn, &config, &create, false, false).unwrap();
+        run(&conn, &config, &create, Globals::default()).unwrap();
         let events_before = all_events(&conn);
 
         for days in [0, -30] {
@@ -2131,9 +2211,17 @@ mod tests {
                         ..PolicyArgs::default()
                     },
                 };
-                let err = run(&conn, &config, &edit, false, dry_run)
-                    .unwrap_err()
-                    .to_string();
+                let err = run(
+                    &conn,
+                    &config,
+                    &edit,
+                    Globals {
+                        dry_run,
+                        ..Globals::default()
+                    },
+                )
+                .unwrap_err()
+                .to_string();
                 assert!(err.contains("--verify-interval-days"), "{err}");
                 assert!(err.contains(&days.to_string()), "{err}");
             }
@@ -2151,7 +2239,7 @@ mod tests {
             name: "cold".to_string(),
             policy: with_verify_days(1),
         };
-        run(&conn, &config, &edit, false, false).unwrap();
+        run(&conn, &config, &edit, Globals::default()).unwrap();
         assert_eq!(column_i64(&conn, "cold", "verify_interval_days"), Some(1));
     }
 
@@ -2173,9 +2261,14 @@ mod tests {
 
         for days in [0, -1] {
             config.archive_sets[1].verify_interval_days = Some(days);
-            let err = run(&conn, &config, &ArchiveSetCommands::Sync, false, false)
-                .unwrap_err()
-                .to_string();
+            let err = run(
+                &conn,
+                &config,
+                &ArchiveSetCommands::Sync,
+                Globals::default(),
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
                 err.contains("archive set \"cold\""),
                 "must name the set: {err}"
@@ -2190,7 +2283,13 @@ mod tests {
 
         // Positive control.
         config.archive_sets[1].verify_interval_days = Some(1);
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(column_i64(&conn, "cold", "verify_interval_days"), Some(1));
         assert_eq!(column_i64(&conn, "aaa", "verify_interval_days"), Some(30));
     }
@@ -2221,22 +2320,26 @@ mod tests {
                     ..PolicyArgs::default()
                 },
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(column_i64(&conn, "cold", "min_copies"), Some(3));
         assert_eq!(column_i64(&conn, "cold", "verify_interval_days"), Some(0));
 
-        run(&conn, &config, &ArchiveSetCommands::List, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::List,
+            Globals::default(),
+        )
+        .unwrap();
         run(
             &conn,
             &config,
             &ArchiveSetCommands::Info {
                 name: "cold".to_string(),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -2244,7 +2347,13 @@ mod tests {
         let mut cold = set_config("cold");
         cold.min_copies = Some(4);
         config.archive_sets.push(cold);
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(column_i64(&conn, "cold", "min_copies"), Some(4));
         assert_eq!(column_i64(&conn, "cold", "verify_interval_days"), Some(0));
     }
@@ -2265,8 +2374,10 @@ mod tests {
                     &conn,
                     &config,
                     &create_cmd("cold", Some(copies), None),
-                    false,
-                    dry_run,
+                    Globals {
+                        dry_run,
+                        ..Globals::default()
+                    },
                 )
                 .unwrap_err()
                 .to_string();
@@ -2288,8 +2399,7 @@ mod tests {
             &conn,
             &config,
             &create_cmd("cold", Some(1), None),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(column_i64(&conn, "cold", "min_copies"), Some(1));
@@ -2306,8 +2416,7 @@ mod tests {
             &conn,
             &config,
             &create_cmd("cold", Some(3), None),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         let events_before = all_events(&conn);
@@ -2322,9 +2431,17 @@ mod tests {
                         ..PolicyArgs::default()
                     },
                 };
-                let err = run(&conn, &config, &edit, false, dry_run)
-                    .unwrap_err()
-                    .to_string();
+                let err = run(
+                    &conn,
+                    &config,
+                    &edit,
+                    Globals {
+                        dry_run,
+                        ..Globals::default()
+                    },
+                )
+                .unwrap_err()
+                .to_string();
                 assert!(err.contains("--min-copies"), "{err}");
                 assert!(err.contains(&copies.to_string()), "{err}");
             }
@@ -2344,7 +2461,7 @@ mod tests {
                 ..PolicyArgs::default()
             },
         };
-        run(&conn, &config, &edit, false, false).unwrap();
+        run(&conn, &config, &edit, Globals::default()).unwrap();
         assert_eq!(column_i64(&conn, "cold", "min_copies"), Some(1));
     }
 
@@ -2365,9 +2482,14 @@ mod tests {
 
         for copies in [0, -1] {
             config.archive_sets[1].min_copies = Some(copies);
-            let err = run(&conn, &config, &ArchiveSetCommands::Sync, false, false)
-                .unwrap_err()
-                .to_string();
+            let err = run(
+                &conn,
+                &config,
+                &ArchiveSetCommands::Sync,
+                Globals::default(),
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
                 err.contains("archive set \"cold\""),
                 "must name the set: {err}"
@@ -2381,7 +2503,13 @@ mod tests {
         }
 
         config.archive_sets[1].min_copies = Some(1);
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(column_i64(&conn, "cold", "min_copies"), Some(1));
         assert_eq!(column_i64(&conn, "aaa", "min_copies"), Some(2));
     }
@@ -2405,21 +2533,25 @@ mod tests {
                 name: "cold".to_string(),
                 policy: with_verify_days(30),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(column_i64(&conn, "cold", "min_copies"), Some(0));
         assert_eq!(column_i64(&conn, "cold", "verify_interval_days"), Some(30));
-        run(&conn, &config, &ArchiveSetCommands::List, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::List,
+            Globals::default(),
+        )
+        .unwrap();
         run(
             &conn,
             &config,
             &ArchiveSetCommands::Info {
                 name: "cold".to_string(),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
     }
@@ -2456,8 +2588,7 @@ mod tests {
             &conn,
             &config,
             &create_cmd("plain", None, None),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(stored_copies_at(&conn, "plain"), None, "no flag is NULL");
@@ -2469,8 +2600,7 @@ mod tests {
                 name: "media".to_string(),
                 policy: with_copies_at(&["home=1", "offsite=2"]),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(
@@ -2485,8 +2615,7 @@ mod tests {
                 name: "media".to_string(),
                 policy: with_copies_at(&[" vault = 0 "]),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         assert_eq!(
@@ -2513,7 +2642,13 @@ mod tests {
         let mut media = set_config("media");
         media.min_copies = Some(2);
         config.archive_sets.push(media);
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(
             stored_copies_at(&conn, "media").as_deref(),
             Some(r#"{"vault":0}"#),
@@ -2524,7 +2659,13 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        run(&conn, &config, &ArchiveSetCommands::Sync, false, false).unwrap();
+        run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(
             stored_copies_at(&conn, "media").as_deref(),
             Some(r#"{"home":2,"offsite":1}"#)
@@ -2572,8 +2713,10 @@ mod tests {
                         name: "media".to_string(),
                         policy: with_copies_at(values),
                     },
-                    false,
-                    dry_run,
+                    Globals {
+                        dry_run,
+                        ..Globals::default()
+                    },
                 )
                 .unwrap_err()
                 .to_string();
@@ -2589,8 +2732,7 @@ mod tests {
             &conn,
             &config,
             &create_cmd("media", None, None),
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         let err = run(
@@ -2600,8 +2742,7 @@ mod tests {
                 name: "media".to_string(),
                 policy: with_copies_at(&["home=1", "lemuria=1"]),
             },
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err()
         .to_string();
@@ -2612,9 +2753,14 @@ mod tests {
         let mut media = set_config("media");
         media.copies_at = Some([("mu".to_string(), 1)].into_iter().collect());
         config.archive_sets.push(media);
-        let err = run(&conn, &config, &ArchiveSetCommands::Sync, false, false)
-            .unwrap_err()
-            .to_string();
+        let err = run(
+            &conn,
+            &config,
+            &ArchiveSetCommands::Sync,
+            Globals::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("archive set \"media\""), "{err}");
         assert!(err.contains("copies_at names \"mu\""), "{err}");
         assert_eq!(

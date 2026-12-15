@@ -5272,3 +5272,35 @@ answered all of them as recommended (Q32 to Q43).
        Both go in the 2.4.1 release notes.
      - **A10's wording (Q43).** The refusal "not a tapectl ID thunk" stays, as the glossary and
        docs/troubleshooting.md word it.
+
+## Amendment, 2026-12-15: what the item 349 work left to rule
+
+The workers who built item 349 stopped at three choices, and the map work and #636 left two more.
+The CTO answered all five as recommended (Q44 to Q48).
+
+350. **Item 349's open choices.** (2026-12-15.)
+     - **`volume resume` follows a slice `read-slices` restored (Q44; amends Q38's remedy).**
+       `read-slices --from <sealed copy>` restores the same ciphertext to a path of its own,
+       which only the catalog records. When a slice's catalog staging path differs from the
+       path the interrupted session froze, the resume sends it from the catalog's path. The
+       session's recorded hash still guards it, through the size check and the L2 hash, and no
+       tape byte changes. On the resume route, the remedy for a marked slice is therefore
+       `read-slices --from <sealed copy>` and then `volume resume`. `volume abort` and a fresh
+       write remain the remedy where no sealed copy exists. `stage list`'s remedy for a set in
+       an open session agrees with the resume refusal.
+     - **A cleaning answers flags 20 and 21 only (Q45; narrows Q36).** A recorded `drive
+       cleaned` answers "cleaning required" (20) and "cleaning requested" (21). Flags 22
+       (expired cleaning media) and 23 (invalid cleaning tape) are raised when a cleaning did
+       not happen, so a recorded cleaning does not answer them: they keep the verify rule that
+       drive-class flags keep.
+     - **Setup replaces only the timer it wrote (Q46; settles Q41's scope).** A re-run of
+       `setup` replaces the weekly backup timer only when the installed file is byte for byte
+       the one versions 1.9.1 to 2.4.0 wrote. A timer edited by hand stays, reported as
+       already done.
+     - **The bash report goes upstream (Q47; settles Q31).** The CTO sends the coordinator's
+       draft to bug-bash from their own account. The coordinator does not send it.
+     - **Verify reads File 0 once (Q48).** On a damaged File 3, verify keeps the facts of its
+       first File 0 read for the seal's plan and does not read File 0 again. The pin
+       `a_verify_of_a_damaged_file3_reads_file0_again_then_the_seal_is_pinned` loses one rewind
+       and one File 0 read, in a commit of its own that gives this item as the reason. It is
+       built in review round 2.

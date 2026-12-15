@@ -18,6 +18,7 @@ use tapectl::cli::operations::{
     cartridge_mark_erased, cartridge_retire, cartridge_unretire, volume_retire, volume_unretire,
 };
 use tapectl::cli::volume::VolumeCommands;
+use tapectl::cli::Globals;
 use tapectl::config::{Config, TapectlPaths};
 use tapectl::db;
 use tapectl::error::{ErrorContract, TapectlError, EXIT_CATALOG_BUSY};
@@ -143,21 +144,46 @@ fn volume_retire_is_refused_while_a_session_holds_the_volume_and_changes_nothing
     let held = f.hold();
     let events_before = f.events();
 
-    let err = volume_retire(&f.conn, &Config::default(), LABEL, true, false, false)
-        .expect_err("a retire under a live session must be refused");
+    let err = volume_retire(
+        &f.conn,
+        &Config::default(),
+        LABEL,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
+    )
+    .expect_err("a retire under a live session must be refused");
     assert_busy(err, "retire volume");
     assert_eq!(f.volume_status(), "initialized", "the volume is untouched");
     assert_eq!(f.cartridge_status(), "in_use", "the cartridge is untouched");
     assert_eq!(f.events(), events_before, "no audit row was written");
 
     // A dry run changes nothing and is not refused.
-    volume_retire(&f.conn, &Config::default(), LABEL, true, true, false)
-        .expect("a dry run takes no lock");
+    volume_retire(
+        &f.conn,
+        &Config::default(),
+        LABEL,
+        Globals {
+            dry_run: true,
+            yes: true,
+            ..Globals::default()
+        },
+    )
+    .expect("a dry run takes no lock");
 
     // Positive control: with the session gone, the same call retires it.
     drop(held);
-    volume_retire(&f.conn, &Config::default(), LABEL, true, false, false)
-        .expect("a free lock does not refuse");
+    volume_retire(
+        &f.conn,
+        &Config::default(),
+        LABEL,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
+    )
+    .expect("a free lock does not refuse");
     assert_eq!(f.volume_status(), "retired");
 }
 
@@ -173,9 +199,10 @@ fn cartridge_retire_is_refused_while_a_session_holds_a_volume_on_it() {
         BARCODE,
         None,
         true,
-        true,
-        false,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .expect_err("retiring a cartridge under a live session must be refused");
     assert_busy(err, "retire cartridge");
@@ -190,9 +217,10 @@ fn cartridge_retire_is_refused_while_a_session_holds_a_volume_on_it() {
         BARCODE,
         None,
         true,
-        true,
-        false,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .expect("a free lock does not refuse");
     assert_eq!(f.cartridge_status(), "retired_permanent");
@@ -208,16 +236,32 @@ fn cartridge_mark_erased_is_refused_while_a_session_holds_a_volume_on_it() {
     let held = f.hold();
     let events_before = f.events();
 
-    let err = cartridge_mark_erased(&f.conn, BARCODE, true, true, false, false)
-        .expect_err("marking a cartridge erased under a live session must be refused");
+    let err = cartridge_mark_erased(
+        &f.conn,
+        BARCODE,
+        true,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
+    )
+    .expect_err("marking a cartridge erased under a live session must be refused");
     assert_busy(err, "mark cartridge");
     assert_eq!(f.cartridge_status(), "pending_erase");
     assert_eq!(f.volume_status(), "retired");
     assert_eq!(f.events(), events_before);
 
     drop(held);
-    cartridge_mark_erased(&f.conn, BARCODE, true, true, false, false)
-        .expect("a free lock does not refuse");
+    cartridge_mark_erased(
+        &f.conn,
+        BARCODE,
+        true,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
+    )
+    .expect("a free lock does not refuse");
     assert_eq!(f.cartridge_status(), "available");
     assert_eq!(f.volume_status(), "erased");
 }
@@ -264,9 +308,10 @@ fn volume_move_is_refused_while_a_session_holds_the_volume() {
         &paths,
         &Config::default(),
         &command,
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .expect_err("moving a volume under a live session must be refused");
     assert_busy(err, "move volume");
@@ -279,9 +324,11 @@ fn volume_move_is_refused_while_a_session_holds_the_volume() {
         &paths,
         &Config::default(),
         &command,
-        false,
-        true,
-        true,
+        Globals {
+            dry_run: true,
+            yes: true,
+            ..Globals::default()
+        },
     )
     .expect("a dry run takes no lock");
     assert_eq!(f.location(), None);
@@ -292,9 +339,10 @@ fn volume_move_is_refused_while_a_session_holds_the_volume() {
         &paths,
         &Config::default(),
         &command,
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .expect("a free lock does not refuse");
     assert!(f.location().is_some(), "now it moved");
@@ -306,13 +354,22 @@ fn volume_move_is_refused_while_a_session_holds_the_volume() {
 #[test]
 fn volume_unretire_is_refused_while_a_session_holds_the_volume_and_changes_nothing() {
     let f = fixture("initialized", "in_use");
-    volume_retire(&f.conn, &Config::default(), LABEL, true, false, false).expect("retired");
+    volume_retire(
+        &f.conn,
+        &Config::default(),
+        LABEL,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
+    )
+    .expect("retired");
     assert_eq!(f.volume_status(), "retired");
     assert_eq!(f.cartridge_status(), "pending_erase");
     let held = f.hold();
     let events_before = f.events();
 
-    let err = volume_unretire(&f.conn, LABEL, false, false)
+    let err = volume_unretire(&f.conn, LABEL, Globals::default())
         .expect_err("returning a volume under a live session must be refused");
     assert_busy(err, "unretire volume");
     assert_eq!(f.volume_status(), "retired", "the volume is untouched");
@@ -320,11 +377,19 @@ fn volume_unretire_is_refused_while_a_session_holds_the_volume_and_changes_nothi
     assert_eq!(f.events(), events_before, "no audit row was written");
 
     // A dry run changes nothing and is not refused.
-    volume_unretire(&f.conn, LABEL, true, false).expect("a dry run takes no lock");
+    volume_unretire(
+        &f.conn,
+        LABEL,
+        Globals {
+            dry_run: true,
+            ..Globals::default()
+        },
+    )
+    .expect("a dry run takes no lock");
 
     // Positive control: with the session gone, the same call returns it.
     drop(held);
-    volume_unretire(&f.conn, LABEL, false, false).expect("a free lock does not refuse");
+    volume_unretire(&f.conn, LABEL, Globals::default()).expect("a free lock does not refuse");
     assert_eq!(f.volume_status(), "initialized");
     assert_eq!(f.cartridge_status(), "in_use");
 }
@@ -343,9 +408,10 @@ fn cartridge_unretire_is_refused_while_a_session_holds_a_volume_and_changes_noth
         BARCODE,
         None,
         true,
-        true,
-        false,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .expect("retired");
     assert_eq!(f.cartridge_status(), "retired_permanent");
@@ -353,7 +419,7 @@ fn cartridge_unretire_is_refused_while_a_session_holds_a_volume_and_changes_noth
     let held = f.hold();
     let events_before = f.events();
 
-    let err = cartridge_unretire(&f.conn, BARCODE, false, false)
+    let err = cartridge_unretire(&f.conn, BARCODE, Globals::default())
         .expect_err("returning a volume under a live session must be refused");
     assert_busy(err, "unretire cartridge");
     assert_eq!(f.cartridge_status(), "retired_permanent", "untouched");
@@ -361,11 +427,19 @@ fn cartridge_unretire_is_refused_while_a_session_holds_a_volume_and_changes_noth
     assert_eq!(f.events(), events_before, "no audit row was written");
 
     // A dry run changes nothing and is not refused.
-    cartridge_unretire(&f.conn, BARCODE, true, false).expect("a dry run takes no lock");
+    cartridge_unretire(
+        &f.conn,
+        BARCODE,
+        Globals {
+            dry_run: true,
+            ..Globals::default()
+        },
+    )
+    .expect("a dry run takes no lock");
 
     // Positive control: with the session gone, the same call returns both.
     drop(held);
-    cartridge_unretire(&f.conn, BARCODE, false, false).expect("a free lock does not refuse");
+    cartridge_unretire(&f.conn, BARCODE, Globals::default()).expect("a free lock does not refuse");
     assert_eq!(f.cartridge_status(), "in_use");
     assert_eq!(f.volume_status(), "initialized");
 }

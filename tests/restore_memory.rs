@@ -33,6 +33,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use tapectl::cli::Globals;
 
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -40,7 +41,7 @@ use tempfile::TempDir;
 use tapectl::cli::cartridge::CartridgeCommands;
 use tapectl::config::{Config, LtoBackendConfig, TapectlPaths};
 use tapectl::store::MemStore;
-use tapectl::volume::restore::{restore_unit_from_store_for_tests, RestoreOptions};
+use tapectl::volume::restore::{restore, RestoreDrive, RestoreRequest};
 use tapectl::volume::write::{
     volume_init, volume_write, CartridgeNaming, InitRequest, WriteDrive, WriteFlags, WriteRequest,
 };
@@ -202,9 +203,10 @@ fn measure(slice_size: &str, compression: &str, sizes: &[usize]) -> Measured {
             serial: None,
             notes: None,
         },
-        false,
-        true,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .unwrap();
     let mut tape = MemStore::new(BS);
@@ -244,16 +246,16 @@ fn measure(slice_size: &str, compression: &str, sizes: &[usize]) -> Measured {
     let dest = tmp.path().join("dest");
     fs::create_dir_all(&dest).unwrap();
     let base = begin();
-    let report = restore_unit_from_store_for_tests(
+    let report = restore(
         &conn,
         &paths,
         &config,
-        "memory",
-        "MEM001",
-        1,
-        &dest,
-        &RestoreOptions::default(),
-        &mut tape,
+        &RestoreRequest {
+            from: Some("MEM001"),
+            version: Some(1),
+            ..RestoreRequest::unit("memory", &dest.to_string_lossy())
+        },
+        RestoreDrive::over("memstore", &mut tape),
     )
     .unwrap();
     let peak = peak_since(base);

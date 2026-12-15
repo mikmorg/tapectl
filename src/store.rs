@@ -3827,7 +3827,7 @@ mod tests {
             "{TEST_LBP_CORRUPT_BLOCK} must not be set in the test environment"
         );
         let src = include_str!("store.rs");
-        let body = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let body = crate::source_walk::production_text(src);
         assert_eq!(
             body.matches("test_hook::read(TEST_LBP_CORRUPT_BLOCK)")
                 .count(),

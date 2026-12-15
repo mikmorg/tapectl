@@ -1440,7 +1440,7 @@ mod density_tests {
     #[test]
     fn the_device_issues_mtiocget_in_one_place() {
         let src = include_str!("ioctl.rs");
-        let body = src.split("#[cfg(test)]").next().unwrap();
+        let body = crate::source_walk::production_text(src);
         assert_eq!(
             body.matches("ioctl(self.raw_fd(), MTIOCGET").count(),
             1,
@@ -1464,7 +1464,7 @@ mod density_tests {
     #[test]
     fn the_device_issues_mtoffl_in_one_place() {
         let src = include_str!("ioctl.rs");
-        let body = src.split("#[cfg(test)]").next().unwrap();
+        let body = crate::source_walk::production_text(src);
         assert_eq!(
             body.matches("mt_op: MTOFFL").count(),
             1,
@@ -1481,7 +1481,7 @@ mod density_tests {
             "TapeDevice must not offer an unload"
         );
         let store = include_str!("../store.rs");
-        let store_body = store.split("#[cfg(test)]").next().unwrap();
+        let store_body = crate::source_walk::production_text(store);
         for word in ["MTOFFL", "ioctl::offline", "unload"] {
             assert!(
                 !store_body.contains(word),
@@ -2227,7 +2227,7 @@ mod density_tests {
     #[test]
     fn the_position_while_armed_is_asked_of_the_control_before_any_ioctl() {
         let src = include_str!("ioctl.rs");
-        let body = src.split("#[cfg(test)]").next().unwrap();
+        let body = crate::source_walk::production_text(src);
         let start = body.find("    pub fn logical_position(").unwrap();
         let end = start + body[start..].find("\n    }\n").unwrap();
         let f = &body[start..end];
@@ -2279,7 +2279,7 @@ mod density_tests {
     #[test]
     fn the_page_is_set_in_one_place() {
         let src = include_str!("ioctl.rs");
-        let body = src.split("#[cfg(test)]\nmod density_tests").next().unwrap();
+        let body = crate::source_walk::production_text(src);
         for (call, inside, ends) in [
             ("lbp::arm(", "    fn arm_protection(", "\n    }\n"),
             ("lbp::rearm(", "    pub fn arm_read_check(", "\n    }\n"),
@@ -2355,7 +2355,7 @@ mod density_tests {
         // In the source, the one rewind comes before `lbp::arm(`, whose
         // last step is the probe.
         let src = include_str!("ioctl.rs");
-        let body = src.split("#[cfg(test)]").next().unwrap();
+        let body = crate::source_walk::production_text(src);
         let start = body.find("    fn arm_protection(").unwrap();
         let end = start + body[start..].find("\n    }\n").unwrap();
         let f = &body[start..end];
@@ -2570,7 +2570,7 @@ mod density_tests {
     #[test]
     fn the_device_retries_its_blocks_and_never_a_filemark() {
         let src = include_str!("ioctl.rs");
-        let body = src.split("#[cfg(test)]").next().unwrap();
+        let body = crate::source_walk::production_text(src);
         let start = body.find("    pub fn write_stream(").unwrap();
         let end = start + body[start..].find("    /// Stream-read one").unwrap();
         let writer = &body[start..end];

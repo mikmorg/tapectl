@@ -2,6 +2,7 @@ use clap::Subcommand;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
+use crate::cli::Globals;
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
 use crate::staging;
@@ -455,10 +456,13 @@ pub fn run(
     paths: &TapectlPaths,
     config: &Config,
     command: &StageCommands,
-    json_output: bool,
-    dry_run: bool,
-    assume_yes: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
     match command {
         StageCommands::List { status, owing, all } => {
             if let Some(st) = status {
@@ -505,7 +509,7 @@ pub fn run(
         }
 
         StageCommands::Clean(args) => {
-            crate::cli::staging::clean(conn, paths, config, args, json_output, dry_run)?;
+            crate::cli::staging::clean(conn, paths, config, args, globals)?;
         }
 
         StageCommands::Info { name, version } => {
@@ -1314,9 +1318,10 @@ mod tests {
                     jobs: None,
                     version: None,
                 },
-                false,
-                false,
-                true,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
             )
             .unwrap();
             let id: i64 = conn
@@ -1366,9 +1371,7 @@ mod tests {
                 jobs: None,
                 version: None,
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         assert!(
@@ -1388,9 +1391,7 @@ mod tests {
                 jobs: None,
                 version: None,
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -1422,9 +1423,7 @@ mod tests {
                     version,
                     jobs,
                 },
-                false,
-                false,
-                false,
+                Globals::default(),
             )
             .unwrap_err()
             .to_string()
@@ -1457,9 +1456,7 @@ mod tests {
                 jobs: None,
                 version: Some(99),
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         assert!(
@@ -1481,9 +1478,7 @@ mod tests {
                 jobs: None,
                 version: None,
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -1498,9 +1493,7 @@ mod tests {
                 jobs: None,
                 version: Some(1),
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -1558,9 +1551,7 @@ mod tests {
                 jobs: None,
                 version: None,
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         let stage_set_id: i64 = conn
@@ -1620,9 +1611,7 @@ mod tests {
                 jobs: None,
                 version: Some(1),
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err()
         .to_string()
@@ -1928,9 +1917,7 @@ mod tests {
                 jobs: None,
                 version: None,
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -1959,9 +1946,7 @@ mod tests {
                 jobs: None,
                 version: Some(1),
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -2009,9 +1994,7 @@ mod tests {
                 jobs: None,
                 version: None,
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -2050,9 +2033,7 @@ mod tests {
                 jobs: None,
                 version: Some(1),
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -2092,9 +2073,7 @@ mod tests {
                 jobs: None,
                 version: None,
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -2154,9 +2133,7 @@ mod tests {
                 jobs: None,
                 version: Some(1),
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -2184,9 +2161,7 @@ mod tests {
                 jobs: None,
                 version: None,
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -2216,9 +2191,7 @@ mod tests {
                 jobs: None,
                 version: Some(1),
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -2253,9 +2226,7 @@ mod tests {
                 jobs: None,
                 version: None,
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -2282,9 +2253,7 @@ mod tests {
                 name: "unit1".to_string(),
                 version: 1,
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         run(
@@ -2295,9 +2264,10 @@ mod tests {
                 name: "unit1".to_string(),
                 version: 1,
             },
-            true,
-            false,
-            false,
+            Globals {
+                json: true,
+                ..Globals::default()
+            },
         )
         .unwrap();
 
@@ -2317,9 +2287,7 @@ mod tests {
                 jobs: None,
                 version: Some(1),
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
 
@@ -2348,9 +2316,7 @@ mod tests {
                 name: "unit1".to_string(),
                 version: 1,
             },
-            false,
-            false,
-            false,
+            Globals::default(),
         )
         .unwrap();
         run(
@@ -2361,9 +2327,10 @@ mod tests {
                 name: "unit1".to_string(),
                 version: 1,
             },
-            true,
-            false,
-            false,
+            Globals {
+                json: true,
+                ..Globals::default()
+            },
         )
         .unwrap();
     }
@@ -2372,7 +2339,7 @@ mod tests {
     /// about through `cli::consent::confirm`, whose non-interactive refusal
     /// says "re-run with --yes to proceed". That is true only if the global
     /// `--yes` reaches `stage_create`, so this goes through `cli::stage::run`
-    /// — the dispatch `main` calls with `cli.yes` — not `stage_create`
+    /// — the dispatch `main` calls with the `Globals` it builds from `cli.yes` — not `stage_create`
     /// itself. With compression on, the question comes before the source is
     /// read, so the refused run leaves no stage set behind. (`cfg(test)`
     /// makes stdin a non-terminal, so the refusal never prompts.)
@@ -2388,7 +2355,7 @@ mod tests {
             version: None,
         };
 
-        let err = run(&conn, &paths, &config, &create, false, false, false)
+        let err = run(&conn, &paths, &config, &create, Globals::default())
             .expect_err("no terminal and no --yes: a stage that may not fit is refused");
         let msg = err.to_string();
         assert!(
@@ -2402,8 +2369,17 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 0, "refused before anything was staged");
 
-        run(&conn, &paths, &config, &create, false, false, true)
-            .expect("the global --yes must reach the staging-space question and answer it");
+        run(
+            &conn,
+            &paths,
+            &config,
+            &create,
+            Globals {
+                yes: true,
+                ..Globals::default()
+            },
+        )
+        .expect("the global --yes must reach the staging-space question and answer it");
         let status: String = conn
             .query_row(
                 "SELECT status FROM snapshots WHERE id = ?1",

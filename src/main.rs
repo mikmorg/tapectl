@@ -30,7 +30,7 @@ use std::ffi::OsString;
 
 use anyhow::{bail, Context};
 
-use cli::{Cli, Commands, ConfigCommands};
+use cli::{Cli, Commands, ConfigCommands, Globals};
 use config::{Config, TapectlPaths};
 
 fn main() {
@@ -326,11 +326,15 @@ fn run(
     let home = startup::resolve(cli.home.as_deref(), cli.config.as_deref())?;
     let paths = home.paths.clone();
 
+    // `--json`, `--dry-run` and `--yes` as one value, passed whole to every
+    // command that reads two or more of them (review finding A14).
+    let globals = cli.globals();
+
     // ADR-0012 item 227: `setup` makes the home itself, step by step, and
     // finishes one a run before it began, so it runs before the
     // initialization gate, as `init` does.
     if let Commands::Setup(ref args) = cli.command {
-        cli::setup::run(&home, args, cli.json, cli.dry_run, cli.yes)?;
+        cli::setup::run(&home, args, globals)?;
         return Ok(());
     }
 
@@ -348,8 +352,7 @@ fn run(
             no_escrow,
             escrow_public_key.as_deref(),
             operator_key.as_deref(),
-            cli.json,
-            cli.dry_run,
+            globals,
         );
     }
 
@@ -399,7 +402,7 @@ fn run(
         command: cli::DbCommands::Import { ref path },
     } = cli.command
     {
-        cli::db::import(&paths, path, cli.json, cli.yes, cli.dry_run)?;
+        cli::db::import(&paths, path, globals)?;
         return Ok(());
     }
 
@@ -496,7 +499,7 @@ fn run(
             | ConfigCommands::Remove { .. }),
     } = cli.command
     {
-        cli::config::run_edit(&paths, command, cli.json, cli.dry_run)?;
+        cli::config::run_edit(&paths, command, globals)?;
         return Ok(());
     }
 
@@ -582,7 +585,7 @@ fn run(
     // command holding the drive exits 75 having touched nothing at all; it
     // opens the catalog itself once it holds the lock.
     if let Commands::Drive { ref command } = cli.command {
-        let exit_code = cli::drive::run(&paths, &cfg, command, cli.json, cli.dry_run)?;
+        let exit_code = cli::drive::run(&paths, &cfg, command, globals)?;
         exit_if_nonzero(exit_code);
         return Ok(());
     }
@@ -611,16 +614,15 @@ fn run(
 
     match cli.command {
         Commands::Tenant { ref command } => {
-            cli::tenant::run(&conn, &paths, command, cli.json, cli.dry_run)?;
+            cli::tenant::run(&conn, &paths, command, globals)?;
         }
         Commands::Key { ref command } => {
-            cli::key::run(&conn, &paths, command, cli.json, cli.dry_run)?;
+            cli::key::run(&conn, &paths, command, globals)?;
         }
         Commands::Unit { ref command } => {
             // ADR-0012 item 220: `unit check-integrity` exits 1 on a damaged
             // or missing file; every other unit command returns 0.
-            let exit_code =
-                cli::unit::run(&conn, &paths, &cfg, command, cli.json, cli.dry_run, cli.yes)?;
+            let exit_code = cli::unit::run(&conn, &paths, &cfg, command, globals)?;
             exit_if_nonzero(exit_code);
         }
         Commands::Collection { ref command } => {
@@ -630,15 +632,14 @@ fn run(
             // Volume/Config::Check arms, the established mechanism for
             // "work completed, non-zero status" (never an `Err`, which
             // would abort before the healthy units ran).
-            let exit_code =
-                cli::collection::run(&conn, &paths, &cfg, command, cli.json, cli.dry_run, cli.yes)?;
+            let exit_code = cli::collection::run(&conn, &paths, &cfg, command, globals)?;
             exit_if_nonzero(exit_code);
         }
         Commands::Snapshot { ref command } => {
-            cli::snapshot::run(&conn, &paths, &cfg, command, cli.json, cli.dry_run, cli.yes)?;
+            cli::snapshot::run(&conn, &paths, &cfg, command, globals)?;
         }
         Commands::Stage { ref command } => {
-            cli::stage::run(&conn, &paths, &cfg, command, cli.json, cli.dry_run, cli.yes)?;
+            cli::stage::run(&conn, &paths, &cfg, command, globals)?;
         }
         Commands::Volume { ref command } => {
             // issue #45/H10: `volume::run` now returns a process exit code
@@ -646,31 +647,30 @@ fn run(
             // bad and quarantined, 3 = inconclusive); every other
             // subcommand returns EXIT_SUCCESS. Mirrors the Audit arm below.
             // A verify's ERRORS exit 3 too — see `cli::error_contract`.
-            let exit_code =
-                cli::volume::run(&conn, &paths, &cfg, command, cli.json, cli.yes, cli.dry_run)?;
+            let exit_code = cli::volume::run(&conn, &paths, &cfg, command, globals)?;
             exit_if_nonzero(exit_code);
         }
         Commands::Restore { ref command } => {
             // Item 347 R2: `restore raw-volume` exits 1 on a damaged tape
             // whose every named file dumped and checked; every other
             // restore returns 0.
-            let exit_code = cli::restore::run(&conn, &paths, &cfg, command, cli.json, cli.dry_run)?;
+            let exit_code = cli::restore::run(&conn, &paths, &cfg, command, globals)?;
             exit_if_nonzero(exit_code);
         }
         Commands::Catalog { ref command } => {
-            cli::catalog::run_with_paths(&conn, &paths, &cfg, command, cli.json, cli.dry_run)?;
+            cli::catalog::run_with_paths(&conn, &paths, &cfg, command, globals)?;
         }
         Commands::Location { ref command } => {
-            cli::location::run(&conn, command, cli.json, cli.dry_run)?;
+            cli::location::run(&conn, command, globals)?;
         }
         Commands::Drill { ref command } => {
-            cli::drill::run(&conn, command, cli.json, cli.dry_run)?;
+            cli::drill::run(&conn, command, globals)?;
         }
         Commands::Cartridge { ref command } => {
-            cli::cartridge::run(&conn, &cfg, command, cli.json, cli.yes, cli.dry_run)?;
+            cli::cartridge::run(&conn, &cfg, command, globals)?;
         }
         Commands::ArchiveSet { ref command } => {
-            cli::archive_set::run(&conn, &cfg, command, cli.json, cli.dry_run)?;
+            cli::archive_set::run(&conn, &cfg, command, globals)?;
         }
         Commands::Audit {
             action_plan,
@@ -704,24 +704,24 @@ fn run(
                 volume,
                 tag,
                 device.as_deref(),
-                prewrite_hash,
-                full_confirm,
-                cli.json,
-                cli.dry_run,
-                cli.yes,
+                cli::operations::QuickArchiveOptions {
+                    prewrite_hash,
+                    full_confirm,
+                },
+                globals,
             )?;
         }
         Commands::Db { ref command } => {
             // Body lives in `cli::db` (issue #112). The exit CODE comes back
             // here because acting on it — terminating the process — is the
             // binary's job, not the library's.
-            let exit_code = cli::db::run(&conn, &paths, command, cli.json, cli.yes, cli.dry_run)?;
+            let exit_code = cli::db::run(&conn, &paths, command, globals)?;
             exit_if_nonzero(exit_code);
         }
         Commands::Config { ref command } => {
             // `Check`, `Set`, `Add` and `Remove` are intercepted above, before
             // the strict `Config::load` (#173, #143); only `Show` and `Get` reach here.
-            let exit_code = cli::config::run(&conn, &paths, command, cli.json, cli.dry_run)?;
+            let exit_code = cli::config::run(&conn, &paths, command, globals)?;
             exit_if_nonzero(exit_code);
         }
         Commands::Init { .. }
@@ -744,9 +744,13 @@ fn cmd_init(
     no_escrow: bool,
     escrow_public_key_arg: Option<&str>,
     operator_key: Option<&std::path::Path>,
-    json_output: bool,
-    dry_run: bool,
+    globals: Globals,
 ) -> anyhow::Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     if paths.is_initialized() {
         bail!("tapectl is already initialized at {}", paths.home.display());
     }
