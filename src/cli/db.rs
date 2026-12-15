@@ -11,7 +11,7 @@
 
 use rusqlite::Connection;
 
-use crate::cli::DbCommands;
+use crate::cli::{DbCommands, Globals};
 use crate::config::TapectlPaths;
 use crate::error::Result;
 
@@ -49,8 +49,16 @@ pub fn run(
             // ADR-0012 item 210 (OQ20): PATH may be a directory, where the
             // backup gets a dated name, so every line names the file the
             // report says was written, never the argument.
-            let report =
-                crate::cli::operations::db_backup(paths, to, *include_keys, dry_run, json_output)?;
+            let report = crate::cli::operations::db_backup(
+                paths,
+                to,
+                *include_keys,
+                Globals {
+                    json: json_output,
+                    dry_run,
+                    yes,
+                },
+            )?;
             if let Some(report) = report {
                 // ADR-0012 item 250: one event per real backup, so `status`
                 // can tell a reporting tool the newest backup's age and check.
@@ -310,7 +318,15 @@ pub fn import(
     yes: bool,
     dry_run: bool,
 ) -> Result<()> {
-    crate::cli::operations::db_import(paths, import_path, yes, dry_run, json_output)
+    crate::cli::operations::db_import(
+        paths,
+        import_path,
+        Globals {
+            json: json_output,
+            dry_run,
+            yes,
+        },
+    )
 }
 
 /// Decide the process exit code for `db fsck` from its report (issue

@@ -2,6 +2,7 @@ use clap::Subcommand;
 use rusqlite::Connection;
 use serde::Serialize;
 
+use crate::cli::Globals;
 use crate::config::{Config, TapectlPaths};
 use crate::db::queries;
 use crate::error::{Result, TapectlError};
@@ -388,7 +389,16 @@ pub fn run(
         }
 
         UnitCommands::Export { unit, to } => {
-            crate::cli::operations::export_unit(conn, unit, to, json_output, dry_run)?;
+            crate::cli::operations::export_unit(
+                conn,
+                unit,
+                to,
+                Globals {
+                    json: json_output,
+                    dry_run,
+                    yes: assume_yes,
+                },
+            )?;
         }
 
         UnitCommands::Info { name, dirty } if *dirty => {

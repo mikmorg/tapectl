@@ -3,6 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use tabled::Tabled;
 
+use crate::cli::Globals;
 use crate::db::events;
 use crate::error::{Result, TapectlError};
 
@@ -918,9 +919,11 @@ pub fn run(
                 barcode,
                 reason.as_deref(),
                 *force,
-                yes,
-                dry_run,
-                json_output,
+                Globals {
+                    json: json_output,
+                    dry_run,
+                    yes,
+                },
             )?;
         }
         CartridgeCommands::Erase {
@@ -946,9 +949,11 @@ pub fn run(
                 conn,
                 barcode,
                 *force,
-                yes,
-                dry_run,
-                json_output,
+                Globals {
+                    json: json_output,
+                    dry_run,
+                    yes,
+                },
             )?;
         }
         CartridgeCommands::Edit {
@@ -1154,7 +1159,15 @@ pub fn run(
             // ADR-0012 item 208: a barcode or the chip serial.
             let barcode = named(conn, barcode)?;
             let barcode = barcode.as_str();
-            crate::cli::operations::cartridge_unretire(conn, barcode, dry_run, json_output)?;
+            crate::cli::operations::cartridge_unretire(
+                conn,
+                barcode,
+                Globals {
+                    json: json_output,
+                    dry_run,
+                    yes,
+                },
+            )?;
         }
         CartridgeCommands::Journal {
             barcode,

@@ -27635,8 +27635,16 @@ mod tests {
                     );
 
                     // The retire it names, run in that state, does not refuse.
-                    crate::cli::operations::volume_retire(&conn, &config, "L", true, false, false)
-                        .expect("`volume retire L` as printed");
+                    crate::cli::operations::volume_retire(
+                        &conn,
+                        &config,
+                        "L",
+                        crate::cli::Globals {
+                            yes: true,
+                            ..crate::cli::Globals::default()
+                        },
+                    )
+                    .expect("`volume retire L` as printed");
                     let status: String = conn
                         .query_row(
                             "SELECT status FROM volumes WHERE id = ?1",
@@ -30658,13 +30666,19 @@ mod tests {
             &conn,
             &Config::default(),
             "L6-SEALED",
-            true,
-            false,
-            false,
+            crate::cli::Globals {
+                yes: true,
+                ..crate::cli::Globals::default()
+            },
         )
         .expect("the first step as printed");
-        crate::cli::operations::cartridge_mark_erased(&conn, "L6-CART", false, false, false, false)
-            .expect("the second step as printed, unattended and without a flag");
+        crate::cli::operations::cartridge_mark_erased(
+            &conn,
+            "L6-CART",
+            false,
+            crate::cli::Globals::default(),
+        )
+        .expect("the second step as printed, unattended and without a flag");
         let status: String = conn
             .query_row(
                 "SELECT status FROM volumes WHERE id = ?1",

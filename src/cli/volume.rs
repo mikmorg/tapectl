@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use tabled::Tabled;
 
-use crate::cli::{read_device, write_device};
+use crate::cli::{read_device, write_device, Globals};
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
 use crate::staging::post_seal::{self, AfterSeal, MoveAfterWrite, StagingKeep, StagingRelease};
@@ -3148,11 +3148,28 @@ pub fn run(
         }
 
         VolumeCommands::Retire { label } => {
-            crate::cli::operations::volume_retire(conn, config, label, yes, dry_run, json_output)?;
+            crate::cli::operations::volume_retire(
+                conn,
+                config,
+                label,
+                Globals {
+                    json: json_output,
+                    dry_run,
+                    yes,
+                },
+            )?;
         }
 
         VolumeCommands::Unretire { label } => {
-            crate::cli::operations::volume_unretire(conn, label, dry_run, json_output)?;
+            crate::cli::operations::volume_unretire(
+                conn,
+                label,
+                Globals {
+                    json: json_output,
+                    dry_run,
+                    yes,
+                },
+            )?;
         }
 
         VolumeCommands::ReadSlices {
@@ -3813,8 +3830,11 @@ pub fn run(
                 capacity.as_deref(),
                 device.as_deref(),
                 notes.as_deref(),
-                json_output,
-                dry_run,
+                Globals {
+                    json: json_output,
+                    dry_run,
+                    yes,
+                },
             )?;
         }
 

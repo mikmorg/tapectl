@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use rusqlite::Connection;
+use tapectl::cli::Globals;
 use tempfile::TempDir;
 
 /// Set up a temp directory with initialized tapectl database.
@@ -249,12 +250,22 @@ fn test_snapshot_lifecycle() {
     assert_eq!(home.snapshot_status(1), "current", "volume write");
 
     // The unit's only current version: not without --force (nor --yes).
-    let refused =
-        snapshot_mark_reclaimable(conn, &home.config, "photos", 1, false, true, false).unwrap_err();
+    let refused = snapshot_mark_reclaimable(
+        conn,
+        &home.config,
+        "photos",
+        1,
+        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
+    )
+    .unwrap_err();
     assert!(refused.to_string().contains("--force"), "{refused}");
     assert_eq!(home.snapshot_status(1), "current");
 
-    snapshot_mark_reclaimable(conn, &home.config, "photos", 1, true, false, false).unwrap();
+    snapshot_mark_reclaimable(conn, &home.config, "photos", 1, true, Globals::default()).unwrap();
     assert_eq!(home.snapshot_status(1), "reclaimable", "mark-reclaimable");
 
     let files = || -> i64 {
@@ -1047,8 +1058,10 @@ fn test_import_volume() {
             None,
             None,
             Some("Pre-existing tape"),
-            false,
-            dry_run,
+            Globals {
+                dry_run,
+                ..Globals::default()
+            },
         )
     };
     let row = || {
@@ -1618,8 +1631,13 @@ fn test_export_selects_single_stage_set() {
     let ss2 = mk_stage_set(2, "new");
 
     let dest = tmp.path().join("export-out");
-    tapectl::cli::operations::export_unit(&conn, "unit1", dest.to_str().unwrap(), false, false)
-        .unwrap();
+    tapectl::cli::operations::export_unit(
+        &conn,
+        "unit1",
+        dest.to_str().unwrap(),
+        Globals::default(),
+    )
+    .unwrap();
 
     let manifest = std::fs::read_to_string(dest.join("MANIFEST.toml")).unwrap();
     let parsed: toml::Value = manifest.parse().expect("MANIFEST.toml must be valid TOML");

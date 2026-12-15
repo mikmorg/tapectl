@@ -326,6 +326,10 @@ fn run(
     let home = startup::resolve(cli.home.as_deref(), cli.config.as_deref())?;
     let paths = home.paths.clone();
 
+    // `--json`, `--dry-run` and `--yes` as one value, passed whole to every
+    // command that reads two or more of them (review finding A14).
+    let globals = cli.globals();
+
     // ADR-0012 item 227: `setup` makes the home itself, step by step, and
     // finishes one a run before it began, so it runs before the
     // initialization gate, as `init` does.
@@ -704,11 +708,11 @@ fn run(
                 volume,
                 tag,
                 device.as_deref(),
-                prewrite_hash,
-                full_confirm,
-                cli.json,
-                cli.dry_run,
-                cli.yes,
+                cli::operations::QuickArchiveOptions {
+                    prewrite_hash,
+                    full_confirm,
+                },
+                globals,
             )?;
         }
         Commands::Db { ref command } => {

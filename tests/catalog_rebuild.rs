@@ -18,6 +18,7 @@ use std::path::Path;
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 
+use tapectl::cli::Globals;
 use tapectl::crypto::keys::{generate_keypair, GeneratedKeypair};
 use tapectl::db;
 use tapectl::staging;
@@ -2654,7 +2655,10 @@ fn the_already_sealed_recipe_reaches_a_rebuilt_tape_and_completes_once_coverage_
     // Half 1: the rebuilt row IS reachable, and the Tier-3 floor is what
     // stops the erase -- with `force = true`, which reaches nothing here.
     let err = tapectl::cli::operations::cartridge_mark_erased(
-        &conn, LABEL, true, false, false, false,
+        &conn,
+        LABEL,
+        true,
+        Globals::default(),
     )
     .expect_err(
         "erasing a rebuilt tape that is a unit's last eligible copy must be refused (issue #289)",
@@ -2684,7 +2688,7 @@ fn the_already_sealed_recipe_reaches_a_rebuilt_tape_and_completes_once_coverage_
         .unwrap();
 
     // Half 2: with nothing live at stake, the recipe completes.
-    tapectl::cli::operations::cartridge_mark_erased(&conn, LABEL, true, false, false, false)
+    tapectl::cli::operations::cartridge_mark_erased(&conn, LABEL, true, Globals::default())
         .expect("once no live version is at stake the rebuilt cartridge must be erasable");
     let status: String = conn
         .query_row(
@@ -7324,9 +7328,10 @@ fn an_unreadable_seal_row_changed_since_is_not_promoted() {
         &conn,
         &tapectl::config::Config::default(),
         LABEL,
-        true,
-        false,
-        false,
+        Globals {
+            yes: true,
+            ..Globals::default()
+        },
     )
     .unwrap();
     let before = volume_state(&conn, LABEL);

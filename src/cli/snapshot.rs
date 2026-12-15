@@ -2,6 +2,7 @@ use clap::Subcommand;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
+use crate::cli::Globals;
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
 use crate::staging;
@@ -694,8 +695,11 @@ pub fn run(
                 name,
                 *version,
                 *force,
-                assume_yes,
-                json_output,
+                Globals {
+                    json: json_output,
+                    dry_run,
+                    yes: assume_yes,
+                },
             )?;
         }
 

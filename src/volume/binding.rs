@@ -3376,13 +3376,21 @@ mod tests {
         );
         assert!(
             crate::cli::operations::cartridge_mark_erased(
-                &conn, "BC002", false, false, false, false
+                &conn,
+                "BC002",
+                false,
+                crate::cli::Globals::default()
             )
             .is_err(),
             "unattended, the bare spelling is refused"
         );
-        crate::cli::operations::cartridge_mark_erased(&conn, "BC002", true, false, false, false)
-            .expect("the remedy as printed");
+        crate::cli::operations::cartridge_mark_erased(
+            &conn,
+            "BC002",
+            true,
+            crate::cli::Globals::default(),
+        )
+        .expect("the remedy as printed");
         let volume: String = conn
             .query_row(
                 "SELECT status FROM volumes WHERE label = 'L6-SEALED'",
