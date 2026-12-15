@@ -2296,19 +2296,7 @@ pub fn db_backup(
 ///    `-wal`/`-shm` are removed: a stale `-wal` beside the new file would
 ///    be replayed into it.
 pub fn db_import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Result<()> {
-    let Globals {
-        json: json_output,
-        dry_run,
-        yes: assume_yes,
-    } = globals;
-    db_import_stepping(
-        paths,
-        import_path,
-        assume_yes,
-        dry_run,
-        json_output,
-        &mut || Ok(()),
-    )
+    db_import_stepping(paths, import_path, globals, &mut || Ok(()))
 }
 
 /// The file `db import` keeps the catalog it replaces in: beside it, named
@@ -2367,11 +2355,14 @@ fn copy_file_synced(from: &Path, to: &Path) -> Result<()> {
 fn db_import_stepping(
     paths: &TapectlPaths,
     import_path: &str,
-    assume_yes: bool,
-    dry_run: bool,
-    json_output: bool,
+    globals: Globals,
     after_keep: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
     let source = Path::new(import_path);
     if !source.exists() {
         return Err(TapectlError::Other(format!(
@@ -10878,9 +10869,10 @@ mod tests {
             let err = db_import_stepping(
                 &dest_paths,
                 src_paths.db_file.to_str().unwrap(),
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
                 &mut || Err(TapectlError::Other("killed here".to_string())),
             )
             .expect_err("the import was stopped");
@@ -11622,9 +11614,10 @@ mod tests {
             db_import_stepping(
                 &dest,
                 src.db_file.to_str().unwrap(),
-                true,
-                false,
-                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
                 &mut || {
                     seen = paths.iter().map(|p| free(p)).collect();
                     Ok(())

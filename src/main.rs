@@ -403,7 +403,7 @@ fn run(
         command: cli::DbCommands::Import { ref path },
     } = cli.command
     {
-        cli::db::import(&paths, path, cli.json, cli.yes, cli.dry_run)?;
+        cli::db::import(&paths, path, globals)?;
         return Ok(());
     }
 
@@ -719,7 +719,7 @@ fn run(
             // Body lives in `cli::db` (issue #112). The exit CODE comes back
             // here because acting on it — terminating the process — is the
             // binary's job, not the library's.
-            let exit_code = cli::db::run(&conn, &paths, command, cli.json, cli.yes, cli.dry_run)?;
+            let exit_code = cli::db::run(&conn, &paths, command, globals)?;
             exit_if_nonzero(exit_code);
         }
         Commands::Config { ref command } => {
