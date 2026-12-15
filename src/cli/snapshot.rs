@@ -546,10 +546,13 @@ pub fn run(
     _paths: &TapectlPaths,
     config: &Config,
     command: &SnapshotCommands,
-    json_output: bool,
-    dry_run: bool,
-    assume_yes: bool,
+    globals: Globals,
 ) -> Result<()> {
+    let Globals {
+        json: json_output,
+        dry_run,
+        ..
+    } = globals;
     match command {
         SnapshotCommands::Create {
             name: names,
@@ -690,16 +693,7 @@ pub fn run(
             // non-interactive refusal tells the operator to re-run with
             // `--yes`, which is only true if it arrives.
             crate::cli::operations::snapshot_mark_reclaimable(
-                conn,
-                config,
-                name,
-                *version,
-                *force,
-                Globals {
-                    json: json_output,
-                    dry_run,
-                    yes: assume_yes,
-                },
+                conn, config, name, *version, *force, globals,
             )?;
         }
 
@@ -901,9 +895,10 @@ mod tests {
             &paths,
             &Config::default(),
             &create,
-            true,
-            false,
-            false,
+            Globals {
+                json: true,
+                ..Globals::default()
+            },
         );
         crate::signal::interrupt_this_thread(false);
         let err = err.unwrap_err();
@@ -921,9 +916,10 @@ mod tests {
             &paths,
             &Config::default(),
             &create,
-            true,
-            false,
-            false,
+            Globals {
+                json: true,
+                ..Globals::default()
+            },
         )
         .unwrap();
         assert_eq!(versions(&conn, "unit2"), 1);

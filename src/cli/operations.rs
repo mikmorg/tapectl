@@ -7442,9 +7442,7 @@ mod tests {
                 &paths,
                 &config,
                 &mark("rec-no-yes"),
-                false,
-                false,
-                false,
+                Globals::default(),
             )
             .expect_err("neither --force nor --yes: a non-interactive run refuses");
             let msg = err.to_string();
@@ -7457,8 +7455,17 @@ mod tests {
             );
 
             let (conn, unit_id) = setup_reclaimable_fixture("rec-yes", "retired");
-            run(&conn, &paths, &config, &mark("rec-yes"), false, false, true)
-                .expect("the global --yes confirms the shortfall in advance");
+            run(
+                &conn,
+                &paths,
+                &config,
+                &mark("rec-yes"),
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("the global --yes confirms the shortfall in advance");
             let status: String = conn
                 .query_row(
                     "SELECT status FROM snapshots WHERE unit_id = ?1 AND version = 1",
@@ -12249,9 +12256,10 @@ mod tests {
                 version: 1,
                 force: true,
             },
-            false,
-            true,
-            false,
+            Globals {
+                dry_run: true,
+                ..Globals::default()
+            },
         )
         .unwrap_err();
         assert_eq!(
@@ -12562,9 +12570,10 @@ mod tests {
                 version: 1,
                 force: true,
             },
-            false,
-            true,
-            false,
+            Globals {
+                dry_run: true,
+                ..Globals::default()
+            },
         )
     }
 
