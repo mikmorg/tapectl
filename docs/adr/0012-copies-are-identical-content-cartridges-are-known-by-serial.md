@@ -5328,3 +5328,51 @@ recommended (Q49, Q50).
        pins it. Rewording it now would change the bytes written to tape, which under item 201
        makes the release 2.5.0, and would need a CTO-ruled re-pin. So 2.4.1 leaves it as it is.
        The next on-tape format change rewords it, in that change's own pin commit.
+
+## Amendment, 2026-12-15 (night): what review round 2 found
+
+Review round 2 (master d464c6df) confirmed 32 findings. It was not clean, so the loop goes on
+(item 346). The coordinator builds the findings that are Q14's (code that disagrees with a ruling,
+its own docs or help, or its obvious intent) and the pure refactors. It put the ten below to the
+CTO because each changes behaviour. The CTO answered all ten as recommended (Q51 to Q60).
+
+352. **Review round 2's behaviour changes.** (2026-12-15.)
+     - **Rot found mid-write pauses the session when a sealed copy exists (Q51; extends item 350
+       Q44).** A staged slice whose L2 hash does not match on its first send ends the session
+       *interrupted*, not *aborted*, when a sealed copy holds that slice. Its position stays
+       pending, the slice stays marked, and the remedy is `read-slices --from <sealed copy>`
+       then `volume resume`. Where no sealed copy holds it, the abort stands, as §2.4 has it.
+       The time at which rot is found no longer decides whether the tape's progress is lost.
+     - **Resume judges only the slices it still sends (Q52; narrows item 349 Q38's check).** A
+       marked slice the session already wrote is not a reason to refuse `volume resume`, because
+       its L2 hash was checked when it was written. The refusal is for marked slices from the
+       resume point on, and its text no longer says the resume would send a written slice again.
+     - **A half-finished rewrite exits 4 (Q53).** Once `volume rewrite` has retired its source,
+       every refusal before the erase on `--resume`, including the wrong cartridge and a declined
+       quiet-host question, exits 4 (interrupted: `--resume` finishes it), as the rehearsal's
+       refusal already does.
+     - **`restore raw-volume` finds the seal through File 3, and names an early end (Q54).** When
+       File 0 gives no usable pointer to the seal marker and File 3 parses but is inconsistent,
+       raw-volume plans the seal from File 3's `seal_marker` entry, as erase does (item 349 Q33),
+       holds it to rule 6 and the label as now, and says so in a damage line. A dump by the seal's
+       own copy of a short seal says the tape ended early (`ended_after`, the ending lines).
+     - **A tar run tapectl cut does not fail a `--no-file-check` restore (Q55; read with item
+       301).** Under `--no-file-check`, a run tapectl closed itself at a damaged slice does not
+       count as tar failing: its lost member is in the restore's lost list, which the repair fills
+       and checks. Any other non-zero tar exit still ends the restore INCOMPLETE, as item 301 and
+       item 347 Q16 rule.
+     - **`drive poll` says "empty drive" only when the drive says so (Q56; read with item 349
+       Q37).** The empty-drive wording needs the drive's no-medium answer. A loaded cartridge whose
+       chip did not read, or read with no serial, is named as a cartridge that could not be
+       identified, whose counts may be its own.
+     - **The no-matching-key refusal names the key files it could not read (Q57).**
+     - **`unit export` names slices by number and refuses a gap (Q58).** Each exported slice file
+       takes its slice number in the stage set's base name, whatever the staging file is called
+       (a `read-slices` restore names it by id). An export refuses, in text and `--json`, when any
+       slice of the chosen set is not in staging, and names the missing numbers.
+     - **`quick-archive` follows its seal as the write family does (Q59; extends item 343's
+       post-seal caller list).** It goes through `post_seal`: the staging release and the
+       next-copy line, in text and in its `--json` document.
+     - **A dotfile whose replace succeeded is saved (Q60).** When a unit's dotfile has been
+       renamed into place and only the directory's fsync fails, tapectl warns that the change may
+       not survive a crash, and the save, registration or rename stands.
