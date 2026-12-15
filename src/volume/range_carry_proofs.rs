@@ -1088,7 +1088,9 @@ fn two_sources_whose_runs_do_not_join_are_refused_naming_the_staging() {
         .expect_err("1-2 and 4-5 do not join")
         .to_string();
     assert!(
-        err.contains(unit) && err.contains("1, 2, 4, 5") && err.contains("unbroken"),
+        err.contains(unit)
+            && err.contains("1, 2, 4, 5")
+            && err.contains("do not join into one unbroken stretch"),
         "{err}"
     );
     assert!(err.contains("Nothing was read or staged"), "{err}");

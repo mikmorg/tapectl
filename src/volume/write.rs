@@ -8651,7 +8651,7 @@ fn refuse_runs_that_do_not_join(
         return Err(TapectlError::Other(format!(
             "volume compact-read refused: with the slices of \"{label}\", the staging of \
              \"{unit}\" v{version} would hold slices {} that do not join into one unbroken \
-             run, and a volume holds at most one unbroken range of a stage set (ADR-0012 item \
+             stretch, and a volume holds at most one unbroken range of a stage set (ADR-0012 item \
              122). Compact the volume that holds the slices between them in the same \
              destination, or write what is staged first. Nothing was read or staged.",
             numbers
