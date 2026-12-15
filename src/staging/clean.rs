@@ -1221,7 +1221,9 @@ fn remedy_in_open_sessions(
 /// order their rows were planned, with whether `volume resume` can continue
 /// it: `interrupted` rows only. A volume with a `planned` row is not
 /// resumable (`volume abort` clears it). A live write (`in_progress`) is
-/// not open in this sense, nor is a finished one. [`release_blocker`]
+/// not open in this sense, nor is a finished one, nor one whose volume's
+/// seal is recorded: its resume only confirms and sends nothing (the
+/// session's `confirm_only`). [`release_blocker`]
 /// answers one volume per set for `stage clean`; this answers every one, per
 /// slice (ADR-0012 item 350 Q44).
 fn open_sessions_carrying(
@@ -1240,6 +1242,7 @@ fn open_sessions_carrying(
              JOIN volumes v ON v.id = w.volume_id
              WHERE wp.stage_slice_id IN ({marks})
                AND w.status IN ('planned', 'interrupted')
+               AND v.sealed_at IS NULL
              GROUP BY v.id
              ORDER BY MIN(w.id)"
         ))?
@@ -3405,6 +3408,28 @@ mod tests {
             }
             remedy
         };
+        assert_eq!(
+            remedy(&conn),
+            "tapectl volume abort V-A && tapectl volume abort V-B && \
+             tapectl stage clean --unit u --version 1 --force && \
+             tapectl stage create u --version 1 && \
+             tapectl volume write V-A && tapectl volume write V-B"
+        );
+
+        // An interrupted session whose seal is recorded only confirms on
+        // resume and sends nothing, so it is not named (as `volume resume`
+        // never asks it the marked-slice question). Control first: before
+        // its seal is recorded it is named.
+        seed_carrying(&conn, stage_set_id, "V-S", "interrupted", &[one], "pending");
+        assert!(
+            remedy(&conn).contains("tapectl volume abort V-S"),
+            "control"
+        );
+        conn.execute(
+            "UPDATE volumes SET sealed_at = '2026-12-15T00:00:00Z' WHERE label = 'V-S'",
+            [],
+        )
+        .unwrap();
         assert_eq!(
             remedy(&conn),
             "tapectl volume abort V-A && tapectl volume abort V-B && \
