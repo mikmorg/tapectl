@@ -5314,11 +5314,14 @@ recommended (Q49, Q50).
      - **Every read path times its drive open (Q49).** Before this item, three of the ten read
        paths recorded opening the drive as a `drive-open` phase: verify, verify-loaded and
        restore's `DeviceBay::load`. Seven did not: identify, read-slices, compact-read, compact,
-       raw-volume, rewrite's read and catalog rebuild. Now all ten record it. `ReadCheck::open`
+       raw-volume, rewrite's read and catalog rebuild. Now all ten time it. `ReadCheck::open`
        always times the open, and `DriveOpen::{Timed, Untimed}` is deleted. The change is
        built after A5 (item 347): A5 moved verify, and verify is one of the paths this changes.
-       The phase is recorded in `phase_timings` and the session log, as the other phases are.
-       No tape motion, budget pin or command spelling changes.
+       The phase lands where the command's other phases do: in the session log of a command
+       that keeps one, and in `phase_timings` where its contact records phases. `volume
+       identify` and `catalog rebuild` run alone keep no session, so there the phase is not
+       recorded (`cli::progress_session_name`). No tape motion, budget pin or command
+       spelling changes.
      - **RECOVERY.md keeps "one unbroken run of its slices" for now (Q50).** The operator texts
        call a Range "an unbroken stretch" since item 350, so that it is not confused with a
        Run (CONTEXT.md). RECOVERY.md is generated on-tape text, and `tests/on_tape_golden.rs`

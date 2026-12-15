@@ -19164,7 +19164,7 @@ mod tests {
             assert!(
                 verify.contains("ReadCheck::check(conn, config, Operation::VolumeVerify, device)?")
             );
-            assert!(verify.contains("check.open(block_size, DriveOpen::Timed)?"));
+            assert!(verify.contains("check.open(block_size)?"));
             assert!(
                 !verify.contains("TapeStore::open("),
                 "volume verify opens the drive read-write again (issue #407)"

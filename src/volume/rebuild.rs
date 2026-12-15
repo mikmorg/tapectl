@@ -756,7 +756,7 @@ pub fn rebuild_from_volume(
     // LENIENT (ADR-0010): rebuild is THE disaster-recovery read path, so a
     // machine with keys and no `drive add` yields `None` — an absence,
     // which corroborates against nothing and proceeds.
-    let mut drive = check.open(block_size, crate::tape::contact_runner::DriveOpen::Untimed)?;
+    let mut drive = check.open(block_size)?;
     let (store, site) = drive.parts();
     rebuild_from_store(
         conn,

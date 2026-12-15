@@ -9,7 +9,7 @@ use crate::error::{Result, TapectlError};
 use crate::staging::post_seal::{self, AfterSeal, MoveAfterWrite, StagingKeep, StagingRelease};
 use crate::store::Tier;
 use crate::tape::contact::Operation;
-use crate::tape::contact_runner::{DriveOpen, ReadCheck};
+use crate::tape::contact_runner::ReadCheck;
 use crate::volume::write::{self, Initialized};
 
 pub(crate) mod import;
@@ -1458,7 +1458,7 @@ fn identify_loaded_tape_read(
     // read the loaded medium. Proceeds silently with no configured backend
     // (ADR-0010's DR-path leniency).
     let check = ReadCheck::check(conn, config, Operation::VolumeIdentify, device)?;
-    let mut drive = check.open(DEFAULT_BLOCK_SIZE, DriveOpen::Untimed)?;
+    let mut drive = check.open(DEFAULT_BLOCK_SIZE)?;
     let chip_serial = drive
         .observed()
         .and_then(|(_, mam)| mam.serial.clone())
@@ -3151,7 +3151,7 @@ pub fn run(
             // Issue #166: same fact check as `Identify`, before the store
             // is opened.
             let check = ReadCheck::check(conn, config, Operation::VolumeReadSlices, &device)?;
-            let mut drive = check.open(DEFAULT_BLOCK_SIZE, DriveOpen::Untimed)?;
+            let mut drive = check.open(DEFAULT_BLOCK_SIZE)?;
             let (store, site) = drive.parts();
             let report = write::read_slices(conn, config, from, unit, *version, store, site)?;
             if json_output {
@@ -3354,7 +3354,7 @@ pub fn run(
             // Issue #166: same fact check as `Identify`, before the store
             // is opened.
             let check = ReadCheck::check(conn, config, Operation::VolumeCompactRead, &device)?;
-            let mut drive = check.open(DEFAULT_BLOCK_SIZE, DriveOpen::Untimed)?;
+            let mut drive = check.open(DEFAULT_BLOCK_SIZE)?;
             let (store, site) = drive.parts();
             let report = write::compact_read(conn, config, label, store, site)?;
             if json_output {
@@ -3492,7 +3492,7 @@ pub fn run(
             // before step 2 opens the same device for writing — the st
             // driver refuses a second concurrent open (EBUSY).
             let report = {
-                let mut drive = check.open(DEFAULT_BLOCK_SIZE, DriveOpen::Untimed)?;
+                let mut drive = check.open(DEFAULT_BLOCK_SIZE)?;
                 let (store, site) = drive.parts();
                 write::compact_read(conn, config, label, store, site)?
             };

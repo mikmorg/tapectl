@@ -10,7 +10,7 @@ use crate::db::queries;
 use crate::error::{Result, TapectlError};
 use crate::progress;
 use crate::tape::contact::{self, ContactSite, Operation};
-use crate::tape::contact_runner::{DriveOpen, Ending, OpenContact, ReadCheck, Swept, Timings};
+use crate::tape::contact_runner::{Ending, OpenContact, ReadCheck, Swept, Timings};
 
 use crate::store::{ConfirmPlan, Store, Tier};
 
@@ -360,7 +360,7 @@ pub fn volume_verify(
     // reads, and a sealed tape is rightly shelved with its write-protect tab
     // set: the read-write open this used (plus a compression MODE SELECT)
     // was refused by st with EROFS on exactly such a tape.
-    let mut drive = check.open(block_size, DriveOpen::Timed)?;
+    let mut drive = check.open(block_size)?;
     let (store, site) = drive.parts();
 
     // The post-command sweep is INSIDE the seam since issue #342 — see
@@ -395,7 +395,7 @@ pub(crate) fn volume_verify_loaded(
     // in its order: the no-medium check first, so an empty drive is refused
     // before the first touch of it.
     let check = ReadCheck::check(conn, config, Operation::VolumeVerify, device)?;
-    let mut drive = check.open(block_size, DriveOpen::Timed)?;
+    let mut drive = check.open(block_size)?;
     let (store, site) = drive.parts();
     verify_loaded_with_store(conn, store, block_size, tier, site)
 }

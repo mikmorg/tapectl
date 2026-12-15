@@ -400,19 +400,6 @@ impl<'c> OpenContact<'c> {
 
 // ── A read path's drive: the check, the MAM read, the store, the site ─────
 
-/// Whether a read path's store open is its own "drive-open" phase (issue
-/// #386). `volume verify`, its loaded-tape form and the restore supply's
-/// drive take it; the other read paths never have. Each caller names what
-/// it had, so moving the opening here changed no session log and no
-/// `phase_timings` row (ADR-0012 item 347, A1).
-#[derive(Clone, Copy)]
-pub(crate) enum DriveOpen {
-    /// The open is timed as the "drive-open" phase.
-    Timed,
-    /// The open takes no phase of its own.
-    Untimed,
-}
-
 /// A read path's drive, checked: the no-medium check (issue #166, and its
 /// probe first, issue #355) taken and its MAM capture held for the contact
 /// (issue #297). The ONE way a read path reaches the drive: a store comes
@@ -464,18 +451,16 @@ impl<'c, 'a> ReadCheck<'c, 'a> {
     /// first because it opens the device read-only and drops the fd, and the
     /// st driver refuses a second concurrent open. LENIENT: no configured
     /// backend yields no reading, recorded as none (`Medium::NoBackend`).
-    pub(crate) fn open(&self, block_size: usize, timing: DriveOpen) -> Result<ReadDrive<'_, 'a>> {
+    ///
+    /// The store's open is the "drive-open" phase (issue #386) on every read
+    /// path (ADR-0012 item 351, Q49): it waits on the drive's load and
+    /// rewind, which is where a slow read path spends its first minute.
+    pub(crate) fn open(&self, block_size: usize) -> Result<ReadDrive<'_, 'a>> {
         let observed =
             crate::volume::binding::loaded_medium(self.config, &self.device, &self.reads);
-        let store = match timing {
-            DriveOpen::Timed => {
-                let phase = progress::phase("drive-open", None);
-                let store = TapeStore::open_read(&self.device, block_size)?;
-                phase.done();
-                store
-            }
-            DriveOpen::Untimed => TapeStore::open_read(&self.device, block_size)?,
-        };
+        let phase = progress::phase("drive-open", None);
+        let store = TapeStore::open_read(&self.device, block_size)?;
+        phase.done();
         Ok(ReadDrive {
             store,
             observed,
@@ -2549,7 +2534,7 @@ mod tests {
         );
     }
 
-    use super::{DriveOpen, ReadCheck};
+    use super::ReadCheck;
 
     /// The steps of a read path's drive opening, which only [`ReadCheck`]
     /// takes (ADR-0012 item 347, A1), and the one file each other spelling
@@ -2669,7 +2654,7 @@ mod tests {
             ),
             (
                 "cli/restore.rs".to_string(),
-                "let (s, o) = check.open(b, DriveOpen::Untimed)?.into_store();\n\
+                "let (s, o) = check.open(b)?.into_store();\n\
                  let site = read_site(config, op, &device, o.as_ref(), None);"
                     .to_string(),
             ),
@@ -2738,6 +2723,50 @@ mod tests {
         );
     }
 
+    /// ADR-0012 item 351 (Q49): every read path's drive open is its
+    /// "drive-open" phase, so a slow load or rewind shows in the session log
+    /// and `phase_timings` whichever read command met it. The opener takes no
+    /// choice any more; an open that fails still ends its phase, not ok.
+    #[test]
+    fn every_read_check_open_is_the_drive_open_phase() {
+        let logs = tempfile::tempdir().unwrap();
+        let config = runner_config();
+        let conn = crate::db::open_memory().unwrap();
+        let fake = crate::tape::fake::FakeTape::with_files(vec![vec![0u8; 4096]], 4096);
+        let session = crate::progress::start_session(
+            Some(logs.path()),
+            "volume identify",
+            crate::progress::Display::Off,
+            false,
+        );
+        let mark = crate::progress::finished_mark();
+        {
+            let _drive = crate::store::injected::InjectedDrive::install(&fake);
+            let check =
+                ReadCheck::check(&conn, &config, Operation::VolumeIdentify, RUN_DEVICE).unwrap();
+            let _drive = check.open(4096).unwrap();
+        }
+        let opened: Vec<(String, bool)> = crate::progress::drain_from(mark)
+            .into_iter()
+            .map(|p| (p.phase, p.ok))
+            .collect();
+        assert_eq!(opened, vec![("drive-open".to_string(), true)]);
+
+        // The store open refused (no such device): the phase still ends.
+        let mark = crate::progress::finished_mark();
+        {
+            let check =
+                ReadCheck::check(&conn, &config, Operation::CatalogRebuild, RUN_DEVICE).unwrap();
+            assert!(check.open(4096).is_err());
+        }
+        let refused: Vec<(String, bool)> = crate::progress::drain_from(mark)
+            .into_iter()
+            .map(|p| (p.phase, p.ok))
+            .collect();
+        assert_eq!(refused, vec![("drive-open".to_string(), false)]);
+        drop(session);
+    }
+
     /// The opener journals both its MAM reads, check first, against the one
     /// contact its site opens — or, with no contact, when the check drops.
     #[test]
@@ -2762,7 +2791,7 @@ mod tests {
             let _drive = crate::store::injected::InjectedDrive::install(&fake);
             let check = ReadCheck::check(&conn, &config, Operation::VolumeVerify, RUN_DEVICE)
                 .expect("no drive answers the probe: proceeds");
-            let mut drive = check.open(4096, DriveOpen::Untimed).unwrap();
+            let mut drive = check.open(4096).unwrap();
             assert!(drive.observed().is_some(), "the backend resolved");
             let (_store, site) = drive.parts();
             assert_eq!(site.operation(), Operation::VolumeVerify);
@@ -2791,7 +2820,7 @@ mod tests {
         {
             let check =
                 ReadCheck::check(&conn, &config, Operation::CatalogRebuild, RUN_DEVICE).unwrap();
-            assert!(check.open(4096, DriveOpen::Untimed).is_err());
+            assert!(check.open(4096).is_err());
         }
         assert_eq!(
             journal(&conn),

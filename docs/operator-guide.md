@@ -781,7 +781,11 @@ read back, a minute or two; under `--full-confirm` the readback of the whole
 tape: one rewind, then every file in a single forward pass ending on the seal
 marker) and `health-sweep`; a resume has `drive-open`, `revalidate`, `identify` (the File 0
 and seal checks) and `positioning` in place of the build and pre-write steps,
-and the log names each file as it is written. `stage create` has `check` (the source against
+and the log names each file as it is written. Every read of a tape in a command named
+above (`volume verify`, `volume read-slices`, `volume compact-read` and `volume compact`'s
+read, `restore`, `volume rewrite`'s read) has a `drive-open` phase, the drive's load and
+rewind; so does `volume identify`'s read inside `volume write --loaded` or `volume resume
+--loaded`. `stage create` has `check` (the source against
 the snapshot, by metadata), `archive` (tar, the stream's checks and hashing, slicing, compression and encryption
 in one pass), `recheck` (every file unchanged since) and `finalize`.
 

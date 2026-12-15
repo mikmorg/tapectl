@@ -766,10 +766,7 @@ pub fn run(
             // happened (issue #316). LENIENT: no backend yields `None`,
             // recorded as no read at all. Nothing refuses on it; this path
             // corroborates nothing (ADR-0005).
-            let mut drive = check.open(
-                DEFAULT_BLOCK_SIZE,
-                crate::tape::contact_runner::DriveOpen::Untimed,
-            )?;
+            let mut drive = check.open(DEFAULT_BLOCK_SIZE)?;
             // Through `volume::restore` rather than `volume::raw` directly:
             // `raw::restore_raw_selected` stays `Connection`-free (it is what an heir
             // runs with no catalog at all), and the contact record is
