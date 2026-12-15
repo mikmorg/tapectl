@@ -363,18 +363,6 @@ const VALIDATE_STREAM_BUFFER: usize = 128 * 1024;
 /// unconditionally — a FIFO with no writer blocks `File::open` forever
 /// with no timeout, so that call must never be reached for anything else.
 pub(crate) fn hash_source_file(full_path: &Path, rel_path: &str) -> Result<(String, i64)> {
-    let (hex, total, _) = stream_source_file(full_path, rel_path, &mut |_| {})?;
-    Ok((hex, total))
-}
-
-/// [`hash_source_file`]'s read loop, handing every chunk read to `chunk` as
-/// well, and returning the `symlink_metadata` it checked before opening
-/// (issue #354).
-fn stream_source_file(
-    full_path: &Path,
-    rel_path: &str,
-    chunk: &mut dyn FnMut(&[u8]),
-) -> Result<(String, i64, std::fs::Metadata)> {
     let meta = std::fs::symlink_metadata(full_path)
         .map_err(|e| TapectlError::Other(format!("cannot stat source file: {rel_path} ({e})")))?;
     if !meta.is_file() {
@@ -394,10 +382,9 @@ fn stream_source_file(
         if n == 0 {
             break;
         }
-        chunk(&buf[..n]);
         total += n as i64;
     }
-    Ok((reader.finalize_hex(), total, meta))
+    Ok((reader.finalize_hex(), total))
 }
 
 #[cfg(test)]
