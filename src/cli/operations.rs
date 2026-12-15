@@ -788,7 +788,6 @@ fn print_retire_impact(
 /// gone (ADR-0011, corrected 2026-09-14; the command landed with #163 after
 /// this branch was written, which is why the tier rewrite below still named
 /// mark-erased as the only route back).
-#[allow(clippy::too_many_arguments)]
 pub fn cartridge_retire(
     conn: &Connection,
     config: &Config,

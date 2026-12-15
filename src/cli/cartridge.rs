@@ -1210,12 +1210,12 @@ fn cartridge_erase_command(
     confirm_label: Option<&str>,
     globals: Globals,
 ) -> Result<()> {
+    use crate::volume::erase::{self, EraseOptions, EraseOutcome};
     let Globals {
         json: json_output,
         dry_run,
         ..
     } = globals;
-    use crate::volume::erase::{self, EraseOptions, EraseOutcome};
     let device = crate::cli::write_device(config, device)?;
     // ADR-0012 item 216: the facts, once, before a refusal or the consent
     // they rest on. Under `--json` on stderr: stdout is the report alone.

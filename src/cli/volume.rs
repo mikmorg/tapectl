@@ -3861,13 +3861,13 @@ fn compact_step3_outcome(
 ///    (issue #255): routed through `coverage::eligible` itself, not a
 ///    second hand-written `status`-only predicate (issue #96).
 fn run_deposit(conn: &Connection, command: &DepositCommands, globals: Globals) -> Result<()> {
+    use crate::error::TapectlError;
+    use rusqlite::{params, OptionalExtension};
     let Globals {
         json: json_output,
         dry_run,
         ..
     } = globals;
-    use crate::error::TapectlError;
-    use rusqlite::{params, OptionalExtension};
 
     match command {
         DepositCommands::Add {
