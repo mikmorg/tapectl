@@ -5089,8 +5089,8 @@ fn render_ending_line(ended_after: Option<i64>, whole_units: i64) -> Option<Stri
 fn render_range_line(ranges: &[write::RecordedRange]) -> Option<String> {
     (!ranges.is_empty()).then(|| {
         format!(
-            "  Ranges:      {} (runs of a unit's slices, each a copy only with the tapes that \
-             hold the rest)",
+            "  Ranges:      {} (unbroken stretches of a unit's slices, each a copy only with the \
+             tapes that hold the rest)",
             ranges
                 .iter()
                 .map(write::RecordedRange::describe)
@@ -6112,8 +6112,8 @@ mod tests {
             assert_eq!(info.unit_count, 0, "a range is not a unit carried whole");
             assert_eq!(
                 render_range_line(&info.range_units).unwrap(),
-                "  Ranges:      \"b\" v1 (slices 1-2) (runs of a unit's slices, each a copy only \
-                 with the tapes that hold the rest)"
+                "  Ranges:      \"b\" v1 (slices 1-2) (unbroken stretches of a unit's slices, \
+                 each a copy only with the tapes that hold the rest)"
             );
             assert_eq!(
                 info.range_units,

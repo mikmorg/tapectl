@@ -1192,8 +1192,8 @@ fn restore_unit_contacted(
     // offered: the restore takes the files this tape holds whole and lists
     // the rest, which is on the other cartridges (R6, R7). It is said first.
     if !supply.attended() {
-        let runs = span::runs(&plan.positions);
-        if runs
+        let legs = span::legs(&plan.positions);
+        if legs
             .iter()
             .any(|r| Some(r.volume_id) != supply.here_volume())
         {
@@ -1202,7 +1202,7 @@ fn restore_unit_contacted(
                 span::unattended_note(
                     conn,
                     &format!("unit \"{unit_name}\" version {version}"),
-                    &runs,
+                    &legs,
                 )
             );
         }

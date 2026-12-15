@@ -2006,11 +2006,11 @@ fn continuation_generation_refusal(
             let (range_on, range_generation) = &after[0];
             return Ok(Some(format!(
                 "refusing to write: volume \"{label}\" is {this}, and this tape would hold \
-                 \"{unit}\" v{version} ({run}), the run that comes just before its range on volume \
-                 \"{range_on}\", which is {that}. One copy's span stays on one LTO generation, so \
-                 one drive reads every tape of it (ADR-0012 items 86 and 300). Nothing was written \
-                 and the drive was not touched. Write it onto a cartridge of {that}, or carry every \
-                 tape of the version into the same destination",
+                 \"{unit}\" v{version} ({run}), the slices that come just before its range on \
+                 volume \"{range_on}\", which is {that}. One copy's span stays on one LTO \
+                 generation, so one drive reads every tape of it (ADR-0012 items 86 and 300). \
+                 Nothing was written and the drive was not touched. Write it onto a cartridge of \
+                 {that}, or carry every tape of the version into the same destination",
                 this = named(generation),
                 unit = unit.unit_name,
                 version = unit.snapshot_version,
@@ -5270,10 +5270,10 @@ fn full_seal_range_report(sealed: &session::SealedSession) -> Option<String> {
         .map(|r| format!("{} ({})", r.unit, slice_range(r.first_slice, r.last_slice)))
         .collect();
     Some(format!(
-        "volume \"{}\" sealed full and holds as a range: {}. A range is a run of a unit's slices, \
-         not a copy on its own (ADR-0012 item 127): the unit's other slices are on other tapes, \
-         or still staged for an ordinary `tapectl volume write` onto another cartridge of the \
-         same generation.",
+        "volume \"{}\" sealed full and holds as a range: {}. A range is an unbroken stretch of a \
+         unit's slices, not a copy on its own (ADR-0012 item 127): the unit's other slices are on \
+         other tapes, or still staged for an ordinary `tapectl volume write` onto another \
+         cartridge of the same generation.",
         sealed.label,
         ranges.join(", ")
     ))
@@ -8620,7 +8620,7 @@ fn refuse_runs_that_do_not_join(
         return Err(TapectlError::Other(format!(
             "volume compact-read refused: with the slices of \"{label}\", the staging of \
              \"{unit}\" v{version} would hold slices {} that do not join into one unbroken \
-             run, and a volume holds at most one unbroken range of a stage set (ADR-0012 item \
+             stretch, and a volume holds at most one unbroken range of a stage set (ADR-0012 item \
              122). Compact the volume that holds the slices between them in the same \
              destination, or write what is staged first. Nothing was read or staged.",
             numbers
@@ -9554,7 +9554,7 @@ fn released_slice_refusal(
     Ok(format!(
         "refusing to write: \"{}\" v{version} (stage set {stage_set_id}) is planned on this \
          tape with its slice {}, whose staged file was released from staging. A range is one \
-         unbroken run of a unit's slices, so the slice is never skipped. Nothing was written \
+         unbroken stretch of a unit's slices, so the slice is never skipped. Nothing was written \
          and the drive was not touched. Stage it again, then write: {remedy}",
         unit.name, slice.slice_number
     ))
@@ -30393,10 +30393,10 @@ mod tests {
                     assert_eq!(
                         full_seal_range_report(&full).unwrap(),
                         "volume \"SF-3\" sealed full and holds as a range: b (slices 3-5). A \
-                         range is a run of a unit's slices, not a copy on its own (ADR-0012 item \
-                         127): the unit's other slices are on other tapes, or still staged for an \
-                         ordinary `tapectl volume write` onto another cartridge of the same \
-                         generation."
+                         range is an unbroken stretch of a unit's slices, not a copy on its own \
+                         (ADR-0012 item 127): the unit's other slices are on other tapes, or still \
+                         staged for an ordinary `tapectl volume write` onto another cartridge of \
+                         the same generation."
                     );
                     assert!(full_seal_range_report(&sealed(Ending::Full, Vec::new())).is_none());
                     assert!(

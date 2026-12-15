@@ -38,16 +38,17 @@ use super::WritePositionInfo;
 use crate::error::{Result, TapectlError};
 use crate::volume::slice_holders::{self, Holder, Standing};
 
-/// A run of slices a restore reads from one volume: one cartridge of its
-/// plan.
+/// A leg of a restore's plan: the consecutive slices it reads from one
+/// volume, one cartridge of its plan. Neither a member's Run nor a catalog
+/// range: a leg is what this restore reads from that cartridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Run {
+pub(crate) struct Leg {
     pub volume_id: i64,
     pub first: i64,
     pub last: i64,
 }
 
-impl Run {
+impl Leg {
     /// `slice 4`, or `slices 4 to 6`.
     pub(crate) fn describe(&self) -> String {
         slices_phrase(self.first, self.last)
@@ -63,21 +64,21 @@ pub(crate) fn slices_phrase(first: i64, last: i64) -> String {
     }
 }
 
-/// The cartridges `positions` are read from, in order: each run of
-/// consecutive positions on one volume. One run for a version held whole.
-pub(crate) fn runs(positions: &[WritePositionInfo]) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::new();
+/// The cartridges `positions` are read from, in order: each leg of
+/// consecutive positions on one volume. One leg for a version held whole.
+pub(crate) fn legs(positions: &[WritePositionInfo]) -> Vec<Leg> {
+    let mut legs: Vec<Leg> = Vec::new();
     for wp in positions {
-        match runs.last_mut() {
-            Some(run) if run.volume_id == wp.volume_id => run.last = wp.slice_number,
-            _ => runs.push(Run {
+        match legs.last_mut() {
+            Some(leg) if leg.volume_id == wp.volume_id => leg.last = wp.slice_number,
+            _ => legs.push(Leg {
                 volume_id: wp.volume_id,
                 first: wp.slice_number,
                 last: wp.slice_number,
             }),
         }
     }
-    runs
+    legs
 }
 
 /// `2, 7 to 9`: slice numbers, ascending, as runs.
@@ -365,11 +366,11 @@ fn unheld_reasons(
 }
 
 /// What a restore across cartridges says when nobody is at the terminal to
-/// change them (#478, item 266): `subject` is held on `runs`, tapectl swaps
+/// change them (#478, item 266): `subject` is held on `legs`, tapectl swaps
 /// no cartridge without a person (`--yes` cannot load one), so it restores
 /// the files its own cartridge holds whole and lists the rest.
-pub(super) fn unattended_note(conn: &Connection, subject: &str, runs: &[Run]) -> String {
-    let cartridges: Vec<String> = runs
+pub(super) fn unattended_note(conn: &Connection, subject: &str, legs: &[Leg]) -> String {
+    let cartridges: Vec<String> = legs
         .iter()
         .map(|r| {
             let label: String = conn
@@ -413,9 +414,9 @@ mod tests {
     }
 
     #[test]
-    fn runs_group_consecutive_slices_of_one_volume() {
+    fn legs_group_consecutive_slices_of_one_volume() {
         let plan = [wp(1, 1), wp(1, 2), wp(2, 3), wp(3, 4), wp(3, 5)];
-        let got: Vec<(i64, String)> = runs(&plan)
+        let got: Vec<(i64, String)> = legs(&plan)
             .iter()
             .map(|r| (r.volume_id, r.describe()))
             .collect();
@@ -427,7 +428,7 @@ mod tests {
                 (3, "slices 4 to 5".to_string()),
             ]
         );
-        assert!(runs(&[]).is_empty());
+        assert!(legs(&[]).is_empty());
     }
 
     #[test]

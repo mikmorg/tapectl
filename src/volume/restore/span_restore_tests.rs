@@ -391,7 +391,7 @@ fn a_two_volume_span_restores_byte_identical() {
     );
     let plan = plan_restore(&h.conn, &selection, RestoreTarget::Unit { dest_dir: "/x" }).unwrap();
     assert_eq!(
-        span::runs(&plan.positions)
+        span::legs(&plan.positions)
             .iter()
             .map(|r| r.volume_id)
             .collect::<Vec<_>>(),
@@ -490,11 +490,11 @@ fn a_live_whole_copy_is_preferred_over_a_span() {
     );
 
     let selection = select_write_positions(&h.conn, UNIT, A, None).unwrap();
-    let runs: Vec<i64> = span::runs(&selection.positions)
+    let legs: Vec<i64> = span::legs(&selection.positions)
         .iter()
         .map(|r| r.volume_id)
         .collect();
-    assert_eq!(runs, [volume_id(&h, A), volume_id(&h, B)]);
+    assert_eq!(legs, [volume_id(&h, A), volume_id(&h, B)]);
     let mut bay = h.bay(A, &[Reply::Load(B)]);
     let (r, dest) = h.restore(UNIT, What::Unit, A, &RestoreOptions::default(), &mut bay);
     r.unwrap();
