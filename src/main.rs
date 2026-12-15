@@ -334,7 +334,7 @@ fn run(
     // finishes one a run before it began, so it runs before the
     // initialization gate, as `init` does.
     if let Commands::Setup(ref args) = cli.command {
-        cli::setup::run(&home, args, cli.json, cli.dry_run, cli.yes)?;
+        cli::setup::run(&home, args, globals)?;
         return Ok(());
     }
 
