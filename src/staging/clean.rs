@@ -1090,7 +1090,9 @@ pub fn staging_status(conn: &Connection) -> Result<Vec<StagingInfo>> {
                 }
             }
         }
-        info.on_disk_problems = crate::staging::staged_slice_problems(conn, info.stage_set_id)?;
+        let problems = crate::staging::staged_slice_problems_for_write(conn, info.stage_set_id)?;
+        let bad = problems.bad.clone();
+        info.on_disk_problems = problems.listed();
         if !info.on_disk_problems.is_empty() {
             let (unit_id, unit_status): (i64, String) = conn.query_row(
                 "SELECT u.id, u.status FROM stage_sets ss
@@ -1100,49 +1102,141 @@ pub fn staging_status(conn: &Connection) -> Result<Vec<StagingInfo>> {
                 params![info.stage_set_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let remedy = crate::staging::incomplete_set_remedy(
+            info.remedy = Some(remedy_in_open_sessions(
                 conn,
                 unit_id,
                 &info.unit_name,
                 info.version,
                 &unit_status,
-                None,
-            )?;
-            // Inside a write session still open on a volume, the remedy
-            // clears it first (ADR-0012 item 349 Q38, as `volume resume`'s
-            // refusal of a marked slice does): the session sends each slice
-            // from the path it froze and holds the staging against `stage
-            // clean`, so a slice replaced under it is not what it would send.
-            // `volume abort` clears an `interrupted` or `planned` session; an
-            // `in_progress` one is a live write (`db::open` sweeps a dead
-            // one), which abort refuses, so it gets no abort.
-            let open_on = match release_blocker(conn, info.stage_set_id)? {
-                ReleaseBlocker::Interrupted { volume_label } => volume_label,
-                ReleaseBlocker::WriteInFlight { volume_label } => {
-                    let live: bool = conn.query_row(
-                        "SELECT EXISTS (SELECT 1 FROM writes
-                                        WHERE stage_set_id = ?1 AND status = 'in_progress')",
-                        params![info.stage_set_id],
-                        |row| row.get(0),
-                    )?;
-                    if live {
-                        None
-                    } else {
-                        volume_label
-                    }
-                }
-                _ => None,
-            };
-            info.remedy = Some(match open_on {
-                Some(label) if remedy.starts_with("tapectl ") => {
-                    format!("tapectl volume abort {label} && {remedy}")
-                }
-                Some(label) => format!("`tapectl volume abort {label}`, then: {remedy}"),
-                None => remedy,
-            });
+                &bad,
+            )?);
         }
     }
 
+    Ok(rows)
+}
+
+/// `stage list`'s remedy for a staged set whose slices `bad` are missing,
+/// the wrong size or marked (#402), agreeing with `volume resume`'s refusal
+/// (ADR-0012 item 349 Q38, item 350 Q44). Each open write session that
+/// carries one of them ([`open_sessions_carrying`]) sends it, so it is named:
+/// - when a sealed copy holds every bad slice row
+///   ([`crate::staging::read_back_sources`]) and a session is
+///   `interrupted`: the slices read back from it, then `volume resume` of
+///   each interrupted session, which sends each slice read back from where
+///   the catalog records it. A `planned` session, which `volume resume`
+///   cannot continue, is aborted first and written again last.
+/// - otherwise: `volume abort` of each, the replacement
+///   ([`crate::staging::incomplete_set_remedy`]), then `volume write` of
+///   each with its session's flags. A slice staged again is new ciphertext,
+///   which cannot match the hash a session recorded on its tape.
+///
+/// A session that does not carry a bad slice is not named, and neither is
+/// a live one (`in_progress`; `db::open` sweeps a dead one), which `volume
+/// abort` refuses. A command remedy is chained with ` && `; the prose
+/// remedy of a unit not active with no sealed copy is written "`<aborts>`,
+/// then: <prose>; then `<writes>`".
+fn remedy_in_open_sessions(
+    conn: &Connection,
+    unit_id: i64,
+    unit_name: &str,
+    version: i64,
+    unit_status: &str,
+    bad: &[i64],
+) -> Result<String> {
+    let sessions = open_sessions_carrying(conn, bad)?;
+    let interrupted: Vec<&str> = sessions
+        .iter()
+        .filter(|(_, resumable)| *resumable)
+        .map(|(label, _)| label.as_str())
+        .collect();
+    let read_back = if interrupted.is_empty() {
+        None
+    } else {
+        crate::staging::read_back_sources(conn, bad)?
+    };
+    let chain = |parts: Vec<String>| parts.join(" && ");
+    if let Some(from) = read_back {
+        let planned: Vec<&str> = sessions
+            .iter()
+            .filter(|(_, resumable)| !*resumable)
+            .map(|(label, _)| label.as_str())
+            .collect();
+        let mut parts: Vec<String> = planned
+            .iter()
+            .map(|l| format!("tapectl volume abort {l}"))
+            .collect();
+        parts.push(crate::staging::read_back_commands(unit_name, version, &from));
+        parts.extend(interrupted.iter().map(|l| format!("tapectl volume resume {l}")));
+        parts.extend(
+            planned
+                .iter()
+                .map(|l| crate::error::write_again_command(conn, l)),
+        );
+        return Ok(chain(parts));
+    }
+    let remedy = crate::staging::incomplete_set_remedy(
+        conn,
+        unit_id,
+        unit_name,
+        version,
+        unit_status,
+        None,
+    )?;
+    if sessions.is_empty() {
+        return Ok(remedy);
+    }
+    let aborts: Vec<String> = sessions
+        .iter()
+        .map(|(l, _)| format!("tapectl volume abort {l}"))
+        .collect();
+    let writes: Vec<String> = sessions
+        .iter()
+        .map(|(l, _)| crate::error::write_again_command(conn, l))
+        .collect();
+    Ok(if remedy.starts_with("tapectl ") {
+        let mut parts = aborts;
+        parts.push(remedy);
+        parts.extend(writes);
+        chain(parts)
+    } else {
+        format!(
+            "`{}`, then: {remedy}; then `{}`",
+            chain(aborts),
+            chain(writes)
+        )
+    })
+}
+
+/// The volumes of the write sessions still open that carry any of the
+/// slices `stage_slice_ids` (a `write_positions` row, which `plan` inserts
+/// for each slice entry of the session's frozen Layout), each once, in the
+/// order their rows were planned, with whether `volume resume` can continue
+/// it: `interrupted` rows only. A volume with a `planned` row is not
+/// resumable (`volume abort` clears it). A live write (`in_progress`) is
+/// not open in this sense, nor is a finished one. [`release_blocker`]
+/// answers one volume per set for `stage clean`; this answers every one, per
+/// slice (ADR-0012 item 350 Q44).
+fn open_sessions_carrying(conn: &Connection, stage_slice_ids: &[i64]) -> Result<Vec<(String, bool)>> {
+    if stage_slice_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let marks = vec!["?"; stage_slice_ids.len()].join(", ");
+    let rows = conn
+        .prepare(&format!(
+            "SELECT v.label, SUM(w.status = 'planned') = 0
+             FROM write_positions wp
+             JOIN writes w ON w.id = wp.write_id
+             JOIN volumes v ON v.id = w.volume_id
+             WHERE wp.stage_slice_id IN ({marks})
+               AND w.status IN ('planned', 'interrupted')
+             GROUP BY v.id
+             ORDER BY MIN(w.id)"
+        ))?
+        .query_map(rusqlite::params_from_iter(stage_slice_ids), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
@@ -3149,22 +3243,58 @@ mod tests {
         assert!(!marker.exists(), "the mark goes once the slice matches");
     }
 
-    /// ADR-0012 item 347 Q14 (item 349 Q38: inside an open write session the
-    /// remedy starts with `volume abort`): a set not whole on disk whose write
-    /// session is still open on a volume is shown with a remedy that clears
-    /// that session first, as `volume resume`'s refusal of a marked slice
-    /// does. The session sends each slice from the path it froze, and holds
-    /// the staging against `stage clean`, so nothing replaced under it helps.
-    /// `staging_status_reports_a_slice_marked_by_a_hash_mismatch` is the
-    /// same set with no session, whose remedy starts with the replacement.
+    /// A write of `stage_set_id` in `status` on a new volume `label`, whose
+    /// session carries the slices `slice_ids` (one `write_positions` row
+    /// each, as `plan` inserts one per slice entry of its frozen Layout), at
+    /// `position` on from tape file 8, `pos_status`.
+    fn seed_carrying(
+        conn: &Connection,
+        stage_set_id: i64,
+        label: &str,
+        status: &str,
+        slice_ids: &[i64],
+        pos_status: &str,
+    ) {
+        seed_write(conn, stage_set_id, label, status);
+        let write_id = conn.last_insert_rowid();
+        for (k, id) in slice_ids.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO write_positions (write_id, stage_slice_id, position, status)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![write_id, id, (8 + k).to_string(), pos_status],
+            )
+            .unwrap();
+        }
+    }
+
+    /// The id of slice `number` of `stage_set_id`.
+    fn slice_id(conn: &Connection, stage_set_id: i64, number: i64) -> i64 {
+        conn.query_row(
+            "SELECT id FROM stage_slices WHERE stage_set_id = ?1 AND slice_number = ?2",
+            params![stage_set_id, number],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// ADR-0012 item 347 Q14 (item 349 Q38; item 350 Q44: `stage list`
+    /// agrees with the resume's refusal): a set not whole on disk whose
+    /// slice a write session still open on a volume carries is shown with a
+    /// remedy that clears that session first, replaces the slice, then
+    /// writes the volume again. With no sealed copy holding the slice, a
+    /// slice staged again cannot match the hash the session recorded on its
+    /// tape, so the session cannot be continued. A session that does not
+    /// carry the slice needs no abort, nor does a live one (`in_progress`,
+    /// which abort refuses). `staging_status_reports_a_slice_marked_by_a_hash_mismatch`
+    /// is the same set with no session.
     #[test]
     fn staging_status_remedy_inside_an_open_session_starts_with_volume_abort() {
         use crate::cli::operations::remedy_commands::{
             assert_names_parsing_commands, assert_parses,
         };
-        // A set with a marked slice and a write row `status` on V-PAUSED;
-        // its remedy.
-        let remedy_with = |status: &str, unit_status: &str| -> String {
+        // A set with a marked slice and a write row `status` on V-PAUSED,
+        // whose session carries the slice when `carries`; its remedy.
+        let remedy_with = |status: &str, unit_status: &str, carries: bool| -> String {
             let (conn, stage_set_id, path, _dir) = seed_stage_set();
             conn.execute(
                 "UPDATE stage_slices SET encrypted_bytes = ?1",
@@ -3178,19 +3308,25 @@ mod tests {
                 "volume \"V-PAUSED\" wrote it as tape file 9",
             )
             .unwrap();
-            seed_write(&conn, stage_set_id, "V-PAUSED", status);
+            let carried = if carries {
+                vec![slice_id(&conn, stage_set_id, 1)]
+            } else {
+                Vec::new()
+            };
+            seed_carrying(&conn, stage_set_id, "V-PAUSED", status, &carried, "pending");
             let info = staging_status(&conn).unwrap();
             assert_eq!(info[0].on_disk_problems.len(), 1, "{status}: {info:?}");
             info[0].remedy.clone().unwrap()
         };
 
         for status in ["interrupted", "planned"] {
-            let remedy = remedy_with(status, "active");
+            let remedy = remedy_with(status, "active", true);
             assert_eq!(
                 remedy,
                 "tapectl volume abort V-PAUSED && \
                  tapectl stage clean --unit u --version 1 --force && \
-                 tapectl stage create u --version 1",
+                 tapectl stage create u --version 1 && \
+                 tapectl volume write V-PAUSED",
                 "{status}"
             );
             for command in remedy.split(" && ") {
@@ -3198,16 +3334,16 @@ mod tests {
             }
         }
 
+        // A session that does not carry the slice is not cleared.
+        let plain = "tapectl stage clean --unit u --version 1 --force && \
+                     tapectl stage create u --version 1";
+        assert_eq!(remedy_with("interrupted", "active", false), plain);
         // A live write (`in_progress`; `db::open` sweeps a dead one) is not
         // aborted: `volume abort` refuses it.
-        assert_eq!(
-            remedy_with("in_progress", "active"),
-            "tapectl stage clean --unit u --version 1 --force && \
-             tapectl stage create u --version 1"
-        );
+        assert_eq!(remedy_with("in_progress", "active", true), plain);
 
         // A remedy that is prose, not a command, is not chained to with `&&`.
-        let prose = remedy_with("interrupted", "missing");
+        let prose = remedy_with("interrupted", "missing", true);
         assert!(
             prose.starts_with("`tapectl volume abort V-PAUSED`, then: no sealed copy to read back"),
             "{prose}"
@@ -3215,7 +3351,83 @@ mod tests {
         assert_names_parsing_commands(
             &prose,
             &[],
-            &["tapectl volume abort V-PAUSED", "tapectl catalog locate u"],
+            &[
+                "tapectl volume abort V-PAUSED",
+                "tapectl catalog locate u",
+                "tapectl volume write V-PAUSED",
+            ],
+        );
+    }
+
+    /// Item 350 (Q44) for `stage list`: EVERY open session that carries a
+    /// bad slice of the set is named, in the order its rows were planned,
+    /// and none that does not. With no sealed copy holding the slice: an
+    /// abort of each, the replacement, then a write of each. With one: the
+    /// slice read back from it, then a `volume resume` of each interrupted
+    /// session (which sends the slice read back); a planned session, which
+    /// `volume resume` cannot continue, is still aborted and written again.
+    #[test]
+    fn staging_status_names_every_open_session_that_carries_the_bad_slice() {
+        use crate::cli::operations::remedy_commands::assert_parses;
+        let (conn, stage_set_id, files, _dir) = seed_span(2);
+        let (one, two) = (
+            slice_id(&conn, stage_set_id, 1),
+            slice_id(&conn, stage_set_id, 2),
+        );
+        crate::staging::mark_hash_mismatch(&files[0], "volume \"V-A\" wrote it as tape file 9")
+            .unwrap();
+        seed_carrying(&conn, stage_set_id, "V-A", "interrupted", &[one, two], "pending");
+        seed_carrying(&conn, stage_set_id, "V-C", "interrupted", &[two], "pending");
+        seed_carrying(&conn, stage_set_id, "V-B", "interrupted", &[one], "pending");
+        let remedy = |conn: &Connection| -> String {
+            let info = staging_status(conn).unwrap();
+            assert_eq!(info[0].on_disk_problems.len(), 1, "{info:?}");
+            let remedy = info[0].remedy.clone().unwrap();
+            for command in remedy.split(" && ") {
+                assert_parses(command);
+            }
+            remedy
+        };
+        assert_eq!(
+            remedy(&conn),
+            "tapectl volume abort V-A && tapectl volume abort V-B && \
+             tapectl stage clean --unit u --version 1 --force && \
+             tapectl stage create u --version 1 && \
+             tapectl volume write V-A && tapectl volume write V-B"
+        );
+
+        // A sealed copy that holds the slice row, and a planned session.
+        sealed_volume(&conn, "COPY");
+        let copy_id = conn.last_insert_rowid();
+        let snapshot_id: i64 = conn
+            .query_row(
+                "SELECT snapshot_id FROM stage_sets WHERE id = ?1",
+                params![stage_set_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+             VALUES (?1, ?2, ?3, 'completed')",
+            params![stage_set_id, snapshot_id, copy_id],
+        )
+        .unwrap();
+        let write_id = conn.last_insert_rowid();
+        for (k, id) in [one, two].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO write_positions (write_id, stage_slice_id, position, status)
+                 VALUES (?1, ?2, ?3, 'written')",
+                params![write_id, id, (8 + k).to_string()],
+            )
+            .unwrap();
+        }
+        seed_carrying(&conn, stage_set_id, "V-P", "planned", &[one], "pending");
+        assert_eq!(
+            remedy(&conn),
+            "tapectl volume abort V-P && \
+             tapectl volume read-slices u --from COPY --version 1 && \
+             tapectl volume resume V-A && tapectl volume resume V-B && \
+             tapectl volume write V-P"
         );
     }
 

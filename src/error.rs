@@ -1091,6 +1091,18 @@ pub(crate) fn newest_session_flags(conn: &rusqlite::Connection, label: &str) -> 
     .unwrap_or_default()
 }
 
+/// `tapectl volume write <label>` with the flags of its newest session
+/// ([`newest_session_flags`]): the write again that a remedy names after
+/// `volume abort` (ADR-0012 item 349 Q38, item 350 Q44).
+pub(crate) fn write_again_command(conn: &rusqlite::Connection, label: &str) -> String {
+    let mut write = format!("tapectl volume write {label}");
+    for flag in newest_session_flags(conn, label) {
+        write.push(' ');
+        write.push_str(&flag);
+    }
+    write
+}
+
 /// The flags the write of `label`'s planned session recorded with it
 /// (`session::WriteIntent`), as `volume write` takes them; none when there
 /// is no record or it cannot be read.

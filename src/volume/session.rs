@@ -2224,11 +2224,7 @@ impl InterruptedSession {
                 None,
             )?);
         }
-        let mut write = format!("tapectl volume write {label}");
-        for flag in crate::error::newest_session_flags(conn, label) {
-            write.push(' ');
-            write.push_str(&flag);
-        }
+        let write = crate::error::write_again_command(conn, label);
         Ok(Some(TapectlError::Other(format!(
             "volume resume: refusing to resume volume \"{label}\": {HEAD} No sealed copy holds \
              every one of them to read back, and a slice staged again is new ciphertext, which \
@@ -5225,11 +5221,7 @@ fn resend_mismatch(
         Some(remedy) => format!("replace the slice: {remedy}"),
         None => "replace the slice".to_string(),
     };
-    let mut write = format!("tapectl volume write {label}");
-    for flag in crate::error::newest_session_flags(conn, label) {
-        write.push(' ');
-        write.push_str(&flag);
-    }
+    let write = crate::error::write_again_command(conn, label);
     let then = if slice.marked.is_ok() {
         format!(
             "Then run `{write}`: while the slice is still marked and does not match, it \

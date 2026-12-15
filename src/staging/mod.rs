@@ -351,12 +351,7 @@ pub(crate) fn stage_set_has_live_slices(status: &str) -> bool {
 /// rest): what `volume write` refuses, `stage list` shows (ADR-0012 item 349
 /// Q38, #402's intent).
 pub(crate) fn staged_slice_problems(conn: &Connection, stage_set_id: i64) -> Result<Vec<String>> {
-    let SliceProblems {
-        mut on_disk,
-        mismatched,
-    } = slice_problems(conn, stage_set_id, true)?;
-    on_disk.extend(mismatched);
-    Ok(on_disk)
+    Ok(slice_problems(conn, stage_set_id, true)?.listed())
 }
 
 /// What is wrong with a `'staged'` set's slices, as `volume write` judges
@@ -379,6 +374,21 @@ pub(crate) struct SliceProblems {
     pub on_disk: Vec<String>,
     /// Marked by a write's hash mismatch, and still not matching.
     pub mismatched: Vec<String>,
+    /// The `stage_slices` ids of the slices named in either list, in slice
+    /// order (a row count that disagrees names no slice): what a remedy
+    /// asks of each one's holders and of the open sessions that carry it
+    /// (ADR-0012 item 350 Q44).
+    pub bad: Vec<i64>,
+}
+
+impl SliceProblems {
+    /// Every problem, as [`staged_slice_problems`] lists them: those on
+    /// disk, then the marked ones.
+    pub(crate) fn listed(self) -> Vec<String> {
+        let mut all = self.on_disk;
+        all.extend(self.mismatched);
+        all
+    }
 }
 
 fn slice_problems(
@@ -391,10 +401,10 @@ fn slice_problems(
         params![stage_set_id],
         |row| row.get(0),
     )?;
-    let rows: Vec<(i64, i64, Option<String>, bool, String)> = conn
+    let rows: Vec<(i64, i64, Option<String>, bool, String, i64)> = conn
         .prepare(
             "SELECT slice_number, encrypted_bytes, staging_path, released_at IS NOT NULL,
-                    sha256_encrypted
+                    sha256_encrypted, id
              FROM stage_slices
              WHERE stage_set_id = ?1 ORDER BY slice_number",
         )?
@@ -405,6 +415,7 @@ fn slice_problems(
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -419,12 +430,13 @@ fn slice_problems(
             ));
         }
     }
-    for (number, expected, path, released, sha256) in rows {
+    for (number, expected, path, released, sha256, id) in rows {
         if released {
             continue;
         }
         let Some(path) = path else {
             problems.push(format!("slice {number}: no staged file recorded"));
+            out.bad.push(id);
             continue;
         };
         match fs::metadata(&path) {
@@ -432,8 +444,10 @@ fn slice_problems(
                 if check_marks {
                     if let Some(p) = still_mismatched(number, Path::new(&path), &sha256) {
                         out.mismatched.push(p);
+                        out.bad.push(id);
                     }
                 }
+                continue;
             }
             Ok(m) if m.is_file() => problems.push(format!(
                 "slice {number}: {path} is {} bytes, {expected} recorded",
@@ -442,6 +456,7 @@ fn slice_problems(
             Ok(_) => problems.push(format!("slice {number}: {path} is not a file")),
             Err(e) => problems.push(format!("slice {number}: {path}: {e}")),
         }
+        out.bad.push(id);
     }
     Ok(out)
 }
