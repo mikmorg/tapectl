@@ -3108,7 +3108,7 @@ fn volume_resume_contacted<'c>(
     // re-enter `confirm` or quarantine — `resume_checking` refuses the
     // write phase for it — so `finish_session` below never reaches `seal()`
     // for it: its outcome is `Confirming` or `Quarantined`, never `Ready`.
-    let session = match session::InterruptedSession::rehydrate(conn, volume_id)? {
+    let mut session = match session::InterruptedSession::rehydrate(conn, volume_id)? {
         Some(s) => s,
         None => match session::resume_admission(conn, volume_id)? {
             ResumeAdmission::Aborted(AbortedAdoption::Adoptable) => {
@@ -3132,7 +3132,12 @@ fn volume_resume_contacted<'c>(
     // write` refuses it ([`check_staged_slices`]). A session whose seal is
     // recorded only re-enters confirm, which reads the tape and sends
     // nothing, so it is not asked.
+    //
+    // ADR-0012 item 350 Q44: first, a slice `volume read-slices` brought
+    // back to a path of its own is sent from there, checked against what
+    // the session recorded (its size here, its hash as it streams).
     if !session.confirm_only(conn)? {
+        session.follow_read_back(conn)?;
         if let Some(refusal) = session.marked_slice_refusal(conn)? {
             return Err(refusal);
         }
@@ -9714,12 +9719,19 @@ fn check_staged_slices(conn: &Connection, only: Option<&[i64]>) -> Result<()> {
     let mut report = String::new();
     let mut mismatched = String::new();
     for (stage_set_id, unit_id, name, version, unit_status) in sets {
-        let problems = staging::staged_slice_problems_for_write(conn, stage_set_id)?;
+        let problems = staging::staged_slice_problems(conn, stage_set_id)?;
         if problems.on_disk.is_empty() && problems.mismatched.is_empty() {
             continue;
         }
-        let remedy =
-            staging::incomplete_set_remedy(conn, unit_id, &name, version, &unit_status, None)?;
+        let remedy = staging::incomplete_set_remedy_knowing(
+            conn,
+            unit_id,
+            &name,
+            version,
+            &unit_status,
+            None,
+            &problems.bad,
+        )?;
         for (found, out) in [
             (&problems.on_disk, &mut report),
             (&problems.mismatched, &mut mismatched),
@@ -14451,6 +14463,7 @@ mod tests {
         assert!(
             staging::staged_slice_problems(&conn, set_id)
                 .unwrap()
+                .listed()
                 .is_empty(),
             "the staged set is whole on disk"
         );
@@ -26594,13 +26607,16 @@ mod tests {
             /// way leaves its session open; a staged slice of that session
             /// marked by a hash mismatch, that still does not match, refuses
             /// `volume resume` before the drive is touched, naming the slice.
-            /// The resume sends each slice from the path its session froze,
-            /// so no slice replaced now is what it would send: the remedy is
-            /// `volume abort`, then the slice replaced (read back from a
-            /// sealed copy with `read-slices` when there is one, else staged
-            /// again), then a fresh `volume write`, never `volume resume`.
-            /// The control: the slice whole again, the same resume seals and
-            /// the mark is gone.
+            /// No sealed copy holds that slice row (item 350 Q44: the copy
+            /// here holds the version but records none of its slices on its
+            /// tape), and a slice staged again cannot match the hash the
+            /// session recorded: the remedy is `volume abort`, then the slice
+            /// replaced (`read-slices` from the version's sealed copy when
+            /// there is one, else staged again), then a fresh `volume write`,
+            /// never `volume resume`
+            /// ([`a_resume_refused_on_a_slice_a_copy_holds_names_read_back_then_resume`]
+            /// is the copy that holds it). The control: the slice whole
+            /// again, the same resume seals and the mark is gone.
             #[test]
             fn a_resume_refuses_a_marked_slice_before_the_drive_and_names_abort_then_write() {
                 for sealed_copy in [false, true] {
@@ -26716,6 +26732,262 @@ mod tests {
                     assert_eq!(write_statuses(&s.conn, s.volume_id), ["completed"]);
                     assert!(!marker.exists(), "{label}: the mark goes once it matches");
                 }
+            }
+
+            /// The fixture's one staged slice, as the catalog records it.
+            fn catalog_path(conn: &Connection) -> std::path::PathBuf {
+                conn.query_row("SELECT staging_path FROM stage_slices", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+                .into()
+            }
+
+            /// A sealed copy `copy` of the fixture's one stage set: a
+            /// completed write holding its one slice at tape file 4, and a
+            /// MemStore holding that tape with `bytes` there (what `volume
+            /// read-slices --from` reads back).
+            fn sealed_copy(conn: &Connection, copy: &str, bytes: &[u8]) -> MemStore {
+                conn.execute(
+                    "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                          capacity_bytes, status, sealed_at)
+                     VALUES (?1, 'lto', 'lto8', 'LTO-6', 2500000000000, 'sealed',
+                             datetime('now'))",
+                    [copy],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                     SELECT ss.id, ss.snapshot_id, v.id, 'completed'
+                     FROM stage_sets ss, volumes v WHERE v.label = ?1",
+                    [copy],
+                )
+                .unwrap();
+                let write_id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO write_positions (write_id, stage_slice_id, position, status,
+                                                  sha256_on_volume)
+                     SELECT ?1, sl.id, '4', 'written', sl.sha256_encrypted FROM stage_slices sl",
+                    [write_id],
+                )
+                .unwrap();
+                mem_store_with_slice_at(4, bytes)
+            }
+
+            /// A write `label` the drive stopped part way, its one staged
+            /// slice rotted and marked since, and a sealed copy `RI-COPY`
+            /// holding that slice row ([`sealed_copy`]): the stop, the
+            /// frozen path, the bytes the slice should hold, and the copy.
+            fn rotted_with_a_copy(label: &str) -> (Stopped, std::path::PathBuf, Vec<u8>, MemStore) {
+                let mut store = Faulty {
+                    inner: MemStore::new(512 * 1024),
+                    fault: Fault::WriteIo,
+                };
+                let s = stopped(label, &mut store, false, StagedScope::Every.into());
+                assert!(
+                    matches!(s.r, Err(TapectlError::WriteInterrupted(_))),
+                    "{:?}",
+                    s.r
+                );
+                let frozen = catalog_path(&s.conn);
+                let good = fs::read(&frozen).unwrap();
+                let mut rotted = good.clone();
+                rotted[0] ^= 0xFF;
+                fs::write(&frozen, &rotted).unwrap();
+                crate::staging::mark_hash_mismatch(
+                    &frozen,
+                    &format!("volume \"{label}\" wrote it as tape file 9"),
+                )
+                .unwrap();
+                let copy = sealed_copy(&s.conn, "RI-COPY", &good);
+                (s, frozen, good, copy)
+            }
+
+            /// `volume read-slices photos --from RI-COPY --version 1`, run
+            /// for real over `copy`: the path the catalog now records.
+            fn read_back(s: &Stopped, copy: &mut MemStore) -> std::path::PathBuf {
+                read_slices(
+                    &s.conn,
+                    &s.config,
+                    "RI-COPY",
+                    "photos",
+                    Some(1),
+                    copy,
+                    site(Operation::VolumeReadSlices),
+                )
+                .unwrap();
+                catalog_path(&s.conn)
+            }
+
+            /// [`rotted_with_a_copy`], then [`read_back`]: the stop, the
+            /// frozen path, the bytes the slice should hold, and the path
+            /// read-slices restored it to.
+            fn rotted_then_read_back(
+                label: &str,
+            ) -> (Stopped, std::path::PathBuf, Vec<u8>, std::path::PathBuf) {
+                let (s, frozen, good, mut copy) = rotted_with_a_copy(label);
+                let restored = read_back(&s, &mut copy);
+                assert_ne!(
+                    restored, frozen,
+                    "premise: read-slices restores to a path of its own"
+                );
+                assert_eq!(fs::read(&restored).unwrap(), good);
+                (s, frozen, good, restored)
+            }
+
+            /// ADR-0012 item 350 (Q44, amending Q38's remedy): a marked
+            /// slice that a sealed copy holds (that very slice row) refuses
+            /// the resume before the drive, naming `volume read-slices
+            /// --from` the copy and then `volume resume`; no abort, no fresh
+            /// write. Following it, the resume seals.
+            #[test]
+            fn a_resume_refused_on_a_slice_a_copy_holds_names_read_back_then_resume() {
+                let label = "RI-RBR";
+                let (s, _frozen, good, mut copy) = rotted_with_a_copy(label);
+                let mut fresh = MemStore::new(512 * 1024);
+                let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                let err = match r {
+                    Err(e) => e,
+                    Ok(_) => panic!("a marked slice must refuse the resume"),
+                };
+                let msg = err.to_string();
+                let rendered = crate::error::render(&anyhow::Error::from(err), Some(&s.conn));
+                for text in [&msg, &rendered] {
+                    let read_back = text
+                        .find("tapectl volume read-slices photos --from RI-COPY --version 1")
+                        .unwrap_or_else(|| panic!("names the read-back: {text}"));
+                    let resume = text
+                        .find(&format!("`tapectl volume resume {label}`"))
+                        .unwrap_or_else(|| panic!("names the resume: {text}"));
+                    assert!(read_back < resume, "read back, then resume: {text}");
+                    for not in [
+                        "tapectl volume abort",
+                        "tapectl volume write",
+                        "stage clean",
+                    ] {
+                        assert!(!text.contains(not), "{not}: {text}");
+                    }
+                }
+                assert!(
+                    msg.contains("slice 1: ") && msg.contains("the drive was not touched"),
+                    "{msg}"
+                );
+                assert!(fresh.files.is_empty(), "nothing was written");
+                assert_eq!(write_statuses(&s.conn, s.volume_id), ["interrupted"]);
+
+                // What it says: read back, then resume.
+                read_back(&s, &mut copy);
+                let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                r.unwrap_or_else(|e| panic!("the resume seals: {e}"));
+                assert_eq!(write_statuses(&s.conn, s.volume_id), ["completed"]);
+                let (position, _) = session_slice(&s.conn, s.volume_id);
+                assert_eq!(&fresh.files[position][..good.len()], &good[..]);
+            }
+
+            /// The session's one slice on `volume_id`: its tape file and the
+            /// hash recorded for it there.
+            fn session_slice(conn: &Connection, volume_id: i64) -> (usize, Option<String>) {
+                conn.query_row(
+                    "SELECT CAST(wp.position AS INTEGER), wp.sha256_on_volume
+                     FROM write_positions wp JOIN writes w ON w.id = wp.write_id
+                     WHERE w.volume_id = ?1",
+                    params![volume_id],
+                    |r| Ok((r.get::<_, i64>(0)? as usize, r.get(1)?)),
+                )
+                .unwrap()
+            }
+
+            /// ADR-0012 item 350 (Q44): `volume read-slices --from` a sealed
+            /// copy restores the same ciphertext to a path of its own, which
+            /// only the catalog records. The interrupted session's resume
+            /// sends it from that path, not the rotted file its session
+            /// froze: the resume seals, the tape holds the bytes read back,
+            /// and the hash recorded for the slice is the one the session
+            /// recorded. The frozen file is left as it was, mark and all.
+            #[test]
+            fn a_resume_sends_the_slice_read_slices_brought_back_and_seals() {
+                let label = "RI-BACK";
+                let (s, frozen, good, _restored) = rotted_then_read_back(label);
+                let recorded: String = s
+                    .conn
+                    .query_row("SELECT sha256_encrypted FROM stage_slices", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+
+                let mut fresh = MemStore::new(512 * 1024);
+                let (r, heard) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                r.unwrap_or_else(|e| panic!("the resume sends the slice read back: {e}"));
+                assert_eq!(
+                    heard.count("where the catalog records the slice now").0,
+                    1,
+                    "the operator is told the resume sends the file read back"
+                );
+                assert_eq!(write_statuses(&s.conn, s.volume_id), ["completed"]);
+                let (position, on_volume) = session_slice(&s.conn, s.volume_id);
+                assert_eq!(on_volume.as_deref(), Some(recorded.as_str()));
+                assert_eq!(
+                    &fresh.files[position][..good.len()],
+                    &good[..],
+                    "the tape holds the bytes read back"
+                );
+                assert!(
+                    crate::staging::hash_mismatch_marker(&frozen).exists(),
+                    "the frozen file was not sent, so its mark stays"
+                );
+            }
+
+            /// Item 350 (Q44): the catalog's path is still checked against
+            /// what the session recorded. A file of another size there is
+            /// refused before the drive is touched, naming it, and the
+            /// session stays `interrupted`; one of the same size whose bytes
+            /// differ stops at the L2 hash, as any slice does, naming and
+            /// marking the file the resume sent.
+            #[test]
+            fn a_resume_checks_the_slice_read_back_against_the_sessions_record() {
+                // Another size: refused before the contact.
+                let label = "RI-SIZE";
+                let (s, _frozen, good, restored) = rotted_then_read_back(label);
+                fs::write(&restored, &good[1..]).unwrap();
+                let contacts = |conn: &Connection| -> i64 {
+                    conn.query_row("SELECT COUNT(*) FROM cartridge_contacts", [], |r| r.get(0))
+                        .unwrap()
+                };
+                let before = contacts(&s.conn);
+                let mut fresh = MemStore::new(512 * 1024);
+                let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                let msg = r
+                    .expect_err("a file of another size is refused")
+                    .to_string();
+                assert!(
+                    msg.contains(&restored.display().to_string())
+                        && msg.contains(&format!("{} bytes", good.len() - 1))
+                        && msg.contains("the drive was not touched"),
+                    "{msg}"
+                );
+                assert_eq!(contacts(&s.conn), before, "refused before the contact");
+                assert!(fresh.files.is_empty());
+                assert_eq!(write_statuses(&s.conn, s.volume_id), ["interrupted"]);
+
+                // The same size, other bytes: the L2 hash stops it.
+                let label = "RI-BYTES";
+                let (s, _frozen, good, restored) = rotted_then_read_back(label);
+                let mut other = good.clone();
+                other[1] ^= 0xFF;
+                fs::write(&restored, &other).unwrap();
+                let mut fresh = MemStore::new(512 * 1024);
+                let (r, _) = resume(&s, label, &mut fresh, &ResumeAsk::default());
+                let msg = r.expect_err("other bytes stop at the L2 hash").to_string();
+                assert!(
+                    msg.contains("hash mismatch at position")
+                        && msg.contains(&format!("staged at {}", restored.display())),
+                    "{msg}"
+                );
+                assert!(
+                    crate::staging::hash_mismatch_marker(&restored).exists(),
+                    "the file sent is marked"
+                );
+                assert_eq!(write_statuses(&s.conn, s.volume_id), ["aborted"]);
             }
 
             /// Item 215: a write under `--full-confirm --move-to vault` that a

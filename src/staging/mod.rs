@@ -335,7 +335,9 @@ pub(crate) fn stage_set_has_live_slices(status: &str) -> bool {
 /// `volume write` used to keep the slices that still had a path and write
 /// them as the whole unit, and coverage counts writes, not slices — a
 /// partial unit sealed as a full copy. One description per problem, each
-/// naming the slice; the caller names the set.
+/// naming the slice; the caller names the set. By kind
+/// ([`SliceProblems`]), with the slices named, so a remedy needs no second
+/// look at them ([`incomplete_set_remedy_knowing`]).
 ///
 /// **A slice released on its own is not missing** (1.7.0, issue #478;
 /// ADR-0012 item 129): a set that holds a range is released slice by slice
@@ -346,29 +348,13 @@ pub(crate) fn stage_set_has_live_slices(status: &str) -> bool {
 /// rules. Whether a released slice is one a write still needs is the
 /// planner's question (it refuses an owed slice that was released).
 ///
-/// **And a slice marked by a write's hash mismatch** that still does not
-/// match ([`staged_slice_problems_for_write`]'s `mismatched`, after the
-/// rest): what `volume write` refuses, `stage list` shows (ADR-0012 item 349
-/// Q38, #402's intent).
-pub(crate) fn staged_slice_problems(conn: &Connection, stage_set_id: i64) -> Result<Vec<String>> {
-    let SliceProblems {
-        mut on_disk,
-        mismatched,
-    } = slice_problems(conn, stage_set_id, true)?;
-    on_disk.extend(mismatched);
-    Ok(on_disk)
-}
-
-/// What is wrong with a `'staged'` set's slices, as `volume write` judges
-/// them before contact, by kind: missing, unrecorded or the wrong size, and
-/// each slice a write marked when its bytes did not match their recorded
-/// hash ([`mark_hash_mismatch`], W3, ADR-0012 item 347 Q18) that still does
-/// not. A marked slice is hashed again here (the only slice this check reads
-/// in full); one that matches now has its mark removed and is not a problem.
-pub(crate) fn staged_slice_problems_for_write(
-    conn: &Connection,
-    stage_set_id: i64,
-) -> Result<SliceProblems> {
+/// **And a slice marked by a write's hash mismatch** ([`mark_hash_mismatch`],
+/// W3, ADR-0012 item 347 Q18) that still does not match (`mismatched`): a
+/// marked slice is hashed again here (the only slice this check reads in
+/// full); one that matches now has its mark removed and is not a problem.
+/// What `volume write` refuses before contact, `stage list` shows (ADR-0012
+/// item 349 Q38, #402's intent).
+pub(crate) fn staged_slice_problems(conn: &Connection, stage_set_id: i64) -> Result<SliceProblems> {
     slice_problems(conn, stage_set_id, true)
 }
 
@@ -379,6 +365,21 @@ pub(crate) struct SliceProblems {
     pub on_disk: Vec<String>,
     /// Marked by a write's hash mismatch, and still not matching.
     pub mismatched: Vec<String>,
+    /// The `stage_slices` ids of the slices named in either list, in slice
+    /// order (a row count that disagrees names no slice): what a remedy
+    /// asks of each one's holders and of the open sessions that carry it
+    /// (ADR-0012 item 350 Q44).
+    pub bad: Vec<i64>,
+}
+
+impl SliceProblems {
+    /// Every problem, as [`staged_slice_problems`] lists them: those on
+    /// disk, then the marked ones.
+    pub(crate) fn listed(self) -> Vec<String> {
+        let mut all = self.on_disk;
+        all.extend(self.mismatched);
+        all
+    }
 }
 
 fn slice_problems(
@@ -391,10 +392,10 @@ fn slice_problems(
         params![stage_set_id],
         |row| row.get(0),
     )?;
-    let rows: Vec<(i64, i64, Option<String>, bool, String)> = conn
+    let rows: Vec<(i64, i64, Option<String>, bool, String, i64)> = conn
         .prepare(
             "SELECT slice_number, encrypted_bytes, staging_path, released_at IS NOT NULL,
-                    sha256_encrypted
+                    sha256_encrypted, id
              FROM stage_slices
              WHERE stage_set_id = ?1 ORDER BY slice_number",
         )?
@@ -405,6 +406,7 @@ fn slice_problems(
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -419,12 +421,13 @@ fn slice_problems(
             ));
         }
     }
-    for (number, expected, path, released, sha256) in rows {
+    for (number, expected, path, released, sha256, id) in rows {
         if released {
             continue;
         }
         let Some(path) = path else {
             problems.push(format!("slice {number}: no staged file recorded"));
+            out.bad.push(id);
             continue;
         };
         match fs::metadata(&path) {
@@ -432,8 +435,10 @@ fn slice_problems(
                 if check_marks {
                     if let Some(p) = still_mismatched(number, Path::new(&path), &sha256) {
                         out.mismatched.push(p);
+                        out.bad.push(id);
                     }
                 }
+                continue;
             }
             Ok(m) if m.is_file() => problems.push(format!(
                 "slice {number}: {path} is {} bytes, {expected} recorded",
@@ -442,6 +447,7 @@ fn slice_problems(
             Ok(_) => problems.push(format!("slice {number}: {path} is not a file")),
             Err(e) => problems.push(format!("slice {number}: {path}: {e}")),
         }
+        out.bad.push(id);
     }
     Ok(out)
 }
@@ -462,7 +468,7 @@ pub(crate) fn hash_mismatch_marker(slice: &Path) -> PathBuf {
 
 /// Mark `slice` as one whose bytes did not match their recorded hash, with
 /// `what` (the volume that wrote it and its tape file), so the next write
-/// refuses it before the tape moves ([`staged_slice_problems_for_write`]).
+/// refuses it before the tape moves ([`staged_slice_problems`]).
 /// Returns where the mark is.
 pub(crate) fn mark_hash_mismatch(slice: &Path, what: &str) -> std::io::Result<PathBuf> {
     let marker = hash_mismatch_marker(slice);
@@ -480,7 +486,7 @@ fn still_mismatched(number: i64, slice: &Path, sha256: &str) -> Option<String> {
 /// with the staged file `slice` when it is marked and its bytes still do not
 /// hash to `sha256`, worded after a `slice N: ` its caller puts first; `None`
 /// when it carries no mark, or matches again (the mark is then removed).
-/// [`staged_slice_problems_for_write`] asks it of a set's recorded paths;
+/// [`staged_slice_problems`] asks it of a set's recorded paths;
 /// `volume resume` of the paths its session froze (ADR-0012 item 349 Q38).
 pub(crate) fn marked_mismatch(slice: &Path, sha256: &str) -> Option<String> {
     let marker = hash_mismatch_marker(slice);
@@ -567,6 +573,34 @@ pub(crate) fn incomplete_set_remedy(
     unit_status: &str,
     failed_volume_id: Option<i64>,
 ) -> Result<String> {
+    incomplete_set_remedy_knowing(
+        conn,
+        unit_id,
+        unit_name,
+        version,
+        unit_status,
+        failed_volume_id,
+        &[],
+    )
+}
+
+/// [`incomplete_set_remedy`] from a caller that has just judged some slices
+/// itself (ADR-0012 item 350, Q14's nits): `known_bad` are `stage_slices`
+/// ids the caller found missing, the wrong size or marked and still not
+/// matching ([`SliceProblems::bad`], or the slice a send just failed to
+/// hash). [`span_slice_sources`] counts them missing without reading them
+/// again: a marked slice is not hashed a second time, and a mark a send
+/// just made is not removed under the text that names it when the file
+/// happens to hash right again.
+pub(crate) fn incomplete_set_remedy_knowing(
+    conn: &Connection,
+    unit_id: i64,
+    unit_name: &str,
+    version: i64,
+    unit_status: &str,
+    failed_volume_id: Option<i64>,
+    known_bad: &[i64],
+) -> Result<String> {
     let whole = crate::policy::coverage::in_service_copy_of_version_excluding(
         conn,
         unit_id,
@@ -575,19 +609,10 @@ pub(crate) fn incomplete_set_remedy(
     )?;
     let from = match whole {
         Some(from) => vec![from],
-        None => span_slice_sources(conn, unit_id, version, failed_volume_id)?,
+        None => span_slice_sources(conn, unit_id, version, failed_volume_id, known_bad)?,
     };
     Ok(match from.as_slice() {
-        [_, ..] => from
-            .iter()
-            .map(|from| {
-                format!(
-                    "tapectl volume read-slices {unit_name} --from {from} --version \
-                     {version}"
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" && "),
+        [_, ..] => read_back_commands(unit_name, version, &from),
         [] if unit_status == "active" => format!(
             "tapectl stage clean --unit {unit_name} --version {version} --force && \
              tapectl stage create {unit_name} --version {version}"
@@ -613,18 +638,21 @@ pub(crate) fn incomplete_set_remedy(
 /// [`crate::volume::slice_holders::holders_of`]'s in-service holders, a
 /// range holder included, never `failed_volume_id`. In slice order, each
 /// slice not yet covered takes the source that holds the most of the slices
-/// still uncovered, the first such in `holders_of`'s order.
+/// still uncovered, the first such in `holders_of`'s order. A slice in
+/// `known_bad` is missing without a look at its file
+/// ([`incomplete_set_remedy_knowing`]).
 fn span_slice_sources(
     conn: &Connection,
     unit_id: i64,
     version: i64,
     failed_volume_id: Option<i64>,
+    known_bad: &[i64],
 ) -> Result<Vec<String>> {
     use crate::volume::slice_holders::{self, Standing};
 
-    let slices: Vec<(i64, Option<String>, String)> = conn
+    let slices: Vec<(i64, i64, Option<String>, String)> = conn
         .prepare(
-            "SELECT sl.encrypted_bytes, sl.staging_path, sl.sha256_encrypted
+            "SELECT sl.id, sl.encrypted_bytes, sl.staging_path, sl.sha256_encrypted
              FROM stage_slices sl
              JOIN stage_sets ss ON ss.id = sl.stage_set_id
              JOIN snapshots s ON s.id = ss.snapshot_id
@@ -634,11 +662,12 @@ fn span_slice_sources(
              ORDER BY ss.id, sl.slice_number",
         )?
         .query_map(params![unit_id, version], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
         .collect::<std::result::Result<_, _>>()?;
     // Whole by size, and not marked by a write's hash mismatch that still
-    // stands ([`marked_mismatch`] hashes only a marked slice).
+    // stands ([`marked_mismatch`] hashes only a marked slice); a slice the
+    // caller judged bad is not looked at again.
     let staged_whole = |path: &Option<String>, expected: i64, sha256: &str| {
         path.as_deref().is_some_and(|p| {
             fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() as i64 == expected)
@@ -648,8 +677,8 @@ fn span_slice_sources(
 
     // Each missing slice and the labels of the volumes that may source it.
     let mut missing: Vec<Vec<String>> = Vec::new();
-    for (expected, path, sha256) in &slices {
-        if staged_whole(path, *expected, sha256) {
+    for (id, expected, path, sha256) in &slices {
+        if !known_bad.contains(id) && staged_whole(path, *expected, sha256) {
             continue;
         }
         let sources: Vec<String> = slice_holders::holders_of(conn, sha256)?
@@ -664,8 +693,16 @@ fn span_slice_sources(
         missing.push(sources);
     }
 
+    Ok(cover(&missing))
+}
+
+/// The sources that cover every slice of `missing` (each slice's possible
+/// sources): in slice order, each slice not yet covered takes the source
+/// that holds the most of the slices still uncovered, the first such in its
+/// own order.
+fn cover(missing: &[Vec<String>]) -> Vec<String> {
     let mut chosen: Vec<String> = Vec::new();
-    for sources in &missing {
+    for sources in missing {
         if sources.iter().any(|s| chosen.contains(s)) {
             continue;
         }
@@ -684,7 +721,47 @@ fn span_slice_sources(
             .cloned();
         chosen.extend(best);
     }
-    Ok(chosen)
+    chosen
+}
+
+/// `volume read-slices --from` each of `from`, for `unit_name`'s version
+/// `version`: one command per volume, chained with ` && `.
+pub(crate) fn read_back_commands(unit_name: &str, version: i64, from: &[String]) -> String {
+    from.iter()
+        .map(|from| {
+            format!("tapectl volume read-slices {unit_name} --from {from} --version {version}")
+        })
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
+/// The volumes `volume read-slices --from` brings these very slice rows back
+/// from (ADR-0012 item 350 Q44), chosen as [`span_slice_sources`] chooses:
+/// each row's in-service holders
+/// ([`crate::volume::slice_holders::holders_of_row`], a range holder
+/// included). `None` when any of them has none. An interrupted write
+/// session sends each slice from where the catalog records it once
+/// read-slices has brought it back to a path of its own, so with these the
+/// session can be continued; a copy of another stage set of the same version
+/// restores other rows, which the session does not send.
+pub(crate) fn read_back_sources(
+    conn: &Connection,
+    stage_slice_ids: &[i64],
+) -> Result<Option<Vec<String>>> {
+    use crate::volume::slice_holders::{self, Standing};
+    let mut missing: Vec<Vec<String>> = Vec::new();
+    for id in stage_slice_ids {
+        let sources: Vec<String> = slice_holders::holders_of_row(conn, *id)?
+            .into_iter()
+            .filter(|h| h.standing == Standing::InService)
+            .map(|h| h.label)
+            .collect();
+        if sources.is_empty() {
+            return Ok(None);
+        }
+        missing.push(sources);
+    }
+    Ok(Some(cover(&missing)))
 }
 
 /// Full stage pipeline: validate → tar → cut → pack → encrypt → checksums.
@@ -7283,7 +7360,7 @@ mod tests {
             .unwrap();
         }
 
-        let problems = staged_slice_problems(&conn, 1).unwrap();
+        let problems = staged_slice_problems(&conn, 1).unwrap().listed();
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(
             problems[0].starts_with("slice 2:"),
@@ -7296,7 +7373,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            staged_slice_problems(&conn, 1).unwrap(),
+            staged_slice_problems(&conn, 1).unwrap().listed(),
             ["slice 2: no staged file recorded"],
             "a NULL path with no released_at is still refused"
         );
@@ -7307,7 +7384,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            staged_slice_problems(&conn, 1).unwrap().is_empty(),
+            staged_slice_problems(&conn, 1).unwrap().listed().is_empty(),
             "released slices are accepted, and slice 3's file is whole"
         );
     }

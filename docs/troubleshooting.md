@@ -2304,21 +2304,32 @@ a write with Logical Block Protection armed (ADR-0012 item 174; the message
 begins `on the re-send after a refusal under Logical Block Protection`). That
 one exits 4 and leaves the session open, not aborted. The slice is named and
 marked in the same way. `volume resume` refuses a marked slice of its session
-before the tape moves, naming it, while it still does not match. Replacing the
-slice does not let the session go on: the session sends each slice from the
-path it recorded when it was planned, and a slice staged again, or read back
-with `volume read-slices` (which puts it at a path of its own), is not there.
-So clear the session first, then replace the slice and write the volume again.
-The message gives the command that replaces the slice: `volume read-slices`
-from a sealed copy when there is one, or else staging it again:
+before the tape moves, naming it, while it still does not match.
+
+When a sealed copy holds the slice (a write of the same staged set that
+recorded it on its tape), read it back, then resume. `volume read-slices`
+puts the same ciphertext at a path of its own and records that path in the
+catalog. `volume resume` sends each slice from where the catalog records it
+when that is not the path the session froze, after checking its size against
+what the session recorded; its hash is checked against the session's record
+as it streams, as every slice's is (ADR-0012 item 350). The message names the
+copy:
 
 ```bash
-tapectl volume abort <label>
 tapectl volume read-slices <unit> --from <sealed copy> --version <n>
-tapectl volume write <label>
+tapectl volume resume <label>
 ```
 
-or, with no sealed copy:
+A slice read back whose size is not the one the session recorded is refused
+before the drive is touched, naming the file; the session stays
+`interrupted`.
+
+With no sealed copy of the slice, the session cannot go on: a slice staged
+again is new ciphertext, which cannot match the hash the session already
+recorded on its tape. So clear the session first, then replace the slice and
+write the volume again. The message gives the command that replaces the
+slice (`volume read-slices` from a sealed copy of the version when there is
+one, or else staging it again):
 
 ```bash
 tapectl volume abort <label>
@@ -2328,7 +2339,11 @@ tapectl volume write <label>
 ```
 
 A slice marked by any write is refused in the same way by the `volume resume`
-of any open session that would send it, with the same three steps.
+of any open session that would send it, with the same steps. `tapectl stage
+list` gives the same remedy for a set whose slice an open session carries,
+for every such session: the read-back and a `volume resume` of each
+interrupted one, or else an abort of each, the replacement, and a `volume
+write` of each.
 
 What an abort leaves behind:
 
