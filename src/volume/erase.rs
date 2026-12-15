@@ -2584,7 +2584,7 @@ mod tests {
     /// leaves in the catalog, so it is read here from the real command.
     #[test]
     fn volume_unretire_refuses_after_an_erase_that_reached_the_tape_and_was_not_recorded() {
-        use crate::cli::operations::{volume_retire, volume_unretire};
+        use crate::cli::volume::{volume_retire, volume_unretire};
         for (fails_part_way, confirm) in [(true, "L6-0001"), (false, "L6-0002")] {
             let conn = crate::db::open_memory().unwrap();
             let c = add_cartridge(&conn, "L6-0001", SERIAL, "in_use");
@@ -2644,9 +2644,8 @@ mod tests {
     /// File 0's uuid resolved, and the guard finds the erase by it.
     #[test]
     fn both_unretires_refuse_after_a_part_way_erase_of_a_cartridge_with_no_serial() {
-        use crate::cli::operations::{
-            cartridge_retire, cartridge_unretire, volume_retire, volume_unretire,
-        };
+        use crate::cli::cartridge::{cartridge_retire, cartridge_unretire};
+        use crate::cli::volume::{volume_retire, volume_unretire};
         for by_cartridge in [false, true] {
             let conn = crate::db::open_memory().unwrap();
             let c = add_cartridge_without_serial(&conn, "BC0001", "in_use");
@@ -3195,14 +3194,14 @@ mod tests {
         .to_string();
         assert!(msg.contains("mark-erased L6-0009 --force"), "{msg}");
 
-        let unforced = crate::cli::operations::cartridge_mark_erased(
+        let unforced = crate::cli::cartridge::cartridge_mark_erased(
             &conn,
             "L6-0009",
             false,
             crate::cli::Globals::default(),
         );
         assert!(unforced.is_err(), "the flag is needed from in_use");
-        crate::cli::operations::cartridge_mark_erased(
+        crate::cli::cartridge::cartridge_mark_erased(
             &conn,
             "L6-0009",
             true,
@@ -3261,7 +3260,7 @@ mod tests {
         assert!(msg.contains("it counts as a live copy"), "{msg}");
         assert!(msg.contains("mark-erased L6-0009 --force"), "{msg}");
 
-        let floor = crate::cli::operations::cartridge_mark_erased(
+        let floor = crate::cli::cartridge::cartridge_mark_erased(
             &conn,
             "L6-0009",
             true,

@@ -1,7 +1,7 @@
 //! The volume commands of the retire family (R3, #618; ADR-0012 items 329
 //! and 331): `volume retire` and `volume unretire`, each as a `plan` that
 //! reads the facts and writes nothing, and an `apply` that commits them. The
-//! CLI (`cli::operations`) keeps every print, the `--json` and the prompt.
+//! CLI (`cli::volume::retire`) keeps every print, the `--json` and the prompt.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -256,7 +256,7 @@ pub(crate) fn apply_unretire(conn: &Connection, unretire: &Unretire) -> Result<V
 }
 
 /// How `volume retire` gave a volume up, read back from what it recorded,
-/// and what [`crate::cli::operations::volume_unretire`] puts back
+/// and what [`crate::cli::volume::volume_unretire`] puts back
 /// ([`plan_volume_return`]).
 pub(crate) struct VolumeReturn {
     /// The status the volume had before the retirement, to write back.
@@ -271,7 +271,7 @@ pub(crate) struct VolumeReturn {
 type Retirement = (i64, String, Option<String>, Option<String>, String);
 
 /// Read what `volume retire` recorded of `vol_id`'s retirement and decide
-/// whether [`crate::cli::operations::volume_unretire`] may undo it, or refuse, naming why. Read
+/// whether [`crate::cli::volume::volume_unretire`] may undo it, or refuse, naming why. Read
 /// again inside the transaction that writes the change.
 fn plan_volume_return(conn: &Connection, vol_id: i64, label: &str) -> Result<VolumeReturn> {
     let status: String = conn.query_row(

@@ -3449,7 +3449,7 @@ mod tests {
     fn snapshot_delete_still_refuses_a_held_sets_snapshot() {
         let s = scene(1);
         held_after_erase(&s, &s.keepsake, "NEW");
-        let err = crate::cli::operations::snapshot_delete(&s.w.conn, "keepsake", 1, true, false)
+        let err = crate::cli::snapshot::snapshot_delete(&s.w.conn, "keepsake", 1, true, false)
             .expect_err("a snapshot with a completed write cannot be deleted");
         assert!(err.to_string().contains("completed write"), "{err}");
         assert_eq!(set_status(&s.w.conn, s.keepsake.stage_set_id), "staged");
@@ -4659,7 +4659,7 @@ mod tests {
     fn every_other_retire_path_still_refuses_a_single_copy_volume() {
         let s = scene(1);
         let c = &s.w.conn;
-        let msg = crate::cli::operations::volume_retire(
+        let msg = crate::cli::volume::volume_retire(
             c,
             &s.w.config,
             "SRC",
@@ -4678,7 +4678,7 @@ mod tests {
             msg.contains("no copy on another volume"),
             "compact-finish: {msg}"
         );
-        let msg = crate::cli::operations::cartridge_retire(
+        let msg = crate::cli::cartridge::cartridge_retire(
             c,
             &s.w.config,
             "CART-1",
@@ -4695,7 +4695,7 @@ mod tests {
             msg.contains("LAST eligible copy"),
             "cartridge retire: {msg}"
         );
-        let msg = crate::cli::operations::cartridge_mark_erased(
+        let msg = crate::cli::cartridge::cartridge_mark_erased(
             c,
             "CART-1",
             true,
@@ -5408,7 +5408,7 @@ mod tests {
             ),
             1
         );
-        crate::cli::operations::cartridge_mark_erased(
+        crate::cli::cartridge::cartridge_mark_erased(
             &s.w.conn,
             "CART-1",
             false,

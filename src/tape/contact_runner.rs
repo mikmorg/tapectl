@@ -2322,6 +2322,7 @@ mod tests {
     /// (A `#[cfg(test)]` module inline in a file's production region, such
     /// as write.rs's `shared_place_log`, is cut like any other, issue #654.)
     const TEST_ONLY_FILES: &[&str] = &[
+        "cli/remedy_commands.rs",
         "crypto/cctv_tests.rs",
         "for_location/two_places_proofs.rs",
         "staging/plaintext_audit.rs",

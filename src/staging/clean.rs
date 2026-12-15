@@ -3302,9 +3302,7 @@ mod tests {
     /// is the same set with no session.
     #[test]
     fn staging_status_remedy_inside_an_open_session_starts_with_volume_abort() {
-        use crate::cli::operations::remedy_commands::{
-            assert_names_parsing_commands, assert_parses,
-        };
+        use crate::cli::remedy_commands::{assert_names_parsing_commands, assert_parses};
         // A set with a marked slice and a write row `status` on V-PAUSED,
         // whose session carries the slice when `carries`; its remedy.
         let remedy_with = |status: &str, unit_status: &str, carries: bool| -> String {
@@ -3381,7 +3379,7 @@ mod tests {
     /// `volume resume` cannot continue, is still aborted and written again.
     #[test]
     fn staging_status_names_every_open_session_that_carries_the_bad_slice() {
-        use crate::cli::operations::remedy_commands::assert_parses;
+        use crate::cli::remedy_commands::assert_parses;
         let (conn, stage_set_id, files, _dir) = seed_span(2);
         let (one, two) = (
             slice_id(&conn, stage_set_id, 1),

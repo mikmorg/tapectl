@@ -3,7 +3,7 @@
 //! cartridge commands of the retire family (R3, #618): `cartridge retire`,
 //! `cartridge mark-erased` and `cartridge unretire`, each as a `plan` that
 //! reads the facts and writes nothing and an `apply` that commits them; the
-//! CLI (`cli::operations`) keeps every print, the `--json` and the prompt.
+//! CLI (`cli::cartridge`) keeps every print, the `--json` and the prompt.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -945,7 +945,7 @@ pub(crate) fn apply_unretire(conn: &Connection, unretire: &CartridgeUnretire) ->
 /// writing that straight back trips it (issue #250).
 const LEGAL_VOLUME_STATUSES: [&str; 5] = ["initialized", "active", "retired", "erased", "sealed"];
 
-/// What [`crate::cli::operations::cartridge_unretire`] should do with one volume's pre-retirement
+/// What [`crate::cli::cartridge::cartridge_unretire`] should do with one volume's pre-retirement
 /// status, recovered from the `events` audit trail (issue #250).
 struct VolumeUnretirePlan {
     /// `Some(status)` when a legal status was recovered and should be
@@ -969,7 +969,7 @@ struct VolumeUnretirePlan {
 }
 
 /// Reads the most recent `action = 'retired', field = 'status'` event for
-/// `vol_id` and decides what [`crate::cli::operations::cartridge_unretire`] should restore.
+/// `vol_id` and decides what [`crate::cli::cartridge::cartridge_unretire`] should restore.
 ///
 /// Three shapes, all reachable purely from history already on disk (no new
 /// column, no migration):

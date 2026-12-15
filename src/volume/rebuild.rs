@@ -2177,7 +2177,7 @@ fn insert_all(
     supplement: &Supplement,
     report: &mut RebuildReport,
 ) -> Result<Inserted> {
-    // Resolved the same way `cli::operations::volume_import` does, falling
+    // Resolved the same way `cli::volume::volume_import` does, falling
     // back to the type string — never an invented name like "rebuilt", which
     // would put a backend in the catalog that no config declares.
     let backend_name = backend_name.unwrap_or("lto");

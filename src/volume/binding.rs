@@ -3375,7 +3375,7 @@ mod tests {
             "{err}"
         );
         assert!(
-            crate::cli::operations::cartridge_mark_erased(
+            crate::cli::cartridge::cartridge_mark_erased(
                 &conn,
                 "BC002",
                 false,
@@ -3384,7 +3384,7 @@ mod tests {
             .is_err(),
             "unattended, the bare spelling is refused"
         );
-        crate::cli::operations::cartridge_mark_erased(
+        crate::cli::cartridge::cartridge_mark_erased(
             &conn,
             "BC002",
             true,
@@ -3409,7 +3409,7 @@ mod tests {
     /// exist before the two commands run.
     #[test]
     fn the_unwitnessed_displacement_remedy_names_both_halves_and_the_zero_floor() {
-        use crate::cli::operations::remedy_commands;
+        use crate::cli::remedy_commands;
         use crate::destructive::refuse_last_eligible_copy;
         let conn = db::open_memory().unwrap();
         register(&conn, "BC002", "LTO-6", None, "available");

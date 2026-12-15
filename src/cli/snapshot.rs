@@ -4,6 +4,7 @@ use serde::Serialize;
 
 use crate::cli::Globals;
 use crate::config::{Config, TapectlPaths};
+use crate::db::queries;
 use crate::error::{Result, TapectlError};
 use crate::staging;
 
@@ -577,7 +578,7 @@ pub fn run(
         }
 
         SnapshotCommands::Diff { name, v1, v2 } => {
-            crate::cli::operations::snapshot_diff(conn, name, *v1, *v2, json_output)?;
+            snapshot_diff(conn, name, *v1, *v2, json_output)?;
         }
 
         SnapshotCommands::Delete {
@@ -634,7 +635,7 @@ pub fn run(
                 }
                 return Ok(());
             }
-            crate::cli::operations::snapshot_delete(conn, name, *version, *force, json_output)?;
+            snapshot_delete(conn, name, *version, *force, json_output)?;
         }
 
         SnapshotCommands::Purge { name, version } => {
@@ -668,7 +669,7 @@ pub fn run(
                 }
                 return Ok(());
             }
-            crate::cli::operations::snapshot_purge(conn, name, *version, json_output)?;
+            snapshot_purge(conn, name, *version, json_output)?;
         }
 
         SnapshotCommands::MarkReclaimable {
@@ -692,9 +693,7 @@ pub fn run(
             // consent `--force` is here — `consent::confirm`'s
             // non-interactive refusal tells the operator to re-run with
             // `--yes`, which is only true if it arrives.
-            crate::cli::operations::snapshot_mark_reclaimable(
-                conn, config, name, *version, *force, globals,
-            )?;
+            snapshot_mark_reclaimable(conn, config, name, *version, *force, globals)?;
         }
 
         SnapshotCommands::List { unit, status } => {
@@ -753,6 +752,228 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// Purge a reclaimable snapshot (remove its `files` rows, mark purged).
+pub fn snapshot_purge(
+    conn: &Connection,
+    unit_name: &str,
+    version: i64,
+    json_output: bool,
+) -> Result<()> {
+    let purge = crate::destructive::snapshot::plan_purge(conn, unit_name, version)?;
+    crate::destructive::snapshot::apply_purge(conn, &purge)?;
+
+    if json_output {
+        crate::render::print_json(
+            &serde_json::json!({"unit": unit_name, "version": version, "status": "purged"}),
+        );
+    } else {
+        println!("snapshot {unit_name} v{version} purged");
+    }
+    Ok(())
+}
+
+/// Delete an unwritten snapshot.
+pub fn snapshot_delete(
+    conn: &Connection,
+    unit_name: &str,
+    version: i64,
+    force: bool,
+    json_output: bool,
+) -> Result<()> {
+    let delete = crate::destructive::snapshot::plan_delete(conn, unit_name, version, force)?;
+    let status = crate::destructive::snapshot::apply_delete(conn, delete)?;
+
+    if json_output {
+        crate::render::print_json(&serde_json::json!({
+            "unit": unit_name,
+            "version": version,
+            "deleted": true,
+        }));
+    } else {
+        println!("snapshot {unit_name} v{version} deleted (was: {status})");
+    }
+    Ok(())
+}
+
+/// Mark a snapshot as reclaimable with enforced preconditions.
+pub fn snapshot_mark_reclaimable(
+    conn: &Connection,
+    config: &Config,
+    unit_name: &str,
+    version: i64,
+    force: bool,
+    globals: Globals,
+) -> Result<()> {
+    let Globals {
+        json: json_output,
+        yes: assume_yes,
+        ..
+    } = globals;
+    let reclaim =
+        crate::destructive::snapshot::plan_mark_reclaimable(conn, config, unit_name, version)?;
+    let status = &reclaim.status;
+
+    // Issue #90: the preconditions live in `policy::reclaimable::assess`,
+    // not here, so that `report reclaimable` measures releasability with
+    // this exact code rather than a second copy of it.
+    //
+    // Issue #348: a failed precondition is ADR-0008 Tier 2 — degraded
+    // coverage the operator may knowingly accept — so it goes through the
+    // one consent gate (`cli::consent::confirm`: a terminal asks, `--force`
+    // or the global `--yes` confirms in advance, a non-interactive run
+    // without either refuses with the fact), as `unit mark-tape-only`'s
+    // does. `Blocked.reason` is that fact. The policy is resolved even
+    // under `--force`: a gate that greenlights deletion must not guess at a
+    // policy it cannot read.
+    //
+    // One blocker is NOT a coverage shortfall: no current version supersedes
+    // this one, so marking it reclaimable would release the unit's only
+    // current version. Before #348 nothing but an explicit `--force` passed
+    // it, and the #348 reroute must not widen that — so it stays a refusal
+    // that neither a terminal's "y" nor the global `--yes` can answer
+    // (review of 2026-09-29).
+    if let crate::policy::reclaimable::ReclaimVerdict::Blocked {
+        reason,
+        superseding_version,
+        ..
+    } = &reclaim.verdict
+    {
+        match superseding_version {
+            None if !force => {
+                return Err(TapectlError::Other(format!(
+                    "{reason} — marking it reclaimable would release \"{unit_name}\"'s only \
+                     current version. That is not a shortfall a prompt or --yes can accept; \
+                     only an explicit --force overrides it."
+                )));
+            }
+            None => {}
+            Some(_) => crate::cli::consent::confirm(
+                &format!("mark snapshot \"{unit_name}\" v{version} reclaimable"),
+                &[
+                    reason.clone(),
+                    "(`--force` or `--yes` confirms this in advance)".to_string(),
+                ],
+                force || assume_yes,
+            )?,
+        }
+    }
+
+    crate::destructive::snapshot::apply_mark_reclaimable(conn, &reclaim)?;
+
+    if json_output {
+        crate::render::print_json(
+            &serde_json::json!({"unit": unit_name, "version": version, "status": "reclaimable"}),
+        );
+    } else {
+        println!("snapshot {unit_name} v{version} marked reclaimable (was: {status})");
+    }
+    Ok(())
+}
+
+/// Snapshot diff: compare two versions of a unit.
+pub fn snapshot_diff(
+    conn: &Connection,
+    unit_name: &str,
+    v1: i64,
+    v2: i64,
+    json_output: bool,
+) -> Result<()> {
+    let unit = queries::get_unit_by_name(conn, unit_name)?
+        .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
+
+    let snap1_id: i64 = conn
+        .query_row(
+            "SELECT id FROM snapshots WHERE unit_id = ?1 AND version = ?2",
+            params![unit.id, v1],
+            |row| row.get(0),
+        )
+        .map_err(|_| TapectlError::Other(format!("snapshot v{v1} not found")))?;
+
+    let snap2_id: i64 = conn
+        .query_row(
+            "SELECT id FROM snapshots WHERE unit_id = ?1 AND version = ?2",
+            params![unit.id, v2],
+            |row| row.get(0),
+        )
+        .map_err(|_| TapectlError::Other(format!("snapshot v{v2} not found")))?;
+
+    // Get files from both snapshots
+    let files1 = get_file_map(conn, snap1_id)?;
+    let files2 = get_file_map(conn, snap2_id)?;
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut modified = Vec::new();
+    let mut unchanged = 0;
+
+    for (path, (size2, hash2)) in &files2 {
+        match files1.get(path) {
+            None => added.push((path.clone(), *size2)),
+            Some((size1, hash1)) => {
+                if hash1 != hash2 || size1 != size2 {
+                    modified.push((path.clone(), *size1, *size2));
+                } else {
+                    unchanged += 1;
+                }
+            }
+        }
+    }
+    for path in files1.keys() {
+        if !files2.contains_key(path) {
+            removed.push((path.clone(), files1[path].0));
+        }
+    }
+
+    if json_output {
+        crate::render::print_json(&serde_json::json!({
+            "unit": unit_name, "v1": v1, "v2": v2,
+            "added": added.len(), "removed": removed.len(),
+            "modified": modified.len(), "unchanged": unchanged,
+        }));
+    } else {
+        println!("diff {} v{v1} → v{v2}:", unit_name);
+        for (path, size) in &added {
+            println!("  + {path} ({size} bytes)");
+        }
+        for (path, size) in &removed {
+            println!("  - {path} ({size} bytes)");
+        }
+        for (path, old_size, new_size) in &modified {
+            println!("  ~ {path} ({old_size} → {new_size} bytes)");
+        }
+        println!(
+            "  {} added, {} removed, {} modified, {unchanged} unchanged",
+            added.len(),
+            removed.len(),
+            modified.len(),
+        );
+    }
+    Ok(())
+}
+
+fn get_file_map(
+    conn: &Connection,
+    snapshot_id: i64,
+) -> Result<std::collections::HashMap<String, (i64, Option<String>)>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT p.path, fv.size_bytes, fv.sha256 FROM {}
+         WHERE fv.snapshot_id = ?1 AND fv.kind <> 0",
+        crate::db::files::VERSION_FILES
+    ))?;
+    let map = stmt
+        .query_map(params![snapshot_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    crate::db::files::sha256_column(row.get(2)?),
+                ),
+            ))
+        })?
+        .collect::<std::result::Result<std::collections::HashMap<_, _>, _>>()?;
+    Ok(map)
 }
 
 #[cfg(test)]
@@ -1040,6 +1261,1304 @@ mod tests {
         assert!(
             matches!(err, TapectlError::WithJson { .. }),
             "--json carries the document: {err:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod command_tests {
+    use super::*;
+    use crate::cli::operations::tests::{insert_file, volume_retire_consent};
+    use crate::destructive::BEFORE_THE_COMMIT;
+    use std::fs;
+    use std::path::Path;
+
+    mod adr0004_copy_eligibility {
+        use super::*;
+
+        /// tenant + unit + TWO snapshots: v1 ('current', the one to be
+        /// marked reclaimable -- a newer version never demotes its
+        /// predecessor, issue #362) and v2 ('current', the superseding
+        /// snapshot whose coverage `snapshot_mark_reclaimable` actually
+        /// measures) + v2's 'staged' stage_set completed-written to two
+        /// volumes, same SEALED / `second_volume_status` shape as
+        /// `setup_unit_with_two_volumes`. Returns (conn, unit_id).
+        fn setup_reclaimable_fixture(name: &str, second_volume_status: &str) -> (Connection, i64) {
+            let conn = crate::db::open_memory().unwrap();
+            conn.execute(
+                "INSERT INTO tenants (name, is_operator, status) VALUES ('t', 0, 'active')",
+                [],
+            )
+            .unwrap();
+            let tid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
+                 VALUES (?1, ?2, ?3, 'mtime_size', 1, 'active')",
+                params![format!("uuid-{name}"), name, tid],
+            )
+            .unwrap();
+            let unit_id = conn.last_insert_rowid();
+
+            conn.execute(
+                "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+                 VALUES (?1, 1, 'full', 'current', '/src')",
+                params![unit_id],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+                 VALUES (?1, 2, 'full', 'current', '/src')",
+                params![unit_id],
+            )
+            .unwrap();
+            let snap2_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO stage_sets (snapshot_id, status, slice_size) VALUES (?1, 'staged', 524288)",
+                params![snap2_id],
+            )
+            .unwrap();
+            let stage_set_id = conn.last_insert_rowid();
+
+            conn.execute(
+                &format!(
+                    "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
+                     VALUES ('{name}-SEALED', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed')"
+                ),
+                [],
+            )
+            .unwrap();
+            let vol1_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 VALUES (?1, ?2, ?3, 'completed')",
+                params![stage_set_id, snap2_id, vol1_id],
+            )
+            .unwrap();
+
+            // Issue #242: 'quarantined' is a condition now, not a status --
+            // translate it onto `observed_condition`, leaving `status` at
+            // 'sealed'.
+            let (status_value, condition_value) = if second_volume_status == "quarantined" {
+                ("sealed", "quarantined")
+            } else {
+                (second_volume_status, "ok")
+            };
+            conn.execute(
+                &format!(
+                    "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status, observed_condition)
+                     VALUES ('{name}-OTHER', 'lto', 'lto0', 'LTO-6', 2500000000000, '{status_value}', '{condition_value}')"
+                ),
+                [],
+            )
+            .unwrap();
+            let vol2_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 VALUES (?1, ?2, ?3, 'completed')",
+                params![stage_set_id, snap2_id, vol2_id],
+            )
+            .unwrap();
+
+            (conn, unit_id)
+        }
+
+        /// A version no current version supersedes is the unit's only current
+        /// version: marking it reclaimable is not a coverage shortfall the
+        /// #348 consent gate may accept. `--yes` (and so a terminal's "y",
+        /// which the same gate would take) must not pass it; only an
+        /// explicit `--force` does, as before #348 (review of 2026-09-29).
+        #[test]
+        fn mark_reclaimable_without_a_superseder_is_force_only_not_yes() {
+            let conn = crate::db::open_memory().unwrap();
+            conn.execute(
+                "INSERT INTO tenants (name, is_operator, status) VALUES ('t', 0, 'active')",
+                [],
+            )
+            .unwrap();
+            let tid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
+                 VALUES ('uuid-only', 'only-version', ?1, 'mtime_size', 1, 'active')",
+                params![tid],
+            )
+            .unwrap();
+            let unit_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+                 VALUES (?1, 1, 'full', 'current', '/src')",
+                params![unit_id],
+            )
+            .unwrap();
+            let config = Config::default();
+
+            let err = snapshot_mark_reclaimable(
+                &conn,
+                &config,
+                "only-version",
+                1,
+                false,
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("--yes must not release the only current version");
+            assert!(
+                err.to_string().contains("only an explicit --force"),
+                "{err}"
+            );
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM snapshots WHERE unit_id = ?1 AND version = 1",
+                    params![unit_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "current", "a refused mark must change nothing");
+
+            snapshot_mark_reclaimable(&conn, &config, "only-version", 1, true, Globals::default())
+                .expect("an explicit --force still overrides it");
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM snapshots WHERE unit_id = ?1 AND version = 1",
+                    params![unit_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "reclaimable");
+        }
+
+        fn mark_reclaimable_refuses_for_status(status: &str) {
+            let name = format!("rec-{status}");
+            // `Config::default()`'s `resolved.required_locations` stays
+            // empty (no archive_set bound to this unit), so the location
+            // precondition is skipped entirely and only the copy-count
+            // precondition under test can refuse.
+            let config = Config::default();
+            let (conn, _unit_id) = setup_reclaimable_fixture(&name, status);
+            let err = snapshot_mark_reclaimable(&conn, &config, &name, 1, false, Globals::default()).expect_err(
+                &format!(
+                    "a {status} second volume must not count toward the superseding snapshot's coverage"
+                ),
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("has 1 copies, needs 2"),
+                "status {status}: {msg}"
+            );
+        }
+
+        #[test]
+        fn mark_reclaimable_refuses_when_second_volume_is_quarantined() {
+            mark_reclaimable_refuses_for_status("quarantined");
+        }
+
+        #[test]
+        fn mark_reclaimable_refuses_when_second_volume_is_retired() {
+            mark_reclaimable_refuses_for_status("retired");
+        }
+
+        #[test]
+        fn mark_reclaimable_refuses_when_second_volume_is_erased() {
+            mark_reclaimable_refuses_for_status("erased");
+        }
+
+        #[test]
+        fn mark_reclaimable_counts_two_sealed_volumes_as_two() {
+            let (conn, _unit_id) = setup_reclaimable_fixture("rec-both-sealed", "sealed");
+            let config = Config::default();
+            snapshot_mark_reclaimable(
+                &conn,
+                &config,
+                "rec-both-sealed",
+                1,
+                false,
+                Globals::default(),
+            )
+            .expect("two sealed volumes on the superseding snapshot must satisfy min_copies=2");
+        }
+
+        /// Issue #348: a failed precondition is ADR-0008 Tier 2, asked
+        /// through `cli::consent::confirm`, and `--force` is the advance
+        /// consent — the one path through the gate a non-interactive run
+        /// has besides `--yes`. Superseding v2 has 1 copy against
+        /// `min_copies` 2 (its other volume is retired): refused without
+        /// `--force` (`mark_reclaimable_refuses_when_second_volume_is_retired`),
+        /// marked with it.
+        #[test]
+        fn mark_reclaimable_with_force_proceeds_past_a_failed_precondition() {
+            let name = "rec-forced";
+            let (conn, unit_id) = setup_reclaimable_fixture(name, "retired");
+            let config = Config::default();
+            snapshot_mark_reclaimable(&conn, &config, name, 1, true, Globals::default())
+                .expect("--force confirms a Tier-2 shortfall in advance");
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM snapshots WHERE unit_id = ?1 AND version = 1",
+                    params![unit_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "reclaimable");
+        }
+
+        /// Issue #348: `--force` waives a shortfall it has been told about,
+        /// not a policy nobody can read. The preconditions are assessed
+        /// under `--force` too (before #348 `--force` skipped them
+        /// entirely), so a policy that cannot be resolved refuses, naming
+        /// the layer that broke — as `unit mark-tape-only`, which also
+        /// resolves before its gate, does. Deliberate: this gate greenlights
+        /// deleting a version's data.
+        #[test]
+        fn mark_reclaimable_with_force_still_refuses_a_policy_it_cannot_resolve() {
+            let name = "rec-unresolvable";
+            let (conn, unit_id) = setup_reclaimable_fixture(name, "retired");
+            let mut config = Config::default();
+            config.defaults.slice_size = "not-a-size".to_string();
+            let err = snapshot_mark_reclaimable(&conn, &config, name, 1, true, Globals::default())
+                .expect_err("an unresolvable policy is not waived by --force");
+            assert!(
+                matches!(err, TapectlError::PolicyUnresolvable { .. }),
+                "refused on the policy, not the shortfall: {err}"
+            );
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM snapshots WHERE unit_id = ?1 AND version = 1",
+                    params![unit_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "current", "nothing was marked");
+        }
+
+        /// Issue #348: the consent gate's non-interactive refusal says
+        /// "re-run with --yes to proceed", which is true only if the global
+        /// `--yes` reaches the handler — so this goes through
+        /// `cli::snapshot::run`, the dispatch `main` calls with the `Globals` it builds from `cli.yes`,
+        /// not the handler. (`cfg(test)` makes stdin a non-terminal.)
+        #[test]
+        fn mark_reclaimable_through_dispatch_takes_the_global_yes() {
+            use crate::cli::snapshot::{run, SnapshotCommands};
+            let tmp = tempfile::TempDir::new().unwrap();
+            let paths = TapectlPaths::new(tmp.path().to_path_buf());
+            let config = Config::default();
+            let mark = |name: &str| SnapshotCommands::MarkReclaimable {
+                name: name.to_string(),
+                version: 1,
+                force: false,
+            };
+
+            let (conn, _) = setup_reclaimable_fixture("rec-no-yes", "retired");
+            let err = run(
+                &conn,
+                &paths,
+                &config,
+                &mark("rec-no-yes"),
+                Globals::default(),
+            )
+            .expect_err("neither --force nor --yes: a non-interactive run refuses");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("refused: non-interactive session")
+                    && msg.contains("re-run with --yes")
+                    && msg.contains("has 1 copies, needs 2")
+                    && msg.contains("(`--force` or `--yes` confirms this in advance)"),
+                "the refusal names the shortfall and both ways to confirm: {msg}"
+            );
+
+            let (conn, unit_id) = setup_reclaimable_fixture("rec-yes", "retired");
+            run(
+                &conn,
+                &paths,
+                &config,
+                &mark("rec-yes"),
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("the global --yes confirms the shortfall in advance");
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM snapshots WHERE unit_id = ?1 AND version = 1",
+                    params![unit_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "reclaimable");
+        }
+    }
+
+    /// Issue #90 (re-scoped): `report reclaimable` and `snapshot
+    /// mark-reclaimable` must never disagree about what is releasable.
+    /// They share `policy::reclaimable::assess`; these tests are the
+    /// property that sharing exists to guarantee.
+    mod supersedable_agreement {
+        use super::*;
+        use crate::policy::reclaimable::{assess, tests::setup, ReclaimVerdict};
+
+        #[test]
+        fn a_blocked_verdict_means_mark_reclaimable_refuses() {
+            let (conn, unit) = setup("agree-blocked", 2, "quarantined", "active");
+            let config = Config::default();
+            let verdict = assess(&conn, &config, &unit, 1).unwrap();
+            let reason = match verdict {
+                ReclaimVerdict::Blocked { reason, .. } => reason,
+                other => panic!("expected Blocked, got {other:?}"),
+            };
+
+            let err = snapshot_mark_reclaimable(
+                &conn,
+                &config,
+                "agree-blocked",
+                1,
+                false,
+                Globals::default(),
+            )
+            .expect_err("assess said Blocked, so the gate must refuse");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("\n{reason}\n")),
+                "the report's reason text IS the fact the gate refuses with: {msg}"
+            );
+            assert!(
+                msg.contains("refused: non-interactive session"),
+                "a failed precondition goes through the consent gate (issue #348): {msg}"
+            );
+        }
+
+        #[test]
+        fn a_releasable_verdict_means_mark_reclaimable_succeeds() {
+            let (conn, unit) = setup("agree-ok", 2, "sealed", "active");
+            let config = Config::default();
+            assert!(
+                matches!(
+                    assess(&conn, &config, &unit, 1).unwrap(),
+                    ReclaimVerdict::Releasable { .. }
+                ),
+                "fixture must be releasable"
+            );
+            snapshot_mark_reclaimable(&conn, &config, "agree-ok", 1, false, Globals::default())
+                .expect("assess said Releasable, so the gate must accept");
+        }
+
+        /// Issue #425 (ADR-0012 2026-10-12 items 46 and 47): a tape-only
+        /// unit whose superseding version holds 4 copies in ONE place meets
+        /// the copy floor (2 x 2) and is short of `min_locations` 2, which
+        /// only `unit mark-tape-only` used to read. The gate refuses with
+        /// `assess`'s reason — the same one `report reclaimable` prints —
+        /// and it stays a Tier-2 consent gate: `--force` proceeds.
+        #[test]
+        fn four_copies_in_one_place_refuses_a_tape_only_release_until_consent() {
+            use crate::policy::reclaimable::tests::add_copy_of_top;
+            let name = "agree-one-place";
+            let (conn, unit) = setup(name, 2, "sealed", "tape_only");
+            conn.execute(
+                "INSERT INTO locations (name, kind) VALUES ('home', 'shelf')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE volumes SET location_id = (SELECT id FROM locations WHERE name = 'home')",
+                [],
+            )
+            .unwrap();
+            add_copy_of_top(&conn, name, "agree-one-place-HOME3", "home");
+            add_copy_of_top(&conn, name, "agree-one-place-HOME4", "home");
+            let config = Config::default();
+            let reason = match assess(&conn, &config, &unit, 1).unwrap() {
+                ReclaimVerdict::Blocked { reason, .. } => reason,
+                other => panic!("expected Blocked on the place floor, got {other:?}"),
+            };
+            assert_eq!(
+                reason,
+                "superseding v2 has copies in 1 location, needs 2 ([defaults] min_locations)"
+            );
+
+            let err = snapshot_mark_reclaimable(&conn, &config, name, 1, false, Globals::default())
+                .expect_err("one place is short of min_locations 2");
+            let msg = err.to_string();
+            assert!(msg.contains(&format!("\n{reason}\n")), "{msg}");
+            assert!(msg.contains("refused: non-interactive session"), "{msg}");
+            let status = |conn: &Connection| -> String {
+                conn.query_row("SELECT status FROM snapshots WHERE version = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+            };
+            assert_eq!(status(&conn), "current");
+
+            snapshot_mark_reclaimable(&conn, &config, name, 1, true, Globals::default())
+                .expect("Tier 2: --force confirms the shortfall in advance");
+            assert_eq!(status(&conn), "reclaimable");
+        }
+    }
+
+    pub(crate) mod every_write_restates_the_status_it_read {
+        use super::*;
+        use crate::cli::operations::tests::every_write_restates_the_status_it_read::{
+            assert_the_row_changed, before_the_commit_on_another_connection, before_the_commit_run,
+            events, events_by_action, exit_code_of, take_the_hook,
+        };
+        use crate::cli::volume::retire::tests::floor_read_again::world;
+
+        pub(crate) fn snapshot_status(conn: &Connection) -> String {
+            conn.query_row("SELECT status FROM snapshots", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        /// Another `snapshot mark-reclaimable` of the same version, between
+        /// this one's consent and its commit.
+        #[test]
+        fn snapshot_mark_reclaimable_refuses_when_the_snapshot_changed() {
+            let (conn, db_file, _, _, _, _tmp) = world();
+            before_the_commit_on_another_connection(&db_file, |other| {
+                snapshot_mark_reclaimable(
+                    other,
+                    &Config::default(),
+                    "unitA",
+                    1,
+                    true,
+                    Globals::default(),
+                )
+                .expect("the other marking");
+            });
+            let run = snapshot_mark_reclaimable(
+                &conn,
+                &Config::default(),
+                "unitA",
+                1,
+                true,
+                Globals::default(),
+            );
+            take_the_hook();
+            let err = run.expect_err("v1 changed: the write matches nothing");
+            assert_the_row_changed(
+                &err.to_string(),
+                "mark snapshot unitA v1 reclaimable",
+                "snapshot unitA/v1",
+                "current",
+                "reclaimable",
+            );
+            assert_eq!(
+                events_by_action(&conn, "mark_reclaimable"),
+                1,
+                "the other's row only"
+            );
+            assert_eq!(
+                exit_code_of(
+                    &[
+                        "tapectl",
+                        "--json",
+                        "snapshot",
+                        "mark-reclaimable",
+                        "unitA",
+                        "--version",
+                        "1",
+                        "--force"
+                    ],
+                    err
+                ),
+                2
+            );
+        }
+
+        /// `snapshot purge` deletes the version's file list before it writes
+        /// the status: a row changed since the question rolls that back too.
+        #[test]
+        fn snapshot_purge_refuses_when_the_snapshot_changed_and_keeps_its_files() {
+            let (conn, db_file, _, _, _, _tmp) = world();
+            let snap: i64 = conn
+                .query_row("SELECT id FROM snapshots", [], |r| r.get(0))
+                .unwrap();
+            crate::db::files::fixture::insert(&conn, snap, "a.txt", 5, "regular", None);
+            snapshot_mark_reclaimable(
+                &conn,
+                &Config::default(),
+                "unitA",
+                1,
+                true,
+                Globals::default(),
+            )
+            .unwrap();
+            let events_before = events(&conn);
+            before_the_commit_run(&db_file, "UPDATE snapshots SET status = 'current'");
+            let run = snapshot_purge(&conn, "unitA", 1, false);
+            take_the_hook();
+            let err = run.expect_err("v1 changed: the write matches nothing");
+            assert_the_row_changed(
+                &err.to_string(),
+                "purge snapshot unitA v1",
+                "snapshot unitA/v1",
+                "reclaimable",
+                "current",
+            );
+            assert_eq!(snapshot_status(&conn), "current", "the race ran");
+            assert_eq!(
+                crate::db::files::fixture::count(&conn, snap, None),
+                1,
+                "the file list is rolled back with it"
+            );
+            assert_eq!(events(&conn), events_before);
+            assert_eq!(
+                exit_code_of(
+                    &[
+                        "tapectl",
+                        "--json",
+                        "snapshot",
+                        "purge",
+                        "unitA",
+                        "--version",
+                        "1"
+                    ],
+                    err
+                ),
+                2
+            );
+        }
+    }
+
+    /// A-4 (#613): a change and its audit row are one transaction. With
+    /// the audit row refused (a trigger in the test catalog), the change is
+    /// rolled back; without the trigger, the same call commits both.
+    pub(crate) mod audit_row_with_its_change {
+        use super::*;
+
+        pub(crate) fn refuse_audit_rows(conn: &Connection) {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER refuse_the_audit_row BEFORE INSERT ON main.events
+                 BEGIN SELECT RAISE(ABORT, 'the audit row cannot be written'); END;",
+            )
+            .unwrap();
+        }
+
+        pub(crate) fn allow_audit_rows(conn: &Connection) {
+            conn.execute_batch("DROP TRIGGER temp.refuse_the_audit_row")
+                .unwrap();
+        }
+
+        fn snapshot_status(conn: &Connection) -> String {
+            conn.query_row("SELECT status FROM snapshots", [], |r| r.get(0))
+                .unwrap()
+        }
+
+        #[test]
+        fn mark_reclaimable_is_rolled_back_when_its_audit_row_fails() {
+            let (conn, _) =
+                super::volume_retire_consent::setup_volume_with_one_unit("L6-REC", true);
+            let mark = |conn: &Connection| {
+                snapshot_mark_reclaimable(
+                    conn,
+                    &Config::default(),
+                    "unitA",
+                    1,
+                    true,
+                    Globals::default(),
+                )
+            };
+            refuse_audit_rows(&conn);
+            let err = mark(&conn).expect_err("the audit row is refused");
+            assert!(err.to_string().contains("cannot be written"), "{err}");
+            assert_eq!(
+                snapshot_status(&conn),
+                "current",
+                "the change is rolled back"
+            );
+            allow_audit_rows(&conn);
+            mark(&conn).expect("the control: both are written");
+            assert_eq!(snapshot_status(&conn), "reclaimable");
+        }
+    }
+
+    // ── issue #55: snapshot delete — transactional cascade + no orphaned files ──
+
+    /// Fixture: unit + snapshot v1 with a `staged` stage_set whose slice
+    /// rows point at real files on disk, plus a `files` row, so a
+    /// delete has something to cascade through.
+    pub(crate) fn setup_deletable_snapshot(
+        dir: &Path,
+    ) -> (Connection, i64, Vec<std::path::PathBuf>) {
+        // Full ordered migration chain (issue #44) — was a hand-applied
+        // 001-only snapshot.
+        let conn = crate::db::open_memory().unwrap();
+
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
+            [],
+        )
+        .unwrap();
+        let tid = conn.last_insert_rowid();
+
+        let (snap_id, slice_files) = add_unit_snapshot(&conn, tid, "unit1", dir);
+        (conn, snap_id, slice_files)
+    }
+
+    /// Registers one unit + snapshot + staged stage_set (two slices) +
+    /// a `files` row under an existing connection/tenant. Factored out of
+    /// `setup_deletable_snapshot` (issue #176) so a multi-unit fixture —
+    /// two units sharing one connection and one write session — can be
+    /// built without two separate in-memory databases.
+    fn add_unit_snapshot(
+        conn: &Connection,
+        tenant_id: i64,
+        unit_name: &str,
+        dir: &Path,
+    ) -> (i64, Vec<std::path::PathBuf>) {
+        conn.execute(
+            "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
+             VALUES (?1, ?2, ?3, 'mtime_size', 1, 'active')",
+            params![format!("u-{unit_name}"), unit_name, tenant_id],
+        )
+        .unwrap();
+        let uid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+             VALUES (?1, 1, 'full', 'created', '/src')",
+            params![uid],
+        )
+        .unwrap();
+        let snap_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO stage_sets (snapshot_id, slice_size, compression, encrypted, status)
+             VALUES (?1, 1024, 'none', 1, 'staged')",
+            params![snap_id],
+        )
+        .unwrap();
+        let ss_id = conn.last_insert_rowid();
+
+        let mut slice_files = Vec::new();
+        for n in 1..=2i64 {
+            let f = dir.join(format!("{unit_name}-slice{n}.tar.age"));
+            fs::write(&f, b"ciphertext").unwrap();
+            conn.execute(
+                "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes,
+                                           encrypted_bytes, sha256_plain, sha256_encrypted,
+                                           staging_path)
+                 VALUES (?1, ?2, 10, 10, 'aa', 'bb', ?3)",
+                params![ss_id, n, f.to_string_lossy().to_string()],
+            )
+            .unwrap();
+            slice_files.push(f);
+        }
+
+        insert_file(
+            conn,
+            snap_id,
+            &format!("/src/{unit_name}.txt"),
+            3,
+            &"cc".repeat(32),
+        );
+
+        (snap_id, slice_files)
+    }
+
+    /// Registers a `volumes` row and returns its id — the minimal shape
+    /// `insert_write` needs to attach a `writes` row (issue #176).
+    pub(crate) fn insert_volume(conn: &Connection, label: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status)
+             VALUES (?1, 'lto', 'drive0', 1000000, 'active')",
+            params![label],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    /// Adds one `writes` row (at `status`, optionally with a `session_dir`)
+    /// plus one `write_positions` row for `snap_id`'s first stage slice —
+    /// the exact shape issue #176's pre-fix cascade could not delete:
+    /// `write_positions` references `stage_slices` and `writes`, and
+    /// `writes` references `stage_sets`/`snapshots`/`volumes`, none of
+    /// which the old six-statement cascade touched. Returns
+    /// `(write_id, write_position_id)`.
+    pub(crate) fn insert_write(
+        conn: &Connection,
+        snap_id: i64,
+        volume_id: i64,
+        status: &str,
+        session_dir: Option<&str>,
+    ) -> (i64, i64) {
+        let stage_set_id: i64 = conn
+            .query_row(
+                "SELECT id FROM stage_sets WHERE snapshot_id = ?1",
+                params![snap_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let slice_id: i64 = conn
+            .query_row(
+                "SELECT id FROM stage_slices WHERE stage_set_id = ?1
+                 ORDER BY slice_number LIMIT 1",
+                params![stage_set_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        conn.execute(
+            "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status, session_dir)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![stage_set_id, snap_id, volume_id, status, session_dir],
+        )
+        .unwrap();
+        let write_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO write_positions (write_id, stage_slice_id, position)
+             VALUES (?1, ?2, '1')",
+            params![write_id, slice_id],
+        )
+        .unwrap();
+        let wp_id = conn.last_insert_rowid();
+
+        (write_id, wp_id)
+    }
+
+    /// The encrypted `.age` files must not be orphaned. `stage_slices` rows
+    /// are the ONLY handle `staging::clean_staging` has on them (it finds
+    /// files exclusively by joining that table), so deleting the rows
+    /// without unlinking the files strands them forever with no cleanup
+    /// path able to see them. Reachable via `--force`, the only way to
+    /// delete a snapshot that still has `staged` sets.
+    #[test]
+    fn delete_removes_the_staged_slice_files_it_drops_the_rows_for() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (conn, _snap_id, slice_files) = setup_deletable_snapshot(tmp.path());
+
+        for f in &slice_files {
+            assert!(f.exists(), "fixture slice should exist before delete");
+        }
+
+        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
+
+        for f in &slice_files {
+            assert!(
+                !f.exists(),
+                "staged slice file {} must be removed — its stage_slices row is gone, \
+                 so nothing could ever find it again (issue #55)",
+                f.display()
+            );
+        }
+    }
+
+    /// A-5 (#613), a sibling of #540: a write that reaches the tape between
+    /// what `snapshot delete` checked (no write on tape, no session holding
+    /// the slices) and its delete never has its snapshot deleted under it:
+    /// either the write waits for the delete, or the delete sees the write
+    /// and refuses. On the parent the checks ran outside the delete's
+    /// transaction, and the cascade deleted a snapshot with a completed
+    /// write, the write's own row with it.
+    #[test]
+    fn a_write_completed_in_the_delete_window_never_loses_its_snapshot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_file = tmp.path().join("tapectl.db");
+        let conn = crate::db::open(&db_file).unwrap();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
+            [],
+        )
+        .unwrap();
+        let tid = conn.last_insert_rowid();
+        let (snap_id, _files) = add_unit_snapshot(&conn, tid, "unit1", tmp.path());
+        let volume_id = insert_volume(&conn, "VOL-SEALS");
+
+        let other = Connection::open(&db_file).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let landed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = landed.clone();
+        BEFORE_THE_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // Busy is the write waiting for the delete: that is fine.
+                let wrote = other.execute(
+                    "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                     SELECT id, snapshot_id, ?2, 'completed' FROM stage_sets
+                      WHERE snapshot_id = ?1",
+                    params![snap_id, volume_id],
+                );
+                seen.set(matches!(wrote, Ok(1)));
+            }));
+        });
+        let run = snapshot_delete(&conn, "unit1", 1, true, false);
+        BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
+
+        let snapshot_there: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM snapshots WHERE id = ?1)",
+                params![snap_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !landed.get() || (snapshot_there && run.is_err()),
+            "a completed write landed on v1 and the delete took it (delete: {run:?})"
+        );
+    }
+
+    /// #478: a `range` write holds a run of the version's slices on its
+    /// tape, maybe the only copy of them while its span is in progress, so
+    /// `snapshot delete` refuses it as it refuses a completed write, and
+    /// `--dry-run` refuses the same way. Positive control: the same snapshot
+    /// with the write `cut` (nothing of it on the tape) deletes.
+    #[test]
+    fn delete_is_refused_with_a_range_write_and_its_dry_run_agrees() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (conn, snap_id, _slice_files) = setup_deletable_snapshot(tmp.path());
+        let volume_id = insert_volume(&conn, "VOL-RANGE");
+        let (write_id, _) = insert_write(&conn, snap_id, volume_id, "planned", None);
+        conn.execute(
+            "UPDATE writes SET status = 'range' WHERE id = ?1",
+            params![write_id],
+        )
+        .unwrap();
+
+        let err = snapshot_delete(&conn, "unit1", 1, true, false).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("v1 has 1 range write:"), "{msg}");
+        assert!(msg.contains("cannot delete"), "{msg}");
+
+        let paths = crate::config::TapectlPaths::new(tmp.path().to_path_buf());
+        let dry = crate::cli::snapshot::run(
+            &conn,
+            &paths,
+            &crate::config::Config::default(),
+            &crate::cli::snapshot::SnapshotCommands::Delete {
+                name: "unit1".into(),
+                version: 1,
+                force: true,
+            },
+            Globals {
+                dry_run: true,
+                ..Globals::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            dry.to_string(),
+            msg,
+            "the dry run refuses as the delete does"
+        );
+
+        let left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM snapshots WHERE id = ?1",
+                params![snap_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 1);
+
+        conn.execute(
+            "DELETE FROM write_positions WHERE write_id = ?1",
+            params![write_id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM writes WHERE id = ?1", params![write_id])
+            .unwrap();
+        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
+    }
+
+    /// The cascade must be all-or-nothing. Driven by a trigger that rejects
+    /// the final `DELETE FROM snapshots`, i.e. a failure at the LAST
+    /// statement — the case that, untransacted, left every dependent row
+    /// deleted while the snapshot itself survived, referencing nothing.
+    /// Extended by issue #176 to also carry a `writes`/`write_positions`
+    /// row through the rollback, now that the cascade's new head deletes
+    /// them too.
+    #[test]
+    fn a_failure_late_in_the_cascade_rolls_back_the_whole_delete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (conn, snap_id, slice_files) = setup_deletable_snapshot(tmp.path());
+        let volume_id = insert_volume(&conn, "VOL-ROLLBACK");
+        insert_write(&conn, snap_id, volume_id, "planned", None);
+
+        conn.execute_batch(
+            "CREATE TRIGGER reject_snapshot_delete
+             BEFORE DELETE ON snapshots
+             BEGIN SELECT RAISE(ABORT, 'reject for test'); END;",
+        )
+        .unwrap();
+
+        let err = snapshot_delete(&conn, "unit1", 1, true, false).unwrap_err();
+        assert!(
+            err.to_string().contains("reject for test"),
+            "expected the trigger's abort, got: {err}"
+        );
+
+        // Every dependent row must survive: without a transaction the
+        // earlier DELETEs would have committed individually.
+        for (table, sql) in [
+            ("stage_slices", "SELECT COUNT(*) FROM stage_slices"),
+            ("stage_sets", "SELECT COUNT(*) FROM stage_sets"),
+            ("file_versions", "SELECT COUNT(*) FROM file_versions"),
+            ("writes", "SELECT COUNT(*) FROM writes"),
+            ("write_positions", "SELECT COUNT(*) FROM write_positions"),
+        ] {
+            let n: i64 = conn.query_row(sql, [], |row| row.get(0)).unwrap();
+            assert!(
+                n > 0,
+                "{table} rows must be rolled back with the failed delete, found {n}"
+            );
+        }
+        let snaps: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM snapshots WHERE id = ?1",
+                params![snap_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(snaps, 1, "the snapshot itself must survive");
+
+        // And the files must still be on disk — a rolled-back delete that
+        // had already unlinked them would leave a live snapshot pointing at
+        // nothing, which is worse than not deleting at all.
+        for f in &slice_files {
+            assert!(
+                f.exists(),
+                "slice file {} must survive a rolled-back delete",
+                f.display()
+            );
+        }
+    }
+
+    /// Issue #176: `snapshot_delete`'s only write-related guard checked
+    /// `status = 'completed'`; every other reachable `writes` status —
+    /// `planned` (right after `volume write` plans, before a byte is
+    /// written), `in_progress`, `failed`, `aborted` (a failed confirm) and
+    /// `interrupted` (a crash mid-write, per `recover_orphaned_sessions`)
+    /// — passed the guard straight into a cascade that never touched
+    /// `writes`/`write_positions`, tripping their FKs on the very first
+    /// `DELETE FROM stage_slices`.
+    ///
+    /// Negative control (pre-fix HEAD): `snapshot_delete` returns
+    /// `Err("FOREIGN KEY constraint failed")` for every one of these five
+    /// statuses.
+    ///
+    /// Issue #540 took `interrupted` out of the list: a write `volume
+    /// resume` can still take up now refuses the delete
+    /// (`delete_is_refused_while_a_write_is_interrupted_and_abort_is_the_way`).
+    /// The other four, with no session running and no seal recorded, still
+    /// delete.
+    #[test]
+    fn delete_succeeds_with_a_non_completed_write_row() {
+        for status in ["planned", "in_progress", "failed", "aborted"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (conn, snap_id, _slices) = setup_deletable_snapshot(tmp.path());
+            let volume_id = insert_volume(&conn, &format!("VOL-{status}"));
+            insert_write(&conn, snap_id, volume_id, status, None);
+
+            snapshot_delete(&conn, "unit1", 1, true, false)
+                .unwrap_or_else(|e| panic!("status '{status}' must not block delete: {e}"));
+
+            let writes: i64 = conn
+                .query_row("SELECT COUNT(*) FROM writes", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(writes, 0, "writes rows must be gone for status '{status}'");
+            let wps: i64 = conn
+                .query_row("SELECT COUNT(*) FROM write_positions", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                wps, 0,
+                "write_positions rows must be gone for status '{status}'"
+            );
+            let fk_violations: i64 = conn
+                .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                fk_violations, 0,
+                "no dangling FK rows may remain for status '{status}'"
+            );
+        }
+    }
+
+    /// Issue #176: a failed confirm (`SealedPending::confirm` erroring)
+    /// leaves `writes.status = 'aborted'` AND writes
+    /// `verification_results` rows keyed to that write's
+    /// `write_positions` — a third FK layer the audit's two-DELETE fix
+    /// missed. `verification_sessions` is evidence about the *volume*
+    /// (a later `volume verify` reuses it across many snapshots' writes),
+    /// so it must survive; only its per-mismatch `verification_results`
+    /// children belonging to THIS snapshot are deleted.
+    #[test]
+    fn delete_succeeds_after_a_failed_confirm() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (conn, snap_id, _slices) = setup_deletable_snapshot(tmp.path());
+        let volume_id = insert_volume(&conn, "VOL-FAIL");
+        let (_write_id, wp_id) = insert_write(&conn, snap_id, volume_id, "aborted", None);
+        let stage_slice_id: i64 = conn
+            .query_row(
+                "SELECT stage_slice_id FROM write_positions WHERE id = ?1",
+                params![wp_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        conn.execute(
+            "INSERT INTO verification_sessions (volume_id, verify_type, outcome)
+             VALUES (?1, 'full', 'failed')",
+            params![volume_id],
+        )
+        .unwrap();
+        let session_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO verification_results
+             (session_id, write_position_id, stage_slice_id, result)
+             VALUES (?1, ?2, ?3, 'failed_checksum')",
+            params![session_id, wp_id, stage_slice_id],
+        )
+        .unwrap();
+
+        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
+
+        let vr: i64 = conn
+            .query_row("SELECT COUNT(*) FROM verification_results", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            vr, 0,
+            "verification_results rows belonging to the deleted snapshot must be gone"
+        );
+
+        let vs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM verification_sessions WHERE id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            vs, 1,
+            "verification_sessions is evidence about the VOLUME, not this \
+             snapshot -- it must survive"
+        );
+
+        let fk_violations: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_violations, 0, "no dangling FK rows may remain");
+    }
+
+    /// Issue #176 step 3: a `writes.session_dir` still referenced by
+    /// another snapshot's `writes` row — `collection run`'s normal
+    /// multi-unit-per-session shape — must survive this delete, exactly as
+    /// #55 already guarantees for `stage_slices.staging_path`. Only once
+    /// the LAST referencing row is gone does the directory get removed.
+    #[test]
+    fn delete_leaves_a_sibling_snapshots_session_intact() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
+            [],
+        )
+        .unwrap();
+        let tid = conn.last_insert_rowid();
+
+        let (snap1_id, _slices1) = add_unit_snapshot(&conn, tid, "unit1", tmp.path());
+        let (snap2_id, slices2) = add_unit_snapshot(&conn, tid, "unit2", tmp.path());
+
+        let session_dir = tmp.path().join("sessions").join("shared-session");
+        fs::create_dir_all(&session_dir).unwrap();
+        let session_dir_str = session_dir.to_string_lossy().to_string();
+
+        // `aborted` rows, of a session that can never be re-confirmed (no
+        // seal recorded): an `interrupted` one refuses the delete (#540).
+        let volume_id = insert_volume(&conn, "VOL-SHARED");
+        insert_write(
+            &conn,
+            snap1_id,
+            volume_id,
+            "aborted",
+            Some(&session_dir_str),
+        );
+        insert_write(
+            &conn,
+            snap2_id,
+            volume_id,
+            "aborted",
+            Some(&session_dir_str),
+        );
+
+        // Delete unit1's snapshot: unit2's sibling row and the shared
+        // directory must both survive.
+        snapshot_delete(&conn, "unit1", 1, true, false).unwrap();
+
+        assert!(
+            session_dir.exists(),
+            "session dir still referenced by unit2's writes row must survive"
+        );
+        let snap2_writes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM writes WHERE snapshot_id = ?1",
+                params![snap2_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            snap2_writes, 1,
+            "sibling snapshot's writes row must survive"
+        );
+        let snap2_write_positions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM write_positions wp
+                 JOIN writes w ON w.id = wp.write_id
+                 WHERE w.snapshot_id = ?1",
+                params![snap2_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            snap2_write_positions, 1,
+            "sibling snapshot's write_positions row must survive"
+        );
+        for f in &slices2 {
+            assert!(f.exists(), "sibling's staged slice files must survive");
+        }
+
+        // Delete unit2's snapshot too: nothing references the directory
+        // any more, so it goes.
+        snapshot_delete(&conn, "unit2", 1, true, false).unwrap();
+        assert!(
+            !session_dir.exists(),
+            "session dir must be removed once no writes row references it"
+        );
+    }
+
+    /// `snapshot delete --dry-run`'s verdict, for comparing with the delete's.
+    pub(crate) fn delete_dry_run(conn: &Connection, dir: &Path) -> Result<()> {
+        crate::cli::snapshot::run(
+            conn,
+            &crate::config::TapectlPaths::new(dir.to_path_buf()),
+            &crate::config::Config::default(),
+            &crate::cli::snapshot::SnapshotCommands::Delete {
+                name: "unit1".into(),
+                version: 1,
+                force: true,
+            },
+            Globals {
+                dry_run: true,
+                ..Globals::default()
+            },
+        )
+    }
+
+    pub(crate) fn snapshot_rows(conn: &Connection, snap_id: i64) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM snapshots WHERE id = ?1",
+            params![snap_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Issue #540: `snapshot delete --force` refuses while an `interrupted`
+    /// write holds the version's staged slices (`volume resume` continues it
+    /// from them), its dry run alike, and deletes nothing. The remedy it
+    /// names works: after `volume abort`, the delete goes through. On the
+    /// parent the delete went through and only warned.
+    #[test]
+    fn delete_is_refused_while_a_write_is_interrupted_and_abort_is_the_way() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (conn, snap_id, slices) = setup_deletable_snapshot(tmp.path());
+        let volume_id = insert_volume(&conn, "VOL-INT");
+        conn.execute(
+            "UPDATE volumes SET status = 'initialized' WHERE id = ?1",
+            params![volume_id],
+        )
+        .unwrap();
+        insert_write(&conn, snap_id, volume_id, "interrupted", None);
+
+        let msg = snapshot_delete(&conn, "unit1", 1, true, false)
+            .expect_err("a resumable write's slices must not be deleted")
+            .to_string();
+        assert!(
+            msg.contains("interrupted write on volume \"VOL-INT\"")
+                && msg.contains("cannot delete"),
+            "{msg}"
+        );
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &msg,
+            &[],
+            &[
+                "tapectl volume resume VOL-INT",
+                "tapectl volume abort VOL-INT",
+            ],
+        );
+        let dry = delete_dry_run(&conn, tmp.path()).unwrap_err().to_string();
+        assert_eq!(dry, msg, "the dry run refuses as the delete does");
+        assert_eq!(snapshot_rows(&conn, snap_id), 1);
+        assert!(slices.iter().all(|f| f.exists()));
+
+        crate::volume::write::volume_abort(&conn, "VOL-INT", true).unwrap();
+        snapshot_delete(&conn, "unit1", 1, true, false)
+            .expect("once the write is given up, the delete goes through");
+        assert_eq!(snapshot_rows(&conn, snap_id), 0);
+    }
+
+    /// Issue #540: a write session running now (its volume's lock held)
+    /// keeps the snapshot it is writing, as it keeps `stage clean --force`
+    /// off its slices (#376); released, the same delete goes through.
+    #[test]
+    fn delete_is_refused_while_a_session_is_writing_the_version() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_file = tmp.path().join("tapectl.db");
+        let conn = crate::db::open(&db_file).unwrap();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
+            [],
+        )
+        .unwrap();
+        let tid = conn.last_insert_rowid();
+        let (snap_id, slices) = add_unit_snapshot(&conn, tid, "unit1", tmp.path());
+        let volume_id = insert_volume(&conn, "VOL-LIVE");
+        insert_write(&conn, snap_id, volume_id, "planned", None);
+        let holder_conn = Connection::open(&db_file).unwrap();
+        let holder =
+            crate::staging::lock::acquire_volume(&holder_conn, volume_id, "VOL-LIVE").unwrap();
+
+        let msg = snapshot_delete(&conn, "unit1", 1, true, false)
+            .expect_err("a live session's slices must not be deleted")
+            .to_string();
+        assert!(
+            msg.contains("volume \"VOL-LIVE\"")
+                && msg.contains("right now")
+                && msg.contains("cannot delete"),
+            "{msg}"
+        );
+        let dry = delete_dry_run(&conn, tmp.path()).unwrap_err().to_string();
+        assert_eq!(dry, msg);
+        assert!(slices.iter().all(|f| f.exists()));
+
+        drop(holder);
+        snapshot_delete(&conn, "unit1", 1, true, false)
+            .expect("with no session running, a planned row holds nothing");
+        assert_eq!(snapshot_rows(&conn, snap_id), 0);
+    }
+
+    /// Issue #176 step 2: a `completed` row still refuses exactly as before
+    /// the fix. (Since #540 a write session holding the staged slices
+    /// refuses too: the tests above.)
+    #[test]
+    fn delete_still_refuses_a_completed_write() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (conn, snap_id, _slices) = setup_deletable_snapshot(tmp.path());
+        let volume_id = insert_volume(&conn, "VOL-DONE");
+        insert_write(&conn, snap_id, volume_id, "completed", None);
+
+        let err = snapshot_delete(&conn, "unit1", 1, true, false).unwrap_err();
+        assert!(
+            err.to_string().contains("completed write"),
+            "expected the existing completed-write refusal, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("cannot delete"),
+            "expected the existing completed-write refusal, got: {err}"
         );
     }
 }
