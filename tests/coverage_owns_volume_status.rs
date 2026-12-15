@@ -22,6 +22,11 @@
 //!
 //! Rust-side comparisons of a status string against a literal are not
 //! scanned: a source scan cannot tell which table a variable was read from.
+//!
+//! The same scan, column `observed_condition`, holds that column's
+//! predicates too (`coverage::condition_ok`, `coverage::quarantined`; the
+//! module doc of `policy::coverage` names it the sole owner of both
+//! columns, #96; review round 1's T11): see the section below.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -276,6 +281,12 @@ fn nearest_table<'a>(toks: &[(usize, Tok<'a>)], k: usize) -> Option<(Tok<'a>, bo
 /// Every `volumes.status` predicate in `src` (the whole file's text; test
 /// code is dropped here).
 fn scan_source(file: &str, src: &str) -> Vec<Hit> {
+    scan_column(file, src, "status")
+}
+
+/// Every predicate on the `volumes` column `column` in `src`, matched as
+/// [`scan_source`] matches `status` (test code dropped).
+fn scan_column(file: &str, src: &str, column: &str) -> Vec<Hit> {
     let prod = production(src);
     let lits = literals(&prod.text);
     let aliases = volume_aliases(&lits);
@@ -283,7 +294,7 @@ fn scan_source(file: &str, src: &str) -> Vec<Hit> {
     for (n, (line, lit)) in lits.iter().enumerate() {
         let toks = tokens(lit);
         for k in 0..toks.len() {
-            if !word_is(toks.get(k), "status") {
+            if !word_is(toks.get(k), column) {
                 continue;
             }
             let Some(test) = test_after(&toks, k) else {
@@ -337,8 +348,8 @@ fn scan_source(file: &str, src: &str) -> Vec<Hit> {
                 file: file.to_string(),
                 line: line + lit[..offset].matches('\n').count(),
                 predicate: match qualifier {
-                    Some(q) => format!("{q}.status {test}"),
-                    None => format!("status {test}"),
+                    Some(q) => format!("{q}.{column} {test}"),
+                    None => format!("{column} {test}"),
                 },
             });
         }
@@ -348,8 +359,15 @@ fn scan_source(file: &str, src: &str) -> Vec<Hit> {
 
 const COVERAGE: &str = "src/policy/coverage.rs";
 
-/// Every hit outside coverage, with how many files and lines were scanned.
+/// Every `volumes.status` hit outside coverage, with how many files and
+/// lines were scanned.
 fn scan_tree(tree: &Tree) -> (Vec<Hit>, usize, usize) {
+    scan_tree_for(tree, "status")
+}
+
+/// Every hit on the `volumes` column `column` outside coverage, with how
+/// many files and lines were scanned.
+fn scan_tree_for(tree: &Tree, column: &str) -> (Vec<Hit>, usize, usize) {
     let (mut hits, mut files, mut lines) = (Vec::new(), 0, 0);
     for (path, src) in &tree.files {
         if rel(path) == COVERAGE || tree.test_only.contains(path) {
@@ -361,7 +379,7 @@ fn scan_tree(tree: &Tree) -> (Vec<Hit>, usize, usize) {
             .lines()
             .filter(|l| !l.trim().is_empty())
             .count();
-        hits.extend(scan_source(&rel(path), src));
+        hits.extend(scan_column(&rel(path), src, column));
     }
     (hits, files, lines)
 }
@@ -544,6 +562,127 @@ fn the_walk_keeps_production_after_a_test_module_and_drops_test_files() {
     assert!(!tree
         .test_only
         .contains(&crate_root().join("src/volume/write.rs")));
+}
+
+// ── A volume's observed condition (review round 1, T11) ──
+//
+// `policy::coverage` owns every `volumes.observed_condition` predicate as it
+// owns `status` (ADR-0012's 2026-09-17 amendment, #242: quarantine lives in
+// that column; #96): `condition_ok` and `quarantined` render it. The scan is
+// the one above, asked of the column `observed_condition`: an
+// `UPDATE … SET observed_condition = …` is a write and is not matched, a
+// `SELECT … observed_condition` column is not a test.
+
+/// The explicit exemptions of the condition scan: `(file, predicate, how
+/// many, why)`, held as [`EXEMPT`] is. None today.
+const EXEMPT_CONDITION: &[(&str, &str, usize, &str)] = &[];
+
+#[test]
+fn no_volumes_observed_condition_predicate_outside_policy_coverage() {
+    let tree = tree();
+    let (hits, files, lines) = scan_tree_for(&tree, "observed_condition");
+    // Positive control (b): the scan searched the tree, not nothing.
+    assert!(files > 150, "scanned only {files} files");
+    assert!(lines > 100_000, "scanned only {lines} non-blank lines");
+
+    let mut by_exemption: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut found = Vec::new();
+    for hit in &hits {
+        match EXEMPT_CONDITION
+            .iter()
+            .find(|(f, p, _, _)| *f == hit.file && *p == hit.predicate)
+        {
+            Some((f, p, _, _)) => *by_exemption.entry((f, p)).or_default() += 1,
+            None => found.push(format!("{}:{}: {}", hit.file, hit.line, hit.predicate)),
+        }
+    }
+    for (f, p, count, why) in EXEMPT_CONDITION {
+        let seen = by_exemption.get(&(*f, *p)).copied().unwrap_or(0);
+        assert_eq!(
+            seen, *count,
+            "condition exemption {f} `{p}` ({why}) expects {count} hit(s), the scan saw \
+             {seen}: a new predicate beside it, or a stale exemption"
+        );
+    }
+    assert!(
+        found.is_empty(),
+        "a volumes.observed_condition predicate outside policy::coverage (ADR-0012 \
+         2026-09-17 amendment, #96): ask coverage::condition_ok's callers or \
+         coverage::quarantined, or add a helper there named for what it means.\n{}",
+        found.join("\n")
+    );
+}
+
+/// Positive control (a) of the condition scan: a planted predicate is seen
+/// in each spelling; writes, selected columns and message text are not.
+#[test]
+fn the_condition_scan_sees_a_planted_predicate_in_each_spelling() {
+    let planted = r##"
+fn a(conn: &Connection) {
+    conn.query_row("SELECT COUNT(*) FROM volumes v WHERE v.observed_condition = 'quarantined'", [], f);
+    conn.query_row("SELECT 1 FROM cartridge_volumes cv JOIN volumes v ON v.id = cv.volume_id
+                    WHERE cv.cartridge_id = ?1 AND v.observed_condition <> 'ok'", [], f);
+    conn.query_row("SELECT 1 FROM volumes WHERE observed_condition IN ('quarantined')", [], f);
+    let sql = format!("SELECT 1 FROM volumes v WHERE {alias}.observed_condition = 'ok'");
+    conn.execute("UPDATE volumes SET observed_condition = 'ok' WHERE id = ?1 AND observed_condition = ?2", []);
+}
+#[cfg(test)]
+mod tests {
+    fn t() { q("SELECT 1 FROM volumes v WHERE v.observed_condition = 'quarantined'"); }
+}
+"##;
+    let got: Vec<String> = scan_column("planted.rs", planted, "observed_condition")
+        .into_iter()
+        .map(|h| format!("{}: {}", h.line, h.predicate))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "3: v.observed_condition = 'quarantined'",
+            "5: v.observed_condition <> 'ok'",
+            "6: observed_condition IN (",
+            "7: {alias}.observed_condition = 'ok'",
+            // The SET is a write; the WHERE is a guard, matched.
+            "8: observed_condition = ?2",
+        ],
+    );
+
+    let not_predicates = r##"
+// FROM volumes v WHERE v.observed_condition = 'quarantined'
+fn b(conn: &Connection) {
+    conn.execute("UPDATE volumes SET observed_condition = 'quarantined' WHERE id = ?1", []);
+    conn.query_row("SELECT status, observed_condition FROM volumes WHERE id = ?1", [], f);
+    conn.query_row("SELECT v.status, v.observed_condition, {eligible_expr} FROM volumes v
+                    WHERE v.id = ?1", [], f);
+    let m = format!("volume \"{label}\" is sealed but its observed_condition is \"{condition}\"");
+}
+"##;
+    assert_eq!(
+        scan_column("not.rs", not_predicates, "observed_condition"),
+        Vec::<Hit>::new()
+    );
+}
+
+/// Positive control (c) of the condition scan: pointed at
+/// `policy::coverage` itself, it sees the helpers' real predicates.
+#[test]
+fn the_condition_scan_sees_the_helpers_in_policy_coverage() {
+    let src = std::fs::read_to_string(crate_root().join(COVERAGE)).unwrap();
+    let predicates: BTreeSet<String> = scan_column(COVERAGE, &src, "observed_condition")
+        .into_iter()
+        .map(|h| h.predicate)
+        .collect();
+    for expected in [
+        // `condition_ok`
+        "{volume_alias}.observed_condition = 'ok'",
+        // `quarantined`
+        "{volume_alias}.observed_condition = 'quarantined'",
+    ] {
+        assert!(
+            predicates.contains(expected),
+            "coverage.rs: `{expected}` not seen; saw {predicates:?}"
+        );
+    }
 }
 
 // ── The span in progress: a `range` row on a sealed volume (item 343) ──

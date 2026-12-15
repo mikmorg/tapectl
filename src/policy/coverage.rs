@@ -85,6 +85,17 @@ fn condition_ok(volume_alias: &str) -> String {
     format!("{volume_alias}.observed_condition = 'ok'")
 }
 
+/// The other side of [`condition_ok`], rendered as a SQL boolean
+/// expression: the volume tapectl QUARANTINED (`observed_condition =
+/// 'quarantined'`, ADR-0012's 2026-09-17 amendment, issue #242). Not
+/// `NOT condition_ok`: a NULL or any later value is neither, and the
+/// question asked of quarantine (`tape::cartridge_health`'s per-cartridge
+/// list) names this value alone. Owned here for the reason [`condition_ok`] is (#96;
+/// review round 1, T11).
+pub fn quarantined(volume_alias: &str) -> String {
+    format!("{volume_alias}.observed_condition = 'quarantined'")
+}
+
 /// The inventory predicate (issue #96), rendered as a SQL boolean
 /// expression against `{volume_alias}.status` AND
 /// `{volume_alias}.observed_condition` (see [`condition_ok`]).
