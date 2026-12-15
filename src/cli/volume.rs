@@ -6697,6 +6697,35 @@ mod tests {
                 !recovery_rs.contains("post_seal::follow"),
                 "volume::recovery must not follow a seal"
             );
+            // volume::quarantine and volume::recorded, moved out of
+            // volume::write (A5), the same: quarantine is on the write path
+            // (the session records a quarantine through it).
+            for (name, text, control) in [
+                (
+                    "volume::quarantine",
+                    include_str!("../volume/quarantine.rs"),
+                    "pub(crate) fn quarantine_on_medium_evidence(",
+                ),
+                (
+                    "volume::recorded",
+                    include_str!("../volume/recorded.rs"),
+                    "pub fn recorded_ending(",
+                ),
+            ] {
+                let prod = crate::source_walk::production_text(text);
+                assert!(
+                    prod.contains(control),
+                    "positive control: the split kept {name}'s production code"
+                );
+                assert!(
+                    !prod.contains("staging::release"),
+                    "{name} must not release staging itself"
+                );
+                assert!(
+                    !prod.contains("post_seal::follow"),
+                    "{name} must not follow a seal"
+                );
+            }
         }
     }
 

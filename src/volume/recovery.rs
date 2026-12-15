@@ -24,6 +24,11 @@ use super::binding;
 use super::request::{WriteDrive, WriteFlags, WriteRequest};
 use super::write::volume_write;
 
+/// The log target the moved events keep: they were `volume::write`'s before
+/// finding A5 moved them here, and an operator's log filter names that
+/// target (the precedent is `tape::contact_runner::sweep`, item 343).
+const LOG_TARGET: &str = "tapectl::volume::write";
+
 /// Outcome of [`stream_verify_slice_to_staging`]. `write_positions.
 /// sha256_on_volume` and `stage_slices.sha256_encrypted` have historically
 /// been populated slightly differently across code paths, so a match
@@ -249,7 +254,7 @@ impl StagedRun {
             match fs::remove_file(&f.path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => warn!(
+                Err(e) => warn!(target: LOG_TARGET,
                     path = %f.path.display(),
                     error = %e,
                     "could not remove a staged slice a failed read had written; \
@@ -263,7 +268,7 @@ impl StagedRun {
                 "UPDATE stage_slices SET staging_path = ?1, released_at = ?3 WHERE id = ?2",
                 params![restored, f.slice_id, f.prior_released_at],
             ) {
-                warn!(
+                warn!(target: LOG_TARGET,
                     slice_id = f.slice_id,
                     error = %e,
                     "could not restore a slice's staging_path after a failed read"
@@ -303,7 +308,7 @@ pub(crate) fn check_recovery_read_space(
     let free = match staging::staging_free_bytes(staging_dir) {
         Ok(free) => i64::try_from(free).unwrap_or(i64::MAX),
         Err(e) => {
-            warn!(
+            warn!(target: LOG_TARGET,
                 dir = %staging_dir.display(),
                 error = %e,
                 "could not read the free space of the staging directory; reading without a space check"
@@ -493,7 +498,7 @@ fn read_slices_contacted(
         return Err(TapectlError::Other(message));
     }
 
-    info!(
+    info!(target: LOG_TARGET,
         unit = unit_name,
         slices = source_slices.len(),
         "reading slices from {from_label}"
@@ -546,7 +551,7 @@ fn read_slices_contacted(
         }
     };
 
-    info!(
+    info!(target: LOG_TARGET,
         from = from_label,
         unit = unit_name,
         slices = tally.slices_read,
@@ -679,7 +684,7 @@ fn read_recovery_slices(
                     )));
                 }
                 OnMismatch::SkipAndJudge => {
-                    warn!(
+                    warn!(target: LOG_TARGET,
                         position = pos,
                         slice_id = slice.slice_id,
                         actual = %actual,
@@ -702,13 +707,13 @@ fn read_recovery_slices(
         tally.bytes_read += slice.encrypted_bytes;
         tally.slices_read += 1;
         match on_mismatch {
-            OnMismatch::Stop { .. } => info!(
+            OnMismatch::Stop { .. } => info!(target: LOG_TARGET,
                 position = pos,
                 slice_id = slice.slice_id,
                 "read slice from source"
             ),
             OnMismatch::SkipAndJudge => {
-                info!(position = pos, slice_id = slice.slice_id, "read live slice")
+                info!(target: LOG_TARGET, position = pos, slice_id = slice.slice_id, "read live slice")
             }
         }
     }
@@ -915,7 +920,7 @@ fn compact_read_contacted(
         return Err(TapectlError::Other(message));
     }
 
-    info!(
+    info!(target: LOG_TARGET,
         label = label,
         slices = tally.slices_read,
         "compact-read complete"
@@ -1224,7 +1229,7 @@ pub fn compact_finish(
     // inside the transaction (`destructive::compact::apply_finish`).
     crate::destructive::compact::apply_finish(conn, &finish)?;
 
-    info!(label = label, "compact-finish: volume retired");
+    info!(target: LOG_TARGET, label = label, "compact-finish: volume retired");
     Ok(report)
 }
 
@@ -1610,8 +1615,7 @@ mod tests {
     // `TapeStore::open_read` once and hands the store in, so the entry
     // points are the test surface — see the `read_slices_with_a_mem_store_...`
     // and `compact_read_with_a_mem_store_...` tests further down.
-    // (`MemStore` is imported once, further down, by the fresh-write-contact
-    // tests — a single `use` covers the whole flat `mod tests`.)
+    // (`MemStore` is imported once, at the top of `mod tests`.)
 
     #[test]
     fn stream_verify_slice_to_staging_round_trips_and_trims_padding() {

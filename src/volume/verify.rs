@@ -26,6 +26,11 @@ use super::session;
 use super::tape_map;
 use super::write::readback_bytes;
 
+/// The log target the moved events keep: they were `volume::write`'s before
+/// finding A5 moved them here, and an operator's log filter names that
+/// target (the precedent is `tape::contact_runner::sweep`, item 343).
+const LOG_TARGET: &str = "tapectl::volume::write";
+
 /// Verify a volume via the v2 keyless chain walk
 /// (`docs/design/volume-format-v3.md` §6) — the same algorithm
 /// `session::SealedPending::confirm` runs at seal time and `RESTORE.sh
@@ -80,8 +85,8 @@ pub(crate) fn record_verification_results(
     evidence: &crate::store::Evidence,
 ) -> Result<usize> {
     // `write_positions.position` is TEXT (001_initial.sql), holding the
-    // decimal position — matched as a string, the way every other writer
-    // in this file stores it (`position.to_string()`).
+    // decimal position — matched as a string, the way every writer of
+    // that column stores it (`position.to_string()`).
     let mut cursor = conn.prepare(
         "SELECT wp.id, wp.stage_slice_id
          FROM write_positions wp
@@ -247,7 +252,7 @@ fn damaged_front_index(
 ) -> Option<Layout> {
     let true_len = damaged.true_len?;
     let Some(planned) = planned else {
-        warn!(
+        warn!(target: LOG_TARGET,
             label,
             "no seal position is known (File 0 states none, and the catalog records no \
              ended_after): File 3 is not judged against the seal"
@@ -790,7 +795,7 @@ fn verify_contacted(
         Tier::Navigable => None,
     };
     if let Some(r) = &resume {
-        info!(
+        info!(target: LOG_TARGET,
             label,
             files = r.checkpoints.passed.len(),
             "continuing an interrupted full readback: files it read back clean are not read \
@@ -824,7 +829,7 @@ fn verify_contacted(
     let (layout, damaged, damaged_planned) = match front {
         Ok(layout) => (Some(layout), None, None),
         Err(d) => {
-            warn!(
+            warn!(target: LOG_TARGET,
                 label,
                 "{}: verify reads the seal and judges File 3 by the hash the seal binds \
                  (volume-format-v3.md §6)",
@@ -928,7 +933,7 @@ fn verify_contacted(
                  WHERE id = ?1 AND outcome = 'in_progress'",
                 params![session_id],
             ) {
-                warn!(error = %db, "could not mark the stopped verify `aborted` (the next open's sweep will)");
+                warn!(target: LOG_TARGET, error = %db, "could not mark the stopped verify `aborted` (the next open's sweep will)");
             }
             return Err(e);
         }
@@ -1020,7 +1025,7 @@ fn verify_contacted(
     tx.commit()?;
 
     for m in &evidence.mismatches {
-        warn!(
+        warn!(target: LOG_TARGET,
             position = m.position,
             kind = m.kind.label(),
             expected = %m.expected,
@@ -2810,6 +2815,38 @@ mod tests {
             "positive control: two distinct contacts"
         );
         assert_eq!(report.contact_id, Some(verify_contact));
+    }
+
+    /// Finding A5 moved verify, the recovery reader and the quarantine
+    /// family out of write.rs; their events keep `tapectl::volume::write` as
+    /// their log target, the way `tape::contact_runner::sweep`'s did (item
+    /// 343). Every tracing macro in the three production halves names it.
+    #[test]
+    fn the_moved_events_keep_their_write_rs_target() {
+        let mut seen = 0;
+        for (name, text) in [
+            ("verify.rs", include_str!("verify.rs")),
+            ("recovery.rs", include_str!("recovery.rs")),
+            ("quarantine.rs", include_str!("quarantine.rs")),
+        ] {
+            let prod = crate::source_walk::production_text(text);
+            assert!(
+                prod.contains("const LOG_TARGET: &str = \"tapectl::volume::write\";"),
+                "{name} keeps write.rs's log target"
+            );
+            for mac in ["warn!(", "info!(", "error!(", "debug!(", "trace!("] {
+                for (at, _) in prod.match_indices(mac) {
+                    let after = &prod[at + mac.len()..];
+                    assert!(
+                        after.trim_start().starts_with("target: LOG_TARGET,"),
+                        "{name}: a `{mac}` at byte {at} does not name LOG_TARGET"
+                    );
+                    seen += 1;
+                }
+            }
+        }
+        // Positive control: verify's 5, recovery's 10 and quarantine's 2.
+        assert_eq!(seen, 17, "the scan found every moved event");
     }
 
     /// Every production path that writes a health row must hand it a

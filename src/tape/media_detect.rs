@@ -1332,6 +1332,22 @@ mod tests {
             !recovery_prod.contains("probe_no_medium("),
             "recovery.rs must use ensure_medium_loaded, not the bare probe"
         );
+        // volume/quarantine.rs and volume/recorded.rs, moved out of write.rs
+        // (A5), the same.
+        for (name, text) in [
+            ("quarantine.rs", include_str!("../volume/quarantine.rs")),
+            ("recorded.rs", include_str!("../volume/recorded.rs")),
+        ] {
+            let moved_prod = crate::source_walk::production_text(text);
+            assert!(
+                moved_prod.len() < text.len(),
+                "positive control: split found {name}'s tests"
+            );
+            assert!(
+                !moved_prod.contains("probe_no_medium("),
+                "{name} must use ensure_medium_loaded, not the bare probe"
+            );
+        }
     }
 
     // ---- issue #482: the article, and the medium line's pure wording ----

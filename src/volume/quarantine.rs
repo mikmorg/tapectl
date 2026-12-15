@@ -12,6 +12,11 @@ use crate::store::Tier;
 use super::session::QuarantineReason;
 use super::write::describe_quarantine;
 
+/// The log target the moved events keep: they were `volume::write`'s before
+/// finding A5 moved them here, and an operator's log filter names that
+/// target (the precedent is `tape::contact_runner::sweep`, item 343).
+const LOG_TARGET: &str = "tapectl::volume::write";
+
 /// The ONE writer of a WRITE-path quarantine's `write_quarantined` event —
 /// reached from `confirm`'s `Quarantined` arm (either path: a fresh seal or a
 /// resume's re-confirm) and from `resume`'s own divergence findings (the
@@ -93,8 +98,9 @@ pub struct QuarantineEffect {
     /// closed set, migration 017).
     pub previous_condition: String,
     /// The mismatches that proved the medium is bad — a subset of
-    /// [`VerifyReport::mismatches`], so an operator reads the reason next to
-    /// the consequence rather than having to re-derive it.
+    /// [`VerifyReport::mismatches`](super::verify::VerifyReport::mismatches),
+    /// so an operator reads the reason next to the consequence rather than
+    /// having to re-derive it.
     pub proof: Vec<crate::store::Mismatch>,
 }
 
@@ -141,8 +147,8 @@ fn describe_medium_evidence(proof: &[&crate::store::Mismatch]) -> String {
 /// **Never returns `Err` for the quarantine itself.** A propagated error
 /// from `volume_verify` means verify did not complete, which is not
 /// evidence about the medium; and `volume verify` reports failure through
-/// [`VerifyReport`], never through `Err` (the mhvtl corruption-parity test
-/// pins that). Only a database failure can error here.
+/// [`VerifyReport`](super::verify::VerifyReport), never through `Err` (the
+/// mhvtl corruption-parity test pins that). Only a database failure can error here.
 ///
 /// **The column, since ADR-0012's later 2026-09-17 amendment ("the status
 /// column is the operator's; a medium's condition is its own fact", issue
@@ -233,7 +239,7 @@ pub(crate) fn clear_condition_on_clean_full_verify(
         Some("a full verify read every file back and found no mismatch"),
         None,
     )?;
-    warn!(
+    warn!(target: LOG_TARGET,
         label = label,
         previous_condition = %previous_condition,
         "volume returned to service by a clean full verify"
@@ -278,7 +284,7 @@ pub(crate) fn quarantine_on_medium_evidence(
         Some(&reason),
         None,
     )?;
-    warn!(
+    warn!(target: LOG_TARGET,
         label = label,
         previous_condition = %previous_condition,
         reason = %reason,

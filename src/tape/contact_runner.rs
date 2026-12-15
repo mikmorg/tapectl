@@ -1087,7 +1087,22 @@ mod tests {
             recovery_prod.len() < RECOVERY.len(),
             "positive control: recovery.rs's test module was separated"
         );
-        let prod = format!("{SWEEP}{write_prod}{verify_prod}{recovery_prod}{runner_prod}");
+        // And the quarantine family and the catalog queries (A5).
+        const QUARANTINE: &str = include_str!("../volume/quarantine.rs");
+        let quarantine_prod = crate::source_walk::production_text(QUARANTINE);
+        assert!(
+            quarantine_prod.len() < QUARANTINE.len(),
+            "positive control: quarantine.rs's test module was separated"
+        );
+        const RECORDED: &str = include_str!("../volume/recorded.rs");
+        let recorded_prod = crate::source_walk::production_text(RECORDED);
+        assert!(
+            recorded_prod.len() < RECORDED.len(),
+            "positive control: recorded.rs's test module was separated"
+        );
+        let prod = format!(
+            "{SWEEP}{write_prod}{verify_prod}{recovery_prod}{quarantine_prod}{recorded_prod}{runner_prod}"
+        );
         assert!(
             prod.contains("fn collect_health_best_effort(")
                 && !prod.contains("warn!(\"{unattributed}\");\n            if let Ok(report)")
