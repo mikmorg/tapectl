@@ -487,7 +487,9 @@ fn still_mismatched(number: i64, slice: &Path, sha256: &str) -> Option<String> {
 /// hash to `sha256`, worded after a `slice N: ` its caller puts first; `None`
 /// when it carries no mark, or matches again (the mark is then removed).
 /// [`staged_slice_problems`] asks it of a set's recorded paths;
-/// `volume resume` of the paths its session froze (ADR-0012 item 349 Q38).
+/// `volume resume` of the paths it sends (the catalog's path where `volume
+/// read-slices` put one, ADR-0012 item 350 Q44; the refusal is item 349
+/// Q38's).
 pub(crate) fn marked_mismatch(slice: &Path, sha256: &str) -> Option<String> {
     let marker = hash_mismatch_marker(slice);
     let what = fs::read_to_string(&marker).ok()?;

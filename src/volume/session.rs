@@ -3806,8 +3806,9 @@ fn resend_entries(
             // W3 (ADR-0012 item 347 Q18): named and marked as the first
             // send's L2 abort is, with what comes next after a re-send
             // (item 347 Q14): not the resume, which refuses the marked
-            // slice and sends each slice from the path it froze (item 349
-            // Q38).
+            // slice (item 349 Q38) and sends each slice from the catalog's
+            // path where `volume read-slices` put one, else from the path
+            // the session froze (item 350 Q44).
             Verdict::Mismatch(actual) => {
                 return Err(resend_mismatch(
                     conn,
