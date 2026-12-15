@@ -1756,6 +1756,98 @@ mod tests {
             assert_eq!(report.keys_bytes, 0);
             assert!(!dest.with_extension("keys").exists());
         }
+
+        /// ADR-0012 item 347: the events `db_backup` brought here from
+        /// `cli/operations.rs` print the target they always printed. `main`'s
+        /// stderr layer and the session-log tee both print an event's target,
+        /// so a target that followed the move would change these lines (the
+        /// WARN one on stderr at the default level). Each event is driven for
+        /// real, under a subscriber built as `main`'s is; the positive control
+        /// is an event with no target, which shows this module's own.
+        #[test]
+        fn the_moved_backup_events_keep_their_operations_rs_target() {
+            use std::sync::{Arc, Mutex};
+            use tracing_subscriber::prelude::*;
+
+            #[derive(Clone, Default)]
+            struct Buffer(Arc<Mutex<Vec<u8>>>);
+            impl std::io::Write for Buffer {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let buffer = Buffer::default();
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer({
+                        let b = buffer.clone();
+                        move || b.clone()
+                    })
+                    .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG),
+            );
+            let (_tmp, paths) = temp_home_with_a_key();
+            let dest_tmp = TempDir::new().unwrap();
+            let with_keys = dest_tmp.path().join("with-keys.db");
+            let without_keys = dest_tmp.path().join("without-keys.db");
+            // The other db_backup tests run these same events on other
+            // threads. While this subscriber is the only dispatcher
+            // registered, tracing-core rebuilds a callsite's interest from
+            // the registering thread's own default (none on those threads)
+            // and caches "never", which drops the event here too. A second
+            // live dispatcher makes every rebuild ask all of them, this one
+            // included; the rebuild inside the scope fixes any callsite
+            // cached before it.
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::callsite::rebuild_interest_cache();
+                db_backup(
+                    &paths,
+                    with_keys.to_str().unwrap(),
+                    true,
+                    Globals::default(),
+                )
+                .unwrap()
+                .expect("a real backup");
+                db_backup(
+                    &paths,
+                    without_keys.to_str().unwrap(),
+                    false,
+                    Globals::default(),
+                )
+                .unwrap()
+                .expect("a real backup");
+                tracing::warn!("A6-control");
+            });
+            let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            let line_of = |needle: &str| -> String {
+                text.lines()
+                    .find(|l| l.contains(needle))
+                    .unwrap_or_else(|| panic!("no event says {needle:?}:\n{text}"))
+                    .to_string()
+            };
+            for needle in [
+                "private key material copied to backup destination",
+                "--include-keys not set; private keys were not copied",
+                "database backup complete",
+            ] {
+                let line = line_of(needle);
+                assert!(
+                    line.contains(" tapectl::cli::operations: "),
+                    "{needle}: printed under another target: {line}"
+                );
+            }
+            let control = line_of("A6-control");
+            assert!(
+                control.contains(" tapectl::db::maintenance::tests::db_backup_keys: "),
+                "positive control: an event with no target prints its module: {control}"
+            );
+        }
     }
 
     /// Issue #177: the pre-fix `db_fsck` hand-rolled exactly two orphan
