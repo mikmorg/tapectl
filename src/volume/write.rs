@@ -23129,7 +23129,33 @@ mod tests {
                 MAINTENANCE.contains("pub fn db_backup("),
                 "positive control: the scan must read the moved catalog maintenance"
             );
-            for src in [SRC, MAINTENANCE] {
+            // The noun commands `cli::operations` held until A6 step 2, read
+            // whole as the files they moved to.
+            let moved: [(&str, &str); 4] = [
+                (include_str!("../cli/snapshot.rs"), "pub fn snapshot_purge("),
+                (
+                    include_str!("../cli/unit.rs"),
+                    "pub fn unit_mark_tape_only(",
+                ),
+                (
+                    include_str!("../cli/volume/retire.rs"),
+                    "pub fn volume_retire(",
+                ),
+                (
+                    include_str!("../cli/cartridge.rs"),
+                    "pub fn cartridge_retire(",
+                ),
+            ];
+            for (src, control) in moved {
+                assert!(
+                    src.contains(control),
+                    "positive control: the scan must read the moved {control}..)"
+                );
+            }
+            for src in [SRC, MAINTENANCE]
+                .into_iter()
+                .chain(moved.iter().map(|(src, _)| *src))
+            {
                 assert!(
                     !src.contains("ContactGuard::open") && !src.contains("ContactSite::new"),
                     "cli::operations must open no contact of its own — volume_write's is the \
