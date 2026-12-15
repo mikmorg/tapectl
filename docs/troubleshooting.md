@@ -2328,8 +2328,10 @@ With no sealed copy of the slice, the session cannot go on: a slice staged
 again is new ciphertext, which cannot match the hash the session already
 recorded on its tape. So clear the session first, then replace the slice and
 write the volume again. The message gives the command that replaces the
-slice (`volume read-slices` from a sealed copy of the version when there is
-one, or else staging it again):
+slice (`volume read-slices` from a sealed copy that holds the slice when
+there is one, or else staging it again; a copy of another staged set of the
+same version is never named, since reading it back restores that set's
+slices, not this one):
 
 ```bash
 tapectl volume abort <label>

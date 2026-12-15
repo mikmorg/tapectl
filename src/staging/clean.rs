@@ -3370,6 +3370,99 @@ mod tests {
         );
     }
 
+    /// Item 350 Q44's residual (review round 2): `volume read-slices --from`
+    /// restores the rows its source volume's write names, so the remedy for
+    /// slice rows a caller judged bad (the abort route's, and `stage
+    /// list`'s) names a whole copy of the version only when that copy holds
+    /// them. A copy of ANOTHER stage set of the same version would restore
+    /// other rows and leave the bad one bad. The rows' own holder is named
+    /// instead; with none, the version is staged again.
+    #[test]
+    fn a_bad_slices_remedy_never_names_a_copy_of_another_stage_set_of_its_version() {
+        // The version staged twice: set A sealed whole on V-OTHER (its own
+        // row written there), set B staged, with its slice 1 judged bad.
+        let fixture = || {
+            let (conn, set_b, _path, dir) = seed_stage_set();
+            conn.execute(
+                "INSERT INTO stage_sets (snapshot_id, status, slice_size)
+                 SELECT snapshot_id, 'cleaned', slice_size FROM stage_sets WHERE id = ?1",
+                params![set_b],
+            )
+            .unwrap();
+            let set_a = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes,
+                                            encrypted_bytes, sha256_plain, sha256_encrypted)
+                 VALUES (?1, 1, 19, 19, 'other', 'other')",
+                params![set_a],
+            )
+            .unwrap();
+            seed_carrying(
+                &conn,
+                set_a,
+                "V-OTHER",
+                "completed",
+                &[slice_id(&conn, set_a, 1)],
+                "written",
+            );
+            conn.execute(
+                "UPDATE volumes SET status = 'sealed', sealed_at = datetime('now')
+                 WHERE label = 'V-OTHER'",
+                [],
+            )
+            .unwrap();
+            (conn, set_b, dir)
+        };
+        let remedy = |conn: &Connection, set_b: i64| -> String {
+            let unit_id: i64 = conn
+                .query_row("SELECT id FROM units WHERE name = 'u'", [], |r| r.get(0))
+                .unwrap();
+            crate::staging::incomplete_set_remedy_knowing(
+                conn,
+                unit_id,
+                "u",
+                1,
+                "active",
+                None,
+                &[slice_id(conn, set_b, 1)],
+            )
+            .unwrap()
+        };
+
+        // No copy holds B's row: the version is staged again, not read
+        // back from A's copy.
+        let (conn, set_b, _dir) = fixture();
+        assert_eq!(
+            remedy(&conn, set_b),
+            "tapectl stage clean --unit u --version 1 --force && \
+             tapectl stage create u --version 1"
+        );
+
+        // A range on V-MINE holds B's row: it is the source, not V-OTHER.
+        let (conn, set_b, _dir) = fixture();
+        seed_range_on(&conn, set_b, "V-MINE", 1..=1);
+        assert_eq!(
+            remedy(&conn, set_b),
+            "tapectl volume read-slices u --from V-MINE --version 1"
+        );
+
+        // Positive control: a whole copy that holds the row is named, as
+        // before.
+        let (conn, set_b, _dir) = fixture();
+        let row = slice_id(&conn, set_b, 1);
+        seed_carrying(&conn, set_b, "V-WHOLE", "completed", &[row], "written");
+        conn.execute(
+            "UPDATE volumes SET status = 'sealed', sealed_at = datetime('now')
+             WHERE label = 'V-WHOLE'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            remedy(&conn, set_b),
+            "tapectl volume read-slices u --from V-WHOLE --version 1"
+        );
+    }
+
     /// Item 350 (Q44) for `stage list`: EVERY open session that carries a
     /// bad slice of the set is named, in the order its rows were planned,
     /// and none that does not. With no sealed copy holding the slice: an

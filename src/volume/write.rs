@@ -19472,9 +19472,10 @@ mod tests {
             /// here holds the version but records none of its slices on its
             /// tape), and a slice staged again cannot match the hash the
             /// session recorded: the remedy is `volume abort`, then the slice
-            /// replaced (`read-slices` from the version's sealed copy when
-            /// there is one, else staged again), then a fresh `volume write`,
-            /// never `volume resume`
+            /// replaced (staged again: a copy that records none of its rows
+            /// is never named, since `read-slices` from it restores nothing
+            /// of them; item 350 Q44's residual, review round 2), then a
+            /// fresh `volume write`, never `volume resume`
             /// ([`a_resume_refused_on_a_slice_a_copy_holds_names_read_back_then_resume`]
             /// is the copy that holds it). The control: the slice whole
             /// again, the same resume seals and the mark is gone.
@@ -19558,12 +19559,12 @@ mod tests {
                         !msg.contains("tapectl volume resume"),
                         "{label}: a resume would send the marked slice again: {msg}"
                     );
-                    let remedy = if sealed_copy {
-                        "tapectl volume read-slices photos --from RI-COPY --version 1"
-                    } else {
-                        "tapectl stage clean --unit photos --version 1 --force && \
-                         tapectl stage create photos --version 1"
-                    };
+                    let remedy = "tapectl stage clean --unit photos --version 1 --force && \
+                         tapectl stage create photos --version 1";
+                    assert!(
+                        !msg.contains("--from RI-COPY"),
+                        "{label}: a copy holding none of the slice's rows is not named: {msg}"
+                    );
                     for text in [&msg, &rendered] {
                         let at = |what: &str| {
                             text.find(what)
