@@ -117,8 +117,10 @@ use crate::pass_count::Sha256;
 use crate::progress;
 use crate::staging::pack::Algorithm;
 use crate::store::{Store, TapeStore};
-use crate::tape::contact::{self, ContactSite, Medium, Operation};
-use crate::tape::contact_runner::{Ending, Follow, OpenContact, Timings};
+use crate::tape::contact::{self, ContactSite, Operation};
+use crate::tape::contact_runner::{
+    read_site, DriveOpen, Ending, Follow, OpenContact, ReadCheck, Timings,
+};
 use crate::tape::mam::MamInfo;
 use crate::tape::mam_journal::MamReads;
 use crate::util::{HashingWriter, TruncatingWriter};
@@ -239,16 +241,13 @@ impl<'c, 'a> Arrival<'c, 'a> {
         device: &str,
         f: impl FnOnce(&ContactSite<'_>) -> R,
     ) -> R {
-        let site = ContactSite::new(
+        f(&read_site(
             config,
             operation,
             device,
-            Medium::from_read(self.observed.as_ref().map(|(b, m)| (*b, m))),
-        );
-        match &self.reads {
-            Some(reads) => f(&site.with_mam_reads(reads)),
-            None => f(&site),
-        }
+            self.observed.as_ref(),
+            self.reads.as_ref(),
+        ))
     }
 }
 
@@ -303,13 +302,10 @@ impl Bay for DeviceBay<'_> {
         // The same two reads every read path takes before its store opens
         // (issue #166, #297): refuse a medium this drive cannot read, then
         // learn the cartridge's serial.
-        let reads = MamReads::new(conn, self.operation);
-        reads.check_read_contact(config, self.device)?;
-        let observed = crate::volume::binding::loaded_medium(config, self.device, &reads);
-        let phase = progress::phase("drive-open", None);
-        self.store = Some(TapeStore::open_read(self.device, self.block_size)?);
-        phase.done();
-        Ok(Arrival::read(reads, observed))
+        let check = ReadCheck::check(conn, config, self.operation, self.device)?;
+        let (store, observed) = check.open(self.block_size, DriveOpen::Timed)?.into_store();
+        self.store = Some(store);
+        Ok(Arrival::read(check.into_reads(), observed))
     }
 
     fn attended(&self) -> bool {
@@ -2081,6 +2077,7 @@ fn decrypt_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tape::contact::Medium;
 
     fn digest(bytes: &[u8]) -> [u8; 32] {
         sha2::Sha256::digest(bytes).into()

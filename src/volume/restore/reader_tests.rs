@@ -577,18 +577,17 @@ fn member_slices(h: &Home, unit: &str, version: i64) -> usize {
 fn a_dry_run_counts_only_the_selected_versions_slices() {
     let h = two_versions();
     let run = |v: Option<i64>| {
-        super::restore_unit(
+        super::restore(
             &h.conn,
             &h.paths,
             &h.config,
-            "alpha",
-            "RDR-A",
-            "/nonexistent/tapectl-dry-run-dest",
-            "/nonexistent/tapectl-dry-run-nst",
-            524288,
-            v,
-            true,
-            &RestoreOptions::default(),
+            &super::RestoreRequest {
+                from: Some("RDR-A"),
+                version: v,
+                dry_run: true,
+                ..super::RestoreRequest::unit("alpha", "/nonexistent/tapectl-dry-run-dest")
+            },
+            super::RestoreDrive::device("/nonexistent/tapectl-dry-run-nst", 524288),
         )
     };
     let newest = run(None).unwrap();

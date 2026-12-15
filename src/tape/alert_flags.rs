@@ -207,7 +207,9 @@ pub fn flags_from_page(raw: &[u8]) -> Option<Vec<FlagParam>> {
 }
 
 /// The raised flags of a raw page 0x2E, by code, in page order. `None` when
-/// the bytes are not a whole page (see [`flags_from_page`]).
+/// the bytes are not a whole page (see [`flags_from_page`]). Test-only (item
+/// 347 A9): the report reads [`flags_from_page`] itself.
+#[cfg(test)]
 pub fn raised_codes(raw: &[u8]) -> Option<Vec<u16>> {
     flags_from_page(raw).map(|p| p.into_iter().filter(|f| f.raised).map(|f| f.code).collect())
 }

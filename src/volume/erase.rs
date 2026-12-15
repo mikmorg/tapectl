@@ -3900,4 +3900,33 @@ mod tests {
             );
         }
     }
+
+    /// `cartridge erase` is a WRITE-family path that also opens the drive
+    /// read-only (to identify, and to read its erase back), so it takes no
+    /// read path's check (`contact_runner::ReadCheck`): its probe is the
+    /// write family's `ensure_medium_loaded`, then its first chip read,
+    /// then every store it opens — in that order (issue #355). Moved
+    /// unchanged from write.rs's read-path order scan (ADR-0012 item 347,
+    /// A1), which the read check made structurally true for the read paths.
+    #[test]
+    fn erase_probes_for_an_empty_drive_before_its_chip_read_and_every_store() {
+        const SRC: &str = include_str!("erase.rs");
+        // Every `#[cfg(test)]` module dropped, wherever it stands (issue
+        // #654, the shared cut).
+        let erase_prod = crate::source_walk::production_text(SRC);
+        let at = |needle: &str| {
+            erase_prod
+                .find(needle)
+                .unwrap_or_else(|| panic!("erase.rs no longer has {needle:?}"))
+        };
+        let probe = at("ensure_medium_loaded(device)?;");
+        assert!(
+            probe < at("let before = chip();"),
+            "probe before the chip read"
+        );
+        assert!(
+            probe < at("TapeStore::open_read(") && probe < at("TapeStore::open("),
+            "probe before any store"
+        );
+    }
 }

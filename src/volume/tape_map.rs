@@ -439,7 +439,7 @@ impl LocatedSeal {
 /// - **before it**, on every Layout 3 tape (`volume-format-v3.md` §1.2 rule
 ///   6, D1: no `requires` entry), a seal that keeps §5's parse rules (it
 ///   parsed) and states `file_count = N` for the N files on the medium. Its
-///   `ended_after` is K. `_file0` is no longer read for it.
+///   `ended_after` is K.
 ///
 /// Anything else is [`format::SealVerdict::Unsealed`], naming why: a reader
 /// of a catalog row only ever records a tape sealed on a seal it accepts. A
@@ -451,7 +451,6 @@ impl LocatedSeal {
 /// advises on the tape must not treat the two alike (#582).
 pub(crate) fn locate_and_judge_seal(
     store: &mut dyn Store,
-    _file0: &str,
     front_index: &[u8],
     front_index_position: u32,
     planned: u32,

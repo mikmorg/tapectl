@@ -4,7 +4,6 @@ use rusqlite::Connection;
 use crate::cli::Globals;
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
-use crate::store::TapeStore;
 use crate::volume;
 
 const DEFAULT_BLOCK_SIZE: usize = 512 * 1024;
@@ -498,22 +497,6 @@ pub fn run(
             // by name, before the device is resolved or the drive opened.
             let keys = crate::crypto::keys::KeyFile::read_all(key)?;
             let unit = unit.name();
-            // Issue #435: no `--from` restores from the loaded tape, which
-            // File 0 names. A dry run opens no drive, so it asks the catalog
-            // instead, and previews from the one volume holding the unit,
-            // naming it; several are listed for --from (ADR-0012 item 220).
-            let only_holder = match (from, *dry_run) {
-                (None, true) => {
-                    let label = volume::restore::sole_holder(conn, unit, *version)?;
-                    eprintln!(
-                        "no --from given: previewing from {label}, the one volume this \
-                         catalog has holding \"{unit}\""
-                    );
-                    Some(label)
-                }
-                _ => None,
-            };
-            let from = only_holder.as_ref().or(from.as_ref());
             // A dry run opens no drive, so it needs none configured (U5,
             // ADR-0012 item 347 Q14): its branch returns before the device
             // is read.
@@ -522,39 +505,29 @@ pub fn run(
             } else {
                 crate::cli::read_device(config, device.as_deref())?
             };
-            let options = volume::restore::RestoreOptions {
-                scratch: scratch.as_ref().map(std::path::PathBuf::from),
-                overwrite: *overwrite,
-                no_space_check: *no_space_check,
-                no_file_check: *no_file_check,
-                keys,
+            // Issue #435: no `--from` restores from the loaded tape, which
+            // File 0 names; a dry run previews from the one volume this
+            // catalog has holding the unit (`volume::restore::restore`).
+            let request = volume::restore::RestoreRequest {
+                from: from.as_deref(),
+                version: *version,
+                options: restore_options(
+                    scratch,
+                    *overwrite,
+                    *no_space_check,
+                    *no_file_check,
+                    keys,
+                ),
+                dry_run: *dry_run,
+                ..volume::restore::RestoreRequest::unit(unit, to)
             };
-            let report = match from {
-                Some(from) => volume::restore::restore_unit(
-                    conn,
-                    paths,
-                    config,
-                    unit,
-                    from,
-                    to,
-                    &device,
-                    DEFAULT_BLOCK_SIZE,
-                    *version,
-                    *dry_run,
-                    &options,
-                )?,
-                None => volume::restore::restore_unit_from_loaded(
-                    conn,
-                    paths,
-                    config,
-                    unit,
-                    to,
-                    &device,
-                    DEFAULT_BLOCK_SIZE,
-                    *version,
-                    &options,
-                )?,
-            };
+            let report = volume::restore::restore(
+                conn,
+                paths,
+                config,
+                &request,
+                volume::restore::RestoreDrive::device(&device, DEFAULT_BLOCK_SIZE),
+            )?;
 
             if json_output {
                 crate::render::print_json(&unit_report_json(&report));
@@ -614,42 +587,27 @@ pub fn run(
                 ));
             }
             let device = crate::cli::read_device(config, device.as_deref())?;
-            let options = volume::restore::RestoreOptions {
-                scratch: scratch.as_ref().map(std::path::PathBuf::from),
-                overwrite: *overwrite,
-                no_space_check: *no_space_check,
-                no_file_check: *no_file_check,
-                keys,
-            };
             // Issue #435: no `--from` restores from the loaded tape; the
             // volume is then the one File 0 named.
-            let report = match from {
-                Some(from) => volume::restore::restore_file(
-                    conn,
-                    paths,
-                    config,
-                    unit,
-                    &file,
-                    from,
-                    to,
-                    &device,
-                    DEFAULT_BLOCK_SIZE,
-                    *version,
-                    &options,
-                )?,
-                None => volume::restore::restore_file_from_loaded(
-                    conn,
-                    paths,
-                    config,
-                    unit,
-                    &file,
-                    to,
-                    &device,
-                    DEFAULT_BLOCK_SIZE,
-                    *version,
-                    &options,
-                )?,
+            let request = volume::restore::RestoreRequest {
+                from: from.as_deref(),
+                version: *version,
+                options: restore_options(
+                    scratch,
+                    *overwrite,
+                    *no_space_check,
+                    *no_file_check,
+                    keys,
+                ),
+                ..volume::restore::RestoreRequest::file(unit, &file, to)
             };
+            let report = volume::restore::restore(
+                conn,
+                paths,
+                config,
+                &request,
+                volume::restore::RestoreDrive::device(&device, DEFAULT_BLOCK_SIZE),
+            )?;
             let from = report.volume_label.clone();
 
             if json_output {
@@ -692,74 +650,48 @@ pub fn run(
         } => {
             // Item 107: refused by name before anything else.
             let keys = crate::crypto::keys::KeyFile::read_all(key)?;
+            // A dry run opens no drive, so it needs none configured (U5):
+            // `restore_units` returns before the device is read, and refuses
+            // a dry run with no label, whose volume only File 0 can name
+            // (issue #435).
+            let device = if *dry_run {
+                String::new()
+            } else {
+                crate::cli::read_device(config, device.as_deref())?
+            };
+            let set = if units.is_empty() {
+                // Every unit the volume holds (#573): one that cannot be
+                // planned is listed as failed, the rest restored.
+                volume::restore::UnitSet::Every { dest_root: to }
+            } else {
+                volume::restore::UnitSet::Named {
+                    names: units,
+                    dest_root: to,
+                }
+            };
             // Issue #435: no label restores from the loaded tape, which File
             // 0 names; the units are then listed from that volume once it is
-            // known. A dry run opens no drive, so it cannot.
-            if label.is_none() && *dry_run {
-                return Err(no_volume_dry_run("restore volume"));
-            }
-            let options = volume::restore::RestoreOptions {
-                scratch: scratch.as_ref().map(std::path::PathBuf::from),
-                overwrite: *overwrite,
-                no_space_check: *no_space_check,
-                no_file_check: *no_file_check,
-                keys,
+            // known.
+            let request = volume::restore::RestoreSetRequest {
+                from: label.as_deref(),
+                options: restore_options(
+                    scratch,
+                    *overwrite,
+                    *no_space_check,
+                    *no_file_check,
+                    keys,
+                ),
+                fail_fast: *fail_fast,
+                dry_run: *dry_run,
+                ..volume::restore::RestoreSetRequest::new(set)
             };
-            let report = match label {
-                Some(label) => {
-                    // A dry run opens no drive, so it needs none configured
-                    // (U5): `restore_set` returns before the device is read.
-                    let device = if *dry_run {
-                        String::new()
-                    } else {
-                        crate::cli::read_device(config, device.as_deref())?
-                    };
-                    if units.is_empty() {
-                        // Every unit the volume holds (#573): one that cannot
-                        // be planned is listed as failed, the rest restored.
-                        volume::restore::restore_every_unit(
-                            conn,
-                            paths,
-                            config,
-                            label,
-                            to,
-                            &options,
-                            *fail_fast,
-                            &device,
-                            DEFAULT_BLOCK_SIZE,
-                            *dry_run,
-                        )?
-                    } else {
-                        let requests = volume::restore::unit_requests(units, to)?;
-                        volume::restore::restore_units(
-                            conn,
-                            paths,
-                            config,
-                            label,
-                            &requests,
-                            &options,
-                            *fail_fast,
-                            &device,
-                            DEFAULT_BLOCK_SIZE,
-                            *dry_run,
-                        )?
-                    }
-                }
-                None => {
-                    let device = crate::cli::read_device(config, device.as_deref())?;
-                    volume::restore::restore_units_from_loaded(
-                        conn,
-                        paths,
-                        config,
-                        units,
-                        to,
-                        &options,
-                        *fail_fast,
-                        &device,
-                        DEFAULT_BLOCK_SIZE,
-                    )?
-                }
-            };
+            let report = volume::restore::restore_units(
+                conn,
+                paths,
+                config,
+                &request,
+                volume::restore::RestoreDrive::device(&device, DEFAULT_BLOCK_SIZE),
+            )?;
 
             // ADR-0012 items 266 and 288: with no unit named, the set is every
             // unit the volume holds a written slice of, a unit of which the
@@ -823,33 +755,29 @@ pub fn run(
             // configured backend — this is the heir/DR path, ADR-0005.
             // Both MAM captures are held and journalled against the contact
             // `restore_raw_volume` opens (issue #297).
-            let reads = crate::tape::mam_journal::MamReads::new(
+            let check = crate::tape::contact_runner::ReadCheck::check(
                 conn,
-                crate::tape::contact::Operation::RestoreRawVolume,
-            );
-            reads.check_read_contact(config, &device)?;
-            // The second read, as on every read path (ADR-0013 §5): the
-            // contact records what the chip said rather than denying a read
-            // happened (issue #316). Before `TapeStore::open_read` — the st
-            // driver refuses a second concurrent open. LENIENT: no backend
-            // yields `None`, recorded as no read at all. Nothing refuses on
-            // it; this path corroborates nothing (ADR-0005).
-            let observed = crate::volume::binding::loaded_medium(config, &device, &reads);
-            let mut store = TapeStore::open_read(&device, DEFAULT_BLOCK_SIZE)?;
-            // Through `volume::restore` rather than `volume::raw` directly:
-            // `raw::restore_raw` stays `Connection`-free (it is what an heir
-            // runs with no catalog at all), and the contact record is
-            // bookkeeping ABOUT the dump, not part of it.
-            let site = crate::tape::contact::ContactSite::new(
                 config,
                 crate::tape::contact::Operation::RestoreRawVolume,
                 &device,
-                crate::tape::contact::Medium::from_read(observed.as_ref().map(|(b, m)| (*b, m))),
-            )
-            .with_mam_reads(&reads);
-            let report = volume::restore::restore_raw_volume_selected(
+            )?;
+            // The second read, as on every read path (ADR-0013 §5): the
+            // contact records what the chip said rather than denying a read
+            // happened (issue #316). LENIENT: no backend yields `None`,
+            // recorded as no read at all. Nothing refuses on it; this path
+            // corroborates nothing (ADR-0005).
+            let mut drive = check.open(
+                DEFAULT_BLOCK_SIZE,
+                crate::tape::contact_runner::DriveOpen::Untimed,
+            )?;
+            // Through `volume::restore` rather than `volume::raw` directly:
+            // `raw::restore_raw_selected` stays `Connection`-free (it is what an heir
+            // runs with no catalog at all), and the contact record is
+            // bookkeeping ABOUT the dump, not part of it.
+            let (store, site) = drive.parts();
+            let report = volume::restore::restore_raw_volume(
                 conn,
-                &mut store,
+                store,
                 dest,
                 from.as_deref(),
                 &selection,
@@ -1066,16 +994,22 @@ fn id_map_json(map: &[crate::idmap::IdRow]) -> serde_json::Value {
         .collect()
 }
 
-/// The refusal for `restore volume --dry-run` with no label (issue #435): a
-/// dry run opens no drive, and without a label the volume is whatever File 0
-/// on the loaded tape says. (`restore unit` asks the catalog for the unit's
-/// one holder instead, [`volume::restore::sole_holder`].)
-fn no_volume_dry_run(command: &str) -> TapectlError {
-    crate::cli::refuse_dry_run(
-        command,
-        "with no volume named the tape that is loaded names it, which means reading its \
-         File 0, and a dry run opens no drive. Name the volume (the label) to preview.",
-    )
+/// The [`volume::restore::RestoreOptions`] a restore command's own flags
+/// give, and the `--key` files it read first (ADR-0012 item 107).
+fn restore_options(
+    scratch: &Option<String>,
+    overwrite: bool,
+    no_space_check: bool,
+    no_file_check: bool,
+    keys: Vec<crate::crypto::keys::KeyFile>,
+) -> volume::restore::RestoreOptions {
+    volume::restore::RestoreOptions {
+        scratch: scratch.as_ref().map(std::path::PathBuf::from),
+        overwrite,
+        no_space_check,
+        no_file_check,
+        keys,
+    }
 }
 
 /// `restore unit --json`: what was restored, or what a dry run would.
@@ -1379,17 +1313,18 @@ mod tests {
         let dest = tempfile::TempDir::new().unwrap();
         std::fs::create_dir_all(dest.path().join("alpha")).unwrap();
         std::fs::write(dest.path().join("alpha").join("stray"), b"x").unwrap();
-        let report = volume::restore::restore_every_unit(
+        let report = volume::restore::restore_units(
             &t.conn,
             &t.paths,
             &crate::config::Config::default(),
-            LABEL,
-            &dest.path().to_string_lossy(),
-            &volume::restore::RestoreOptions::default(),
-            false,
-            "/nonexistent/nst",
-            4096,
-            true,
+            &volume::restore::RestoreSetRequest {
+                from: Some(LABEL),
+                dry_run: true,
+                ..volume::restore::RestoreSetRequest::new(volume::restore::UnitSet::Every {
+                    dest_root: &dest.path().to_string_lossy(),
+                })
+            },
+            volume::restore::RestoreDrive::device("/nonexistent/nst", 4096),
         )
         .unwrap();
         assert_eq!(report.failed(), 1, "{report:?}");

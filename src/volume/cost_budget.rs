@@ -190,7 +190,7 @@ fn written() -> Written {
     let extras_dir = tempfile::tempdir().unwrap();
     let catalog_db = extras_dir.path().join("catalog.db");
     db::ontape_catalog::write(&conn, &stage_set_ids, &catalog_db).unwrap();
-    let index = crate::volume::index::generate_files(
+    let index = crate::volume::index::generate_files_for_ranges(
         &conn,
         &crate::policy::coverage::IndexThisTape {
             label: LABEL,
@@ -198,7 +198,7 @@ fn written() -> Written {
             cartridge_serial: "",
             generation: "LTO-6",
         },
-        &stage_set_ids,
+        &crate::policy::coverage::IndexRange::whole_sets(&stage_set_ids),
         &extras_dir.path().join("index"),
     )
     .unwrap();

@@ -15,8 +15,8 @@ use clap::Parser;
 use common::{generate_collection, MicroSpec};
 use tapectl::cli::collection::CollectionCommands;
 use tapectl::cli::{Cli, Commands};
-use tapectl::collection::sync::sync_collection;
-use tapectl::config::{CollectionConfig, TapectlPaths};
+use tapectl::collection::sync::sync_collection_with_config;
+use tapectl::config::{CollectionConfig, Config};
 
 #[test]
 fn collection_sync_dry_run_against_a_generated_microcosm_collection_reports_sensibly() {
@@ -64,9 +64,9 @@ fn collection_sync_dry_run_against_a_generated_microcosm_collection_reports_sens
         snapshot_command: None,
         release_command: None,
     };
-    let paths = TapectlPaths::new(home.path().to_path_buf());
 
-    let (report, errors) = sync_collection(&conn, &paths, &lib, true, &[]).unwrap();
+    let report = sync_collection_with_config(&conn, &Config::default(), &lib, true).unwrap();
+    let errors: Vec<String> = report.problems.iter().map(|p| p.message.clone()).collect();
 
     assert!(errors.is_empty(), "unexpected errors: {errors:?}");
     assert_eq!(

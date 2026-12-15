@@ -100,7 +100,7 @@ use crate::db::ontape_catalog;
 use crate::db::stage_files as stage_files_db;
 use crate::db::stage_ids as stage_ids_db;
 use crate::error::{Result, TapectlError};
-use crate::store::{Store, TapeStore};
+use crate::store::Store;
 use crate::volume::envelope::{self, EnvelopeManifest, OpenError, OpenedEnvelope};
 use crate::volume::format;
 use crate::volume::tape_map;
@@ -737,49 +737,42 @@ impl RebuildReport {
 #[allow(clippy::too_many_arguments)]
 pub fn rebuild_from_volume(
     conn: &Connection,
-    // Only for resolving the drive's SCSI generic node, so the loaded
-    // medium's serial can be read and corroborated (issue #193). Optional by
-    // construction: no matching backend means no serial, which is an
-    // absence, which proceeds — the DR machine, exactly.
-    config: &crate::config::Config,
-    device: &str,
     block_size: usize,
     keys: &[crate::crypto::keys::KeyFile],
     expect_label: Option<&str>,
     fallback_tenant: &str,
     backend_name: Option<&str>,
     scratch: &Path,
-    reads: &crate::tape::mam_journal::MamReads<'_>,
+    // The no-medium check its caller took before the scratch directory
+    // (`cli::catalog`), carrying the configuration the pre-store MAM read
+    // resolves the drive's SCSI generic node through, so the loaded
+    // medium's serial can be read and corroborated (issue #193). Optional by
+    // construction: no matching backend means no serial, which is an
+    // absence, which proceeds — the DR machine, exactly.
+    check: &crate::tape::contact_runner::ReadCheck<'_, '_>,
 ) -> Result<RebuildReport> {
     let identities = crate::crypto::keys::KeyFile::all_identities(keys);
-    // Before the store open: reading the MAM opens the device read-only and
-    // drops the fd, and the st driver refuses a second concurrent open.
+    // The pre-store MAM read, then the store, on the check its caller took.
     // LENIENT (ADR-0010): rebuild is THE disaster-recovery read path, so a
     // machine with keys and no `drive add` yields `None` — an absence,
     // which corroborates against nothing and proceeds.
-    let observed = crate::volume::binding::loaded_medium(config, device, reads);
-    let mut store = TapeStore::open_read(device, block_size)?;
+    let mut drive = check.open(block_size, crate::tape::contact_runner::DriveOpen::Untimed)?;
+    let (store, site) = drive.parts();
     rebuild_from_store(
         conn,
-        &mut store,
+        store,
         &identities,
         expect_label,
         fallback_tenant,
         backend_name,
         scratch,
-        device,
+        check.device(),
         // The REAL reading, not the `MamInfo::default()` the rebuild hands
         // `mount_and_record` further down: that default exists so a
         // `total_load_count` COALESCE is a no-op rather than asserting a
         // reading nobody took, and reusing it here would record the same
         // invention as an observation.
-        crate::tape::contact::ContactSite::new(
-            config,
-            crate::tape::contact::Operation::CatalogRebuild,
-            device,
-            crate::tape::contact::Medium::from_read(observed.as_ref().map(|(b, m)| (*b, m))),
-        )
-        .with_mam_reads(reads),
+        site,
     )
     .map_err(|e| name_keys_given(e, keys))
 }
@@ -4950,7 +4943,7 @@ mod tests {
             let fi_raw = crate::store::read_small_bytes(&mut t.store, 3, "File 3").unwrap();
             let fi = format::without_nul_padding(&fi_raw).to_vec();
 
-            let located = locate_and_judge_seal(&mut t.store, &file0, &fi, 3, t.planned_seal);
+            let located = locate_and_judge_seal(&mut t.store, &fi, 3, t.planned_seal);
             assert!(matches!(located.verdict, format::SealVerdict::Sealed(_)));
             assert_eq!(located.ended_after, Some(k));
             assert_eq!(located.position, Some(k + 1));
@@ -4980,7 +4973,7 @@ mod tests {
                     false,
                 )
                 .unwrap();
-            let located = locate_and_judge_seal(&mut store, &file0, &fi, 3, t.planned_seal);
+            let located = locate_and_judge_seal(&mut store, &fi, 3, t.planned_seal);
             let format::SealVerdict::Unsealed(why) = &located.verdict else {
                 panic!("a short seal at the planned position is no full seal: {located:?}");
             };
