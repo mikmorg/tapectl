@@ -2033,6 +2033,99 @@ impl InterruptedSession {
         seal_recorded(conn, self.volume_id)
     }
 
+    /// Send each slice from where the catalog records it now, when that is
+    /// not the path this session froze (ADR-0012 item 350 Q44). `volume
+    /// read-slices --from <sealed copy>` restores a slice's very ciphertext
+    /// to a path of its own, which only the catalog records
+    /// (`stage_slices.staging_path`); the session froze the path the slice
+    /// had when it was planned. A slice entry is pointed at the catalog's
+    /// path when that differs and a file is there; otherwise it keeps the
+    /// frozen one, which the revalidation judges as before.
+    ///
+    /// What the session recorded still guards the file: one of another size
+    /// than the session's entry is refused here, before contact; one of the
+    /// right size is checked by the L2 hash against the hash the session
+    /// recorded as it streams, as every slice is, and by the full hash under
+    /// `--prewrite-hash`. The frozen Layout (`layout.json`) is not rewritten,
+    /// so a second resume asks the catalog again. No tape byte changes: the
+    /// front index records the slice's hash, not its staged path.
+    ///
+    /// Asked by `volume resume` only on a session that may write (not
+    /// [`Self::confirm_only`]), before [`Self::marked_slice_refusal`], which
+    /// then judges the marks at the paths the resume will send.
+    pub(crate) fn follow_read_back(&mut self, conn: &Connection) -> Result<()> {
+        let recorded: HashMap<i64, Option<String>> = conn
+            .prepare(
+                "SELECT wp.stage_slice_id, sl.staging_path
+                 FROM writes w
+                 JOIN write_positions wp ON wp.write_id = w.id
+                 JOIN stage_slices sl ON sl.id = wp.stage_slice_id
+                 WHERE w.volume_id = ?1",
+            )?
+            .query_map(params![self.volume_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let label = self.built.layout.label.clone();
+        let mut wrong_size = Vec::new();
+        for entry in &mut self.built.layout.entries {
+            let (ZoneKind::Slice { stage_slice_id }, ContentSource::Staged(frozen)) =
+                (&entry.kind, &entry.source)
+            else {
+                continue;
+            };
+            let Some(Some(now)) = recorded.get(stage_slice_id) else {
+                continue;
+            };
+            let now = std::path::PathBuf::from(now);
+            if now == *frozen {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&now) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if entry.size_bytes != Some(meta.len()) {
+                let owner = staging::slice_owner(conn, *stage_slice_id)?;
+                wrong_size.push(format!(
+                    "slice {} of \"{}\" v{}: {} is {} bytes, {} recorded",
+                    owner.slice_number,
+                    owner.unit_name,
+                    owner.version,
+                    now.display(),
+                    meta.len(),
+                    entry
+                        .size_bytes
+                        .map_or_else(|| "no size".to_string(), |b| b.to_string()),
+                ));
+                continue;
+            }
+            tracing::info!(
+                volume = %label,
+                position = entry.position,
+                frozen = %frozen.display(),
+                now = %now.display(),
+                "the resume sends a slice from where the catalog records it now"
+            );
+            entry.source = ContentSource::Staged(now);
+        }
+        if wrong_size.is_empty() {
+            return Ok(());
+        }
+        Err(TapectlError::Other(format!(
+            "volume resume: refusing to resume volume \"{label}\": the catalog records these \
+             staged slices of its session at a path other than the one the session froze \
+             (where `volume read-slices` put them), and the resume sends a slice from there, \
+             but they are not the size the session recorded:\n  - {}\n\
+             Nothing was written and the drive was not touched; the session stays \
+             `interrupted`. Read each back again with `tapectl volume read-slices`, then run \
+             `tapectl volume resume {label}`; or clear the session with `tapectl volume abort \
+             {label}`, then run `tapectl volume write {label}`, which writes the volume again \
+             from the beginning.",
+            wrong_size.join("\n  - ")
+        )))
+    }
+
     /// `volume resume`'s refusal of a slice this session would send that a
     /// write marked when its bytes did not match their recorded hash, and
     /// that still does not (ADR-0012 item 349 Q38); `None` when there is none.
