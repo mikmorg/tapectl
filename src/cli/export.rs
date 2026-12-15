@@ -226,3 +226,110 @@ pub fn export_unit(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ADR-0012 item 347 (backlog A6: "export.rs's LOG_TARGET has no pin
+    /// (db/maintenance.rs has one)"): the event `unit export` brought here
+    /// from `cli/operations.rs` prints the target it always printed. `main`'s
+    /// stderr layer and the session-log tee both print an event's target, so
+    /// a target that followed the move would change the line. The event is
+    /// driven for real, under a subscriber built as `main`'s is, as
+    /// `db::maintenance`'s pin drives `db backup`'s; the positive control is
+    /// an event with no target, which shows this module's own.
+    #[test]
+    fn the_moved_export_event_keeps_its_operations_rs_target() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::prelude::*;
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('op', 1, 'active')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO units (uuid, name, tenant_id, checksum_mode, encrypt, status)
+             VALUES ('u1', 'unit1', ?1, 'mtime_size', 1, 'active')",
+            [conn.last_insert_rowid()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+             VALUES (?1, 1, 'full', 'current', '/tmp')",
+            [conn.last_insert_rowid()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stage_sets (snapshot_id, status, slice_size) VALUES (?1, 'staged', 1024)",
+            [conn.last_insert_rowid()],
+        )
+        .unwrap();
+        let slice = tmp.path().join("unit1.1.tar.age");
+        std::fs::write(&slice, b"slice").unwrap();
+        conn.execute(
+            "INSERT INTO stage_slices
+                (stage_set_id, slice_number, size_bytes, encrypted_bytes, sha256_plain,
+                 sha256_encrypted, staging_path)
+             VALUES (?1, 1, 5, 5, 'p', 'e', ?2)",
+            params![conn.last_insert_rowid(), slice.to_string_lossy()],
+        )
+        .unwrap();
+        let dest = tmp.path().join("out");
+
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer({
+                    let b = buffer.clone();
+                    move || b.clone()
+                })
+                .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG),
+        );
+        // As in `db::maintenance`'s pin: while this subscriber is the only
+        // dispatcher registered, tracing-core rebuilds a callsite's interest
+        // from the registering thread's own default (none on another test's
+        // thread) and caches "never", which would drop the event here. A
+        // second live dispatcher makes every rebuild ask all of them; the
+        // rebuild inside the scope fixes any callsite cached before it.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            export_unit(&conn, "unit1", dest.to_str().unwrap(), Globals::default()).unwrap();
+            tracing::info!("A6-control");
+        });
+        let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let line_of = |needle: &str| -> String {
+            text.lines()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("no event says {needle:?}:\n{text}"))
+                .to_string()
+        };
+        let exported = line_of("exported");
+        assert!(
+            exported.contains(" tapectl::cli::operations: "),
+            "printed under another target: {exported}"
+        );
+        let control = line_of("A6-control");
+        assert!(
+            control.contains(" tapectl::cli::export::tests: "),
+            "positive control: an event with no target prints its module: {control}"
+        );
+    }
+}
