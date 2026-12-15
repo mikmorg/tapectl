@@ -350,15 +350,8 @@ fn restore_through_drive(
     drive: RestoreDrive<'_>,
 ) -> Result<RestoreReport> {
     let (unit_name, target, options) = (req.unit, req.target, &req.options);
-    let (selection, plan) = plan_before_tape(
-        conn,
-        config,
-        unit_name,
-        volume_label,
-        target,
-        options,
-        req.version,
-    )?;
+    let (selection, plan) =
+        plan_before_tape(conn, unit_name, volume_label, target, options, req.version)?;
 
     if req.dry_run {
         return Ok(RestoreReport {
@@ -403,7 +396,6 @@ fn restore_through_drive(
 /// code right after.
 fn plan_before_tape(
     conn: &Connection,
-    _config: &Config,
     unit_name: &str,
     volume_label: &str,
     target: RestoreTarget<'_>,
@@ -432,7 +424,7 @@ fn plan_before_tape(
     // for a large unit), or never. A dry run takes the same checks, so a
     // dry run that says "would restore" means it.
     let scratch = scratch_dir(Path::new(target.destination()), options.scratch.as_deref());
-    preflight_checks(conn, unit_name, &selection, target, &scratch, options)?;
+    preflight_checks(target, &scratch, options)?;
     // The file table decides which members, and so which slices, this
     // restore reads: decided here, so the space check asks for what this
     // restore will actually write.
@@ -515,18 +507,11 @@ pub(crate) fn restore_unit_from_loaded_bay(
     };
     open.record_volume(found.volume_id);
     crate::volume::loaded::announce("restoring from", &found);
-    let (selection, _plan) = match plan_before_tape(
-        conn,
-        config,
-        unit_name,
-        &found.label,
-        target,
-        options,
-        version,
-    ) {
-        Ok(planned) => planned,
-        Err(e) => return refuse_loaded_contact(conn, open, &site, kind, e),
-    };
+    let (selection, _plan) =
+        match plan_before_tape(conn, unit_name, &found.label, target, options, version) {
+            Ok(planned) => planned,
+            Err(e) => return refuse_loaded_contact(conn, open, &site, kind, e),
+        };
     restore_unit_in_contact(
         conn,
         paths,
@@ -577,9 +562,6 @@ fn refuse_loaded_contact<T>(
 /// directory, the destination. (The requested file is checked against the
 /// file table by [`plan_restore`], and the space after it.)
 fn preflight_checks(
-    _conn: &Connection,
-    _unit_name: &str,
-    _selection: &RestoreSelection,
     target: RestoreTarget<'_>,
     scratch: &Path,
     options: &RestoreOptions,
@@ -2256,7 +2238,7 @@ fn plan_set(
             };
             let scratch = scratch_dir(Path::new(&req.dest_dir), options.scratch.as_deref());
             let plan = plan_restore(conn, &selection, target)?;
-            preflight_checks(conn, &req.unit, &selection, target, &scratch, options)?;
+            preflight_checks(target, &scratch, options)?;
             let n = space_needs(Path::new(&req.dest_dir), &scratch, plan.bytes, None);
             Ok((
                 PlannedUnit {
