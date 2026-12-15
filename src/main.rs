@@ -640,7 +640,7 @@ fn run(
             cli::snapshot::run(&conn, &paths, &cfg, command, globals)?;
         }
         Commands::Stage { ref command } => {
-            cli::stage::run(&conn, &paths, &cfg, command, cli.json, cli.dry_run, cli.yes)?;
+            cli::stage::run(&conn, &paths, &cfg, command, globals)?;
         }
         Commands::Volume { ref command } => {
             // issue #45/H10: `volume::run` now returns a process exit code
