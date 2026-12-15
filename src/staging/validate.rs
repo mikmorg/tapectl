@@ -554,7 +554,12 @@ mod tests {
         judge_against_baselines(&plan, &rows).unwrap();
         let path = rows[0].path.as_str();
         let hex = crate::db::files::sha256_to_hex(&rows[0].sha256.unwrap());
-        assert_eq!(hex, baseline);
+        // The file on disk, hashed, is the baseline: the content really is
+        // unchanged (the row above is built from the same literal, so
+        // comparing it alone with the baseline would prove nothing).
+        let (on_disk_hex, _) = hash_source_file(&tmp.path().join("a.txt"), "a.txt").unwrap();
+        assert_eq!(on_disk_hex, baseline, "the file on disk is the baseline's");
+        assert_eq!(hex, on_disk_hex, "the row's hash is the file's");
 
         let set =
             crate::staging::tests::stage_set_with_file_table(&conn, sid, &[(path, Some(&hex))]);
