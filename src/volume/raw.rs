@@ -119,6 +119,28 @@ impl RawRestoreReport {
     pub fn all_verified(&self) -> bool {
         self.mismatched_count == 0
     }
+
+    /// Why this dump failed though it returned its report, `None` when it
+    /// did not: a checksum that did not verify, or a file the selection
+    /// named that did not read (item 349 Q32). The command's exit status
+    /// says it (2), and so do the dump's contact and its `restores` row.
+    pub fn failure(&self) -> Option<String> {
+        let mut why = Vec::new();
+        if !self.all_verified() {
+            why.push(format!(
+                "{} of {} files mismatched",
+                self.mismatched_count, self.files_dumped
+            ));
+        }
+        if let Some(list) = retry_positions(self) {
+            why.push(format!(
+                "{} did not read and {} not dumped (positions {list})",
+                crate::render::plural(self.unreadable.len() as i64, "file", "files"),
+                if self.unreadable.len() == 1 { "is" } else { "are" },
+            ));
+        }
+        (!why.is_empty()).then(|| why.join("; "))
+    }
 }
 
 /// The `--positions` list that tries again the files a dump could not read

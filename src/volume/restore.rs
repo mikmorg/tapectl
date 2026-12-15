@@ -924,16 +924,14 @@ struct RawFollow<'r> {
 
 impl Follow<crate::volume::raw::RawRestoreReport> for RawFollow<'_> {
     fn ending(&self, r: &Result<crate::volume::raw::RawRestoreReport>) -> Ending {
-        // A dump whose checksums did not all verify is how this contact ENDED,
-        // even though the function returns `Ok` — the CLI's exit status says the
-        // same thing (`RawRestoreReport::all_verified`).
-        match r {
-            Ok(report) if !report.all_verified() => Ending {
+        // A dump whose checksums did not all verify, or that could not read a
+        // file it was asked for, is how this contact ENDED, even though the
+        // function returns `Ok`: the CLI's exit status says the same thing
+        // (`RawRestoreReport::failure`, item 349 Q32).
+        match r.as_ref().map(|report| report.failure()) {
+            Ok(Some(why)) => Ending {
                 outcome: contact::OUTCOME_FAILED,
-                detail: Some(format!(
-                    "{} of {} files mismatched",
-                    report.mismatched_count, report.files_dumped
-                )),
+                detail: Some(why),
             },
             _ => Ending::of(r),
         }
