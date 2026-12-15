@@ -127,7 +127,7 @@ The `contrib/` timer wrappers log 75 as "catalog busy" and do not ping
 ### The write family: 0, 2, 3, 4, 5, 6 or 75
 
 `volume write`, `volume resume`, `collection run`, `quick-archive`, `volume
-compact-write` and `volume compact` share one exit table (ADR-0012, the
+compact-write`, `volume compact` and `volume rewrite` (its resume below the table) share one exit table (ADR-0012, the
 2026-10-07 amendment, item 20). The code says what the tape and the session
 are left as, so a script knows what to do next without parsing the message:
 
