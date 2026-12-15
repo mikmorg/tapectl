@@ -2323,6 +2323,7 @@ mod tests {
     /// as write.rs's `shared_place_log`, is cut like any other, issue #654.)
     const TEST_ONLY_FILES: &[&str] = &[
         "cli/remedy_commands.rs",
+        "cli/test_support.rs",
         "crypto/cctv_tests.rs",
         "for_location/two_places_proofs.rs",
         "staging/plaintext_audit.rs",

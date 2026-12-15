@@ -13,7 +13,6 @@ pub mod export;
 pub mod host;
 pub mod key;
 pub mod location;
-pub mod operations;
 pub mod quick_archive;
 /// Test support for remedy strings (#468): a message that tells the operator
 /// to run a command is only right if the CLI's own definition accepts that
@@ -28,6 +27,10 @@ pub mod stage;
 pub mod staging;
 pub mod status;
 pub mod tenant;
+/// Tests that drive several commands together, and the fixtures the noun
+/// modules' tests share (A6: what was left of `operations.rs`).
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod unit;
 pub mod volume;
 

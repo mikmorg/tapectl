@@ -587,9 +587,9 @@ pub fn run(
             force,
         } => {
             // Issue #241: reproduces `snapshot_delete`'s refusals (on tape,
-            // `operations::snapshot_on_tape_refusal`: a completed write or a
+            // `destructive::snapshot::snapshot_on_tape_refusal`: a completed write or a
             // range; a write session holding the staged slices, running or
-            // resumable, `operations::snapshot_write_hold_refusal`, #540;
+            // resumable, `destructive::snapshot::snapshot_write_hold_refusal`, #540;
             // staged data without --force) so a dry run
             // refuses exactly what the real delete would refuse, without
             // touching a row or a staged file.
@@ -606,11 +606,11 @@ pub fn run(
                         TapectlError::Other(format!("snapshot v{version} not found for \"{name}\""))
                     })?;
                 if let Some(refusal) =
-                    crate::cli::operations::snapshot_on_tape_refusal(conn, snap_id, *version)?
+                    crate::destructive::snapshot::snapshot_on_tape_refusal(conn, snap_id, *version)?
                 {
                     return Err(TapectlError::Other(refusal));
                 }
-                if let Some(refusal) = crate::cli::operations::snapshot_write_hold_refusal(
+                if let Some(refusal) = crate::destructive::snapshot::snapshot_write_hold_refusal(
                     conn, snap_id, name, *version,
                 )? {
                     return Err(TapectlError::Other(refusal));
@@ -1268,7 +1268,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod command_tests {
     use super::*;
-    use crate::cli::operations::tests::{insert_file, volume_retire_consent};
+    use crate::cli::test_support::{insert_file, volume_retire_consent};
     use crate::destructive::BEFORE_THE_COMMIT;
     use std::fs;
     use std::path::Path;
@@ -1697,7 +1697,7 @@ pub(crate) mod command_tests {
 
     pub(crate) mod every_write_restates_the_status_it_read {
         use super::*;
-        use crate::cli::operations::tests::every_write_restates_the_status_it_read::{
+        use crate::cli::test_support::every_write_restates_the_status_it_read::{
             assert_the_row_changed, before_the_commit_on_another_connection, before_the_commit_run,
             events, events_by_action, exit_code_of, take_the_hook,
         };

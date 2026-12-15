@@ -2106,7 +2106,7 @@ pub(crate) mod command_tests {
     //! `fs::read` + `Sha256::digest` path it replaces (the same equivalence
     //! trap issue #84 hit), then exercise the function end-to-end.
     use super::*;
-    use crate::cli::operations::tests::{as_main_reports_it, insert_file, json_keys};
+    use crate::cli::test_support::{as_main_reports_it, insert_file, json_keys};
     use crate::destructive::unit::thinnest_current_version;
     use crate::destructive::BEFORE_THE_COMMIT;
     use tempfile::TempDir;
@@ -4294,7 +4294,7 @@ pub(crate) mod command_tests {
 
     pub(crate) mod every_write_restates_the_status_it_read {
         use super::*;
-        use crate::cli::operations::tests::every_write_restates_the_status_it_read::{
+        use crate::cli::test_support::every_write_restates_the_status_it_read::{
             assert_the_row_changed, before_the_commit_on_another_connection, events_by_action,
             exit_code_of, take_the_hook,
         };

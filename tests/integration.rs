@@ -235,7 +235,7 @@ impl StagedHome {
 /// reclaimable without `--force`) is checked to leave the status as it was.
 #[test]
 fn test_snapshot_lifecycle() {
-    use tapectl::cli::operations::{snapshot_mark_reclaimable, snapshot_purge};
+    use tapectl::cli::snapshot::{snapshot_mark_reclaimable, snapshot_purge};
 
     let home = staged_home(); // asserts `created`, then `staged`
     let conn = &home.conn;
@@ -1055,15 +1055,15 @@ fn test_tenant_reassignment() {
 /// `volume import` records a tape this catalog has never seen: its label,
 /// the canonical generation, the generation's capacity when none is given,
 /// and the operator's notes. Its dry run records nothing. Driven through
-/// `volume_import` (`cli::volume::import`, reached here by its old
-/// `cli::operations` path), which `volume import` calls.
+/// `volume_import` (`cli::volume::import`, reached here by its
+/// `cli::volume` path), which `volume import` calls.
 #[test]
 fn test_import_volume() {
     use rusqlite::OptionalExtension;
     let (_tmp, conn, _home) = setup();
     let config = tapectl::config::Config::default();
     let import = |dry_run: bool| {
-        tapectl::cli::operations::volume_import(
+        tapectl::cli::volume::volume_import(
             &conn,
             &config,
             "IMPORTED-001",
@@ -1644,13 +1644,8 @@ fn test_export_selects_single_stage_set() {
     let ss2 = mk_stage_set(2, "new");
 
     let dest = tmp.path().join("export-out");
-    tapectl::cli::operations::export_unit(
-        &conn,
-        "unit1",
-        dest.to_str().unwrap(),
-        Globals::default(),
-    )
-    .unwrap();
+    tapectl::cli::export::export_unit(&conn, "unit1", dest.to_str().unwrap(), Globals::default())
+        .unwrap();
 
     let manifest = std::fs::read_to_string(dest.join("MANIFEST.toml")).unwrap();
     let parsed: toml::Value = manifest.parse().expect("MANIFEST.toml must be valid TOML");

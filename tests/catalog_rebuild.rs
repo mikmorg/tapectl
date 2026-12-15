@@ -2654,7 +2654,7 @@ fn the_already_sealed_recipe_reaches_a_rebuilt_tape_and_completes_once_coverage_
 
     // Half 1: the rebuilt row IS reachable, and the Tier-3 floor is what
     // stops the erase -- with `force = true`, which reaches nothing here.
-    let err = tapectl::cli::operations::cartridge_mark_erased(
+    let err = tapectl::cli::cartridge::cartridge_mark_erased(
         &conn,
         LABEL,
         true,
@@ -2688,7 +2688,7 @@ fn the_already_sealed_recipe_reaches_a_rebuilt_tape_and_completes_once_coverage_
         .unwrap();
 
     // Half 2: with nothing live at stake, the recipe completes.
-    tapectl::cli::operations::cartridge_mark_erased(&conn, LABEL, true, Globals::default())
+    tapectl::cli::cartridge::cartridge_mark_erased(&conn, LABEL, true, Globals::default())
         .expect("once no live version is at stake the rebuilt cartridge must be erasable");
     let status: String = conn
         .query_row(
@@ -7324,7 +7324,7 @@ fn an_unreadable_seal_row_changed_since_is_not_promoted() {
     let conn = fresh_db(dir.path());
     let scratch = tempfile::tempdir().unwrap();
     rebuild_with_seal_read(&conn, &mut vol, scratch.path(), true).unwrap();
-    tapectl::cli::operations::volume_retire(
+    tapectl::cli::volume::volume_retire(
         &conn,
         &tapectl::config::Config::default(),
         LABEL,
