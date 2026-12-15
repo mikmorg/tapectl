@@ -226,9 +226,11 @@ pub fn adopt(
     // a sealed copy. Asked before its uuid is compared, as every other
     // reader asks rule 1 first (backlog P3): a tape this tapectl cannot read
     // is refused as one, whatever volume it names. A File 0 that does not
-    // read or parse was refused above, as it always was (so no rule 2
-    // warning reads on past a File 0 adoption refuses); this is only for one
-    // that does and says no.
+    // read, or whose identity does not parse, was refused above, as it
+    // always was, before rule 2's "reads on" warning could be given; one
+    // whose identity parses and whose claims do not is warned about here
+    // (rule 2) and then compared. This is only for a File 0 that reads,
+    // parses, and says no.
     if let Err(e) = format::check_id_thunk_readable(&file0) {
         return Ok(LostAdoption::UnreadableFile0 { why: e.to_string() });
     }
