@@ -219,14 +219,13 @@ impl DamagedFrontIndex {
 }
 
 /// Where the seal is planned when File 3 is damaged (`volume-format-v3.md`
-/// §1.2 rule 6; DI-5, #613): File 0's `[layout] seal_marker` (File 0 read
-/// again: only a damaged File 3 costs that read), else the file after the
-/// catalog's `ended_after`. `None` when neither says.
-fn planned_seal_of_damaged(store: &mut dyn Store, ended_after: Option<u32>) -> Option<u32> {
-    tape_map::read_file0(store)
-        .ok()
-        .and_then(|raw| format::parse_id_thunk_layout_pointers(&String::from_utf8_lossy(&raw)).ok())
-        .and_then(|p| u32::try_from(p.seal_marker).ok())
+/// §1.2 rule 6; DI-5, #613): File 0's `[layout] seal_marker`
+/// (`file0_seal_marker`, from the contact's one File 0 read: File 0 is not
+/// read again, ADR-0012 item 350, Q48), else the file after the catalog's
+/// `ended_after`. `None` when neither says.
+fn planned_seal_of_damaged(file0_seal_marker: Option<i32>, ended_after: Option<u32>) -> Option<u32> {
+    file0_seal_marker
+        .and_then(|p| u32::try_from(p).ok())
         .filter(|&p| p > 3 && ended_after.is_none_or(|k| k < p))
         .or_else(|| ended_after.map(|k| k + 1))
 }
@@ -726,6 +725,8 @@ fn verify_contacted(
         ),
         (Some(medium), Some(recorded)) if medium == recorded
     );
+    // Kept for a damaged File 3's seal plan, from this one read (Q48).
+    let file0_seal_marker = file0.seal_marker;
     let medium = binding::MediumFacts::new(site.medium_serial().map(str::to_string), file0);
     binding::corroborate_volume(conn, volume_id, label, &medium)?;
 
@@ -835,7 +836,7 @@ fn verify_contacted(
                  (volume-format-v3.md §6)",
                 d.why
             );
-            let planned = planned_seal_of_damaged(store, ended_after);
+            let planned = planned_seal_of_damaged(file0_seal_marker, ended_after);
             (
                 damaged_front_index(label, block_size as u64, &d, planned),
                 Some(d),

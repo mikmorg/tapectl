@@ -1861,6 +1861,10 @@ pub(crate) struct File0Facts {
     /// §7.6; item 269): its label and layout, nothing else of it. Set with
     /// [`File0Facts::unreadable`], whose sentence names it.
     pub other_layout: Option<crate::volume::format::OtherLayout>,
+    /// File 0's `[layout] seal_marker` pointer, when its `[layout]` table
+    /// parsed: where a verify plans the seal when File 3 is damaged, from
+    /// this same read (ADR-0012 item 350, Q48), not a second read of File 0.
+    pub seal_marker: Option<i32>,
 }
 
 impl File0Facts {
@@ -1977,6 +1981,9 @@ pub(crate) fn file0_facts_from_text(text: &str) -> File0Facts {
             .err()
             .map(|e| e.to_string()),
         other_layout: format::recognise_other_layout(text),
+        seal_marker: format::parse_id_thunk_layout_pointers(text)
+            .ok()
+            .map(|p| p.seal_marker),
     }
 }
 
@@ -4640,6 +4647,7 @@ mod tests {
                 }),
                 unreadable: None,
                 other_layout: None,
+                seal_marker: None,
             }
         }
 
