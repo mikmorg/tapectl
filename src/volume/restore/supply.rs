@@ -742,13 +742,17 @@ enum Choice {
 }
 
 /// How a swap ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Changed {
     /// The cartridge asked for is in the drive and passed its identity check.
     Loaded,
     /// The operator said to go on without it; the cartridge that was in the
     /// drive is back in it.
     Declined,
+    /// The operator gave the restore up at the prompt ([`Answer::Stop`], or
+    /// a "skip" where there is no going on without it): the error the
+    /// restore ends with. Nothing else is asked for (R13).
+    Stopped(TapectlError),
 }
 
 /// What a slice's plaintext shows when its ciphertext hash could not.
@@ -1135,6 +1139,7 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
                         Some("go on with what is held (I do not have it): its files are listed"),
                     )? {
                         Changed::Loaded => {}
+                        Changed::Stopped(e) => return Err(e),
                         Changed::Declined => {
                             self.declined.insert(holder.volume_id);
                             return Ok(Fate::Unavailable(self.not_given(
@@ -1160,6 +1165,7 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
                         Some("leave a hole where the slice is damaged"),
                     )? {
                         Changed::Loaded => {}
+                        Changed::Stopped(e) => return Err(e),
                         Changed::Declined => break,
                     }
                 }
@@ -1802,7 +1808,8 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
     /// its health reading), release the device, ask, and on "loaded" open
     /// the drive on what is there and check it is the cartridge asked for.
     /// With no `skip_means` there is no going on without it: a "skip" stops,
-    /// as "stop" does.
+    /// as "stop" does. A stop is [`Changed::Stopped`], with the error the
+    /// restore ends with, so a caller can tell it from a swap that failed.
     fn change_to(
         &mut self,
         volume_id: i64,
@@ -1846,11 +1853,11 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
                     return Ok(Changed::Declined);
                 }
                 Answer::Stop | Answer::Skip => {
-                    return Err(TapectlError::Other(format!(
+                    return Ok(Changed::Stopped(TapectlError::Other(format!(
                         "restore of {} stopped at the operator's request while waiting for \
                          {label}. What was restored before this point stays where it is",
                         self.subject
-                    )))
+                    ))))
                 }
             }
         }

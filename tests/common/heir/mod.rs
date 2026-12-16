@@ -292,8 +292,8 @@ pub struct Tape {
     /// The unit's uuid of each unit, by name.
     pub unit_uuids: BTreeMap<String, String>,
     /// For each unit the tape's plan holds a slice of: the first and last
-    /// slice number of the plan's run, and of the run the seal covers (what
-    /// the tape holds), `(unit, planned first, planned last, held first,
+    /// slice number of the plan's range, and of the range the seal covers
+    /// (what the tape holds), `(unit, planned first, planned last, held first,
     /// held last)`; held is `(0, 0)` when no planned slice is on the tape.
     pub runs: Vec<(String, i64, i64, i64, i64)>,
     _home: std::sync::Arc<tempfile::TempDir>,
@@ -523,8 +523,8 @@ fn write_tape(
         None
     } else {
         // As `index_ranges` does for a write: a unit that may span states the
-        // run its plan holds, any other the whole set.
-        let runs: Vec<IndexRange> = bu
+        // range its plan holds, any other the whole set.
+        let ranges: Vec<IndexRange> = bu
             .iter()
             .map(|u| match (&u.span, u.slices.first(), u.slices.last()) {
                 (Some(_), Some(first), Some(last)) => IndexRange {
@@ -542,7 +542,7 @@ fn write_tape(
                 cartridge_serial: SERIAL,
                 generation: "LTO-6",
             },
-            &runs,
+            &ranges,
             &work.path().join("index"),
         )
         .unwrap();
@@ -676,7 +676,7 @@ fn write_tape(
         .filter(|e| e.type_label == "data_slice" && (e.position as usize) <= end)
         .map(|e| e.position as usize)
         .collect();
-    let mut runs = Vec::new();
+    let mut ranges = Vec::new();
     let mut at = 0usize;
     let all_slices: Vec<usize> = entries
         .iter()
@@ -692,7 +692,7 @@ fn write_tape(
             }
         }
         at += nums.len();
-        runs.push((
+        ranges.push((
             u.unit_name.clone(),
             *nums.first().unwrap(),
             *nums.last().unwrap(),
@@ -722,7 +722,7 @@ fn write_tape(
         label,
         volume_uuid,
         unit_uuids,
-        runs,
+        runs: ranges,
         _home: ctx.tmp.clone(),
     }
 }

@@ -3140,13 +3140,12 @@ rfc_restore_file_empty() {
     [ ! -s "$to/empty.bin" ] || { echo "empty.bin is not empty after restore"; return 1; }
 }
 
-# Decided from src/volume/restore.rs:369 (`restore_file`'s single-file path
-# copies via `fs::copy(&source_file, &dest)` after a full temp-dir unit
-# restore) — `fs::copy` opens the source path and copies bytes; on a
-# symlink source that FOLLOWS the link, so the destination is always a
-# plain file, never a symlink. This check is therefore expected to FAIL
-# today — a real gap this suite surfaces (parallel to raw-volume's `import`
-# gap in db-loss), not a mistake in the assertion.
+# `restore file` once copied its one file with `fs::copy` after a whole
+# temp-dir unit restore; `fs::copy` FOLLOWS a symlink, so the link came back
+# as a plain file while `restore unit` kept it a link. It is now placed by
+# `place_one_entry` (src/volume/restore.rs): a rename out of the restore's
+# scratch directory, or `place_restored_entry`, which makes a symlink again,
+# so this check is expected to pass; a failure is that gap come back.
 rfc_restore_file_symlink() {
     [ "$DRY_RUN" = 1 ] && { echo "PLAN: tapectl restore file --file link-ok --unit photos --from VOL-A --to DIR; assert restored AS A SYMLINK"; return 0; }
     local to="$RUN/rfc-file-link"

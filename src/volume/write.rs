@@ -13161,11 +13161,13 @@ mod tests {
             v
         }
 
-        /// A read path exactly as the CLI arms run it — `check_read_contact`,
-        /// then `loaded_medium`, then the store seam — against a configured
-        /// backend whose sg node does not exist, so both MAM reads really
-        /// run (and fail) and the contact opens inside the seam, over a
-        /// `MemStore`.
+        /// A read path's two MAM reads as the CLI's `ReadCheck` takes them:
+        /// `check_read_contact` (`ReadCheck::check`), then `loaded_medium`
+        /// (the read `ReadCheck::open` takes before it opens the store), here
+        /// by hand only because `open` then opens a real `TapeStore`; then
+        /// the store seam over a `MemStore`, the contact opening inside it.
+        /// Against a configured backend whose sg node does not exist, so both
+        /// MAM reads really run (and fail).
         fn identify_like_the_cli(conn: &Connection, config: &Config) -> Result<Identified> {
             let data = b"j".repeat(16);
             let mut store = mem_store_v2_tape("J-TAPE", &data, &data);
@@ -13288,9 +13290,11 @@ mod tests {
         }
 
         /// A read path that refuses BEFORE its contact opens — here the
-        /// store open, which a real CLI arm reaches after both reads —
-        /// still journals what it read, with no contact. Modelled by
-        /// dropping the holder without ever opening a site.
+        /// store open, which `ReadCheck::open` reaches after both reads —
+        /// still journals what it read, with no contact (the check's reads
+        /// are journalled on drop). Modelled by taking the two reads by hand,
+        /// as `ReadCheck` takes them, and dropping their holder without ever
+        /// opening a site.
         #[test]
         fn a_read_path_refused_before_its_contact_still_journals_its_reads() {
             let conn = crate::db::open_memory().unwrap();

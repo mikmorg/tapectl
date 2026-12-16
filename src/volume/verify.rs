@@ -219,14 +219,16 @@ impl DamagedFrontIndex {
 }
 
 /// Where the seal is planned when File 3 is damaged (`volume-format-v3.md`
-/// §1.2 rule 6; DI-5, #613): File 0's `[layout] seal_marker` (File 0 read
-/// again: only a damaged File 3 costs that read), else the file after the
-/// catalog's `ended_after`. `None` when neither says.
-fn planned_seal_of_damaged(store: &mut dyn Store, ended_after: Option<u32>) -> Option<u32> {
-    tape_map::read_file0(store)
-        .ok()
-        .and_then(|raw| format::parse_id_thunk_layout_pointers(&String::from_utf8_lossy(&raw)).ok())
-        .and_then(|p| u32::try_from(p.seal_marker).ok())
+/// §1.2 rule 6; DI-5, #613): File 0's `[layout] seal_marker`
+/// (`file0_seal_marker`, from the contact's one File 0 read: File 0 is not
+/// read again, ADR-0012 item 350, Q48), else the file after the catalog's
+/// `ended_after`. `None` when neither says.
+fn planned_seal_of_damaged(
+    file0_seal_marker: Option<i32>,
+    ended_after: Option<u32>,
+) -> Option<u32> {
+    file0_seal_marker
+        .and_then(|p| u32::try_from(p).ok())
         .filter(|&p| p > 3 && ended_after.is_none_or(|k| k < p))
         .or_else(|| ended_after.map(|k| k + 1))
 }
@@ -726,6 +728,8 @@ fn verify_contacted(
         ),
         (Some(medium), Some(recorded)) if medium == recorded
     );
+    // Kept for a damaged File 3's seal plan, from this one read (Q48).
+    let file0_seal_marker = file0.seal_marker;
     let medium = binding::MediumFacts::new(site.medium_serial().map(str::to_string), file0);
     binding::corroborate_volume(conn, volume_id, label, &medium)?;
 
@@ -753,12 +757,12 @@ fn verify_contacted(
         | tape_map::FrontIndexRead::Inconsistent { index: fi, .. } => layout_from_entries(
             label,
             block_size as u64,
-            // File 3's size in the Layout is the length of its lossy text
-            // with the NUL padding trimmed, as it always was; the damaged
-            // arms below measure its bytes.
-            String::from_utf8_lossy(&fi.bytes)
-                .trim_end_matches('\0')
-                .len() as u64,
+            // File 3's size in the Layout is its true bytes' length, the
+            // bytes a seal's `front_index_sha256` binds, as the damaged arms
+            // below and every reader of the tape map measure it (backlog
+            // P1): not the length of its lossy text, which counts a byte
+            // that is not UTF-8 as three.
+            fi.true_bytes().len() as u64,
             &fi.doc.files,
         )
         .map_err(|e| DamagedFrontIndex {
@@ -835,7 +839,7 @@ fn verify_contacted(
                  (volume-format-v3.md §6)",
                 d.why
             );
-            let planned = planned_seal_of_damaged(store, ended_after);
+            let planned = planned_seal_of_damaged(file0_seal_marker, ended_after);
             (
                 damaged_front_index(label, block_size as u64, &d, planned),
                 Some(d),
@@ -1732,6 +1736,16 @@ mod tests {
     /// seal_states` over File 3's entries 0 to it, and nothing after it.
     /// `seal_states = 5` is the tape a 1.6.0 writer leaves.
     fn mem_store_short_tape(label: &str, seal_states: u32) -> MemStore {
+        mem_store_short_tape_with(label, seal_states, |_| {})
+    }
+
+    /// [`mem_store_short_tape`], File 3's bytes edited by `file3` before
+    /// they are sized, hashed and bound by the seal.
+    fn mem_store_short_tape_with(
+        label: &str,
+        seal_states: u32,
+        file3: impl FnOnce(&mut Vec<u8>),
+    ) -> MemStore {
         const BS: usize = 4096;
         let id_thunk = layout::generate_file0(&layout::File0Params {
             label,
@@ -1786,7 +1800,8 @@ mod tests {
             size_bytes: None,
             sha256_encrypted: None,
         });
-        let fi_bytes = layout::generate_front_index(label, &files).into_bytes();
+        let mut fi_bytes = layout::generate_front_index(label, &files).into_bytes();
+        file3(&mut fi_bytes);
         files[3].size_bytes = Some(fi_bytes.len() as u64);
         files[3].sha256_encrypted = Some(direct_hash(&fi_bytes));
         let seal = layout::generate_short_seal_marker(
@@ -1869,6 +1884,43 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(outcome, "passed");
+        }
+    }
+
+    /// Backlog P1 (PR #668's preserved latent issues): verify sizes a File 3
+    /// that parses by its bytes (`FrontIndex::true_bytes`), as its damaged
+    /// arms and every reader of the tape map do, not by the length of its
+    /// lossy text. A File 3 holding a byte that is not UTF-8 in its human
+    /// header (above `[index]`, which the parser skips) still parses, and
+    /// its seal binds those bytes: the tape verifies clean. Measured by its
+    /// lossy text, that byte is three, so the walk hashed File 3 with two
+    /// bytes of block padding and found it diverging from the seal.
+    #[test]
+    fn a_file3_with_a_byte_that_is_not_utf8_is_measured_by_its_bytes() {
+        for tier in [Tier::Integrity, Tier::Navigable] {
+            let conn = crate::db::open_memory().unwrap();
+            let volume_id = seed_short_volume(&conn, "VR-UTF8", Some(5));
+            let mut store = mem_store_short_tape_with("VR-UTF8", 5, |fi| {
+                let at = fi.windows(7).position(|w| w == b"Volume:").unwrap();
+                fi[at] = 0xFF;
+                assert!(std::str::from_utf8(fi).is_err(), "premise: not UTF-8");
+            });
+            let report = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "VR-UTF8",
+                volume_id,
+                4096,
+                tier,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap();
+            assert!(
+                report.mismatches.is_empty(),
+                "{tier:?}: {:?}",
+                report.mismatches
+            );
+            assert_eq!(report.failed, 0, "{tier:?}");
         }
     }
 
@@ -3524,10 +3576,11 @@ mod tests {
         // through the tape map, and unchanged by it: the tape's motions and
         // the questions asked of the store that move no tape, in order.
 
-        /// DI-5: File 3 reads and does not parse, so File 0 is read again for
-        /// the seal's plan, and the walk reads File 3 and the seal whole.
+        /// DI-5: File 3 reads and does not parse, so the seal is planned from
+        /// the contact's one File 0 read (ADR-0012 item 350, Q48: File 0 is not
+        /// read again), and the walk reads File 3 and the seal whole.
         #[test]
-        fn a_verify_of_a_damaged_file3_reads_file0_again_then_the_seal_is_pinned() {
+        fn a_verify_of_a_damaged_file3_reads_file0_once_then_the_seal_is_pinned() {
             use crate::store::journal::{Call, StoreJournal};
             let (conn, volume_id, fake) = fixture("RQ-PIN3", STATED);
             {
@@ -3555,7 +3608,6 @@ mod tests {
                 [
                     Call::ReadFileHead(0),
                     Call::ReadFileHead(3),
-                    Call::ReadFileHead(0),
                     Call::ReadFile(3),
                     Call::ReadFile(seal),
                 ]
@@ -3567,8 +3619,7 @@ mod tests {
                     Op::Space(2),
                     Op::ReadHead(3),
                     Op::Rewind,
-                    Op::ReadHead(0),
-                    Op::Space(2),
+                    Op::Space(3),
                     Op::Read(3),
                     Op::Space(1),
                     Op::Read(5),
