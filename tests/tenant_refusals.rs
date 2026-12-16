@@ -88,3 +88,19 @@ fn a_second_tenant_delete_is_refused_and_logs_nothing() {
     assert_eq!(events(&home), before);
 }
 
+/// Q67: `tenant reassign A --to A` is refused and logs nothing.
+#[test]
+fn reassigning_a_tenant_to_itself_is_refused() {
+    let home = home_with(&["a"]);
+    let before = events(&home);
+    for args in [
+        vec!["tenant", "reassign", "a", "--to", "a"],
+        vec!["tenant", "reassign", "a", "--to", "a", "--dry-run"],
+    ] {
+        let out = run(home.path(), &args);
+        assert!(!out.status.success(), "{args:?}\n{}", shown(&out));
+        assert!(stderr(&out).contains("itself"), "{}", shown(&out));
+    }
+    assert_eq!(events(&home), before);
+}
+

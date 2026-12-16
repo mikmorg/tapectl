@@ -248,6 +248,12 @@ fn refuse_deleted(tenant: &crate::db::models::Tenant) -> Result<()> {
 /// tenant that still has units `audit` judges.
 pub fn check_deletable(conn: &Connection, name: &str) -> Result<crate::db::models::Tenant> {
     let tenant = require_active_tenant(conn, name)?;
+    if tenant.is_operator {
+        return Err(TapectlError::Other(format!(
+            "cannot delete tenant \"{name}\": it is the operator tenant, whose keys are the \
+             operator recipients every written volume's operator envelope rests on"
+        )));
+    }
     if queries::count_judged_units_for_tenant(conn, tenant.id)? > 0 {
         return Err(TapectlError::TenantHasActiveUnits);
     }
