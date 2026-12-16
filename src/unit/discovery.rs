@@ -80,10 +80,10 @@ pub fn discover(conn: &Connection, config: &Config) -> Result<DiscoverReport> {
                 let dir_str = match resolved {
                     Ok(d) => d,
                     Err(e) => {
-                        warn!(path = %dotfile_path.display(), error = %e, "refused a unit folder");
-                        report
-                            .errors
-                            .push(format!("{}: {e}", dotfile_path.display()));
+                        // The refusal names the folder escaped; the lossy
+                        // display of the dotfile path would add a U+FFFD.
+                        warn!(error = %e, "refused a unit folder");
+                        report.errors.push(e.to_string());
                         continue;
                     }
                 };
