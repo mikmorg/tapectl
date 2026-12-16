@@ -103,6 +103,12 @@ pub(super) struct Outcome {
     /// verdict while the check on disk runs; without it (`--no-file-check`)
     /// it is the only word on what tar made (ADR-0012 items 301 and 347 R1).
     pub tar_failed: bool,
+    /// A tar run tapectl did not cut itself ended with a status other than 0
+    /// (or on a signal): what `--no-file-check` takes for tar failing. A run
+    /// closed at a damaged slice is not one: its lost member is in `lost`,
+    /// which the repair fills and checks (ADR-0012 item 352, Q55; items 301
+    /// and 347 Q16).
+    pub tar_failed_uncut: bool,
     /// The root member's bytes as they were fed to tar, when the job asked
     /// for them (`root_metadata`), the root stands and tar ended clean:
     /// [`apply_root`] gives them to the destination once everything else,
@@ -123,6 +129,12 @@ struct Reading<'j, 'a> {
     fed: Vec<usize>,
     /// Reports of tar runs that ended, the last being the one recorded.
     runs: Vec<TarReport>,
+    /// Which of `runs` (by index) tapectl closed itself at a damaged slice,
+    /// in the middle of a member ([`Self::abort_run`]): the cut ends tar's
+    /// run without its end blocks, so tar says "Unexpected EOF" and exits
+    /// non-zero. That status speaks for the cut, and the member it cut is
+    /// in `lost` (ADR-0012 item 352, Q55).
+    cut_runs: Vec<usize>,
     /// Slices that were not read, and why.
     unavailable: BTreeMap<u64, String>,
     /// Consecutive tar runs that died under a feed.
@@ -348,6 +360,7 @@ impl<'j, 'a> Reading<'j, 'a> {
     /// tar stops on "Unexpected EOF", and the partial file is removed again.
     fn abort_run(&mut self, m: &Row) {
         if let Some(t) = self.tar.take() {
+            self.cut_runs.push(self.runs.len());
             self.runs.push(t.close(false));
         }
         // Never anything outside the destination (#606 C-2): a path the writer
@@ -627,6 +640,7 @@ pub(super) fn run(
         runs: Vec::new(),
         unavailable: BTreeMap::new(),
         deaths: 0,
+        cut_runs: Vec::new(),
         root: None,
     };
     supply.set_route(job.positions);
@@ -753,6 +767,11 @@ pub(super) fn run(
     // (after any repair, whose own writes move the root's times): only when
     // tar ended clean (ADR-0012 item 303).
     let tar_failed = reading.runs.iter().any(|r| r.exit_code != Some(0));
+    let tar_failed_uncut = reading
+        .runs
+        .iter()
+        .enumerate()
+        .any(|(i, r)| r.exit_code != Some(0) && !reading.cut_runs.contains(&i));
     let root = if !tar_failed && !lost.contains_key(".") {
         reading.root.take()
     } else {
@@ -763,6 +782,7 @@ pub(super) fn run(
         restored,
         tar_said,
         tar_failed,
+        tar_failed_uncut,
         root,
     })
 }

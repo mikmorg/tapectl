@@ -1743,8 +1743,10 @@ fn restore_planned(
     trace.filled = filled.files;
     // Item 301, for tapectl too (item 347 R1): `--no-file-check` skips the
     // check on disk, not tar's own report of failure. With no check, tar's
-    // exit status is the only word on what it made.
-    if options.no_file_check && outcome.tar_failed {
+    // exit status is the only word on what it made. A run tapectl closed
+    // itself at a damaged slice is not tar failing: its lost member is in
+    // `lost`, which the repair above filled and checked (item 352, Q55).
+    if options.no_file_check && outcome.tar_failed_uncut {
         return Err(tar_failed_unchecked(
             unit_name,
             version,
@@ -1778,7 +1780,8 @@ fn restore_planned(
 }
 
 /// The end of a restore under `--no-file-check` whose tar ended with a
-/// status other than 0 (ADR-0012 items 301 and 347 R1): INCOMPLETE, in
+/// status other than 0 (ADR-0012 items 301 and 347 R1; not a run tapectl
+/// closed itself at a damaged slice, item 352 Q55): INCOMPLETE, in
 /// RESTORE.sh's words, with what tar said.
 fn tar_failed_unchecked(
     unit_name: &str,

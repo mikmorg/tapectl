@@ -1689,7 +1689,8 @@ file is hashed on disk against the unit's file table after `tar` ends
 (`--no-file-check` skips that); that check, never `tar`'s exit status, decides what
 was restored. Without it nothing says what `tar` made, so under `--no-file-check` a
 `tar` that ends with a status other than 0 makes the restore INCOMPLETE, as in
-RESTORE.sh. RESTORE.sh, on the heir path, has the same one repair: its
+RESTORE.sh (a run tapectl itself closed at a damaged slice does not count: its lost
+member is in the list the repair fills and checks). RESTORE.sh, on the heir path, has the same one repair: its
 `--paths-from LIST` takes the list a restore left and restores those paths from
 another tape of the same unit and version. It cannot read around a damaged chunk,
 because it runs the `age` program, so a slice with one is left out whole.

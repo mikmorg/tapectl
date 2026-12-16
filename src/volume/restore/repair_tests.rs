@@ -1340,6 +1340,60 @@ pub(crate) mod tests {
         assert!(!dest.path().join(SCRATCH_NAME).exists());
     }
 
+    /// Q55 (ADR-0012 item 352, read with item 301 and item 347 Q16): under
+    /// `--no-file-check` a tar run tapectl closed itself at a damaged slice
+    /// is not tar failing: its lost member is in the lost list, which the
+    /// repair fills and checks. The restore of the test above is whole.
+    #[test]
+    fn a_run_cut_at_a_damaged_slice_does_not_fail_a_no_file_check_restore() {
+        // One member of three slices: a hole in its middle cuts tar's run.
+        let mut items = files("alpha", 3, 30_000, 1);
+        items.push(Item::file("big.bin", unlike(700_000, 55)));
+        let (mut h, one, _two) = two_stagings_of(&items);
+        let big = stage_files::load(&h.conn, one)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.path == "big.bin")
+            .expect("the long member");
+        assert!(
+            big.last_slice(SLICE_256K) >= big.slice + 2,
+            "premise: it spans a slice before and after its middle one"
+        );
+        damage_in(&mut h, A, one, big.slice as i64 + 1, 1);
+        let skip = RestoreOptions {
+            no_file_check: true,
+            ..RestoreOptions::default()
+        };
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, dest) = restore_unit(&h, A, &skip, &mut bay);
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_restored(&h, UNIT, dest.path(), &[]);
+        assert!(
+            report.filled.iter().any(|(p, _)| p == "big.bin"),
+            "the repair filled the member the cut run lost: {:?}",
+            report.filled
+        );
+
+        // Positive control: on an undamaged tape, a tar that fails on its own
+        // (no run of it cut by tapectl) still ends the restore INCOMPLETE.
+        let (mut h, _one, _two) = two_stagings_of(&items);
+        let dir = TempDir::new().unwrap();
+        let tar = crate::tar::stand_in(
+            dir.path(),
+            "complaining-tar",
+            &format!(
+                "{} \"$@\"\necho 'tar: something went wrong' >&2\nexit 2",
+                h.config.tar.binary
+            ),
+        );
+        h.config.tar.binary = tar.to_string_lossy().into_owned();
+        let mut bay = h.bay(A, &[]);
+        let (r, _dest) = restore_unit(&h, A, &skip, &mut bay);
+        let err = r.expect_err("a tar that fails is INCOMPLETE").to_string();
+        assert!(err.contains("INCOMPLETE"), "{err}");
+        assert!(err.contains("tar exited 2"), "{err}");
+    }
+
     /// Only the slices that hold the lost files are read from the other
     /// staging: its own file table says which, and there is no catalogue
     /// slice to read. (The old "asks nobody" half, a fill from the cartridge
