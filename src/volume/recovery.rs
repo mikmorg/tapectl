@@ -2920,4 +2920,283 @@ mod tests {
             );
         }
     }
+
+    /// Per-call-site contact tests of `volume read-slices` and
+    /// `volume compact-read` (ADR-0012, issues #193/#164): each contact
+    /// calls the corroboration rule and records one contact under the
+    /// command its site carries. Moved from `volume::write`'s tests, where
+    /// they shared its fixtures.
+    mod contacts {
+        use super::*;
+        use crate::volume::test_support::{
+            contact_count, mem_store_v2_tape, only_contact, volume_id, wrong_tape,
+        };
+
+        // ── the other store-injectable contacts ──
+
+        #[test]
+        fn read_slices_refuses_the_wrong_tape_before_reading_a_slice() {
+            let conn = crate::db::open_memory().unwrap();
+            let mut store = wrong_tape(&conn, "RS-WANT", "RS-LOADED", "rs-unit2");
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = Config::default();
+            config.staging.directory = tmp.path().to_string_lossy().into_owned();
+
+            let err = read_slices(
+                &conn,
+                &config,
+                "RS-WANT",
+                "rs-unit2",
+                None,
+                &mut store,
+                site(Operation::VolumeReadSlices),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("wrong tape"), "{err}");
+            let staged: Option<String> = conn
+                .query_row("SELECT staging_path FROM stage_slices", [], |r| r.get(0))
+                .unwrap();
+            assert!(
+                staged.is_none(),
+                "a refused contact must not have staged anything: {staged:?}"
+            );
+        }
+
+        #[test]
+        fn compact_read_refuses_the_wrong_tape_before_reading_a_slice() {
+            let conn = crate::db::open_memory().unwrap();
+            let mut store = wrong_tape(&conn, "CR-WANT", "CR-LOADED", "cr-unit2");
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = Config::default();
+            config.staging.directory = tmp.path().to_string_lossy().into_owned();
+
+            let err = compact_read(
+                &conn,
+                &config,
+                "CR-WANT",
+                &mut store,
+                site(Operation::VolumeCompactRead),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("wrong tape"), "{err}");
+        }
+
+        // ── issue #296: the contact ROW each of these writes ──
+
+        #[test]
+        fn read_slices_records_one_contact_naming_the_command() {
+            let conn = crate::db::open_memory().unwrap();
+            let data = b"read-slices contact fixture bytes, repeated. ".repeat(4);
+            seed_one_slice_fixture(&conn, "RSC-OK", "rsc-unit", 4, &data, "completed", "staged");
+            let v = volume_id(&conn, "RSC-OK");
+            let mut store = mem_store_v2_tape("RSC-OK", &data, &data);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = Config::default();
+            config.staging.directory = tmp.path().to_string_lossy().into_owned();
+
+            read_slices(
+                &conn,
+                &config,
+                "RSC-OK",
+                "rsc-unit",
+                None,
+                &mut store,
+                site(Operation::VolumeReadSlices),
+            )
+            .unwrap();
+
+            assert_eq!(contact_count(&conn), 1);
+            let (operation, outcome, _) = only_contact(&conn);
+            assert_eq!(operation, "volume read-slices");
+            assert_eq!(outcome.as_deref(), Some("ok"));
+            let vol: Option<i64> = conn
+                .query_row("SELECT volume_id FROM cartridge_contacts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(vol, Some(v));
+        }
+
+        #[test]
+        fn read_slices_refused_for_the_wrong_tape_still_records_its_contact() {
+            let conn = crate::db::open_memory().unwrap();
+            let mut store = wrong_tape(&conn, "RSC-WANT", "RSC-LOADED", "rsc-w-unit");
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = Config::default();
+            config.staging.directory = tmp.path().to_string_lossy().into_owned();
+
+            read_slices(
+                &conn,
+                &config,
+                "RSC-WANT",
+                "rsc-w-unit",
+                None,
+                &mut store,
+                site(Operation::VolumeReadSlices),
+            )
+            .unwrap_err();
+
+            let (operation, outcome, _) = only_contact(&conn);
+            assert_eq!(operation, "volume read-slices");
+            assert_eq!(outcome.as_deref(), Some("failed"));
+        }
+
+        /// `volume compact-read` and `volume compact` share ONE function and
+        /// differ only in the operation their site carries. Both halves are
+        /// asserted, because a constant inside `compact_read` would pass the
+        /// first and silently mislabel every step 1 of the interactive
+        /// command.
+        #[test]
+        fn compact_read_records_the_operation_its_site_carries_not_a_constant() {
+            for (operation, expected) in [
+                (Operation::VolumeCompactRead, "volume compact-read"),
+                (Operation::VolumeCompact, "volume compact"),
+                // Issue #483: `volume rewrite`'s read is its own command.
+                (Operation::VolumeRewrite, "volume rewrite"),
+            ] {
+                let conn = crate::db::open_memory().unwrap();
+                let data = b"compact-read contact fixture bytes, repeated. ".repeat(4);
+                seed_one_slice_fixture(
+                    &conn,
+                    "CRC-OK",
+                    "crc-unit",
+                    4,
+                    &data,
+                    "completed",
+                    "current",
+                );
+                let mut store = mem_store_v2_tape("CRC-OK", &data, &data);
+                let tmp = tempfile::TempDir::new().unwrap();
+                let mut config = Config::default();
+                config.staging.directory = tmp.path().to_string_lossy().into_owned();
+
+                compact_read(&conn, &config, "CRC-OK", &mut store, site(operation)).unwrap();
+
+                assert_eq!(contact_count(&conn), 1);
+                let (recorded, outcome, _) = only_contact(&conn);
+                assert_eq!(
+                    recorded, expected,
+                    "the operation must come from the SITE: `volume compact` step 1 and \
+                     `volume compact-read` are different commands through one function"
+                );
+                assert_eq!(outcome.as_deref(), Some("ok"));
+            }
+        }
+
+        /// Issue #650 D2 (ADR-0012 item 345): the phases a compact-read
+        /// records go under the command its contact is, as the contact row
+        /// does: `volume compact` and `volume rewrite` record theirs as
+        /// themselves, not as "volume compact-read".
+        #[test]
+        fn compact_read_records_its_phases_under_the_command_its_site_carries() {
+            for (operation, expected) in [
+                (Operation::VolumeCompactRead, "volume compact-read"),
+                (Operation::VolumeCompact, "volume compact"),
+                (Operation::VolumeRewrite, "volume rewrite"),
+            ] {
+                let conn = crate::db::open_memory().unwrap();
+                let data = b"compact-read phase label fixture, repeated. ".repeat(4);
+                seed_one_slice_fixture(
+                    &conn,
+                    "CRP-OK",
+                    "crp-unit",
+                    4,
+                    &data,
+                    "completed",
+                    "current",
+                );
+                let v = volume_id(&conn, "CRP-OK");
+                let mut store = mem_store_v2_tape("CRP-OK", &data, &data);
+                let tmp = tempfile::TempDir::new().unwrap();
+                let mut config = Config::default();
+                config.staging.directory = tmp.path().to_string_lossy().into_owned();
+                let _capture = crate::progress::start_capture();
+
+                compact_read(&conn, &config, "CRP-OK", &mut store, site(operation)).unwrap();
+
+                let labels: std::collections::BTreeSet<String> =
+                    crate::db::phase_timings::latest_for_volume(&conn, v)
+                        .unwrap()
+                        .into_iter()
+                        .map(|p| p.operation)
+                        .collect();
+                assert_eq!(
+                    labels,
+                    std::collections::BTreeSet::from([expected.to_string()]),
+                    "{operation:?}: the phases are recorded, under the contact's own command"
+                );
+            }
+        }
+
+        #[test]
+        fn compact_read_refused_for_the_wrong_tape_still_records_its_contact() {
+            let conn = crate::db::open_memory().unwrap();
+            let mut store = wrong_tape(&conn, "CRC-WANT", "CRC-LOADED", "crc-w-unit");
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = Config::default();
+            config.staging.directory = tmp.path().to_string_lossy().into_owned();
+
+            compact_read(
+                &conn,
+                &config,
+                "CRC-WANT",
+                &mut store,
+                site(Operation::VolumeCompactRead),
+            )
+            .unwrap_err();
+
+            let (operation, outcome, _) = only_contact(&conn);
+            assert_eq!(operation, "volume compact-read");
+            assert_eq!(outcome.as_deref(), Some("failed"));
+        }
+
+        /// Issue #650 D3 (ADR-0012 item 345): a read-slices or compact-read
+        /// whose label the catalog does not know has no volume to record its
+        /// phases against, so it drains them (left in the session log only),
+        /// as verify, raw-volume and the loaded-restore refusal drain theirs.
+        /// Left on the thread, a later command in the same process would
+        /// record them under its own label.
+        #[test]
+        fn a_read_whose_volume_does_not_resolve_drains_its_phases() {
+            for operation in [Operation::VolumeReadSlices, Operation::VolumeCompactRead] {
+                let conn = crate::db::open_memory().unwrap();
+                let data = b"phases of a read with no volume, repeated. ".repeat(4);
+                let mut store = mem_store_v2_tape("D3-UNKNOWN", &data, &data);
+                let tmp = tempfile::TempDir::new().unwrap();
+                let mut config = Config::default();
+                config.staging.directory = tmp.path().to_string_lossy().into_owned();
+                let _capture = crate::progress::start_capture();
+
+                let err = match operation {
+                    Operation::VolumeReadSlices => read_slices(
+                        &conn,
+                        &config,
+                        "D3-UNKNOWN",
+                        "d3-unit",
+                        None,
+                        &mut store,
+                        site(operation),
+                    )
+                    .map(|_| ()),
+                    _ => compact_read(&conn, &config, "D3-UNKNOWN", &mut store, site(operation))
+                        .map(|_| ()),
+                }
+                .unwrap_err();
+
+                assert!(
+                    matches!(err, TapectlError::VolumeNotFound(_)),
+                    "{operation:?}: {err}"
+                );
+                assert_eq!(contact_count(&conn), 1, "positive control: a contact");
+                let left: Vec<String> = crate::progress::drain()
+                    .into_iter()
+                    .map(|p| p.phase)
+                    .collect();
+                assert!(
+                    left.is_empty(),
+                    "{operation:?}: phases left for a later command to record: {left:?}"
+                );
+            }
+        }
+    }
 }

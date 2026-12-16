@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::config::Config;
 use crate::store::{MemStore, Store};
 use crate::tape::contact::{ContactSite, Medium, Operation};
+use crate::tape::drive_identity;
+use crate::tape::mam::MamInfo;
 
 use super::layout;
 
@@ -387,6 +389,114 @@ pub(in crate::volume) fn fw_put_file(store: &mut MemStore, position: usize, byte
     store.files[position] = bytes;
 }
 
+/// A site whose drive DID report a medium serial — the corroboration
+/// path's `Some(serial)`, now inseparable from the MAM reading the
+/// contact records.
+pub(in crate::volume) fn site_observed(operation: Operation, mam: &MamInfo) -> ContactSite<'_> {
+    static CFG: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
+    static BK: std::sync::OnceLock<crate::config::LtoBackendConfig> = std::sync::OnceLock::new();
+    ContactSite::new(
+        CFG.get_or_init(Config::default),
+        operation,
+        TEST_DEVICE,
+        Medium::Observed {
+            backend: BK.get_or_init(|| crate::config::LtoBackendConfig {
+                name: "lto0".to_string(),
+                device_tape: TEST_DEVICE.to_string(),
+                device_sg: "/nonexistent/tapectl-contact-test-sg".to_string(),
+                generation: "LTO-6".to_string(),
+                capacity_override: None,
+                fill_ceiling: 0.95,
+                enospc_buffer: "1GiB".to_string(),
+                post_warning_bytes: None,
+            }),
+            mam,
+        },
+    )
+}
+
+/// A MAM reading carrying just a serial — the only field every
+/// corroboration call site here ever used.
+pub(in crate::volume) fn mam_serial(serial: &str) -> MamInfo {
+    MamInfo {
+        serial: Some(serial.to_string()),
+        ..MamInfo::default()
+    }
+}
+
+/// `(operation, outcome, detail)` of the one contact row, asserted BY
+/// VALUE — `is_some()` cannot tell `ok` from `failed`, which is the
+/// whole question these tests ask.
+pub(in crate::volume) fn only_contact(
+    conn: &Connection,
+) -> (String, Option<String>, Option<String>) {
+    conn.query_row(
+        "SELECT operation, outcome, detail FROM cartridge_contacts",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap()
+}
+
+pub(in crate::volume) fn contact_count(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COUNT(*) FROM cartridge_contacts", [], |r| r.get(0))
+        .unwrap()
+}
+
+pub(in crate::volume) fn identity_with_serial(
+    serial: Option<&str>,
+) -> drive_identity::DriveIdentity {
+    drive_identity::DriveIdentity {
+        serial: serial.map(str::to_string),
+        vendor: Some("HP".to_string()),
+        model: Some("Ultrium 6-SCSI".to_string()),
+        firmware_rev: Some("35GD".to_string()),
+    }
+}
+
+/// A volume row plus one slice at position 4, and a MemStore holding
+/// a complete v2 tape that claims to be `on_tape_label`.
+///
+/// When the two labels differ, this is the wrong cartridge in the
+/// drive — the whole point.
+pub(in crate::volume) fn wrong_tape(
+    conn: &Connection,
+    catalog_label: &str,
+    on_tape_label: &str,
+    unit: &str,
+) -> MemStore {
+    let data = b"contact fixture slice bytes, repeated. ".repeat(4);
+    seed_one_slice_fixture(conn, catalog_label, unit, 4, &data, "completed", "staged");
+    mem_store_v2_tape(on_tape_label, &data, &data)
+}
+
+pub(in crate::volume) fn volume_id(conn: &Connection, label: &str) -> i64 {
+    conn.query_row(
+        "SELECT id FROM volumes WHERE label = ?1",
+        params![label],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// A config whose one backend claims [`TEST_DEVICE`], so the
+/// post-command reading resolves a drive (the default [`site`] has
+/// none — the DR shape — and so takes no reading).
+pub(in crate::volume) fn swept_config(staging: &std::path::Path) -> Config {
+    let mut config = Config::default();
+    config.staging.directory = staging.to_string_lossy().into_owned();
+    config.backends.lto.push(crate::config::LtoBackendConfig {
+        name: "lto0".to_string(),
+        device_tape: TEST_DEVICE.to_string(),
+        device_sg: "/nonexistent/tapectl-contact-test-sg".to_string(),
+        generation: "LTO-6".to_string(),
+        capacity_override: None,
+        fill_ceiling: 0.95,
+        enospc_buffer: "1GiB".to_string(),
+        post_warning_bytes: None,
+    });
+    config
+}
 /// The `requires` fence fixtures (issue #476) the verify and recovery
 /// tests share: a loaded tape whose File 0 states a `requires` line, and
 /// the ways File 0 fails to identify it.
