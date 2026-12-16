@@ -5376,3 +5376,24 @@ CTO because each changes behaviour. The CTO answered all ten as recommended (Q51
      - **A dotfile whose replace succeeded is saved (Q60).** When a unit's dotfile has been
        renamed into place and only the directory's fsync fails, tapectl warns that the change may
        not survive a crash, and the save, registration or rename stands.
+
+## Amendment, 2026-12-16: what review round 3 left to rule
+
+Review round 3 (master eb8b3e9b) confirmed 14 findings; it was not clean. The coordinator built
+the ones that are Q14's. It put the two below to the CTO. The CTO answered "Ratify all"
+(Q61, Q62, both as recommended).
+
+353. **Review round 3's behaviour changes.** (2026-12-16.)
+     - **File 0's `[layout]` pointers and the seal's `file_count` are never narrowed (Q61).**
+       A value that does not fit the 32-bit field (as `i32`) is refused as a parse error that
+       names the field, not wrapped (`4294967299` no longer reads as 3). It matches file entries,
+       which already refuse (DI-11), and RESTORE.sh, which never wrapped. No byte tapectl writes
+       changes.
+     - **TEST UNIT READY joins the `sg_raw` commands (Q62; extends items 185 and 332, amends
+       item 349 Q37 and item 352 Q56).** `drive poll` says "empty drive" only on the drive's own
+       answer to TEST UNIT READY, `sg_raw <sg> 00 00 00 00 00 00`, exit 2 with sense key Not
+       Ready and "Medium not present" (mhvtl, 2026-12-16; `sg_turs` is not used: sg3-utils 3.56's
+       `sg_turs` fails here with "bad pass-through setup", and `sg_read_attr` says only "Device
+       not ready"). It is sent only after the cartridge-chip read failed, moves nothing and
+       transfers no data. Any other answer, or none, is "could not tell". `threat-model.md` §2 and
+       `tests/sg_boundary.rs` pin the argv; no other CDB or flag on `sg_raw` is allowed.
