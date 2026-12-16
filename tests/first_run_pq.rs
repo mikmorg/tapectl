@@ -39,6 +39,7 @@ impl Rig {
             ("mt", "exit 0".to_string()),
             ("sg_read_attr", "exit 0".to_string()),
             ("sg_logs", "exit 0".to_string()),
+            ("sg_raw", "exit 0".to_string()),
             ("sg_modes", "exit 0".to_string()),
             ("sg_wr_mode", "exit 0".to_string()),
             ("lsscsi", "exit 0".to_string()),
