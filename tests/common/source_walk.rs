@@ -4,12 +4,13 @@
 // a `#[cfg(test)] mod x;` declares), and the crate's `src/` tree. Moved
 // unchanged out of `tests/coverage_owns_volume_status.rs`; included by
 // `#[path]` in each tests/ scan (`coverage_owns_volume_status`,
-// `tape_map_owns_its_reads`, `sg_boundary`), not through
+// `tape_map_owns_its_reads`, `sg_boundary`, `runtime_text`), not through
 // `tests/common/mod.rs`, and by `include!` into the library's
 // `#[cfg(test)] source_walk` module (lib.rs) for the in-crate scans (issue
 // #654): one cut for every production-text scan. Plain `//` comments and no
 // inner attribute, so `include!` takes it; each includer allows dead code.
-// Its own tests are `source_walk_tests.rs` beside it, run once, in the lib.
+// Its own tests are `source_walk_tests.rs` beside it, run once, in the lib
+// (declared there by `#[path]`, so `cargo fmt` reaches them).
 //
 // An inline `#[cfg(test)]` on a function or a statement is NOT test code
 // for this walk (its body stays scanned): a scan that reads it errs strict.
