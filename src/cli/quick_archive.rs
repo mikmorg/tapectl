@@ -1,7 +1,7 @@
 //! `quick-archive`: unit init, snapshot, stage and `volume write` in one
 //! command (moved from `cli/operations.rs`, A6).
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::cli::Globals;
 use crate::config::{Config, TapectlPaths};
@@ -74,15 +74,17 @@ fn missing_volume_error(volume: &str, device: &str, known: &[String]) -> Tapectl
     ))
 }
 
-/// Does a volume with this label exist? Separated from `quick_archive` so the
+/// The volume with this label, as `(id, status, observed_condition)`, or
+/// `None` when there is none. Separated from `quick_archive` so the
 /// pre-flight can be tested without a tape device or a staging pipeline.
-fn volume_exists(conn: &Connection, label: &str) -> Result<bool> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM volumes WHERE label = ?1",
-        rusqlite::params![label],
-        |row| row.get(0),
-    )?;
-    Ok(n > 0)
+fn volume_row(conn: &Connection, label: &str) -> Result<Option<(i64, String, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, status, observed_condition FROM volumes WHERE label = ?1",
+            rusqlite::params![label],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
 }
 
 /// quick-archive's own write flags, `--prewrite-hash` and `--full-confirm`,
@@ -155,13 +157,24 @@ pub fn quick_archive(
     // keeps `volume init`'s device/blank-cartridge checks and ADR-0003's
     // refusal to touch a sealed tape in one place. Whether "quick" ought to
     // imply auto-init is a separate question, left open on #132.
-    if !volume_exists(conn, volume)? {
+    let Some((volume_id, status, observed_condition)) = volume_row(conn, volume)? else {
         return Err(missing_volume_error(
             volume,
             device,
             &known_volume_labels(conn),
         ));
-    }
+    };
+    // ...and it must be one `volume write` will accept (ADR-0012 item 354,
+    // Q66): the same guard `collection plan` applies before it stages
+    // (#224), so a sealed, retired or quarantined label is refused before the
+    // unit, snapshot and stage set are made, not after.
+    crate::volume::write::write_target_guard(
+        conn,
+        volume,
+        volume_id,
+        &status,
+        &observed_condition,
+    )?;
 
     // Step 1: init unit — under the operator's config, so `[defaults]
     // checksum_mode` applies as it does for `unit init` (issue #347).
@@ -272,12 +285,11 @@ mod tests {
 
     /// quick-archive's world: tenants `op` and `alice`, an escrow
     /// recipient, a staging directory, an LTO backend whose device path does
-    /// not exist, a `sealed` volume `VOL-Q`, and a source directory
-    /// `photos` with one file. The volume is `sealed`, so `volume write`
-    /// refuses it as not a write target before it resolves anything on a
-    /// drive (ADR-0012) — the unit, snapshot and stage set all exist by
-    /// then, and no device is touched. Returns (tempdir guard, paths, conn,
-    /// config, source path, device).
+    /// not exist, an `initialized` (open) volume `VOL-Q`, and a source
+    /// directory `photos` with one file. Step 0 passes; the write then stops
+    /// at the device, which is not there, with the unit, snapshot and stage
+    /// set made. Returns (tempdir guard, paths, conn, config, source path,
+    /// device).
     fn quick_archive_fixture() -> (
         tempfile::TempDir,
         TapectlPaths,
@@ -332,7 +344,7 @@ mod tests {
         }];
         conn.execute(
             "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
-             VALUES ('VOL-Q', 'lto', 'lto0', 'LTO-6', 1, 'sealed')",
+             VALUES ('VOL-Q', 'lto', 'lto0', 'LTO-6', 1, 'initialized')",
             [],
         )
         .unwrap();
@@ -367,10 +379,10 @@ mod tests {
                 ..Globals::default()
             },
         )
-        .expect_err("a sealed volume is not a write target");
+        .expect_err("the drive is not there");
         assert!(
-            matches!(err, TapectlError::VolumeNotWriteTarget { .. }),
-            "stopped at the write-target refusal, after the unit was made: {err}"
+            !matches!(err, TapectlError::VolumeNotWriteTarget { .. }),
+            "the volume is a write target; stopped at the write, after the unit was made: {err}"
         );
         let mode: String = conn
             .query_row("SELECT checksum_mode FROM units", [], |r| r.get(0))
@@ -383,7 +395,7 @@ mod tests {
     /// small. With compression on and 1 KiB "free", the question comes
     /// before the source is read: without `--yes` a non-interactive run is
     /// refused there (`cfg(test)` makes stdin a non-terminal); with it the
-    /// unit is staged and the run stops only at the sealed volume.
+    /// unit is staged and the run stops only at the write.
     #[test]
     fn quick_archive_carries_yes_to_the_staging_space_question() {
         for assume_yes in [false, true] {
@@ -406,7 +418,7 @@ mod tests {
                     ..Globals::default()
                 },
             )
-            .expect_err("either refused at staging or at the sealed volume");
+            .expect_err("either refused at staging or at the write");
             let staged: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM stage_sets WHERE status = 'staged'",
@@ -416,7 +428,7 @@ mod tests {
                 .unwrap();
             if assume_yes {
                 assert!(
-                    matches!(err, TapectlError::VolumeNotWriteTarget { .. }),
+                    !err.to_string().contains("refused: non-interactive session"),
                     "--yes answered the staging question, so the run reached the write: {err}"
                 );
                 assert_eq!(staged, 1, "the unit was staged");
@@ -433,6 +445,91 @@ mod tests {
         }
     }
 
+    /// ADR-0012 item 354 (Q66): step 0 refuses a `--volume` that exists but is
+    /// not a write target (sealed, retired, quarantined) before the unit,
+    /// snapshot and stage set are made, in `volume write`'s own words.
+    /// Positive control: an open volume passes step 0 (its unit is made; the
+    /// run then stops at the missing drive).
+    #[test]
+    fn quick_archive_refuses_a_volume_that_is_not_a_write_target_before_creating_anything() {
+        let cases: [(&str, &str, &str); 3] = [
+            ("sealed", "ok", "not a write target"),
+            ("retired", "ok", "not a write target"),
+            ("initialized", "quarantined", "quarantined"),
+        ];
+        for (status, condition, _) in cases {
+            let (_tmp, paths, conn, config, src, device) = quick_archive_fixture();
+            conn.execute(
+                "UPDATE volumes SET status = ?1, observed_condition = ?2 WHERE label = 'VOL-Q'",
+                rusqlite::params![status, condition],
+            )
+            .unwrap();
+            let err = quick_archive(
+                &conn,
+                &paths,
+                &config,
+                src.to_str().unwrap(),
+                "alice",
+                "VOL-Q",
+                &[],
+                Some(&device),
+                QuickArchiveOptions::default(),
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("not a write target");
+            match (status, &err) {
+                ("initialized", TapectlError::VolumeQuarantined { label }) => {
+                    assert_eq!(label, "VOL-Q")
+                }
+                ("sealed" | "retired", TapectlError::VolumeNotWriteTarget { label, status: s }) => {
+                    assert_eq!((label.as_str(), s.as_str()), ("VOL-Q", status))
+                }
+                _ => panic!("{status}/{condition}: unexpected refusal: {err:?}"),
+            }
+            for table in ["units", "snapshots", "stage_sets"] {
+                let n: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(
+                    n, 0,
+                    "{status}/{condition}: no {table} row before the refusal"
+                );
+            }
+        }
+
+        let (_tmp, paths, conn, config, src, device) = quick_archive_fixture();
+        let err = quick_archive(
+            &conn,
+            &paths,
+            &config,
+            src.to_str().unwrap(),
+            "alice",
+            "VOL-Q",
+            &[],
+            Some(&device),
+            QuickArchiveOptions::default(),
+            Globals {
+                yes: true,
+                ..Globals::default()
+            },
+        )
+        .expect_err("the drive is not there");
+        assert!(
+            !matches!(
+                err,
+                TapectlError::VolumeNotWriteTarget { .. } | TapectlError::VolumeQuarantined { .. }
+            ),
+            "an open volume passes step 0: {err:?}"
+        );
+        let units: i64 = conn
+            .query_row("SELECT COUNT(*) FROM units", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(units, 1, "the open volume's run made its unit");
+    }
+
     /// #132: quick-archive's `--volume` must already exist, and the failure
     /// has to say so. The old message was a bare "volume not found", raised
     /// deep inside `volume_write` — after a unit, a snapshot and a staged
@@ -440,7 +537,7 @@ mod tests {
     #[test]
     fn a_missing_quick_archive_volume_names_the_command_that_creates_it() {
         let conn = crate::db::open_memory().unwrap();
-        assert!(!volume_exists(&conn, "VOL-Q").unwrap());
+        assert!(volume_row(&conn, "VOL-Q").unwrap().is_none());
 
         conn.execute(
             "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
@@ -448,7 +545,7 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(volume_exists(&conn, "VOL-Q").unwrap());
+        assert!(volume_row(&conn, "VOL-Q").unwrap().is_some());
 
         let msg =
             missing_volume_error("VOL-Q", "/dev/nst3", &known_volume_labels(&conn)).to_string();
