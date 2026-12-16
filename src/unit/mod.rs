@@ -791,8 +791,8 @@ fn rewrite_dotfile(
             path = %dotfile_path.display(),
             error = %e,
             "unit {} in the database, but its .tapectl-unit.toml could not be \
-             rewritten — a dotfile is only ever replaced whole, so unless the error came \
-             after the replace it still carries {} and must be corrected by hand",
+             rewritten — a dotfile is only ever replaced whole, so it still carries {} and \
+             must be corrected by hand",
             change.done,
             change.stale_when_unwritten,
         ),
@@ -1075,6 +1075,76 @@ mod tests {
         let resolved = crate::policy::resolve(&conn, &config, &unit).unwrap();
         assert_eq!(resolved.min_copies, 2);
         assert_eq!(resolved.compression, "none");
+    }
+
+    // --- Q60 (review round 2 T7, ADR-0012 item 352): a dotfile replaced whole
+    // whose directory sync then fails is saved, with a warning ---
+
+    /// Registration and rename, each with the directory sync after the
+    /// dotfile's rename failing: both stand (the dotfile holds the new
+    /// content), and the warning says the change may not survive a crash,
+    /// not that a file must be corrected by hand. Positive control: with the
+    /// sync healthy, no such warning.
+    #[test]
+    fn q60_a_failed_directory_sync_after_the_replace_does_not_fail_the_save() {
+        let (conn, tmp, paths) = harness();
+        let unit_dir = tmp.path().join("photos");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        let dotfile_path = unit_dir.join(dotfile::UNIT_DOTFILE);
+
+        let register = |fail: bool| {
+            dotfile::FAIL_DIR_SYNC.with(|f| f.set(fail));
+            let out = crate::progress::heard::events_during(
+                tracing_subscriber::filter::LevelFilter::WARN,
+                || {
+                    init_unit(
+                        &conn,
+                        &paths,
+                        unit_dir.to_str().unwrap(),
+                        "alice",
+                        Some("photos"),
+                        &[],
+                        None,
+                    )
+                },
+            );
+            dotfile::FAIL_DIR_SYNC.with(|f| f.set(false));
+            out
+        };
+        let (registered, heard) = register(true);
+        registered.expect("a replaced dotfile whose directory sync failed is registered");
+        assert!(dotfile_path.exists(), "the dotfile stands");
+        assert!(heard.contains("may not survive a crash"), "{heard}");
+
+        let (renamed, heard) = {
+            dotfile::FAIL_DIR_SYNC.with(|f| f.set(true));
+            let out = crate::progress::heard::events_during(
+                tracing_subscriber::filter::LevelFilter::WARN,
+                || rename_unit(&conn, "photos", "pictures"),
+            );
+            dotfile::FAIL_DIR_SYNC.with(|f| f.set(false));
+            out
+        };
+        renamed.expect("the rename stands");
+        assert!(heard.contains("may not survive a crash"), "{heard}");
+        assert!(
+            !heard.contains("corrected by hand"),
+            "the dotfile holds the new name: {heard}"
+        );
+        assert!(
+            std::fs::read_to_string(&dotfile_path)
+                .unwrap()
+                .contains("pictures"),
+            "the new name is in place"
+        );
+
+        // Positive control: a healthy sync warns of nothing.
+        let (renamed, heard) = crate::progress::heard::events_during(
+            tracing_subscriber::filter::LevelFilter::WARN,
+            || rename_unit(&conn, "pictures", "photos"),
+        );
+        renamed.unwrap();
+        assert!(!heard.contains("may not survive"), "{heard}");
     }
 
     // --- issue #110 item 5: rename must not swallow dotfile failures ---
