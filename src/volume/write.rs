@@ -11054,11 +11054,11 @@ mod tests {
     /// into an exit-2 error again.
     #[test]
     fn finish_confirm_records_through_the_warning_path() {
-        const SRC: &str = include_str!("write.rs");
+        let src: &str = &crate::source_walk::production_text(include_str!("write.rs"));
         let f = "fn finish_confirm(";
-        let start = SRC.find(f).unwrap();
-        let end = SRC[start..].find("\n}\n").unwrap() + start;
-        let body = &SRC[start..end];
+        let start = src.find(f).unwrap();
+        let end = src[start..].find("\n}\n").unwrap() + start;
+        let body = &src[start..end];
         assert!(
             !body[f.len()..].contains("\nfn "),
             "overran into another fn"
@@ -13354,7 +13354,7 @@ mod tests {
         /// "found nothing and said so quietly".
         #[test]
         fn the_three_write_paths_open_their_contact_at_their_own_mam_read() {
-            const SRC: &str = include_str!("write.rs");
+            let src: &str = &crate::source_walk::production_text(include_str!("write.rs"));
             // ADR-0012 item 343: each body hands its contact to the contact
             // runner (`ContactSlot::run`), which reads the MAM, opens the
             // contact on that read and journals it — in that order, held by
@@ -13368,9 +13368,9 @@ mod tests {
                 ("fn volume_resume_contacted", "VolumeResume"),
                 ("fn volume_resume_adopt_lost_contacted", "VolumeResume"),
             ] {
-                let start = SRC.find(f).unwrap_or_else(|| panic!("no fn {f}"));
-                let end = SRC[start..].find("\n}\n").unwrap() + start;
-                let body = &SRC[start..end];
+                let start = src.find(f).unwrap_or_else(|| panic!("no fn {f}"));
+                let end = src[start..].find("\n}\n").unwrap() + start;
+                let body = &src[start..end];
                 assert!(
                     !body[f.len()..].contains("\npub fn "),
                     "{f}: body extraction overran into another function; fix this test's \
@@ -16246,7 +16246,7 @@ mod tests {
         /// the call is exactly how the defect comes back.
         #[test]
         fn the_two_write_contacts_still_corroborate() {
-            const SRC: &str = include_str!("write.rs");
+            let src: &str = &crate::source_walk::production_text(include_str!("write.rs"));
             // The INNER functions (issue #296, then #342): the public entry
             // points are thin contact wrappers, the `_contacted` functions
             // hold the contact and its sweep, and the work — corroboration
@@ -16258,10 +16258,10 @@ mod tests {
                 "fn volume_resume_in_contact",
                 "fn adopt_lost_in_contact",
             ] {
-                let start = SRC.find(f).unwrap_or_else(|| panic!("no fn {f}"));
+                let start = src.find(f).unwrap_or_else(|| panic!("no fn {f}"));
                 // Function bodies end at the first `\n}` in column 0.
-                let end = SRC[start..].find("\n}\n").unwrap() + start;
-                let body = &SRC[start..end];
+                let end = src[start..].find("\n}\n").unwrap() + start;
+                let body = &src[start..end];
                 // Guard the FALSE PASS, which is the failure mode that would
                 // matter: if the `\n}\n` scan ever ran past the end of this
                 // function, `body` could pick up a sibling's corroboration
@@ -16295,8 +16295,8 @@ mod tests {
         /// `volume_verify_opens_the_drive_read_only_so_a_write_protected_tape_verifies`.
         #[test]
         fn volume_resume_opens_the_drive_by_its_recorded_seal() {
-            const SRC: &str = include_str!("write.rs");
-            const VERIFY_SRC: &str = include_str!("verify.rs");
+            let src: &str = &crate::source_walk::production_text(include_str!("write.rs"));
+            let verify_src: &str = &crate::source_walk::production_text(include_str!("verify.rs"));
             let code_of = |src: &str, f: &str| -> String {
                 let start = src.find(f).unwrap_or_else(|| panic!("no fn {f}"));
                 let end = src[start..].find("\n}\n").unwrap() + start;
@@ -16308,7 +16308,7 @@ mod tests {
                     .join("\n")
             };
 
-            let resume = code_of(SRC, "fn volume_resume_in_contact(");
+            let resume = code_of(src, "fn volume_resume_in_contact(");
             let decide = resume
                 .find("session.confirm_only(conn)?")
                 .expect("resume decides its open mode from the recorded seal");
@@ -16323,7 +16323,7 @@ mod tests {
 
             // Verify opens its drive through the read paths' one opener
             // (ADR-0012 item 347, A1), whose store is the read-only one.
-            let verify = code_of(VERIFY_SRC, "pub fn volume_verify(");
+            let verify = code_of(verify_src, "pub fn volume_verify(");
             assert!(
                 verify.contains("ReadCheck::check(conn, config, Operation::VolumeVerify, device)?")
             );
@@ -16355,13 +16355,13 @@ mod tests {
         /// regresses.
         #[test]
         fn volume_write_records_mam_facts_only_after_the_tape_side_refusals() {
-            const SRC: &str = include_str!("write.rs");
+            let src: &str = &crate::source_walk::production_text(include_str!("write.rs"));
             // Issue #342: the refusals and the UPDATE live in the inner
             // function now; the ordering claim is unchanged.
             let f = "fn volume_write_in_contact";
-            let start = SRC.find(f).unwrap_or_else(|| panic!("no fn {f}"));
-            let end = SRC[start..].find("\n}\n").unwrap() + start;
-            let body = &SRC[start..end];
+            let start = src.find(f).unwrap_or_else(|| panic!("no fn {f}"));
+            let end = src[start..].find("\n}\n").unwrap() + start;
+            let body = &src[start..end];
             assert!(
                 !body[f.len()..].contains("\npub fn "),
                 "body extraction overran into another function; fix this test's scan \
@@ -16405,14 +16405,14 @@ mod tests {
         /// `Config::validate_sizes` already validated the same string with.
         #[test]
         fn volume_init_parses_capacity_override_decimally() {
-            const SRC: &str = include_str!("write.rs");
+            let src: &str = &crate::source_walk::production_text(include_str!("write.rs"));
             // The parse lives in the inner function since issue #339 split
             // it out of `volume_init_contacted_barcoded` (which now holds only the
             // contact and its sweep). The call moved, so the citation moved.
             let f = "fn volume_init_in_contact";
-            let start = SRC.find(f).unwrap_or_else(|| panic!("no fn {f}"));
-            let end = SRC[start..].find("\n}\n").unwrap() + start;
-            let body = &SRC[start..end];
+            let start = src.find(f).unwrap_or_else(|| panic!("no fn {f}"));
+            let end = src[start..].find("\n}\n").unwrap() + start;
+            let body = &src[start..end];
             assert!(
                 !body[f.len()..].contains("\npub fn "),
                 "body extraction overran into another function; fix this test's scan \
@@ -22876,6 +22876,7 @@ mod layout_3_tables_tests {
         fn identities(&self, tenant: &str) -> Vec<crate::crypto::identity::AnyIdentity> {
             crate::crypto::keys::load_tenant_identities(&self.conn, &self.paths.keys_dir, tenant)
                 .unwrap()
+                .identities
         }
     }
 

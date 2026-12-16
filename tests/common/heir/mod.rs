@@ -361,8 +361,9 @@ fn tenant_id(conn: &Connection, tenant: &str) -> i64 {
 
 fn secret_of(h: &Home, tenant: &str) -> String {
     use age::secrecy::ExposeSecret;
-    let ids =
-        tapectl::crypto::keys::load_tenant_identities(&h.conn, &h.paths.keys_dir, tenant).unwrap();
+    let ids = tapectl::crypto::keys::load_tenant_identities(&h.conn, &h.paths.keys_dir, tenant)
+        .unwrap()
+        .identities;
     match &ids[0] {
         tapectl::crypto::identity::AnyIdentity::X25519(id) => {
             id.to_string().expose_secret().to_string()

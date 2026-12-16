@@ -116,7 +116,6 @@ impl SyncReport {
 #[cfg(test)]
 pub fn sync_collection(
     conn: &Connection,
-    _paths: &crate::config::TapectlPaths,
     lib: &CollectionConfig,
     dry_run: bool,
     global_excludes: &[String],
@@ -853,7 +852,6 @@ fn write_path_keyed_unit(conn: &Connection, new: &PathKeyedUnit) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::TapectlPaths;
     use crate::db;
 
     fn seed_tenant(conn: &Connection, name: &str) -> i64 {
@@ -879,21 +877,15 @@ mod tests {
         }
     }
 
-    fn paths_in(tmp: &Path) -> TapectlPaths {
-        TapectlPaths::new(tmp.to_path_buf())
-    }
-
     #[test]
     fn a_new_directory_becomes_a_unit() {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
 
         let lib = test_lib(root.path(), "media");
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
 
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
         assert_eq!(report.created, 1);
@@ -909,13 +901,11 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
         std::fs::create_dir_all(root.path().join("beta")).unwrap();
 
         let lib = test_lib(root.path(), "media");
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, true, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, true, &[]).unwrap();
 
         assert!(errors.is_empty());
         assert_eq!(report.created, 2, "must detect both new directories");
@@ -936,19 +926,17 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
 
         let lib = test_lib(root.path(), "media");
-        sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        sync_collection(&conn, &lib, false, &[]).unwrap();
         let unit_before = queries::get_unit_by_name(&conn, "testlib/alpha")
             .unwrap()
             .unwrap();
         assert_eq!(unit_before.status, "active");
 
         std::fs::remove_dir_all(root.path().join("alpha")).unwrap();
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert!(errors.is_empty());
         assert_eq!(report.missing, 1);
         assert_eq!(report.created, 0, "must not re-create the vanished unit");
@@ -966,11 +954,10 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
 
         let lib = test_lib(root.path(), "media");
-        sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        sync_collection(&conn, &lib, false, &[]).unwrap();
         let unit_before = queries::get_unit_by_name(&conn, "testlib/alpha")
             .unwrap()
             .unwrap();
@@ -979,8 +966,7 @@ mod tests {
         // directory, exactly like `unit::discovery`'s rename-proofing).
         std::fs::rename(root.path().join("alpha"), root.path().join("alpha-renamed")).unwrap();
 
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert!(errors.is_empty());
         assert_eq!(report.moved, 1);
         assert_eq!(
@@ -1013,10 +999,9 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
         let lib = test_lib(root.path(), "media");
-        sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        sync_collection(&conn, &lib, false, &[]).unwrap();
         let before = queries::get_unit_by_name(&conn, "testlib/alpha")
             .unwrap()
             .unwrap();
@@ -1029,8 +1014,7 @@ mod tests {
         .unwrap();
 
         for dry_run in [true, false] {
-            let (report, errors) =
-                sync_collection(&conn, &paths_in(home.path()), &lib, dry_run, &[]).unwrap();
+            let (report, errors) = sync_collection(&conn, &lib, dry_run, &[]).unwrap();
             assert_eq!(errors.len(), 1, "dry_run={dry_run}: {errors:?}");
             assert!(
                 errors[0].contains("alpha-restored")
@@ -1056,20 +1040,11 @@ mod tests {
         seed_tenant(&conn, "media");
         seed_tenant(&conn, "family");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
-        sync_collection(
-            &conn,
-            &paths_in(home.path()),
-            &test_lib(root.path(), "media"),
-            false,
-            &[],
-        )
-        .unwrap();
+        sync_collection(&conn, &test_lib(root.path(), "media"), false, &[]).unwrap();
 
         let lib = test_lib(root.path(), "family");
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(
             report.tenant_differs,
@@ -1087,14 +1062,8 @@ mod tests {
             .unwrap();
         assert_eq!(owner, "media", "the owner is not changed by sync");
 
-        let (report, _) = sync_collection(
-            &conn,
-            &paths_in(home.path()),
-            &test_lib(root.path(), "media"),
-            false,
-            &[],
-        )
-        .unwrap();
+        let (report, _) =
+            sync_collection(&conn, &test_lib(root.path(), "media"), false, &[]).unwrap();
         assert!(report.tenant_differs.is_empty());
     }
 
@@ -1105,7 +1074,6 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         let df = dotfile::UnitDotfile {
             uuid: uuid::Uuid::new_v4().to_string(),
             name: "testlib/one".to_string(),
@@ -1126,8 +1094,7 @@ mod tests {
             dotfile::write_dotfile(&root.path().join(d).join(".tapectl-unit.toml"), &df).unwrap();
         }
         let lib = test_lib(root.path(), "media");
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(errors.iter().all(|e| e.contains(&df.uuid)), "{errors:?}");
         assert_eq!(report.created, 0);
@@ -1141,15 +1108,14 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
         let lib = test_lib(root.path(), "media");
-        sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        sync_collection(&conn, &lib, false, &[]).unwrap();
 
         // Simulate an external drive going away: directory removed, then a
         // sync runs and marks it missing.
         std::fs::remove_dir_all(root.path().join("alpha")).unwrap();
-        sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        sync_collection(&conn, &lib, false, &[]).unwrap();
         assert_eq!(
             queries::get_unit_by_name(&conn, "testlib/alpha")
                 .unwrap()
@@ -1190,8 +1156,7 @@ mod tests {
         )
         .unwrap();
 
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert!(errors.is_empty());
         assert_eq!(report.reactivated, 1);
         assert_eq!(
@@ -1208,13 +1173,11 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
         std::fs::create_dir_all(root.path().join("beta.partial")).unwrap();
 
         let lib = test_lib(root.path(), "media");
-        let (report, _errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, _errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
 
         assert_eq!(report.created, 1, "only the non-excluded directory");
         assert!(queries::get_unit_by_name(&conn, "testlib/alpha")
@@ -1232,13 +1195,11 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
         std::fs::create_dir_all(root.path().join("Beta.PARTIAL")).unwrap();
 
         let lib = test_lib(root.path(), "media"); // exclude = ["*.partial"]
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(report.created, 1, "only alpha; Beta.PARTIAL is excluded");
         assert!(queries::get_unit_by_name(&conn, "testlib/Beta.PARTIAL")
@@ -1255,7 +1216,6 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         for d in ["shows/alpha", "shows/@eaDir", "Trash/old", "Trash/older"] {
             std::fs::create_dir_all(root.path().join(d)).unwrap();
         }
@@ -1263,8 +1223,7 @@ mod tests {
         let mut lib = test_lib(root.path(), "media");
         lib.unit_depth = 2;
         lib.exclude = vec!["trash/".to_string(), "@eadir/".to_string()];
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(report.created, 1, "only shows/alpha survives");
         assert!(queries::get_unit_by_name(&conn, "testlib/shows/alpha")
@@ -1281,7 +1240,6 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
         let bad = root.path().join("beta");
         std::fs::create_dir_all(&bad).unwrap();
@@ -1306,8 +1264,7 @@ mod tests {
         .unwrap();
 
         let lib = test_lib(root.path(), "media");
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert_eq!(report.created, 1, "alpha still registers");
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
@@ -1325,14 +1282,12 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
 
         let mut lib = test_lib(root.path(), "media");
         lib.dotfiles = false;
 
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert!(errors.is_empty());
         assert_eq!(report.created, 1);
         assert!(
@@ -1365,15 +1320,13 @@ mod tests {
         seed_tenant(&conn, "media");
         let as_id = seed_archive_set(&conn, "bulk-media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
 
         let mut lib = test_lib(root.path(), "media");
         lib.dotfiles = false;
         lib.archive_set = Some("bulk-media".to_string());
 
-        let (_report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (_report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert!(errors.is_empty(), "sync errors: {errors:?}");
 
         let unit = queries::get_unit_by_name(&conn, "testlib/alpha")
@@ -1448,7 +1401,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         let df = |name: &str, copies_at: Option<&[(&str, i64)]>| dotfile::UnitDotfile {
             uuid: uuid::Uuid::new_v4().to_string(),
             name: format!("testlib/{name}"),
@@ -1473,14 +1425,8 @@ mod tests {
             dotfile::write_dotfile(&dir.join(dotfile::UNIT_DOTFILE), &df(name, copies_at)).unwrap();
         }
 
-        let (_report, errors) = sync_collection(
-            &conn,
-            &paths_in(home.path()),
-            &test_lib(root.path(), "media"),
-            false,
-            &[],
-        )
-        .unwrap();
+        let (_report, errors) =
+            sync_collection(&conn, &test_lib(root.path(), "media"), false, &[]).unwrap();
         assert!(errors.is_empty(), "sync errors: {errors:?}");
 
         let unit = |name: &str| {
@@ -1544,7 +1490,6 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         if !modes_bind(root.path()) {
             eprintln!("SKIPPED: a read-only directory does not stop this user (root?)");
             return;
@@ -1555,8 +1500,7 @@ mod tests {
         let lib = test_lib(root.path(), "media");
 
         for dry_run in [true, false] {
-            let (report, errors) =
-                sync_collection(&conn, &paths_in(home.path()), &lib, dry_run, &[]).unwrap();
+            let (report, errors) = sync_collection(&conn, &lib, dry_run, &[]).unwrap();
             assert_eq!(report.created, 0, "dry_run={dry_run}");
             assert_eq!(report.refused_folders(), 1, "dry_run={dry_run}");
             assert_eq!(report.problems[0].severity, Severity::Error);
@@ -1574,8 +1518,7 @@ mod tests {
         assert!(!alpha.join(dotfile::UNIT_DOTFILE).exists());
 
         chmod(&alpha, 0o755);
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!((report.created, report.completed), (1, 0));
         let unit = queries::get_unit_by_name(&conn, "testlib/alpha")
@@ -1593,7 +1536,6 @@ mod tests {
         let conn = db::open_memory().unwrap();
         let tenant_id = seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         let alpha = root.path().canonicalize().unwrap().join("alpha");
         std::fs::create_dir_all(&alpha).unwrap();
         let id = queries::insert_unit(
@@ -1610,14 +1552,12 @@ mod tests {
         queries::add_tag_to_unit(&conn, id, "kept").unwrap();
         let lib = test_lib(root.path(), "media");
 
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, true, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, true, &[]).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!((report.created, report.completed), (0, 1));
         assert!(!alpha.join(dotfile::UNIT_DOTFILE).exists(), "a dry run");
 
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert!(errors.is_empty(), "never called nested: {errors:?}");
         assert_eq!((report.created, report.completed), (0, 1));
         let df = dotfile::read_dotfile(&alpha.join(dotfile::UNIT_DOTFILE)).unwrap();
@@ -1628,8 +1568,7 @@ mod tests {
         assert_eq!(df.tags, vec!["kept".to_string()]);
         assert_eq!(unit_count(&conn), 1, "the row is the unit; none is added");
 
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!((report.created, report.completed), (0, 0));
     }
@@ -1642,15 +1581,13 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         for d in ["alpha", "2022 trip"] {
             std::fs::create_dir_all(root.path().join(d)).unwrap();
         }
         let lib = test_lib(root.path(), "media");
         let counts = |r: &SyncReport| (r.created, r.refused_folders(), r.never_archived);
 
-        let (dry, dry_errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, true, &[]).unwrap();
+        let (dry, dry_errors) = sync_collection(&conn, &lib, true, &[]).unwrap();
         assert_eq!(counts(&dry), (1, 1, 1));
         assert_eq!(dry.problems[0].severity, Severity::Warning);
         assert!(
@@ -1663,8 +1600,7 @@ mod tests {
         );
         assert_eq!(unit_count(&conn), 0);
 
-        let (real, real_errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (real, real_errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert_eq!(counts(&real), counts(&dry));
         assert_eq!(real_errors, dry_errors);
         assert_eq!(unit_count(&conn), 1);
@@ -1678,16 +1614,15 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
         let lib = test_lib(root.path(), "media");
-        sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        sync_collection(&conn, &lib, false, &[]).unwrap();
         std::fs::rename(root.path().join("alpha"), root.path().join("alpha2")).unwrap();
 
         let counts = |r: &SyncReport| (r.moved, r.missing, r.never_archived, r.created);
-        let (dry, _) = sync_collection(&conn, &paths_in(home.path()), &lib, true, &[]).unwrap();
+        let (dry, _) = sync_collection(&conn, &lib, true, &[]).unwrap();
         assert_eq!(counts(&dry), (1, 0, 1, 0));
-        let (real, _) = sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (real, _) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert_eq!(counts(&real), counts(&dry));
     }
 
@@ -1698,11 +1633,9 @@ mod tests {
         let conn = db::open_memory().unwrap();
         seed_tenant(&conn, "media");
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
         let lib = test_lib(root.path(), "medai");
-        let (report, errors) =
-            sync_collection(&conn, &paths_in(home.path()), &lib, false, &[]).unwrap();
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert_eq!(errors.len(), 1, "one line, not one a folder: {errors:?}");
         assert!(
             errors[0].contains("tenant \"medai\" does not exist"),

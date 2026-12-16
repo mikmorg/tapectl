@@ -4,12 +4,13 @@
 // a `#[cfg(test)] mod x;` declares), and the crate's `src/` tree. Moved
 // unchanged out of `tests/coverage_owns_volume_status.rs`; included by
 // `#[path]` in each tests/ scan (`coverage_owns_volume_status`,
-// `tape_map_owns_its_reads`, `sg_boundary`), not through
+// `tape_map_owns_its_reads`, `sg_boundary`, `runtime_text`), not through
 // `tests/common/mod.rs`, and by `include!` into the library's
 // `#[cfg(test)] source_walk` module (lib.rs) for the in-crate scans (issue
 // #654): one cut for every production-text scan. Plain `//` comments and no
 // inner attribute, so `include!` takes it; each includer allows dead code.
-// Its own tests are `source_walk_tests.rs` beside it, run once, in the lib.
+// Its own tests are `source_walk_tests.rs` beside it, run once, in the lib
+// (declared there by `#[path]`, so `cargo fmt` reaches them).
 //
 // An inline `#[cfg(test)]` on a function or a statement is NOT test code
 // for this walk (its body stays scanned): a scan that reads it errs strict.
@@ -129,7 +130,65 @@ pub(crate) struct Production {
     pub(crate) mods: Vec<(String, Option<String>, bool)>,
 }
 
-/// After `#[cfg(test)]` (or at any `mod`): the attributes, visibility and
+/// At `i`, a `cfg` attribute that holds only under `test`: `#[cfg(test)]`,
+/// or `#[cfg(all(..))]` with `test` among its arguments. Returns the index
+/// after its `]`. One that holds without `test` (`not(test)`,
+/// `any(test, ..)`) is not one.
+pub(crate) fn test_cfg_at(s: &[u8], i: usize) -> Option<usize> {
+    if !s[i..].starts_with(b"#[cfg(") {
+        return None;
+    }
+    let open = i + "#[cfg".len();
+    let (mut j, mut depth) = (open, 0);
+    while j < s.len() {
+        if let Some((end, _)) = non_code_at(s, j) {
+            j = end;
+            continue;
+        }
+        match s[j] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    if s.get(j + 1) != Some(&b']') {
+        return None;
+    }
+    let predicate: String = std::str::from_utf8(&s[open + 1..j])
+        .ok()?
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let test_only = predicate == "test"
+        || predicate
+            .strip_prefix("all(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|args| {
+                // `all`'s arguments, split at its own commas only.
+                let (mut depth, mut from, mut found) = (0, 0, false);
+                for (k, c) in args.char_indices().chain([(args.len(), ',')]) {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        ',' if depth == 0 => {
+                            found |= &args[from..k] == "test";
+                            from = k + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                found
+            });
+    test_only.then_some(j + 2)
+}
+
+/// After a test-only `cfg` (or at any `mod`): the attributes, visibility and
 /// `mod name` that follow, if they do. Returns the name, a `#[path]`, and
 /// the index of the `{` or `;` after the name.
 pub(crate) fn mod_decl_at(s: &[u8], mut j: usize) -> Option<(String, Option<String>, usize)> {
@@ -164,7 +223,8 @@ pub(crate) fn mod_decl_at(s: &[u8], mut j: usize) -> Option<(String, Option<Stri
 }
 
 /// `src`'s production text, the one cut every production-text source scan
-/// shares (issue #654): EVERY `#[cfg(test)]` module with a body dropped,
+/// shares (issue #654): EVERY `#[cfg(test)]` module with a body dropped
+/// (and every module behind another test-only `cfg`, [`test_cfg_at`]),
 /// whatever its name (`tests`, `density_tests`, `shared_place_log`) or
 /// visibility (`mod`, `pub(crate) mod`), wherever it stands (mid-file
 /// included, so the production after it is kept), braces matched past
@@ -185,8 +245,8 @@ pub(crate) fn production(src: &str) -> Production {
             continue;
         }
         let at_word = i == 0 || !is_ident(s[i - 1]);
-        if s[i..].starts_with(b"#[cfg(test)]") {
-            if let Some((name, path, k)) = mod_decl_at(s, i + "#[cfg(test)]".len()) {
+        if let Some(after) = test_cfg_at(s, i) {
+            if let Some((name, path, k)) = mod_decl_at(s, after) {
                 if s[k] == b';' {
                     mods.push((name, path, true));
                     i = k + 1;
@@ -240,11 +300,21 @@ pub(crate) fn rel(p: &Path) -> String {
         .into_owned()
 }
 
-/// The file a `mod name;` in `parent` loads.
+/// The file a `mod name;` in `parent` loads; a `#[path]` with `..` in it
+/// is resolved by name, so a file outside `src/` does not start with it.
 pub(crate) fn child_file(parent: &Path, name: &str, path: Option<&str>) -> PathBuf {
     let dir = parent.parent().unwrap();
     if let Some(path) = path {
-        return dir.join(path);
+        let mut file = PathBuf::new();
+        for part in dir.join(path).components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    file.pop();
+                }
+                other => file.push(other),
+            }
+        }
+        return file;
     }
     let stem = parent.file_stem().unwrap().to_str().unwrap();
     let base = if ["mod", "lib", "main"].contains(&stem) {
@@ -278,10 +348,14 @@ pub(crate) fn tree() -> Tree {
     }
     let mut test_only = BTreeSet::new();
     let mut work: Vec<PathBuf> = Vec::new();
+    let src_dir = crate_root().join("src");
     for (path, src) in &files {
         for (name, p, cfg_test) in production(src).mods {
-            if cfg_test {
-                work.push(child_file(path, &name, p.as_deref()));
+            let file = child_file(path, &name, p.as_deref());
+            // A test module kept outside `src/` (lib.rs's
+            // `source_walk_tests`) is no file of this tree.
+            if cfg_test && file.starts_with(&src_dir) {
+                work.push(file);
             }
         }
     }

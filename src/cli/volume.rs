@@ -6692,57 +6692,37 @@ mod tests {
                 !write_rs.contains("post_seal::follow"),
                 "volume::write must not follow its own seal: the command does, after an `Ok`"
             );
-            // volume::verify, moved out of volume::write (A5), the same.
-            let verify_rs =
-                crate::source_walk::production_text(include_str!("../volume/verify.rs"));
-            assert!(
-                verify_rs.contains("pub fn volume_verify("),
-                "positive control: the split kept volume::verify's production code"
-            );
-            assert!(
-                !verify_rs.contains("staging::release"),
-                "volume::verify must not release staging itself"
-            );
-            assert!(
-                !verify_rs.contains("post_seal::follow"),
-                "volume::verify must not follow a seal"
-            );
-            // volume::recovery, moved out of volume::write (A5), the same:
-            // `volume compact-write` reaches `volume_write` from there.
-            let recovery_rs =
-                crate::source_walk::production_text(include_str!("../volume/recovery.rs"));
-            assert!(
-                recovery_rs.contains("pub fn compact_write<'c>("),
-                "positive control: the split kept volume::recovery's production code"
-            );
-            assert!(
-                !recovery_rs.contains("staging::release"),
-                "volume::recovery must not release staging itself"
-            );
-            assert!(
-                !recovery_rs.contains("post_seal::follow"),
-                "volume::recovery must not follow a seal"
-            );
-            // volume::quarantine and volume::recorded, moved out of
-            // volume::write (A5), the same: quarantine is on the write path
-            // (the session records a quarantine through it).
-            for (name, text, control) in [
+            // Every other production file under volume/, read from the tree
+            // (review round 2's A3) so a file split out next is read without
+            // a list edit: verify.rs, recovery.rs (`volume compact-write`
+            // reaches `volume_write` from there), quarantine.rs (on the write
+            // path) and recorded.rs, which A5 moved out of write.rs, among
+            // them. `volume rewrite` (rewrite.rs) is a command, which follows
+            // its own seal through post_seal like this one.
+            let sources = crate::source_walk::production_sources();
+            for (name, control) in [
+                ("volume/verify.rs", "pub fn volume_verify("),
+                ("volume/recovery.rs", "pub fn compact_write<'c>("),
                 (
-                    "volume::quarantine",
-                    include_str!("../volume/quarantine.rs"),
+                    "volume/quarantine.rs",
                     "pub(crate) fn quarantine_on_medium_evidence(",
                 ),
-                (
-                    "volume::recorded",
-                    include_str!("../volume/recorded.rs"),
-                    "pub fn recorded_ending(",
-                ),
+                ("volume/recorded.rs", "pub fn recorded_ending("),
             ] {
-                let prod = crate::source_walk::production_text(text);
                 assert!(
-                    prod.contains(control),
+                    sources
+                        .iter()
+                        .any(|(p, prod)| p == name && prod.contains(control)),
                     "positive control: the split kept {name}'s production code"
                 );
+            }
+            for (name, prod) in &sources {
+                if !name.starts_with("volume/")
+                    || name == "volume/write.rs"
+                    || name == "volume/rewrite.rs"
+                {
+                    continue;
+                }
                 assert!(
                     !prod.contains("staging::release"),
                     "{name} must not release staging itself"

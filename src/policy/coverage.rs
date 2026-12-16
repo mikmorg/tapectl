@@ -86,14 +86,16 @@ fn condition_ok(volume_alias: &str) -> String {
 }
 
 /// The other side of [`condition_ok`], rendered as a SQL boolean
-/// expression: the volume tapectl QUARANTINED (`observed_condition =
-/// 'quarantined'`, ADR-0012's 2026-09-17 amendment, issue #242). Not
-/// `NOT condition_ok`: a NULL or any later value is neither, and the
-/// question asked of quarantine (`tape::cartridge_health`'s per-cartridge
-/// list) names this value alone. Owned here for the reason [`condition_ok`] is (#96;
-/// review round 1, T11).
+/// expression: the volume tapectl QUARANTINED, i.e. any condition but `ok`
+/// (ADR-0012's 2026-09-17 amendment, issue #242). Today the schema allows
+/// only `ok` and `quarantined` (NOT NULL, CHECK), so this is
+/// `observed_condition = 'quarantined'`; a condition value added later is
+/// distrusted here exactly as [`condition_ok`] distrusts it for the copy
+/// counts, so `tape::cartridge_health`'s per-cartridge quarantine list
+/// counts it too (review round 2's backlog T11T12). Owned here for the
+/// reason [`condition_ok`] is (#96; review round 1, T11).
 pub fn quarantined(volume_alias: &str) -> String {
-    format!("{volume_alias}.observed_condition = 'quarantined'")
+    format!("{volume_alias}.observed_condition <> 'ok'")
 }
 
 /// The volume a [`deposit_verdict`] reads: by id or by label.
@@ -286,7 +288,7 @@ pub fn is_write_target(status: &str, condition: &str) -> bool {
 /// whole tape's worth of attached content — this closes that gap.
 ///
 /// `'completed'` counts, and so does `'range'` (#478; ADR-0012 items 121 and
-/// 288): the run of a set's slices that the early warning ended on this
+/// 288): the stretch of a set's slices that the early warning ended on this
 /// tape. A range is on the tape, so a volume holding one holds known bytes
 /// and is no write target, whatever its status says (a rebuild or an
 /// adoption can leave a short tape's rows on an `initialized` row exactly as
@@ -652,7 +654,7 @@ impl<'a> CoverageQuery<'a> {
 // ── The least-covered slice (#478; ADR-0012 items 76, 127, 134, 138) ──
 //
 // From 1.7.0 a spannable version can be on tape as `range` rows, each
-// holding only a run of its stage set's slices, so a copy is counted slice
+// holding only an unbroken stretch of its stage set's slices, so a copy is counted slice
 // by slice (item 76): a version is as covered as its least-covered slice.
 // Every count below — copies, places, deposits, the copies at a named place,
 // [`slice_copies`] — is this one derivation, asked of a different thing.
@@ -2303,21 +2305,21 @@ pub fn copy_distinctness(
 ///
 /// **A set that spans (#478; ADR-0012 items 122, 127 and 134).** Two holders
 /// of the SAME slice must not share a place (item 127's per-slice location
-/// count); two tapes holding different runs of one set are one copy, and item
+/// count); two tapes holding different ranges of one set are one copy, and item
 /// 134 wants them kept together. So when the stage set being written has a
 /// `range` row on an [`eligible`] volume, the destination takes the set's
 /// least-covered slices next (the planner continues from the lowest per-slice
 /// shortfall, item 122): those whose [`slice_copies`] equals the set's
 /// minimum. A holder of the set at the destination's place is named only when
 /// it holds one of them: a whole copy always does, and a range does when its
-/// run meets them. A range holding none of them is the same copy's other part
+/// slices meet them. A range holding none of them is the same copy's other part
 /// and draws no warning. Item 93's tape 3 (owed slices K+1..N) beside tape 2
 /// (whole) is warned; beside tape 1 (slices 1..K) it is not. A set with no
 /// range row, or whose slices all have the same copies, keeps the rule above:
 /// every slice is next. A holder of ANOTHER stage set of the version holds
 /// different bytes of the same version (slices of two stage sets never
 /// combine, item 102), and is named as before. A range holder is named with
-/// its slice run.
+/// its slice range.
 ///
 /// **`moved_to`**: the location half is judged at `moved_to` when that is
 /// `Some`: the location (`locations.id`) the destination is moved to once it
@@ -2761,7 +2763,7 @@ pub struct SoleSlice {
 ///
 /// From 1.7.0 a `range` write counts on both sides (#478, ADR-0012 item 128):
 /// its `written` slices are on the volume, the range may be the only place a
-/// slice of a span in progress is, and a range elsewhere holds its own run.
+/// slice of a span in progress is, and a range elsewhere holds its own slices.
 /// Both sides read `written` positions, as they always did, where the copy
 /// counts read a `completed` write as holding every slice by its status; the
 /// two agree on every catalog the session writes, which records a `written`
@@ -2901,7 +2903,7 @@ fn sealed_range_holder(volume_alias: &str) -> String {
 //   `copy_floor_base`, never `min_copies`: 2b4ce900);
 // - its OWED RUN is the lowest owed slice to the highest, inclusive, so a
 //   slice between them that is not owed is written too (a volume holds one
-//   unbroken run of a set, item 122; `layout-session.md` "What the plan
+//   unbroken range of a set, item 122; `layout-session.md` "What the plan
 //   works from").
 //
 // Each caller still chooses its own sets (the planner the staged ones,
@@ -4068,7 +4070,7 @@ pub(crate) mod tests {
 
     /// Every slice with the same copies (one each, on two ranges): every
     /// slice is next, so a range holder at the destination's place is warned
-    /// as a whole copy is, named with its slice run. A set the tape was
+    /// as a whole copy is, named with its slice range. A set the tape was
     /// planned to take and did not has no row and is no holder.
     #[test]
     fn a_set_with_equal_copies_on_every_slice_warns_naming_the_range() {
@@ -5219,7 +5221,7 @@ pub(crate) mod tests {
             "a `completed` writes row must disqualify"
         );
 
-        // #478 (ADR-0012 item 121): a `range` row is the run of a spannable
+        // #478 (ADR-0012 item 121): a `range` row is the stretch of a spannable
         // set's slices this tape holds. A volume holding only one holds bytes
         // tapectl knows about and is no write target.
         conn.execute(
@@ -6680,7 +6682,7 @@ pub(crate) mod tests {
     }
 
     /// The control for the pending positions: a range is its `written`
-    /// slices only. The same three tapes with tape 3's run all `pending`
+    /// slices only. The same three tapes with tape 3's range all `pending`
     /// (planned, never reached) leave slices 3..6 on tape 2 alone.
     #[test]
     fn a_ranges_pending_positions_hold_nothing() {
@@ -7191,8 +7193,10 @@ pub(crate) mod tests {
 
     /// `(unit, version, volume, state, first_slice, last_slice)` of each row,
     /// sorted.
-    fn index_runs(rows: &[IndexVersionRow]) -> Vec<(String, i64, String, &'static str, i64, i64)> {
-        let mut runs: Vec<_> = rows
+    fn index_ranges(
+        rows: &[IndexVersionRow],
+    ) -> Vec<(String, i64, String, &'static str, i64, i64)> {
+        let mut ranges: Vec<_> = rows
             .iter()
             .map(|r| {
                 (
@@ -7205,13 +7209,13 @@ pub(crate) mod tests {
                 )
             })
             .collect();
-        runs.sort();
-        runs
+        ranges.sort();
+        ranges
     }
 
     /// §1.5 from 1.7.0 (ADR-0012 items 121, 126, 141): a `range` write is a
-    /// holder, listed with the run of slices the catalog records `written`
-    /// there; a whole write's run is 1..N; this tape's row carries the run
+    /// holder, listed with the range of slices the catalog records `written`
+    /// there; a whole write's range is 1..N; this tape's row carries the range
     /// its plan holds. A spanning version that is
     /// not yet current is listed only by a write that carries it.
     #[test]
@@ -7263,7 +7267,7 @@ pub(crate) mod tests {
             ),
         ];
         assert_eq!(
-            index_runs(&index_versions(&c.conn, &THIS, &[]).unwrap()),
+            index_ranges(&index_versions(&c.conn, &THIS, &[]).unwrap()),
             photos_rows,
             "docs is not current and this write does not carry it"
         );
@@ -7305,9 +7309,9 @@ pub(crate) mod tests {
             4,
         ));
         want.sort();
-        assert_eq!(index_runs(&rows), want);
+        assert_eq!(index_ranges(&rows), want);
 
-        // The whole form: this tape's run is every slice.
+        // The whole form: this tape's range is every slice.
         let rows = index_versions(&c.conn, &THIS, &[d1]).unwrap();
         let this = rows
             .iter()
@@ -7319,7 +7323,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A range with no slice `written` (a row no session leaves) states no run,
+    /// A range with no slice `written` (a row no session leaves) states no slices,
     /// and a stage set with no slices recorded states none either.
     #[test]
     fn an_index_run_the_catalog_does_not_know_is_zero() {
@@ -7333,7 +7337,7 @@ pub(crate) mod tests {
             .unwrap();
         let (_, p2) = c.version(photos, 2, "current", &[]);
         c.write(p2, tape, "completed");
-        let rows = index_runs(&index_versions(&c.conn, &THIS, &[]).unwrap());
+        let rows = index_ranges(&index_versions(&c.conn, &THIS, &[]).unwrap());
         assert_eq!(
             rows,
             vec![

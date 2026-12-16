@@ -676,7 +676,7 @@ fn the_condition_scan_sees_the_helpers_in_policy_coverage() {
         // `condition_ok`
         "{volume_alias}.observed_condition = 'ok'",
         // `quarantined`
-        "{volume_alias}.observed_condition = 'quarantined'",
+        "{volume_alias}.observed_condition <> 'ok'",
     ] {
         assert!(
             predicates.contains(expected),

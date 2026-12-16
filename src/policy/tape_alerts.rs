@@ -66,8 +66,8 @@ use std::collections::BTreeMap;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::cli::report::{tape_alert_sightings, TapeAlertSighting, TapeAlertSource};
 use crate::error::Result;
+use crate::tape::alert_sightings::{tape_alert_sightings, TapeAlertSighting, TapeAlertSource};
 use crate::tape::{alert_flags, cleaning};
 
 /// One live volume and the sightings that are still news for it, oldest
@@ -392,7 +392,7 @@ mod tests {
                 .map(|(n, name)| (*n, name.to_string()))
                 .collect(),
             recorded_count: Some(flags.len() as i64),
-            source: crate::cli::report::TapeAlertSource::Journal { row_id: 1 },
+            source: crate::tape::alert_sightings::TapeAlertSource::Journal { row_id: 1 },
             codes_from_bytes: true,
         }
     }

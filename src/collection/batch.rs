@@ -740,11 +740,11 @@ mod tests {
     /// every copy.
     #[test]
     fn execute_batch_asks_the_confirm_choice_per_copy() {
-        const SRC: &str = include_str!("batch.rs");
+        let src: &str = &crate::source_walk::production_text(include_str!("batch.rs"));
         let f = "pub fn execute_batch_rounds(";
-        let start = SRC.find(f).unwrap();
-        let end = SRC[start..].find("\n}\n").unwrap() + start;
-        let body = &SRC[start..end];
+        let start = src.find(f).unwrap();
+        let end = src[start..].find("\n}\n").unwrap() + start;
+        let body = &src[start..end];
         assert!(
             !body[f.len()..].contains("\nfn ") && !body[f.len()..].contains("\npub fn "),
             "body extraction overran into another function"
@@ -1298,12 +1298,12 @@ mod tests {
     /// driven end-to-end without a tape drive, not an improvisation here.
     #[test]
     fn execute_batch_still_delegates_release_to_the_scoped_helper() {
-        const SRC: &str = include_str!("batch.rs");
+        let src: &str = &crate::source_walk::production_text(include_str!("batch.rs"));
         let f = "pub fn execute_batch_rounds(";
-        let start = SRC.find(f).unwrap_or_else(|| panic!("no fn {f}"));
+        let start = src.find(f).unwrap_or_else(|| panic!("no fn {f}"));
         // Function bodies end at the first `\n}` in column 0.
-        let end = SRC[start..].find("\n}\n").unwrap() + start;
-        let body = &SRC[start..end];
+        let end = src[start..].find("\n}\n").unwrap() + start;
+        let body = &src[start..end];
         // Guard the FALSE PASS: if the `\n}\n` scan ever ran past the end of
         // `execute_batch`, `body` could pick up a sibling function's own
         // content and report a deleted call as present. Checked against
@@ -1322,7 +1322,7 @@ mod tests {
         // scope `volume write` releases by (issue #440, finding W8).
         assert!(
             body.contains("release_after_copies(")
-                && SRC.contains("crate::staging::post_seal::release_units_written_to("),
+                && src.contains("crate::staging::post_seal::release_units_written_to("),
             "execute_batch no longer delegates its release step to post_seal \
              -- the #248 scope decision must live in exactly one place (issue #284)"
         );

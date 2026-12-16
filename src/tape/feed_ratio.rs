@@ -278,6 +278,7 @@ impl Corrections {
     }
 
     /// Above [`CORRECTIONS_JUMP_PER_GIB`].
+    #[cfg(test)]
     pub fn is_jump(&self) -> bool {
         self.per_gib() > CORRECTIONS_JUMP_PER_GIB
     }

@@ -182,14 +182,14 @@ fn cleaning_action_of(entry: &str) -> Option<&'static str> {
 
 /// The TapeAlert flags a 0x2E capture raised, `<number> <name>`, in page
 /// order — through `report health`'s and `audit`'s one flag reader
-/// ([`crate::cli::report::journal_flags`], issue #303), so the poll, the
+/// ([`crate::tape::alert_sightings::journal_flags`], issue #303), so the poll, the
 /// report and the audit can never name a flag differently. The number is the
 /// parameter CODE from the page's bytes, not the ordinal of the decode's
 /// line: a drive that lists fewer than all 64 parameters would otherwise
 /// have its flag mis-numbered, and [`cleaning_action_of`] words the wrong
 /// action. Without whole bytes the decode's line order is all there is.
 fn raised_tape_alerts(raw: Option<&[u8]>, decoded: Option<&str>) -> Vec<String> {
-    crate::cli::report::journal_flags(raw, decoded)
+    crate::tape::alert_sightings::journal_flags(raw, decoded)
         .0
         .into_iter()
         .map(|(n, name)| format!("{n} {name}"))

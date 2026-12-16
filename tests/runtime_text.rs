@@ -3,9 +3,11 @@
 //!
 //! `tests/help_text.rs` walks the clap tree; runtime text — errors,
 //! warnings, notices, printed output, log lines — has no such tree, so this
-//! reads `src/**/*.rs` itself. A small Rust lexer separates code, comments
-//! and string literals and drops every `#[cfg(test)]` item, then two rules
-//! are checked:
+//! reads `src/**/*.rs` itself, as every source scan does: the shared walk's
+//! production text (`tests/common/source_walk.rs`, issue #654: every
+//! `#[cfg(test)]` module cut, the files only `#[cfg(test)]` reaches
+//! skipped). A small Rust lexer then separates code, comments and string
+//! literals, and two rules are checked:
 //!
 //! 1. **No issue numbers in a string literal.** A `#139` in a message tells
 //!    an operator nothing; the *why* is said in words, or with an ADR
@@ -23,7 +25,9 @@
 //! is also how a `String` the operator typed is quoted — those sites are
 //! pinned one by one by the tests beside them.
 
-use std::path::{Path, PathBuf};
+#[path = "common/source_walk.rs"]
+#[allow(dead_code)]
+mod source_walk;
 
 /// Files whose string literals are on-tape bytes and so keep their issue numbers (see the
 /// module doc). None now: since T4.10 RESTORE.sh is a shell file in the tree
@@ -32,9 +36,11 @@ use std::path::{Path, PathBuf};
 /// positive control below then holds it to the scan seeing inside its raw strings.
 const ON_TAPE_TEXT: &[&str] = &[];
 
-/// One Rust source file, lexed: the string literals of its production code
-/// (with the line each starts on), and that code with every comment removed
-/// and every literal replaced by `""`.
+/// One Rust source file's production text, lexed: its string literals (with
+/// the line each starts on), and its code with every comment removed and
+/// every literal replaced by `""`. The test code was cut before the lexer
+/// saw it ([`production_sources`]), its lines kept, so a literal's line is
+/// its line in the file.
 struct Lexed {
     literals: Vec<(usize, String)>,
     code: String,
@@ -185,67 +191,11 @@ fn lex(src: &str) -> Lexed {
         i += 1;
     }
 
-    // Drop every `#[cfg(test)]` item: the attribute through the end of the
-    // item it gates — its `{ .. }` block, or the `;` of a one-line item.
-    let mut test_spans: Vec<(usize, usize)> = Vec::new();
-    let bytes = code.as_bytes();
-    let mut from = 0;
-    while let Some(k) = code[from..].find("#[cfg(test)]") {
-        let start = from + k;
-        let mut j = start + "#[cfg(test)]".len();
-        let mut nest = 0i32;
-        let mut end = code.len();
-        while j < bytes.len() {
-            match bytes[j] {
-                b'(' | b'[' => nest += 1,
-                b')' | b']' => nest -= 1,
-                b';' if nest == 0 => {
-                    end = j + 1;
-                    break;
-                }
-                b'{' if nest == 0 => {
-                    let mut depth = 0;
-                    while j < bytes.len() {
-                        match bytes[j] {
-                            b'{' => depth += 1,
-                            b'}' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                        j += 1;
-                    }
-                    end = (j + 1).min(code.len());
-                    break;
-                }
-                _ => {}
-            }
-            j += 1;
-        }
-        test_spans.push((start, end));
-        from = end.min(code.len());
-    }
-    let in_test = |offset: usize| test_spans.iter().any(|&(s, e)| offset >= s && offset < e);
-
     let literals = found
         .into_iter()
-        .filter(|(offset, _, _)| !in_test(*offset))
         .map(|(_, line, text)| (line, text))
         .collect();
-    let mut production = String::new();
-    let mut last = 0;
-    for &(s, e) in &test_spans {
-        production.push_str(&code[last..s.max(last)]);
-        last = e.max(last);
-    }
-    production.push_str(&code[last.min(code.len())..]);
-    Lexed {
-        literals,
-        code: production,
-    }
+    Lexed { literals, code }
 }
 
 /// An issue reference: `#` then a number that does not start with 0 and is
@@ -331,26 +281,13 @@ fn debug_sigil(args: &str) -> Option<String> {
     })
 }
 
+/// Every production file under `src/`, as `(path from the crate root,
+/// production text)`: the shared walk's cut, the one every source scan
+/// reads (issue #654).
 fn production_sources() -> Vec<(String, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files: Vec<PathBuf> = walkdir::WalkDir::new(root.join("src"))
+    source_walk::production_sources()
         .into_iter()
-        .filter_map(|e| e.ok())
-        .map(|e| e.into_path())
-        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-        .collect();
-    files.sort();
-    files
-        .into_iter()
-        .map(|p| {
-            let rel = p
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            let text = std::fs::read_to_string(&p).unwrap();
-            (rel, text)
-        })
+        .map(|(path, text)| (format!("src/{path}"), text))
         .collect()
 }
 
@@ -382,7 +319,8 @@ mod tests {
 use something::only_for_tests;
 fn g<'a>(x: &'a str) -> &'a str { "after the tests #17" }
 "####;
-    let lexed = lex(src);
+    // The scans lex the shared walk's production text, so this does too.
+    let lexed = lex(&source_walk::production_text(src));
     let refs: Vec<String> = lexed
         .literals
         .iter()
@@ -413,7 +351,9 @@ fn g<'a>(x: &'a str) -> &'a str { "after the tests #17" }
         "continuation joins without the newline"
     );
     assert!(!lexed.code.contains("mod tests"), "{}", lexed.code);
-    assert!(!lexed.code.contains("only_for_tests"), "{}", lexed.code);
+    // An inline `#[cfg(test)]` item is not a module: the shared walk keeps
+    // it, so the scan errs strict (tests/common/source_walk.rs).
+    assert!(lexed.code.contains("only_for_tests"), "{}", lexed.code);
     assert!(lexed.code.contains("fn g<'a>"), "{}", lexed.code);
 
     let sigils: Vec<String> = operator_log_calls(&lexed.code)

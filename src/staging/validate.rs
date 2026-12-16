@@ -363,18 +363,6 @@ const VALIDATE_STREAM_BUFFER: usize = 128 * 1024;
 /// unconditionally — a FIFO with no writer blocks `File::open` forever
 /// with no timeout, so that call must never be reached for anything else.
 pub(crate) fn hash_source_file(full_path: &Path, rel_path: &str) -> Result<(String, i64)> {
-    let (hex, total, _) = stream_source_file(full_path, rel_path, &mut |_| {})?;
-    Ok((hex, total))
-}
-
-/// [`hash_source_file`]'s read loop, handing every chunk read to `chunk` as
-/// well, and returning the `symlink_metadata` it checked before opening
-/// (issue #354).
-fn stream_source_file(
-    full_path: &Path,
-    rel_path: &str,
-    chunk: &mut dyn FnMut(&[u8]),
-) -> Result<(String, i64, std::fs::Metadata)> {
     let meta = std::fs::symlink_metadata(full_path)
         .map_err(|e| TapectlError::Other(format!("cannot stat source file: {rel_path} ({e})")))?;
     if !meta.is_file() {
@@ -394,10 +382,9 @@ fn stream_source_file(
         if n == 0 {
             break;
         }
-        chunk(&buf[..n]);
         total += n as i64;
     }
-    Ok((reader.finalize_hex(), total, meta))
+    Ok((reader.finalize_hex(), total))
 }
 
 #[cfg(test)]
@@ -567,7 +554,12 @@ mod tests {
         judge_against_baselines(&plan, &rows).unwrap();
         let path = rows[0].path.as_str();
         let hex = crate::db::files::sha256_to_hex(&rows[0].sha256.unwrap());
-        assert_eq!(hex, baseline);
+        // The file on disk, hashed, is the baseline: the content really is
+        // unchanged (the row above is built from the same literal, so
+        // comparing it alone with the baseline would prove nothing).
+        let (on_disk_hex, _) = hash_source_file(&tmp.path().join("a.txt"), "a.txt").unwrap();
+        assert_eq!(on_disk_hex, baseline, "the file on disk is the baseline's");
+        assert_eq!(hex, on_disk_hex, "the row's hash is the file's");
 
         let set =
             crate::staging::tests::stage_set_with_file_table(&conn, sid, &[(path, Some(&hex))]);

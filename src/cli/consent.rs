@@ -568,14 +568,14 @@ mod tests {
     /// cannot be added later.
     #[test]
     fn the_only_copy_gate_takes_no_assume_yes_and_no_force() {
-        const SRC: &str = include_str!("consent.rs");
+        let src: &str = &crate::source_walk::production_text(include_str!("consent.rs"));
         for name in [
             "pub fn confirm_only_copy(",
             "pub(crate) fn confirm_only_copy_with(",
         ] {
-            let start = SRC.find(name).unwrap_or_else(|| panic!("no {name}"));
-            let end = SRC[start..].find(") -> Result<()>").unwrap() + start;
-            let signature = &SRC[start..end];
+            let start = src.find(name).unwrap_or_else(|| panic!("no {name}"));
+            let end = src[start..].find(") -> Result<()>").unwrap() + start;
+            let signature = &src[start..end];
             for forbidden in ["assume_yes", "force", "yes"] {
                 assert!(
                     !signature.contains(forbidden),

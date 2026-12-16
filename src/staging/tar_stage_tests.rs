@@ -153,8 +153,9 @@ mod tests {
 
     /// A staged slice's age payload (the cut, or the packed frame).
     fn decrypt(conn: &Connection, paths: &TapectlPaths, path: &str) -> Vec<u8> {
-        let ids =
-            crate::crypto::keys::load_tenant_identities(conn, &paths.keys_dir, "alice").unwrap();
+        let ids = crate::crypto::keys::load_tenant_identities(conn, &paths.keys_dir, "alice")
+            .unwrap()
+            .identities;
         assert!(!ids.is_empty(), "alice has keys");
         let d = age::Decryptor::new(fs::File::open(path).unwrap()).unwrap();
         let mut r = d

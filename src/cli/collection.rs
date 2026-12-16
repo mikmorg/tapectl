@@ -2987,7 +2987,7 @@ mod run_tests {
         crate::tenant::add_tenant(&conn, &paths, "op", None, true).unwrap();
         crate::tenant::add_tenant(&conn, &paths, "media", None, false).unwrap();
         crate::cli::key::create_escrow_recipient(&conn, &paths, None).unwrap();
-        collection::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        collection::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
         crate::cli::cartridge::run(
             &conn,
             &config,

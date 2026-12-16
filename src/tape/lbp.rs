@@ -1728,7 +1728,7 @@ mod tests {
     /// to the session log.
     #[test]
     fn the_unavailable_warning_is_printed_once_on_stderr() {
-        let src = include_str!("lbp.rs");
+        let src: &str = &crate::source_walk::production_text(include_str!("lbp.rs"));
         let start = src.find("pub fn note_unavailable(").unwrap();
         let end = start + src[start..].find("\n}\n").unwrap();
         let body = &src[start..end];

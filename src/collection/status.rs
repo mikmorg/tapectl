@@ -138,7 +138,6 @@ pub fn left_out_for_collection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::TapectlPaths;
     use crate::db;
 
     #[test]
@@ -150,7 +149,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
 
         let lib = CollectionConfig {
@@ -164,8 +162,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let config = Config::default();
         let status = status_for_collection(&conn, &config, &lib).unwrap();
@@ -191,7 +188,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
 
         let lib = CollectionConfig {
@@ -205,10 +201,9 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
         std::fs::remove_dir_all(root.path().join("alpha")).unwrap();
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
 
         let config = Config::default();
         let status = status_for_collection(&conn, &config, &lib).unwrap();
@@ -231,7 +226,6 @@ mod tests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("alpha")).unwrap();
         std::fs::write(root.path().join("alpha").join("f.txt"), b"x").unwrap();
         let lib = CollectionConfig {
@@ -245,8 +239,7 @@ mod tests {
             snapshot_command: None,
             release_command: None,
         };
-        let paths = TapectlPaths::new(home.path().to_path_buf());
-        super::super::sync::sync_collection(&conn, &paths, &lib, false, &[]).unwrap();
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
         let config = Config::default();
         crate::staging::snapshot_create(&conn, "testlib/alpha", &config).unwrap();
 

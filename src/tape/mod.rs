@@ -1,4 +1,5 @@
 pub mod alert_flags;
+pub mod alert_sightings;
 pub mod cartridge_health;
 pub mod cleaning;
 pub mod contact;
