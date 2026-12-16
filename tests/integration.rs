@@ -1678,10 +1678,17 @@ fn test_export_selects_single_stage_set() {
         .filter(|n| n.ends_with(".tar.age"))
         .collect();
     assert_eq!(copied.len(), 2);
+    // Named by number in the stage set's base name (ADR-0012 item 352, Q58),
+    // not by the staging file: set 2 of unit "u1" at version 2.
     assert!(
-        copied.iter().all(|n| n.starts_with("new_")),
+        copied.iter().all(|n| n.starts_with("u1_v2_s2.")),
         "leaked old stage set: {copied:?}"
     );
+    assert!(
+        copied.iter().all(|n| !n.starts_with("u1_v1_s1.")),
+        "leaked old stage set: {copied:?}"
+    );
+    assert!(dest.join("u1_v2_s2.2.tar.age").exists());
 
     // The RECOVERY.md verification recipe (#29) must actually work: run the
     // exact `sha256sum -c SHA256SUMS` step an heir would, in the export dir.

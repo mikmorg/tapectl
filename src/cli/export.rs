@@ -97,7 +97,16 @@ pub fn export_unit(
         );
         let err = TapectlError::Other(text);
         return Err(if json_output {
-            TapectlError::with_json(serde_json::json!({ "missing_slices": missing }), err)
+            TapectlError::with_json(
+                serde_json::json!({
+                    "unit": unit_name,
+                    "stage_set_id": stage_set_id,
+                    "missing_slices": missing,
+                    "refused": true,
+                    "reason": err.to_string(),
+                }),
+                err,
+            )
         } else {
             err
         });
@@ -372,6 +381,9 @@ mod tests {
                 other => panic!("no JSON payload on {other:?}"),
             };
             assert_eq!(payload["missing_slices"], serde_json::json!([1, 3]));
+            assert_eq!(payload["unit"], "unit1");
+            assert_eq!(payload["refused"], true);
+            assert!(payload["reason"].as_str().unwrap().contains("slices 1, 3"));
             assert!(!dest.exists(), "a refused export wrote nothing");
             // Text mode: the same refusal, no payload needed.
             let globals = Globals {
