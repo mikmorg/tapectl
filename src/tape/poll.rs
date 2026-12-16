@@ -99,9 +99,7 @@ impl NoSerial {
     pub fn of(read: &MamRead) -> NoSerial {
         match read.capture.error.as_deref() {
             None => NoSerial::Unidentified,
-            Some(e) if e.to_ascii_lowercase().contains("medium not present") => {
-                NoSerial::NoMedium
-            }
+            Some(e) if e.to_ascii_lowercase().contains("medium not present") => NoSerial::NoMedium,
             Some(_) => NoSerial::CannotTell,
         }
     }
@@ -800,7 +798,9 @@ mod tests {
             "{line}"
         );
         // The chip read, with no serial (the mhvtl-shaped sample): a cartridge.
-        let no_serial = counts(mam(Some(crate::tape::mam::tests_support::MHVTL_SHAPED_SAMPLE)));
+        let no_serial = counts(mam(Some(
+            crate::tape::mam::tests_support::MHVTL_SHAPED_SAMPLE,
+        )));
         assert_eq!(no_serial.no_serial, NoSerial::Unidentified);
         let line = no_serial.problems().join("|");
         assert!(

@@ -582,10 +582,7 @@ pub fn exit_code(report: &PollReport) -> Result<i32> {
 /// The poll's line about what is in the drive. "An empty drive" only when the
 /// drive itself answered no-medium (Q56, ADR-0012 item 352): a cartridge whose
 /// chip gave no serial is said to be loaded and unidentified.
-fn medium_line(
-    report: &PollReport,
-    cleaning: Option<&crate::tape::cleaning::Standing>,
-) -> String {
+fn medium_line(report: &PollReport, cleaning: Option<&crate::tape::cleaning::Standing>) -> String {
     match (&report.medium_serial, &report.cartridge) {
         (None, _) if report.no_serial == crate::tape::poll::NoSerial::Unidentified => {
             "a cartridge is loaded but could not be identified (its chip gave no serial): a \

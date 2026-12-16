@@ -22,8 +22,8 @@ use super::fixture::{
 use super::{
     check_restore_space, existing, load_identities, name_keys_given, plan_restore, restore,
     restore_raw_volume, scratch_dir, select_write_positions, space_needs, RestoreDrive,
-    RestoreFreeOverride, RestoreOptions, RestorePlan, RestoreReport, RestoreRequest,
-    RestoreTarget, SCRATCH_NAME,
+    RestoreFreeOverride, RestoreOptions, RestorePlan, RestoreReport, RestoreRequest, RestoreTarget,
+    SCRATCH_NAME,
 };
 use crate::crypto::keys;
 use crate::error::{Result, TapectlError};

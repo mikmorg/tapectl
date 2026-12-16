@@ -373,9 +373,11 @@ mod tests {
         assert_eq!(read_dotfile(&path).unwrap().name, "photos");
         before.expect_err("a failure before the rename still fails the write");
         assert!(
-            std::fs::read_dir(blocked.path())
+            std::fs::read_dir(blocked.path()).unwrap().all(|e| !e
                 .unwrap()
-                .all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp-")),
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-")),
             "no temporary left"
         );
     }
