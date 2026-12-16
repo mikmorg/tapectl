@@ -40,10 +40,10 @@
 //! §5.3), as confirm splits it and the rebuild recorded it, for any staging:
 //! `completed` when the tape holds every slice of the set, `range` when it
 //! holds some, and no row when it holds none. A `range` row is adopted when its
-//! positions are one unbroken run of the set's slices at consecutive tape
-//! positions, the run the rows plan; its version is promoted only once every
+//! positions are one unbroken range of the set's slices at consecutive tape
+//! positions, the range the rows plan; its version is promoted only once every
 //! slice of the set is on a sealed volume, this one counted (item 128), and
-//! the `write_completed` event names the range units with their runs, as
+//! the `write_completed` event names the range units with their ranges, as
 //! confirm's does.
 //!
 //! **The file table** (ADR-0012 items 265 and 276; #557): a staging the tape
@@ -536,7 +536,7 @@ fn staging_name(conn: &Connection, stage_set_id: i64) -> Result<String> {
 
 /// Condition 3 for one write (#478; ADR-0012 items 121, 130 and 288):
 /// the row says what the tape holds of its stage set. The slices its rows
-/// plan (its `write_positions`) must be one unbroken run in slice order at
+/// plan (its `write_positions`) must be one unbroken range in slice order at
 /// consecutive tape positions (`volume-format-v3.md` §5.3: "a volume holds at
 /// most one unbroken range of a stage set"), and the row's status must be the
 /// split confirm makes, by confirm's own derivation
@@ -727,8 +727,8 @@ fn record_adoption(
             }
         }
     }
-    // A range's run is its row's `written` positions (item 121): the
-    // rebuild left the positions past the end `pending`.
+    // A range is its row's `written` positions (item 121): the rebuild left
+    // the positions past the end `pending`.
     let range_units: Vec<crate::volume::session::RangeUnit> = tx
         .prepare(
             "SELECT u.name, MIN(sl.slice_number), MAX(sl.slice_number)
@@ -762,7 +762,7 @@ fn record_adoption(
     // (`write::write_completed_details`: the ending, `ended_after` and the
     // units planned and not written), with the adoption's account beside them under
     // `adopted`; on a full seal the account alone, as before 1.6.0. #478:
-    // with the range units and their runs, on either ending, as confirm's.
+    // with the range units and their ranges, on either ending, as confirm's.
     let as_written =
         crate::volume::write::write_completed_details(&crate::volume::session::SealedSession {
             volume_id,
@@ -1887,12 +1887,12 @@ mod tests {
             };
             // What every write's operator envelope carries, made as `volume
             // write` makes it: the on-tape `catalog.db` and the cross-volume
-            // index with this tape's run of the set (a rebuild refuses a tape
+            // index with this tape's range of the set (a rebuild refuses a tape
             // without them).
             let extras_dir = tempfile::tempdir().unwrap();
             let catalog_db = extras_dir.path().join("catalog.db");
             db::ontape_catalog::write(&w.src, &[unit.stage_set_id], &catalog_db).unwrap();
-            let run = crate::policy::coverage::IndexRange {
+            let range = crate::policy::coverage::IndexRange {
                 stage_set_id: unit.stage_set_id,
                 slices: Some((
                     unit.slices.first().unwrap().slice_number,
@@ -1907,7 +1907,7 @@ mod tests {
                     cartridge_serial: "",
                     generation: "LTO-6",
                 },
-                &[run],
+                &[range],
                 &extras_dir.path().join("index"),
             )
             .unwrap();
@@ -2084,7 +2084,7 @@ mod tests {
         /// rebuild records the `range` row; the adoption accepts it, seals
         /// the volume with its ending, leaves the version `staged` (slice 3
         /// is on no sealed volume, item 128), and its `write_completed` event
-        /// names the range with its run, as the confirm's would have.
+        /// names the range with its slices, as the confirm's would have.
         #[test]
         fn a_lost_range_write_is_adopted_and_its_event_names_the_range() {
             let mut w = world();
