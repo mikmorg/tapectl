@@ -167,14 +167,14 @@ item 332), and no others:
 | `sg_read_attr` | READ ATTRIBUTE | the cartridge's MAM: medium serial, density, load count (`tape::mam`) |
 | `sg_modes` | MODE SENSE of the Control Data Protection page (0Ah/F0h), current values | reading the Logical Block Protection page (`tape::lbp`) |
 | `sg_wr_mode` | MODE SENSE, then MODE SELECT, of page 0Ah/F0h only, no block descriptor, PS clear, never `--save` | arming and clearing Logical Block Protection (`tape::lbp`) |
-| `sg_raw` | READ POSITION (34h), short form (service action 00h): `sg_raw -b -r 20 -t 300 <sg> 34 00 00 00 00 00 00 00 00 00`; and LOG SENSE (4Dh) of one page, cumulative values: `sg_raw -b -r 65532 -t 60 <sg> 4d 00 <40h\|page> 00 00 00 00 ff fc 00` (item 332), never LOG SELECT (4Ch), which would clear counters. Never `-R` and never another CDB | where the drive stands after it refused a block with LBP armed (item 174's retry; `tape::lbp::read_position_argv`), on the armed page's own sg node; the drive's health and error-counter pages, read once per contact (`tape::log_pages::SgLogs::read_argv`; sg3-utils 1.48's `sg_logs --raw` no longer writes the page the drive returned, #619) |
+| `sg_raw` | READ POSITION (34h), short form (service action 00h): `sg_raw -b -r 20 -t 300 <sg> 34 00 00 00 00 00 00 00 00 00`; and TEST UNIT READY (00h), six zero bytes, `sg_raw <sg> 00 00 00 00 00 00`, only after the cartridge-chip read failed (item 353 Q62); and LOG SENSE (4Dh) of one page, cumulative values: `sg_raw -b -r 65532 -t 60 <sg> 4d 00 <40h\|page> 00 00 00 00 ff fc 00` (item 332), never LOG SELECT (4Ch), which would clear counters. Never `-R` and never another CDB | where the drive stands after it refused a block with LBP armed (item 174's retry; `tape::lbp::read_position_argv`), on the armed page's own sg node; the drive's health and error-counter pages, read once per contact (`tape::log_pages::SgLogs::read_argv`; sg3-utils 1.48's `sg_logs --raw` no longer writes the page the drive returned, #619) |
 
 None of them moves the medium, so the st driver's position cannot drift
 underneath them. The three asking tools and READ POSITION change no state at all; `sg_wr_mode`
 changes exactly one thing, the Control Data Protection page, and never saves
 it, so a power cycle always clears it. tapectl never sends a WRITE ATTRIBUTE,
 a MODE SELECT of any page but 0Ah/F0h, a LOAD/UNLOAD, a LOG SELECT, or any raw
-CDB over SG but that READ POSITION and LOG SENSE, and never runs `mt` itself (the operator's tool;
+CDB over SG but that READ POSITION, TEST UNIT READY and LOG SENSE, and never runs `mt` itself (the operator's tool;
 `first-run.sh` and the lifecycle suite use it, the binary does not).
 
 READ POSITION is sent raw because st cannot ask it on the production drive.
