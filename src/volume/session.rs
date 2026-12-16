@@ -2146,11 +2146,34 @@ impl InterruptedSession {
         )))
     }
 
-    /// `volume resume`'s refusal of a slice this session would send that a
+    /// The catalog's resume cursor, an index into the Layout's content
+    /// entries (the seal marker left out): 0 when no slice is written
+    /// (restart from BOT), else `first slice index + written slices`.
+    fn resume_cursor(&self, conn: &Connection) -> Result<usize> {
+        let written_slices = count_written_slices(conn, &self.write_ids)?;
+        let first_slice_index = self
+            .built
+            .layout
+            .entries
+            .iter()
+            .filter(|e| !matches!(e.kind, ZoneKind::SealMarker))
+            .position(|e| matches!(e.kind, ZoneKind::Slice { .. }))
+            .ok_or_else(|| {
+                TapectlError::Other("resume: layout has no slice entries".to_string())
+            })?;
+        Ok(if written_slices == 0 {
+            0
+        } else {
+            first_slice_index + written_slices
+        })
+    }
+
+    /// `volume resume`'s refusal of a slice this session would still send (from
+    /// its resume cursor on, ADR-0012 item 352 Q52) that a
     /// write marked when its bytes did not match their recorded hash, and
     /// that still does not (ADR-0012 item 349 Q38); `None` when there is none.
-    /// Asked before contact, so the tape does not move: the resume would send
-    /// the same file again and stop at the same place.
+    /// Asked before contact, so the tape does not move: the resume would stop
+    /// at the same place again.
     ///
     /// Scoped to this session: its Layout's slices, at the paths it sends
     /// ([`Self::follow_read_back`] first: the catalog's path where `volume
@@ -2171,7 +2194,22 @@ impl InterruptedSession {
         // Each (unit, version) in first-seen order: its owner, its problems
         // and the slice rows they are.
         let mut found: Vec<(staging::SliceOwner, Vec<String>, Vec<i64>)> = Vec::new();
-        for entry in &self.built.layout.entries {
+        // ADR-0012 item 352 (Q52): only what the resume still sends, from
+        // its catalog cursor on (the two-case cursor rule of `resume`): a
+        // slice the session already wrote was hash-checked as it streamed,
+        // and another volume's write may have marked the shared file since.
+        let cursor = self.resume_cursor(conn)?;
+        for (index, entry) in self
+            .built
+            .layout
+            .entries
+            .iter()
+            .filter(|e| !matches!(e.kind, ZoneKind::SealMarker))
+            .enumerate()
+        {
+            if index < cursor {
+                continue;
+            }
             let (ZoneKind::Slice { stage_slice_id }, ContentSource::Staged(path), Some(sha256)) =
                 (&entry.kind, &entry.source, entry.sha256.as_deref())
             else {
@@ -2207,10 +2245,10 @@ impl InterruptedSession {
                 None => break,
             }
         }
-        const HEAD: &str = "these staged slices of its session did not match their recorded \
-             hash when a write last streamed them to tape, and still do not, so the resume \
-             would send the same file again and stop there. Nothing was written and the drive \
-             was not touched; the session stays `interrupted`.";
+        const HEAD: &str = "these staged slices, which the resume still has to send, did not \
+             match their recorded hash when a write last streamed them to tape, and still do \
+             not, so the resume would stop at the first of them again. Nothing was written and \
+             the drive was not touched; the session stays `interrupted`.";
         let report = |remedies: &[String], said: &str| {
             let mut report = String::new();
             for ((owner, lines, _), remedy) in found.iter().zip(remedies) {
@@ -3055,7 +3093,6 @@ impl InterruptedSession {
         // written => restart from BOT (index 0); >=1 written => reposition
         // to front_zone_len + written_slices (both terms exact — the first
         // slice's Layout position, and the DB's own count of 'written' rows).
-        let written_slices = count_written_slices(conn, &self.write_ids)?;
         let content_entries: Vec<&LayoutEntry> = self
             .built
             .layout
@@ -3063,17 +3100,7 @@ impl InterruptedSession {
             .iter()
             .filter(|e| !matches!(e.kind, ZoneKind::SealMarker))
             .collect();
-        let first_slice_index = content_entries
-            .iter()
-            .position(|e| matches!(e.kind, ZoneKind::Slice { .. }))
-            .ok_or_else(|| {
-                TapectlError::Other("resume: layout has no slice entries".to_string())
-            })?;
-        let cursor = if written_slices == 0 {
-            0
-        } else {
-            first_slice_index + written_slices
-        };
+        let cursor = self.resume_cursor(conn)?;
 
         // Issue #403: the catalog's cursor is not the last word. Every file
         // but the seal ends with an IMMEDIATE filemark, so a power loss or a
@@ -15043,6 +15070,47 @@ mod tests {
             );
         }
 
+        /// ADR-0012 item 352 (Q52): `volume resume` judges only the slices it
+        /// still sends. A marked slice the session already wrote (another
+        /// volume's write marked the shared file) is no reason to refuse; a
+        /// marked slice at or after the resume point still is, and its text
+        /// does not say the resume would send a written slice again.
+        #[test]
+        fn the_resume_refusal_judges_only_slices_from_its_cursor_on() {
+            let (s, _store, _, e0, e) = refused_after_the_warning(false);
+            assert!(
+                e0 < e,
+                "premise: a's first slice is written, its second owed"
+            );
+            let (written, owed) = (&s.units[0].slices[0], &s.units[0].slices[1]);
+            let refusal = |s: &Short| -> Option<String> {
+                InterruptedSession::rehydrate(&s.conn, s.volume_id)
+                    .unwrap()
+                    .unwrap()
+                    .marked_slice_refusal(&s.conn)
+                    .unwrap()
+                    .map(|e| e.to_string())
+            };
+            rot_in_place(&written.staging_path);
+            crate::staging::mark_hash_mismatch(&written.staging_path, "another write").unwrap();
+            assert_eq!(
+                refusal(&s),
+                None,
+                "a marked slice already written is no reason to refuse"
+            );
+
+            // Positive control: a marked slice at the cursor still refuses,
+            // and only it is named.
+            rot_in_place(&owed.staging_path);
+            crate::staging::mark_hash_mismatch(&owed.staging_path, "a test").unwrap();
+            let text = refusal(&s).expect("a marked slice still to be sent refuses");
+            assert_eq!(text.matches("\n    - slice ").count(), 1, "{text}");
+            assert!(
+                !text.contains("send the same file again"),
+                "no written slice is sent again: {text}"
+            );
+        }
+
         /// Item 350 (Q44): the resume's refusal of marked slices takes the
         /// read-back route only when a sealed copy holds every one of them.
         /// Unit a's slice has a copy and unit b's has none: the session
@@ -15054,11 +15122,12 @@ mod tests {
             let (s, _store, _, _, _) = refused_after_the_warning(false);
             let label = s.built.layout.label.clone();
             let (a, b) = (&s.units[0], &s.units[1]);
-            for slice in [&a.slices[0], &b.slices[0]] {
+            // Item 352 (Q52): a's first slice is written; the owed one is its second.
+            for slice in [&a.slices[1], &b.slices[0]] {
                 rot_in_place(&slice.staging_path);
                 crate::staging::mark_hash_mismatch(&slice.staging_path, "a test").unwrap();
             }
-            copy_holding(&s, a, &a.slices[0], "COPY-A");
+            copy_holding(&s, a, &a.slices[1], "COPY-A");
             let refusal = |s: &Short| -> String {
                 InterruptedSession::rehydrate(&s.conn, s.volume_id)
                     .unwrap()
