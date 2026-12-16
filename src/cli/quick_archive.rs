@@ -209,14 +209,60 @@ pub fn quick_archive(
         ),
         crate::volume::write::WriteDrive::device(device, 512 * 1024),
     )?;
+    // ADR-0012 item 352 (Q59): what follows a seal follows it here as it
+    // does after `volume write`: the staging release, judged by the copy
+    // floor, and the one next-copy command.
+    let done = follow_the_seal(conn, config, volume);
     if json_output {
-        crate::render::print_json(
-            &serde_json::json!({"unit": unit_name, "volume": volume, "status": "completed"}),
-        );
+        crate::render::print_json(&done_json(&unit_name, volume, &done));
     } else {
         println!("quick-archive complete: \"{unit_name}\" written to \"{volume}\"");
+        crate::cli::volume::print_staging_release(volume, &done.release);
+        if let Some(next) = &done.next {
+            println!("{}", crate::cli::volume::next_copy_line(next));
+        }
     }
     Ok(())
+}
+
+/// What followed `quick-archive`'s seal: the staging release and what the
+/// units written still need (the write family's own types).
+#[derive(Debug)]
+struct Followed {
+    release: crate::staging::post_seal::StagingRelease,
+    next: Option<crate::policy::coverage::NextCopy>,
+}
+
+/// [`crate::staging::post_seal::follow`] as `volume write` runs it with its
+/// defaults (no move, nothing kept), then the next copy
+/// ([`crate::cli::volume::next_copy_after`]). Run only once the write
+/// returned `Ok`: sealed and confirmed. Never fails: the copy stands.
+fn follow_the_seal(conn: &Connection, config: &Config, volume: &str) -> Followed {
+    use crate::staging::post_seal::{self, AfterSeal};
+    let post_seal::Followed { release, .. } =
+        post_seal::follow(conn, config, volume, AfterSeal::keeping(false));
+    let next = crate::cli::volume::next_copy_after(conn, config, volume);
+    Followed { release, next }
+}
+
+/// `quick-archive --json`: the keys it always had, plus the release's keys
+/// as `volume write --json` has them
+/// ([`crate::cli::volume::staging_release_json`]) and its `next_command`.
+fn done_json(unit_name: &str, volume: &str, done: &Followed) -> serde_json::Value {
+    let mut doc = crate::cli::volume::staging_release_json(
+        serde_json::json!({"unit": unit_name, "volume": volume, "status": "completed"}),
+        &done.release,
+    );
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert(
+            "next_command".into(),
+            done.next
+                .as_ref()
+                .and_then(crate::cli::volume::next_copy_command)
+                .into(),
+        );
+    }
+    doc
 }
 
 #[cfg(test)]
@@ -439,5 +485,63 @@ mod tests {
             "an empty archive must say so, not print an empty list:\n{msg}"
         );
         assert!(!msg.contains("Volumes you already have"), "{msg}");
+    }
+
+    /// ADR-0012 item 352 (Q59, finding U3): a completed quick-archive follows
+    /// its seal as `volume write` does. Its policy forbids release (one copy
+    /// of two): staging is kept and says why, in the lines and in `--json`,
+    /// and the next copy's command is named.
+    #[test]
+    fn a_quick_archive_whose_policy_forbids_release_keeps_staging_and_says_why() {
+        use crate::staging::release::fixtures::*;
+        let conn = crate::db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), 2);
+        let alpha = unit(&conn, tenant(&conn), "testlib/alpha");
+        let s = staged_version(&conn, alpha, 1, "current", dir.path(), 1);
+
+        let done = follow_the_seal(&conn, &config, &s.volumes[0]);
+
+        assert!(s.file.exists(), "one copy of two keeps the staging");
+        let (out, _) = crate::cli::volume::render_staging_release(&s.volumes[0], &done.release);
+        assert!(
+            out.iter()
+                .any(|l| l.contains("unit testlib/alpha has 1 copy, needs 2")),
+            "{out:?}"
+        );
+        let json = done_json("testlib/alpha", &s.volumes[0], &done);
+        assert_eq!(json["status"], "completed");
+        assert_eq!(json["staging_released"], false);
+        assert_eq!(json["keep_staging"], false);
+        assert_eq!(json["under_copied"][0]["unit"], "testlib/alpha");
+        assert_eq!(json["under_copied"][0]["copy_floor"], 2);
+        assert_eq!(
+            json["next_command"],
+            "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <location>"
+        );
+    }
+
+    /// Positive control for the one above: at the copy floor the same
+    /// follow-through releases the staging and names no next copy.
+    #[test]
+    fn a_quick_archive_at_its_copy_floor_releases_staging() {
+        use crate::staging::release::fixtures::*;
+        let conn = crate::db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), 1);
+        let alpha = unit(&conn, tenant(&conn), "testlib/alpha");
+        let s = staged_version(&conn, alpha, 1, "current", dir.path(), 1);
+
+        let done = follow_the_seal(&conn, &config, &s.volumes[0]);
+
+        assert!(!s.file.exists(), "the floor is met: staging is released");
+        let json = done_json("testlib/alpha", &s.volumes[0], &done);
+        assert_eq!(json["staging_released"], true);
+        assert_eq!(json["stage_sets_released"], 1);
+        assert!(json["next_command"].is_null(), "{json}");
+        assert_eq!(
+            crate::cli::volume::next_copy_line(done.next.as_ref().unwrap()),
+            "next: nothing to do; every unit written has its policy's copies"
+        );
     }
 }

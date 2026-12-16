@@ -597,7 +597,9 @@ snapshots and stages its pending units one batch at a time and writes the
 batch as one copy, in the same one command; each further copy is the
 `volume write … --init --full-confirm --move-to` it names last.
 `quick-archive` registers, snapshots, stages and writes a single directory
-onto a volume you have already initialised.
+onto a volume you have already initialised. Once the copy is sealed it follows
+it as `volume write` does: it releases the staging if the unit has its copy
+floor (and says why when it keeps it), and ends with the next-copy command.
 
 `status` names whichever of these is due: with pending units in a collection it
 names `collection run`, with staged or under-copied units the one copy loop.
