@@ -4822,7 +4822,9 @@ fn run_entries(
         // `Err` out of the whole session.
         //
         // Tri-layer L2 (`v2-open-questions.md` §2.4): the hash is of the very
-        // bytes the store takes, and a mismatch is a clean abort. This is what
+        // bytes the store takes, and a mismatch is a clean abort (ADR-0012
+        // item 352 Q51: unless a sealed copy holds the slice, where the
+        // session stays interrupted: `first_send_mismatch`). This is what
         // closes the validate->execute TOCTOU window, and since ADR-0012's
         // 2026-09-30 (later) amendment it is also the DEFAULT rot check for
         // staged slices: `validate` only size-checks them unless
@@ -4886,14 +4888,14 @@ fn run_entries(
         // session stays resumable once the cause is fixed.
         let stop = match &verdict {
             Verdict::Written(_) => None,
-            Verdict::Mismatch(actual_hash) => Some(Stop::Abort(hash_mismatch_reason(
+            Verdict::Mismatch(actual_hash) => Some(first_send_mismatch(
                 conn,
                 &built.layout.label,
                 entry,
                 path,
                 expected_hash,
                 actual_hash,
-            ))),
+            )),
             Verdict::Failed(e @ TapectlError::MediumFull(_)) => Some(Stop::Abort(format!(
                 "execute failed at position {}: {e}",
                 entry.position
@@ -4943,6 +4945,16 @@ fn run_entries(
                                  sha256_on_volume = ?1
                              WHERE write_id = ?2 AND stage_slice_id = ?3",
                             params![actual_hash, write_id, stage_slice_id],
+                        )?;
+                    }
+                    Verdict::Mismatch(_) if matches!(stop, Some(Stop::Interrupt(_))) => {
+                        // ADR-0012 item 352 (Q51): a sealed copy holds the
+                        // slice, so the session stays resumable and the
+                        // position stays owed, as a failed send's does.
+                        conn.execute(
+                            "UPDATE write_positions SET status = 'pending'
+                             WHERE write_id = ?1 AND stage_slice_id = ?2",
+                            params![write_id, stage_slice_id],
                         )?;
                     }
                     Verdict::Mismatch(actual_hash) => {
@@ -5219,7 +5231,8 @@ fn between_files(
 
 /// How one entry's write ended the session, when it did (issue #408).
 enum Stop {
-    /// A full medium or an L2 mismatch: `aborted`, never resumed.
+    /// A full medium or an L2 mismatch no sealed copy can replace: `aborted`,
+    /// never resumed.
     Abort(String),
     /// Any other failure: `interrupted`, resumable once the cause is fixed.
     Interrupt(String),
@@ -5279,6 +5292,11 @@ fn hash_mismatch_reason(
     actual: &str,
 ) -> String {
     let (head, slice) = mismatch_head(conn, label, entry, path, expected, actual);
+    abort_reason(head, slice)
+}
+
+/// [`hash_mismatch_reason`]'s text, from [`mismatch_head`]'s answer.
+fn abort_reason(head: String, slice: Option<MismatchedSlice>) -> String {
     let Some(slice) = slice else {
         return head;
     };
@@ -5300,6 +5318,59 @@ fn hash_mismatch_reason(
         ),
         Some(remedy) => format!("{head}. {} {marked} To replace it: {remedy}", slice.named),
     }
+}
+
+/// How a staged slice's mismatch on its FIRST send ends the session
+/// (ADR-0012 item 352 Q51, extending item 350 Q44). Where a sealed copy holds
+/// the slice row ([`staging::read_back_sources`]) the session is
+/// interrupted, not aborted: its position stays `pending`, the slice stays
+/// marked, and the remedy is `volume read-slices --from` the copy, then
+/// `volume resume` ([`read_back_route`], the re-send's text). Where none
+/// does, the abort stands (`v2-open-questions.md` §2.4), with
+/// [`hash_mismatch_reason`]'s text. Any other file's mismatch is the abort.
+fn first_send_mismatch(
+    conn: &Connection,
+    label: &str,
+    entry: &LayoutEntry,
+    path: &Path,
+    expected: Option<&str>,
+    actual: &str,
+) -> Stop {
+    let (head, slice) = mismatch_head(conn, label, entry, path, expected, actual);
+    if let Some(slice) = &slice {
+        if let Some(read_back) = slice.read_back(conn) {
+            return Stop::Interrupt(read_back_route("", &head, slice, label, &read_back));
+        }
+    }
+    Stop::Abort(abort_reason(head, slice))
+}
+
+/// The text of an interrupted session over a marked slice a sealed copy holds
+/// (item 350 Q44): shared by the re-send's ([`resend_mismatch`]) and the
+/// first send's ([`first_send_mismatch`]) mismatch.
+fn read_back_route(
+    prefix: &str,
+    head: &str,
+    slice: &MismatchedSlice,
+    label: &str,
+    read_back: &str,
+) -> String {
+    let named = match &slice.remedy {
+        None => format!("That file is the staged slice {}.", slice.staged),
+        Some(_) => slice.named.clone(),
+    };
+    let marked = match &slice.marked {
+        Ok(marker) => format!("It is marked ({}).", marker.display()),
+        Err(e) => format!("It could not be marked ({e})."),
+    };
+    format!(
+        "{prefix}{head}. {named} {marked} Volume \"{label}\"'s write session is left open, \
+         and a sealed copy holds the slice: read it back with `{read_back}`, which \
+         restores the same ciphertext to a path of its own that the catalog records; \
+         `volume resume` sends the slice from there, checked against the hash the \
+         session recorded. Then run `tapectl volume resume {label}`, which continues the \
+         session."
+    )
 }
 
 /// [`hash_mismatch_reason`] for item 174's re-send (W3, ADR-0012 item 347
@@ -5342,13 +5413,8 @@ fn resend_mismatch(
         Err(e) => format!("It could not be marked ({e})."),
     };
     if let Some(read_back) = slice.read_back(conn) {
-        return TapectlError::WriteInterrupted(format!(
-            "{RESEND}{head}. {named} {marked} Volume \"{label}\"'s write session is left open, \
-             and a sealed copy holds the slice: read it back with `{read_back}`, which \
-             restores the same ciphertext to a path of its own that the catalog records; \
-             `volume resume` sends the slice from there, checked against the hash the \
-             session recorded. Then run `tapectl volume resume {label}`, which continues the \
-             session."
+        return TapectlError::WriteInterrupted(read_back_route(
+            RESEND, &head, &slice, label, &read_back,
         ));
     }
     let replace = match &slice.remedy {
@@ -5467,8 +5533,7 @@ impl MismatchedSlice {
     /// `volume read-slices --from` a sealed copy that holds this very slice
     /// row ([`staging::read_back_sources`]), when there is one and the owner
     /// was read: what lets an open session continue (ADR-0012 item 350 Q44).
-    /// Asked by [`resend_mismatch`] alone: the first send's abort
-    /// ([`hash_mismatch_reason`]) does not name it.
+    /// Asked by [`resend_mismatch`] and [`first_send_mismatch`].
     fn read_back(&self, conn: &Connection) -> Option<String> {
         let owner = self.owner.as_ref()?;
         staging::read_back_sources(conn, &[self.stage_slice_id])
@@ -11814,6 +11879,121 @@ mod tests {
             .unwrap();
         assert_eq!((wp_status.as_str(), wp_hash), ("failed", None));
         assert_eq!(store.inner.files.len(), position);
+    }
+
+    /// A sealed volume `copy` whose completed write of `unit`'s stage set
+    /// holds `slice`'s row: a copy `volume read-slices --from` brings that
+    /// very row back from (item 350 Q44).
+    fn sealed_copy_holding(conn: &Connection, unit: &BuildUnit, slice: &BuildSlice, copy: &str) {
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                  capacity_bytes, status, sealed_at)
+             VALUES (?1, 'lto', 'lto8', 'LTO-6', 2500000000000, 'sealed', datetime('now'))",
+            [copy],
+        )
+        .unwrap();
+        let volume_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+             VALUES (?1, ?2, ?3, 'completed')",
+            params![unit.stage_set_id, unit.snapshot_id, volume_id],
+        )
+        .unwrap();
+        let write_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO write_positions (write_id, stage_slice_id, position, status,
+                                          sha256_on_volume)
+             VALUES (?1, ?2, '4', 'written', ?3)",
+            params![write_id, slice.slice_id, slice.sha256_encrypted],
+        )
+        .unwrap();
+    }
+
+    /// ADR-0012 item 352 (Q51; extends item 350 Q44): a staged slice that
+    /// rots after validate and mismatches on its FIRST send ends the session
+    /// interrupted, not aborted, when a sealed copy holds that slice: its
+    /// position stays pending, it stays marked, and the remedy is `volume
+    /// read-slices --from` the copy, then `volume resume`. Positive control:
+    /// with no sealed copy the abort stands (v2-open-questions §2.4).
+    #[test]
+    fn a_first_send_mismatch_of_a_slice_a_copy_holds_interrupts_and_names_read_back() {
+        let run = |with_copy: bool| {
+            let f = make_fixture();
+            let mut store = MemStore::new(BS as usize);
+            let slice = &f.units[0].slices[0];
+            if with_copy {
+                sealed_copy_holding(&f.conn, &f.units[0], slice, "COPY-1");
+            }
+            let label = f.built.layout.label.clone();
+            let validated = f
+                .built
+                .into_validated(&f.keys, SliceCheck::Size, &mut store)
+                .unwrap();
+            let planned = validated.plan(&f.conn, f.volume_id, &f.units).unwrap();
+            rot_in_place(&slice.staging_path);
+            let outcome = planned.execute(&f.conn, &mut store).unwrap();
+            let statuses: Vec<String> = f
+                .conn
+                .prepare("SELECT status FROM writes WHERE volume_id = ?1")
+                .unwrap()
+                .query_map(params![f.volume_id], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let position: (String, Option<String>) = f
+                .conn
+                .query_row(
+                    "SELECT status, sha256_on_volume FROM write_positions
+                     WHERE stage_slice_id = ?1 AND write_id IN
+                       (SELECT id FROM writes WHERE volume_id = ?2)",
+                    params![slice.slice_id, f.volume_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let marked =
+                crate::staging::marked_mismatch(&slice.staging_path, &slice.sha256_encrypted)
+                    .is_some();
+            (label, outcome, statuses, position, marked)
+        };
+
+        let (label, outcome, statuses, position, marked) = run(true);
+        let ExecuteOutcome::Interrupted(i) = outcome else {
+            panic!("a sealed copy holds the slice: the session is interrupted, not aborted");
+        };
+        let text = i.reason.clone().unwrap();
+        let read_back = text
+            .find("`tapectl volume read-slices unit-alpha --from COPY-1 --version 1`")
+            .unwrap_or_else(|| panic!("names the read-back: {text}"));
+        let resume = text
+            .find(&format!("`tapectl volume resume {label}`"))
+            .unwrap_or_else(|| panic!("names the resume: {text}"));
+        assert!(read_back < resume, "{text}");
+        for not in [
+            "tapectl volume abort",
+            "tapectl volume write",
+            "stage clean",
+        ] {
+            assert!(!text.contains(not), "{not}: {text}");
+        }
+        assert!(text.starts_with("hash mismatch at position "), "{text}");
+        assert!(statuses.iter().all(|s| s == "interrupted"), "{statuses:?}");
+        assert_eq!(position, ("pending".to_string(), None));
+        assert!(marked, "the slice stays marked");
+
+        // Positive control: no sealed copy holds it, so the abort stands.
+        let (_, outcome, statuses, position, marked) = run(false);
+        let ExecuteOutcome::Aborted(a) = outcome else {
+            panic!("no sealed copy holds the slice: the abort stands");
+        };
+        assert!(
+            a.reason.starts_with("hash mismatch at position "),
+            "{}",
+            a.reason
+        );
+        assert!(!a.reason.contains("read-slices"), "{}", a.reason);
+        assert!(statuses.iter().all(|s| s == "aborted"), "{statuses:?}");
+        assert_eq!(position.0, "failed");
+        assert!(marked);
     }
 
     // ── issue #397: the confirm after a write reads the seal without a long
