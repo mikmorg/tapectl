@@ -588,7 +588,10 @@ mod tests {
                 let n: i64 = conn
                     .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                     .unwrap();
-                assert_eq!(n, preexisting, "{case}: no new {table} row before the refusal");
+                assert_eq!(
+                    n, preexisting,
+                    "{case}: no new {table} row before the refusal"
+                );
             }
         }
     }

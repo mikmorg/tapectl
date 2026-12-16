@@ -778,7 +778,8 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
         let live_sets: Vec<i64> = slices.iter().map(|s| s.stage_set_id).collect();
         // Only what the write after the erase would carry: slices still in
         // staging, each padded to the block size (item 355 Q72, W2).
-        let extra = crate::collection::plan::staged_on_tape_bytes_excluding(conn, &live_sets)? as i64;
+        let extra =
+            crate::collection::plan::staged_on_tape_bytes_excluding(conn, &live_sets)? as i64;
         if (live_bytes + extra) as u64 > budget_bytes {
             return Err(TapectlError::Other(format!(
                 "volume rewrite refused: --with-staged adds {} of other staged data to the {} \
@@ -5053,7 +5054,10 @@ mod tests {
         o.only_copy_on_staging = Some("SRC");
         o.with_staged = true;
         let msg = plan(&s.w.conn, &c, &o).unwrap_err().to_string();
-        assert!(msg.contains("--with-staged adds"), "the refusal under test: {msg}");
+        assert!(
+            msg.contains("--with-staged adds"),
+            "the refusal under test: {msg}"
+        );
         assert!(!msg.contains("  "), "no run of spaces: {msg:?}");
         assert!(!msg.contains('\n'), "one line: {msg:?}");
     }
