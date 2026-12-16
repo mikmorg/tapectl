@@ -2024,7 +2024,10 @@ pub fn resume(
     // review round 2 W1). Past the init no chip is read; the write or the
     // resumed write `finish_from` runs probes on its own.
     if destination_facts(conn, destination, &pending.stage_set_ids)?.is_none() {
-        steps.ensure_medium_loaded()?;
+        // ADR-0012 item 352 (Q53): exit 4 like every refusal before the erase.
+        steps
+            .ensure_medium_loaded()
+            .map_err(|e| stopped(e, true, &resume_note(destination, true)))?;
     }
     // W7 (ADR-0012 item 347, Q24): the quiet-host question a fresh rewrite
     // asks before its read, asked here before the erase, the init or the
@@ -4502,8 +4505,8 @@ mod tests {
         let before = fake.calls();
         let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
         assert!(
-            matches!(&err, TapectlError::NoCartridgeLoaded { device } if device == DEVICE),
-            "{err}"
+            matches!(&err, TapectlError::WriteInterrupted(m) if m.contains(DEVICE)),
+            "exit 4 (item 352 Q53): {err}"
         );
         assert_eq!(
             *fake.asked.borrow(),
@@ -4525,8 +4528,8 @@ mod tests {
         let before = fake.calls();
         let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
         assert!(
-            matches!(err, TapectlError::NoCartridgeLoaded { .. }),
-            "{err}"
+            matches!(err, TapectlError::WriteInterrupted(_)),
+            "exit 4 (item 352 Q53): {err}"
         );
         assert!(fake.asked.borrow().is_empty(), "{:?}", fake.asked.borrow());
         assert_eq!(fake.calls(), before, "nothing touched the drive");

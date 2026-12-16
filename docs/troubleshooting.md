@@ -146,7 +146,7 @@ capacity rehearsal or the consent exits 2 with the tape untouched; once the sour
 its cartridge erased, a stop exits **4** and `tapectl volume rewrite --resume NEW` finishes it.
 A `--resume` with the erase still to run rehearses the write again first (with the flags it is
 given, `--allow-missing-escrow` included), and a refusal there leaves the cartridge unerased.
-These refusals of a `--resume` before its erase exit 4 as well (the rehearsal's, the wrong
+These refusals of a `--resume` before its erase exit 4 as well (the rehearsal's, an empty drive, the wrong
 cartridge, an unreadable chip, a declined quiet-host question): the source is already retired, so
 "refused, nothing changed" would be untrue, and the resume is what finishes it (ADR-0012 item 352).
 
