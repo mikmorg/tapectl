@@ -446,10 +446,7 @@ mod tests {
         assert_eq!(second.updated, 0, "errors: {:?}", second.errors);
         assert_eq!(second.unchanged, 1);
         let stored = queries::get_unit_by_uuid(&conn, &df.uuid).unwrap().unwrap();
-        assert_eq!(
-            stored.current_path.as_deref(),
-            Some(unit.to_str().unwrap())
-        );
+        assert_eq!(stored.current_path.as_deref(), Some(unit.to_str().unwrap()));
 
         // Control: a real move still updates.
         let moved = real.join("u2");
