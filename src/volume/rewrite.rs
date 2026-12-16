@@ -1770,9 +1770,9 @@ pub fn rewrite(
         )
         .inspect_err(|_| abandon("the source volume has a live session"))?;
         let tx = crate::db::busy::immediate_tx(conn)?;
-        // A-2 with LC-1 (#613; ADR-0012 item 323): the consent was decided
-        // before the hours-long read, and another command may have given up
-        // a copy elsewhere since. What the source alone holds is read again
+        // A-2 with LC-1 (#613; ADR-0012 item 323): the facts the consent names
+        // were read before the hours-long read, and another command may have
+        // given up a copy elsewhere since. What the source alone holds is read again
         // here, inside the transaction that retires it; a version it now
         // holds the only copy of, which the consent did not name, refuses:
         // the source is neither retired nor erased.
@@ -2229,11 +2229,6 @@ fn short_at_the_destination(
     )))
 }
 
-/// From the state the catalog is in to a finished rewrite: erase, init,
-/// write with the full confirm, close the record, release staging. Used by a
-/// fresh rewrite right after it retired the source and by `--resume` from
-/// wherever it stopped; every step first asks the catalog whether it was
-/// already done.
 /// Whether [`finish_from`] has the source's erase still to run: the source
 /// is not erased, no destination volume exists, and the record has not
 /// passed its erase.
@@ -2300,6 +2295,11 @@ fn rehearse_at_resume(
     steps.write_preflight(&expected, only).map(|_| ())
 }
 
+/// From the state the catalog is in to a finished rewrite: erase, init,
+/// write with the full confirm, close the record, release staging. Used by a
+/// fresh rewrite right after it retired the source and by `--resume` from
+/// wherever it stopped; every step first asks the catalog whether it was
+/// already done.
 fn finish_from(
     conn: &Connection,
     config: &Config,

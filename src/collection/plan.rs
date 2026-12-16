@@ -562,6 +562,28 @@ fn riding_stage_set_ids(conn: &Connection) -> Result<Vec<i64>> {
     Ok(ids)
 }
 
+/// The refusal for a destination label no volume carries (ADR-0012 item
+/// 216): most often a fresh cartridge not yet initialized, so it says how.
+/// It keeps `volume not found`, which scripts route on, and suggests no
+/// near label: the next label is near the last one by design.
+fn uninitialized_destination(label: &str) -> TapectlError {
+    TapectlError::Other(format!(
+        "volume not found: {label} — a destination volume must already be initialized: \
+         load a blank cartridge, run `tapectl volume init {label}`, then run this command \
+         again"
+    ))
+}
+
+/// [`uninitialized_destination`] for `collection run`, which can initialize
+/// its destination itself (ADR-0012 items 210 and 220).
+fn uninitialized_run_destination(label: &str) -> TapectlError {
+    TapectlError::Other(format!(
+        "volume not found: {label} — a destination volume must already be initialized: \
+         load a blank cartridge, and run `tapectl volume init {label}` then this command \
+         again, or pass --init to this command to initialize it first"
+    ))
+}
+
 /// Resolve `collection run`'s budget from the destination volumes' own
 /// `capacity_bytes` rows — the ADR-0010 authority, decided once at `volume
 /// init` from the medium actually loaded and never re-derived from config
@@ -627,28 +649,6 @@ fn riding_stage_set_ids(conn: &Connection) -> Result<Vec<i64>> {
 /// no drive has touched anything yet. `destination_budget` has no business
 /// asking that question, so it has no reason to share the query that asks
 /// it.
-/// The refusal for a destination label no volume carries (ADR-0012 item
-/// 216): most often a fresh cartridge not yet initialized, so it says how.
-/// It keeps `volume not found`, which scripts route on, and suggests no
-/// near label: the next label is near the last one by design.
-fn uninitialized_destination(label: &str) -> TapectlError {
-    TapectlError::Other(format!(
-        "volume not found: {label} — a destination volume must already be initialized: \
-         load a blank cartridge, run `tapectl volume init {label}`, then run this command \
-         again"
-    ))
-}
-
-/// [`uninitialized_destination`] for `collection run`, which can initialize
-/// its destination itself (ADR-0012 items 210 and 220).
-fn uninitialized_run_destination(label: &str) -> TapectlError {
-    TapectlError::Other(format!(
-        "volume not found: {label} — a destination volume must already be initialized: \
-         load a blank cartridge, and run `tapectl volume init {label}` then this command \
-         again, or pass --init to this command to initialize it first"
-    ))
-}
-
 pub fn destination_budget(
     conn: &Connection,
     config: &Config,
