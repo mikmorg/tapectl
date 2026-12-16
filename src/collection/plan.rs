@@ -690,22 +690,13 @@ pub fn destination_budget_moving_to(
         //
         // ADR-0012's 2026-09-17 amendment (issue #242): same distinguishable
         // two-part refusal as `volume_write` -- see its comment for why.
-        if !coverage::is_write_target(&status, &observed_condition) {
-            if status != "initialized" {
-                return Err(TapectlError::VolumeNotWriteTarget {
-                    label: label.clone(),
-                    status,
-                });
-            }
-            return Err(TapectlError::VolumeQuarantined {
-                label: label.clone(),
-            });
-        }
-        if coverage::has_completed_write(conn, volume_id)? {
-            return Err(TapectlError::VolumeHasRecordedWrite {
-                label: label.clone(),
-            });
-        }
+        crate::volume::write::write_target_guard(
+            conn,
+            label,
+            volume_id,
+            &status,
+            &observed_condition,
+        )?;
         // The other two catalog-only refusals `volume_write` makes before it
         // touches anything (issue #475), in its order: an unresolved write
         // session (a retry after an interrupted write is `volume resume`'s,

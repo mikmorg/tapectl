@@ -3534,8 +3534,7 @@ fn volume_deposit_add_refuses_a_sealed_but_quarantined_volume() {
 /// the stage set exist, so every step line has been printed. Stdout must
 /// hold exactly one JSON value, the error document; the step lines go to
 /// stderr, as `collection run --init`'s interim line does.
-#[test]
-fn quick_archive_json_prints_one_document_on_stdout() {
+fn quick_archive_json_run(volume_status: &str) -> (std::process::Output, String, String) {
     use tapectl::config::TapectlPaths;
 
     // The unit is named from its path, and a component may not start with
@@ -3580,8 +3579,8 @@ generation = "LTO-6"
         tapectl::cli::key::create_escrow_recipient(&conn, &paths, None).unwrap();
         conn.execute(
             "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
-             VALUES ('VOL-Q', 'lto', 'lto0', 'LTO-6', 1, 'sealed')",
-            [],
+             VALUES ('VOL-Q', 'lto', 'lto0', 'LTO-6', 1, ?1)",
+            [volume_status],
         )
         .unwrap();
     }
@@ -3607,19 +3606,14 @@ generation = "LTO-6"
         .stdin(std::process::Stdio::null())
         .output()
         .expect("failed to run the tapectl binary");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "refused at the sealed volume, after staging: stdout={stdout}\nstderr={stderr}"
-    );
-    assert!(
-        format!("{stdout}{stderr}").contains("staged (stage_set="),
-        "positive control: the run got as far as staging, so every step line was printed: \
-         stderr={stderr}\nstdout={stdout}"
-    );
-    let values: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output, stdout, stderr)
+}
+
+/// Stdout holds exactly one JSON value, and it is an error document.
+fn one_error_document(stdout: &str) {
+    let values: Vec<serde_json::Value> = serde_json::Deserializer::from_str(stdout)
         .into_iter::<serde_json::Value>()
         .collect::<Result<_, _>>()
         .unwrap_or_else(|e| panic!("stdout is not JSON alone ({e}): {stdout}"));
@@ -3628,4 +3622,38 @@ generation = "LTO-6"
         values[0].get("error").is_some(),
         "the one document is the error: {stdout}"
     );
+}
+
+#[test]
+fn quick_archive_json_prints_one_document_on_stdout() {
+    // An open volume passes step 0; the run stops at the missing drive,
+    // after staging, so every step line has been printed.
+    let (output, stdout, stderr) = quick_archive_json_run("initialized");
+    assert!(
+        !output.status.success(),
+        "the drive is not there: stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        format!("{stdout}{stderr}").contains("staged (stage_set="),
+        "positive control: the run got as far as staging, so every step line was printed: \
+         stderr={stderr}\nstdout={stdout}"
+    );
+    one_error_document(&stdout);
+}
+
+/// ADR-0012 item 354 (Q66): a sealed `--volume` is refused at step 0, exit 2,
+/// as one error document, before the unit, snapshot or stage set are made.
+#[test]
+fn quick_archive_json_refuses_a_sealed_volume_before_staging() {
+    let (output, stdout, stderr) = quick_archive_json_run("sealed");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "refused at the sealed volume: stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        !format!("{stdout}{stderr}").contains("unit \"") && !stderr.contains("staged ("),
+        "nothing was made before the refusal: stderr={stderr}\nstdout={stdout}"
+    );
+    one_error_document(&stdout);
 }

@@ -1241,47 +1241,7 @@ fn volume_write_contacted<'c>(
     // the problem, which would be actively misleading for a volume that
     // reads `initialized` (the one legal write-target status) and was
     // refused on its condition instead.
-    // #582 (item 302): a row a rebuild recorded from a seal it could not read
-    // may hold a SEALED tape, so it is refused on the events, whatever its
-    // condition says: a clean verify cannot make it a write target.
-    if volume_status == "initialized"
-        && crate::volume::rebuild::seal_unreadable_pending(conn, volume_id)?
-    {
-        return Err(TapectlError::VolumeSealUnreadable {
-            label: label.to_string(),
-        });
-    }
-    if !coverage::is_write_target(&volume_status, &observed_condition) {
-        if volume_status != "initialized" {
-            return Err(TapectlError::VolumeNotWriteTarget {
-                label: label.to_string(),
-                status: volume_status,
-            });
-        }
-        // #582: quarantined because a rebuild could not READ the seal, which
-        // is not the contact-check evidence `VolumeQuarantined` speaks of.
-        if crate::volume::rebuild::seal_unreadable_recorded(conn, volume_id)? {
-            return Err(TapectlError::VolumeSealUnreadable {
-                label: label.to_string(),
-            });
-        }
-        return Err(TapectlError::VolumeQuarantined {
-            label: label.to_string(),
-        });
-    }
-
-    // ADR-0012 amendment, issue #199: status alone is only a proxy for
-    // "does this volume hold bytes we know about?" -- `catalog rebuild
-    // --from-volume` can attach a rebuilt row's contents to a stale
-    // `initialized` row without ever moving its status (#158). Same
-    // ordering rule as the status check just above: this is a read-only
-    // query, still ahead of `find_staged_data`, the MAM `UPDATE`, and
-    // `TapeStore::open`.
-    if coverage::has_completed_write(conn, volume_id)? {
-        return Err(TapectlError::VolumeHasRecordedWrite {
-            label: label.to_string(),
-        });
-    }
+    write_target_guard(conn, label, volume_id, &volume_status, &observed_condition)?;
 
     // Refuse fast, before any real work, if this volume already has an
     // unresolved write session. `ValidatedLayout::plan` would otherwise hit
@@ -5087,6 +5047,65 @@ pub(crate) fn record_write_bookkeeping(
          WHERE id = ?3",
         params![bytes_written, num_data_files, volume_id, restore_sh_sha256],
     )?;
+    Ok(())
+}
+
+/// The catalog-only guard a volume must pass to be written to, in the order
+/// `volume write` has always applied it: a recorded unreadable seal, then
+/// status and condition (`is_write_target`, the two halves refused
+/// distinguishably, ADR-0012 issue #242), then a completed write (#199).
+/// Read-only. The one copy: `volume write` runs it before it touches
+/// anything, `collection plan` (#224) and `quick-archive`'s step 0 (ADR-0012
+/// item 354, Q66) before they stage a single unit, so none can reject a
+/// label another would accept.
+pub(crate) fn write_target_guard(
+    conn: &Connection,
+    label: &str,
+    volume_id: i64,
+    volume_status: &str,
+    observed_condition: &str,
+) -> Result<()> {
+    // #582 (item 302): a row a rebuild recorded from a seal it could not read
+    // may hold a SEALED tape, so it is refused on the events, whatever its
+    // condition says: a clean verify cannot make it a write target.
+    if volume_status == "initialized"
+        && crate::volume::rebuild::seal_unreadable_pending(conn, volume_id)?
+    {
+        return Err(TapectlError::VolumeSealUnreadable {
+            label: label.to_string(),
+        });
+    }
+    if !coverage::is_write_target(volume_status, observed_condition) {
+        if volume_status != "initialized" {
+            return Err(TapectlError::VolumeNotWriteTarget {
+                label: label.to_string(),
+                status: volume_status.to_string(),
+            });
+        }
+        // #582: quarantined because a rebuild could not READ the seal, which
+        // is not the contact-check evidence `VolumeQuarantined` speaks of.
+        if crate::volume::rebuild::seal_unreadable_recorded(conn, volume_id)? {
+            return Err(TapectlError::VolumeSealUnreadable {
+                label: label.to_string(),
+            });
+        }
+        return Err(TapectlError::VolumeQuarantined {
+            label: label.to_string(),
+        });
+    }
+
+    // ADR-0012 amendment, issue #199: status alone is only a proxy for
+    // "does this volume hold bytes we know about?" -- `catalog rebuild
+    // --from-volume` can attach a rebuilt row's contents to a stale
+    // `initialized` row without ever moving its status (#158). Same
+    // ordering rule as the status check just above: this is a read-only
+    // query, still ahead of `find_staged_data`, the MAM `UPDATE`, and
+    // `TapeStore::open`.
+    if coverage::has_completed_write(conn, volume_id)? {
+        return Err(TapectlError::VolumeHasRecordedWrite {
+            label: label.to_string(),
+        });
+    }
     Ok(())
 }
 
