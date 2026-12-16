@@ -13086,12 +13086,12 @@ mod tests {
                 "positive control: quick-archive must still reach the drive through \
                  volume_write, or this test proves nothing"
             );
-            // What is left of `cli::operations` after A6: its re-exports and
-            // its tests, read as before.
-            const OPERATIONS: &str = include_str!("../cli/operations.rs");
+            // What was left of `cli::operations` after A6, its tests, read in
+            // the test-support module they moved to when the file went.
+            const OPERATIONS: &str = include_str!("../cli/test_support.rs");
             assert!(
-                OPERATIONS.contains("pub use crate::cli::quick_archive::"),
-                "positive control: the scan must read what is left of cli/operations.rs"
+                OPERATIONS.contains("pub(crate) mod volume_retire_consent"),
+                "positive control: the scan must read cli/operations.rs's tests"
             );
             // The catalog maintenance `cli::operations` held until A6, read
             // as the same file it was.
@@ -17686,7 +17686,7 @@ mod tests {
                     );
 
                     // The retire it names, run in that state, does not refuse.
-                    crate::cli::operations::volume_retire(
+                    crate::cli::volume::volume_retire(
                         &conn,
                         &config,
                         "L",
@@ -20713,7 +20713,7 @@ mod tests {
             "{msg}"
         );
 
-        crate::cli::operations::volume_retire(
+        crate::cli::volume::volume_retire(
             &conn,
             &Config::default(),
             "L6-SEALED",

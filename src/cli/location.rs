@@ -1438,8 +1438,9 @@ mod tests {
 
     // ---- issue #231 ----
 
-    /// Finding 1: `volume init` inserts `status = 'active'`
-    /// (src/cli/operations.rs), so a freshly written, not-yet-sealed volume
+    /// Finding 1: `volume init` inserts a volume not yet sealed
+    /// (`status = 'active'` when this was written, `'initialized'` now, in
+    /// `volume::write::volume_init`), so a freshly written, not-yet-sealed volume
     /// is the COMMON shape, not an edge case -- and it is the one the
     /// existing warehouse-refusal tests never seed (`setup()` is
     /// sealed-only). The recipe `run_deposit`'s `Add` arm would print here

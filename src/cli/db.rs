@@ -36,9 +36,9 @@ pub fn run(
             include_keys,
         } => {
             // Issue #247: `db_backup` itself checks `dry_run` FIRST, before
-            // either `Connection::open` call — so on the dry path it has
-            // already printed its own preview and returned, and the success
-            // lines below must not print a second, contradictory message.
+            // either `Connection::open` call — so on the dry path it copies
+            // nothing and returns what it would do, printed here as a
+            // preview, never as the success lines below.
             //
             // Issue #350: the success line names WHERE the private keys went
             // (`<dest minus extension>.keys/`, e.g. `tapectl.db` →
@@ -52,8 +52,34 @@ pub fn run(
             // ADR-0012 item 210 (OQ20): PATH may be a directory, where the
             // backup gets a dated name, so every line names the file the
             // report says was written, never the argument.
-            let report = crate::db::maintenance::db_backup(paths, to, *include_keys, globals)?;
-            if let Some(report) = report {
+            let backup = crate::db::maintenance::db_backup(paths, to, *include_keys, dry_run)?;
+            if let crate::db::maintenance::Backup::Previewed { file, keys_dir } = &backup {
+                let dest = file.display().to_string();
+                if json_output {
+                    crate::render::print_json(&serde_json::json!({
+                        "backup": dest, "keys_included": include_keys,
+                        "keys_dir": keys_dir, "dry_run": true,
+                    }));
+                } else if let Some(keys_dir) = keys_dir {
+                    println!(
+                        "would back up database to {dest} and private keys to {}/ (DRY RUN — no \
+                         changes made)",
+                        keys_dir.display()
+                    );
+                } else if *include_keys {
+                    println!(
+                        "would back up database to {dest} (DRY RUN — no changes made; there is \
+                         no key directory at {} to copy)",
+                        paths.keys_dir.display()
+                    );
+                } else {
+                    println!(
+                        "would back up database to {dest} (DRY RUN — no changes made; private \
+                         keys not included — pass --include-keys to copy them)"
+                    );
+                }
+            }
+            if let crate::db::maintenance::Backup::Copied(report) = backup {
                 // ADR-0012 item 250: one event per real backup, so `status`
                 // can tell a reporting tool the newest backup's age and check.
                 let check = if report.check_failure.is_none() {
@@ -305,8 +331,76 @@ pub fn run(
 /// dispatches it before the initialization gate and `db::open`, so it runs
 /// when the live catalog is missing or will not open, the two states a
 /// catalog is put back in.
+///
+/// The consent the import asks (ADR-0008 Tier 2) is asked here, at the point
+/// `db_import` asks it: `--yes` gives it, and a session with no terminal and
+/// no `--yes` refuses. Under `--json` the refusal carries the source and the
+/// reason.
 pub fn import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Result<()> {
-    crate::db::maintenance::db_import(paths, import_path, globals)
+    use crate::db::maintenance::Import;
+    let Globals {
+        json: json_output,
+        dry_run,
+        yes: assume_yes,
+    } = globals;
+    let mut consent = |action: &str, facts: &[String]| -> Result<()> {
+        crate::cli::consent::confirm(action, facts, assume_yes).map_err(|e| {
+            if json_output {
+                let reason = e.to_string();
+                crate::error::TapectlError::with_json(
+                    serde_json::json!({
+                        "source": import_path, "consent": "refused", "reason": reason,
+                    }),
+                    e,
+                )
+            } else {
+                e
+            }
+        })
+    };
+    match crate::db::maintenance::db_import(paths, import_path, dry_run, &mut consent)? {
+        Import::Previewed {
+            destination,
+            source_schema_version,
+            version_fact,
+            kept_fact,
+            kept,
+        } => {
+            if json_output {
+                crate::render::print_json(&serde_json::json!({
+                    "source": import_path, "destination": destination, "dry_run": true,
+                    "source_schema_version": source_schema_version,
+                    "kept": kept,
+                }));
+            } else {
+                println!(
+                    "would import {import_path} over the live database at {destination} — no \
+                     changes made"
+                );
+                println!("  {version_fact}");
+                println!("  {}", kept_fact.replacen("is kept", "would be kept", 1));
+            }
+        }
+        Import::Imported {
+            source_schema_version,
+            kept,
+        } => {
+            if json_output {
+                crate::render::print_json(&serde_json::json!({
+                    "source": import_path, "status": "imported",
+                    "source_schema_version": source_schema_version,
+                    "kept": kept,
+                }));
+            } else {
+                for line in
+                    crate::db::maintenance::db_import_closing_lines(import_path, kept.as_deref())
+                {
+                    println!("{line}");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Decide the process exit code for `db fsck` from its report (issue

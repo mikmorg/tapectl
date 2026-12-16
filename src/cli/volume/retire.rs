@@ -349,7 +349,7 @@ fn print_retire_impact(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::cli::operations::tests::{as_main_reports_it, json_keys};
+    use crate::cli::test_support::{as_main_reports_it, json_keys};
     use crate::destructive::{below_policy_facts, refuse_last_eligible_copy, BEFORE_THE_COMMIT};
     use rusqlite::params;
     use std::path::Path;
@@ -385,9 +385,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// Issue #38/H12: `volume_retire`'s ADR-0008 Tier-2 consent gate.
+    ///
+    /// None of these tests call `volume_retire` with `assume_yes: false`
+    /// in a scenario that would actually reach `cli::consent::confirm` --
+    /// doing so would read the REAL `std::io::stdin().is_terminal()`, and
+    /// on a dev box running `cargo test` attached to an actual terminal
+    /// that could attempt a real prompt and hang the suite (the exact
+    /// issue #33 class of bug consent.rs's own tests exist to rule out).
+    /// So every test here is constructed so the gate either isn't reached
+    /// at all (no at-risk units) or is bypassed via `assume_yes`/`--force`
+    /// (which short-circuit before any stdin interaction). The "refuses
+    /// without consent" behavior itself is proven exhaustively, with
+    /// dependency-injected stdin, in `cli::consent`'s own test module.
     pub(crate) mod volume_retire_consent {
         use super::*;
-        pub(crate) use crate::cli::operations::tests::volume_retire_consent::{
+        pub(crate) use crate::cli::test_support::volume_retire_consent::{
             seed_volume_with_one_unit, setup_volume_with_one_unit,
         };
 
@@ -1681,7 +1694,7 @@ pub(crate) mod tests {
     pub(crate) mod every_write_restates_the_status_it_read {
         use super::floor_read_again::{events_on, status_of, world};
         use super::*;
-        use crate::cli::operations::tests::every_write_restates_the_status_it_read::{
+        use crate::cli::test_support::every_write_restates_the_status_it_read::{
             assert_the_row_changed, before_the_commit_run, events, exit_code_of, take_the_hook,
         };
 
@@ -1968,7 +1981,7 @@ pub(crate) mod tests {
     /// case it refuses changes nothing.
     pub(crate) mod volume_unretire_inverse {
         use super::*;
-        use crate::cli::operations::tests::volume_unretire_inverse::{erase_contact, ERASE_BEGAN};
+        use crate::cli::test_support::volume_unretire_inverse::{erase_contact, ERASE_BEGAN};
 
         pub(crate) const LABEL: &str = "L6-BACK";
         pub(crate) const BARCODE: &str = "BC-BACK";

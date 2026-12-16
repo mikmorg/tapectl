@@ -2765,7 +2765,7 @@ dl_scenario_a_db_import() {
 
 # (b) NEW empty home, NO backup at all: `restore raw-volume` is DB-less by
 # design and must verify every file from the tape's own front index alone.
-# Then top-level `tapectl import` (`volume_import` in src/cli/operations.rs)
+# Then `tapectl volume import` (`volume_import` in src/cli/volume/import.rs)
 # — decided by reading it: it inserts ONLY a bare `volumes` row (label,
 # backend, media type, capacity; status 'active') with NO units, snapshots,
 # stage_sets or writes. `restore unit --unit photos` resolves the unit by
@@ -3204,7 +3204,7 @@ scenario_restore_file_and_catalog() {
 # ============================================================
 # Scenario: quick-archive
 # ============================================================
-# The one-shot create+stage+write flow (src/cli/operations.rs:1536
+# The one-shot create+stage+write flow (src/cli/quick_archive.rs
 # quick_archive: unit init -> snapshot -> stage -> write). `quick-archive`
 # has no `--name` override, so the unit name is whatever
 # `unit::auto_name_from_path` derives — every Normal path component

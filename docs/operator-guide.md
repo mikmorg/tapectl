@@ -2312,8 +2312,8 @@ The full list of reports is in the [command reference](cli/report.md).
 ### Scripting against tapectl
 
 The global `--json` flag makes a command print machine-readable output on
-stdout; log lines always go to stderr. Only the commands in the first nine
-rows put a finding in their exit status:
+stdout; log lines always go to stderr. Only the commands in the first
+thirteen rows put a finding in their exit status:
 
 | command | 0 | 1 | 2 | 3 |
 |---|---|---|---|---|
@@ -2323,9 +2323,13 @@ rows put a finding in their exit status:
 | `unit check-integrity` | every file matches, or only changed since the snapshot (`CHANGED`) | a file is `BITROT`, `MISSING` or a `SIZE_MISMATCH` | an error | — |
 | `collection sync`, `status`, `plan`, `run` | clean, every unit ran | warnings: a unit or folder refused (its dotfile, an invalid name), something under the root that belongs to no unit, a unit marked missing; the rest ran | errors: a root that is not absolute or does not exist, an unknown tenant or archive set, permission denied, a dotfile that could not be written (`run`: the write family's codes, below). Every collection is still swept, and the exit is the worst seen | — |
 | `host check` | quiet | something tripped | an error | — |
-| the write family: `volume write`, `volume resume`, `collection run`, `quick-archive`, `volume compact-write`, `volume compact` | sealed and confirmed | (`collection run` only) sealed, and a unit was refused | an error with the medium untouched: nothing was written | the confirm was inconclusive; more codes below |
+| the write family: `volume write`, `volume resume`, `volume rewrite`, `collection run`, `quick-archive`, `volume compact-write`, `volume compact` | sealed and confirmed | (`collection run` only) sealed, and a unit was refused | an error with the medium untouched: nothing was written | the confirm was inconclusive; more codes below |
 | `config check` | the config loads | — | it does not, or an error | — |
 | `restore raw-volume` | every named file dumped and checked, from a whole tape | a damaged tape, every named file dumped and checked (`damage` under `--json`) | a file failed its checksum or did not read, or an error | — |
+| `drive poll` | recorded, the drive reported nothing | recorded, and the drive raised a TapeAlert or reported an unrecovered error (named) | no reading, or a reading the catalog could not record, or an error | — |
+| `drive cleaned` | recorded | recorded, and the cleaning cartridge is at or past its rated life (replace it) | not recorded: the drive gave no serial, or the cartridge named is not registered; or an error | — |
+| `cartridge erase` | erased and verified, nothing to erase, or `--dry-run` | — | refused, the tape untouched, or an error | erased, the read-back reached no verdict; also 4 (the erase failed part-way) and 6 (the read-back contradicts the erase), nothing recorded for any of the three: run it again on 3 or 4 |
+| `status` | shown | — | the catalog could not be read (not initialized, or damaged) | — |
 | every other command | it ran, whatever it found | — | an error, including a usage error | — |
 
 The write family goes past 3 (ADR-0012, 2026-10-07; the full table is in
@@ -2344,7 +2348,10 @@ The write family goes past 3 (ADR-0012, 2026-10-07; the full table is in
 `collection run` exits with the worst outcome among its copies, in the order
 6, 5, 4, 3, 2, 0. A wrapper that retries can therefore act on the code alone:
 resume on 3 or 4, write again on 5, page someone on 6. Older builds exited 2
-for all of these.
+for all of these. `volume rewrite` resumes with its own command: once the
+source is retired or its cartridge erased, a stop exits 4 and `tapectl volume
+rewrite --resume <NEW>` finishes it
+([Troubleshooting](troubleshooting.md#the-write-family-0-2-3-4-5-6-or-75)).
 
 Every other command reports what it finds in its output only, and exits 0
 whatever that is: `report fire-risk` exits 0 with units at risk, and gives

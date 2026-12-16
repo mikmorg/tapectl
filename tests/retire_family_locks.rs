@@ -14,10 +14,9 @@
 //! process, exactly as a second process's would.
 
 use rusqlite::{params, Connection};
-use tapectl::cli::operations::{
-    cartridge_mark_erased, cartridge_retire, cartridge_unretire, volume_retire, volume_unretire,
-};
+use tapectl::cli::cartridge::{cartridge_mark_erased, cartridge_retire, cartridge_unretire};
 use tapectl::cli::volume::VolumeCommands;
+use tapectl::cli::volume::{volume_retire, volume_unretire};
 use tapectl::cli::Globals;
 use tapectl::config::{Config, TapectlPaths};
 use tapectl::db;

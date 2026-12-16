@@ -1223,7 +1223,7 @@ fn report_needs(
 /// directly assertable in tests without capturing stdout (same pattern as
 /// `dirty_rows` above `report_dirty`).
 ///
-/// `pub(crate)` so `cli::operations`'s tests can call this directly
+/// `pub(crate)` so `cli::unit`'s tests can call this directly
 /// against the same fixture a gate is tested with, proving `report
 /// copies` and the gates agree on the count — see
 /// `cli::audit::copy_count_for_unit`'s doc comment for why that
@@ -1239,7 +1239,7 @@ fn report_needs(
 /// field's labels that are `in_service` but not currently ADR-0004-eligible
 /// (not sealed) -- appended at the end, never inserted between existing
 /// fields, so an out-of-fence positional consumer (`cli::volume`'s `(name,
-/// ..)`, `cli::operations`'s `.1`) keeps working unchanged. Kept as a
+/// ..)`, `cli::unit`'s `.1`) keeps working unchanged. Kept as a
 /// SIBLING list rather than baked into the 4th field as a `*` marker: a
 /// `*`-suffixed label inside `--json`'s `"volumes"` string is exactly the
 /// #205/finding-5 defect this fix must not reintroduce (a raw fact must
@@ -3597,10 +3597,10 @@ impl PlanGroup {
         all
     }
 
-    /// The runs of `extra` and of the members join: of each stage set they
-    /// hold slices of, the union is one unbroken run. A destination holds at
-    /// most one unbroken range of a stage set (item 122), so two sources
-    /// whose runs do not join are not paired.
+    /// The ranges of `extra` and of the members join: of each stage set they
+    /// hold slices of, the union is one unbroken range. A destination holds
+    /// at most one unbroken range of a stage set (item 122), so two sources
+    /// whose ranges do not join are not paired.
     fn joins(&self, extra: &PlanCandidate) -> bool {
         let mut sets: std::collections::BTreeMap<i64, std::collections::BTreeSet<i64>> =
             Default::default();
@@ -7462,9 +7462,9 @@ Read error counter page  [0x3]
         }
 
         /// T5.3: two sources are paired onto one destination only when their
-        /// runs of a staging join into one unbroken run (item 122). Runs 1-2
-        /// and 3-3 join; 1-2 and 4-4 do not, and are planned apart. A source
-        /// holding a different staging joins anything.
+        /// ranges of a staging join into one unbroken range (item 122).
+        /// Ranges 1-2 and 3-3 join; 1-2 and 4-4 do not, and are planned apart.
+        /// A source holding a different staging joins anything.
         #[test]
         fn sources_are_paired_only_when_their_runs_of_a_staging_join() {
             let a = numbered("A", &[(1, 10, 7, 1), (2, 10, 7, 2)], 50);

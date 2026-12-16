@@ -235,7 +235,7 @@ impl StagedHome {
 /// reclaimable without `--force`) is checked to leave the status as it was.
 #[test]
 fn test_snapshot_lifecycle() {
-    use tapectl::cli::operations::{snapshot_mark_reclaimable, snapshot_purge};
+    use tapectl::cli::snapshot::{snapshot_mark_reclaimable, snapshot_purge};
 
     let home = staged_home(); // asserts `created`, then `staged`
     let conn = &home.conn;
@@ -1055,14 +1055,15 @@ fn test_tenant_reassignment() {
 /// `volume import` records a tape this catalog has never seen: its label,
 /// the canonical generation, the generation's capacity when none is given,
 /// and the operator's notes. Its dry run records nothing. Driven through
-/// `tapectl::cli::operations::volume_import`, which `volume import` calls.
+/// `volume_import` (`cli::volume::import`, reached here by its
+/// `cli::volume` path), which `volume import` calls.
 #[test]
 fn test_import_volume() {
     use rusqlite::OptionalExtension;
     let (_tmp, conn, _home) = setup();
     let config = tapectl::config::Config::default();
     let import = |dry_run: bool| {
-        tapectl::cli::operations::volume_import(
+        tapectl::cli::volume::volume_import(
             &conn,
             &config,
             "IMPORTED-001",
@@ -1643,13 +1644,8 @@ fn test_export_selects_single_stage_set() {
     let ss2 = mk_stage_set(2, "new");
 
     let dest = tmp.path().join("export-out");
-    tapectl::cli::operations::export_unit(
-        &conn,
-        "unit1",
-        dest.to_str().unwrap(),
-        Globals::default(),
-    )
-    .unwrap();
+    tapectl::cli::export::export_unit(&conn, "unit1", dest.to_str().unwrap(), Globals::default())
+        .unwrap();
 
     let manifest = std::fs::read_to_string(dest.join("MANIFEST.toml")).unwrap();
     let parsed: toml::Value = manifest.parse().expect("MANIFEST.toml must be valid TOML");
@@ -2844,7 +2840,7 @@ fn volume_retire_tier3_refuses_the_last_eligible_copy() {
         // state where `stage create --version` is REFUSED. The recipe says
         // so and points at the write instead (issue #147). Asserted
         // negatively below; all three shapes are pinned as unit tests in
-        // `cli::operations::tests::volume_retire_consent`.
+        // `cli::volume::retire::tests::volume_retire_consent`.
         "slices in staging",
         "tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to <location>",
         "tapectl snapshot mark-reclaimable photos --version 3",
@@ -3518,4 +3514,111 @@ fn volume_deposit_add_refuses_a_sealed_but_quarantined_volume() {
         .query_row("SELECT COUNT(*) FROM volume_deposits", [], |r| r.get(0))
         .unwrap();
     assert_eq!(deposits, 0, "a refused deposit must not be recorded");
+}
+
+// ── quick-archive --json: one document on stdout (finding U1) ──
+
+/// Finding U1 (ADR-0012 item 212: under `--json` stdout carries one JSON
+/// document, an error included): `quick-archive` printed its three step
+/// lines ("unit … initialized", "snapshot created …", "staged …") on stdout
+/// whatever `--json` said, so a `--json` run's stdout was three text lines
+/// and then the document. Driven through the real binary up to the write's
+/// refusal of a sealed volume (exit 2): by then the unit, the snapshot and
+/// the stage set exist, so every step line has been printed. Stdout must
+/// hold exactly one JSON value, the error document; the step lines go to
+/// stderr, as `collection run --init`'s interim line does.
+#[test]
+fn quick_archive_json_prints_one_document_on_stdout() {
+    use tapectl::config::TapectlPaths;
+
+    // The unit is named from its path, and a component may not start with
+    // a dot (`TempDir::new()`'s `.tmp…`).
+    let tmp = tempfile::Builder::new().prefix("qa").tempdir().unwrap();
+    let paths = TapectlPaths::new(tmp.path().join("home"));
+    paths.ensure_dirs().unwrap();
+    let staging = tmp.path().join("staging");
+    let src = tmp.path().join("photos");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"quick archive content").unwrap();
+    let device = tmp.path().join("no-such-tape");
+    let device = device.to_str().unwrap();
+    std::fs::write(
+        &paths.config_file,
+        format!(
+            r#"
+[tar]
+binary = "tar"
+
+[staging]
+directory = "{staging}"
+
+[defaults]
+compression = "none"
+
+[[backends.lto]]
+name = "lto0"
+device_tape = "{device}"
+device_sg = "/dev/null"
+generation = "LTO-6"
+"#,
+            staging = staging.display()
+        ),
+    )
+    .unwrap();
+    {
+        let conn = tapectl::db::open(&paths.db_file).unwrap();
+        tapectl::tenant::add_tenant(&conn, &paths, "op", None, true).unwrap();
+        tapectl::tenant::add_tenant(&conn, &paths, "alice", None, false).unwrap();
+        tapectl::cli::key::create_escrow_recipient(&conn, &paths, None).unwrap();
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
+             VALUES ('VOL-Q', 'lto', 'lto0', 'LTO-6', 1, 'sealed')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tapectl"))
+        .args([
+            "--home",
+            paths.home.to_str().unwrap(),
+            "--json",
+            "--yes",
+            "quick-archive",
+            src.to_str().unwrap(),
+            "--tenant",
+            "alice",
+            "--volume",
+            "VOL-Q",
+            "--device",
+            device,
+        ])
+        .env_remove("TAPECTL_HOME")
+        .env_remove("TAPECTL_CONFIG")
+        .env_remove("XDG_CONFIG_HOME")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("failed to run the tapectl binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "refused at the sealed volume, after staging: stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        format!("{stdout}{stderr}").contains("staged (stage_set="),
+        "positive control: the run got as far as staging, so every step line was printed: \
+         stderr={stderr}\nstdout={stdout}"
+    );
+    let values: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|e| panic!("stdout is not JSON alone ({e}): {stdout}"));
+    assert_eq!(values.len(), 1, "one document on stdout: {stdout}");
+    assert!(
+        values[0].get("error").is_some(),
+        "the one document is the error: {stdout}"
+    );
 }

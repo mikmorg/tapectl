@@ -233,9 +233,15 @@ pub(crate) fn confirm_typed_with(
         } else {
             format!("\n{}", facts.join("\n"))
         };
+        // The word as what it is (finding U7, round 2): a tape tapectl never
+        // wrote has no label, and the word is its chip serial.
+        let what = match kinds.expected {
+            ExpectedWord::Label => "the label read from the tape",
+            ExpectedWord::ChipSerial => kinds.expected.describe(),
+        };
         return Err(TapectlError::Other(format!(
             "{action} refused: non-interactive session and no --confirm-label given. \
-             This consent is the label read from the tape, typed; --yes does not give it. \
+             This consent is {what}, typed; --yes does not give it. \
              Re-run with --confirm-label {expected} if that is the cartridge you mean \
              to erase.{why}"
         )));
@@ -502,6 +508,41 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("--confirm-label L6-0001"), "{msg}");
         assert!(msg.contains("File 0: volume L6-0001"), "the facts: {msg}");
+    }
+
+    /// Finding U7 (round 2; ADR-0012 item 347 Q14): off a terminal, the
+    /// refusal names the word as what it is. A tape tapectl never wrote has
+    /// no label, and `cartridge erase` asks for its chip serial: the refusal
+    /// called that "the label read from the tape", and sent the operator
+    /// looking for a label. The label case keeps its words (control).
+    #[test]
+    fn typed_non_tty_names_a_chip_serial_as_a_chip_serial() {
+        let refuse = |kinds: TypedWord, expected: &str| {
+            confirm_typed_with("erase", &[], expected, None, kinds, false, || {
+                panic!("must never read stdin when non-TTY")
+            })
+            .expect_err("non-TTY without --confirm-label must refuse")
+            .to_string()
+        };
+        let chip = refuse(
+            TypedWord {
+                expected: ExpectedWord::ChipSerial,
+                recorded_by_rewrite: false,
+            },
+            "HA1B2C3D4E",
+        );
+        assert!(!chip.contains("label read from the tape"), "{chip}");
+        assert!(
+            chip.contains("This consent is the chip serial of the cartridge in the drive")
+                && chip.contains("--confirm-label HA1B2C3D4E"),
+            "{chip}"
+        );
+        let label = refuse(TypedWord::LABEL, "L6-0001");
+        assert!(
+            label.contains("This consent is the label read from the tape, typed;")
+                && label.contains("--confirm-label L6-0001"),
+            "control: {label}"
+        );
     }
 
     // ── confirm_only_copy_with: `volume rewrite`'s typed gate (issue #483) ──

@@ -8,7 +8,7 @@ tapectl\-db\-fsck \- Check database integrity
 .SH DESCRIPTION
 Check database integrity
 .PP
-Exit status: 0 = clean; 1 = problems found, repaired or not; 2 = the database\*(Aqs integrity is broken (or an error).
+Exit status: 0 = clean; 1 = problems found, repaired or not; 2 = the database\*(Aqs integrity is broken (or an error); 75 = the catalog was busy, run it again.
 .SH OPTIONS
 .TP
 \fB\-\-repair\fR
