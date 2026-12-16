@@ -1174,7 +1174,7 @@ fn restore_unit_contacted(
         }
     }
 
-    let identities = load_identities(conn, paths, &tenant, &options.keys)?;
+    let loaded = load_identities(conn, paths, &tenant, &options.keys)?;
     let substitutions_before = supply.substitutions.len();
     restore_planned(
         conn,
@@ -1185,11 +1185,11 @@ fn restore_unit_contacted(
         target,
         options,
         &scratch,
-        &identities,
+        &loaded.identities,
         supply,
         trace,
     )
-    .map_err(|e| name_keys_given(e, &options.keys))
+    .map_err(|e| name_keys_given(e, &options.keys, &loaded))
     .map_err(|e| {
         if trace.tar.is_some() {
             with_id_map(e, &id_map_of(conn, plan.stage_set_id))
@@ -1317,9 +1317,11 @@ fn load_identities(
     paths: &TapectlPaths,
     tenant: &crate::db::models::Tenant,
     given: &[keys::KeyFile],
-) -> Result<Vec<AnyIdentity>> {
+) -> Result<keys::LoadedIdentities> {
     // A key file that cannot be read or parsed is skipped while another
-    // identity loads, and named in the refusal when none does (T7).
+    // identity loads, and named in the refusal when none does (T7), or when
+    // the slice then opens with none of those that did (Q57,
+    // [`name_keys_given`]).
     let mut loaded = keys::load_tenant_identities(conn, &paths.keys_dir, &tenant.name)?;
     if !tenant.is_operator {
         if let Some(operator) = queries::get_operator_tenant(conn)? {
@@ -1343,7 +1345,7 @@ fn load_identities(
             )
         }));
     }
-    Ok(loaded.identities)
+    Ok(loaded)
 }
 
 /// The refusal a restore gives when no identity it holds opens a slice —
@@ -1358,15 +1360,34 @@ pub(crate) fn is_no_matching_key(e: &TapectlError) -> bool {
 /// files were given (item 107): the same refusal as without `--key`, with
 /// the files the operator tried named after it. Any other error, and any
 /// restore with no `--key`, passes through untouched.
-fn name_keys_given(e: TapectlError, given: &[keys::KeyFile]) -> TapectlError {
-    if given.is_empty() || !is_no_matching_key(&e) {
+///
+/// The same refusal also names the key files of the tenant (or the operator)
+/// that could not be read or parsed and were skipped (`skipped`, from
+/// [`load_identities`]; Q57, ADR-0012 item 352): one of them may be the key
+/// that opens this slice.
+fn name_keys_given(
+    e: TapectlError,
+    given: &[keys::KeyFile],
+    skipped: &keys::LoadedIdentities,
+) -> TapectlError {
+    if !is_no_matching_key(&e) || (given.is_empty() && skipped.skipped.is_empty()) {
         return e;
     }
-    TapectlError::Encryption(format!(
-        "{e} (none of the identities in the --key file(s) given — {} — nor the home's own \
-         keys opens this slice)",
-        keys::KeyFile::describe(given),
-    ))
+    let mut out = e.to_string();
+    if !given.is_empty() {
+        out.push_str(&format!(
+            " (none of the identities in the --key file(s) given — {} — nor the home's own \
+             keys opens this slice)",
+            keys::KeyFile::describe(given),
+        ));
+    }
+    if !skipped.skipped.is_empty() {
+        out.push_str(&format!(
+            " (these key files could not be read or parsed, and were skipped: {})",
+            skipped.skipped_list()
+        ));
+    }
+    TapectlError::Encryption(out)
 }
 
 /// Which slices one restore reads, and what it writes — decided from the
@@ -2429,7 +2450,7 @@ fn restore_planned_unit(
         .ok_or_else(|| TapectlError::UnitNotFound(p.unit.clone()))?;
     let tenant = queries::get_tenant_by_id(conn, unit.tenant_id)?
         .ok_or_else(|| TapectlError::Other("tenant not found".into()))?;
-    let identities = load_identities(conn, paths, &tenant, &options.keys)?;
+    let loaded = load_identities(conn, paths, &tenant, &options.keys)?;
     restore_planned(
         conn,
         config,
@@ -2439,11 +2460,11 @@ fn restore_planned_unit(
         p.target(),
         options,
         &p.scratch,
-        &identities,
+        &loaded.identities,
         supply,
         trace,
     )
-    .map_err(|e| name_keys_given(e, &options.keys))
+    .map_err(|e| name_keys_given(e, &options.keys, &loaded))
 }
 
 /// Move the one entry `file_path` out of the extract at `extracted` into
