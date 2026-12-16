@@ -1241,8 +1241,6 @@ fn volume_write_contacted<'c>(
     // the problem, which would be actively misleading for a volume that
     // reads `initialized` (the one legal write-target status) and was
     // refused on its condition instead.
-    write_target_guard(conn, label, volume_id, &volume_status, &observed_condition)?;
-
     // Refuse fast, before any real work, if this volume already has an
     // unresolved write session. `ValidatedLayout::plan` would otherwise hit
     // `writes`' `UNIQUE(stage_set_id, volume_id)` with a raw constraint
@@ -1252,12 +1250,11 @@ fn volume_write_contacted<'c>(
     // since moved on). An interrupted session is resumed, never re-written:
     // that is `volume_resume`'s job.
     //
-    // Both this check and the recorded-seal one below are made by
-    // [`precontact_refusal`], which `collection run`'s destination check
-    // calls too (#475), so the two entry points refuse one fact in one text.
-    if let Some(refusal) = precontact_refusal(conn, label, volume_id)? {
-        return Err(TapectlError::Other(refusal));
-    }
+    // The target guard (the comment above) and the two catalog-only refusals
+    // (this one and the recorded seal) are the one [`write_catalog_guard`], which `collection
+    // plan` and `quick-archive` ask too (#475, item 355 Q72), so every entry
+    // point refuses one fact in one text.
+    write_catalog_guard(conn, label, volume_id, &volume_status, &observed_condition)?;
 
     // The write's staged-data facts, from the catalog and the disk alone
     // (issues #402, #445): shared with `volume write --init`, which asks
@@ -5105,6 +5102,25 @@ pub(crate) fn write_target_guard(
         return Err(TapectlError::VolumeHasRecordedWrite {
             label: label.to_string(),
         });
+    }
+    Ok(())
+}
+
+/// The whole catalog-only guard a volume passes before anything is staged or
+/// touched: [`write_target_guard`], then [`precontact_refusal`] (an
+/// unresolved write session, a recorded seal), each in its own words. The one
+/// call `volume write`, `collection plan` (#224, #475) and `quick-archive`'s
+/// step 0 (item 354 Q66, item 355 Q72) make, so none can take half of it.
+pub(crate) fn write_catalog_guard(
+    conn: &Connection,
+    label: &str,
+    volume_id: i64,
+    volume_status: &str,
+    observed_condition: &str,
+) -> Result<()> {
+    write_target_guard(conn, label, volume_id, volume_status, observed_condition)?;
+    if let Some(refusal) = precontact_refusal(conn, label, volume_id)? {
+        return Err(TapectlError::Other(refusal));
     }
     Ok(())
 }

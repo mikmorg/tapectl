@@ -690,23 +690,13 @@ pub fn destination_budget_moving_to(
         //
         // ADR-0012's 2026-09-17 amendment (issue #242): same distinguishable
         // two-part refusal as `volume_write` -- see its comment for why.
-        crate::volume::write::write_target_guard(
+        crate::volume::write::write_catalog_guard(
             conn,
             label,
             volume_id,
             &status,
             &observed_condition,
         )?;
-        // The other two catalog-only refusals `volume_write` makes before it
-        // touches anything (issue #475), in its order: an unresolved write
-        // session (a retry after an interrupted write is `volume resume`'s,
-        // not a fresh run's) and a recorded seal. Without them a `collection
-        // run --label L` retried after an interrupted write planned, staged
-        // for hours, and was only then refused -- the late refusal #224
-        // removed for the other two.
-        if let Some(refusal) = super::precheck::refusal(conn, label, volume_id)? {
-            return Err(TapectlError::Other(refusal));
-        }
         // Copy distinctness (ADR-0012 2026-10-07 item 26, issue #144), the
         // check `volume_write` makes at its plan time, made here against the
         // stage sets that are already staged and will ride along — the
