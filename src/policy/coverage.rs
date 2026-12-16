@@ -86,14 +86,16 @@ fn condition_ok(volume_alias: &str) -> String {
 }
 
 /// The other side of [`condition_ok`], rendered as a SQL boolean
-/// expression: the volume tapectl QUARANTINED (`observed_condition =
-/// 'quarantined'`, ADR-0012's 2026-09-17 amendment, issue #242). Not
-/// `NOT condition_ok`: a NULL or any later value is neither, and the
-/// question asked of quarantine (`tape::cartridge_health`'s per-cartridge
-/// list) names this value alone. Owned here for the reason [`condition_ok`] is (#96;
-/// review round 1, T11).
+/// expression: the volume tapectl QUARANTINED, i.e. any condition but `ok`
+/// (ADR-0012's 2026-09-17 amendment, issue #242). Today the schema allows
+/// only `ok` and `quarantined` (NOT NULL, CHECK), so this is
+/// `observed_condition = 'quarantined'`; a condition value added later is
+/// distrusted here exactly as [`condition_ok`] distrusts it for the copy
+/// counts, so `tape::cartridge_health`'s per-cartridge quarantine list
+/// counts it too (review round 2's backlog T11T12). Owned here for the
+/// reason [`condition_ok`] is (#96; review round 1, T11).
 pub fn quarantined(volume_alias: &str) -> String {
-    format!("{volume_alias}.observed_condition = 'quarantined'")
+    format!("{volume_alias}.observed_condition <> 'ok'")
 }
 
 /// The volume a [`deposit_verdict`] reads: by id or by label.

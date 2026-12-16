@@ -23,7 +23,7 @@
 //!   counted below. So a volume whose last verify failed and which is NOT
 //!   quarantined is named as a note (the drive could not read it), and only
 //!   a PASSED verify is evidence that the cartridge was looked at;
-//! - **quarantines** — its volumes at `observed_condition = 'quarantined'`,
+//! - **quarantines** — its volumes whose `observed_condition` is not `ok`,
 //!   split by the event that set it: medium evidence (a verify's, or a
 //!   write's failed confirm) counts against the cartridge; a session
 //!   divergence (a resume finding another identity, or an existing seal) is
