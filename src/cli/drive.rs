@@ -107,7 +107,9 @@ Examples:
     /// Reads the drive's health pages (and the cartridge chip, when one is
     /// loaded) and records them, through the SCSI generic node only. Sends
     /// LOG SENSE, READ ATTRIBUTE and INQUIRY to the drive's
-    /// `device_sg`, and nothing else: it never opens the tape node, never
+    /// `device_sg` (and TEST UNIT READY, only when the cartridge-chip read
+    /// failed, to tell an empty drive from one that cannot answer), and
+    /// nothing else: it never opens the tape node, never
     /// moves the tape, never loads or ejects a cartridge. Every log page it
     /// reads is journalled verbatim as a contact of its own (`report
     /// health` shows the reading), so a TapeAlert page the drive clears on
