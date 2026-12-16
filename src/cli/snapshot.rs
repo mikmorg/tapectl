@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::cli::Globals;
@@ -833,21 +833,29 @@ pub fn snapshot_diff(
     let unit = queries::get_unit_by_name(conn, unit_name)?
         .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
 
-    let snap1_id: i64 = conn
-        .query_row(
-            "SELECT id FROM snapshots WHERE unit_id = ?1 AND version = ?2",
-            params![unit.id, v1],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::Other(format!("snapshot v{v1} not found")))?;
-
-    let snap2_id: i64 = conn
-        .query_row(
-            "SELECT id FROM snapshots WHERE unit_id = ?1 AND version = ?2",
-            params![unit.id, v2],
-            |row| row.get(0),
-        )
-        .map_err(|_| TapectlError::Other(format!("snapshot v{v2} not found")))?;
+    // Q71 (U4): a purged version's file list was removed, so its side would
+    // read as empty and every file as added or removed: refuse it by name.
+    // Q72 (U10): only "no such row" is "not found"; any other database error
+    // (a busy catalog above all) is returned as itself.
+    let side = |v: i64| -> Result<i64> {
+        let (id, status): (i64, String) = conn
+            .query_row(
+                "SELECT id, status FROM snapshots WHERE unit_id = ?1 AND version = ?2",
+                params![unit.id, v],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| TapectlError::Other(format!("snapshot v{v} not found")))?;
+        if status == "purged" {
+            return Err(TapectlError::Other(format!(
+                "snapshot {unit_name} v{v} is purged: its file list was removed, so there is \
+                 nothing to compare"
+            )));
+        }
+        Ok(id)
+    };
+    let snap1_id = side(v1)?;
+    let snap2_id = side(v2)?;
 
     // Get files from both snapshots
     let files1 = get_file_map(conn, snap1_id)?;
@@ -881,6 +889,20 @@ pub fn snapshot_diff(
             "unit": unit_name, "v1": v1, "v2": v2,
             "added": added.len(), "removed": removed.len(),
             "modified": modified.len(), "unchanged": unchanged,
+            // Q71: the text's lists, as new keys.
+            "files": {
+                "added": added.iter()
+                    .map(|(p, size)| serde_json::json!({"path": p, "size": size}))
+                    .collect::<Vec<_>>(),
+                "removed": removed.iter()
+                    .map(|(p, size)| serde_json::json!({"path": p, "size": size}))
+                    .collect::<Vec<_>>(),
+                "modified": modified.iter()
+                    .map(|(p, old, new)| {
+                        serde_json::json!({"path": p, "old_size": old, "new_size": new})
+                    })
+                    .collect::<Vec<_>>(),
+            },
         }));
     } else {
         println!("diff {} v{v1} → v{v2}:", unit_name);
