@@ -1755,57 +1755,24 @@ mod tests {
         /// is an event with no target, which shows this module's own.
         #[test]
         fn the_moved_backup_events_keep_their_operations_rs_target() {
-            use std::sync::{Arc, Mutex};
-            use tracing_subscriber::prelude::*;
-
-            #[derive(Clone, Default)]
-            struct Buffer(Arc<Mutex<Vec<u8>>>);
-            impl std::io::Write for Buffer {
-                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                    self.0.lock().unwrap().extend_from_slice(buf);
-                    Ok(buf.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-
-            let buffer = Buffer::default();
-            let subscriber = tracing_subscriber::registry().with(
-                tracing_subscriber::fmt::layer()
-                    .with_ansi(false)
-                    .with_writer({
-                        let b = buffer.clone();
-                        move || b.clone()
-                    })
-                    .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG),
-            );
             let (_tmp, paths) = temp_home_with_a_key();
             let dest_tmp = TempDir::new().unwrap();
             let with_keys = dest_tmp.path().join("with-keys.db");
             let without_keys = dest_tmp.path().join("without-keys.db");
-            // The other db_backup tests run these same events on other
-            // threads. While this subscriber is the only dispatcher
-            // registered, tracing-core rebuilds a callsite's interest from
-            // the registering thread's own default (none on those threads)
-            // and caches "never", which drops the event here too. A second
-            // live dispatcher makes every rebuild ask all of them, this one
-            // included; the rebuild inside the scope fixes any callsite
-            // cached before it.
-            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-            tracing::subscriber::with_default(subscriber, || {
-                tracing::callsite::rebuild_interest_cache();
-                db_backup(&paths, with_keys.to_str().unwrap(), true, false)
-                    .unwrap()
-                    .copied()
-                    .expect("a real backup");
-                db_backup(&paths, without_keys.to_str().unwrap(), false, false)
-                    .unwrap()
-                    .copied()
-                    .expect("a real backup");
-                tracing::warn!("A6-control");
-            });
-            let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            let ((), text) = crate::progress::heard::events_during(
+                tracing_subscriber::filter::LevelFilter::DEBUG,
+                || {
+                    db_backup(&paths, with_keys.to_str().unwrap(), true, false)
+                        .unwrap()
+                        .copied()
+                        .expect("a real backup");
+                    db_backup(&paths, without_keys.to_str().unwrap(), false, false)
+                        .unwrap()
+                        .copied()
+                        .expect("a real backup");
+                    tracing::warn!("A6-control");
+                },
+            );
             let line_of = |needle: &str| -> String {
                 text.lines()
                     .find(|l| l.contains(needle))
