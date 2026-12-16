@@ -195,7 +195,7 @@ pub fn detect(device_tape: &str, device_sg: &str) -> Detected {
 ///
 /// Returns `true` only when the drive *positively* reports `DR_OPEN` — no
 /// cartridge loaded.
-pub fn probe_no_medium(device_tape: &str) -> bool {
+fn probe_no_medium(device_tape: &str) -> bool {
     match read_gstat_nonblocking(device_tape) {
         Some(gstat) => gstat_reports_no_medium(gstat),
         None => false,
@@ -1304,50 +1304,9 @@ mod tests {
             body.find(probe).unwrap() < preflight,
             "an empty drive is refused before the host pre-flight asks anything"
         );
-        // One refusal text: no production caller builds its own from the
-        // bare probe any more.
-        assert!(
-            !prod.contains("probe_no_medium("),
-            "write.rs must use ensure_medium_loaded, not the bare probe"
-        );
-        // volume/verify.rs, moved out of write.rs (A5), the same.
-        const VERIFY: &str = include_str!("../volume/verify.rs");
-        let verify_prod = crate::source_walk::production_text(VERIFY);
-        assert!(
-            verify_prod.len() < VERIFY.len(),
-            "positive control: split found verify.rs's tests"
-        );
-        assert!(
-            !verify_prod.contains("probe_no_medium("),
-            "verify.rs must use ensure_medium_loaded, not the bare probe"
-        );
-        // volume/recovery.rs, moved out of write.rs (A5), the same.
-        const RECOVERY: &str = include_str!("../volume/recovery.rs");
-        let recovery_prod = crate::source_walk::production_text(RECOVERY);
-        assert!(
-            recovery_prod.len() < RECOVERY.len(),
-            "positive control: split found recovery.rs's tests"
-        );
-        assert!(
-            !recovery_prod.contains("probe_no_medium("),
-            "recovery.rs must use ensure_medium_loaded, not the bare probe"
-        );
-        // volume/quarantine.rs and volume/recorded.rs, moved out of write.rs
-        // (A5), the same.
-        for (name, text) in [
-            ("quarantine.rs", include_str!("../volume/quarantine.rs")),
-            ("recorded.rs", include_str!("../volume/recorded.rs")),
-        ] {
-            let moved_prod = crate::source_walk::production_text(text);
-            assert!(
-                moved_prod.len() < text.len(),
-                "positive control: split found {name}'s tests"
-            );
-            assert!(
-                !moved_prod.contains("probe_no_medium("),
-                "{name} must use ensure_medium_loaded, not the bare probe"
-            );
-        }
+        // One refusal text: `probe_no_medium` is private to this module, so
+        // the compiler holds that no other file builds a refusal from the
+        // bare probe.
     }
 
     // ---- issue #482: the article, and the medium line's pure wording ----
