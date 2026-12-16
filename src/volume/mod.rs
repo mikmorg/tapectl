@@ -28,5 +28,7 @@ pub mod slice_holders;
 #[cfg(test)]
 mod span_proofs;
 pub(crate) mod tape_map;
+#[cfg(test)]
+mod test_support;
 pub mod verify;
 pub mod write;

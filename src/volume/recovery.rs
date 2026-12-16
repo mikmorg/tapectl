@@ -1241,7 +1241,7 @@ mod tests {
     use crate::store::MemStore;
     use crate::tape::contact::Operation;
 
-    use super::super::write::{
+    use super::super::test_support::{
         direct_hash, fake_store, filler_at, loaded_fixture, mem_store_with_slice_at,
         seed_one_slice_fixture, site,
     };

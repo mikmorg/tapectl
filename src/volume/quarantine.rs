@@ -361,7 +361,7 @@ mod tests {
     use super::*;
     use crate::store::{Evidence, Mismatch, MismatchKind};
 
-    use super::super::write::{
+    use super::super::test_support::{
         seed_one_slice_fixture, volume_condition, volume_events, volume_status,
     };
 

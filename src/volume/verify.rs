@@ -1425,7 +1425,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::super::layout;
-    use super::super::write::{
+    use super::super::test_support::{
         contact_rows, direct_hash, fake_store, fw_put_file, loaded_fixture, mem_store_v2_tape,
         seed_one_slice_fixture, site, volume_condition, volume_events, volume_status, FW_BS,
         MEM_TAPE_UUID, TEST_DEVICE,
@@ -3512,7 +3512,9 @@ mod tests {
     }
 
     mod requires_fence {
-        use super::super::super::write::{fail_file0, fixture, File0Fails, STATED};
+        use super::super::super::test_support::requires_fence::{
+            fail_file0, fixture, File0Fails, STATED,
+        };
         use super::*;
         use crate::tape::fake::Op;
 
