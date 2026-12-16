@@ -17005,7 +17005,14 @@ mod tests {
                     crate::staging::hash_mismatch_marker(&restored).exists(),
                     "the file sent is marked"
                 );
-                assert_eq!(write_statuses(&s.conn, s.volume_id), ["aborted"]);
+                // ADR-0012 item 352 (Q51): a sealed copy (RI-COPY) holds the
+                // slice, so the first-send mismatch interrupts, not aborts.
+                assert!(
+                    msg.contains("tapectl volume read-slices photos --from RI-COPY --version 1")
+                        && msg.contains(&format!("tapectl volume resume {label}")),
+                    "{msg}"
+                );
+                assert_eq!(write_statuses(&s.conn, s.volume_id), ["interrupted"]);
             }
 
             /// Item 350 Q44's residual (review round 2): the size refusal of a
