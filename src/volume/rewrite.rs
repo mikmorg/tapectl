@@ -776,20 +776,9 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
     // refuse for capacity.
     if opts.with_staged {
         let live_sets: Vec<i64> = slices.iter().map(|s| s.stage_set_id).collect();
-        let extra: i64 = {
-            let mut stmt = conn.prepare(
-                "SELECT ss.id, COALESCE(SUM(sl.encrypted_bytes), 0)
-                 FROM stage_sets ss JOIN stage_slices sl ON sl.stage_set_id = ss.id
-                 WHERE ss.status = 'staged' GROUP BY ss.id",
-            )?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows.into_iter()
-                .filter(|(id, _)| !live_sets.contains(id))
-                .map(|(_, bytes)| bytes)
-                .sum()
-        };
+        // Only what the write after the erase would carry: slices still in
+        // staging, each padded to the block size (item 355 Q72, W2).
+        let extra = crate::collection::plan::staged_on_tape_bytes_excluding(conn, &live_sets)? as i64;
         if (live_bytes + extra) as u64 > budget_bytes {
             return Err(TapectlError::Other(format!(
                 "volume rewrite refused: --with-staged adds {} of other staged data to the {} \
@@ -5013,6 +5002,14 @@ mod tests {
                 params![extra.stage_set_id],
             )
             .unwrap();
+        // The slices are still in staging (a set whose slices were released
+        // is not carried: item 355 Q72, finding W2).
+        s.w.conn
+            .execute(
+                "UPDATE stage_slices SET staging_path = '/staging/extra' WHERE stage_set_id = ?1",
+                params![extra.stage_set_id],
+            )
+            .unwrap();
         let bytes = |v: &Version| v.data.iter().map(Vec::len).sum::<usize>();
         let live = bytes(&s.keepsake) + bytes(&s.docs);
         let extra_bytes = bytes(&extra);
@@ -5059,6 +5056,47 @@ mod tests {
         assert!(msg.contains("--with-staged adds"), "the refusal under test: {msg}");
         assert!(!msg.contains("  "), "no run of spaces: {msg:?}");
         assert!(!msg.contains('\n'), "one line: {msg:?}");
+    }
+
+    /// Item 355 (Q72), finding W2: the fit check counts only the slices still
+    /// in staging, each padded to the block size, as the write it rehearses
+    /// carries them. A staged set released slice by slice, whose remaining
+    /// slice fits, is not refused for the released slices' bytes; one whose
+    /// remaining slice does not fit still is.
+    #[test]
+    fn the_with_staged_fit_check_counts_only_slices_still_in_staging() {
+        let s = scene(1);
+        let extra = add_version(&s.w, "extra", 1, "current", &data("extra", 3));
+        let id = extra.stage_set_id;
+        // Two slices released (no staging path, 30 MB each recorded), one left.
+        s.w.conn
+            .execute_batch(&format!(
+                "UPDATE stage_sets SET status = 'staged' WHERE id = {id};
+                 UPDATE stage_slices SET encrypted_bytes = 30000000 WHERE stage_set_id = {id} AND slice_number < 3;
+                 UPDATE stage_slices SET staging_path = '/staging/extra' WHERE stage_set_id = {id} AND slice_number = 3;"
+            ))
+            .unwrap();
+        let live: i64 = recovery::live_recovery_slices(&s.w.conn, s.src)
+            .unwrap()
+            .iter()
+            .map(|x| x.encrypted_bytes)
+            .sum();
+        let block = 512 * 1024;
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        o.with_staged = true;
+
+        // Room for the live data and one padded block, not for the released 60 MB.
+        let mut c = s.w.config.clone();
+        c.backends.lto[0].fill_ceiling = (live + block + 100_000) as f64 / 100_000_000.0;
+        plan(&s.w.conn, &c, &o).expect("the released slices are not carried, so this fits");
+
+        // One byte less than live + one padded block: the remaining slice is
+        // padded, so it no longer fits.
+        let mut c = s.w.config.clone();
+        c.backends.lto[0].fill_ceiling = (live + block - 100_000) as f64 / 100_000_000.0;
+        let msg = plan(&s.w.conn, &c, &o).unwrap_err().to_string();
+        assert!(msg.contains("--with-staged adds"), "{msg}");
     }
 
     // ── what counts as a copy elsewhere ─────────────────────────────────────
