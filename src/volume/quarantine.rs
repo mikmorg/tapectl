@@ -362,8 +362,11 @@ mod tests {
     use crate::store::{Evidence, Mismatch, MismatchKind};
 
     use super::super::test_support::{
-        seed_one_slice_fixture, volume_condition, volume_events, volume_status,
+        mem_store_v2_tape, seed_one_slice_fixture, site, volume_condition, volume_events,
+        volume_status,
     };
+    use crate::tape::contact::Operation;
+    use crate::volume::verify::volume_verify_with_store;
 
     /// One `Evidence` with exactly one mismatch of `kind`, as `chain_walk`
     /// would have returned it.
@@ -711,5 +714,83 @@ mod tests {
             msg.contains("ADR-0003"),
             "expected the ADR citation in: {msg}"
         );
+    }
+
+    // ── issue #234: a failed verify quarantines, but only on medium evidence ──
+
+    /// THE point of issue #234, end to end. ADR-0012's Tier-3 floor refuses
+    /// to retire the last eligible copy of a live version and takes no flag
+    /// by construction; the ADR names a failed verify as the one way out.
+    /// `versions_at_stake`'s third condition (the volume passes `eligible`
+    /// RIGHT NOW) is what makes the escape work — so quarantining is what
+    /// converts the refusal into an ordinary Tier-2 retirement.
+    #[test]
+    fn a_medium_proving_verify_failure_unblocks_retiring_the_last_copy() {
+        let conn = crate::db::open_memory().unwrap();
+        let good = b"the only copy of this version, on one tape. ".repeat(4);
+        let rotted = b"what the drive actually read back today!!!! ".repeat(4);
+        assert_eq!(good.len(), rotted.len());
+        seed_one_slice_fixture(
+            &conn,
+            "Q-LAST",
+            "q-last-unit",
+            4,
+            &good,
+            "completed",
+            "current",
+        );
+        conn.execute(
+            "UPDATE volumes SET status = 'sealed' WHERE label = 'Q-LAST'",
+            [],
+        )
+        .unwrap();
+        let volume_id: i64 = conn
+            .query_row("SELECT id FROM volumes WHERE label = 'Q-LAST'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        // BEFORE: the floor refuses — otherwise the "after" assertion below
+        // would be green for the wrong reason.
+        let impacts = crate::destructive::retire_impacts(&conn, volume_id).unwrap();
+        assert!(
+            crate::destructive::refuse_last_eligible_copy(
+                &conn,
+                "retire volume \"Q-LAST\"",
+                "Q-LAST",
+                &impacts,
+            )
+            .is_err(),
+            "fixture must actually trip the Tier-3 floor before the verify"
+        );
+
+        let mut store = mem_store_v2_tape("Q-LAST", &good, &rotted);
+        let report = volume_verify_with_store(
+            &conn,
+            &mut store,
+            "Q-LAST",
+            volume_id,
+            4096,
+            Tier::Integrity,
+            site(Operation::VolumeVerify),
+        )
+        .unwrap();
+        assert_eq!(report.failed, 1, "mismatches: {:?}", report.mismatches);
+        assert_eq!(
+            volume_status(&conn, "Q-LAST"),
+            "sealed",
+            "a verify must never move volumes.status (issue #242)"
+        );
+        assert_eq!(volume_condition(&conn, "Q-LAST"), "quarantined");
+
+        // AFTER: the same floor, on the same volume, no longer refuses.
+        let impacts = crate::destructive::retire_impacts(&conn, volume_id).unwrap();
+        crate::destructive::refuse_last_eligible_copy(
+            &conn,
+            "retire volume \"Q-LAST\"",
+            "Q-LAST",
+            &impacts,
+        )
+        .expect("a quarantined volume is no longer the last eligible copy of anything");
     }
 }
