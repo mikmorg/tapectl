@@ -1114,9 +1114,10 @@ fn rebuild_contacted(
     let tenant_of = tenant_index(&opened, &supplement);
     report.tenants_from_catalog_db = true;
 
-    // `unchecked_transaction` matches the codebase's convention (session,
-    // write, key, operations): the CLI holds a shared `Connection`, and
-    // requiring `&mut` here would ripple through every caller for nothing.
+    // `immediate_tx` (`db::busy` rule 2): the CLI holds a shared
+    // `Connection`, so the transaction is unchecked (requiring `&mut` here
+    // would ripple through every caller), and it takes the write lock at
+    // BEGIN.
     //
     // Issue #413: no tape is read while this holds the write lock. The rows
     // the envelopes and `catalog.db` describe (all read above) and the
