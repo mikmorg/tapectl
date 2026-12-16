@@ -55,7 +55,7 @@ tapectl restore unit [OPTIONS] --to <TO> <UNIT|--unit <UNIT>>
     Skip the free-space check (the unit's size in --to), for a filesystem that holds more than it reports free, such as a compressed or thin-provisioned one
 - `--no-file-check` — Do not hash every restored file on disk once tar has ended.
   
-    Every member is still hashed against the file table as it is handed to tar. The check on disk is a second read of what was restored: it is what proves tar made each file whole, and while it runs tar's exit status is never the verdict. Without it nothing says what tar made, so a tar that ends with a status other than 0 makes the restore INCOMPLETE (a run tapectl closed itself at a damaged slice does not count: its lost member is filled and checked by the repair)
+    Every member is still hashed against the file table as it is handed to tar. The check on disk is a second read of what was restored: it is what proves tar made each file whole, and while it runs tar's exit status is never the verdict. Without it nothing says what tar made, so a tar that ends with a status other than 0 makes the restore INCOMPLETE (a run tapectl closed itself at a damaged slice does not count: its lost member stays in the lost list, and the restore stays INCOMPLETE if no copy can fill it)
 - `--key <FILE>` — An age identity file (a secret key) to decrypt with, in this command only.
   
     An age identity file (the SECRET, `AGE-SECRET-KEY-PQ-1…`) to decrypt with in this command only; repeat for several. It is added to the home's own keys and nothing more: never copied into the home, registered as any key, or logged. Lets an heir who holds only the escrow key restore through tapectl after `catalog rebuild --from-volume --key`. A file that is not an identity is refused, naming it, before the drive is opened
@@ -165,7 +165,7 @@ tapectl restore file [OPTIONS] --to <TO> <UNIT|--unit <UNIT>> <PATH|--file <PATH
     Skip the free-space check (the file's size), for a filesystem that holds more than it reports free, such as a compressed or thin-provisioned one
 - `--no-file-check` — Do not hash the restored file on disk once tar has ended.
   
-    The member is still hashed against the file table as it is handed to tar. The check on disk is a second read of what was restored. Without it nothing says what tar made, so a tar that ends with a status other than 0 makes the restore INCOMPLETE (a run tapectl closed itself at a damaged slice does not count: its lost member is filled and checked by the repair)
+    The member is still hashed against the file table as it is handed to tar. The check on disk is a second read of what was restored. Without it nothing says what tar made, so a tar that ends with a status other than 0 makes the restore INCOMPLETE (a run tapectl closed itself at a damaged slice does not count: its lost member stays in the lost list, and the restore stays INCOMPLETE if no copy can fill it)
 - `--key <FILE>` — An age identity file (a secret key) to decrypt with, in this command only.
   
     An age identity file (the SECRET, `AGE-SECRET-KEY-PQ-1…`) to decrypt with in this command only; repeat for several. It is added to the home's own keys and nothing more: never copied into the home, registered as any key, or logged. Lets an heir who holds only the escrow key restore through tapectl after `catalog rebuild --from-volume --key`. A file that is not an identity is refused, naming it, before the drive is opened
