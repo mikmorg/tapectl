@@ -2076,7 +2076,15 @@ impl InterruptedSession {
         let mut wrong_size = Vec::new();
         // Their slice rows: the read-back the refusal names.
         let mut wrong_rows = Vec::new();
-        for entry in &mut self.built.layout.entries {
+        let cursor = self.resume_cursor(conn)?;
+        for (index, entry) in self
+            .built
+            .layout
+            .entries
+            .iter_mut()
+            .filter(|e| !matches!(e.kind, ZoneKind::SealMarker))
+            .enumerate()
+        {
             let (ZoneKind::Slice { stage_slice_id }, ContentSource::Staged(frozen)) =
                 (&entry.kind, &entry.source)
             else {
@@ -2113,14 +2121,18 @@ impl InterruptedSession {
             }
             // Told, not only traced: the operator sees the resume send a
             // file other than the one the session froze (item 350 Q44).
-            crate::progress::say(&format!(
-                "volume resume: tape file {} is sent from {}, where the catalog records the \
-                 slice now (read back since the session froze {}); the session's recorded \
-                 hash still checks it",
-                entry.position,
-                now.display(),
-                frozen.display(),
-            ));
+            // Only for a slice the resume still sends (ADR-0012 item 352
+            // Q52): one before the cursor is on the tape already.
+            if index >= cursor {
+                crate::progress::say(&format!(
+                    "volume resume: tape file {} is sent from {}, where the catalog records \
+                     the slice now (read back since the session froze {}); the session's \
+                     recorded hash still checks it",
+                    entry.position,
+                    now.display(),
+                    frozen.display(),
+                ));
+            }
             entry.source = ContentSource::Staged(now);
         }
         if wrong_size.is_empty() {
@@ -2203,6 +2215,24 @@ impl InterruptedSession {
         // slice the session already wrote was hash-checked as it streamed,
         // and another volume's write may have marked the shared file since.
         let cursor = self.resume_cursor(conn)?;
+        // A recorded early warning (K): `resume` seals through
+        // `seal_after_recorded_warning`, which sends nothing beyond K, and
+        // from the first `pending` position at or before K only after a
+        // recorded refusal (#531). Judge only those files.
+        let sent_range: Option<(u32, u32)> = match self.recorded.warning_at {
+            None => None,
+            Some(k) => {
+                let owed = if self.recorded.refusal_after_warning {
+                    first_pending_at_or_before(conn, &self.write_ids, k)?
+                } else {
+                    None
+                };
+                match owed {
+                    Some(p) => Some((p, k)),
+                    None => return Ok(None),
+                }
+            }
+        };
         for (index, entry) in self
             .built
             .layout
@@ -2213,6 +2243,11 @@ impl InterruptedSession {
         {
             if index < cursor {
                 continue;
+            }
+            if let Some((from, to)) = sent_range {
+                if (entry.position as u32) < from || (entry.position as u32) > to {
+                    continue;
+                }
             }
             let (ZoneKind::Slice { stage_slice_id }, ContentSource::Staged(path), Some(sha256)) =
                 (&entry.kind, &entry.source, entry.sha256.as_deref())
@@ -3854,7 +3889,7 @@ fn tier_after_lbp_refusals(conn: &Connection, volume_id: i64, asked: Tier) -> Re
 /// file being the one whose write returned it. Any other failure (a staged
 /// file that cannot be read, a hash that no longer matches) is an error; a
 /// hash that no longer matches names its slice and marks it as the first
-/// send's L2 abort does ([`hash_mismatch_reason`], W3, ADR-0012 item 347
+/// send's L2 abort does ([`abort_reason`], W3, ADR-0012 item 347
 /// Q18). Either way the session is left resumable and the file it stopped in
 /// stays `pending`.
 #[allow(clippy::too_many_arguments)]
@@ -5295,7 +5330,7 @@ fn hash_mismatch_reason(
     abort_reason(head, slice)
 }
 
-/// [`hash_mismatch_reason`]'s text, from [`mismatch_head`]'s answer.
+/// [`abort_reason`]'s text, from [`mismatch_head`]'s answer.
 fn abort_reason(head: String, slice: Option<MismatchedSlice>) -> String {
     let Some(slice) = slice else {
         return head;
@@ -5327,7 +5362,7 @@ fn abort_reason(head: String, slice: Option<MismatchedSlice>) -> String {
 /// marked, and the remedy is `volume read-slices --from` the copy, then
 /// `volume resume` ([`read_back_route`], the re-send's text). Where none
 /// does, the abort stands (`v2-open-questions.md` §2.4), with
-/// [`hash_mismatch_reason`]'s text. Any other file's mismatch is the abort.
+/// [`abort_reason`]'s text. Any other file's mismatch is the abort.
 fn first_send_mismatch(
     conn: &Connection,
     label: &str,
@@ -5373,7 +5408,7 @@ fn read_back_route(
     )
 }
 
-/// [`hash_mismatch_reason`] for item 174's re-send (W3, ADR-0012 item 347
+/// [`abort_reason`] for item 174's re-send (W3, ADR-0012 item 347
 /// Q18), on either route into it: the resume's ([`resend_then_seal`]) and the
 /// retried seal's ([`ReadyToSeal::seal_with_retry`]). The slice is named and
 /// marked as on the first send, but what comes next differs (item 347 Q14):
@@ -5440,7 +5475,7 @@ fn resend_mismatch(
     ))
 }
 
-/// What [`hash_mismatch_reason`] and [`resend_mismatch`] say alike: the
+/// What [`abort_reason`], [`read_back_route`] and [`resend_mismatch`] say alike: the
 /// mismatch itself, and for a staged slice what is known of it, the slice
 /// marked ([`staging::mark_hash_mismatch`]) on the way. Never fails.
 fn mismatch_head(
@@ -15288,6 +15323,77 @@ mod tests {
             assert!(
                 !text.contains("send the same file again"),
                 "no written slice is sent again: {text}"
+            );
+        }
+
+        /// ADR-0012 item 352 (Q52), the recorded early warning: a resume past
+        /// a recorded warning (K) seals and sends nothing beyond K, so a slice
+        /// after K that another copy's write marked is no reason to refuse.
+        /// Positive control: one at or before K, still owed, refuses.
+        #[test]
+        fn the_resume_refusal_ignores_marked_slices_after_a_recorded_warning() {
+            let (s, _store, k, _e0, e) = refused_after_the_warning(false);
+            let refusal = |s: &Short| -> Option<String> {
+                InterruptedSession::rehydrate(&s.conn, s.volume_id)
+                    .unwrap()
+                    .unwrap()
+                    .marked_slice_refusal(&s.conn)
+                    .unwrap()
+                    .map(|e| e.to_string())
+            };
+            let after = &s.units[2].slices[0];
+            assert!(slice_at(&s, 2, 0) > k, "premise: c's slice is after K");
+            rot_in_place(&after.staging_path);
+            crate::staging::mark_hash_mismatch(&after.staging_path, "another copy").unwrap();
+            assert_eq!(
+                refusal(&s),
+                None,
+                "the resume seals at K+1 and never sends a slice after K"
+            );
+
+            // Positive control: the owed slice at or before K still refuses.
+            let owed = &s.units[0].slices[1];
+            assert_eq!(slice_at(&s, 0, 1), e, "premise: e is a's second slice");
+            rot_in_place(&owed.staging_path);
+            crate::staging::mark_hash_mismatch(&owed.staging_path, "a test").unwrap();
+            let text = refusal(&s).expect("a marked slice the resume re-sends refuses");
+            assert_eq!(text.matches("\n    - slice ").count(), 1, "{text}");
+        }
+
+        /// ADR-0012 item 352 (Q52): after the `read-slices --from` remedy
+        /// repoints every slice of the unit, `volume resume` says "tape file N
+        /// is sent from ..." only for the slices it still sends, not one line
+        /// per slice already written. Positive control: the owed slice's line.
+        #[test]
+        fn the_resume_announces_a_read_back_path_only_for_slices_it_sends() {
+            let (s, _store, _, e0, e) = refused_after_the_warning(false);
+            let dir = tempfile::tempdir().unwrap();
+            for (n, slice) in s.units[0].slices.iter().enumerate() {
+                let clone = dir.path().join(format!("slice_{n}.dat"));
+                std::fs::copy(&slice.staging_path, &clone).unwrap();
+                s.conn
+                    .execute(
+                        "UPDATE stage_slices SET staging_path = ?1 WHERE id = ?2",
+                        params![clone.to_str().unwrap(), slice.slice_id],
+                    )
+                    .unwrap();
+            }
+            let mut interrupted = InterruptedSession::rehydrate(&s.conn, s.volume_id)
+                .unwrap()
+                .unwrap();
+            let ((), heard) = crate::progress::heard::during(|| {
+                interrupted.follow_read_back(&s.conn).unwrap();
+            });
+            assert_eq!(
+                heard.count(&format!("tape file {e} is sent from")).0,
+                1,
+                "the owed slice is announced"
+            );
+            assert_eq!(
+                heard.count(&format!("tape file {e0} is sent from")).0,
+                0,
+                "a slice already written is not: {:?}",
+                heard.stderr
             );
         }
 
