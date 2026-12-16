@@ -77,6 +77,49 @@ pub struct Probe<'a> {
     /// How long the post-sweep writes wait out a busy catalog. `None`, the
     /// production value, is [`BusyPolicy::DEFAULT`].
     pub busy: Option<BusyPolicy>,
+    /// The drive's TEST UNIT READY answer, asked only when the MAM read
+    /// failed. `None`, the production value, runs `sg_turs` on the sg node.
+    pub turs: Option<TestUnitReady>,
+}
+
+/// What `sg_turs` (TEST UNIT READY: no tape motion, no log page) said: its
+/// exit status (the sense category, sg3_utils(8): 2 is not ready) and its
+/// words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestUnitReady {
+    pub status: Option<i32>,
+    pub text: String,
+}
+
+impl TestUnitReady {
+    /// Ask the drive on its sg node.
+    pub fn ask(sg_device: &str) -> TestUnitReady {
+        let out = crate::progress::waited(
+            || format!("sg_turs on {sg_device}"),
+            || std::process::Command::new("sg_turs").arg(sg_device).output(),
+        );
+        match out {
+            Ok(o) => TestUnitReady {
+                status: o.status.code(),
+                text: format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                ),
+            },
+            Err(e) => TestUnitReady {
+                status: None,
+                text: format!("sg_turs spawn failed: {e}"),
+            },
+        }
+    }
+
+    /// NOT READY (exit 2) with the additional sense "Medium not present"
+    /// (ASC 0x3A): the wording `sg_turs` printed on an empty drive
+    /// (docs/runs/2026-11-02-1.8.1-handoff-i.md).
+    fn says_no_medium(&self) -> bool {
+        self.status == Some(2) && self.text.to_ascii_lowercase().contains("medium not present")
+    }
 }
 
 /// Why a poll has no chip serial, read from the MAM read it already made on
@@ -95,12 +138,14 @@ pub enum NoSerial {
 }
 
 impl NoSerial {
-    /// Judge a serial-less MAM read.
-    pub fn of(read: &MamRead) -> NoSerial {
-        match read.capture.error.as_deref() {
-            None => NoSerial::Unidentified,
-            Some(e) if e.to_ascii_lowercase().contains("medium not present") => NoSerial::NoMedium,
-            Some(_) => NoSerial::CannotTell,
+    /// Judge a serial-less MAM read. A failed read is judged by the drive's
+    /// TEST UNIT READY answer, not by `sg_read_attr`'s prose (which prints
+    /// only a sense category); no answer means it cannot be told.
+    pub fn of(read: &MamRead, turs: Option<&TestUnitReady>) -> NoSerial {
+        match (read.capture.error.as_deref(), turs) {
+            (None, _) => NoSerial::Unidentified,
+            (Some(_), Some(t)) if t.says_no_medium() => NoSerial::NoMedium,
+            (Some(_), _) => NoSerial::CannotTell,
         }
     }
 }
@@ -285,6 +330,16 @@ pub fn poll(
         .mam
         .unwrap_or_else(|| mam::read_mam(&backend.device_sg));
     mam_read.capture.device_tape = Some(backend.device_tape.clone());
+    // Only a failed read needs the drive's own word on why.
+    let turs = if mam_read.capture.error.is_some() {
+        Some(
+            probe
+                .turs
+                .unwrap_or_else(|| TestUnitReady::ask(&backend.device_sg)),
+        )
+    } else {
+        None
+    };
 
     let mut site = ContactSite::new(
         config,
@@ -326,7 +381,7 @@ pub fn poll(
             // "Empty drive" is the drive's own no-medium answer, read from
             // the MAM read's sense (no tape-node open), never the chip's
             // silence alone (Q56).
-            let no_serial = NoSerial::of(&mam_read);
+            let no_serial = NoSerial::of(&mam_read, turs.as_ref());
             let (cartridge, volumes) = match medium_serial.as_deref() {
                 Some(serial) => cartridge_and_volumes(conn, serial),
                 None => (None, Vec::new()),
@@ -452,7 +507,7 @@ mod tests {
     }
 
     /// A MAM read as `sg_read_attr` would answer it: `Some(stdout)` for a
-    /// loaded cartridge, `None` for an empty drive (exit 2, "Not ready").
+    /// loaded cartridge, `None` for an empty drive (exit 2, a bare "Not ready" category).
     fn mam(stdout: Option<&str>) -> MamRead {
         let out = match stdout {
             Some(s) => std::process::Output {
@@ -463,7 +518,7 @@ mod tests {
             None => std::process::Output {
                 status: std::process::ExitStatus::from_raw(2 << 8),
                 stdout: Vec::new(),
-                stderr: b"Read attribute failed: Not ready, medium not present".to_vec(),
+                stderr: b"Not ready".to_vec(),
             },
         };
         mam::capture_from_output(
@@ -472,6 +527,29 @@ mod tests {
             None,
             Ok(out),
         )
+    }
+
+    /// The wording `sg_turs` really printed on an empty drive, quoted from
+    /// docs/runs/2026-11-02-1.8.1-handoff-i.md:53: Not Ready, "Medium not
+    /// present" (exit 2, the sense category for not ready).
+    fn turs_empty() -> TestUnitReady {
+        TestUnitReady {
+            status: Some(2),
+            text: "Not Ready, \"Medium not present\"".into(),
+        }
+    }
+
+    /// What the drive answers TEST UNIT READY beside `read`: the real
+    /// empty-drive answer for the empty-drive fixture, ready otherwise.
+    fn turs_for(read: &MamRead) -> TestUnitReady {
+        if read.capture.error.as_deref().is_some_and(|e| e.ends_with("Not ready")) {
+            turs_empty()
+        } else {
+            TestUnitReady {
+                status: Some(0),
+                text: String::new(),
+            }
+        }
     }
 
     /// A MAM read the drive failed with `stderr` (exit 2).
@@ -522,6 +600,7 @@ mod tests {
 
     fn run(conn: &Connection, source: FixtureSource, mam_read: MamRead) -> PollReport {
         let cell = RefCell::new(source);
+        let turs = turs_for(&mam_read);
         poll(
             conn,
             &config(),
@@ -532,6 +611,7 @@ mod tests {
                 mam: Some(mam_read),
                 sysfs_root: Some(Path::new("/nonexistent/poll-test/sys")),
                 busy: None,
+                turs: Some(turs),
             },
         )
         .expect("a writable catalog records the poll")
@@ -811,6 +891,20 @@ mod tests {
         let empty = counts(mam(None));
         assert_eq!(empty.no_serial, NoSerial::NoMedium);
         assert!(empty.problems().join("|").contains("an empty drive keeps"));
+        // T1: sg_read_attr's own wording decides nothing. The invented
+        // "medium not present" on ITS stderr, with a drive whose TEST UNIT
+        // READY says it is ready, cannot be told; the real sg_turs wording
+        // beside a bare category on sg_read_attr is the empty drive.
+        let invented = mam_failing("Read attribute failed: Not ready, medium not present");
+        assert_eq!(
+            NoSerial::of(&invented, Some(&TestUnitReady { status: Some(0), text: String::new() })),
+            NoSerial::CannotTell
+        );
+        assert_eq!(NoSerial::of(&invented, None), NoSerial::CannotTell);
+        let bare = mam_failing("Not ready");
+        assert_eq!(NoSerial::of(&bare, Some(&turs_empty())), NoSerial::NoMedium);
+        let unit_attention = TestUnitReady { status: Some(6), text: "Unit attention".into() };
+        assert_eq!(NoSerial::of(&bare, Some(&unit_attention)), NoSerial::CannotTell);
         // A serial needs no judgement at all.
         let loaded = counts(mam(Some(crate::tape::mam::tests_support::LTO6_SAMPLE)));
         assert!(loaded.medium_serial.is_some());
@@ -976,6 +1070,7 @@ mod tests {
                 mam: Some(mam(None)),
                 sysfs_root: Some(Path::new("/nonexistent/poll-test/sys")),
                 busy: None,
+                turs: Some(turs_empty()),
             },
         )
         .and_then(|report| crate::cli::drive::exit_code(&report));
