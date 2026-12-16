@@ -2076,7 +2076,7 @@ impl InterruptedSession {
         let mut wrong_size = Vec::new();
         // Their slice rows: the read-back the refusal names.
         let mut wrong_rows = Vec::new();
-        let cursor = self.resume_cursor(conn)?;
+        let scope = self.resume_send_scope(conn)?;
         for (index, entry) in self
             .built
             .layout
@@ -2103,7 +2103,10 @@ impl InterruptedSession {
             if !meta.is_file() {
                 continue;
             }
-            if entry.size_bytes != Some(meta.len()) {
+            let sent = scope.sends(index, entry.position);
+            // ADR-0012 item 354 (Q63): a size is judged only for a slice the
+            // resume sends; the repointing below stays for every slice.
+            if sent && entry.size_bytes != Some(meta.len()) {
                 let owner = staging::slice_owner(conn, *stage_slice_id)?;
                 wrong_size.push(format!(
                     "slice {} of \"{}\" v{}: {} is {} bytes, {} recorded",
@@ -2122,8 +2125,9 @@ impl InterruptedSession {
             // Told, not only traced: the operator sees the resume send a
             // file other than the one the session froze (item 350 Q44).
             // Only for a slice the resume still sends (ADR-0012 item 352
-            // Q52): one before the cursor is on the tape already.
-            if index >= cursor {
+            // Q52, item 354 Q63): one before the cursor is on the tape
+            // already, one past a recorded warning is never sent.
+            if sent {
                 crate::progress::say(&format!(
                     "volume resume: tape file {} is sent from {}, where the catalog records \
                      the slice now (read back since the session froze {}); the session's \
@@ -2156,6 +2160,29 @@ impl InterruptedSession {
              from the beginning.",
             wrong_size.join("\n  - ")
         )))
+    }
+
+    /// What `volume resume` sends, judged by one predicate for the size
+    /// refusal and the announcement of [`Self::follow_read_back`] and for
+    /// [`Self::marked_slice_refusal`] (ADR-0012 item 354, Q63): from the
+    /// catalog cursor on; with a recorded early warning (K), `resume` seals
+    /// through `seal_after_recorded_warning`, which sends nothing beyond K,
+    /// and from the first `pending` position at or before K only after a
+    /// recorded refusal (#531), so nothing at all without one.
+    fn resume_send_scope(&self, conn: &Connection) -> Result<ResumeSendScope> {
+        let cursor = self.resume_cursor(conn)?;
+        let positions = match self.recorded.warning_at {
+            None => Some(None),
+            Some(k) => {
+                let owed = if self.recorded.refusal_after_warning {
+                    first_pending_at_or_before(conn, &self.write_ids, k)?
+                } else {
+                    None
+                };
+                owed.map(|p| Some((p, k)))
+            }
+        };
+        Ok(ResumeSendScope { cursor, positions })
     }
 
     /// The catalog's resume cursor, an index into the Layout's content
@@ -2210,29 +2237,12 @@ impl InterruptedSession {
         // Each (unit, version) in first-seen order: its owner, its problems
         // and the slice rows they are.
         let mut found: Vec<(staging::SliceOwner, Vec<String>, Vec<i64>)> = Vec::new();
-        // ADR-0012 item 352 (Q52): only what the resume still sends, from
-        // its catalog cursor on (the two-case cursor rule of `resume`): a
-        // slice the session already wrote was hash-checked as it streamed,
-        // and another volume's write may have marked the shared file since.
-        let cursor = self.resume_cursor(conn)?;
-        // A recorded early warning (K): `resume` seals through
-        // `seal_after_recorded_warning`, which sends nothing beyond K, and
-        // from the first `pending` position at or before K only after a
-        // recorded refusal (#531). Judge only those files.
-        let sent_range: Option<(u32, u32)> = match self.recorded.warning_at {
-            None => None,
-            Some(k) => {
-                let owed = if self.recorded.refusal_after_warning {
-                    first_pending_at_or_before(conn, &self.write_ids, k)?
-                } else {
-                    None
-                };
-                match owed {
-                    Some(p) => Some((p, k)),
-                    None => return Ok(None),
-                }
-            }
-        };
+        // ADR-0012 item 352 (Q52), item 354 (Q63): only what the resume still
+        // sends ([`Self::resume_send_scope`]).
+        let scope = self.resume_send_scope(conn)?;
+        if scope.sends_nothing() {
+            return Ok(None);
+        }
         for (index, entry) in self
             .built
             .layout
@@ -2241,13 +2251,8 @@ impl InterruptedSession {
             .filter(|e| !matches!(e.kind, ZoneKind::SealMarker))
             .enumerate()
         {
-            if index < cursor {
+            if !scope.sends(index, entry.position) {
                 continue;
-            }
-            if let Some((from, to)) = sent_range {
-                if (entry.position as u32) < from || (entry.position as u32) > to {
-                    continue;
-                }
             }
             let (ZoneKind::Slice { stage_slice_id }, ContentSource::Staged(path), Some(sha256)) =
                 (&entry.kind, &entry.source, entry.sha256.as_deref())
@@ -3402,6 +3407,38 @@ impl InterruptedSession {
             lbp_retried: retried,
             run_first_position: from,
         }))
+    }
+}
+
+/// The slices a `volume resume` sends: see
+/// `InterruptedSession::resume_send_scope`.
+struct ResumeSendScope {
+    /// The catalog cursor, an index into the Layout's content entries.
+    cursor: usize,
+    /// `None`: nothing is sent (a recorded warning, no refusal after it).
+    /// `Some(None)`: everything from the cursor on. `Some(Some((from, to)))`:
+    /// only the positions `from..=to`, from the cursor on.
+    positions: Option<Option<(u32, u32)>>,
+}
+
+impl ResumeSendScope {
+    fn sends_nothing(&self) -> bool {
+        self.positions.is_none()
+    }
+
+    /// Whether the entry at content `index` and tape file `position` is sent.
+    fn sends(&self, index: usize, position: impl TryInto<u32>) -> bool {
+        let Some(range) = self.positions else {
+            return false;
+        };
+        if index < self.cursor {
+            return false;
+        }
+        match (range, position.try_into()) {
+            (Some((from, to)), Ok(p)) => p >= from && p <= to,
+            (Some(_), Err(_)) => false,
+            (None, _) => true,
+        }
     }
 }
 
@@ -15395,6 +15432,102 @@ mod tests {
                 "a slice already written is not: {:?}",
                 heard.stderr
             );
+        }
+
+        /// ADR-0012 item 354 (Q63, W2): the announcement follows the same
+        /// predicate the marked-slice refusal does. With a warning recorded
+        /// and a refusal after it, only positions from the first pending one
+        /// through K are sent: a repointed slice after K is not announced.
+        /// With no refusal after the warning the resume sends nothing, so no
+        /// line at all. Positive control: the owed slice's line.
+        #[test]
+        fn the_resume_announces_nothing_past_a_recorded_warning() {
+            let (s, _store, k, _e0, e) = refused_after_the_warning(false);
+            let dir = tempfile::tempdir().unwrap();
+            let after = &s.units[2].slices[0];
+            assert!(slice_at(&s, 2, 0) > k, "premise: c's slice is after K");
+            for (n, slice) in s.units[0].slices.iter().chain([after]).enumerate() {
+                let clone = dir.path().join(format!("slice_{n}.dat"));
+                std::fs::copy(&slice.staging_path, &clone).unwrap();
+                s.conn
+                    .execute(
+                        "UPDATE stage_slices SET staging_path = ?1 WHERE id = ?2",
+                        params![clone.to_str().unwrap(), slice.slice_id],
+                    )
+                    .unwrap();
+            }
+            let heard_for = |refusal_after_warning: bool| {
+                let mut interrupted = InterruptedSession::rehydrate(&s.conn, s.volume_id)
+                    .unwrap()
+                    .unwrap();
+                interrupted.recorded.refusal_after_warning = refusal_after_warning;
+                let ((), heard) = crate::progress::heard::during(|| {
+                    interrupted.follow_read_back(&s.conn).unwrap();
+                });
+                heard
+            };
+            let heard = heard_for(true);
+            assert_eq!(
+                heard.count(&format!("tape file {e} is sent from")).0,
+                1,
+                "positive control: the owed slice is announced: {:?}",
+                heard.stderr
+            );
+            assert_eq!(
+                heard
+                    .count(&format!("tape file {} is sent from", slice_at(&s, 2, 0)))
+                    .0,
+                0,
+                "a slice after K is never sent: {:?}",
+                heard.stderr
+            );
+            let heard = heard_for(false);
+            assert_eq!(
+                heard.count("is sent from").0,
+                0,
+                "no refusal after the warning: the resume sends nothing: {:?}",
+                heard.stderr
+            );
+        }
+
+        /// ADR-0012 item 354 (Q63, W2's wrong_size remark): the size refusal
+        /// judges only what the resume sends, by the same predicate. A
+        /// repointed slice the session already wrote, replaced by a file of
+        /// another size, is no reason to refuse; the owed one still is.
+        #[test]
+        fn the_resume_size_refusal_judges_only_slices_it_sends() {
+            let (s, _store, _, e0, e) = refused_after_the_warning(false);
+            let dir = tempfile::tempdir().unwrap();
+            for (n, slice) in s.units[0].slices.iter().enumerate() {
+                let clone = dir.path().join(format!("slice_{n}.dat"));
+                std::fs::copy(&slice.staging_path, &clone).unwrap();
+                s.conn
+                    .execute(
+                        "UPDATE stage_slices SET staging_path = ?1 WHERE id = ?2",
+                        params![clone.to_str().unwrap(), slice.slice_id],
+                    )
+                    .unwrap();
+            }
+            assert!(e0 < e);
+            // The written slice's read-back is the wrong size.
+            std::fs::write(dir.path().join("slice_0.dat"), b"short").unwrap();
+            let mut interrupted = InterruptedSession::rehydrate(&s.conn, s.volume_id)
+                .unwrap()
+                .unwrap();
+            interrupted
+                .follow_read_back(&s.conn)
+                .expect("a written slice's wrong-size copy is no reason to refuse");
+            // Positive control: the owed slice's read-back of another size refuses.
+            std::fs::write(dir.path().join("slice_1.dat"), b"short").unwrap();
+            let mut interrupted = InterruptedSession::rehydrate(&s.conn, s.volume_id)
+                .unwrap()
+                .unwrap();
+            let err = interrupted
+                .follow_read_back(&s.conn)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not the size the session recorded"), "{err}");
+            assert_eq!(err.matches("\n  - slice ").count(), 1, "{err}");
         }
 
         /// Item 350 (Q44): the resume's refusal of marked slices takes the
