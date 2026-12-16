@@ -91,9 +91,15 @@ pub fn ending_lines(report: &RawRestoreReport) -> Vec<String> {
     let first = match (report.ended_after, report.end_of_data_at) {
         (Some(k), _) => format!(
             "  the tape ended early: its seal marker, file {}, says it ended after file {k}; \
-             the {} planned file(s) after that are not on it (not a failure)",
+             {} after that are not on it (not a failure)",
             k + 1,
-            report.not_on_tape.len()
+            // A dump by the seal's own copy has no plan to count the later
+            // files by (Q54): the seal says only where the tape ended.
+            if report.not_on_tape.is_empty() {
+                "the planned files".to_string()
+            } else {
+                format!("the {} planned file(s)", report.not_on_tape.len())
+            }
         ),
         (None, Some(p)) => format!(
             "  the tape has no seal marker this tapectl accepts, and the drive reported END OF \
@@ -275,7 +281,8 @@ pub fn restore_raw(
 /// that does not read, or reads and does not parse, leaves the label, the
 /// uuid and the pointers unknown; the front index is File 3 by format, and
 /// the label is its. A front index that does not read gives way to the seal
-/// marker's own copy of it, found by File 0's pointer. A selection of files
+/// marker's own copy of it, found by File 0's pointer (or by File 3's, when
+/// File 0 gives none and File 3 is inconsistent). A selection of files
 /// 0 to 3 only (`--only restore_sh`) needs neither: they are at fixed
 /// positions. What could not be read is in [`RawRestoreReport::damage`].
 pub fn restore_raw_selected(
@@ -401,7 +408,14 @@ pub fn restore_raw_selected(
             selection,
             &mut damage,
         )?,
-        Plan::Seal { .. } | Plan::Fixed => None,
+        Plan::Seal(..) | Plan::Fixed => None,
+    };
+    // A dump by the seal's own copy of a short seal: the copy lists only
+    // what is on the tape, so nothing is partitioned off, but the tape
+    // ended early all the same (Q54, ADR-0012 item 352).
+    let seal_ended_after = match &plan {
+        Plan::Seal(_, ended_after) => *ended_after,
+        _ => None,
     };
     let (entries, mut not_on_tape) = match ending {
         None => (entries, Vec::new()),
@@ -585,7 +599,7 @@ pub fn restore_raw_selected(
         mismatched_count,
         unverifiable_count,
         files,
-        ended_after: ending,
+        ended_after: ending.or(seal_ended_after),
         not_on_tape,
         end_of_data_at,
     })
@@ -603,8 +617,9 @@ enum Plan {
     /// File 3, the front index: its bytes as read, and what they say.
     FrontIndex(tape_map::FrontIndex),
     /// The seal marker's own copy of the front index: the files on the
-    /// tape, File 3's size and hash among them.
-    Seal(format::ParsedSeal),
+    /// tape, File 3's size and hash among them; and, when the seal is a
+    /// short one, the file the tape ended after.
+    Seal(format::ParsedSeal, Option<u32>),
     /// No plan read, and none needed: files 0 to 3 at their fixed
     /// positions, with no size to trim to and no hash to verify by.
     Fixed,
@@ -615,7 +630,7 @@ impl Plan {
     fn label(&self) -> Option<&str> {
         match self {
             Plan::FrontIndex(fi) => Some(&fi.doc.volume),
-            Plan::Seal(seal) => Some(&seal.volume),
+            Plan::Seal(seal, _) => Some(&seal.volume),
             Plan::Fixed => None,
         }
     }
@@ -623,7 +638,7 @@ impl Plan {
     fn entries(&self) -> Vec<format::ParsedIndexEntry> {
         match self {
             Plan::FrontIndex(fi) => fi.doc.files.clone(),
-            Plan::Seal(seal) => seal.files.clone(),
+            Plan::Seal(seal, _) => seal.files.clone(),
             Plan::Fixed => FIXED_FILES
                 .iter()
                 .enumerate()
@@ -640,7 +655,9 @@ impl Plan {
 
 /// The plan a dump reads the tape by (RAW-1): File 3; else, for a selection
 /// of files 0 to 3 only, their fixed positions; else the seal marker's own
-/// copy of the front index, found by File 0's pointer, accepted by §1.2
+/// copy of the front index, found by File 0's pointer (or, when File 0 gives
+/// none and File 3 parses but is not consistent, by File 3's `seal_marker`
+/// entry, Q54), accepted by §1.2
 /// rule 6 ([`tape_map::accepts`], #644) and naming File 0's label
 /// (`file0_label`, when File 0's identity parsed). What did not read is
 /// added to `damage`. A seal this tapectl must not read is refused by name
@@ -653,6 +670,7 @@ fn read_plan(
     damage: &mut Vec<String>,
     unreadable: &mut Vec<i32>,
 ) -> Result<Plan> {
+    let mut front_index_plan: Option<u32> = None;
     match tape_map::read_front_index(store, FRONT_INDEX_POSITION) {
         tape_map::FrontIndexRead::Read(fi) => return Ok(Plan::FrontIndex(fi)),
         tape_map::FrontIndexRead::Unparsed { error: e, .. } => {
@@ -660,10 +678,12 @@ fn read_plan(
         }
         // Item 347 R3: as RESTORE.sh's rung 1, an inconsistent File 3 is no
         // plan; it still read, so it is dumped by the seal's copy.
-        tape_map::FrontIndexRead::Inconsistent {
-            index: tape_map::FrontIndex { position, .. },
-            violations,
-        } => damage.push(tape_map::not_consistent(position, &violations)),
+        tape_map::FrontIndexRead::Inconsistent { index, violations } => {
+            damage.push(tape_map::not_consistent(index.position, &violations));
+            // Q54 (ADR-0012 item 352): it still read, and its `seal_marker`
+            // entry says where to look when File 0 does not.
+            front_index_plan = index.seal_plan();
+        }
         tape_map::FrontIndexRead::Unreadable(e) => {
             damage.push(format!(
                 "the front index (file 3) did not read, and is not dumped: {e}"
@@ -680,12 +700,17 @@ fn read_plan(
         );
         return Ok(Plan::Fixed);
     }
-    let Some(planned) = pointers.and_then(|p| u32::try_from(p.seal_marker).ok()) else {
-        return Err(no_plan(
-            damage,
-            "File 0 gives no pointer to the seal marker, so the seal's own copy of the front \
-             index cannot be found",
-        ));
+    let file0_plan = pointers.and_then(|p| u32::try_from(p.seal_marker).ok());
+    let (planned, by_front_index) = match (file0_plan, front_index_plan) {
+        (Some(planned), _) => (planned, false),
+        (None, Some(planned)) => (planned, true),
+        (None, None) => {
+            return Err(no_plan(
+                damage,
+                "File 0 gives no pointer to the seal marker, so the seal's own copy of the \
+                 front index cannot be found",
+            ))
+        }
     };
     // The seal's own copy is taken only from a seal rule 6 accepts where it
     // was found (`tape_map::accepts`, #644): at the planned position, any
@@ -733,11 +758,24 @@ fn read_plan(
             &tape_map::names_another_volume(position, &seal.volume, label),
         ));
     }
+    if by_front_index {
+        damage.push(format!(
+            "File 0 gives no pointer to the seal marker: the seal marker was found by the \
+             front index's (file 3) plan, at file {planned}"
+        ));
+    }
     damage.push(format!(
         "the files are dumped by the seal marker's own copy of the front index (file \
          {position})"
     ));
-    Ok(Plan::Seal(seal))
+    // A seal before its planned position is a short one (rule 6): the tape
+    // ended after the file before it (Q54).
+    let ended_after = if position < planned {
+        position.checked_sub(1)
+    } else {
+        None
+    };
+    Ok(Plan::Seal(seal, ended_after))
 }
 
 /// The refusal of a dump that found no plan of the tape's files (RAW-1).
@@ -2116,6 +2154,109 @@ pub(crate) mod tests {
                 "{err}"
             );
             assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+        }
+
+        /// Q54 (ADR-0012 item 352), R12: File 0 gives no usable pointer to
+        /// the seal marker and File 3 parses but is not consistent: the seal
+        /// is planned from File 3's `seal_marker` entry, as erase does, held
+        /// to rule 6 and the label, and the dump says so.
+        #[test]
+        fn an_inconsistent_front_index_plans_the_seal_when_file_0_gives_no_pointer() {
+            fn drop_a_slice_entry(t: &mut ShortTape) {
+                let first_slice = tape_map::read_front_index(&mut t.store, FRONT_INDEX_POSITION)
+                    .into_result()
+                    .unwrap()
+                    .doc
+                    .files
+                    .iter()
+                    .find(|e| e.type_label == "data_slice")
+                    .unwrap()
+                    .position;
+                t.store.files[FRONT_INDEX_POSITION as usize] =
+                    tape_map::tests::front_index_without_entry(t, first_slice);
+            }
+            // A damaged `[layout]` pointer, File 0's label and uuid whole.
+            let mut t = short_tape::full_tape();
+            let m = t.planned_seal;
+            drop_a_slice_entry(&mut t);
+            edit(
+                &mut t,
+                0,
+                &format!("\nseal_marker = {m}\n"),
+                "\nseal_marker = 9x\n",
+            );
+            let dest = TempDir::new().unwrap();
+            let report = restore_raw(&mut t.store, dest.path(), Some(LABEL))
+                .unwrap_or_else(|e| panic!("File 3's seal plan was not used: {e}"));
+            assert_eq!(report.files_dumped, m as usize + 1, "{:?}", report.files);
+            let text = ending_lines(&report).join("\n");
+            assert!(
+                text.contains(&format!(
+                    "the seal marker was found by the front index's (file 3) plan, at file {m}"
+                )),
+                "{text}"
+            );
+
+            // File 0 that does not read at all: the same plan, the seal's
+            // label the tape's.
+            let mut t = short_tape::full_tape();
+            drop_a_slice_entry(&mut t);
+            t.store.files[0] = b"[volume]\nlabel = \n!! damaged !!\n".to_vec();
+            let dest = TempDir::new().unwrap();
+            let report = restore_raw(&mut t.store, dest.path(), None)
+                .unwrap_or_else(|e| panic!("File 3's seal plan was not used: {e}"));
+            assert_eq!(report.files_dumped, m as usize + 1, "{:?}", report.files);
+            assert_eq!(report.label, LABEL);
+
+            // Held to File 0's label: another volume's seal there gives no
+            // plan.
+            let mut t = short_tape::full_tape();
+            drop_a_slice_entry(&mut t);
+            edit(
+                &mut t,
+                0,
+                &format!("\nseal_marker = {m}\n"),
+                "\nseal_marker = -1\n",
+            );
+            edit(
+                &mut t,
+                m,
+                &format!("volume = \"{LABEL}\""),
+                "volume = \"OTHER01\"",
+            );
+            let dest = TempDir::new().unwrap();
+            let err = restore_raw(&mut t.store, dest.path(), None)
+                .expect_err("another volume's seal gave the plan")
+                .to_string();
+            assert!(
+                err.contains(&format!(
+                    "the seal marker at file {m} names volume \"OTHER01\", not this tape's \"{LABEL}\""
+                )),
+                "{err}"
+            );
+        }
+
+        /// Q54 (item 352), R16: a dump by the seal's own copy of a short
+        /// seal says the tape ended early; a full seal's does not.
+        #[test]
+        fn a_dump_by_the_seals_copy_of_a_short_seal_says_the_tape_ended_early() {
+            let mut t = short_tape::short_tape();
+            let k = t.ended_after;
+            t.store.files[3] = b"!! not a front index !!\n".to_vec();
+            let dest = TempDir::new().unwrap();
+            let report = restore_raw(&mut t.store, dest.path(), Some(LABEL)).unwrap();
+            assert_eq!(report.ended_after, Some(k), "{report:?}");
+            let text = ending_lines(&report).join("\n");
+            assert!(text.contains("the tape ended early"), "{text}");
+            assert!(text.contains(&format!("ended after file {k}")), "{text}");
+
+            // Control: a full seal's own copy ends nothing early.
+            let mut t = short_tape::full_tape();
+            t.store.files[3] = b"!! not a front index !!\n".to_vec();
+            let dest = TempDir::new().unwrap();
+            let report = restore_raw(&mut t.store, dest.path(), Some(LABEL)).unwrap();
+            assert_eq!(report.ended_after, None, "{report:?}");
+            assert!(!ending_lines(&report).join("\n").contains("ended early"));
         }
     }
 }
