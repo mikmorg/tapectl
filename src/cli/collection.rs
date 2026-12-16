@@ -1655,11 +1655,13 @@ pub(crate) struct RunRequest<'a> {
 /// - A contact refusal `--force` overrides ends "re-run with --force". That
 ///   tail becomes the way on that parses: `volume init LABEL --force` on its
 ///   own, then the run again without `--init`.
-/// - A refusal that names one of [`INIT_ONLY_FLAGS`] alone in backticks (a
-///   barcode another cartridge already wears: `--barcode <sticker>`, or
-///   `--cartridge B` for a cartridge registered by hand) names it as the
-///   `volume init LABEL` line that takes it, then the run again without
-///   `--init`.
+/// - A refusal that names one of [`INIT_ONLY_FLAGS`] with its value, alone in
+///   backticks (a barcode another cartridge already wears: `--barcode
+///   <sticker>`, or `--cartridge B` for a cartridge registered by hand),
+///   names it as the `volume init LABEL` line that takes it, then the run
+///   again without `--init`. A flag named bare (the unwitnessed-displacement
+///   refusal's "re-run this init without `--cartridge`") is prose about the
+///   flag, not a command, and is left as it is.
 ///
 /// Every other error passes unchanged.
 fn init_refusal_under_run(err: TapectlError, collection: &str, label: &str) -> TapectlError {
@@ -1667,7 +1669,7 @@ fn init_refusal_under_run(err: TapectlError, collection: &str, label: &str) -> T
         msg.split('`')
             .skip(1)
             .step_by(2)
-            .any(|span| INIT_ONLY_FLAGS.iter().any(|f| span.starts_with(f)))
+            .any(init_only_flag_with_value)
     };
     match err {
         TapectlError::Other(msg) if msg.ends_with(crate::volume::write::RERUN_WITH_FORCE) => {
@@ -1683,7 +1685,7 @@ fn init_refusal_under_run(err: TapectlError, collection: &str, label: &str) -> T
                 .split('`')
                 .enumerate()
                 .map(|(i, part)| {
-                    if i % 2 == 1 && INIT_ONLY_FLAGS.iter().any(|f| part.starts_with(f)) {
+                    if i % 2 == 1 && init_only_flag_with_value(part) {
                         format!("tapectl volume init {label} {part}")
                     } else {
                         part.to_string()
@@ -1704,6 +1706,18 @@ fn init_refusal_under_run(err: TapectlError, collection: &str, label: &str) -> T
 /// The flags `volume init` takes and `collection run` does not, which an
 /// init refusal may name ([`init_refusal_under_run`]).
 const INIT_ONLY_FLAGS: &[&str] = &["--barcode", "--cartridge", "--generation"];
+
+/// A backticked span that is one of [`INIT_ONLY_FLAGS`] followed by a space
+/// and its value (`--barcode <sticker>`, `--cartridge B`): a `volume init`
+/// argument [`init_refusal_under_run`] names as the line that takes it. The
+/// flag alone is not one: `--cartridge` with no value does not parse.
+fn init_only_flag_with_value(span: &str) -> bool {
+    INIT_ONLY_FLAGS.iter().any(|f| {
+        span.strip_prefix(f)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+}
 
 /// `collection run`: the collection, then `--move-to`'s destination, checked
 /// before anything is read or staged; with `--init` the batch planned against
@@ -3461,6 +3475,60 @@ mod run_tests {
             }
             crate::cli::remedy_commands::assert_names_parsing_commands(&err, &[], &expected);
         }
+
+        // Negative case: only a flag that carries a value is a `volume init`
+        // line. The unwitnessed-displacement refusal names `--cartridge`
+        // alone ("re-run this init without `--cartridge`"), and `collection
+        // run --init` reaches it (the drive reads a serial, the row has none,
+        // and a live volume is mounted on it): that span is not a command and
+        // the refusal passes unchanged.
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO cartridges (barcode, media_type, nominal_capacity)
+             VALUES ('RUN1', 'LTO-6', 2500000000000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
+             VALUES ('L6-SEALED', 'lto', 'lto0', 'LTO-6', 2500000000000, 'initialized')",
+            [],
+        )
+        .unwrap();
+        let sealed = conn.last_insert_rowid();
+        let bound = crate::volume::binding::lookup_cartridge(&conn, None, Some("RUN1")).unwrap();
+        crate::volume::binding::bind_cartridge(
+            &conn,
+            sealed,
+            bound.row.as_ref(),
+            None,
+            crate::media::Generation::Lto6,
+            &crate::tape::mam::MamInfo::default(),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE volumes SET status = 'sealed' WHERE id = ?1",
+            rusqlite::params![sealed],
+        )
+        .unwrap();
+        let found = crate::volume::binding::lookup_cartridge(&conn, Some("MINE0001"), Some("RUN1"))
+            .unwrap();
+        let refusal = crate::volume::binding::refuse_unwitnessed_displacement(
+            &conn,
+            Some("MINE0001"),
+            found.row.as_ref(),
+        )
+        .expect_err("a serial the row cannot match witnesses nothing");
+        let text = refusal.to_string();
+        assert!(
+            text.contains("re-run this init without `--cartridge`"),
+            "positive control: the refusal names the bare flag: {text}"
+        );
+        let err = init_refusal_under_run(refusal, "keep", "RUN1").to_string();
+        assert_eq!(
+            err, text,
+            "a bare flag in backticks is no `volume init` line: the refusal passes unchanged"
+        );
     }
 
     /// A run whose write stops after its init leaves the volume initialized
