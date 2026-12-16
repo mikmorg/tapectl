@@ -2264,41 +2264,12 @@ mod tests {
         stray
     }
 
-    /// Whole files that are test modules: declared `#[cfg(test)]` from their
-    /// parent (or by `#[path]` from such a file), so they carry no `mod
-    /// tests` of their own to cut at, and would read as production. The
-    /// scans skip them; R13 checks each is there and was skipped, and that
-    /// this list is the shared walk's test-only set, so a new one not listed
-    /// fails R13.
-    /// (A `#[cfg(test)]` module inline in a file's production region, such
-    /// as write.rs's `shared_place_log`, is cut like any other, issue #654.)
-    const TEST_ONLY_FILES: &[&str] = &[
-        "cli/remedy_commands.rs",
-        "cli/test_support.rs",
-        "crypto/cctv_tests.rs",
-        "for_location/two_places_proofs.rs",
-        "staging/plaintext_audit.rs",
-        "staging/tar_stage_tests.rs",
-        "tape/fake.rs",
-        "volume/compression_proofs.rs",
-        "volume/cost_budget.rs",
-        "volume/range_carry_proofs.rs",
-        "volume/restore/fixture.rs",
-        "volume/restore/header_scan_tests.rs",
-        "volume/restore/heir_tests.rs",
-        "volume/restore/reader_tests.rs",
-        "volume/restore/repair_tests.rs",
-        "volume/restore/restore_tests.rs",
-        "volume/restore/restore_volume_tests.rs",
-        "volume/restore/short_ending_tests.rs",
-        "volume/restore/short_tape.rs",
-        "volume/restore/span_restore_tests.rs",
-        "volume/restore/utf8_tests.rs",
-        "volume/span_proofs.rs",
-    ];
-
-    /// Every `.rs` file under `src` but the [`TEST_ONLY_FILES`], as `(path
-    /// relative to src, production half)`.
+    /// Every production `.rs` file under `src`, as `(path relative to src,
+    /// production half)`: the shared walk's (issue #654), so the files only
+    /// `#[cfg(test)]` reaches (whole test modules, declared from their
+    /// parent) are skipped and a new file is read without a list edit
+    /// (review round 2's A3), with comment lines dropped as
+    /// [`production_half`] drops them.
     fn production_corpus() -> Vec<(String, String)> {
         crate::source_walk::production_sources()
             .into_iter()
