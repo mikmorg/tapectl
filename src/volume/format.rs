@@ -455,10 +455,20 @@ pub fn parse_seal_marker(raw: &str) -> Result<ParsedSeal> {
         .map_err(|e| TapectlError::Other(format!("seal marker: TOML parse failed: {e}")))?;
     let stated_ended_after = doc.seal.ended_after;
     let files = index_entries("seal marker", doc.files);
+    // A file_count no i32 holds is refused by name, never narrowed (R1,
+    // ADR-0012 Q61). A seal this tapectl must not read still comes back
+    // uninterpreted below, whatever it states (§1.2 rule 1), so the refusal
+    // waits for that check.
+    let file_count = i32::try_from(doc.seal.file_count).map_err(|_| {
+        TapectlError::Other(format!(
+            "seal marker: it states file_count = {}, which no tape holds",
+            doc.seal.file_count
+        ))
+    });
     let mut seal = ParsedSeal {
         volume: doc.seal.volume,
         layout_version: doc.seal.layout_version,
-        file_count: doc.seal.file_count as i32,
+        file_count: *file_count.as_ref().unwrap_or(&0),
         ended_after: stated_ended_after.and_then(|k| u64::try_from(k).ok()),
         sealed_at: doc.seal.sealed_at,
         front_index_sha256: doc.seal.front_index_sha256,
@@ -473,6 +483,7 @@ pub fn parse_seal_marker(raw: &str) -> Result<ParsedSeal> {
         seal.files = files.unwrap_or_default();
         return Ok(seal);
     }
+    file_count?;
     seal.files = files?;
     let broken = match stated_ended_after {
         // S1's "non-negative": a value u64 cannot hold is no ended_after.
@@ -1057,10 +1068,19 @@ pub fn parse_id_thunk_layout_pointers(raw: &str) -> Result<IdThunkLayoutPointers
     let body = toml_body(raw, "[layout]", "id thunk layout")?;
     let doc: IdThunkLayoutDoc = toml::from_str(body)
         .map_err(|e| TapectlError::Other(format!("id thunk layout: TOML parse failed: {e}")))?;
+    // A pointer no i32 holds is refused by name, never narrowed (R1, ADR-0012
+    // Q61): 4294967299 must not read as 3.
+    let pointer = |field: &str, v: i64| {
+        i32::try_from(v).map_err(|_| {
+            TapectlError::Other(format!(
+                "id thunk layout: {field} = {v}, which no file position on a tape has"
+            ))
+        })
+    };
     Ok(IdThunkLayoutPointers {
-        front_index: doc.layout.front_index as i32,
-        seal_marker: doc.layout.seal_marker as i32,
-        total_files: doc.layout.total_files as i32,
+        front_index: pointer("front_index", doc.layout.front_index)?,
+        seal_marker: pointer("seal_marker", doc.layout.seal_marker)?,
+        total_files: pointer("total_files", doc.layout.total_files)?,
     })
 }
 
@@ -2975,6 +2995,55 @@ cartridge_serial = \"SERIAL1\"
     }
 
     // --- id thunk layout pointers (the foreign-tape seal-position check, #27) --
+
+    /// R1 (ADR-0012 Q61): a pointer no i32 holds is refused naming its field,
+    /// never narrowed (4294967299 would read as 3). A value that fits parses.
+    #[test]
+    fn an_id_thunk_pointer_no_i32_holds_is_refused_by_field_name() {
+        let params = sample_id_thunk_params("RT04", "11111111-2222-3333-4444-555555555555");
+        let generated = generate_file0(&params);
+        assert!(
+            parse_id_thunk_layout_pointers(&generated).is_ok(),
+            "control"
+        );
+        for (field, line) in [
+            ("front_index", "front_index = 3\n"),
+            ("seal_marker", "seal_marker = 11\n"),
+            ("total_files", "total_files = 12\n"),
+        ] {
+            assert_eq!(generated.matches(line).count(), 1, "premise: {field}");
+            let fits = generated.replacen(line, &format!("{field} = 2147483647\n"), 1);
+            assert_eq!(
+                parse_id_thunk_layout_pointers(&fits).unwrap().total_files == 12,
+                field != "total_files"
+            );
+            let wrapped = generated.replacen(line, &format!("{field} = 4294967299\n"), 1);
+            let err = parse_id_thunk_layout_pointers(&wrapped)
+                .expect_err("a pointer past i32 is refused")
+                .to_string();
+            assert!(err.contains(field), "{err}");
+            assert!(err.contains("4294967299"), "{err}");
+        }
+    }
+
+    /// R1 (ADR-0012 Q61): the seal's file_count, same rule.
+    #[test]
+    fn a_seal_file_count_no_i32_holds_is_refused_by_field_name() {
+        let files = sample_files();
+        let seal = generate_seal_marker("RT01", files.len() as i32, "deadbeef", &files);
+        let line = format!("file_count = {}\n", files.len());
+        assert_eq!(seal.matches(&line).count(), 1, "premise: {seal}");
+        assert_eq!(
+            parse_seal_marker(&seal).unwrap().file_count,
+            files.len() as i32
+        );
+        let wrapped = seal.replacen(&line, "file_count = 4294967299\n", 1);
+        let err = parse_seal_marker(&wrapped)
+            .expect_err("a file_count past i32 is refused")
+            .to_string();
+        assert!(err.contains("seal marker"), "{err}");
+        assert!(err.contains("file_count = 4294967299"), "{err}");
+    }
 
     #[test]
     fn id_thunk_layout_pointers_round_trip_through_the_parser() {
