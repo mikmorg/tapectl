@@ -99,12 +99,9 @@ pub(super) struct Outcome {
     pub restored: usize,
     /// tar's own complaints, repeated (invariant 6: not the verdict).
     pub tar_said: Vec<String>,
-    /// A tar run ended with a status other than 0 (or on a signal). Not the
-    /// verdict while the check on disk runs; without it (`--no-file-check`)
-    /// it is the only word on what tar made (ADR-0012 items 301 and 347 R1).
-    pub tar_failed: bool,
     /// A tar run tapectl did not cut itself ended with a status other than 0
-    /// (or on a signal): what `--no-file-check` takes for tar failing. A run
+    /// (or on a signal): what `--no-file-check` takes for tar failing (not the
+    /// verdict while the check on disk runs; items 301 and 347 R1). A run
     /// closed at a damaged slice is not one: its lost member is in `lost`,
     /// which the repair fills and checks (ADR-0012 item 352, Q55; items 301
     /// and 347 Q16).
@@ -781,7 +778,6 @@ pub(super) fn run(
         lost,
         restored,
         tar_said,
-        tar_failed,
         tar_failed_uncut,
         root,
     })
