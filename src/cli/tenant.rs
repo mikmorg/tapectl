@@ -207,7 +207,7 @@ pub fn run(
                         // Issue #363: `escrow` for the escrow key, as `key
                         // list` shows it (#350); its stored type is `primary`.
                         crate::cli::key::displayed_key_type(key),
-                        &key.fingerprint[..20],
+                        crate::cli::key::truncate_fingerprint(&key.fingerprint),
                         key.is_active,
                     );
                 }

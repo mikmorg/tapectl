@@ -1405,9 +1405,9 @@ fn every_tenants_keys_table(keys: &[(String, EncryptionKey)]) -> String {
     )
 }
 
-fn truncate_fingerprint(fp: &str) -> String {
-    if fp.len() > 24 {
-        format!("{}...", &fp[..24])
+pub(crate) fn truncate_fingerprint(fp: &str) -> String {
+    if fp.chars().count() > 24 {
+        format!("{}...", fp.chars().take(24).collect::<String>())
     } else {
         fp.to_string()
     }

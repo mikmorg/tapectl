@@ -104,3 +104,64 @@ fn reassigning_a_tenant_to_itself_is_refused() {
     assert_eq!(events(&home), before);
 }
 
+/// Q68: the operator tenant is never deleted (its keys are the operator
+/// recipients every tape's envelope rests on), in a real run or a dry run.
+#[test]
+fn the_operator_tenant_cannot_be_deleted() {
+    let home = home_with(&[]);
+    let op: String = db(home.path())
+        .query_row("SELECT name FROM tenants WHERE is_operator = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let before = events(&home);
+    for args in [
+        vec!["tenant", "delete", op.as_str()],
+        vec!["tenant", "delete", op.as_str(), "--dry-run"],
+    ] {
+        let out = run(home.path(), &args);
+        assert!(!out.status.success(), "{args:?}\n{}", shown(&out));
+        assert!(stderr(&out).contains("operator"), "{}", shown(&out));
+    }
+    assert_eq!(events(&home), before);
+    assert_eq!(
+        count(
+            &db(home.path()),
+            "SELECT COUNT(*) FROM tenants WHERE is_operator = 1 AND status = 'active'"
+        ),
+        1
+    );
+    // positive control: an ordinary tenant is still deletable.
+    ok(home.path(), &["tenant", "add", "plain"]);
+    ok(home.path(), &["tenant", "delete", "plain"]);
+}
+
+/// Q72 (U11): `tenant info` shows a fingerprint as `key list` does: 24
+/// characters and an ellipsis, and a short fingerprint does not panic.
+#[test]
+fn tenant_info_truncates_a_fingerprint_as_key_list_does() {
+    let home = home_with(&["alice"]);
+    let fp: String = db(home.path())
+        .query_row(
+            "SELECT k.fingerprint FROM encryption_keys k JOIN tenants t ON t.id = k.tenant_id
+             WHERE t.name = 'alice' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let want = format!("{}...", &fp[..24]);
+    let info = cli::stdout(&ok(home.path(), &["tenant", "info", "alice"]));
+    let list = cli::stdout(&ok(home.path(), &["key", "list", "--tenant", "alice"]));
+    assert!(info.contains(&want), "{info}");
+    assert!(list.contains(&want), "{list}");
+    // A hand-edited short fingerprint must not crash `tenant info`.
+    db(home.path())
+        .execute(
+            "UPDATE encryption_keys SET fingerprint = 'short' || id
+             WHERE tenant_id = (SELECT id FROM tenants WHERE name = 'alice')",
+            [],
+        )
+        .unwrap();
+    let out = run(home.path(), &["tenant", "info", "alice"]);
+    assert!(out.status.success(), "{}", shown(&out));
+}

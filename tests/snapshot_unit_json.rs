@@ -168,3 +168,19 @@ fn discover_json_names_a_skipped_root() {
     assert_eq!(v["skipped_roots"][0], "/nonexistent-watch-root", "{v}");
 }
 
+/// Q72 (U10): a lookup that fails for any reason but "no such row" is that
+/// error, not "not found" (a busy catalog must exit 75, not 2). A catalog
+/// whose `snapshots` table cannot be read stands in for it.
+#[test]
+fn snapshot_diff_does_not_call_a_catalog_error_not_found() {
+    let (home, _root) = unit_with_two_versions();
+    db(home.path())
+        .execute_batch("ALTER TABLE snapshots RENAME TO snapshots_hidden")
+        .unwrap();
+    let out = run(
+        home.path(),
+        &["snapshot", "diff", "u1", "--v1", "1", "--v2", "2"],
+    );
+    assert!(!out.status.success());
+    assert!(!stderr(&out).contains("not found"), "{}", shown(&out));
+}
