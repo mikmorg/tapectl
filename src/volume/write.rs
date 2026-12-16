@@ -924,7 +924,7 @@ fn bind_late(
     // is committed, so there is no larger unit of work to join — but the
     // displacement bookkeeping inside `bind_cartridge` is still all-or-
     // nothing.
-    let tx = conn.unchecked_transaction()?;
+    let tx = crate::db::busy::immediate_tx(conn)?;
     let bound = binding::bind_cartridge(
         &tx,
         volume_id,
@@ -12294,6 +12294,62 @@ mod tests {
             // V2 now holds the live mount on the cartridge V1 was displaced
             // from.
             assert_eq!(bound_barcode(&conn, v2_id).as_deref(), Some("A001L6"));
+        }
+
+        /// Round-4 W1, busy.rs rule 2: binding a serial the catalog does not
+        /// know starts with a read (`register_from_chip`). Another command
+        /// holding the write lock for 300 ms, well inside `busy_timeout`,
+        /// must be waited out, not fail the bind at once.
+        #[test]
+        fn bind_late_waits_out_a_writer_instead_of_failing() {
+            let bind_unknown = |hold: Option<std::time::Duration>| {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let db_file = tmp.path().join("tapectl.db");
+                let conn = crate::db::open(&db_file).unwrap();
+                conn.execute(
+                    "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                          capacity_bytes, status)
+                     VALUES ('V-NEW', 'lto', 'lto0', 'LTO-6', 2500000000000, 'initialized')",
+                    [],
+                )
+                .unwrap();
+                let volume_id = conn.last_insert_rowid();
+                let holder = hold.map(|hold| {
+                    let path = db_file.clone();
+                    let (ready, held) = std::sync::mpsc::channel();
+                    let h = std::thread::spawn(move || {
+                        let c = Connection::open(&path).unwrap();
+                        c.execute_batch("BEGIN IMMEDIATE").unwrap();
+                        c.execute(
+                            "INSERT INTO tenants (name, is_operator, status) \
+                             VALUES ('holder', 0, 'active')",
+                            [],
+                        )
+                        .unwrap();
+                        ready.send(()).unwrap();
+                        std::thread::sleep(hold);
+                        c.execute_batch("COMMIT").unwrap();
+                    });
+                    held.recv().unwrap();
+                    h
+                });
+                let r = bind_late(
+                    &conn,
+                    volume_id,
+                    "V-NEW",
+                    &det_with_serial(Some("SER-UNKNOWN")),
+                    Some("LTO-6"),
+                    "LTO-6",
+                );
+                if let Some(h) = holder {
+                    h.join().unwrap();
+                }
+                r
+            };
+            // Positive control: with no other writer the same call binds.
+            assert!(bind_unknown(None).unwrap().is_some());
+            let r = bind_unknown(Some(std::time::Duration::from_millis(300)));
+            assert!(r.is_ok(), "the bind waits for the lock: {r:?}");
         }
 
         /// Issue #154, the ordering fix: a `volume_write` refused before the
