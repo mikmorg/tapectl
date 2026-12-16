@@ -2786,4 +2786,138 @@ mod tests {
             assert!(staged[0].is_some() && staged[1].is_none(), "{staged:?}");
         }
     }
+
+    /// Issue #476 (ADR-0012 2026-10-06 item 15) for the recovery reader:
+    /// `volume read-slices` and `volume compact-read` refuse a tape needing a
+    /// feature this tapectl does not know, from File 0's one read, before
+    /// any content file is read (the rule's verify half is in
+    /// `volume::verify`'s tests).
+    mod requires_fence {
+        use super::*;
+        use crate::tape::fake::Op;
+        use crate::volume::test_support::requires_fence::*;
+        use crate::volume::test_support::{contact_rows, fake_store};
+
+        // ── volume read-slices ──
+
+        #[test]
+        fn read_slices_refuses_a_tape_requiring_an_unknown_feature_before_reading_a_slice() {
+            let (conn, volume_id, fake) = fixture("RQ-RS", UNKNOWN);
+            let mut store = fake_store(&fake);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = config_with_staging(tmp.path());
+
+            let err = read_slices(
+                &conn,
+                &config,
+                "RQ-RS",
+                "lv-unit",
+                None,
+                &mut store,
+                site(Operation::VolumeReadSlices),
+            )
+            .unwrap_err()
+            .to_string();
+            assert_refusal(&err, &fake);
+            assert_only_file0_was_read(&fake);
+            let staged: Option<String> = conn
+                .query_row("SELECT staging_path FROM stage_slices", [], |r| r.get(0))
+                .unwrap();
+            assert!(staged.is_none(), "nothing was staged: {staged:?}");
+            assert_eq!(
+                std::fs::read_dir(tmp.path()).unwrap().count(),
+                0,
+                "no staging directory was made"
+            );
+            let contacts = contact_rows(&conn);
+            assert_eq!(contacts.len(), 1, "{contacts:?}");
+            assert_eq!(contacts[0].0, "volume read-slices");
+            assert_eq!(contacts[0].1, Some(volume_id));
+            assert_eq!(contacts[0].2.as_deref(), Some("failed"));
+        }
+
+        /// The positive control: a File 0 requiring only what this tapectl
+        /// knows reads and stages the slice.
+        #[test]
+        fn read_slices_of_a_tape_requiring_nothing_stages_the_slice_as_before() {
+            let (conn, _, fake) = fixture("RQ-RSOK", STATED);
+            let mut store = fake_store(&fake);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = config_with_staging(tmp.path());
+            let report = read_slices(
+                &conn,
+                &config,
+                "RQ-RSOK",
+                "lv-unit",
+                None,
+                &mut store,
+                site(Operation::VolumeReadSlices),
+            )
+            .unwrap();
+            assert_eq!(report.slices_read, 1);
+            assert!(
+                fake.ops().contains(&Op::Read(4)),
+                "the slice was read: {:?}",
+                fake.ops()
+            );
+        }
+
+        // ── volume compact-read ──
+
+        #[test]
+        fn compact_read_refuses_a_tape_requiring_an_unknown_feature_before_reading_a_slice() {
+            let (conn, volume_id, fake) = fixture("RQ-CR", UNKNOWN);
+            let mut store = fake_store(&fake);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = config_with_staging(tmp.path());
+
+            let err = compact_read(
+                &conn,
+                &config,
+                "RQ-CR",
+                &mut store,
+                site(Operation::VolumeCompactRead),
+            )
+            .unwrap_err()
+            .to_string();
+            assert_refusal(&err, &fake);
+            assert_only_file0_was_read(&fake);
+            let staged: Option<String> = conn
+                .query_row("SELECT staging_path FROM stage_slices", [], |r| r.get(0))
+                .unwrap();
+            assert!(staged.is_none(), "nothing was staged: {staged:?}");
+            assert_eq!(
+                std::fs::read_dir(tmp.path()).unwrap().count(),
+                0,
+                "no compact directory was made"
+            );
+            let contacts = contact_rows(&conn);
+            assert_eq!(contacts.len(), 1, "{contacts:?}");
+            assert_eq!(contacts[0].0, "volume compact-read");
+            assert_eq!(contacts[0].1, Some(volume_id));
+            assert_eq!(contacts[0].2.as_deref(), Some("failed"));
+        }
+
+        #[test]
+        fn compact_read_of_a_tape_requiring_nothing_reads_the_slice_as_before() {
+            let (conn, _, fake) = fixture("RQ-CROK", STATED);
+            let mut store = fake_store(&fake);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = config_with_staging(tmp.path());
+            let report = compact_read(
+                &conn,
+                &config,
+                "RQ-CROK",
+                &mut store,
+                site(Operation::VolumeCompactRead),
+            )
+            .unwrap();
+            assert_eq!(report.slices_read, 1);
+            assert!(
+                fake.ops().contains(&Op::Read(4)),
+                "the slice was read: {:?}",
+                fake.ops()
+            );
+        }
+    }
 }

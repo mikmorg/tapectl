@@ -392,7 +392,9 @@ pub(in crate::volume) fn fw_put_file(store: &mut MemStore, position: usize, byte
 /// the ways File 0 fails to identify it.
 pub(in crate::volume) mod requires_fence {
     use super::*;
-    use crate::tape::fake::FakeTape;
+    use std::path::Path;
+
+    use crate::tape::fake::{FakeTape, Op};
     use crate::volume::format::rewrite_file0;
 
     /// How a File 0 states what it requires (ADR-0012 item 336): one
@@ -429,5 +431,43 @@ pub(in crate::volume) mod requires_fence {
             }
             File0Fails::Unreadable => fake.state().unreadable.push(0),
         }
+    }
+
+    pub(in crate::volume) const UNKNOWN: &str = "\nrequires = [\"unknown-feature\"]\n";
+
+    /// The refusal `check_id_thunk_readable` gives the File 0 now on the tape.
+    fn expected_refusal(fake: &FakeTape) -> String {
+        let file0 = fake.state().files[0].clone();
+        crate::volume::format::check_id_thunk_readable(&String::from_utf8_lossy(&file0))
+            .expect_err("the fixture's File 0 is fenced")
+            .to_string()
+    }
+
+    pub(in crate::volume) fn assert_refusal(err: &str, fake: &FakeTape) {
+        assert!(err.contains("\"unknown-feature\""), "{err}");
+        assert!(err.contains("newer tapectl"), "{err}");
+        assert_eq!(err, expected_refusal(fake), "the text raw and rebuild give");
+    }
+
+    /// File 0 was read, once, and nothing else was: no front index, no
+    /// slice, no seal.
+    pub(in crate::volume) fn assert_only_file0_was_read(fake: &FakeTape) {
+        let ops = fake.ops();
+        assert_eq!(
+            ops.iter().filter(|o| **o == Op::ReadHead(0)).count(),
+            1,
+            "File 0, once: {ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .all(|o| matches!(o, Op::Rewind | Op::ReadHead(0))),
+            "the tape was asked for more than File 0: {ops:?}"
+        );
+    }
+
+    pub(in crate::volume) fn config_with_staging(dir: &Path) -> Config {
+        let mut config = Config::default();
+        config.staging.directory = dir.to_string_lossy().into_owned();
+        config
     }
 }

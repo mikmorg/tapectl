@@ -3512,11 +3512,11 @@ mod tests {
     }
 
     mod requires_fence {
-        use super::super::super::test_support::requires_fence::{
-            fail_file0, fixture, File0Fails, STATED,
-        };
+        use super::super::super::test_support::mem_store_v2_tape_identified;
+        use super::super::super::test_support::requires_fence::*;
         use super::*;
-        use crate::tape::fake::Op;
+        use crate::tape::fake::{FakeTape, Op};
+        use crate::volume::format::rewrite_file0;
 
         // --- ADR-0012 item 344: the reads verify and identify make --------
         //
@@ -3636,6 +3636,535 @@ mod tests {
             assert!(text.contains("RQ-PINID"), "{text}");
             assert_eq!(journal.calls, [Call::ReadFileHead(0)]);
             assert_eq!(fake.ops(), [Op::ReadHead(0)]);
+        }
+
+        // --- issue #476: a tape's `requires` is checked before its content is read ---
+
+        // ADR-0012 2026-10-06 item 15: every reader refuses a tape needing a
+        // feature it does not know. `volume verify`, `volume read-slices` and
+        // `volume compact-read` read File 0 at contact for identity only; they
+        // now take its claims from the same read (`File0Facts::readable`) and
+        // refuse with the text `restore raw-volume` and `catalog rebuild` give,
+        // before any content file is read. Each test runs on a `FakeTape`, so
+        // "File 0 was the only file the tape was asked for" is read off the
+        // recorded head motion.
+
+        fn count(conn: &Connection, table: &str) -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        }
+
+        // ── volume verify ──
+
+        /// THE acceptance test for `volume verify` (#476): the refusal is an
+        /// `Err` before the session row exists, so it records no evidence and
+        /// quarantines nothing, and `volume verify` exits 3 (inconclusive) —
+        /// a tape this tapectl cannot read is not a medium proven bad.
+        #[test]
+        fn verify_refuses_a_tape_requiring_an_unknown_feature_and_records_no_evidence() {
+            for tier in [Tier::Integrity, Tier::Navigable] {
+                let (conn, volume_id, fake) = fixture("RQ-V", UNKNOWN);
+                let mut store = fake_store(&fake);
+                let err = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RQ-V",
+                    volume_id,
+                    4096,
+                    tier,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_err();
+                let text = err.to_string();
+                let code = crate::error::ErrorContract::Verify.exit_code(&anyhow::Error::from(err));
+                let err = text;
+                assert_refusal(&err, &fake);
+                assert_only_file0_was_read(&fake);
+                assert_eq!(count(&conn, "verification_sessions"), 0, "{tier:?}");
+                assert_eq!(count(&conn, "verification_results"), 0, "{tier:?}");
+                let (status, condition): (String, String) = conn
+                    .query_row(
+                        "SELECT status, observed_condition FROM volumes WHERE id = ?1",
+                        params![volume_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (status.as_str(), condition.as_str()),
+                    ("active", "ok"),
+                    "{tier:?}: nothing about the volume moved"
+                );
+                assert_eq!(
+                    code,
+                    crate::error::EXIT_VERIFY_INCONCLUSIVE,
+                    "{tier:?}: inconclusive, not 'the medium is bad'"
+                );
+                assert_ne!(code, crate::error::EXIT_VERIFY_MEDIUM_BAD);
+                let contacts = contact_rows(&conn);
+                assert_eq!(contacts.len(), 1, "{contacts:?}");
+                assert_eq!(contacts[0].1, Some(volume_id));
+                assert_eq!(contacts[0].2.as_deref(), Some("failed"));
+                assert!(
+                    contacts[0]
+                        .3
+                        .as_deref()
+                        .is_some_and(|d| d.contains("unknown-feature")),
+                    "{contacts:?}"
+                );
+            }
+        }
+
+        /// A `requires` that is not a list is refused the same way.
+        #[test]
+        fn verify_refuses_a_requires_that_is_not_a_list() {
+            let (conn, volume_id, fake) = fixture("RQ-VL", "\nrequires = \"parts\"\n");
+            let mut store = fake_store(&fake);
+            let err = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "RQ-VL",
+                volume_id,
+                4096,
+                Tier::Integrity,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("TOML parse failed"), "{err}");
+            assert_only_file0_was_read(&fake);
+            assert_eq!(count(&conn, "verification_sessions"), 0);
+        }
+
+        /// No label: File 0 is read ONCE by `identify` and the contact's own
+        /// read is served from those bytes, so the fence adds no read; the
+        /// contact names the volume File 0 identified and closes `failed`.
+        #[test]
+        fn a_verify_with_no_label_refuses_a_tape_requiring_an_unknown_feature() {
+            let (conn, volume_id, fake) = fixture("RQ-VLD", UNKNOWN);
+            let mut store = fake_store(&fake);
+            let err = verify_loaded_with_store(
+                &conn,
+                &mut store,
+                4096,
+                Tier::Integrity,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap_err()
+            .to_string();
+            assert_refusal(&err, &fake);
+            assert_only_file0_was_read(&fake);
+            assert_eq!(count(&conn, "verification_sessions"), 0);
+            let contacts = contact_rows(&conn);
+            assert_eq!(contacts.len(), 1, "{contacts:?}");
+            assert_eq!(contacts[0].1, Some(volume_id), "the volume File 0 named");
+            assert_eq!(contacts[0].2.as_deref(), Some("failed"));
+        }
+
+        /// The positive control: a File 0 requiring only what this tapectl
+        /// knows verifies as before, on the same fixture, and reads more than
+        /// File 0.
+        #[test]
+        fn verify_of_a_tape_requiring_nothing_passes_as_before() {
+            let (conn, volume_id, fake) = fixture("RQ-VOK", STATED);
+            let mut store = fake_store(&fake);
+            let report = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "RQ-VOK",
+                volume_id,
+                4096,
+                Tier::Integrity,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap();
+            assert_eq!(report.failed, 0, "{:?}", report.mismatches);
+            assert!(
+                fake.ops().iter().any(|o| matches!(o, Op::Read(_))),
+                "the content was read: {:?}",
+                fake.ops()
+            );
+            let outcome: String = conn
+                .query_row("SELECT outcome FROM verification_sessions", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(outcome, "passed");
+        }
+
+        /// DI-2 (#613; `volume-format-v3.md` §1.2 rule 2): a File 0 that
+        /// reads but does not parse is a damaged File 0, warned about and not
+        /// refused. The verify runs, by the seal, as it does when File 0 does
+        /// not read. The quick verify reads no content file and passes; the
+        /// full one hashes File 0 against File 3 (§6 step 4) and finds the
+        /// damage as the bytes it is, a content hash mismatch at file 0,
+        /// which quarantines as any file whose bytes changed on the tape does.
+        #[test]
+        fn verify_of_a_tape_whose_file0_does_not_parse_is_warned_about_and_runs() {
+            for (tier, outcome_wanted, condition_wanted) in [
+                (Tier::Navigable, "passed", "ok"),
+                (Tier::Integrity, "failed", "quarantined"),
+            ] {
+                let (conn, volume_id, fake) = fixture(
+                    "RQ-VD",
+                    "\nrequires = [\"mlkem768x25519\"]\n!! damaged !!\n",
+                );
+                let mut store = fake_store(&fake);
+                let (report, heard) = crate::progress::heard::during(|| {
+                    volume_verify_with_store(
+                        &conn,
+                        &mut store,
+                        "RQ-VD",
+                        volume_id,
+                        4096,
+                        tier,
+                        site(Operation::VolumeVerify),
+                    )
+                });
+                let report =
+                    report.unwrap_or_else(|e| panic!("{tier:?}: a damaged File 0 stopped it: {e}"));
+                assert_eq!(
+                    heard.count("File 0 does not parse").0,
+                    1,
+                    "{:?}",
+                    heard.stderr
+                );
+                let (outcome, kinds, condition) = verify_left(&conn, volume_id, &report);
+                assert_eq!(outcome, outcome_wanted, "{tier:?}: {:?}", report.mismatches);
+                assert_eq!(condition, condition_wanted, "{tier:?}");
+                match tier {
+                    Tier::Navigable => assert!(kinds.is_empty(), "{kinds:?}"),
+                    Tier::Integrity => {
+                        assert_eq!(kinds, ["content_hash_mismatch"], "{:?}", report.mismatches);
+                        assert_eq!(report.mismatches[0].position, 0);
+                    }
+                }
+            }
+        }
+
+        /// DI-2's rule 2, second half: with File 0 damaged, the seal's own
+        /// `requires` decides. A seal that states a feature this tapectl does
+        /// not know is the chain walk's `SealUnreadable`: the verify runs,
+        /// records its session, and quarantines nothing (rule 1: a refusal is
+        /// never evidence against the medium).
+        #[test]
+        fn verify_of_a_damaged_file0_leaves_the_seals_requires_to_decide() {
+            let (conn, volume_id, fake) = fixture(
+                "RQ-VDS",
+                "\nrequires = [\"mlkem768x25519\"]\n!! damaged !!\n",
+            );
+            let seal_position = fake.state().files.len() - 1;
+            let old = fake.state().files[seal_position].clone();
+            fake.state().files[seal_position] = rewrite_file0(&old, STATED, UNKNOWN);
+            let mut store = fake_store(&fake);
+            let report = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "RQ-VDS",
+                volume_id,
+                4096,
+                Tier::Navigable,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap_or_else(|e| panic!("a damaged File 0 stopped it: {e}"));
+            assert_eq!(report.failed, 1, "{:?}", report.mismatches);
+            assert_eq!(report.mismatches[0].kind, MismatchKind::SealUnreadable);
+            assert!(
+                report.mismatches[0].actual.contains("unknown-feature"),
+                "{:?}",
+                report.mismatches
+            );
+            assert!(
+                report.quarantine.is_none(),
+                "never evidence of a bad medium"
+            );
+            assert_eq!(count(&conn, "verification_sessions"), 1);
+        }
+
+        /// What any verify left in the catalog, for every volume: sessions,
+        /// result rows, and quarantined volumes.
+        fn recorded(conn: &Connection) -> (i64, i64, i64) {
+            (
+                count(conn, "verification_sessions"),
+                count(conn, "verification_results"),
+                conn.query_row(
+                    "SELECT COUNT(*) FROM volumes WHERE observed_condition = 'quarantined'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            )
+        }
+
+        /// #164 with File 0 unable to say which volume this is (#613, after
+        /// DI-2): verify `L6-B` with the tape of another volume, `L6-A`, in
+        /// the drive, its File 0 damaged or unreadable, and no chip serial.
+        /// Nothing on the tape shows it to be `L6-B` (its seal names `L6-A`),
+        /// so the verify ends in an `Err` and records NOTHING against either
+        /// volume: no session, no result, no quarantine.
+        #[test]
+        fn a_verify_of_another_volumes_tape_whose_file0_fails_records_nothing() {
+            const OTHER_UUID: &str = "99999999-8888-7777-6666-555555555555";
+            for how in [File0Fails::Damaged, File0Fails::Unreadable] {
+                for tier in [Tier::Integrity, Tier::Navigable] {
+                    let (conn, b, _own) = loaded_fixture("L6-B");
+                    // The innocent volume whose tape is actually loaded.
+                    conn.execute(
+                        "INSERT INTO volumes (label, uuid, backend_type, backend_name, media_type,
+                                              capacity_bytes, status)
+                         VALUES ('L6-A', ?1, 'lto', 'lto0', 'LTO-6', 2500000000000, 'active')",
+                        params![OTHER_UUID],
+                    )
+                    .unwrap();
+                    let good = b"intact slice bytes, repeated a few times. ".repeat(4);
+                    let mem = mem_store_v2_tape_identified("L6-A", OTHER_UUID, None, &good, &good);
+                    let fake = FakeTape::with_files(mem.files.clone(), 4096);
+                    fail_file0(&fake, how);
+                    let mut store = fake_store(&fake);
+                    let err = volume_verify_with_store(
+                        &conn,
+                        &mut store,
+                        "L6-B",
+                        b,
+                        4096,
+                        tier,
+                        site(Operation::VolumeVerify),
+                    )
+                    .expect_err("nothing showed the tape to be L6-B")
+                    .to_string();
+                    assert!(
+                        err.contains("nothing on the tape showed it to be volume \"L6-B\""),
+                        "{how:?} {tier:?}: {err}"
+                    );
+                    assert_eq!(recorded(&conn), (0, 0, 0), "{how:?} {tier:?}: recorded");
+                }
+            }
+        }
+
+        /// The seal's half of the rule: on this volume's own tape with File 0
+        /// damaged or unreadable and no chip serial, a seal whose `volume`
+        /// names ANOTHER label does not identify it, and nothing is recorded.
+        /// The positive control: the same tape with the seal naming `L6-B`
+        /// is identified by it, and the verify records its session.
+        #[test]
+        fn a_seal_that_names_another_label_does_not_identify_the_tape() {
+            for how in [File0Fails::Damaged, File0Fails::Unreadable] {
+                let (conn, b, fake) = loaded_fixture("L6-B");
+                fail_file0(&fake, how);
+                let seal_position = fake.state().files.len() - 1;
+                let old = fake.state().files[seal_position].clone();
+                fake.state().files[seal_position] =
+                    rewrite_file0(&old, "volume = \"L6-B\"", "volume = \"L6-A\"");
+                let mut store = fake_store(&fake);
+                let err = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "L6-B",
+                    b,
+                    4096,
+                    Tier::Navigable,
+                    site(Operation::VolumeVerify),
+                )
+                .expect_err("a seal naming L6-A does not identify L6-B")
+                .to_string();
+                assert!(
+                    err.contains("nothing on the tape showed it to be volume \"L6-B\""),
+                    "{how:?}: {err}"
+                );
+                assert_eq!(recorded(&conn), (0, 0, 0), "{how:?}");
+
+                let (conn, b, fake) = loaded_fixture("L6-B");
+                fail_file0(&fake, how);
+                let mut store = fake_store(&fake);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "L6-B",
+                    b,
+                    4096,
+                    Tier::Navigable,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_or_else(|e| panic!("{how:?}: the seal names L6-B: {e}"));
+                assert_eq!(report.failed, 0, "{how:?}: {:?}", report.mismatches);
+                assert_eq!(count(&conn, "verification_sessions"), 1, "{how:?}");
+            }
+        }
+
+        /// The state verify left: the session's outcome and the volume's
+        /// condition; and the mismatch kinds the report carries (a mismatch
+        /// at a metadata position has no `verification_results` row).
+        fn verify_left(
+            conn: &Connection,
+            volume_id: i64,
+            report: &VerifyReport,
+        ) -> (String, Vec<&'static str>, String) {
+            let outcome: String = conn
+                .query_row("SELECT outcome FROM verification_sessions", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let kinds = report.mismatches.iter().map(|m| m.kind.label()).collect();
+            let condition: String = conn
+                .query_row(
+                    "SELECT observed_condition FROM volumes WHERE id = ?1",
+                    params![volume_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (outcome, kinds, condition)
+        }
+
+        /// DI-5 (#613; `volume-format-v3.md` §6 steps 1 and 2): a File 3 that
+        /// reads but is not the one the seal binds (here: altered so it no
+        /// longer parses) is the tape's two ends disagreeing. Verify makes its
+        /// session, hashes File 3 against the seal BEFORE parsing it, records
+        /// a failed verification and quarantines, as the chain walk does for
+        /// `front_index_diverges_from_seal` wherever it meets it.
+        #[test]
+        fn verify_of_a_tape_whose_file3_was_altered_fails_and_quarantines() {
+            for tier in [Tier::Integrity, Tier::Navigable] {
+                let (conn, volume_id, fake) = fixture("RQ-F3", STATED);
+                {
+                    // Its `[index]` header damaged in place, same length: File 3
+                    // still reads, and no longer parses.
+                    let mut state = fake.state();
+                    let f3 = &mut state.files[3];
+                    let at = f3
+                        .windows(7)
+                        .position(|w| w == b"[index]")
+                        .expect("premise: File 3 has its [index] table");
+                    f3[at..at + 7].copy_from_slice(b"!!!!!!!");
+                }
+                let mut store = fake_store(&fake);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RQ-F3",
+                    volume_id,
+                    4096,
+                    tier,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_or_else(|e| panic!("{tier:?}: no verdict was recorded: {e}"));
+                assert!(report.failed > 0, "{tier:?}: {report:?}");
+                let (outcome, kinds, condition) = verify_left(&conn, volume_id, &report);
+                assert_eq!(outcome, "failed", "{tier:?}");
+                assert!(
+                    kinds.contains(&"front_index_diverges_from_seal"),
+                    "{tier:?}: {kinds:?}"
+                );
+                assert_eq!(condition, "quarantined", "{tier:?}");
+            }
+        }
+
+        /// Item 347 R3 and item 349 Q33: a File 3 that parses and breaks the
+        /// self-consistency rules (an entry gone, a gap in its positions) is
+        /// still the Layout this verify walks, as it was before the tape map
+        /// judged consistency: the walk records `front_index_inconsistent`,
+        /// which proves the medium bad. The map's `Inconsistent` is not
+        /// verify's damaged File 3 (`front_index_unreadable`).
+        #[test]
+        fn verify_of_a_tape_whose_file3_is_inconsistent_records_it_and_quarantines() {
+            for tier in [Tier::Integrity, Tier::Navigable] {
+                let (conn, volume_id, fake) = fixture("RQ-F3I", STATED);
+                {
+                    let mut state = fake.state();
+                    state.files[3] = tape_map::tests::without_entry(&state.files[3], 4);
+                }
+                let mut store = fake_store(&fake);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RQ-F3I",
+                    volume_id,
+                    4096,
+                    tier,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_or_else(|e| panic!("{tier:?}: no verdict was recorded: {e}"));
+                let (outcome, kinds, condition) = verify_left(&conn, volume_id, &report);
+                assert_eq!(outcome, "failed", "{tier:?}");
+                assert!(
+                    kinds.contains(&"front_index_inconsistent"),
+                    "{tier:?}: {kinds:?}"
+                );
+                assert!(
+                    !kinds.contains(&"front_index_unreadable"),
+                    "{tier:?}: not a damaged File 3: {kinds:?}"
+                );
+                assert_eq!(condition, "quarantined", "{tier:?}");
+            }
+        }
+
+        /// DI-5: a File 3 that does not read at all is a failed verification
+        /// recorded with `front_index_unreadable`, which (like every read that
+        /// never delivered the bytes, issue #239) says nothing about what the
+        /// bytes are: the session fails and the volume is NOT quarantined, as
+        /// the chain walk already judges this kind (`proves_medium_bad`).
+        #[test]
+        fn verify_of_a_tape_whose_file3_does_not_read_records_a_failed_session() {
+            for tier in [Tier::Integrity, Tier::Navigable] {
+                let (conn, volume_id, fake) = fixture("RQ-F3U", STATED);
+                fake.state().unreadable.push(3);
+                let mut store = fake_store(&fake);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RQ-F3U",
+                    volume_id,
+                    4096,
+                    tier,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_or_else(|e| panic!("{tier:?}: no verdict was recorded: {e}"));
+                assert!(report.failed > 0, "{tier:?}: {report:?}");
+                let (outcome, kinds, condition) = verify_left(&conn, volume_id, &report);
+                assert_eq!(outcome, "failed", "{tier:?}");
+                assert_eq!(kinds, ["front_index_unreadable"], "{tier:?}");
+                assert_eq!(condition, "ok", "{tier:?}: not evidence against the medium");
+            }
+        }
+
+        /// A seal marker (not File 0) that requires an unknown feature is
+        /// the chain walk's finding, as it was: the verify RUNS, records its
+        /// session, and reports `SealUnreadable` — inconclusive, never
+        /// evidence against the medium (ADR-0012 item 15). The File 0 fence
+        /// leaves it alone.
+        #[test]
+        fn a_seal_only_refusal_is_still_the_chain_walks_finding() {
+            let (conn, volume_id, fake) = fixture("RQ-VS", STATED);
+            let seal_position = fake.state().files.len() - 1;
+            let old = fake.state().files[seal_position].clone();
+            // The seal states 2.2.0's `requires = ["mlkem768x25519"]` (item 336).
+            let text = String::from_utf8_lossy(&old).to_string();
+            let stated = [STATED]
+                .into_iter()
+                .find(|s| text.contains(s))
+                .expect("the seal states requires");
+            fake.state().files[seal_position] = rewrite_file0(&old, stated, UNKNOWN);
+            let mut store = fake_store(&fake);
+            let report = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "RQ-VS",
+                volume_id,
+                4096,
+                Tier::Navigable,
+                site(Operation::VolumeVerify),
+            )
+            .expect("the verify ran; the seal is a finding, not an error");
+            assert_eq!(report.failed, 1, "{:?}", report.mismatches);
+            assert_eq!(report.mismatches[0].kind, MismatchKind::SealUnreadable);
+            assert!(
+                report.mismatches[0].actual.contains("unknown-feature"),
+                "{:?}",
+                report.mismatches
+            );
+            assert!(
+                report.quarantine.is_none(),
+                "never evidence of a bad medium"
+            );
+            assert_eq!(count(&conn, "verification_sessions"), 1);
         }
     }
 }
