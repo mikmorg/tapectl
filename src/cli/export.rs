@@ -420,21 +420,6 @@ mod tests {
     /// an event with no target, which shows this module's own.
     #[test]
     fn the_moved_export_event_keeps_its_operations_rs_target() {
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::prelude::*;
-
-        #[derive(Clone, Default)]
-        struct Buffer(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buffer {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         let tmp = tempfile::TempDir::new().unwrap();
         let conn = crate::db::open_memory().unwrap();
         conn.execute(
@@ -471,29 +456,13 @@ mod tests {
         .unwrap();
         let dest = tmp.path().join("out");
 
-        let buffer = Buffer::default();
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer({
-                    let b = buffer.clone();
-                    move || b.clone()
-                })
-                .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG),
+        let ((), text) = crate::progress::heard::events_during(
+            tracing_subscriber::filter::LevelFilter::DEBUG,
+            || {
+                export_unit(&conn, "unit1", dest.to_str().unwrap(), Globals::default()).unwrap();
+                tracing::info!("A6-control");
+            },
         );
-        // As in `db::maintenance`'s pin: while this subscriber is the only
-        // dispatcher registered, tracing-core rebuilds a callsite's interest
-        // from the registering thread's own default (none on another test's
-        // thread) and caches "never", which would drop the event here. A
-        // second live dispatcher makes every rebuild ask all of them; the
-        // rebuild inside the scope fixes any callsite cached before it.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::callsite::rebuild_interest_cache();
-            export_unit(&conn, "unit1", dest.to_str().unwrap(), Globals::default()).unwrap();
-            tracing::info!("A6-control");
-        });
-        let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
         let line_of = |needle: &str| -> String {
             text.lines()
                 .find(|l| l.contains(needle))
