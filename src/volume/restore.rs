@@ -321,17 +321,7 @@ pub fn restore(
     match only_holder.as_deref().or(req.from) {
         Some(volume_label) => restore_through_drive(conn, paths, config, req, volume_label, drive),
         None => drive.reach(conn, config, Operation::RestoreUnit, |bay, site| {
-            restore_unit_from_loaded_bay(
-                conn,
-                paths,
-                config,
-                req.unit,
-                req.target,
-                &req.options,
-                req.version,
-                bay,
-                site,
-            )
+            restore_unit_from_loaded_bay(conn, paths, config, req, bay, site)
         }),
     }
 }
@@ -471,33 +461,29 @@ pub(crate) fn restore_unit_from_loaded_store(
     store: &mut dyn Store,
     site: ContactSite<'_>,
 ) -> Result<RestoreReport> {
-    restore_unit_from_loaded_bay(
-        conn,
-        paths,
-        config,
-        unit_name,
+    let req = RestoreRequest {
+        unit: unit_name,
         target,
-        options,
+        from: None,
         version,
-        &mut FixedBay(store),
-        site,
-    )
+        options: options.clone(),
+        dry_run: false,
+    };
+    restore_unit_from_loaded_bay(conn, paths, config, &req, &mut FixedBay(store), site)
 }
 
 /// [`restore_unit_from_loaded_store`] over a [`Bay`]: the drive that can
-/// also be asked for another cartridge.
-#[allow(clippy::too_many_arguments)]
+/// also be asked for another cartridge. `req` is a request with no volume
+/// named (`from` is `None`): the tape names itself; it is not a dry run.
 pub(crate) fn restore_unit_from_loaded_bay(
     conn: &Connection,
     paths: &TapectlPaths,
     config: &Config,
-    unit_name: &str,
-    target: RestoreTarget<'_>,
-    options: &RestoreOptions,
-    version: Option<i64>,
+    req: &RestoreRequest<'_>,
     bay: &mut dyn Bay,
     site: ContactSite<'_>,
 ) -> Result<RestoreReport> {
+    let (unit_name, target, options, version) = (req.unit, req.target, &req.options, req.version);
     let started_at = restore_record::now_sqlite();
     let open = site.open_contact(conn, None);
     let kind = target.kind();
