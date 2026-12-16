@@ -1428,12 +1428,12 @@ fn home_with_one_written_unit() -> (TempDir, TempDir) {
 /// for `collection sync`. This is a characterisation, not a regression
 /// guard for a bug that existed.
 ///
-/// Fabricates the minimal write-position chain `restore_unit`'s query
+/// Fabricates the minimal write-position chain `restore`'s query
 /// joins across (`write_positions` -> `writes` -> `stage_slices` ->
 /// `stage_sets` -> `snapshots` -> `volumes`) directly, the same way
 /// `home_with_a_bound_cartridge` above fabricates `volumes`/
 /// `cartridge_volumes` rather than running a real `volume write` — a real
-/// write needs a tape this suite must never touch, and `restore_unit`'s
+/// write needs a tape this suite must never touch, and `restore`'s
 /// dry branch returns before opening one anyway, so nothing but the
 /// catalog rows it reads is exercised.
 #[test]
@@ -1442,7 +1442,7 @@ fn restore_unit_dry_run_reports_a_preview_via_the_shared_arg_id() {
 
     // `--device` is given, though a dry run needs none (U5:
     // `a_restore_dry_run_needs_no_configured_drive`). The value need not
-    // exist — `restore_unit`'s dry branch returns before any device is
+    // exist — `restore`'s dry branch returns before any device is
     // opened.
     //
     // The GLOBAL flag in front position — the spelling clap accepts

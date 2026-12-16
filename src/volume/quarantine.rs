@@ -10,7 +10,6 @@ use crate::error::{Result, TapectlError};
 use crate::store::Tier;
 
 use super::session::QuarantineReason;
-use super::write::describe_quarantine;
 
 /// The log target the moved events keep: they were `volume::write`'s before
 /// finding A5 moved them here, and an operator's log filter names that
@@ -80,6 +79,67 @@ pub(crate) fn quarantine_error(label: &str, reason: &QuarantineReason) -> Tapect
     ))
 }
 
+/// A one-line, human-readable summary of why a session quarantined.
+/// `volume_write`'s fresh (non-resumed) path only ever reaches
+/// `QuarantineReason::ConfirmFailed`; `IdentityMismatch`/`AlreadySealed` are
+/// resume-only findings, produced by `InterruptedSession::resume` and reached
+/// through `volume_resume`. (Issue #27 added an EQUIVALENT
+/// identity/seal check to the fresh path too, in `volume::write`'s
+/// `check_fresh_write_contact` — but deliberately as a plain refusal, not a `QuarantineReason`: a
+/// wrong cartridge loaded before any write means the operator grabbed the
+/// wrong tape, not that this not-yet-written logical volume diverged, so it
+/// is never marked `quarantined`. This function's claim above still holds.)
+pub(crate) fn describe_quarantine(reason: &QuarantineReason) -> String {
+    match reason {
+        QuarantineReason::ConfirmFailed(evidence) => format!(
+            "confirm chain-walk ({}) found {} mismatch(es): {}",
+            evidence.tier.describe(),
+            evidence.mismatches.len(),
+            evidence
+                .mismatches
+                .iter()
+                .map(crate::store::Mismatch::describe)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+        QuarantineReason::IdentityMismatch {
+            expected_label,
+            expected_uuid,
+            found,
+        } => format!(
+            "identity mismatch: expected label={expected_label:?}, uuid={expected_uuid:?}; \
+             found {}",
+            describe_file0_identity(found.as_ref())
+        ),
+        QuarantineReason::OtherLayout {
+            expected_label,
+            expected_uuid,
+            other,
+        } => format!(
+            "the loaded cartridge is not this volume's: expected label={expected_label:?}, \
+             uuid={expected_uuid:?}; File 0 holds a volume of another layout: {}. Nothing was \
+             written. If the cartridge is to be reused, `tapectl cartridge erase` reads it, asks \
+             for its label and erases it",
+            other.sentence()
+        ),
+        QuarantineReason::AlreadySealed { seal_position } => format!(
+            "tape already carries a seal marker at position {seal_position} \
+             (ADR-0003: sealed volumes are immutable)"
+        ),
+    }
+}
+
+/// What File 0 said, for a message that reports an identity mismatch: the
+/// label and uuid it carries, or that it did not parse at all. One wording
+/// for the fresh-write refusal and the resume quarantine (issue #357: the
+/// latter printed `Some(IdThunkIdentity { .. })`).
+pub(super) fn describe_file0_identity(found: Option<&super::format::IdThunkIdentity>) -> String {
+    match found {
+        Some(id) => format!("label={:?}, uuid={:?}", id.label, id.uuid),
+        None => "a present but unparseable/corrupt File 0".to_string(),
+    }
+}
+
 /// What a failed verify did to `volumes.observed_condition`, when it did
 /// anything (ADR-0012's 2026-09-17 amendment "the status column is the
 /// operator's; a medium's condition is its own fact", issue #242; the
@@ -127,43 +187,6 @@ fn describe_medium_evidence(proof: &[&crate::store::Mismatch]) -> String {
     )
 }
 
-/// **ADR-0012, amendment of 2026-09-17 (issue #234): quarantine a volume a
-/// verify PROVED unreadable — and only then.**
-///
-/// The ADR names a failed verify twice as the escape from its own Tier-3
-/// refusal (`destructive::refuse_last_eligible_copy`, which takes no
-/// flag by construction), and from the rule that an operator's `status` is
-/// never overwritten by anything tapectl merely observes. No verify path
-/// wrote a status at all before issue #234, so the escape did not exist: an
-/// operator holding the only copy of a tape they had proved unreadable met
-/// a refusal that named no flag and had no command that changed anything.
-///
-/// The predicate is [`crate::store::Evidence::medium_evidence`], never
-/// "the verify failed": a dirty drive, a wrong block size, a transient SCSI
-/// error or a tape not loaded must leave the volume exactly as it was,
-/// because `quarantined` is precisely what makes a volume stop counting as
-/// a copy and a false one silently takes real coverage to zero.
-///
-/// **Never returns `Err` for the quarantine itself.** A propagated error
-/// from `volume_verify` means verify did not complete, which is not
-/// evidence about the medium; and `volume verify` reports failure through
-/// [`VerifyReport`](super::verify::VerifyReport), never through `Err` (the
-/// mhvtl corruption-parity test pins that). Only a database failure can error here.
-///
-/// **The column, since ADR-0012's later 2026-09-17 amendment ("the status
-/// column is the operator's; a medium's condition is its own fact", issue
-/// #242): `observed_condition`, never `status`.** Verifying a `retired`
-/// volume is a reasonable thing to do (before disposal, before trusting a
-/// warehouse deposit, or simply to learn whether a condemned tape is still
-/// readable), and under ADR-0011 `retired` means unfit-to-write, not
-/// unreadable — so a verify that overwrote it would destroy the operator's
-/// own fact for one tapectl merely observed. The `UPDATE` is unconditional
-/// on the volume's current CONDITION (matching `session.rs`'s three
-/// quarantine writers, which target the same column for the same reason),
-/// but `status` itself is never touched here. The condition it replaced is
-/// recorded in the `events` row and returned, so nothing is lost: the
-/// catalog carries "the operator tried to read this and it failed", which
-/// is the fact the amendment says must exist.
 /// What a clean full verify did to `volumes.observed_condition`
 /// (ADR-0012's 2026-09-18 amendment, issue #268).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,6 +270,43 @@ pub(crate) fn clear_condition_on_clean_full_verify(
     Ok(Some(ConditionCleared { previous_condition }))
 }
 
+/// **ADR-0012, amendment of 2026-09-17 (issue #234): quarantine a volume a
+/// verify PROVED unreadable — and only then.**
+///
+/// The ADR names a failed verify twice as the escape from its own Tier-3
+/// refusal (`destructive::refuse_last_eligible_copy`, which takes no
+/// flag by construction), and from the rule that an operator's `status` is
+/// never overwritten by anything tapectl merely observes. No verify path
+/// wrote a status at all before issue #234, so the escape did not exist: an
+/// operator holding the only copy of a tape they had proved unreadable met
+/// a refusal that named no flag and had no command that changed anything.
+///
+/// The predicate is [`crate::store::Evidence::medium_evidence`], never
+/// "the verify failed": a dirty drive, a wrong block size, a transient SCSI
+/// error or a tape not loaded must leave the volume exactly as it was,
+/// because `quarantined` is precisely what makes a volume stop counting as
+/// a copy and a false one silently takes real coverage to zero.
+///
+/// **Never returns `Err` for the quarantine itself.** A propagated error
+/// from `volume_verify` means verify did not complete, which is not
+/// evidence about the medium; and `volume verify` reports failure through
+/// [`VerifyReport`](super::verify::VerifyReport), never through `Err` (the
+/// mhvtl corruption-parity test pins that). Only a database failure can error here.
+///
+/// **The column, since ADR-0012's later 2026-09-17 amendment ("the status
+/// column is the operator's; a medium's condition is its own fact", issue
+/// #242): `observed_condition`, never `status`.** Verifying a `retired`
+/// volume is a reasonable thing to do (before disposal, before trusting a
+/// warehouse deposit, or simply to learn whether a condemned tape is still
+/// readable), and under ADR-0011 `retired` means unfit-to-write, not
+/// unreadable — so a verify that overwrote it would destroy the operator's
+/// own fact for one tapectl merely observed. The `UPDATE` is unconditional
+/// on the volume's current CONDITION (matching `session.rs`'s three
+/// quarantine writers, which target the same column for the same reason),
+/// but `status` itself is never touched here. The condition it replaced is
+/// recorded in the `events` row and returned, so nothing is lost: the
+/// catalog carries "the operator tried to read this and it failed", which
+/// is the fact the amendment says must exist.
 pub(crate) fn quarantine_on_medium_evidence(
     conn: &Connection,
     volume_id: i64,
@@ -299,10 +359,14 @@ pub(crate) fn quarantine_on_medium_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{Evidence, Mismatch, MismatchKind};
 
-    use super::super::write::{
-        seed_one_slice_fixture, volume_condition, volume_events, volume_status,
+    use super::super::test_support::{
+        mem_store_v2_tape, seed_one_slice_fixture, site, volume_condition, volume_events,
+        volume_status,
     };
+    use crate::tape::contact::Operation;
+    use crate::volume::verify::volume_verify_with_store;
 
     /// One `Evidence` with exactly one mismatch of `kind`, as `chain_walk`
     /// would have returned it.
@@ -544,5 +608,189 @@ mod tests {
                 kind.label()
             );
         }
+    }
+
+    /// Issue #357: an operator reads this line (it is the quarantine error
+    /// and the `write_quarantined` event), so the tier and every mismatch
+    /// are rendered in words — never Rust's `{:?}` of `Tier`/`Mismatch`.
+    #[test]
+    fn describe_quarantine_confirm_failed_renders_tier_and_mismatches_in_words() {
+        let evidence = Evidence {
+            tier: Tier::Integrity,
+            files_checked: 5,
+            mismatches: vec![
+                Mismatch {
+                    position: 4,
+                    kind: MismatchKind::ContentHashMismatch,
+                    expected: "aa".into(),
+                    actual: "bb".into(),
+                },
+                Mismatch {
+                    position: 6,
+                    kind: MismatchKind::NavigationDisagreement,
+                    expected: "front index lists position 6".into(),
+                    actual: "missing from front index".into(),
+                },
+            ],
+        };
+        let msg = describe_quarantine(&QuarantineReason::ConfirmFailed(evidence));
+        assert!(msg.contains("2 mismatch"), "the mismatch count: {msg}");
+        assert!(msg.contains("full read-back"), "the tier, in words: {msg}");
+        assert!(
+            msg.contains("position 4: content_hash_mismatch — expected aa, found bb"),
+            "the first mismatch, in `volume verify`'s own shape: {msg}"
+        );
+        assert!(
+            msg.contains("position 6: navigation_disagreement"),
+            "every mismatch is named: {msg}"
+        );
+        for debug in [
+            "Integrity",
+            "Mismatch {",
+            "MismatchKind",
+            "ContentHashMismatch",
+            "[",
+            "{",
+        ] {
+            assert!(
+                !msg.contains(debug),
+                "Debug output {debug:?} leaked into: {msg}"
+            );
+        }
+
+        let quick = describe_quarantine(&QuarantineReason::ConfirmFailed(Evidence {
+            tier: Tier::Navigable,
+            files_checked: 1,
+            mismatches: vec![Mismatch {
+                position: 3,
+                kind: MismatchKind::FrontIndexUnreadable,
+                expected: "readable".into(),
+                actual: "short read".into(),
+            }],
+        }));
+        assert!(quick.contains("1 mismatch"), "{quick}");
+        assert!(quick.contains("quick navigation check"), "{quick}");
+        assert!(!quick.contains("Navigable"), "{quick}");
+    }
+
+    /// Issue #357: the resume-side identity mismatch names what File 0 said
+    /// in words, not as `Some(IdThunkIdentity { .. })`.
+    #[test]
+    fn describe_quarantine_identity_mismatch_renders_found_in_words() {
+        let msg = describe_quarantine(&QuarantineReason::IdentityMismatch {
+            expected_label: "VOL-A".into(),
+            expected_uuid: "u-1".into(),
+            found: None,
+        });
+        assert!(msg.contains("unparseable"), "{msg}");
+        assert!(!msg.contains("None"), "Debug output leaked into: {msg}");
+        assert!(!msg.contains("Some("), "Debug output leaked into: {msg}");
+    }
+
+    /// #586: another layout's File 0 at resume is said to be one, with its
+    /// layout and label, never "corrupt".
+    #[test]
+    fn describe_quarantine_other_layout_names_the_layout_and_not_corruption() {
+        let msg = describe_quarantine(&QuarantineReason::OtherLayout {
+            expected_label: "VOL-A".into(),
+            expected_uuid: "u-1".into(),
+            other: crate::volume::format::OtherLayout {
+                layout: 2,
+                label: Some("L6-0001".into()),
+            },
+        });
+        assert!(msg.contains("volume of Layout 2"), "{msg}");
+        assert!(msg.contains("label \"L6-0001\""), "{msg}");
+        assert!(msg.contains("RESTORE.sh in its own file 2"), "{msg}");
+        assert!(msg.contains("cartridge erase"), "{msg}");
+        assert!(!msg.contains("corrupt"), "{msg}");
+    }
+
+    #[test]
+    fn describe_quarantine_already_sealed_mentions_position_and_adr() {
+        let msg = describe_quarantine(&QuarantineReason::AlreadySealed { seal_position: 12 });
+        assert!(msg.contains("12"), "expected the seal position in: {msg}");
+        assert!(
+            msg.contains("ADR-0003"),
+            "expected the ADR citation in: {msg}"
+        );
+    }
+
+    // ── issue #234: a failed verify quarantines, but only on medium evidence ──
+
+    /// THE point of issue #234, end to end. ADR-0012's Tier-3 floor refuses
+    /// to retire the last eligible copy of a live version and takes no flag
+    /// by construction; the ADR names a failed verify as the one way out.
+    /// `versions_at_stake`'s third condition (the volume passes `eligible`
+    /// RIGHT NOW) is what makes the escape work — so quarantining is what
+    /// converts the refusal into an ordinary Tier-2 retirement.
+    #[test]
+    fn a_medium_proving_verify_failure_unblocks_retiring_the_last_copy() {
+        let conn = crate::db::open_memory().unwrap();
+        let good = b"the only copy of this version, on one tape. ".repeat(4);
+        let rotted = b"what the drive actually read back today!!!! ".repeat(4);
+        assert_eq!(good.len(), rotted.len());
+        seed_one_slice_fixture(
+            &conn,
+            "Q-LAST",
+            "q-last-unit",
+            4,
+            &good,
+            "completed",
+            "current",
+        );
+        conn.execute(
+            "UPDATE volumes SET status = 'sealed' WHERE label = 'Q-LAST'",
+            [],
+        )
+        .unwrap();
+        let volume_id: i64 = conn
+            .query_row("SELECT id FROM volumes WHERE label = 'Q-LAST'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        // BEFORE: the floor refuses — otherwise the "after" assertion below
+        // would be green for the wrong reason.
+        let impacts = crate::destructive::retire_impacts(&conn, volume_id).unwrap();
+        assert!(
+            crate::destructive::refuse_last_eligible_copy(
+                &conn,
+                "retire volume \"Q-LAST\"",
+                "Q-LAST",
+                &impacts,
+            )
+            .is_err(),
+            "fixture must actually trip the Tier-3 floor before the verify"
+        );
+
+        let mut store = mem_store_v2_tape("Q-LAST", &good, &rotted);
+        let report = volume_verify_with_store(
+            &conn,
+            &mut store,
+            "Q-LAST",
+            volume_id,
+            4096,
+            Tier::Integrity,
+            site(Operation::VolumeVerify),
+        )
+        .unwrap();
+        assert_eq!(report.failed, 1, "mismatches: {:?}", report.mismatches);
+        assert_eq!(
+            volume_status(&conn, "Q-LAST"),
+            "sealed",
+            "a verify must never move volumes.status (issue #242)"
+        );
+        assert_eq!(volume_condition(&conn, "Q-LAST"), "quarantined");
+
+        // AFTER: the same floor, on the same volume, no longer refuses.
+        let impacts = crate::destructive::retire_impacts(&conn, volume_id).unwrap();
+        crate::destructive::refuse_last_eligible_copy(
+            &conn,
+            "retire volume \"Q-LAST\"",
+            "Q-LAST",
+            &impacts,
+        )
+        .expect("a quarantined volume is no longer the last eligible copy of anything");
     }
 }

@@ -64,7 +64,7 @@ use crate::error::Result;
 use crate::tape::alert_flags::{self, AlertClass};
 use crate::tape::health;
 
-/// The prefix `write::describe_quarantine` gives a write's failed confirm —
+/// The prefix `quarantine::describe_quarantine` gives a write's failed confirm —
 /// the one write-path quarantine that is medium evidence. Pinned by
 /// [`tests::a_failed_confirm_quarantine_reads_as_medium_evidence`].
 const CONFIRM_FAILED_PREFIX: &str = "confirm chain-walk";
@@ -1158,7 +1158,7 @@ mod tests {
             files_checked: 1,
             mismatches: Vec::new(),
         };
-        let reason = crate::volume::write::describe_quarantine(
+        let reason = crate::volume::quarantine::describe_quarantine(
             &crate::volume::session::QuarantineReason::ConfirmFailed(evidence),
         );
         assert!(reason.starts_with(CONFIRM_FAILED_PREFIX), "{reason}");

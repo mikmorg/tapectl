@@ -3390,6 +3390,117 @@ mod tests {
 
     const BS: u64 = 512 * 1024;
 
+    // --- the journal's pass-through (ADR-0012 item 344) ------------------
+
+    /// The methods the `impl` block that `header` opens (its text up to and
+    /// including the `{`, found once in `code`) defines, by name: each `fn
+    /// NAME` at the block's top level, and each method a `delegate_store!`
+    /// there forwards. Comments and literals are not read.
+    fn methods_of_impl(code: &str, header: &str) -> Vec<String> {
+        use crate::source_walk::{ident_at, is_ident, non_code_at, skip_ws};
+        assert_eq!(code.matches(header).count(), 1, "`{header}` once");
+        let s = code.as_bytes();
+        let (mut i, mut depth) = (code.find(header).unwrap() + header.len(), 1);
+        let mut names = Vec::new();
+        while i < s.len() && depth > 0 {
+            if let Some((end, _)) = non_code_at(s, i) {
+                i = end;
+                continue;
+            }
+            if (i == 0 || !is_ident(s[i - 1])) && is_ident(s[i]) {
+                let (word, end) = ident_at(s, i).unwrap();
+                i = end;
+                if depth == 1 && word == "fn" {
+                    if let Some((name, _)) = ident_at(s, skip_ws(s, end)) {
+                        names.push(name.to_string());
+                    }
+                } else if depth == 1 && word == "delegate_store" {
+                    let open = end + code[end..].find('(').unwrap();
+                    let close = open + code[open..].find(')').unwrap();
+                    let list = &code[open + 1..close];
+                    let list = list.split_once(':').map_or(list, |(_, l)| l);
+                    names.extend(
+                        list.split(',')
+                            .map(str::trim)
+                            .filter(|n| !n.is_empty())
+                            .map(str::to_string),
+                    );
+                    i = close + 1;
+                }
+                continue;
+            }
+            match s[i] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        names
+    }
+
+    /// `StoreJournal` (above) forwards every method `TapeStore` overrides
+    /// but `confirm` and `confirm_with`, whose trait defaults then run over
+    /// the journal: its record of a confirm's reads is what `TapeStore` does
+    /// only while `TapeStore` takes those defaults too. This holds it: an
+    /// override of either on `TapeStore`, written out or delegated, fails
+    /// here (and the journal would have to forward it, recording nothing),
+    /// as does a method `TapeStore` overrides that the journal does not
+    /// forward.
+    #[test]
+    fn tape_store_takes_the_trait_confirm_so_the_journal_records_it() {
+        let production = crate::source_walk::production_sources()
+            .into_iter()
+            .find(|(path, _)| path == "store.rs")
+            .expect("store.rs walked")
+            .1;
+        let tape = methods_of_impl(&production, "impl Store for TapeStore {");
+        for name in ["read_file", "read_file_head", "blank_at_bot", "erase"] {
+            assert!(
+                tape.iter().any(|m| m == name),
+                "positive control: TapeStore's {name} is seen: {tape:?}"
+            );
+        }
+        for name in ["confirm", "confirm_with"] {
+            assert!(
+                !tape.iter().any(|m| m == name),
+                "TapeStore overrides {name}: StoreJournal's record of a confirm no longer \
+                 shows what TapeStore does ({tape:?})"
+            );
+        }
+        // The journal is test code: read from the whole file.
+        let whole =
+            std::fs::read_to_string(crate::source_walk::crate_root().join("src/store.rs")).unwrap();
+        let journal = methods_of_impl(
+            &whole,
+            &format!("impl<S: Store> Store for {}<S> {{", "StoreJournal"),
+        );
+        let unforwarded: Vec<&String> = tape.iter().filter(|m| !journal.contains(m)).collect();
+        assert!(
+            unforwarded.is_empty(),
+            "StoreJournal does not forward what TapeStore overrides: {unforwarded:?}"
+        );
+
+        // The negative control: an override written out, and one delegated,
+        // are seen; a name in a comment or a string, and a nested `fn`, are
+        // not.
+        let planted = r#"
+impl Store for Planted {
+    // fn confirm(&mut self) in a comment
+    fn read_file(&mut self) -> &'static str {
+        fn nested() {}
+        "fn confirm_with"
+    }
+    crate::delegate_store!(dev: capacity, confirm_with);
+    fn confirm(&mut self) {}
+}
+"#;
+        assert_eq!(
+            methods_of_impl(planted, "impl Store for Planted {"),
+            ["read_file", "capacity", "confirm_with", "confirm"]
+        );
+    }
+
     // --- erase (ADR-0012 2026-10-12, `cartridge erase`) ------------------
 
     /// The short erase is one synchronous filemark at BOT, on both stores:

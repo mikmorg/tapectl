@@ -287,7 +287,7 @@ const TABLE: &[(&[&str], Verdict)] = &[
     // global flag (both are named `dry_run`), so the global value unifies
     // into it with no extra plumbing — the same mechanism
     // `dry_run_global.rs`'s `collection sync` characterisation test
-    // proves. `restore_unit`'s dry branch returns before the store is even
+    // proves. `restore`'s dry branch returns before the store is even
     // opened. Proven with its own characterisation test in
     // `tests/dry_run_global.rs`.
     (&["restore", "unit"], Verdict::Honours),

@@ -468,7 +468,7 @@ fn mhvtl_full_round_trip() {
     // asserted separately in `mhvtl_v2_layout_positions_derived_from_front_index`
     // below, so a restore-path regression and a layout regression fail two
     // distinguishable tests rather than one entangled one.
-    let verify = volume::write::volume_verify(
+    let verify = volume::verify::volume_verify(
         &h.conn,
         &h.config,
         label,
@@ -679,7 +679,7 @@ fn mhvtl_volume_identify() {
     let _h = write_volume("identify", label, &[("alice", "alice-u", 1)]);
 
     let mut store = TapeStore::open_read(&tape_dev(), BLOCK_SIZE).unwrap();
-    let id = volume::write::volume_identify(&mut store).unwrap();
+    let id = volume::verify::volume_identify(&mut store).unwrap();
     assert!(id.contains(label), "id thunk missing label: {id}");
     assert!(id.contains("TAPECTL"), "id thunk missing header: {id}");
 }
@@ -1187,7 +1187,7 @@ fn mhvtl_verify_by_id_device_records_drive_health() {
         .query_row("SELECT COUNT(*) FROM health_logs", [], |r| r.get(0))
         .unwrap();
 
-    let report = volume::write::volume_verify(
+    let report = volume::verify::volume_verify(
         &h.conn,
         &h.config,
         label,
@@ -1239,7 +1239,7 @@ fn mhvtl_verify_with_no_backend_says_health_not_collected() {
         .query_row("SELECT COUNT(*) FROM health_logs", [], |r| r.get(0))
         .unwrap();
 
-    let report = volume::write::volume_verify(
+    let report = volume::verify::volume_verify(
         &h.conn,
         &config_no_backend,
         label,
@@ -1279,7 +1279,7 @@ fn mhvtl_verify_with_no_backend_says_health_not_collected() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Reconstruct a `Layout` purely from the tape's own front index (File 3) —
-/// mirrors `volume::write::volume_verify`'s internal reconstruction exactly
+/// mirrors `volume::verify::volume_verify`'s internal reconstruction exactly
 /// (same public building blocks: `format::parse_front_index` +
 /// `ZoneKind::from_type_label`) — then run the SAME production
 /// `Store::confirm` chain walk. Exists only because `VerifyReport`
@@ -1394,7 +1394,7 @@ fn mhvtl_restore_sh_verify_agrees_with_rust_on_good_tape() {
 
     // (a) consumer 2: tapectl volume verify --full, the real production Rust
     // code path.
-    let report = volume::write::volume_verify(
+    let report = volume::verify::volume_verify(
         &h.conn,
         &h.config,
         label,
@@ -1655,7 +1655,7 @@ fn mhvtl_restore_sh_verify_agrees_with_rust_on_corrupted_position() {
     // The production entry point must agree without erroring — same
     // property, via the actual CLI-facing function rather than the
     // position-preserving helper above.
-    let report = volume::write::volume_verify(
+    let report = volume::verify::volume_verify(
         &h.conn,
         &h.config,
         label,
@@ -1796,7 +1796,7 @@ fn mhvtl_a_clean_full_verify_returns_a_quarantined_volume_to_service() {
         )
         .unwrap();
 
-    let report = volume::write::volume_verify(
+    let report = volume::verify::volume_verify(
         &h.conn,
         &h.config,
         label,
@@ -2171,7 +2171,7 @@ fn mhvtl_a_short_seal_at_the_test_hooks_warning_reads_back_over_real_st() {
     );
 
     // tapectl's full readback reads the seal where the catalog says.
-    let report = volume::write::volume_verify(
+    let report = volume::verify::volume_verify(
         &h.conn,
         &h.config,
         label,

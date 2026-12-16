@@ -569,6 +569,7 @@ mod tests {
             media: None,
             unreadable: None,
             other_layout: None,
+            seal_marker: None,
         }
     }
 

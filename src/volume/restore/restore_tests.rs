@@ -6,8 +6,8 @@
 //! Every unit is staged by the real `stage create` and every tape written by
 //! the real `volume write` ([`super::fixture::Home`]). Where a test asks what
 //! the drive was made to do, the written medium is replayed into a
-//! [`FakeTape`] behind an injected drive, and the real `restore_unit` /
-//! `restore_file` run over it.
+//! [`FakeTape`] behind an injected drive, and the real [`restore`] of a unit
+//! or of one file runs over it.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -116,7 +116,7 @@ fn counts(conn: &Connection) -> Counts {
 }
 
 /// A written home, its tape behind an injected drive, so the REAL
-/// `restore_unit` / `restore_file` run end to end and the fake says whether,
+/// [`restore`] of a unit or a file runs end to end and the fake says whether,
 /// and how, the drive was opened and what was read.
 struct Rig {
     h: Home,
@@ -686,6 +686,70 @@ fn a_failed_raw_volume_dump_records_a_failed_row() {
     assert_eq!(r.bytes_restored, None);
 }
 
+/// A drive whose read of file `at` fails as a medium error does, with no
+/// END OF DATA evidence: the file did not read.
+struct UnreadableAt {
+    inner: MemStore,
+    at: u32,
+}
+
+impl crate::store::Store for UnreadableAt {
+    crate::delegate_store!(inner: capacity, execute, reposition_for_resume, eod_at_or_before);
+    fn read_file(&mut self, position: u32, sink: &mut dyn std::io::Write) -> Result<u64> {
+        if position == self.at {
+            return Err(crate::error::TapectlError::TapeIo(
+                "read: Input/output error (os error 5)".into(),
+            ));
+        }
+        self.inner.read_file(position, sink)
+    }
+}
+
+/// Item 349 Q32 (R10): a file the dump was asked for and could not read is
+/// an error, the command's exit 2, so the dump's contact and its `restores`
+/// row end `failed` too, naming what did not read, though the dump went on
+/// past it and returned its report.
+#[test]
+fn a_raw_volume_dump_with_a_file_that_did_not_read_records_a_failed_row() {
+    let h = written(&two_files(), "64K", "RAW-EIO");
+    let mut store = UnreadableAt {
+        inner: copy_of(&h.tapes["RAW-EIO"]),
+        at: 2,
+    };
+    let dest = TempDir::new().unwrap();
+    let site = ContactSite::new(
+        &h.config,
+        Operation::RestoreRawVolume,
+        DEVICE,
+        Medium::NoBackend,
+    );
+    let report = restore_raw_volume(
+        &h.conn,
+        &mut store,
+        dest.path(),
+        None,
+        &crate::volume::raw::RawSelection::all(),
+        site,
+    )
+    .unwrap_or_else(|e| panic!("the dump goes on past a file that did not read: {e}"));
+    assert_eq!(
+        report.unreadable,
+        [(2, "restore_sh".to_string())],
+        "premise: file 2 did not read"
+    );
+    assert!(report.all_verified(), "premise: no checksum mismatched");
+
+    let r = only_row(&h.conn);
+    assert_eq!(r.kind, "raw-volume");
+    assert_eq!(r.outcome, "failed");
+    let error = r.error.as_deref().unwrap_or_default();
+    assert!(error.contains("did not read"), "{error}");
+    assert_eq!(
+        contact(&h.conn, r.contact_id.unwrap()),
+        ("restore raw-volume".to_string(), Some("failed".to_string()))
+    );
+}
+
 // ── issue #406: restore checks before it touches the tape ──
 
 fn rig(label: &str) -> Rig {
@@ -1125,10 +1189,10 @@ fn scratch_dir_puts_restore_files_extraction_on_another_disk() {
 /// THE acceptance test for restore: a unit of K contiguous slices comes off a
 /// tape with ONE rewind (the open's), then File 0 (the contact check), one
 /// forward space to the first slice and every slice in turn. Before #389 it
-/// was a rewind and a locate per slice. Driven through the real
-/// `restore_unit` over a `TapeStore` on the in-memory tape, written by the
-/// real `volume write`, so the restored files prove the slices that came back
-/// were the right ones.
+/// was a rewind and a locate per slice. Driven through the real [`restore`]
+/// of the unit over a `TapeStore` on the in-memory tape, written by the real
+/// `volume write`, so the restored files prove the slices that came back were
+/// the right ones.
 #[test]
 fn a_multi_slice_restore_is_one_rewind_and_one_forward_pass() {
     let h = written(&tree(), "64K", "FWD-1");

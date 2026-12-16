@@ -184,6 +184,16 @@ fn fill(
                 Ok(Tried::Read) if !holder.range => break,
                 Ok(Tried::Read | Tried::Passed) => {}
                 Ok(Tried::NoTable) => break,
+                // The operator gave the restore up at the prompt (R13): no
+                // other holder or copy is asked for, and the restore ends
+                // INCOMPLETE, naming the files still lost.
+                Ok(Tried::Stopped(e)) => {
+                    notes.unavailable.push(format!(
+                        "{} (stage set {}): {e}",
+                        holder.label, copy.stage_set_id
+                    ));
+                    return Ok(());
+                }
                 Ok(Tried::NotLoaded(e)) => {
                     if matches!(e, TapectlError::Interrupted(_)) {
                         return Err(e);
@@ -223,9 +233,12 @@ enum Tried {
     /// The copy has no file table in this catalog: none of its holders can
     /// be read.
     NoTable,
-    /// Its cartridge was not had (the operator stopped at the prompt): the
-    /// copy's other holders are not asked.
+    /// Its cartridge was not had, for a reason other than a stop: the copy's
+    /// other holders are not asked.
     NotLoaded(TapectlError),
+    /// The operator gave the restore up at the prompt for its cartridge: no
+    /// other holder, and no other copy, is asked for.
+    Stopped(TapectlError),
 }
 
 /// The holders to read `copy` from, in turn: the one in the drive first if
@@ -341,6 +354,7 @@ fn fill_from(
         ) {
             Ok(Changed::Loaded) => {}
             Ok(Changed::Declined) => return Ok(Tried::Passed),
+            Ok(Changed::Stopped(e)) => return Ok(Tried::Stopped(e)),
             Err(e) => return Ok(Tried::NotLoaded(e)),
         }
     }

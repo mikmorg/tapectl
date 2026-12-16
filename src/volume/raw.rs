@@ -2,7 +2,7 @@
 //! what is on the tape itself — the design doc's manifest-based, no-DB-needed
 //! emergency path (`tapectl-design-v4_0.md` §5, lines 1223/1929/1943).
 //!
-//! Deliberately mirrors `volume::write::volume_identify`'s DB-less shape:
+//! Deliberately mirrors `volume::verify::volume_identify`'s DB-less shape:
 //! `restore_raw_selected` takes no `rusqlite::Connection` anywhere in its call chain.
 //! That is the entire point of this command existing — `volume::write::
 //! read_slices` already reads slices off a volume, but it is DB-dependent
@@ -118,6 +118,32 @@ impl RawRestoreReport {
     /// status must reflect this, never report success over a mismatch.
     pub fn all_verified(&self) -> bool {
         self.mismatched_count == 0
+    }
+
+    /// Why this dump failed though it returned its report, `None` when it
+    /// did not: a checksum that did not verify, or a file the selection
+    /// named that did not read (item 349 Q32). The command's exit status
+    /// says it (2), and so do the dump's contact and its `restores` row.
+    pub fn failure(&self) -> Option<String> {
+        let mut why = Vec::new();
+        if !self.all_verified() {
+            why.push(format!(
+                "{} of {} files mismatched",
+                self.mismatched_count, self.files_dumped
+            ));
+        }
+        if let Some(list) = retry_positions(self) {
+            why.push(format!(
+                "{} did not read and {} not dumped (positions {list})",
+                crate::render::plural(self.unreadable.len() as i64, "file", "files"),
+                if self.unreadable.len() == 1 {
+                    "is"
+                } else {
+                    "are"
+                },
+            ));
+        }
+        (!why.is_empty()).then(|| why.join("; "))
     }
 }
 
@@ -440,7 +466,11 @@ pub fn restore_raw_selected(
         // error never leaves a cut-short dump under a name that says it is
         // the file.
         let partial = dest.join(format!("{filename}.partial"));
-        let file = File::create(&partial)?;
+        // A stop mid-dump says what the dump found before it, as each below
+        // does (ADR-0012 item 349 Q32): the damage so far and the files to
+        // try again.
+        let file = File::create(&partial)
+            .map_err(|e| with_what_went_before(e.into(), &damage, &not_read))?;
         let mut hashing = HashingWriter::new(BufWriter::new(&file));
 
         let (read, sink_failed) = if let Some(true_len) = entry.size_bytes {
@@ -465,7 +495,8 @@ pub fn restore_raw_selected(
             let read_bytes = hashing.bytes_written();
             drop(hashing);
             drop(file);
-            fs::remove_file(&partial)?;
+            fs::remove_file(&partial)
+                .map_err(|e| with_what_went_before(e.into(), &damage, &not_read))?;
             if matches!(e, TapectlError::Interrupted(_)) {
                 return Err(e);
             }
@@ -478,7 +509,11 @@ pub fn restore_raw_selected(
                 let e = dump_stopped(e, entry, read_bytes, &path);
                 return Err(with_what_went_before(e, &damage, &not_read));
             }
-            if !(r2 && store.eod_at_or_before(entry.position as u32)?) {
+            let at_end = r2
+                && store
+                    .eod_at_or_before(entry.position as u32)
+                    .map_err(|e| with_what_went_before(e, &damage, &not_read))?;
+            if !at_end {
                 damage.push(not_kept(&e, entry, read_bytes, &path));
                 not_read.push((entry.position, entry.type_label.clone()));
                 continue;
@@ -1299,6 +1334,112 @@ pub(crate) mod tests {
                 "0003_front_index.bin",
             ]
         );
+    }
+
+    /// What goes wrong at file 4, after file 2 did not read (R11).
+    enum AtFile4 {
+        /// The read fails, and so does the drive's status asked after it.
+        ProbeFails,
+        /// The read fails, and the cut-short dump at this path is gone
+        /// before the dump removes it.
+        PartialGone(std::path::PathBuf),
+    }
+
+    /// A tape on which file 2 does not read, and file 4 goes as `then` says.
+    struct FaultsAfterAnUnreadableFile {
+        inner: MemStore,
+        then: AtFile4,
+    }
+
+    impl Store for FaultsAfterAnUnreadableFile {
+        crate::delegate_store!(inner: capacity, execute, reposition_for_resume);
+        fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
+            if position == 4 {
+                if let AtFile4::PartialGone(partial) = &self.then {
+                    fs::remove_file(partial).unwrap();
+                }
+            }
+            if position == 2 || position == 4 {
+                return Err(TapectlError::TapeIo(
+                    "read: Input/output error (os error 5)".to_string(),
+                ));
+            }
+            self.inner.read_file(position, sink)
+        }
+        fn eod_at_or_before(&mut self, position: u32) -> Result<bool> {
+            if position == 4 && matches!(self.then, AtFile4::ProbeFails) {
+                return Err(TapectlError::TapeIo(
+                    "MTIOCGET: Input/output error (os error 5)".to_string(),
+                ));
+            }
+            Ok(false)
+        }
+    }
+
+    /// A stop mid-dump says what the dump found before it (ADR-0012 item
+    /// 349 Q32): the DAMAGED line of file 2, which did not read, and the
+    /// `--positions` that tries it again.
+    fn assert_names_file_2(err: &str) {
+        assert!(
+            err.contains("DAMAGED: file 2 (restore_sh) did not read"),
+            "{err}"
+        );
+        assert!(err.contains("--positions 2`"), "{err}");
+    }
+
+    /// R11: the destination will not make file 4's cut-short dump (a
+    /// directory is in its way).
+    #[test]
+    fn a_dump_that_cannot_make_a_file_after_an_unreadable_one_still_names_it() {
+        let data = b"a data slice. ".repeat(64);
+        let mut store = FailsPartWay {
+            inner: build_synthetic_tape("RAWMK", &data),
+            at: 2,
+            given: 10,
+        };
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("0004_data_slice.bin.partial")).unwrap();
+        let err = restore_raw(&mut store, tmp.path(), None)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Is a directory"), "{err}");
+        assert_names_file_2(&err);
+    }
+
+    /// R11: file 4 does not read, and its cut-short dump cannot be removed.
+    #[test]
+    fn a_dump_that_cannot_remove_a_cut_short_file_after_an_unreadable_one_still_names_it() {
+        let data = b"a data slice. ".repeat(64);
+        let tmp = TempDir::new().unwrap();
+        let mut store = FaultsAfterAnUnreadableFile {
+            inner: build_synthetic_tape("RAWRM", &data),
+            then: AtFile4::PartialGone(tmp.path().join("0004_data_slice.bin.partial")),
+        };
+        let err = restore_raw(&mut store, tmp.path(), None)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("os error 2"), "{err}");
+        assert_names_file_2(&err);
+    }
+
+    /// R11: file 4 does not read, and the drive's status asked after it
+    /// (is this END OF DATA?) fails too.
+    #[test]
+    fn a_dump_whose_drive_status_fails_after_an_unreadable_file_still_names_it() {
+        let data = b"a data slice. ".repeat(64);
+        let mut store = FaultsAfterAnUnreadableFile {
+            inner: build_synthetic_tape("RAWEOD", &data),
+            then: AtFile4::ProbeFails,
+        };
+        let tmp = TempDir::new().unwrap();
+        let err = restore_raw(&mut store, tmp.path(), None)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("MTIOCGET"), "{err}");
+        assert_names_file_2(&err);
     }
 
     /// ADR-0012 amendment item 15: a tape whose File 0 requires a feature

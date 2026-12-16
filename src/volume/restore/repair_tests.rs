@@ -1487,6 +1487,43 @@ pub(crate) mod tests {
         }
     }
 
+    /// R13: "stop" at the fill's prompt stops the fill: version 1 has two
+    /// other copies (staged again at 192K on B, at 128K on C), and the
+    /// operator who stops at the first one asked for is not then asked for
+    /// the other. The restore ends INCOMPLETE, naming the lost files and
+    /// that it stopped at the operator's request.
+    #[test]
+    fn stopping_at_the_fill_prompt_asks_for_no_other_copy() {
+        let mut h = Home::new("256K", None, 3);
+        h.unit(TENANT, UNIT, &tree());
+        h.stage(UNIT);
+        h.volume(A);
+        h.volume(B);
+        h.volume(C);
+        h.write(A);
+        let one = h.stage_set(UNIT, 1);
+        let two = restage(&mut h, "192K");
+        h.write(B);
+        let three = restage(&mut h, "128K");
+        h.write(C);
+        assert!(
+            one != two && two != three && one != three,
+            "premise: three stagings of version 1"
+        );
+        damage_in(&mut h, A, one, 3, 1);
+        let mut bay = h.bay(A, &[Reply::Stop, Reply::Load(B), Reply::Load(C)]);
+        let (r, _dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        assert_eq!(
+            bay.asked.len(),
+            1,
+            "stop asked for no other copy: {:?}",
+            bay.asked_labels()
+        );
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("INCOMPLETE"), "{err}");
+        assert!(err.contains("stopped at the operator's request"), "{err}");
+    }
+
     /// Without a person at the terminal the fill refuses by name too, listing
     /// the holders of the other staging.
     #[test]
