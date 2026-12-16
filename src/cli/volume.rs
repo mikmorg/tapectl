@@ -1441,7 +1441,7 @@ pub(crate) fn render_staging_release(
 }
 
 /// Print [`render_staging_release`]'s lines.
-fn print_staging_release(label: &str, release: &StagingRelease) {
+pub(crate) fn print_staging_release(label: &str, release: &StagingRelease) {
     let (out, err) = render_staging_release(label, release);
     for line in out {
         println!("{line}");

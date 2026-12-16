@@ -8,7 +8,7 @@ pub mod lock;
 pub(crate) mod pack;
 pub mod post_seal;
 pub(crate) use files::packed_bound;
-pub(crate) use files::SLICE_SUFFIX;
+pub(crate) use files::{slice_file_name, SLICE_SUFFIX};
 #[cfg(test)]
 mod plaintext_audit;
 pub mod release;
