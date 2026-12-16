@@ -579,6 +579,41 @@ pub fn exit_code(report: &PollReport) -> Result<i32> {
     })
 }
 
+/// The poll's line about what is in the drive. "An empty drive" only when the
+/// drive itself answered no-medium (Q56, ADR-0012 item 352): a cartridge whose
+/// chip gave no serial is said to be loaded and unidentified.
+fn medium_line(
+    report: &PollReport,
+    cleaning: Option<&crate::tape::cleaning::Standing>,
+) -> String {
+    match (&report.medium_serial, &report.cartridge) {
+        (None, _) if report.unidentified_cartridge => "a cartridge is loaded but could not be \
+             identified (its chip gave no serial): a drive-only reading, and the log pages' counts \
+             may be the cartridge's own"
+            .to_string(),
+        (None, _) => "no cartridge answered (an empty drive): a drive-only reading".to_string(),
+        (Some(_), None) if cleaning.is_some() => match cleaning {
+            Some(c) => format!(
+                "cleaning cartridge {} is loaded (the drive is cleaning itself): a drive-only \
+                 reading",
+                c.serial
+            ),
+            None => String::new(),
+        },
+        (Some(serial), None) => {
+            format!("cartridge {serial} is loaded and is not registered: a drive-only reading")
+        }
+        (Some(serial), Some(barcode)) => format!(
+            "cartridge {barcode} (chip {serial}) is loaded{}",
+            if report.volumes.is_empty() {
+                String::new()
+            } else {
+                format!("; the catalog has {} on it", report.volumes.join(", "))
+            }
+        ),
+    }
+}
+
 fn render(
     report: &PollReport,
     cleaning: Option<&crate::tape::cleaning::Standing>,
@@ -611,29 +646,7 @@ fn render(
         crate::render::plural(report.pages_read as i64, "log page", "log pages"),
         report.pages_failed
     );
-    match (&report.medium_serial, &report.cartridge) {
-        (None, _) => println!("  no cartridge answered (an empty drive): a drive-only reading"),
-        (Some(_), None) if cleaning.is_some() => {
-            if let Some(c) = cleaning {
-                println!(
-                    "  cleaning cartridge {} is loaded (the drive is cleaning itself): a \
-                     drive-only reading",
-                    c.serial
-                )
-            }
-        }
-        (Some(serial), None) => {
-            println!("  cartridge {serial} is loaded and is not registered: a drive-only reading")
-        }
-        (Some(serial), Some(barcode)) => println!(
-            "  cartridge {barcode} (chip {serial}) is loaded{}",
-            if report.volumes.is_empty() {
-                String::new()
-            } else {
-                format!("; the catalog has {} on it", report.volumes.join(", "))
-            }
-        ),
-    }
+    println!("  {}", medium_line(report, cleaning));
     match report.tape_alerts {
         Some(0) => println!("  TapeAlert: none raised"),
         Some(_) => {}
@@ -2386,6 +2399,29 @@ mod tests {
             uncorrected: Some(0),
             ..PollReport::default()
         }
+    }
+
+    /// Q56 (review round 2 T2, ADR-0012 item 352): the poll says "empty
+    /// drive" only when the drive said no medium. Positive control: that
+    /// case keeps its wording.
+    #[test]
+    fn q56_the_medium_line_says_empty_only_for_the_drives_no_medium() {
+        let empty = report();
+        assert_eq!(
+            medium_line(&empty, None),
+            "no cartridge answered (an empty drive): a drive-only reading"
+        );
+        let unidentified = PollReport {
+            unidentified_cartridge: true,
+            ..report()
+        };
+        let line = medium_line(&unidentified, None);
+        assert!(
+            line.contains("loaded but could not be identified")
+                && line.contains("may be the cartridge's own")
+                && !line.contains("empty drive"),
+            "{line}"
+        );
     }
 
     /// The wrapper's contract, by value: clean is 0, a raised flag or an
