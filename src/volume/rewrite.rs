@@ -4582,8 +4582,8 @@ mod tests {
         assert_eq!(exit(err), 4, "a declined quiet-host question");
         fake.fail_host.set(false);
 
-        // Positive control: a catalog refusal of a fresh rewrite (the source
-        // is not retired yet) stays exit 2.
+        // Positive control: `require_chip`'s serial refusal of a fresh
+        // rewrite (the source is not retired yet) stays exit 2.
         let s2 = scene(1);
         let fake2 = Fake::new(&s2);
         *fake2.serial.borrow_mut() = Some("SOMEONE-ELSES".into());

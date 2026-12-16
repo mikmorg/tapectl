@@ -2175,6 +2175,10 @@ impl InterruptedSession {
     /// Asked before contact, so the tape does not move: the resume would stop
     /// at the same place again.
     ///
+    /// Judged at the catalog cursor (item 352 Q52), not the medium's file
+    /// count: a slice issue #403 demotes after the reposition is caught when it
+    /// streams, not here.
+    ///
     /// Scoped to this session: its Layout's slices, at the paths it sends
     /// ([`Self::follow_read_back`] first: the catalog's path where `volume
     /// read-slices` put one), each judged by [`staging::marked_mismatch`],
