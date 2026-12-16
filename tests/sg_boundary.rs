@@ -9,12 +9,13 @@
 //! written with `sg_wr_mode` (MODE SENSE, then MODE SELECT), never saved;
 //! and, since 1.8.0 (ADR-0012 item 185), to ask the drive's position with one
 //! raw command, READ POSITION's short form through `sg_raw`, because st's
-//! `MTIOCPOS` sends a form the HP LTO-6 refuses. No SG command moves the
+//! `MTIOCPOS` sends a form the HP LTO-6 refuses, and (item 353, Q62) to ask
+//! TEST UNIT READY through `sg_raw` when `drive poll`'s MAM read fails. No SG command moves the
 //! medium, so the st driver's own position accounting can never drift under a
 //! command it did not see. This pins the set of sg3-utils tools the binary's
 //! source names, the LOG SENSE argv (a CDB that could be a LOG SELECT, which
 //! clears the drive's counters, fails it), the page argv, the READ POSITION
-//! argv, and that the binary never runs `mt`.
+//! and TEST UNIT READY argvs, and that the binary never runs `mt`.
 //!
 //! A source scan, deliberately: the tools are spawned from half a dozen
 //! modules and several only on real hardware, so no ungated run reaches them
@@ -39,8 +40,9 @@ const ALLOWED: &[(&str, &str)] = &[
     ("sg_wr_mode", "MODE SELECT"),
     // ADR-0012 item 185: READ POSITION's short form
     // (`read_position_argv_is_pinned_to_one_command`); item 332: LOG SENSE
-    // (`log_sense_argv_is_pinned_and_only_ever_reads`). No other CDB.
-    ("sg_raw", "READ POSITION, LOG SENSE"),
+    // (`log_sense_argv_is_pinned_and_only_ever_reads`); item 353 (Q62): TEST UNIT READY
+    // (`test_unit_ready_argv_is_pinned_to_one_command`). No other CDB.
+    ("sg_raw", "READ POSITION, TEST UNIT READY, LOG SENSE"),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -175,6 +177,21 @@ fn log_sense_argv_is_pinned_and_only_ever_reads() {
     );
 }
 
+#[test]
+fn test_unit_ready_argv_is_pinned_to_one_command() {
+    // ADR-0012 item 353 (Q62): TEST UNIT READY (CDB 00h, six zero bytes), no
+    // data either way, no flag. Anything added, a data-out option above all,
+    // fails here: `sg_raw` can send anything, so the boundary is this argv.
+    let argv = tapectl::tape::poll::tur_argv("/dev/sg9");
+    assert_eq!(
+        argv,
+        ["sg_raw", "/dev/sg9", "00", "00", "00", "00", "00", "00"]
+    );
+    for word in &argv[1..] {
+        assert!(!word.starts_with('-'), "{argv:?}");
+    }
+}
+
 /// ADR-0012 item 163: the one page tapectl sets, exactly. The MODE SENSE
 /// reads the current values; the MODE SELECT names page 0Ah/F0h, sends no
 /// block descriptor (st's block length is st's), clears PS and is never
@@ -295,7 +312,7 @@ fn spawned_programs(text: &str) -> Vec<String> {
 /// purpose: a movement of the medium belongs to the st driver through
 /// `tape::ioctl`, so st's position accounting sees it, and SCSI generic only
 /// asks. `sg_raw` runs through `lbp.rs`'s `&argv[0]` for one pinned READ
-/// POSITION (ADR-0012 item 185).
+/// POSITION (ADR-0012 item 185) and, through `poll.rs`, one TEST UNIT READY.
 const SPAWNS: &[(&str, &str)] = &[
     ("src/tar/mod.rs", "binary"), // GNU tar, the Layout 3 writer; no device
     ("src/volume/build.rs", "\"bash\""), // `bash -n` over the generated RESTORE.sh
@@ -309,6 +326,8 @@ const SPAWNS: &[(&str, &str)] = &[
     // item 163), lbp::sense_argv / select_argv, pinned below; sg_raw: READ
     // POSITION's short form (item 185), lbp::read_position_argv, pinned below.
     ("src/tape/lbp.rs", "&argv[0]"),
+    // sg_raw: TEST UNIT READY (item 353, Q62), poll::tur_argv, pinned below.
+    ("src/tape/poll.rs", "&argv[0]"),
     // `sh -c` over the operator's own `snapshot_command` / `release_command` of a
     // `[[collections]]` table (ADR-0012 2026-10-16 item 75): the operator's command
     // line, run as the user tapectl runs as, given the collection's name and root
