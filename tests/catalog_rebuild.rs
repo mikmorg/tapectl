@@ -9,7 +9,7 @@
 //! real packing broke every real tape.
 //!
 //! The load-bearing assertion is `restore_resolution_query`: the very
-//! resolution `volume::restore::restore_unit` performs. A rebuild that inserts rows
+//! resolution `volume::restore::restore` performs. A rebuild that inserts rows
 //! which merely look plausible but do not satisfy that query has rebuilt
 //! nothing an operator can restore from.
 
@@ -759,7 +759,7 @@ fn fresh_db(dir: &Path) -> rusqlite::Connection {
     db::open(&dir.join("rebuilt.db")).unwrap()
 }
 
-/// The resolution `volume::restore::restore_unit` itself performs — called,
+/// The resolution `volume::restore::restore` itself performs — called,
 /// not copied. The point: a rebuild is only useful if restore's own
 /// selection finds the slices. This used to be a verbatim copy of the join;
 /// issue #315 put a version selection in front of it
@@ -1281,7 +1281,7 @@ fn rebuild_onto_a_quarantined_row_reports_the_mismatch_and_leaves_the_status_alo
     );
 
     // The mismatch is reported, but the rebuild still did its job: every
-    // unit's slices resolve through the exact join `restore_unit` uses.
+    // unit's slices resolve through the exact join `restore` uses.
     for (unit_name, expected) in &vol.expected_positions {
         let rows = restore_resolution_query(&conn, unit_name);
         assert_eq!(

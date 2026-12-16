@@ -6,8 +6,8 @@
 //! Every unit is staged by the real `stage create` and every tape written by
 //! the real `volume write` ([`super::fixture::Home`]). Where a test asks what
 //! the drive was made to do, the written medium is replayed into a
-//! [`FakeTape`] behind an injected drive, and the real `restore_unit` /
-//! `restore_file` run over it.
+//! [`FakeTape`] behind an injected drive, and the real [`restore`] of a unit
+//! or of one file runs over it.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -116,7 +116,7 @@ fn counts(conn: &Connection) -> Counts {
 }
 
 /// A written home, its tape behind an injected drive, so the REAL
-/// `restore_unit` / `restore_file` run end to end and the fake says whether,
+/// [`restore`] of a unit or a file runs end to end and the fake says whether,
 /// and how, the drive was opened and what was read.
 struct Rig {
     h: Home,
@@ -1189,10 +1189,10 @@ fn scratch_dir_puts_restore_files_extraction_on_another_disk() {
 /// THE acceptance test for restore: a unit of K contiguous slices comes off a
 /// tape with ONE rewind (the open's), then File 0 (the contact check), one
 /// forward space to the first slice and every slice in turn. Before #389 it
-/// was a rewind and a locate per slice. Driven through the real
-/// `restore_unit` over a `TapeStore` on the in-memory tape, written by the
-/// real `volume write`, so the restored files prove the slices that came back
-/// were the right ones.
+/// was a rewind and a locate per slice. Driven through the real [`restore`]
+/// of the unit over a `TapeStore` on the in-memory tape, written by the real
+/// `volume write`, so the restored files prove the slices that came back were
+/// the right ones.
 #[test]
 fn a_multi_slice_restore_is_one_rewind_and_one_forward_pass() {
     let h = written(&tree(), "64K", "FWD-1");
