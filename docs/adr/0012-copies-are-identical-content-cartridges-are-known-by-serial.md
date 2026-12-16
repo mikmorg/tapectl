@@ -5397,3 +5397,24 @@ the ones that are Q14's. It put the two below to the CTO. The CTO answered "Rati
        not ready"). It is sent only after the cartridge-chip read failed, moves nothing and
        transfers no data. Any other answer, or none, is "could not tell". `threat-model.md` §2 and
        `tests/sg_boundary.rs` pin the argv; no other CDB or flag on `sg_raw` is allowed.
+
+## Amendment, 2026-12-16 (later): what review round 4 left to rule
+
+Review round 4 (master b6ed8438) confirmed 14 findings; it was not clean. The coordinator built the
+three that change no behaviour (#700). It put the four below to the CTO, who answered "Ratify all"
+(Q63 to Q66, all as recommended).
+
+354. **Review round 4's behaviour changes.** (2026-12-16.)
+     - **A resume past a recorded early warning announces only what it sends (Q63; extends item
+       353's neighbours, item 352 Q52).** `volume resume` prints "tape file N is sent from ..."
+       only for slices it will send, the ones the warning path streams, not for slices after the
+       warning that it seals without.
+     - **`unit discover` refuses what `unit init` refuses (Q64; item 297).** A folder whose name is
+       not valid UTF-8 is refused by name, not registered under a lossy path. The path it compares
+       and stores is resolved, so a symlinked watch root no longer shows a registered unit as
+       "updated" on every run.
+     - **`tenant add` is atomic (Q65).** The tenant row and its key files are made together: a
+       failure leaves no tenant row and no stray key file, as `tenant add --adopt` already does.
+     - **`quick-archive` refuses a closed volume before it stages (Q66).** A `--volume` label that
+       is sealed, retired or quarantined is refused at step 0, with `collection plan`'s guard
+       (#224) shared by both, not after the unit, snapshot and stage set exist.
