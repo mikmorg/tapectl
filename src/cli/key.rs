@@ -251,7 +251,7 @@ pub fn run(
             } else {
                 let (tenant, alias) = require_tenant_and_alias(tenant, alias)?;
 
-                let t = crate::tenant::require_tenant(conn, tenant)?;
+                let t = crate::tenant::require_active_tenant(conn, tenant)?;
                 let kp = keys::generate_and_save(&paths.keys_dir, tenant, alias)?;
 
                 let full_alias = format!("{tenant}-{alias}");
@@ -384,7 +384,7 @@ pub fn run(
                 ));
             }
 
-            let t = crate::tenant::require_tenant(conn, tenant)?;
+            let t = crate::tenant::require_active_tenant(conn, tenant)?;
 
             // Serial suffix keeps every rotation's aliases (and key filenames)
             // unique, so a repeat rotation never hits KeyAlreadyExists. That
@@ -490,7 +490,7 @@ pub fn run(
                     (tenant, Some(alias))
                 };
 
-                let t = crate::tenant::require_tenant(conn, tenant)?;
+                let t = crate::tenant::require_active_tenant(conn, tenant)?;
                 let pub_key = keys::read_public_key(Path::new(path))?;
                 // S-4 (#613): parsed here with the encrypt path's own parser
                 // (`crypto::recipient::parse_write_recipient`, which

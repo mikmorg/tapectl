@@ -264,7 +264,7 @@ pub fn plan_new_unit(
     }
 
     // Resolve tenant
-    let tenant = crate::tenant::require_tenant(conn, tenant_name)?;
+    let tenant = crate::tenant::require_active_tenant(conn, tenant_name)?;
 
     // Resolve --archive-set to an id, validating it exists (issue #48): a
     // typo'd or nonexistent name must never be silently accepted and then
