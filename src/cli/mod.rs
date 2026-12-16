@@ -786,7 +786,8 @@ Examples:
 /// - `volume verify`: [`ErrorContract::Verify`] (issue #356).
 /// - `audit`: [`ErrorContract::Audit`] (issue #408).
 /// - The write family — `volume write`, `volume resume`, `volume
-///   compact-write`, `volume compact`, `collection run`, `quick-archive`:
+///   compact-write`, `volume compact`, `volume rewrite`, `collection run`,
+///   `quick-archive`:
 ///   [`ErrorContract::Write`] (ADR-0012, 2026-10-07 item 20).
 /// - `cartridge erase`: [`ErrorContract::Erase`] (ADR-0012 2026-10-12).
 /// - Everything else: [`ErrorContract::Ordinary`].

@@ -7,15 +7,6 @@ use crate::cli::Globals;
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
 
-/// What `quick-archive` says when its `--volume` label does not exist.
-///
-/// Pure, and separate from the check, for the same reason
-/// `config::no_lto_backend_error` is (#124b): the bare
-/// `error: volume not found: VOL-Q` said nothing about the contract or the
-/// fix, and cost a real debugging detour — the lifecycle suite's quick-archive
-/// scenario had no `volume init` at all, and #128 recorded the resulting
-/// failure as a single-cartridge media limitation rather than a missing setup
-/// step.
 /// The labels this archive already has, newest first, for the missing-volume
 /// error to name.
 ///
@@ -42,6 +33,15 @@ fn known_volume_labels(conn: &Connection) -> Vec<String> {
     rows.filter_map(|r| r.ok()).collect()
 }
 
+/// What `quick-archive` says when its `--volume` label does not exist.
+///
+/// Pure, and separate from the check, for the same reason
+/// `config::no_lto_backend_error` is (#124b): the bare
+/// `error: volume not found: VOL-Q` said nothing about the contract or the
+/// fix, and cost a real debugging detour — the lifecycle suite's quick-archive
+/// scenario had no `volume init` at all, and #128 recorded the resulting
+/// failure as a single-cartridge media limitation rather than a missing setup
+/// step.
 fn missing_volume_error(volume: &str, device: &str, known: &[String]) -> TapectlError {
     // At most ten, so an archive with hundreds of tapes does not bury the
     // instruction above it; the count tells the operator there are more.

@@ -3506,7 +3506,10 @@ pub fn run(
             // read-only store must close first — the st driver refuses a
             // second concurrent open), which is physically what happens.
             let check = ReadCheck::check(conn, config, Operation::VolumeCompact, &device)?;
-            println!("=== Step 1: Reading live slices from \"{label}\" ===");
+            compact_say(
+                json_output,
+                &format!("=== Step 1: Reading live slices from \"{label}\" ==="),
+            );
             // Scoped so the read-only store (and its device fd) closes
             // before step 2 opens the same device for writing — the st
             // driver refuses a second concurrent open (EBUSY).
@@ -3515,19 +3518,25 @@ pub fn run(
                 let (store, site) = drive.parts();
                 recovery::compact_read(conn, config, label, store, site)?
             };
-            println!(
-                "  Read {} ({})",
-                crate::render::plural(report.slices_read as i64, "slice", "slices"),
-                crate::util::format_bytes_binary(report.bytes_read),
+            compact_say(
+                json_output,
+                &format!(
+                    "  Read {} ({})",
+                    crate::render::plural(report.slices_read as i64, "slice", "slices"),
+                    crate::util::format_bytes_binary(report.bytes_read),
+                ),
             );
 
             // Issue #358: the swap. Step 1's store has closed; the source is
             // still in the drive. `--to` names the destination — it never
             // skips this pause.
-            let dest_label = swap_to_destination(to.as_deref(), label, &device)?;
+            let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;
             let dest_label = dest_label.as_str();
 
-            println!("=== Step 2: Writing compaction slices to \"{dest_label}\" ===");
+            compact_say(
+                json_output,
+                &format!("=== Step 2: Writing compaction slices to \"{dest_label}\" ==="),
+            );
             recovery::compact_write(
                 conn,
                 paths,
@@ -3543,9 +3552,12 @@ pub fn run(
                 },
                 write::WriteDrive::device(&device, DEFAULT_BLOCK_SIZE),
             )?;
-            println!("  Write completed");
+            compact_say(json_output, "  Write completed");
 
-            println!("=== Step 3: Retiring source volume \"{label}\" ===");
+            compact_say(
+                json_output,
+                &format!("=== Step 3: Retiring source volume \"{label}\" ==="),
+            );
             // Step 2 has already written and sealed the destination by now,
             // so a step-3 consent refusal must not read as "the compaction
             // failed" — it read as that in every earlier draft, and the
@@ -3571,7 +3583,7 @@ pub fn run(
             // (`compact_step3_outcome`).
             match recovery::compact_finish(conn, config, label, *force || yes) {
                 Ok(report) => {
-                    println!("  Volume \"{label}\" retired");
+                    compact_say(json_output, &format!("  Volume \"{label}\" retired"));
                     if json_output {
                         crate::render::print_json(&serde_json::json!({
                             "source": label,
@@ -4112,6 +4124,31 @@ fn refuse_unattended_compact(
     )))
 }
 
+/// One line of `volume compact`'s progress. Under `--json` it goes to stderr,
+/// so stdout keeps to the one document (ADR-0012 item 212; finding U1), as
+/// `quick-archive`'s step lines do; in text mode it is a `println!` as before.
+fn compact_say_to(
+    json_output: bool,
+    line: &str,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) {
+    let _ = if json_output {
+        writeln!(err, "{line}")
+    } else {
+        writeln!(out, "{line}")
+    };
+}
+
+fn compact_say(json_output: bool, line: &str) {
+    compact_say_to(
+        json_output,
+        line,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    );
+}
+
 /// The pause between `volume compact`'s step 1 and step 2: the operator
 /// swaps cartridges, and the destination label is settled (issue #358).
 ///
@@ -4125,12 +4162,18 @@ fn refuse_unattended_compact(
 /// Never reads a non-terminal (ADR-0008's non-hanging rule; issue #146's
 /// crux). `run` refuses that case before step 1 via
 /// [`refuse_unattended_compact`], so this arm is the belt to its braces.
-fn swap_to_destination(to: Option<&str>, source: &str, device: &str) -> Result<String> {
+fn swap_to_destination(
+    to: Option<&str>,
+    source: &str,
+    device: &str,
+    json_output: bool,
+) -> Result<String> {
     swap_to_destination_with(
         to,
         source,
         device,
         crate::cli::consent::stdin_is_terminal(),
+        &mut |line| compact_say(json_output, line),
         || {
             let mut input = String::new();
             std::io::stdin().read_line(&mut input)?;
@@ -4147,6 +4190,7 @@ fn swap_to_destination_with(
     source: &str,
     device: &str,
     is_tty: bool,
+    say: &mut dyn FnMut(&str),
     read_answer: impl FnOnce() -> Result<String>,
 ) -> Result<String> {
     let finish_later = |dest: &str| {
@@ -4165,10 +4209,10 @@ fn swap_to_destination_with(
     }
     match to {
         Some(dest) => {
-            println!(
+            say(&format!(
                 "\nUnload \"{source}\" from {device} and load the destination \"{dest}\", then \
                  press Enter to write it (Ctrl-D stops here):"
-            );
+            ));
             let answer = read_answer()?;
             if answer.is_empty() {
                 return Err(TapectlError::Other(format!(
@@ -4179,10 +4223,10 @@ fn swap_to_destination_with(
             Ok(dest.to_string())
         }
         None => {
-            println!(
+            say(&format!(
                 "\nUnload \"{source}\" from {device}, load the destination tape, and enter its \
                  volume label:"
-            );
+            ));
             let input = read_answer()?;
             let label = input.trim();
             if label.is_empty() {
@@ -8467,6 +8511,50 @@ mod tests {
         const SRC: &str = "L6-SRC";
         const DEV: &str = "/nonexistent/tapectl-compact-nst";
 
+        /// U1: under `--json` the compact progress lines go to stderr so
+        /// stdout keeps to the one document; in text mode they stay on stdout.
+        #[test]
+        fn compact_progress_goes_to_stderr_under_json() {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            compact_say_to(true, "  Write completed", &mut out, &mut err);
+            assert!(out.is_empty(), "stdout must stay empty under --json");
+            assert_eq!(err, b"  Write completed\n");
+            // Positive control: text mode is unchanged, on stdout.
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            compact_say_to(false, "  Write completed", &mut out, &mut err);
+            assert_eq!(out, b"  Write completed\n");
+            assert!(err.is_empty());
+        }
+
+        /// U1: the swap prompts are said through the caller's `say`, which
+        /// is what routes them to stderr under `--json`.
+        #[test]
+        fn swap_prompts_are_said_not_printed() {
+            let mut said = Vec::new();
+            swap_to_destination_with(
+                Some("L6-DST"),
+                SRC,
+                DEV,
+                true,
+                &mut |l| said.push(l.to_string()),
+                || Ok("\n".to_string()),
+            )
+            .unwrap();
+            assert_eq!(said.len(), 1);
+            assert!(said[0].starts_with("\nUnload \"L6-SRC\""));
+            let mut said = Vec::new();
+            swap_to_destination_with(
+                None,
+                SRC,
+                DEV,
+                true,
+                &mut |l| said.push(l.to_string()),
+                || Ok("L6-DST\n".to_string()),
+            )
+            .unwrap();
+            assert!(said[0].contains("enter its volume label:"));
+        }
+
         /// Issue #358, the crux: `--to` names the destination, it does not
         /// skip the swap. One `--device` serves both steps, so the flow must
         /// stop for the operator to unload the source and load the
@@ -8474,11 +8562,12 @@ mod tests {
         #[test]
         fn to_still_pauses_for_the_cartridge_swap() {
             let read = Cell::new(false);
-            let label = swap_to_destination_with(Some("L6-DST"), SRC, DEV, true, || {
-                read.set(true);
-                Ok("\n".to_string())
-            })
-            .unwrap();
+            let label =
+                swap_to_destination_with(Some("L6-DST"), SRC, DEV, true, &mut |_| {}, || {
+                    read.set(true);
+                    Ok("\n".to_string())
+                })
+                .unwrap();
             assert_eq!(label, "L6-DST");
             assert!(
                 read.get(),
@@ -8490,9 +8579,10 @@ mod tests {
         /// and the refusal says how to finish later from the staged slices.
         #[test]
         fn end_of_input_at_the_swap_prompt_stops_before_writing() {
-            let err =
-                swap_to_destination_with(Some("L6-DST"), SRC, DEV, true, || Ok(String::new()))
-                    .expect_err("no answer is not a confirmed swap");
+            let err = swap_to_destination_with(Some("L6-DST"), SRC, DEV, true, &mut |_| {}, || {
+                Ok(String::new())
+            })
+            .expect_err("no answer is not a confirmed swap");
             let msg = err.to_string();
             assert!(msg.contains("volume compact-write --to L6-DST"), "{msg}");
         }
@@ -8502,7 +8592,7 @@ mod tests {
         #[test]
         fn non_tty_never_reads_stdin_at_the_swap() {
             for to in [None, Some("L6-DST")] {
-                let err = swap_to_destination_with(to, SRC, DEV, false, || {
+                let err = swap_to_destination_with(to, SRC, DEV, false, &mut |_| {}, || {
                     panic!("must never attempt to read stdin when non-TTY")
                 });
                 assert!(err.is_err(), "{to:?}");
@@ -8555,9 +8645,10 @@ mod tests {
         /// label, and it names the source to unload.
         #[test]
         fn a_tty_without_to_prompts_and_trims_the_answer() {
-            let label =
-                swap_to_destination_with(None, SRC, DEV, true, || Ok("  L6-DST \n".to_string()))
-                    .unwrap();
+            let label = swap_to_destination_with(None, SRC, DEV, true, &mut |_| {}, || {
+                Ok("  L6-DST \n".to_string())
+            })
+            .unwrap();
             assert_eq!(label, "L6-DST");
         }
 
@@ -8566,7 +8657,15 @@ mod tests {
         #[test]
         fn an_empty_answer_on_a_tty_is_refused() {
             assert!(
-                swap_to_destination_with(None, SRC, DEV, true, || Ok("\n".to_string())).is_err()
+                swap_to_destination_with(
+                    None,
+                    SRC,
+                    DEV,
+                    true,
+                    &mut |_| {},
+                    || Ok("\n".to_string())
+                )
+                .is_err()
             );
         }
 
@@ -8671,7 +8770,7 @@ mod tests {
             // At the arm's own statement level (12 spaces), so it sits in no
             // `if`, `match` arm or closure — and fed `--to` itself.
             let stmt =
-                "            let dest_label = swap_to_destination(to.as_deref(), label, &device)?;";
+                "            let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;";
             if !code.lines().any(|l| l == stmt) {
                 return Err("the swap is not an unconditional statement of the arm".into());
             }
@@ -8733,16 +8832,16 @@ mod tests {
             let good = "        VolumeCommands::Compact {\n            to,\n        } => {\n            \
                         let to = refuse_unattended_compact(tty, label, to.as_deref())?;\n            \
                         let report = recovery::compact_read(conn)?;\n            \
-                        let dest_label = swap_to_destination(to.as_deref(), label, &device)?;\n            \
+                        let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;\n            \
                         recovery::compact_write(conn, &dest_label)?;\n        }\n";
             assert_eq!(swap_is_unconditional(good), Ok(()), "calibration");
             for (shape, bad) in [
                 (
                     "a match that skips the swap for --to",
                     good.replace(
-                        "            let dest_label = swap_to_destination(to.as_deref(), label, &device)?;",
+                        "            let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;",
                         "            let dest_label = match to {\n                Some(t) => t,\n                \
-                         None => swap_to_destination(to.as_deref(), label, &device)?,\n            };",
+                         None => swap_to_destination(to.as_deref(), label, &device, json_output)?,\n            };",
                     ),
                 ),
                 (
@@ -8755,9 +8854,9 @@ mod tests {
                 (
                     "the swap after the write",
                     good.replace(
-                        "            let dest_label = swap_to_destination(to.as_deref(), label, &device)?;\n",
+                        "            let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;\n",
                         "",
-                    ) + "            let dest_label = swap_to_destination(to.as_deref(), label, &device)?;\n",
+                    ) + "            let dest_label = swap_to_destination(to.as_deref(), label, &device, json_output)?;\n",
                 ),
             ] {
                 assert!(swap_is_unconditional(&bad).is_err(), "not rejected: {shape}");

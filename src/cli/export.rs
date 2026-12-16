@@ -85,6 +85,7 @@ pub fn export_unit(
         .collect();
     let missing: Vec<i64> = (1..=expected).filter(|n| !present.contains(n)).collect();
     if !missing.is_empty() && !present.is_empty() {
+        let them = if missing.len() == 1 { "it" } else { "them" };
         let which = if missing.len() == 1 {
             format!("slice {} is", missing[0])
         } else {
@@ -93,7 +94,8 @@ pub fn export_unit(
         };
         let text = format!(
             "cannot export unit \"{unit_name}\": {which} not in staging (released, or not \
-             staged again), so the export would be missing it"
+             staged again), so the export would be missing {them}; read {them} back with \
+             `tapectl volume read-slices {unit_name} --from <LABEL>`"
         );
         let err = TapectlError::Other(text);
         return Err(if json_output {
@@ -376,6 +378,12 @@ mod tests {
             let text = err.to_string();
             assert!(text.contains("slices 1, 3"), "{text}");
             assert!(text.contains("not in staging"), "{text}");
+            // U2 (round 3): plural "them", and the remedy named.
+            assert!(text.contains("missing them;"), "{text}");
+            assert!(
+                text.contains("tapectl volume read-slices unit1 --from <LABEL>"),
+                "{text}"
+            );
             let payload = match &err {
                 TapectlError::WithJson { payload, .. } => payload.as_ref().clone(),
                 other => panic!("no JSON payload on {other:?}"),
@@ -408,6 +416,12 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("slice 2 "), "{err}");
+        // Positive control for the pronoun: one slice is "it".
+        assert!(err.contains("missing it;"), "{err}");
+        assert!(
+            err.contains("tapectl volume read-slices unit1 --from <LABEL>"),
+            "{err}"
+        );
     }
 
     /// ADR-0012 item 347 (backlog A6: "export.rs's LOG_TARGET has no pin
