@@ -33,7 +33,7 @@ tapectl key generate [OPTIONS]
 
 - `--tenant <TENANT>` — Tenant name (required unless --escrow)
 - `--alias <ALIAS>` — Key alias, e.g. "primary", "backup", "2026" (unless --escrow)
-- `--key-type <KEY_TYPE>` *(default: `primary`)* — Key type (not with --escrow)
+- `--key-type <KEY_TYPE>` *(default: `primary`; one of `primary`, `backup`)* — Key type (not with --escrow)
   
     --escrow has none to set.
 - `--description <DESCRIPTION>` — Description
@@ -101,7 +101,7 @@ tapectl key import [OPTIONS] <PATH>
 - `--alias <ALIAS>` — Key alias (required unless --escrow or --reactivate)
   
     Stored as `<tenant>-<alias>`: `--tenant family --alias alice` is the key `family-alice`.
-- `--key-type <KEY_TYPE>` *(default: `primary`)* — Key type (not with --escrow or --reactivate)
+- `--key-type <KEY_TYPE>` *(default: `primary`; one of `primary`, `backup`)* — Key type (not with --escrow or --reactivate)
   
     --escrow and --reactivate have none to set: a reactivated key keeps the type it was registered with.
 - `--escrow` — Adopt this public key as the permanent escrow recipient

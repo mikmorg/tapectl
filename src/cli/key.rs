@@ -28,7 +28,7 @@ pub enum KeyCommands {
         /// Key type (not with --escrow)
         ///
         /// --escrow has none to set.
-        #[arg(long, default_value = "primary", conflicts_with = "escrow")]
+        #[arg(long, default_value = "primary", conflicts_with = "escrow", value_parser = ["primary", "backup"])]
         key_type: String,
         /// Description
         #[arg(long)]
@@ -94,7 +94,7 @@ pub enum KeyCommands {
         ///
         /// --escrow and --reactivate have none to set: a reactivated key keeps
         /// the type it was registered with.
-        #[arg(long, default_value = "primary", conflicts_with_all = ["escrow", "reactivate"])]
+        #[arg(long, default_value = "primary", conflicts_with_all = ["escrow", "reactivate"], value_parser = ["primary", "backup"])]
         key_type: String,
         /// Adopt this public key as the permanent escrow recipient
         ///
@@ -250,12 +250,16 @@ pub fn run(
                 generate_escrow_key(conn, paths, description.as_deref(), json_output)?;
             } else {
                 let (tenant, alias) = require_tenant_and_alias(tenant, alias)?;
+                crate::naming::validate_key_alias(alias)?;
 
                 let t = crate::tenant::require_active_tenant(conn, tenant)?;
                 let kp = keys::generate_and_save(&paths.keys_dir, tenant, alias)?;
 
                 let full_alias = format!("{tenant}-{alias}");
-                let key_id = queries::insert_key(
+                // Q69: a refused row (an alias the catalog already holds, a
+                // busy catalog) must not leave the secret key file behind: the
+                // retry would be refused for the orphan.
+                let registered = queries::insert_key(
                     conn,
                     t.id,
                     &full_alias,
@@ -263,8 +267,16 @@ pub fn run(
                     &kp.public_key,
                     key_type,
                     description.as_deref(),
-                )?;
-                events::log_created(conn, "encryption_key", key_id, &full_alias, Some(t.id))?;
+                )
+                .and_then(|key_id| {
+                    events::log_created(conn, "encryption_key", key_id, &full_alias, Some(t.id))
+                });
+                if let Err(e) = registered {
+                    let (pub_path, key_path) = keys::key_paths(&paths.keys_dir, tenant, alias);
+                    let _ = std::fs::remove_file(key_path);
+                    let _ = std::fs::remove_file(pub_path);
+                    return Err(e);
+                }
 
                 if json_output {
                     crate::render::print_json(&serde_json::json!({
@@ -487,6 +499,7 @@ pub fn run(
                     (tenant, alias.as_deref())
                 } else {
                     let (tenant, alias) = require_tenant_and_alias(tenant, alias)?;
+                    crate::naming::validate_key_alias(alias)?;
                     (tenant, Some(alias))
                 };
 
