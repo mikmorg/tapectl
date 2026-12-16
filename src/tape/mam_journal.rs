@@ -59,7 +59,9 @@ pub enum Hook {
     /// reader who looks it up there finds it.
     LoadedMediumSerial,
     /// `tape::poll::poll`'s one read (issue #309): the chip of whatever is
-    /// loaded when `drive poll` runs — a failed read is the empty drive.
+    /// loaded when `drive poll` runs. A failed read says nothing by itself: the
+    /// drive's "medium not present" sense is the empty drive; any other failure
+    /// leaves it unknown (Q56).
     DrivePoll,
     /// `cartridge erase`'s first read: the chip serial the erase is
     /// identified, cross-checked and consented by (ADR-0012 2026-10-12

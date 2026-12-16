@@ -587,10 +587,16 @@ fn medium_line(
     cleaning: Option<&crate::tape::cleaning::Standing>,
 ) -> String {
     match (&report.medium_serial, &report.cartridge) {
-        (None, _) if report.unidentified_cartridge => "a cartridge is loaded but could not be \
-             identified (its chip gave no serial): a drive-only reading, and the log pages' counts \
-             may be the cartridge's own"
-            .to_string(),
+        (None, _) if report.no_serial == crate::tape::poll::NoSerial::Unidentified => {
+            "a cartridge is loaded but could not be identified (its chip gave no serial): a \
+             drive-only reading, and the log pages' counts may be the cartridge's own"
+                .to_string()
+        }
+        (None, _) if report.no_serial == crate::tape::poll::NoSerial::CannotTell => {
+            "could not tell whether a cartridge is loaded (the chip read failed): a drive-only \
+             reading, and the log pages' counts may be a cartridge's own"
+                .to_string()
+        }
         (None, _) => "no cartridge answered (an empty drive): a drive-only reading".to_string(),
         (Some(_), None) if cleaning.is_some() => match cleaning {
             Some(c) => format!(
@@ -2412,13 +2418,23 @@ mod tests {
             "no cartridge answered (an empty drive): a drive-only reading"
         );
         let unidentified = PollReport {
-            unidentified_cartridge: true,
+            no_serial: crate::tape::poll::NoSerial::Unidentified,
             ..report()
         };
         let line = medium_line(&unidentified, None);
         assert!(
             line.contains("loaded but could not be identified")
                 && line.contains("may be the cartridge's own")
+                && !line.contains("empty drive"),
+            "{line}"
+        );
+        let unknown = PollReport {
+            no_serial: crate::tape::poll::NoSerial::CannotTell,
+            ..report()
+        };
+        let line = medium_line(&unknown, None);
+        assert!(
+            line.contains("could not tell whether a cartridge is loaded")
                 && !line.contains("empty drive"),
             "{line}"
         );
