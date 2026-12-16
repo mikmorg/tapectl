@@ -136,7 +136,11 @@ impl RawRestoreReport {
             why.push(format!(
                 "{} did not read and {} not dumped (positions {list})",
                 crate::render::plural(self.unreadable.len() as i64, "file", "files"),
-                if self.unreadable.len() == 1 { "is" } else { "are" },
+                if self.unreadable.len() == 1 {
+                    "is"
+                } else {
+                    "are"
+                },
             ));
         }
         (!why.is_empty()).then(|| why.join("; "))
