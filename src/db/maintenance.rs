@@ -1,6 +1,7 @@
 //! Catalog maintenance over the catalog file: the backup, the import that
 //! puts a backup back in its place, and the integrity and foreign-key check
-//! with its repair. `cli::db` calls these.
+//! with its repair. `cli::db` calls these and prints what they return;
+//! nothing here prints, and the consent `db import` asks is the caller's.
 
 use std::fs;
 use std::path::Path;
@@ -8,7 +9,6 @@ use std::path::Path;
 use rusqlite::{params, Connection};
 use tracing::{info, warn};
 
-use crate::cli::Globals;
 use crate::config::TapectlPaths;
 use crate::db::events;
 use crate::error::{Result, TapectlError};
@@ -122,6 +122,31 @@ fn precreate_private_file(path: &Path) -> Result<bool> {
     }
 }
 
+/// What `db backup` did ([`db_backup`]): a dry run's preview, or the copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Backup {
+    /// `--dry-run`: nothing copied. `file` is the file a real run would
+    /// write ([`backup_file`]); `keys_dir` where it would copy the private
+    /// keys, `None` without `--include-keys` or with no key directory.
+    Previewed {
+        file: std::path::PathBuf,
+        keys_dir: Option<std::path::PathBuf>,
+    },
+    /// The copy, and what it copied.
+    Copied(BackupReport),
+}
+
+#[cfg(test)]
+impl Backup {
+    /// The copy's report; `None` for a dry run.
+    fn copied(self) -> Option<BackupReport> {
+        match self {
+            Backup::Copied(report) => Some(report),
+            Backup::Previewed { .. } => None,
+        }
+    }
+}
+
 /// What a real `db backup` copied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupReport {
@@ -174,50 +199,23 @@ fn backup_check_failure(file: &Path) -> Option<String> {
 /// first, dry run included, so a preview refuses exactly what a real run
 /// would.
 ///
-/// Returns what was copied ([`BackupReport`]); a dry run copies nothing
-/// and returns `None`.
+/// Returns what was copied ([`Backup::Copied`]); a dry run copies nothing
+/// and returns what it would do ([`Backup::Previewed`]). The caller prints
+/// either.
 pub fn db_backup(
     paths: &TapectlPaths,
     dest: &str,
     include_keys: bool,
-    globals: Globals,
-) -> Result<Option<BackupReport>> {
-    let Globals {
-        json: json_output,
-        dry_run,
-        ..
-    } = globals;
+    dry_run: bool,
+) -> Result<Backup> {
     let file = backup_file(Path::new(dest), chrono::Utc::now());
     check_backup_destination(&file, include_keys)?;
     let keys_backup = keys_backup_path(&file);
     let dest = file.display().to_string();
 
     if dry_run {
-        let keys_dir = (include_keys && paths.keys_dir.exists()).then_some(&keys_backup);
-        if json_output {
-            crate::render::print_json(&serde_json::json!({
-                "backup": dest, "keys_included": include_keys,
-                "keys_dir": keys_dir, "dry_run": true,
-            }));
-        } else if let Some(keys_dir) = keys_dir {
-            println!(
-                "would back up database to {dest} and private keys to {}/ (DRY RUN — no \
-                 changes made)",
-                keys_dir.display()
-            );
-        } else if include_keys {
-            println!(
-                "would back up database to {dest} (DRY RUN — no changes made; there is no \
-                 key directory at {} to copy)",
-                paths.keys_dir.display()
-            );
-        } else {
-            println!(
-                "would back up database to {dest} (DRY RUN — no changes made; private keys \
-                 not included — pass --include-keys to copy them)"
-            );
-        }
-        return Ok(None);
+        let keys_dir = (include_keys && paths.keys_dir.exists()).then_some(keys_backup);
+        return Ok(Backup::Previewed { file, keys_dir });
     }
 
     let src_conn = rusqlite::Connection::open(&paths.db_file)?;
@@ -273,7 +271,7 @@ pub fn db_backup(
 
     let check_failure = backup_check_failure(&file);
     info!(target: LOG_TARGET, dest = %dest, bytes = db_bytes, "database backup complete");
-    Ok(Some(BackupReport {
+    Ok(Backup::Copied(BackupReport {
         check_failure,
         file,
         keys_dir: keys_copied_to,
@@ -282,13 +280,42 @@ pub fn db_backup(
     }))
 }
 
+/// What `db import` did ([`db_import`]), for the caller to print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Import {
+    /// `--dry-run`: nothing changed.
+    Previewed {
+        /// The live catalog's path.
+        destination: String,
+        /// The source's schema version.
+        source_schema_version: i64,
+        /// What the source is: its schema version, and that it passes its
+        /// integrity check or is older and will be migrated.
+        version_fact: String,
+        /// Where the catalog it replaces is kept, or that there is none.
+        kept_fact: String,
+        /// Where the replaced catalog would be kept; `None` with no catalog.
+        kept: Option<String>,
+    },
+    /// The source is the live catalog now.
+    Imported {
+        /// The source's schema version.
+        source_schema_version: i64,
+        /// Where the replaced catalog is kept; `None` when there was none.
+        kept: Option<String>,
+    },
+}
+
 /// DB import: restore a backup file over the live database.
 ///
 /// Always destructive — the live database's entire contents are replaced
-/// with `import_path`'s. Always gated on consent (ADR-0008 Tier 2: `--yes`
-/// overrides; a non-interactive session with no `--yes` refuses rather
-/// than assuming consent — see `cli::consent`). `--dry-run` reports what
-/// would happen and changes nothing.
+/// with `import_path`'s. Always gated on consent (ADR-0008 Tier 2): after
+/// the checks and the session locks, before anything is kept or replaced,
+/// `consent(action, facts)` is asked, and an `Err` from it is returned as
+/// it is, with nothing changed. The caller asks the operator (`cli::db`:
+/// `--yes` overrides; a non-interactive session with no `--yes` refuses
+/// rather than assuming consent — see `cli::consent`). A dry run
+/// (`dry_run`) reports what would happen, changes nothing and asks nothing.
 ///
 /// Issue #530, in this order:
 /// 1. **The source is checked** ([`crate::db::check_import_source`]): it is
@@ -310,8 +337,13 @@ pub fn db_backup(
 ///    beside the catalog, synced, and renamed over it, after the old
 ///    `-wal`/`-shm` are removed: a stale `-wal` beside the new file would
 ///    be replayed into it.
-pub fn db_import(paths: &TapectlPaths, import_path: &str, globals: Globals) -> Result<()> {
-    db_import_stepping(paths, import_path, globals, &mut || Ok(()))
+pub fn db_import(
+    paths: &TapectlPaths,
+    import_path: &str,
+    dry_run: bool,
+    consent: &mut dyn FnMut(&str, &[String]) -> Result<()>,
+) -> Result<Import> {
+    db_import_stepping(paths, import_path, dry_run, consent, &mut || Ok(()))
 }
 
 /// The file `db import` keeps the catalog it replaces in: beside it, named
@@ -370,14 +402,10 @@ fn copy_file_synced(from: &Path, to: &Path) -> Result<()> {
 fn db_import_stepping(
     paths: &TapectlPaths,
     import_path: &str,
-    globals: Globals,
+    dry_run: bool,
+    consent: &mut dyn FnMut(&str, &[String]) -> Result<()>,
     after_keep: &mut dyn FnMut() -> Result<()>,
-) -> Result<()> {
-    let Globals {
-        json: json_output,
-        dry_run,
-        yes: assume_yes,
-    } = globals;
+) -> Result<Import> {
     let source = Path::new(import_path);
     if !source.exists() {
         return Err(TapectlError::Other(format!(
@@ -433,20 +461,13 @@ fn db_import_stepping(
     };
 
     if dry_run {
-        if json_output {
-            crate::render::print_json(&serde_json::json!({
-                "source": import_path, "destination": dest_display, "dry_run": true,
-                "source_schema_version": checked.schema_version,
-                "kept": live_exists.then_some(&kept_display),
-            }));
-        } else {
-            println!(
-                "would import {import_path} over the live database at {dest_display} — no changes made"
-            );
-            println!("  {version_fact}");
-            println!("  {}", kept_fact.replacen("is kept", "would be kept", 1));
-        }
-        return Ok(());
+        return Ok(Import::Previewed {
+            destination: dest_display,
+            source_schema_version: checked.schema_version,
+            version_fact,
+            kept_fact,
+            kept: live_exists.then_some(kept_display),
+        });
     }
 
     // A-3 (#613; ADR-0012 items 316 and 326): a session running against the
@@ -466,18 +487,7 @@ fn db_import_stepping(
         kept_fact,
     ];
 
-    if let Err(e) = crate::cli::consent::confirm(&action, &facts, assume_yes) {
-        let reason = e.to_string();
-        if json_output {
-            return Err(TapectlError::with_json(
-                serde_json::json!({
-                    "source": import_path, "consent": "refused", "reason": reason,
-                }),
-                e,
-            ));
-        }
-        return Err(e);
-    }
+    consent(&action, &facts)?;
 
     // Keep what is replaced, synced, before anything is replaced.
     let live_wal = with_sidecar(live, "-wal");
@@ -533,20 +543,10 @@ fn db_import_stepping(
     sync_parent_dir(live)?;
     crate::config::secure_path(live, 0o600);
 
-    if json_output {
-        crate::render::print_json(&serde_json::json!({
-            "source": import_path, "status": "imported",
-            "source_schema_version": checked.schema_version,
-            "kept": live_exists.then_some(&kept_display),
-        }));
-    } else {
-        for line in
-            db_import_closing_lines(import_path, live_exists.then_some(kept_display.as_str()))
-        {
-            println!("{line}");
-        }
-    }
-    Ok(())
+    Ok(Import::Imported {
+        source_schema_version: checked.schema_version,
+        kept: live_exists.then_some(kept_display),
+    })
 }
 
 /// Take every session lock of the catalog at `live` for `db import`
@@ -609,7 +609,7 @@ fn volumes_the_live_catalog_names(live: &Path) -> Vec<(i64, String)> {
 /// What `db import` says when it has put `import_path` in the catalog's
 /// place, `kept` naming where the catalog it replaced is kept, and (ADR-0012
 /// item 316) how a tape written after the backup comes back.
-fn db_import_closing_lines(import_path: &str, kept: Option<&str>) -> Vec<String> {
+pub fn db_import_closing_lines(import_path: &str, kept: Option<&str>) -> Vec<String> {
     let mut lines = vec![format!("database imported from {import_path}")];
     if let Some(kept) = kept {
         lines.push(format!("the catalog it replaced is kept at {kept}"));
@@ -1044,6 +1044,17 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// `db import`'s consent as `cli::db` asks it under `--yes`: given.
+    fn yes(action: &str, facts: &[String]) -> Result<()> {
+        crate::cli::consent::confirm(action, facts, true)
+    }
+
+    /// `db import`'s consent as `cli::db` asks it with no `--yes` (and, in
+    /// a test, no terminal): refused.
+    fn not_given(action: &str, facts: &[String]) -> Result<()> {
+        crate::cli::consent::confirm(action, facts, false)
+    }
+
     /// Issue #38/H12: `db_import`'s always-on ADR-0008 Tier-2 consent
     /// gate. Only the `assume_yes: true` path is exercised at this level
     /// (safe -- short-circuits before stdin); the refusal path itself is
@@ -1085,10 +1096,8 @@ mod tests {
             db_import(
                 &dest_paths,
                 src_paths.db_file.to_str().unwrap(),
-                Globals {
-                    dry_run: true,
-                    ..Globals::default()
-                },
+                true,
+                &mut not_given,
             )
             .expect("dry-run must succeed");
 
@@ -1107,10 +1116,8 @@ mod tests {
             db_import(
                 &dest_paths,
                 src_paths.db_file.to_str().unwrap(),
-                Globals {
-                    yes: true,
-                    ..Globals::default()
-                },
+                false,
+                &mut yes,
             )
             .expect("assume_yes must let the import proceed");
 
@@ -1133,10 +1140,8 @@ mod tests {
             let err = db_import_stepping(
                 &dest_paths,
                 src_paths.db_file.to_str().unwrap(),
-                Globals {
-                    yes: true,
-                    ..Globals::default()
-                },
+                false,
+                &mut yes,
                 &mut || Err(TapectlError::Other("killed here".to_string())),
             )
             .expect_err("the import was stopped");
@@ -1177,10 +1182,8 @@ mod tests {
             let err = db_import(
                 &dest_paths,
                 "/nonexistent/path/to/nowhere.db",
-                Globals {
-                    yes: true,
-                    ..Globals::default()
-                },
+                false,
+                &mut yes,
             )
             .expect_err("a missing import source must error");
             assert!(err.to_string().contains("not found"), "{err}");
@@ -1273,14 +1276,7 @@ mod tests {
         }
 
         fn import(dest: &TapectlPaths, src: &TapectlPaths) -> Result<()> {
-            db_import(
-                dest,
-                src.db_file.to_str().unwrap(),
-                Globals {
-                    yes: true,
-                    ..Globals::default()
-                },
-            )
+            db_import(dest, src.db_file.to_str().unwrap(), false, &mut yes).map(|_| ())
         }
 
         /// The refusal: names the lock and this process as its holder, says
@@ -1388,10 +1384,8 @@ mod tests {
             db_import_stepping(
                 &dest,
                 src.db_file.to_str().unwrap(),
-                Globals {
-                    yes: true,
-                    ..Globals::default()
-                },
+                false,
+                &mut yes,
                 &mut || {
                     seen = paths.iter().map(|p| free(p)).collect();
                     Ok(())
@@ -1499,8 +1493,9 @@ mod tests {
             let dest_tmp = TempDir::new().unwrap();
             let dest = dest_tmp.path().join("backup.db");
 
-            let report = db_backup(&paths, dest.to_str().unwrap(), false, Globals::default())
+            let report = db_backup(&paths, dest.to_str().unwrap(), false, false)
                 .unwrap()
+                .copied()
                 .expect("a real backup reports what it copied");
 
             assert!(dest.exists(), "the database copy itself must still happen");
@@ -1525,8 +1520,9 @@ mod tests {
             let dest_tmp = TempDir::new().unwrap();
             let dest = dest_tmp.path().join("backup.db");
 
-            let report = db_backup(&paths, dest.to_str().unwrap(), true, Globals::default())
+            let report = db_backup(&paths, dest.to_str().unwrap(), true, false)
                 .unwrap()
+                .copied()
                 .expect("a real backup reports what it copied");
 
             let keys_backup = dest.with_extension("keys");
@@ -1582,17 +1578,9 @@ mod tests {
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
 
             for dry_run in [true, false] {
-                let err = db_backup(
-                    &paths,
-                    dest.to_str().unwrap(),
-                    false,
-                    Globals {
-                        dry_run,
-                        ..Globals::default()
-                    },
-                )
-                .unwrap_err()
-                .to_string();
+                let err = db_backup(&paths, dest.to_str().unwrap(), false, dry_run)
+                    .unwrap_err()
+                    .to_string();
                 assert!(
                     err.contains(&format!("{} exists: name another file", dest.display())),
                     "dry_run={dry_run}: {err}"
@@ -1604,7 +1592,7 @@ mod tests {
             // A dangling symlink is a file there too.
             let link = dest_tmp.path().join("link.db");
             std::os::unix::fs::symlink(dest_tmp.path().join("nowhere"), &link).unwrap();
-            let err = db_backup(&paths, link.to_str().unwrap(), false, Globals::default())
+            let err = db_backup(&paths, link.to_str().unwrap(), false, false)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("exists: name another file"), "{err}");
@@ -1620,7 +1608,7 @@ mod tests {
             let dest_tmp = TempDir::new().unwrap();
             let dest = dest_tmp.path().join("backup.db");
 
-            let err = db_backup(&paths, dest.to_str().unwrap(), false, Globals::default())
+            let err = db_backup(&paths, dest.to_str().unwrap(), false, false)
                 .unwrap_err()
                 .to_string();
             assert!(!err.contains("exists"), "the copy itself failed: {err}");
@@ -1636,14 +1624,15 @@ mod tests {
             let dest = dest_tmp.path().join("backup.db");
             fs::create_dir(dest_tmp.path().join("backup.keys")).unwrap();
 
-            let err = db_backup(&paths, dest.to_str().unwrap(), true, Globals::default())
+            let err = db_backup(&paths, dest.to_str().unwrap(), true, false)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("backup.keys exists"), "{err}");
             assert!(!dest.exists(), "nothing was written");
             // Without the flag the keys directory is not the backup's.
-            db_backup(&paths, dest.to_str().unwrap(), false, Globals::default())
+            db_backup(&paths, dest.to_str().unwrap(), false, false)
                 .unwrap()
+                .copied()
                 .expect("a real backup");
             assert!(dest.exists());
         }
@@ -1665,14 +1654,10 @@ mod tests {
             assert_eq!(backup_file(&file, at), file);
 
             let (_tmp, paths) = temp_home_with_a_key();
-            let report = db_backup(
-                &paths,
-                dir.path().to_str().unwrap(),
-                true,
-                Globals::default(),
-            )
-            .unwrap()
-            .expect("a real backup");
+            let report = db_backup(&paths, dir.path().to_str().unwrap(), true, false)
+                .unwrap()
+                .copied()
+                .expect("a real backup");
             let name = report
                 .file
                 .file_name()
@@ -1706,8 +1691,9 @@ mod tests {
             let dest = dest_tmp.path().join("fresh.db");
             assert!(!dest.exists());
 
-            db_backup(&paths, dest.to_str().unwrap(), true, Globals::default())
+            db_backup(&paths, dest.to_str().unwrap(), true, false)
                 .unwrap()
+                .copied()
                 .expect("a real backup");
 
             assert_eq!(mode_of(&dest), 0o600);
@@ -1728,17 +1714,8 @@ mod tests {
             let (_tmp, paths) = temp_home_with_a_key();
             let dest_tmp = TempDir::new().unwrap();
             let dest = dest_tmp.path().join("backup.db");
-            let report = db_backup(
-                &paths,
-                dest.to_str().unwrap(),
-                true,
-                Globals {
-                    dry_run: true,
-                    ..Globals::default()
-                },
-            )
-            .unwrap();
-            assert!(report.is_none());
+            let report = db_backup(&paths, dest.to_str().unwrap(), true, true).unwrap();
+            assert!(report.copied().is_none());
             assert!(!dest.exists());
         }
 
@@ -1755,8 +1732,9 @@ mod tests {
             let dest_tmp = TempDir::new().unwrap();
             let dest = dest_tmp.path().join("backup.db");
 
-            let report = db_backup(&paths, dest.to_str().unwrap(), true, Globals::default())
+            let report = db_backup(&paths, dest.to_str().unwrap(), true, false)
                 .expect("a missing keys_dir must not turn --include-keys into an error")
+                .copied()
                 .expect("a real backup reports what it copied");
 
             assert!(dest.exists());
@@ -1817,22 +1795,14 @@ mod tests {
             let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
             tracing::subscriber::with_default(subscriber, || {
                 tracing::callsite::rebuild_interest_cache();
-                db_backup(
-                    &paths,
-                    with_keys.to_str().unwrap(),
-                    true,
-                    Globals::default(),
-                )
-                .unwrap()
-                .expect("a real backup");
-                db_backup(
-                    &paths,
-                    without_keys.to_str().unwrap(),
-                    false,
-                    Globals::default(),
-                )
-                .unwrap()
-                .expect("a real backup");
+                db_backup(&paths, with_keys.to_str().unwrap(), true, false)
+                    .unwrap()
+                    .copied()
+                    .expect("a real backup");
+                db_backup(&paths, without_keys.to_str().unwrap(), false, false)
+                    .unwrap()
+                    .copied()
+                    .expect("a real backup");
                 tracing::warn!("A6-control");
             });
             let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
