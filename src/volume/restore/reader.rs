@@ -99,12 +99,15 @@ pub(super) struct Outcome {
     pub restored: usize,
     /// tar's own complaints, repeated (invariant 6: not the verdict).
     pub tar_said: Vec<String>,
-    /// A tar run tapectl did not cut itself ended with a status other than 0
-    /// (or on a signal): what `--no-file-check` takes for tar failing (not the
-    /// verdict while the check on disk runs; items 301 and 347 R1). A run
-    /// closed at a damaged slice is not one: its lost member is in `lost`,
-    /// which the repair fills and checks (ADR-0012 item 352, Q55; items 301
-    /// and 347 Q16).
+    /// A tar run ended with a status other than 0 (or on a signal) for a
+    /// reason beyond tapectl's own cut: what `--no-file-check` takes for tar
+    /// failing (not the verdict while the check on disk runs; items 301 and
+    /// 347 R1). A run tapectl closed at a damaged slice is not one while tar
+    /// said nothing but the cut's own lines ([`cut_says_only_the_cut`]): its
+    /// lost member stays in `lost`, and the restore stays INCOMPLETE when no
+    /// copy can fill it (ADR-0012 item 352, Q55). Only this flag gates the
+    /// `--no-file-check` verdict; the local `tar_failed` (any run non-zero)
+    /// still gates the root member (item 303).
     pub tar_failed_uncut: bool,
     /// The root member's bytes as they were fed to tar, when the job asked
     /// for them (`root_metadata`), the root stands and tar ended clean:
@@ -764,11 +767,9 @@ pub(super) fn run(
     // (after any repair, whose own writes move the root's times): only when
     // tar ended clean (ADR-0012 item 303).
     let tar_failed = reading.runs.iter().any(|r| r.exit_code != Some(0));
-    let tar_failed_uncut = reading
-        .runs
-        .iter()
-        .enumerate()
-        .any(|(i, r)| r.exit_code != Some(0) && !reading.cut_runs.contains(&i));
+    let tar_failed_uncut = reading.runs.iter().enumerate().any(|(i, r)| {
+        r.exit_code != Some(0) && !(reading.cut_runs.contains(&i) && cut_says_only_the_cut(r))
+    });
     let root = if !tar_failed && !lost.contains_key(".") {
         reading.root.take()
     } else {
@@ -781,6 +782,22 @@ pub(super) fn run(
         tar_failed_uncut,
         root,
     })
+}
+
+/// Whether a run tapectl cut ended as the cut alone ends it: exit status 2
+/// and tar's stderr holding only the lines the missing end blocks make
+/// ("Unexpected EOF in archive", "Error is not recoverable"). Anything else
+/// in the run's words (a write that failed, a link that would not be made)
+/// is tar failing for its own reason before the cut, and counts (Q55).
+fn cut_says_only_the_cut(report: &TarReport) -> bool {
+    report.exit_code == Some(2)
+        && String::from_utf8_lossy(&report.stderr)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .all(|l| {
+                l.contains("Unexpected EOF in archive")
+                    || l.contains("Error is not recoverable: exiting now")
+            })
 }
 
 /// Give the destination's own directory the `./` member's recorded mode,

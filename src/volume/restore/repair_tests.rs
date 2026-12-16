@@ -1394,6 +1394,46 @@ pub(crate) mod tests {
         assert!(err.contains("tar exited 2"), "{err}");
     }
 
+    /// Q55's limit: a run tapectl cut forgives only the status the cut makes.
+    /// A run in which tar had already failed for another reason (it says so
+    /// on stderr) before the cut is still tar failing, and a
+    /// `--no-file-check` restore still ends INCOMPLETE.
+    #[test]
+    fn a_cut_run_that_failed_for_another_reason_still_fails_a_no_file_check_restore() {
+        let mut items = files("alpha", 3, 30_000, 1);
+        items.push(Item::file("big.bin", unlike(700_000, 55)));
+        let (mut h, one, _two) = two_stagings_of(&items);
+        let big = stage_files::load(&h.conn, one)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.path == "big.bin")
+            .expect("the long member");
+        damage_in(&mut h, A, one, big.slice as i64 + 1, 1);
+        // The real tar, which also says something of its own first: the same
+        // run that is cut later.
+        let dir = TempDir::new().unwrap();
+        let tar = crate::tar::stand_in(
+            dir.path(),
+            "failing-then-cut-tar",
+            &format!(
+                "echo 'tar: alpha-01.bin: Cannot open: Permission denied' >&2\n{} \"$@\"",
+                h.config.tar.binary
+            ),
+        );
+        h.config.tar.binary = tar.to_string_lossy().into_owned();
+        let skip = RestoreOptions {
+            no_file_check: true,
+            ..RestoreOptions::default()
+        };
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, _dest) = restore_unit(&h, A, &skip, &mut bay);
+        let err = r
+            .expect_err("tar failed for its own reason before the cut")
+            .to_string();
+        assert!(err.contains("INCOMPLETE"), "{err}");
+        assert!(err.contains("Permission denied"), "{err}");
+    }
+
     /// Only the slices that hold the lost files are read from the other
     /// staging: its own file table says which, and there is no catalogue
     /// slice to read. (The old "asks nobody" half, a fill from the cartridge

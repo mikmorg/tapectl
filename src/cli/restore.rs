@@ -99,7 +99,8 @@ pub enum RestoreCommands {
         /// it runs tar's exit status is never the verdict. Without it nothing
         /// says what tar made, so a tar that ends with a status other than 0
         /// makes the restore INCOMPLETE (a run tapectl closed itself at a damaged
-        /// slice does not count: its lost member is filled and checked by the repair)
+        /// slice does not count: its lost member stays in the lost list, and the
+        /// restore stays INCOMPLETE if no copy can fill it)
         #[arg(long)]
         no_file_check: bool,
         /// An age identity file (a secret key) to decrypt with, in this command only.
@@ -271,8 +272,8 @@ pub enum RestoreCommands {
         /// to tar. The check on disk is a second read of what was restored.
         /// Without it nothing says what tar made, so a tar that ends with a
         /// status other than 0 makes the restore INCOMPLETE (a run tapectl closed
-        /// itself at a damaged slice does not count: its lost member is filled and
-        /// checked by the repair)
+        /// itself at a damaged slice does not count: its lost member stays
+        /// in the lost list, and the restore stays INCOMPLETE if no copy can fill it)
         #[arg(long)]
         no_file_check: bool,
         /// An age identity file (a secret key) to decrypt with, in this command only.
