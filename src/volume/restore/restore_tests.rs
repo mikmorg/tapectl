@@ -20,11 +20,13 @@ use super::fixture::{
     assert_restored, copy_of, listing, noise, Home, Item, What, BS, DEVICE, TENANT,
 };
 use super::{
-    check_restore_space, existing, load_identities, plan_restore, restore, restore_raw_volume,
-    scratch_dir, select_write_positions, space_needs, RestoreDrive, RestoreFreeOverride,
-    RestoreOptions, RestorePlan, RestoreReport, RestoreRequest, RestoreTarget, SCRATCH_NAME,
+    check_restore_space, existing, load_identities, name_keys_given, plan_restore, restore,
+    restore_raw_volume, scratch_dir, select_write_positions, space_needs, RestoreDrive,
+    RestoreFreeOverride, RestoreOptions, RestorePlan, RestoreReport, RestoreRequest, RestoreTarget,
+    SCRATCH_NAME,
 };
-use crate::error::Result;
+use crate::crypto::keys;
+use crate::error::{Result, TapectlError};
 use crate::store::injected::InjectedDrive;
 use crate::store::{MemStore, OpenMode};
 use crate::tape::contact::{ContactSite, Medium, Operation};
@@ -374,9 +376,9 @@ fn t7_a_bad_tenant_key_file_does_not_block_the_operators_keys() {
     );
     let got = load_identities(&h.conn, &h.paths, &tenant, &[]);
     assert!(
-        got.as_ref().is_ok_and(|ids| !ids.is_empty()),
+        got.as_ref().is_ok_and(|l| !l.identities.is_empty()),
         "{:?}",
-        got.map(|ids| ids.len())
+        got.map(|l| l.identities.len())
     );
 
     // With the operator's keys gone too, the refusal names what it skipped.
@@ -387,13 +389,54 @@ fn t7_a_bad_tenant_key_file_does_not_block_the_operators_keys() {
         }
     }
     let err = load_identities(&h.conn, &h.paths, &tenant, &[])
-        .map(|ids| ids.len())
+        .map(|l| l.identities.len())
         .unwrap_err()
         .to_string();
     assert!(
         err.contains("no secret keys found") && err.contains(&spoiled[0]),
         "{err}"
     );
+}
+
+/// Q57 (review round 2 T4, ADR-0012 item 352): a restore refused because no
+/// identity opens a slice names the key files the loader skipped, though
+/// another identity loaded. Positive controls: nothing skipped leaves the
+/// refusal as it was, and an error that is not a no-matching-key one is
+/// never touched.
+#[test]
+fn q57_the_no_matching_key_refusal_names_the_key_files_it_could_not_read() {
+    let h = Home::new("64K", None, 1);
+    let tenant = crate::db::queries::get_tenant_by_name(&h.conn, TENANT)
+        .unwrap()
+        .unwrap();
+    let mut spoiled = Vec::new();
+    for e in fs::read_dir(&h.paths.keys_dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&format!("{TENANT}-")) && name.ends_with(".age.key") {
+            fs::write(e.path(), "not a key\n").unwrap();
+            spoiled.push(name);
+        }
+    }
+    assert!(!spoiled.is_empty(), "positive control: a key spoiled");
+    let loaded = load_identities(&h.conn, &h.paths, &tenant, &[]).unwrap();
+    assert!(!loaded.identities.is_empty(), "another identity loaded");
+    let refusal = || TapectlError::Encryption(age::DecryptError::NoMatchingKeys.to_string());
+    let said = name_keys_given(refusal(), &[], &loaded).to_string();
+    assert!(
+        said.contains("could not be read or parsed") && said.contains(&spoiled[0]),
+        "{said}"
+    );
+    // Positive controls.
+    let clean = keys::LoadedIdentities {
+        identities: Vec::new(),
+        skipped: Vec::new(),
+    };
+    assert_eq!(
+        name_keys_given(refusal(), &[], &clean).to_string(),
+        refusal().to_string()
+    );
+    let other = name_keys_given(TapectlError::Other("tape unreadable".into()), &[], &loaded);
+    assert_eq!(other.to_string(), "tape unreadable");
 }
 
 /// Issue #350(d) at the restore path: tenant `T` must not decrypt with
@@ -430,6 +473,7 @@ fn restore_loads_only_the_keys_the_catalog_says_are_the_tenants() {
     let loaded = |h: &Home| -> BTreeSet<String> {
         load_identities(&h.conn, &h.paths, &tenant, &[])
             .unwrap()
+            .identities
             .iter()
             .map(|i| i.to_public())
             .collect()

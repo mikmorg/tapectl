@@ -237,14 +237,44 @@ pub fn write_dotfile(path: &Path, data: &UnitDotfile) -> Result<()> {
 
     let content =
         toml::to_string_pretty(&wrapper).map_err(|e| TapectlError::Other(e.to_string()))?;
-    replace_whole(path, content.as_bytes())?;
+    if let Some(e) = replace_whole(path, content.as_bytes())? {
+        // The new dotfile is in place; only its durability across a crash is
+        // unconfirmed (Q60, ADR-0012 item 352). The save stands.
+        tracing::warn!(
+            path = %path.display(),
+            error = %e,
+            "{} was replaced, but syncing its directory failed, so the change may not \
+             survive a crash",
+            path.display()
+        );
+    }
     Ok(())
+}
+
+// Whether the next directory sync of this thread's dotfile writes fails,
+// for the tests that prove a failed sync after the rename does not fail the
+// write (Q60).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_DIR_SYNC.with(|f| f.get()) {
+        return Err(std::io::Error::other("directory sync refused (test)"));
+    }
+    std::fs::File::open(dir)?.sync_all()
 }
 
 /// Put `content` at `path` by a temporary in the same directory renamed over
 /// it ([`write_dotfile`]'s rule): the old file, if any, stands until the new
 /// one is whole and synced, and keeps its mode.
-fn replace_whole(path: &Path, content: &[u8]) -> std::io::Result<()> {
+///
+/// `Err` means the old file still stands (nothing was renamed). `Ok(Some(e))`
+/// means the new file is in place and only the sync of its directory failed:
+/// the caller warns and the write stands (Q60).
+fn replace_whole(path: &Path, content: &[u8]) -> std::io::Result<Option<std::io::Error>> {
     use std::io::Write;
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
@@ -272,7 +302,7 @@ fn replace_whole(path: &Path, content: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::File::open(dir)?.sync_all()
+    Ok(sync_dir(dir).err())
 }
 
 /// Read and parse a dotfile from disk.
@@ -315,6 +345,42 @@ pub fn read_dotfile(path: &Path) -> Result<UnitDotfile> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Q60 (ADR-0012 item 352): a directory sync that fails AFTER the rename
+    /// is a warning, and the write stands. Positive control: a failure BEFORE
+    /// the rename (no directory to write the temporary in) still fails the
+    /// write, even with the sync hook set, and leaves nothing behind.
+    #[test]
+    fn q60_only_a_failure_after_the_rename_is_a_warning() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(UNIT_DOTFILE);
+        FAIL_DIR_SYNC.with(|f| f.set(true));
+        let (after, heard) = crate::progress::heard::events_during(
+            tracing_subscriber::filter::LevelFilter::WARN,
+            || write_dotfile(&path, &sample()),
+        );
+        // The rename itself cannot happen: a non-empty directory stands where
+        // the dotfile belongs. The temporary was created first, so the scan
+        // below can fail if it were left behind.
+        let blocked = TempDir::new().unwrap();
+        let in_the_way = blocked.path().join(UNIT_DOTFILE);
+        std::fs::create_dir(&in_the_way).unwrap();
+        std::fs::write(in_the_way.join("x"), "x").unwrap();
+        let before = write_dotfile(&in_the_way, &sample());
+        FAIL_DIR_SYNC.with(|f| f.set(false));
+        after.expect("the replace succeeded, so the write stands");
+        assert!(heard.contains("may not survive a crash"), "{heard}");
+        assert_eq!(read_dotfile(&path).unwrap().name, "photos");
+        before.expect_err("a failure before the rename still fails the write");
+        assert!(
+            std::fs::read_dir(blocked.path()).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-")),
+            "no temporary left"
+        );
+    }
 
     #[test]
     fn only_the_unit_root_dotfile_is_the_unit_dotfile() {

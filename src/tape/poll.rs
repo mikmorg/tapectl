@@ -79,6 +79,32 @@ pub struct Probe<'a> {
     pub busy: Option<BusyPolicy>,
 }
 
+/// Why a poll has no chip serial, read from the MAM read it already made on
+/// the sg node: the drive's own sense answer, never the chip's silence alone
+/// (Q56, ADR-0012 item 352). `Default` is the empty drive, the old reading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NoSerial {
+    /// The drive said "medium not present" (NOT READY, ASC 0x3A).
+    #[default]
+    NoMedium,
+    /// The read succeeded, so a cartridge is there, but it gave no serial.
+    Unidentified,
+    /// The read failed for another reason: the poll cannot tell whether a
+    /// cartridge is loaded.
+    CannotTell,
+}
+
+impl NoSerial {
+    /// Judge a serial-less MAM read.
+    pub fn of(read: &MamRead) -> NoSerial {
+        match read.capture.error.as_deref() {
+            None => NoSerial::Unidentified,
+            Some(e) if e.to_ascii_lowercase().contains("medium not present") => NoSerial::NoMedium,
+            Some(_) => NoSerial::CannotTell,
+        }
+    }
+}
+
 /// What one poll recorded, and what the drive reported.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct PollReport {
@@ -90,6 +116,11 @@ pub struct PollReport {
     pub drive_serial: Option<String>,
     /// The chip's serial, when a cartridge answered the MAM read.
     pub medium_serial: Option<String>,
+    /// What the missing chip serial means, when `medium_serial` is `None`
+    /// (Q56, ADR-0012 item 352). Not in the JSON document:
+    /// `medium_serial: null` keeps its shape.
+    #[serde(skip)]
+    pub no_serial: NoSerial,
     /// The registered cartridge that serial names (its barcode).
     pub cartridge: Option<String>,
     /// The live volumes the catalog has on that cartridge — the catalog's
@@ -158,6 +189,18 @@ impl PollReport {
                 format!(
                     "the drive reports {n} unrecovered (uncorrected) error(s) on log pages \
                      0x02/0x03"
+                )
+            } else if self.no_serial == NoSerial::Unidentified {
+                format!(
+                    "log pages 0x02/0x03 count {n} unrecovered (uncorrected) error(s); a \
+                     cartridge is loaded but could not be identified (its chip gave no \
+                     serial), so the count may be its own"
+                )
+            } else if self.no_serial == NoSerial::CannotTell {
+                format!(
+                    "log pages 0x02/0x03 count {n} unrecovered (uncorrected) error(s); the \
+                     chip read failed, so it could not be told whether a cartridge is \
+                     loaded, and the count may be a cartridge's own"
                 )
             } else {
                 format!(
@@ -280,6 +323,10 @@ pub fn poll(
                 .unwrap_or_default();
 
             let medium_serial = mam_read.info.serial.clone();
+            // "Empty drive" is the drive's own no-medium answer, read from
+            // the MAM read's sense (no tape-node open), never the chip's
+            // silence alone (Q56).
+            let no_serial = NoSerial::of(&mam_read);
             let (cartridge, volumes) = match medium_serial.as_deref() {
                 Some(serial) => cartridge_and_volumes(conn, serial),
                 None => (None, Vec::new()),
@@ -291,6 +338,7 @@ pub fn poll(
                 contact_id: Some(strict.contact_id),
                 drive_serial: strict.drive_serial,
                 medium_serial,
+                no_serial,
                 cartridge,
                 volumes,
                 pages_read,
@@ -423,6 +471,20 @@ mod tests {
             "2026-10-07 09:00:00".into(),
             None,
             Ok(out),
+        )
+    }
+
+    /// A MAM read the drive failed with `stderr` (exit 2).
+    fn mam_failing(stderr: &str) -> MamRead {
+        mam::capture_from_output(
+            "/nonexistent/poll-test/sg0",
+            "2026-10-07 09:00:00".into(),
+            None,
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(2 << 8),
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+            }),
         )
     }
 
@@ -711,6 +773,47 @@ mod tests {
                     .to_string()
             ]
         );
+    }
+
+    /// Q56 (review round 2 T2, ADR-0012 item 352): "empty drive" is the
+    /// drive's own no-medium answer. A loaded cartridge whose chip did not
+    /// read, or read with no serial, is a cartridge that could not be
+    /// identified, whose counts may be its own. Positive control: the
+    /// drive's no-medium answer keeps the empty-drive wording.
+    #[test]
+    fn q56_a_loaded_cartridge_with_no_chip_serial_is_not_an_empty_drive() {
+        let counts = |read: MamRead| {
+            let conn = crate::db::open_memory().unwrap();
+            let mut r = run(&conn, FixtureSource::default(), read);
+            r.uncorrected = Some(2);
+            r
+        };
+        // A read that failed some other way: it cannot be told.
+        let failed = counts(mam_failing("Read attribute failed: Illegal request"));
+        assert_eq!(failed.no_serial, NoSerial::CannotTell);
+        let line = failed.problems().join("|");
+        assert!(
+            line.contains("could not be told whether a cartridge is loaded")
+                && !line.contains("empty drive"),
+            "{line}"
+        );
+        // The chip read, with no serial (the mhvtl-shaped sample): a cartridge.
+        let no_serial = counts(mam(Some(
+            crate::tape::mam::tests_support::MHVTL_SHAPED_SAMPLE,
+        )));
+        assert_eq!(no_serial.no_serial, NoSerial::Unidentified);
+        let line = no_serial.problems().join("|");
+        assert!(
+            line.contains("loaded but could not be identified") && !line.contains("empty drive"),
+            "{line}"
+        );
+        // Positive control: the drive's own no-medium sense.
+        let empty = counts(mam(None));
+        assert_eq!(empty.no_serial, NoSerial::NoMedium);
+        assert!(empty.problems().join("|").contains("an empty drive keeps"));
+        // A serial needs no judgement at all.
+        let loaded = counts(mam(Some(crate::tape::mam::tests_support::LTO6_SAMPLE)));
+        assert!(loaded.medium_serial.is_some());
     }
 
     /// Issue #467: a flag's number is its parameter CODE from the page's
