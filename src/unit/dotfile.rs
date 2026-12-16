@@ -359,14 +359,21 @@ mod tests {
             tracing_subscriber::filter::LevelFilter::WARN,
             || write_dotfile(&path, &sample()),
         );
-        let before = write_dotfile(&dir.path().join("missing").join(UNIT_DOTFILE), &sample());
+        // The rename itself cannot happen: a non-empty directory stands where
+        // the dotfile belongs. The temporary was created first, so the scan
+        // below can fail if it were left behind.
+        let blocked = TempDir::new().unwrap();
+        let in_the_way = blocked.path().join(UNIT_DOTFILE);
+        std::fs::create_dir(&in_the_way).unwrap();
+        std::fs::write(in_the_way.join("x"), "x").unwrap();
+        let before = write_dotfile(&in_the_way, &sample());
         FAIL_DIR_SYNC.with(|f| f.set(false));
         after.expect("the replace succeeded, so the write stands");
         assert!(heard.contains("may not survive a crash"), "{heard}");
         assert_eq!(read_dotfile(&path).unwrap().name, "photos");
         before.expect_err("a failure before the rename still fails the write");
         assert!(
-            std::fs::read_dir(dir.path())
+            std::fs::read_dir(blocked.path())
                 .unwrap()
                 .all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp-")),
             "no temporary left"
