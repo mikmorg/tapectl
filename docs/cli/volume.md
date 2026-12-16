@@ -304,6 +304,8 @@ tapectl volume move [OPTIONS] --to <TO> <LABEL>
 
 Retire a volume (with impact analysis)
 
+Asks the ADR-0008 Tier-2 question when a version would be left below its policy or a unit would read as zero-copy; the global `--yes` answers it (without `--yes`, a non-interactive run is refused). It never waives the Tier-3 floor: a volume holding the last eligible copy of a live version is refused outright and no flag reaches it.
+
 Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy.
 
 ```text
