@@ -53,10 +53,12 @@ pub fn export_unit(
             params![unit.id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
-        .map_err(|_| {
-            TapectlError::Other(format!(
-                "no staged slices for unit \"{unit_name}\" — run `tapectl stage create` first"
-            ))
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::Other(format!(
+                    "no staged slices for unit \"{unit_name}\" — run `tapectl stage create` first"
+                ))
+            })
         })?;
 
     let mut stmt = conn.prepare(

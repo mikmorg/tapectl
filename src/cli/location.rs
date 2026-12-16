@@ -262,7 +262,11 @@ pub fn run(conn: &Connection, command: &LocationCommands, globals: Globals) -> R
                     params![name],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
-                .map_err(|_| TapectlError::Other(format!("location \"{name}\" not found")))?;
+                .map_err(|e| {
+                    crate::cli::not_found_or_db_error(e, || {
+                        TapectlError::Other(format!("location \"{name}\" not found"))
+                    })
+                })?;
 
             // Issue #157: the ADR-0011 half of this view that never got
             // built. A cartridge can sit here with nothing currently
@@ -372,7 +376,11 @@ pub fn run(conn: &Connection, command: &LocationCommands, globals: Globals) -> R
                     params![current],
                     |row| row.get(0),
                 )
-                .map_err(|_| TapectlError::Other(format!("location \"{current}\" not found")))?;
+                .map_err(|e| {
+                    crate::cli::not_found_or_db_error(e, || {
+                        TapectlError::Other(format!("location \"{current}\" not found"))
+                    })
+                })?;
             // Pre-check the destination and refuse by name rather than
             // surface the raw UNIQUE constraint failure -- same discipline
             // as `add` and `cartridge relabel`. Guard against `new == current`
