@@ -75,7 +75,9 @@ pub fn export_unit(
     // staging. A slice released one by one, or never restaged, would give
     // an export that reports success and cannot be restored: refuse, and
     // name the numbers.
-    let expected = num_slices.unwrap_or(0).max(rows.iter().map(|r| r.1).max().unwrap_or(0));
+    let expected = num_slices
+        .unwrap_or(0)
+        .max(rows.iter().map(|r| r.1).max().unwrap_or(0));
     let present: std::collections::HashSet<i64> = rows
         .iter()
         .filter(|(path, ..)| path.is_some())
@@ -139,7 +141,8 @@ pub fn export_unit(
     let mut total = 0i64;
     let mut manifest_entries = Vec::new();
 
-    let archive_base = crate::staging::archive_base_name(&unit.uuid, snapshot_version, stage_set_id);
+    let archive_base =
+        crate::staging::archive_base_name(&unit.uuid, snapshot_version, stage_set_id);
     for (src, num, size, sha256) in &slices {
         let src_path = Path::new(src);
         let file_name = crate::staging::slice_file_name(&archive_base, *num as u64);
@@ -313,7 +316,11 @@ mod tests {
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
             let conn = crate::db::open_memory().unwrap();
-            seed_set(&conn, tmp.path(), &[(1, Some(names[0])), (2, Some(names[1]))]);
+            seed_set(
+                &conn,
+                tmp.path(),
+                &[(1, Some(names[0])), (2, Some(names[1]))],
+            );
             let dest = tmp.path().join("out");
             export_unit(&conn, "unit1", dest.to_str().unwrap(), Globals::default()).unwrap();
             for n in 1..=2 {
@@ -324,7 +331,10 @@ mod tests {
                 );
             }
             let manifest = std::fs::read_to_string(dest.join("MANIFEST.toml")).unwrap();
-            assert!(manifest.contains("file = \"u1_v1_s1.2.tar.age\""), "{manifest}");
+            assert!(
+                manifest.contains("file = \"u1_v1_s1.2.tar.age\""),
+                "{manifest}"
+            );
             let sums = std::fs::read_to_string(dest.join("SHA256SUMS")).unwrap();
             assert!(sums.contains("  u1_v1_s1.1.tar.age\n"), "{sums}");
             let recovery = std::fs::read_to_string(dest.join("RECOVERY.md")).unwrap();
