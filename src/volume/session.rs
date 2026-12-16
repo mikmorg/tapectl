@@ -3093,13 +3093,6 @@ impl InterruptedSession {
         // written => restart from BOT (index 0); >=1 written => reposition
         // to front_zone_len + written_slices (both terms exact — the first
         // slice's Layout position, and the DB's own count of 'written' rows).
-        let content_entries: Vec<&LayoutEntry> = self
-            .built
-            .layout
-            .entries
-            .iter()
-            .filter(|e| !matches!(e.kind, ZoneKind::SealMarker))
-            .collect();
         let cursor = self.resume_cursor(conn)?;
 
         // Issue #403: the catalog's cursor is not the last word. Every file
@@ -5282,7 +5275,10 @@ fn read_back_of_rows(conn: &Connection, rows: &[i64]) -> Result<Option<String>> 
 /// ([`staging::mark_hash_mismatch`]) so the next write refuses it before the
 /// tape moves, and gives the remedy `volume write` gives a staged set that is
 /// not whole ([`staging::incomplete_set_remedy`]). Never fails: what it
-/// cannot learn it leaves out, and the session aborts either way.
+/// cannot learn it leaves out, and the session aborts either way. The first
+/// send now goes through [`first_send_mismatch`] (item 352 Q51); this stays as
+/// the abort's text for the tests that pin it.
+#[cfg(test)]
 fn hash_mismatch_reason(
     conn: &Connection,
     label: &str,
