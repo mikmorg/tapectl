@@ -2808,7 +2808,7 @@ pub fn sole_slices(conn: &Connection, volume_id: i64) -> crate::error::Result<Ve
 /// rewrite staged (`volume-format-v3.md` §5.4, "The hold of a rewrite is
 /// tested for each slice"; `layout-session.md`, "`volume rewrite`'s hold and
 /// close"). A rewrite of a source that holds only a range stages only that
-/// range's slices ([`crate::volume::write::compact_read`]); the rest of the
+/// range's slices ([`crate::volume::recovery::compact_read`]); the rest of the
 /// staging was released and has holders of its own, which are not the
 /// rewrite's to wait on. A slice still staged is one the rewrite staged (or
 /// one still waiting to be written), and the set is held while any of them

@@ -2,7 +2,7 @@
 //! what is on the tape itself — the design doc's manifest-based, no-DB-needed
 //! emergency path (`tapectl-design-v4_0.md` §5, lines 1223/1929/1943).
 //!
-//! Deliberately mirrors `volume::write::volume_identify`'s DB-less shape:
+//! Deliberately mirrors `volume::verify::volume_identify`'s DB-less shape:
 //! `restore_raw_selected` takes no `rusqlite::Connection` anywhere in its call chain.
 //! That is the entire point of this command existing — `volume::write::
 //! read_slices` already reads slices off a volume, but it is DB-dependent

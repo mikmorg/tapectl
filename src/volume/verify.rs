@@ -1425,7 +1425,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::super::layout;
-    use super::super::write::{
+    use super::super::test_support::{
         contact_rows, direct_hash, fake_store, fw_put_file, loaded_fixture, mem_store_v2_tape,
         seed_one_slice_fixture, site, volume_condition, volume_events, volume_status, FW_BS,
         MEM_TAPE_UUID, TEST_DEVICE,
@@ -3512,9 +3512,11 @@ mod tests {
     }
 
     mod requires_fence {
-        use super::super::super::write::{fail_file0, fixture, File0Fails, STATED};
+        use super::super::super::test_support::mem_store_v2_tape_identified;
+        use super::super::super::test_support::requires_fence::*;
         use super::*;
-        use crate::tape::fake::Op;
+        use crate::tape::fake::{FakeTape, Op};
+        use crate::volume::format::rewrite_file0;
 
         // --- ADR-0012 item 344: the reads verify and identify make --------
         //
@@ -3634,6 +3636,1664 @@ mod tests {
             assert!(text.contains("RQ-PINID"), "{text}");
             assert_eq!(journal.calls, [Call::ReadFileHead(0)]);
             assert_eq!(fake.ops(), [Op::ReadHead(0)]);
+        }
+
+        // --- issue #476: a tape's `requires` is checked before its content is read ---
+
+        // ADR-0012 2026-10-06 item 15: every reader refuses a tape needing a
+        // feature it does not know. `volume verify`, `volume read-slices` and
+        // `volume compact-read` read File 0 at contact for identity only; they
+        // now take its claims from the same read (`File0Facts::readable`) and
+        // refuse with the text `restore raw-volume` and `catalog rebuild` give,
+        // before any content file is read. Each test runs on a `FakeTape`, so
+        // "File 0 was the only file the tape was asked for" is read off the
+        // recorded head motion.
+
+        fn count(conn: &Connection, table: &str) -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        }
+
+        // ── volume verify ──
+
+        /// THE acceptance test for `volume verify` (#476): the refusal is an
+        /// `Err` before the session row exists, so it records no evidence and
+        /// quarantines nothing, and `volume verify` exits 3 (inconclusive) —
+        /// a tape this tapectl cannot read is not a medium proven bad.
+        #[test]
+        fn verify_refuses_a_tape_requiring_an_unknown_feature_and_records_no_evidence() {
+            for tier in [Tier::Integrity, Tier::Navigable] {
+                let (conn, volume_id, fake) = fixture("RQ-V", UNKNOWN);
+                let mut store = fake_store(&fake);
+                let err = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RQ-V",
+                    volume_id,
+                    4096,
+                    tier,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_err();
+                let text = err.to_string();
+                let code = crate::error::ErrorContract::Verify.exit_code(&anyhow::Error::from(err));
+                let err = text;
+                assert_refusal(&err, &fake);
+                assert_only_file0_was_read(&fake);
+                assert_eq!(count(&conn, "verification_sessions"), 0, "{tier:?}");
+                assert_eq!(count(&conn, "verification_results"), 0, "{tier:?}");
+                let (status, condition): (String, String) = conn
+                    .query_row(
+                        "SELECT status, observed_condition FROM volumes WHERE id = ?1",
+                        params![volume_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (status.as_str(), condition.as_str()),
+                    ("active", "ok"),
+                    "{tier:?}: nothing about the volume moved"
+                );
+                assert_eq!(
+                    code,
+                    crate::error::EXIT_VERIFY_INCONCLUSIVE,
+                    "{tier:?}: inconclusive, not 'the medium is bad'"
+                );
+                assert_ne!(code, crate::error::EXIT_VERIFY_MEDIUM_BAD);
+                let contacts = contact_rows(&conn);
+                assert_eq!(contacts.len(), 1, "{contacts:?}");
+                assert_eq!(contacts[0].1, Some(volume_id));
+                assert_eq!(contacts[0].2.as_deref(), Some("failed"));
+                assert!(
+                    contacts[0]
+                        .3
+                        .as_deref()
+                        .is_some_and(|d| d.contains("unknown-feature")),
+                    "{contacts:?}"
+                );
+            }
+        }
+
+        /// A `requires` that is not a list is refused the same way.
+        #[test]
+        fn verify_refuses_a_requires_that_is_not_a_list() {
+            let (conn, volume_id, fake) = fixture("RQ-VL", "\nrequires = \"parts\"\n");
+            let mut store = fake_store(&fake);
+            let err = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "RQ-VL",
+                volume_id,
+                4096,
+                Tier::Integrity,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("TOML parse failed"), "{err}");
+            assert_only_file0_was_read(&fake);
+            assert_eq!(count(&conn, "verification_sessions"), 0);
+        }
+
+        /// No label: File 0 is read ONCE by `identify` and the contact's own
+        /// read is served from those bytes, so the fence adds no read; the
+        /// contact names the volume File 0 identified and closes `failed`.
+        #[test]
+        fn a_verify_with_no_label_refuses_a_tape_requiring_an_unknown_feature() {
+            let (conn, volume_id, fake) = fixture("RQ-VLD", UNKNOWN);
+            let mut store = fake_store(&fake);
+            let err = verify_loaded_with_store(
+                &conn,
+                &mut store,
+                4096,
+                Tier::Integrity,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap_err()
+            .to_string();
+            assert_refusal(&err, &fake);
+            assert_only_file0_was_read(&fake);
+            assert_eq!(count(&conn, "verification_sessions"), 0);
+            let contacts = contact_rows(&conn);
+            assert_eq!(contacts.len(), 1, "{contacts:?}");
+            assert_eq!(contacts[0].1, Some(volume_id), "the volume File 0 named");
+            assert_eq!(contacts[0].2.as_deref(), Some("failed"));
+        }
+
+        /// The positive control: a File 0 requiring only what this tapectl
+        /// knows verifies as before, on the same fixture, and reads more than
+        /// File 0.
+        #[test]
+        fn verify_of_a_tape_requiring_nothing_passes_as_before() {
+            let (conn, volume_id, fake) = fixture("RQ-VOK", STATED);
+            let mut store = fake_store(&fake);
+            let report = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "RQ-VOK",
+                volume_id,
+                4096,
+                Tier::Integrity,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap();
+            assert_eq!(report.failed, 0, "{:?}", report.mismatches);
+            assert!(
+                fake.ops().iter().any(|o| matches!(o, Op::Read(_))),
+                "the content was read: {:?}",
+                fake.ops()
+            );
+            let outcome: String = conn
+                .query_row("SELECT outcome FROM verification_sessions", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(outcome, "passed");
+        }
+
+        /// DI-2 (#613; `volume-format-v3.md` §1.2 rule 2): a File 0 that
+        /// reads but does not parse is a damaged File 0, warned about and not
+        /// refused. The verify runs, by the seal, as it does when File 0 does
+        /// not read. The quick verify reads no content file and passes; the
+        /// full one hashes File 0 against File 3 (§6 step 4) and finds the
+        /// damage as the bytes it is, a content hash mismatch at file 0,
+        /// which quarantines as any file whose bytes changed on the tape does.
+        #[test]
+        fn verify_of_a_tape_whose_file0_does_not_parse_is_warned_about_and_runs() {
+            for (tier, outcome_wanted, condition_wanted) in [
+                (Tier::Navigable, "passed", "ok"),
+                (Tier::Integrity, "failed", "quarantined"),
+            ] {
+                let (conn, volume_id, fake) = fixture(
+                    "RQ-VD",
+                    "\nrequires = [\"mlkem768x25519\"]\n!! damaged !!\n",
+                );
+                let mut store = fake_store(&fake);
+                let (report, heard) = crate::progress::heard::during(|| {
+                    volume_verify_with_store(
+                        &conn,
+                        &mut store,
+                        "RQ-VD",
+                        volume_id,
+                        4096,
+                        tier,
+                        site(Operation::VolumeVerify),
+                    )
+                });
+                let report =
+                    report.unwrap_or_else(|e| panic!("{tier:?}: a damaged File 0 stopped it: {e}"));
+                assert_eq!(
+                    heard.count("File 0 does not parse").0,
+                    1,
+                    "{:?}",
+                    heard.stderr
+                );
+                let (outcome, kinds, condition) = verify_left(&conn, volume_id, &report);
+                assert_eq!(outcome, outcome_wanted, "{tier:?}: {:?}", report.mismatches);
+                assert_eq!(condition, condition_wanted, "{tier:?}");
+                match tier {
+                    Tier::Navigable => assert!(kinds.is_empty(), "{kinds:?}"),
+                    Tier::Integrity => {
+                        assert_eq!(kinds, ["content_hash_mismatch"], "{:?}", report.mismatches);
+                        assert_eq!(report.mismatches[0].position, 0);
+                    }
+                }
+            }
+        }
+
+        /// DI-2's rule 2, second half: with File 0 damaged, the seal's own
+        /// `requires` decides. A seal that states a feature this tapectl does
+        /// not know is the chain walk's `SealUnreadable`: the verify runs,
+        /// records its session, and quarantines nothing (rule 1: a refusal is
+        /// never evidence against the medium).
+        #[test]
+        fn verify_of_a_damaged_file0_leaves_the_seals_requires_to_decide() {
+            let (conn, volume_id, fake) = fixture(
+                "RQ-VDS",
+                "\nrequires = [\"mlkem768x25519\"]\n!! damaged !!\n",
+            );
+            let seal_position = fake.state().files.len() - 1;
+            let old = fake.state().files[seal_position].clone();
+            fake.state().files[seal_position] = rewrite_file0(&old, STATED, UNKNOWN);
+            let mut store = fake_store(&fake);
+            let report = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "RQ-VDS",
+                volume_id,
+                4096,
+                Tier::Navigable,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap_or_else(|e| panic!("a damaged File 0 stopped it: {e}"));
+            assert_eq!(report.failed, 1, "{:?}", report.mismatches);
+            assert_eq!(report.mismatches[0].kind, MismatchKind::SealUnreadable);
+            assert!(
+                report.mismatches[0].actual.contains("unknown-feature"),
+                "{:?}",
+                report.mismatches
+            );
+            assert!(
+                report.quarantine.is_none(),
+                "never evidence of a bad medium"
+            );
+            assert_eq!(count(&conn, "verification_sessions"), 1);
+        }
+
+        /// What any verify left in the catalog, for every volume: sessions,
+        /// result rows, and quarantined volumes.
+        fn recorded(conn: &Connection) -> (i64, i64, i64) {
+            (
+                count(conn, "verification_sessions"),
+                count(conn, "verification_results"),
+                conn.query_row(
+                    "SELECT COUNT(*) FROM volumes WHERE observed_condition = 'quarantined'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            )
+        }
+
+        /// #164 with File 0 unable to say which volume this is (#613, after
+        /// DI-2): verify `L6-B` with the tape of another volume, `L6-A`, in
+        /// the drive, its File 0 damaged or unreadable, and no chip serial.
+        /// Nothing on the tape shows it to be `L6-B` (its seal names `L6-A`),
+        /// so the verify ends in an `Err` and records NOTHING against either
+        /// volume: no session, no result, no quarantine.
+        #[test]
+        fn a_verify_of_another_volumes_tape_whose_file0_fails_records_nothing() {
+            const OTHER_UUID: &str = "99999999-8888-7777-6666-555555555555";
+            for how in [File0Fails::Damaged, File0Fails::Unreadable] {
+                for tier in [Tier::Integrity, Tier::Navigable] {
+                    let (conn, b, _own) = loaded_fixture("L6-B");
+                    // The innocent volume whose tape is actually loaded.
+                    conn.execute(
+                        "INSERT INTO volumes (label, uuid, backend_type, backend_name, media_type,
+                                              capacity_bytes, status)
+                         VALUES ('L6-A', ?1, 'lto', 'lto0', 'LTO-6', 2500000000000, 'active')",
+                        params![OTHER_UUID],
+                    )
+                    .unwrap();
+                    let good = b"intact slice bytes, repeated a few times. ".repeat(4);
+                    let mem = mem_store_v2_tape_identified("L6-A", OTHER_UUID, None, &good, &good);
+                    let fake = FakeTape::with_files(mem.files.clone(), 4096);
+                    fail_file0(&fake, how);
+                    let mut store = fake_store(&fake);
+                    let err = volume_verify_with_store(
+                        &conn,
+                        &mut store,
+                        "L6-B",
+                        b,
+                        4096,
+                        tier,
+                        site(Operation::VolumeVerify),
+                    )
+                    .expect_err("nothing showed the tape to be L6-B")
+                    .to_string();
+                    assert!(
+                        err.contains("nothing on the tape showed it to be volume \"L6-B\""),
+                        "{how:?} {tier:?}: {err}"
+                    );
+                    assert_eq!(recorded(&conn), (0, 0, 0), "{how:?} {tier:?}: recorded");
+                }
+            }
+        }
+
+        /// The seal's half of the rule: on this volume's own tape with File 0
+        /// damaged or unreadable and no chip serial, a seal whose `volume`
+        /// names ANOTHER label does not identify it, and nothing is recorded.
+        /// The positive control: the same tape with the seal naming `L6-B`
+        /// is identified by it, and the verify records its session.
+        #[test]
+        fn a_seal_that_names_another_label_does_not_identify_the_tape() {
+            for how in [File0Fails::Damaged, File0Fails::Unreadable] {
+                let (conn, b, fake) = loaded_fixture("L6-B");
+                fail_file0(&fake, how);
+                let seal_position = fake.state().files.len() - 1;
+                let old = fake.state().files[seal_position].clone();
+                fake.state().files[seal_position] =
+                    rewrite_file0(&old, "volume = \"L6-B\"", "volume = \"L6-A\"");
+                let mut store = fake_store(&fake);
+                let err = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "L6-B",
+                    b,
+                    4096,
+                    Tier::Navigable,
+                    site(Operation::VolumeVerify),
+                )
+                .expect_err("a seal naming L6-A does not identify L6-B")
+                .to_string();
+                assert!(
+                    err.contains("nothing on the tape showed it to be volume \"L6-B\""),
+                    "{how:?}: {err}"
+                );
+                assert_eq!(recorded(&conn), (0, 0, 0), "{how:?}");
+
+                let (conn, b, fake) = loaded_fixture("L6-B");
+                fail_file0(&fake, how);
+                let mut store = fake_store(&fake);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "L6-B",
+                    b,
+                    4096,
+                    Tier::Navigable,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_or_else(|e| panic!("{how:?}: the seal names L6-B: {e}"));
+                assert_eq!(report.failed, 0, "{how:?}: {:?}", report.mismatches);
+                assert_eq!(count(&conn, "verification_sessions"), 1, "{how:?}");
+            }
+        }
+
+        /// The state verify left: the session's outcome and the volume's
+        /// condition; and the mismatch kinds the report carries (a mismatch
+        /// at a metadata position has no `verification_results` row).
+        fn verify_left(
+            conn: &Connection,
+            volume_id: i64,
+            report: &VerifyReport,
+        ) -> (String, Vec<&'static str>, String) {
+            let outcome: String = conn
+                .query_row("SELECT outcome FROM verification_sessions", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let kinds = report.mismatches.iter().map(|m| m.kind.label()).collect();
+            let condition: String = conn
+                .query_row(
+                    "SELECT observed_condition FROM volumes WHERE id = ?1",
+                    params![volume_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (outcome, kinds, condition)
+        }
+
+        /// DI-5 (#613; `volume-format-v3.md` §6 steps 1 and 2): a File 3 that
+        /// reads but is not the one the seal binds (here: altered so it no
+        /// longer parses) is the tape's two ends disagreeing. Verify makes its
+        /// session, hashes File 3 against the seal BEFORE parsing it, records
+        /// a failed verification and quarantines, as the chain walk does for
+        /// `front_index_diverges_from_seal` wherever it meets it.
+        #[test]
+        fn verify_of_a_tape_whose_file3_was_altered_fails_and_quarantines() {
+            for tier in [Tier::Integrity, Tier::Navigable] {
+                let (conn, volume_id, fake) = fixture("RQ-F3", STATED);
+                {
+                    // Its `[index]` header damaged in place, same length: File 3
+                    // still reads, and no longer parses.
+                    let mut state = fake.state();
+                    let f3 = &mut state.files[3];
+                    let at = f3
+                        .windows(7)
+                        .position(|w| w == b"[index]")
+                        .expect("premise: File 3 has its [index] table");
+                    f3[at..at + 7].copy_from_slice(b"!!!!!!!");
+                }
+                let mut store = fake_store(&fake);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RQ-F3",
+                    volume_id,
+                    4096,
+                    tier,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_or_else(|e| panic!("{tier:?}: no verdict was recorded: {e}"));
+                assert!(report.failed > 0, "{tier:?}: {report:?}");
+                let (outcome, kinds, condition) = verify_left(&conn, volume_id, &report);
+                assert_eq!(outcome, "failed", "{tier:?}");
+                assert!(
+                    kinds.contains(&"front_index_diverges_from_seal"),
+                    "{tier:?}: {kinds:?}"
+                );
+                assert_eq!(condition, "quarantined", "{tier:?}");
+            }
+        }
+
+        /// Item 347 R3 and item 349 Q33: a File 3 that parses and breaks the
+        /// self-consistency rules (an entry gone, a gap in its positions) is
+        /// still the Layout this verify walks, as it was before the tape map
+        /// judged consistency: the walk records `front_index_inconsistent`,
+        /// which proves the medium bad. The map's `Inconsistent` is not
+        /// verify's damaged File 3 (`front_index_unreadable`).
+        #[test]
+        fn verify_of_a_tape_whose_file3_is_inconsistent_records_it_and_quarantines() {
+            for tier in [Tier::Integrity, Tier::Navigable] {
+                let (conn, volume_id, fake) = fixture("RQ-F3I", STATED);
+                {
+                    let mut state = fake.state();
+                    state.files[3] = tape_map::tests::without_entry(&state.files[3], 4);
+                }
+                let mut store = fake_store(&fake);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RQ-F3I",
+                    volume_id,
+                    4096,
+                    tier,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_or_else(|e| panic!("{tier:?}: no verdict was recorded: {e}"));
+                let (outcome, kinds, condition) = verify_left(&conn, volume_id, &report);
+                assert_eq!(outcome, "failed", "{tier:?}");
+                assert!(
+                    kinds.contains(&"front_index_inconsistent"),
+                    "{tier:?}: {kinds:?}"
+                );
+                assert!(
+                    !kinds.contains(&"front_index_unreadable"),
+                    "{tier:?}: not a damaged File 3: {kinds:?}"
+                );
+                assert_eq!(condition, "quarantined", "{tier:?}");
+            }
+        }
+
+        /// DI-5: a File 3 that does not read at all is a failed verification
+        /// recorded with `front_index_unreadable`, which (like every read that
+        /// never delivered the bytes, issue #239) says nothing about what the
+        /// bytes are: the session fails and the volume is NOT quarantined, as
+        /// the chain walk already judges this kind (`proves_medium_bad`).
+        #[test]
+        fn verify_of_a_tape_whose_file3_does_not_read_records_a_failed_session() {
+            for tier in [Tier::Integrity, Tier::Navigable] {
+                let (conn, volume_id, fake) = fixture("RQ-F3U", STATED);
+                fake.state().unreadable.push(3);
+                let mut store = fake_store(&fake);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RQ-F3U",
+                    volume_id,
+                    4096,
+                    tier,
+                    site(Operation::VolumeVerify),
+                )
+                .unwrap_or_else(|e| panic!("{tier:?}: no verdict was recorded: {e}"));
+                assert!(report.failed > 0, "{tier:?}: {report:?}");
+                let (outcome, kinds, condition) = verify_left(&conn, volume_id, &report);
+                assert_eq!(outcome, "failed", "{tier:?}");
+                assert_eq!(kinds, ["front_index_unreadable"], "{tier:?}");
+                assert_eq!(condition, "ok", "{tier:?}: not evidence against the medium");
+            }
+        }
+
+        /// A seal marker (not File 0) that requires an unknown feature is
+        /// the chain walk's finding, as it was: the verify RUNS, records its
+        /// session, and reports `SealUnreadable` — inconclusive, never
+        /// evidence against the medium (ADR-0012 item 15). The File 0 fence
+        /// leaves it alone.
+        #[test]
+        fn a_seal_only_refusal_is_still_the_chain_walks_finding() {
+            let (conn, volume_id, fake) = fixture("RQ-VS", STATED);
+            let seal_position = fake.state().files.len() - 1;
+            let old = fake.state().files[seal_position].clone();
+            // The seal states 2.2.0's `requires = ["mlkem768x25519"]` (item 336).
+            let text = String::from_utf8_lossy(&old).to_string();
+            let stated = [STATED]
+                .into_iter()
+                .find(|s| text.contains(s))
+                .expect("the seal states requires");
+            fake.state().files[seal_position] = rewrite_file0(&old, stated, UNKNOWN);
+            let mut store = fake_store(&fake);
+            let report = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "RQ-VS",
+                volume_id,
+                4096,
+                Tier::Navigable,
+                site(Operation::VolumeVerify),
+            )
+            .expect("the verify ran; the seal is a finding, not an error");
+            assert_eq!(report.failed, 1, "{:?}", report.mismatches);
+            assert_eq!(report.mismatches[0].kind, MismatchKind::SealUnreadable);
+            assert!(
+                report.mismatches[0].actual.contains("unknown-feature"),
+                "{:?}",
+                report.mismatches
+            );
+            assert!(
+                report.quarantine.is_none(),
+                "never evidence of a bad medium"
+            );
+            assert_eq!(count(&conn, "verification_sessions"), 1);
+        }
+    }
+
+    /// Per-call-site contact tests of `volume verify` and `volume identify`
+    /// (ADR-0012, issues #193/#164, #320, #421, #443): each contact calls
+    /// the corroboration rule, records one contact and takes one sweep.
+    /// Moved from `volume::write`'s tests, where they shared its fixtures.
+    mod contacts {
+        use super::*;
+        use crate::volume::test_support::{
+            contact_count, identity_with_serial, mam_serial, only_contact, site_observed,
+            swept_config, volume_id, wrong_tape,
+        };
+
+        /// The rows one verify contact's sweep leaves, asserted by value
+        /// (issue #342): every page the fixture's 0x00 lists, once each,
+        /// against contact `cid` under the command `volume verify`; and
+        /// exactly ONE `health_logs` row, of kind `verify`, naming that
+        /// contact, `volume_id` and `session_id` (the `verification_sessions`
+        /// row, ADR-0013 §3 — `None` when the verify never made one). Shared
+        /// by the completed and the failed case so both assert the SAME
+        /// shape.
+        fn assert_one_verify_sweep(
+            conn: &Connection,
+            cid: i64,
+            volume_id: i64,
+            session_id: Option<i64>,
+        ) {
+            use crate::tape::log_pages::tests::LISTED;
+            let journal: Vec<(u8, Option<i64>, String, i64)> = conn
+                .prepare(
+                    "SELECT page_code, contact_id, trigger, ok FROM log_page_journal ORDER BY id",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(
+                journal,
+                LISTED
+                    .iter()
+                    .map(|p| (*p, Some(cid), "volume verify".to_string(), 1))
+                    .collect::<Vec<_>>(),
+                "one sweep: page 0x00 then every listed page, once, against THIS contact, \
+                 trigger = the command verbatim"
+            );
+            /// `(contact_id, operation, volume_id, session_id)`.
+            type HealthRow = (Option<i64>, String, Option<i64>, Option<i64>);
+            let health: Vec<HealthRow> = conn
+                .prepare(
+                    "SELECT contact_id, operation, volume_id, session_id FROM health_logs \
+                     ORDER BY id",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(
+                health,
+                vec![(Some(cid), "verify".to_string(), Some(volume_id), session_id)],
+                "exactly one health_logs row, of kind 'verify', naming contact {cid}"
+            );
+        }
+
+        /// A page 0x03 decode in sg_logs's shape; `data_sets` is the line
+        /// sg_logs calls "Total bytes processed" (HP-V3 p64: data sets).
+        fn page_0x03(corrected: i64, rereads: i64, data_sets: i64) -> String {
+            format!(
+                "Read error counter page  [0x3]\n  Errors corrected without substantial \
+                 delay = {corrected}\n  Errors corrected with possible delays = 0\n  Total \
+                 rewrites or rereads = {rereads}\n  Total errors corrected = 0\n  Total times \
+                 correction algorithm processed = 0\n  Total bytes processed = {data_sets}\n  \
+                 Total uncorrected errors = 0\n"
+            )
+        }
+
+        /// A cartridge `RE-CHIP` registered by its chip serial, and the MAM
+        /// reading a drive gives with it loaded at load count 7: the contact
+        /// names the cartridge and the load, so the read-error figures have
+        /// a same-load baseline (issue #495).
+        fn re_chip(conn: &Connection) -> crate::tape::mam::MamInfo {
+            conn.execute(
+                "INSERT INTO cartridges (barcode, media_type, nominal_capacity, serial_number)
+                 VALUES ('RE-CART', 'LTO-6', 2500000000000, 'RE-CHIP')",
+                [],
+            )
+            .unwrap();
+            crate::tape::mam::MamInfo {
+                serial: Some("RE-CHIP".to_string()),
+                load_count: Some(7),
+                ..Default::default()
+            }
+        }
+
+        fn verification_sessions(conn: &Connection) -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM verification_sessions", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        }
+
+        // ── issue #164: `volume verify` ──
+
+        /// THE #164 test: verify `L6-B` with `L6-A` in the drive refuses,
+        /// errors (a non-zero exit — `cli::volume` propagates this `Err`
+        /// rather than reaching `verify_exit_code` at all), and leaves
+        /// `verification_sessions` EMPTY FOR BOTH volumes.
+        ///
+        /// Evidence recorded against the wrong volume is worse than no
+        /// evidence, because it refreshes a staleness clock that gates
+        /// nothing else; and quarantine is for the volume whose claims were
+        /// contradicted, never the innocent one whose label was typed. So
+        /// neither row may exist.
+        #[test]
+        fn verify_refuses_when_file0_names_another_volume_and_records_nothing() {
+            let conn = crate::db::open_memory().unwrap();
+            let mut store = wrong_tape(&conn, "L6-B", "L6-A", "cb-unit");
+            // The innocent volume whose tape is actually loaded.
+            conn.execute(
+                "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
+                 VALUES ('L6-A', 'lto', 'lto0', 'LTO-6', 2500000000000, 'active')",
+                [],
+            )
+            .unwrap();
+
+            let b = volume_id(&conn, "L6-B");
+            let err = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "L6-B",
+                b,
+                4096,
+                Tier::Integrity,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("wrong tape"), "{err}");
+            assert!(err.contains("L6-B"), "must name what was asked for: {err}");
+            assert!(err.contains("L6-A"), "must name what was found: {err}");
+
+            assert_eq!(
+                verification_sessions(&conn),
+                0,
+                "no verification_sessions row may exist for EITHER volume"
+            );
+            let results: i64 = conn
+                .query_row("SELECT COUNT(*) FROM verification_results", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(results, 0);
+        }
+
+        /// The other half of #164: the CORRECT tape still records the
+        /// session exactly as before.
+        #[test]
+        fn verify_with_the_correct_tape_records_the_session_as_before() {
+            let conn = crate::db::open_memory().unwrap();
+            let mut store = wrong_tape(&conn, "L6-RIGHT", "L6-RIGHT", "cb-unit");
+            let v = volume_id(&conn, "L6-RIGHT");
+            let report = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "L6-RIGHT",
+                v,
+                4096,
+                Tier::Integrity,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap();
+            assert_eq!(report.failed, 0, "{:?}", report.mismatches);
+            let (vol, outcome): (i64, String) = conn
+                .query_row(
+                    "SELECT volume_id, outcome FROM verification_sessions",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(vol, v);
+            assert_eq!(outcome, "passed");
+        }
+
+        /// A wrong CARTRIDGE, rather than a wrong volume label: File 0 agrees
+        /// with the catalog about which volume this is, but the bound row's
+        /// serial and the drive's disagree. Same refusal, same empty table.
+        #[test]
+        fn verify_refuses_a_wrong_cartridge_and_records_nothing() {
+            let conn = crate::db::open_memory().unwrap();
+            let mut store = wrong_tape(&conn, "L6-C", "L6-C", "cb-unit");
+            let v = volume_id(&conn, "L6-C");
+            conn.execute(
+                "INSERT INTO cartridges (barcode, media_type, nominal_capacity, serial_number, status)
+                 VALUES ('BC-BOUND', 'LTO-6', 2500000000000, 'SER-BOUND', 'in_use')",
+                [],
+            )
+            .unwrap();
+            let cart = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO cartridge_volumes (cartridge_id, volume_id, identity_source)
+                 VALUES (?1, ?2, 'mam')",
+                params![cart, v],
+            )
+            .unwrap();
+
+            let err = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "L6-C",
+                v,
+                4096,
+                Tier::Integrity,
+                site_observed(Operation::VolumeVerify, &mam_serial("SER-LOADED")),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("wrong cartridge"), "{err}");
+            assert_eq!(verification_sessions(&conn), 0);
+        }
+
+        // ── `volume identify` ──
+
+        /// `identify` REPORTS a contradiction rather than withholding the
+        /// answer. Every other contact refuses because it is about to act on
+        /// the tape; this one exists to say what is loaded, and it is run
+        /// precisely when the catalog and the shelf have stopped agreeing.
+        #[test]
+        fn identify_reports_the_contradiction_but_still_prints_the_tape() {
+            let conn = crate::db::open_memory().unwrap();
+            let mut store = wrong_tape(&conn, "ID-VOL", "ID-VOL", "id-unit");
+            let v = volume_id(&conn, "ID-VOL");
+            conn.execute(
+                "INSERT INTO cartridges (barcode, media_type, nominal_capacity, serial_number, status)
+                 VALUES ('BC-ID', 'LTO-6', 2500000000000, 'SER-SHELF', 'in_use')",
+                [],
+            )
+            .unwrap();
+            let cart = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO cartridge_volumes (cartridge_id, volume_id, identity_source)
+                 VALUES (?1, ?2, 'mam')",
+                params![cart, v],
+            )
+            .unwrap();
+
+            let id = volume_identify_corroborated(
+                &conn,
+                &mut store,
+                site_observed(Operation::VolumeIdentify, &mam_serial("SER-DRIVE")),
+            )
+            .unwrap();
+            // The answer is printed, not withheld: the tape's own File 0 comes
+            // back intact, and the disagreement rides alongside it.
+            assert!(id.text.contains("ID-VOL"), "{}", id.text);
+            let why = id
+                .contradiction
+                .expect("the contradiction must be reported");
+            assert!(why.contains("wrong cartridge"), "{why}");
+        }
+
+        /// `identify` is what an operator runs when they do NOT know what is
+        /// loaded, so a tape this catalog has never heard of is the ANSWER,
+        /// not a contradiction: it prints and returns Ok.
+        #[test]
+        fn identify_prints_a_tape_the_catalog_has_never_heard_of() {
+            let conn = crate::db::open_memory().unwrap();
+            let data = b"x".repeat(16);
+            let mut store = mem_store_v2_tape("NEVER-SEEN", &data, &data);
+            let id = volume_identify_corroborated(
+                &conn,
+                &mut store,
+                site_observed(Operation::VolumeIdentify, &mam_serial("SER-ANY")),
+            )
+            .unwrap();
+            assert!(id.text.contains("NEVER-SEEN"), "{}", id.text);
+            assert!(
+                id.contradiction.is_none(),
+                "an absence is not a contradiction"
+            );
+        }
+
+        // ── issue #443: `identify`'s note and its exit status are ONE lookup ──
+
+        /// `identify` against a catalog holding `rows` (label, uuid, status)
+        /// with a tape whose File 0 is `tape_label` / [`MEM_TAPE_UUID`].
+        fn identify_with(rows: &[(&str, &str, &str)], tape_label: &str) -> Identified {
+            let conn = crate::db::open_memory().unwrap();
+            for (label, uuid, status) in rows {
+                conn.execute(
+                    "INSERT INTO volumes (label, uuid, backend_type, backend_name, capacity_bytes, status)
+                     VALUES (?1, ?2, 'lto', 'p', 10485760, ?3)",
+                    params![label, uuid, status],
+                )
+                .unwrap();
+            }
+            let data = b"x".repeat(16);
+            let mut store = mem_store_v2_tape(tape_label, &data, &data);
+            volume_identify_corroborated(
+                &conn,
+                &mut store,
+                site_observed(Operation::VolumeIdentify, &mam_serial("SER-ANY")),
+            )
+            .unwrap()
+        }
+
+        /// A uuid the catalog knows under ANOTHER label is a contradiction —
+        /// the same verdict `volume verify` and `restore` refuse it with
+        /// ("wrong tape") — so `identify` reports it through its exit status
+        /// and says so once, as the contradiction, never as a note beside an
+        /// exit 0 (issue #443).
+        #[test]
+        fn identify_reports_a_uuid_known_under_another_label_as_a_contradiction() {
+            let id = identify_with(&[("IN-CATALOG", MEM_TAPE_UUID, "sealed")], "ON-TAPE");
+
+            let why = id
+                .contradiction
+                .as_deref()
+                .expect("the exit status must report it");
+            assert!(why.contains("wrong tape"), "{why}");
+            assert!(
+                why.contains("\"ON-TAPE\"") && why.contains("\"IN-CATALOG\""),
+                "{why}"
+            );
+            assert_eq!(
+                id.catalog_note, None,
+                "the contradiction is the account; no second, disagreeing line"
+            );
+            // The tape is still printed.
+            assert!(id.text.contains("ON-TAPE"), "{}", id.text);
+
+            // The verdict is the resolver's: the same lookup refuses the same
+            // tape for verify and restore, in the same words.
+            let conn = crate::db::open_memory().unwrap();
+            conn.execute(
+                "INSERT INTO volumes (label, uuid, backend_type, backend_name, capacity_bytes, status)
+                 VALUES ('IN-CATALOG', ?1, 'lto', 'p', 10485760, 'sealed')",
+                params![MEM_TAPE_UUID],
+            )
+            .unwrap();
+            let file0 = binding::file0_facts_from_text(&id.text);
+            let refused = loaded::resolve(&conn, &file0).unwrap_err().to_string();
+            assert_eq!(refused, why, "one derivation, one wording");
+        }
+
+        /// The positive controls: a tape the catalog knows under its own
+        /// label is a note with no contradiction, and a tape it has never
+        /// heard of is a note with no contradiction too (the answer, not a
+        /// contradiction — ADR-0012). The wrong-label test above passes only
+        /// if `identify` can tell these three apart.
+        #[test]
+        fn identify_notes_a_known_tape_and_an_unknown_one_without_contradicting() {
+            let known = identify_with(&[("L6-0002", MEM_TAPE_UUID, "sealed")], "L6-0002");
+            assert_eq!(known.contradiction, None);
+            assert_eq!(
+                known.catalog_note.as_deref(),
+                Some("catalog: this tape is volume \"L6-0002\" (status sealed)")
+            );
+
+            let unknown = identify_with(&[("L6-0002", "some-other-uuid", "sealed")], "L6-0009");
+            assert_eq!(unknown.contradiction, None);
+            let note = unknown.catalog_note.expect("the catalog does not have it");
+            assert!(note.starts_with("catalog: "), "{note}");
+            assert!(
+                note.contains(&format!("\"L6-0009\" (uuid {MEM_TAPE_UUID})"))
+                    && note.contains("no volume with that uuid"),
+                "{note}"
+            );
+        }
+
+        /// A File 0 with no uuid has nothing to look up: no note, no
+        /// contradiction.
+        #[test]
+        fn identify_has_no_note_for_a_file0_that_names_no_uuid() {
+            let conn = crate::db::open_memory().unwrap();
+            let mut store = MemStore::new(4096);
+            let junk = b"not a tapectl tape\n".to_vec();
+            store
+                .execute(&mut Cursor::new(junk.clone()), junk.len() as u64, false)
+                .unwrap();
+            let id = volume_identify_corroborated(
+                &conn,
+                &mut store,
+                site_observed(Operation::VolumeIdentify, &mam_serial("SER-ANY")),
+            )
+            .unwrap();
+            assert_eq!(id.catalog_note, None);
+            assert_eq!(id.contradiction, None);
+        }
+
+        /// A tape that contradicts the catalog TWICE says both: the uuid is
+        /// the catalog's under another label, and the label it names is the
+        /// catalog's under another uuid.
+        #[test]
+        fn identify_reports_every_contradiction_it_finds() {
+            let id = identify_with(
+                &[
+                    ("IN-CATALOG", MEM_TAPE_UUID, "sealed"),
+                    ("ON-TAPE", "a-different-uuid", "sealed"),
+                ],
+                "ON-TAPE",
+            );
+            let why = id.contradiction.expect("contradicted");
+            assert!(
+                why.contains("wrong tape"),
+                "the uuid under another label: {why}"
+            );
+            assert!(
+                why.contains("a-different-uuid"),
+                "the label under another uuid: {why}"
+            );
+            assert_eq!(id.catalog_note, None);
+        }
+
+        // ── issue #296: the contact ROW each of these writes ──
+        //
+        // `operation` and `outcome` are asserted BY VALUE, never by
+        // `is_some()`: a row exists either way, and "which command, ending
+        // how" is the entire question `cartridge_contacts` was added to
+        // answer. Every refusal below records its contact too — the contact
+        // happened; the command refusing is what `outcome` is for.
+
+        /// The happy path. One row, `volume verify`, `ok`.
+        #[test]
+        fn verify_records_one_contact_naming_the_command_and_a_clean_outcome() {
+            let conn = crate::db::open_memory().unwrap();
+            let good = b"intact slice bytes for the contact row test. ".repeat(4);
+            seed_one_slice_fixture(
+                &conn,
+                "VC-OK",
+                "vc-ok-unit",
+                4,
+                &good,
+                "completed",
+                "current",
+            );
+            let v = volume_id(&conn, "VC-OK");
+            let mut store = mem_store_v2_tape("VC-OK", &good, &good);
+            let report = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "VC-OK",
+                v,
+                4096,
+                Tier::Integrity,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap();
+            assert_eq!(report.failed, 0, "{:?}", report.mismatches);
+
+            assert_eq!(contact_count(&conn), 1);
+            let (operation, outcome, detail) = only_contact(&conn);
+            assert_eq!(operation, "volume verify");
+            assert_eq!(outcome.as_deref(), Some("ok"));
+            assert_eq!(detail, None);
+            let vol: Option<i64> = conn
+                .query_row("SELECT volume_id FROM cartridge_contacts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(vol, Some(v), "the contact names the volume it verified");
+        }
+
+        /// A verify that FOUND mismatches returns `Ok` — the non-zero exit is
+        /// `verify_exit_code`'s job one layer up — so `finish_result` would
+        /// have recorded `ok`. Migration 020 says this table exists for "the
+        /// 2031 operator holding a tape with two uncorrected read errors";
+        /// that operator must be able to find this contact by its outcome.
+        #[test]
+        fn a_verify_that_found_mismatches_records_a_failed_contact_not_an_ok_one() {
+            let conn = crate::db::open_memory().unwrap();
+            let good = b"the only copy of this version, on one tape. ".repeat(4);
+            let rotted = b"what the drive actually read back today!!!! ".repeat(4);
+            assert_eq!(good.len(), rotted.len());
+            seed_one_slice_fixture(
+                &conn,
+                "VC-ROT",
+                "vc-rot-unit",
+                4,
+                &good,
+                "completed",
+                "current",
+            );
+            let v = volume_id(&conn, "VC-ROT");
+            let mut store = mem_store_v2_tape("VC-ROT", &good, &rotted);
+            let report = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "VC-ROT",
+                v,
+                4096,
+                Tier::Integrity,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap();
+            assert_eq!(report.failed, 1, "fixture must actually mismatch");
+
+            let (operation, outcome, detail) = only_contact(&conn);
+            assert_eq!(operation, "volume verify");
+            assert_eq!(
+                outcome.as_deref(),
+                Some("failed"),
+                "an Ok(report) with mismatches is not an `ok` contact"
+            );
+            assert!(
+                detail.as_deref().unwrap_or("").contains("mismatched"),
+                "the count belongs in detail: {detail:?}"
+            );
+        }
+
+        /// The refusal shape, for the read seams: a wrong tape records the
+        /// contact with a non-OK outcome. The contact happened — a cartridge
+        /// was in a drive and File 0 was read off it — even though the
+        /// command then refused.
+        #[test]
+        fn a_verify_refused_for_the_wrong_tape_still_records_its_contact() {
+            let conn = crate::db::open_memory().unwrap();
+            let mut store = wrong_tape(&conn, "VC-WANT", "VC-LOADED", "vc-w-unit");
+            let v = volume_id(&conn, "VC-WANT");
+            let err = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "VC-WANT",
+                v,
+                4096,
+                Tier::Integrity,
+                site(Operation::VolumeVerify),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("wrong tape"), "{err}");
+
+            assert_eq!(
+                verification_sessions(&conn),
+                0,
+                "issue #164 still holds: no evidence row for either volume"
+            );
+            assert_eq!(
+                contact_count(&conn),
+                1,
+                "but the CONTACT is recorded — it physically happened"
+            );
+            let (operation, outcome, detail) = only_contact(&conn);
+            assert_eq!(operation, "volume verify");
+            assert_eq!(outcome.as_deref(), Some("failed"));
+            assert!(
+                detail.as_deref().unwrap_or("").contains("wrong tape"),
+                "the refusal is the detail: {detail:?}"
+            );
+        }
+
+        /// Issue #421 (ADR-0012 2026-10-06 item 12): a completed verify
+        /// records the read errors its drive corrected, per GiB read, from
+        /// the page 0x03 its own sweep journalled — one `events` row naming
+        /// the verification session and the contact. Issue #495: the counts
+        /// are the verify's own and the denominator is its own bytes. Two
+        /// verifies of the same volume in one load (one cartridge, one chip
+        /// load count) on an HP drive, the page counting 8 corrected errors
+        /// by the first sweep and 48 by the second: the first counts from
+        /// the load's zero, the second less the first, so 8 then 40 over the
+        /// bytes each readback read, and a rise past the default factor.
+        /// Positive control for the "a verify that made no session records
+        /// nothing" half: a verify whose tape is empty fails before any
+        /// session, takes its sweep, and adds no row.
+        #[test]
+        fn a_verify_records_its_corrected_read_errors_per_gib() {
+            use crate::tape::log_pages::tests::FixtureSource;
+            use crate::tape::read_errors;
+            let conn = crate::db::open_memory().unwrap();
+            let data = b"read-error trend fixture bytes, repeated. ".repeat(4);
+            seed_one_slice_fixture(&conn, "RE-VOL", "re-unit", 4, &data, "completed", "staged");
+            let v = volume_id(&conn, "RE-VOL");
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = swept_config(tmp.path());
+            let identity = identity_with_serial(Some("XYZZY_A1"));
+            let mam = re_chip(&conn);
+            let mut verifies = Vec::new();
+            for (corrected, rereads, data_sets) in [(8, 1, 10), (48, 1, 20)] {
+                let src = std::cell::RefCell::new(FixtureSource::default());
+                src.borrow_mut()
+                    .text
+                    .insert(0x03, page_0x03(corrected, rereads, data_sets));
+                let mut store = mem_store_v2_tape("RE-VOL", &data, &data);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RE-VOL",
+                    v,
+                    4096,
+                    Tier::Integrity,
+                    ContactSite::new(
+                        &config,
+                        Operation::VolumeVerify,
+                        TEST_DEVICE,
+                        Medium::Observed {
+                            backend: &config.backends.lto[0],
+                            mam: &mam,
+                        },
+                    )
+                    .with_drive_identity(&identity)
+                    .with_log_source(&src),
+                )
+                .unwrap();
+                verifies.push((
+                    report.session_id.unwrap(),
+                    report.contact_id.unwrap(),
+                    report
+                        .verify_bytes
+                        .expect("a full verify reads the whole tape"),
+                ));
+            }
+            let bytes = verifies[0].2;
+            assert_eq!(verifies[1].2, bytes, "the same tape, the same readback");
+            let gib = bytes as f64 / (1u64 << 30) as f64;
+
+            let rows: Vec<(i64, Option<String>, String)> = conn
+                .prepare(
+                    "SELECT entity_id, new_value, details FROM events WHERE action = ?1 \
+                     ORDER BY id",
+                )
+                .unwrap()
+                .query_map([read_errors::EVENT_ACTION], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(rows.len(), 2, "one row per completed verify: {rows:?}");
+            let first_contact = verifies[0].1;
+            for (
+                ((entity, value, details), (session, contact, _)),
+                (corrected, rereads, baseline),
+            ) in rows.iter().zip(&verifies).zip([
+                (8, 1, serde_json::Value::Null),
+                (40, 0, first_contact.into()),
+            ]) {
+                assert_eq!(*entity, v);
+                let rate = corrected as f64 / gib;
+                assert_eq!(value.as_deref(), Some(format!("{rate:.6}").as_str()));
+                let d: serde_json::Value = serde_json::from_str(details).unwrap();
+                assert_eq!(d["session_id"], *session, "{d}");
+                assert_eq!(d["contact_id"], *contact, "{d}");
+                assert_eq!(d["drive_serial"], "XYZZY_A1", "{d}");
+                assert_eq!(d["verify_bytes"], bytes, "{d}");
+                assert_eq!(d["scope"], "same_load", "{d}");
+                assert_eq!(d["baseline_contact_id"], baseline, "{d}");
+                assert_eq!(d["corrected"], corrected, "{d}");
+                assert_eq!(d["data_sets"], 10, "{d}");
+                assert_eq!(d["rereads_per_gib"], rereads as f64 / gib, "{d}");
+            }
+            let trends = read_errors::trends(&conn).unwrap();
+            assert_eq!(trends.len(), 1, "{trends:?}");
+            assert_eq!(trends[0].cartridge, "RE-CART", "the contact names it");
+            let rise = trends[0]
+                .rising(read_errors::DEFAULT_RISE_FACTOR)
+                .expect("8 -> 40 errors over the same bytes is past a 2x factor");
+            assert_eq!((rise.previous, rise.newest), (8.0 / gib, 40.0 / gib));
+
+            // A verify that made no session (the volume's tape is empty: the
+            // front-index read fails) is swept, and records no figures.
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            src.borrow_mut().text.insert(0x03, page_0x03(999, 0, 30));
+            let mut empty = crate::store::MemStore::new(4096);
+            let failed = volume_verify_with_store(
+                &conn,
+                &mut empty,
+                "RE-VOL",
+                v,
+                4096,
+                Tier::Integrity,
+                ContactSite::new(
+                    &config,
+                    Operation::VolumeVerify,
+                    TEST_DEVICE,
+                    Medium::NoBackend,
+                )
+                .with_drive_identity(&identity)
+                .with_log_source(&src),
+            );
+            assert!(failed.is_err(), "positive control: this verify fails");
+            let after: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE action = ?1",
+                    [read_errors::EVENT_ACTION],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(after, 2, "a verify with no session records no figures");
+        }
+
+        /// Review of #421: a `--quick` verify reads File 0, the front index
+        /// and the seal — a few MB — so its page 0x03 rate is a sample of
+        /// nothing, and comparing it with full readbacks flags a healthy
+        /// cartridge (0.0 then anything is a rise past any factor). Only a
+        /// full verify is recorded. Full, quick, full, in one load: the page
+        /// counts 8 corrected, then 8 (the quick read corrected none), then
+        /// 17. Two points, 8 and 9 per GiB of the readback (#495: the third
+        /// counts from the quick verify's reading, the previous contact in
+        /// the load), and no rise. Seen failing before the tier guard: three
+        /// rows, and the trend rose from 0.000.
+        #[test]
+        fn a_quick_verify_records_no_read_error_figures() {
+            use crate::tape::log_pages::tests::FixtureSource;
+            use crate::tape::read_errors;
+            let conn = crate::db::open_memory().unwrap();
+            let data = b"read-error tier fixture bytes, repeated. ".repeat(4);
+            seed_one_slice_fixture(&conn, "RQ-VOL", "rq-unit", 4, &data, "completed", "staged");
+            let v = volume_id(&conn, "RQ-VOL");
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = swept_config(tmp.path());
+            let identity = identity_with_serial(Some("XYZZY_A1"));
+            let mam = re_chip(&conn);
+            let mut bytes = Vec::new();
+            for (tier, corrected, data_sets) in [
+                (Tier::Integrity, 8, 10),
+                (Tier::Navigable, 8, 11),
+                (Tier::Integrity, 17, 21),
+            ] {
+                let src = std::cell::RefCell::new(FixtureSource::default());
+                src.borrow_mut()
+                    .text
+                    .insert(0x03, page_0x03(corrected, 0, data_sets));
+                let mut store = mem_store_v2_tape("RQ-VOL", &data, &data);
+                let report = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "RQ-VOL",
+                    v,
+                    4096,
+                    tier,
+                    ContactSite::new(
+                        &config,
+                        Operation::VolumeVerify,
+                        TEST_DEVICE,
+                        Medium::Observed {
+                            backend: &config.backends.lto[0],
+                            mam: &mam,
+                        },
+                    )
+                    .with_drive_identity(&identity)
+                    .with_log_source(&src),
+                )
+                .unwrap();
+                assert!(report.session_id.is_some(), "{tier:?} made a session");
+                bytes.push(report.verify_bytes);
+            }
+            assert!(bytes[1].is_none(), "a quick verify has no readback bytes");
+            let gib = bytes[0].unwrap() as f64 / (1u64 << 30) as f64;
+            let tiers: Vec<String> = conn
+                .prepare("SELECT details FROM events WHERE action = ?1 ORDER BY id")
+                .unwrap()
+                .query_map([read_errors::EVENT_ACTION], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|d| {
+                    let d: serde_json::Value = serde_json::from_str(&d.unwrap()).unwrap();
+                    d["tier"].as_str().unwrap_or("<none>").to_string()
+                })
+                .collect();
+            assert_eq!(
+                tiers,
+                ["full", "full"],
+                "only the full verifies are recorded"
+            );
+            let trends = read_errors::trends(&conn).unwrap();
+            assert_eq!(trends.len(), 1, "{trends:?}");
+            let rates: Vec<_> = trends[0]
+                .points
+                .iter()
+                .map(|p| p.corrected_per_gib)
+                .collect();
+            assert_eq!(rates, [Some(8.0 / gib), Some(9.0 / gib)]);
+            assert_eq!(
+                trends[0].rising(read_errors::DEFAULT_RISE_FACTOR),
+                None,
+                "8 -> 9 is no rise"
+            );
+        }
+
+        /// Issue #342: `volume verify`'s post-command sweep lives INSIDE its
+        /// store seam now, after the guard closes, so the completed verify
+        /// on a `MemStore` is swept exactly once — each page read once
+        /// (ADR-0013's read-to-clear hazard), the reading naming the contact,
+        /// the volume and the `verification_sessions` row the verify made.
+        /// The seam is driven with a drive it can sweep (`swept_config`
+        /// claims [`TEST_DEVICE`]), the log pages answered by a fixture.
+        ///
+        /// This inverts the pre-#342 test in this spot, which asserted the
+        /// seam took NO reading because `volume_verify` took it outside the
+        /// seam after a `?` — the `?` that skipped the sweep on every failed
+        /// verify. `volume_verify` now takes none of its own; see
+        /// `every_health_writer_passes_its_contact` for the no-double pin.
+        ///
+        /// Negative control (run by hand, not committed): move the sweep
+        /// back out to `volume_verify` and this fails at the journal
+        /// assertion with an empty list.
+        #[test]
+        fn a_completed_verify_on_memstore_is_swept_once_inside_its_seam() {
+            use crate::tape::log_pages::tests::{assert_each_page_read_once, FixtureSource};
+            let conn = crate::db::open_memory().unwrap();
+            let data = b"verify seam health fixture bytes. ".repeat(4);
+            seed_one_slice_fixture(
+                &conn,
+                "VSH-VOL",
+                "vsh-unit",
+                4,
+                &data,
+                "completed",
+                "staged",
+            );
+            let v = volume_id(&conn, "VSH-VOL");
+            let mut store = mem_store_v2_tape("VSH-VOL", &data, &data);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = swept_config(tmp.path());
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            let identity = identity_with_serial(Some("XYZZY_A1"));
+            let report = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "VSH-VOL",
+                v,
+                4096,
+                Tier::Integrity,
+                ContactSite::new(
+                    &config,
+                    Operation::VolumeVerify,
+                    TEST_DEVICE,
+                    Medium::NoBackend,
+                )
+                .with_drive_identity(&identity)
+                .with_log_source(&src),
+            )
+            .unwrap();
+            assert_eq!(report.failed, 0, "positive control: a clean verify");
+            let cid = report.contact_id.expect("positive control: a contact");
+            let session_id = report
+                .session_id
+                .expect("positive control: a completed verify records its session");
+            assert_eq!(only_contact(&conn).1.as_deref(), Some("ok"));
+            assert!(
+                report.drive_health_note.is_none(),
+                "a backend that resolves must not report health as skipped: {:?}",
+                report.drive_health_note
+            );
+
+            assert_one_verify_sweep(&conn, cid, v, Some(session_id));
+            assert_each_page_read_once(&src.borrow().reads);
+        }
+
+        /// Issue #342, the outcome that took no sweep at all before it: a
+        /// verify whose STORE fails — here an empty `MemStore`, so File 0 is
+        /// an absence (lenient) and the front-index read at File 3 is the
+        /// error — returns `Err` from the seam, closes its contact `failed`,
+        /// and is swept exactly as a completed verify is. A read error at
+        /// File 3 is precisely the contact whose read-error counters (page
+        /// 0x03) the record wants. No `verification_sessions` row exists,
+        /// so the reading names no session.
+        ///
+        /// Before this, `volume_verify` swept after `volume_verify_with_store(..)?`,
+        /// so this outcome left zero `log_page_journal` rows and zero
+        /// `health_logs` rows.
+        ///
+        /// Negative control (run by hand, not committed): put the sweep
+        /// back behind a `?` — sweep only on `Ok` — and this fails at the
+        /// journal assertion with an empty list.
+        #[test]
+        fn a_verify_that_failed_on_a_store_error_is_swept_once_too() {
+            use crate::tape::log_pages::tests::{assert_each_page_read_once, FixtureSource};
+            let conn = crate::db::open_memory().unwrap();
+            let data = b"verify seam health fixture bytes. ".repeat(4);
+            seed_one_slice_fixture(
+                &conn,
+                "VSE-VOL",
+                "vse-unit",
+                4,
+                &data,
+                "completed",
+                "staged",
+            );
+            let v = volume_id(&conn, "VSE-VOL");
+            let mut store = MemStore::new(4096);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = swept_config(tmp.path());
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            let identity = identity_with_serial(Some("XYZZY_A1"));
+            let err = volume_verify_with_store(
+                &conn,
+                &mut store,
+                "VSE-VOL",
+                v,
+                4096,
+                Tier::Integrity,
+                ContactSite::new(
+                    &config,
+                    Operation::VolumeVerify,
+                    TEST_DEVICE,
+                    Medium::NoBackend,
+                )
+                .with_drive_identity(&identity)
+                .with_log_source(&src),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("no file recorded at position 3"),
+                "positive control: the store itself failed the verify: {err}"
+            );
+            let (operation, outcome, detail) = only_contact(&conn);
+            assert_eq!(operation, "volume verify");
+            assert_eq!(outcome.as_deref(), Some("failed"));
+            assert!(
+                detail.as_deref().unwrap_or("").contains("position 3"),
+                "the contact's detail is the store error: {detail:?}"
+            );
+            let cid: i64 = conn
+                .query_row("SELECT id FROM cartridge_contacts", [], |r| r.get(0))
+                .unwrap();
+            let sessions: i64 = conn
+                .query_row("SELECT COUNT(*) FROM verification_sessions", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(sessions, 0, "the failed verify recorded no session to name");
+
+            assert_one_verify_sweep(&conn, cid, v, None);
+            assert_each_page_read_once(&src.borrow().reads);
+        }
+
+        /// Issue #650 D7 (ADR-0012 item 345): verify's sweep takes its
+        /// trigger (`log_page_journal.trigger`) and its kind of reading
+        /// (`health_logs.operation`) from its site, as every other read
+        /// path does, and spells neither itself. It once hard-coded both
+        /// ("volume verify", `Reading::Verify`). Every caller passes a
+        /// `VolumeVerify` site, so no production path or test could tell
+        /// the two apart. This one runs verify's own seam on a site of
+        /// another operation as well, which only a sweep that reads its
+        /// site gets right.
+        #[test]
+        fn a_verify_sweeps_under_its_sites_trigger_and_reading() {
+            use crate::tape::log_pages::tests::FixtureSource;
+            for op in [Operation::VolumeVerify, Operation::RestoreUnit] {
+                let conn = crate::db::open_memory().unwrap();
+                let data = b"verify seam health fixture bytes. ".repeat(4);
+                seed_one_slice_fixture(
+                    &conn,
+                    "VST-VOL",
+                    "vst-unit",
+                    4,
+                    &data,
+                    "completed",
+                    "staged",
+                );
+                let v = volume_id(&conn, "VST-VOL");
+                let mut store = MemStore::new(4096);
+                let tmp = tempfile::TempDir::new().unwrap();
+                let config = swept_config(tmp.path());
+                let src = std::cell::RefCell::new(FixtureSource::default());
+                let identity = identity_with_serial(Some("XYZZY_A1"));
+                let _ = volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "VST-VOL",
+                    v,
+                    4096,
+                    Tier::Integrity,
+                    ContactSite::new(&config, op, TEST_DEVICE, Medium::NoBackend)
+                        .with_drive_identity(&identity)
+                        .with_log_source(&src),
+                );
+                let triggers: Vec<String> = conn
+                    .prepare("SELECT DISTINCT trigger FROM log_page_journal")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                assert_eq!(triggers, [op.as_str()], "{op:?}: the trigger is the site's");
+                let reading: String = conn
+                    .query_row("SELECT operation FROM health_logs", [], |r| r.get(0))
+                    .unwrap_or_else(|e| panic!("{op:?}: one reading: {e}"));
+                assert_eq!(
+                    reading,
+                    op.reading().as_str(),
+                    "{op:?}: the reading is the site's"
+                );
+            }
+        }
+
+        /// A verify with no label that is refused after File 0 (a tape the
+        /// catalog does not know) closes its contact `failed` AND takes the
+        /// contact's one sweep, as a labelled verify that failed does
+        /// (issue #442): once, against that contact, naming no volume —
+        /// the catalog has none for this tape.
+        #[test]
+        fn a_no_label_verify_refused_after_file0_is_swept_once_too() {
+            use crate::tape::log_pages::tests::{
+                assert_each_page_read_once, FixtureSource, LISTED,
+            };
+            let conn = crate::db::open_memory().unwrap();
+            let data = b"no-label refusal sweep fixture bytes. ".repeat(4);
+            let mut store = mem_store_v2_tape("NOT-IN-CATALOG", &data, &data);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = swept_config(tmp.path());
+            let src = std::cell::RefCell::new(FixtureSource::default());
+            let identity = identity_with_serial(Some("XYZZY_A1"));
+
+            let err = verify_loaded_with_store(
+                &conn,
+                &mut store,
+                4096,
+                Tier::Integrity,
+                ContactSite::new(
+                    &config,
+                    Operation::VolumeVerify,
+                    TEST_DEVICE,
+                    Medium::NoBackend,
+                )
+                .with_drive_identity(&identity)
+                .with_log_source(&src),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("no volume with that uuid"), "{err}");
+
+            let (operation, outcome, detail) = only_contact(&conn);
+            assert_eq!(operation, "volume verify");
+            assert_eq!(outcome.as_deref(), Some("failed"));
+            assert!(
+                detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("no volume with that uuid"),
+                "{detail:?}"
+            );
+            let cid: i64 = conn
+                .query_row("SELECT id FROM cartridge_contacts", [], |r| r.get(0))
+                .unwrap();
+            assert_each_page_read_once(&src.borrow().reads);
+            let swept_pages: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM log_page_journal WHERE contact_id = ?1",
+                    params![cid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                swept_pages as usize,
+                LISTED.len(),
+                "page 0x00 then every listed page (LISTED opens with 0x00), once, against \
+                 THIS contact"
+            );
+            let health: Vec<(Option<i64>, Option<i64>)> = conn
+                .prepare("SELECT contact_id, volume_id FROM health_logs")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(
+                health,
+                vec![(Some(cid), None)],
+                "one health reading, on the contact, naming no volume"
+            );
+        }
+
+        /// `identify` runs against whatever tape is loaded, so `volume_id` is
+        /// NULL by construction — one of the two cases migration 020 names
+        /// for that column being nullable. The volume File 0 CLAIMS is a
+        /// claim, not the command's subject.
+        #[test]
+        fn identify_records_a_contact_with_no_volume_and_no_contradiction() {
+            let conn = crate::db::open_memory().unwrap();
+            let data = b"y".repeat(16);
+            let mut store = mem_store_v2_tape("ID-NEVER-SEEN", &data, &data);
+            volume_identify_corroborated(
+                &conn,
+                &mut store,
+                site_observed(Operation::VolumeIdentify, &mam_serial("SER-ANY")),
+            )
+            .unwrap();
+
+            assert_eq!(contact_count(&conn), 1);
+            let (operation, outcome, _) = only_contact(&conn);
+            assert_eq!(operation, "volume identify");
+            assert_eq!(outcome.as_deref(), Some("ok"));
+            let vol: Option<i64> = conn
+                .query_row("SELECT volume_id FROM cartridge_contacts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                vol, None,
+                "`identify` takes no label; the tape's own claim is not the catalog's"
+            );
+        }
+
+        /// `identify` returns `Ok` on a contradiction — the answer is
+        /// printed, never withheld — but the CLI turns it into a non-zero
+        /// exit, and that is how the contact ENDED.
+        #[test]
+        fn an_identify_that_contradicts_the_catalog_records_a_failed_contact() {
+            let conn = crate::db::open_memory().unwrap();
+            let mut store = wrong_tape(&conn, "IDC-VOL", "IDC-VOL", "idc-unit");
+            let v = volume_id(&conn, "IDC-VOL");
+            conn.execute(
+                "INSERT INTO cartridges (barcode, media_type, nominal_capacity, serial_number, status)
+                 VALUES ('BC-IDC', 'LTO-6', 2500000000000, 'SER-SHELF', 'in_use')",
+                [],
+            )
+            .unwrap();
+            let cart = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO cartridge_volumes (cartridge_id, volume_id, identity_source)
+                 VALUES (?1, ?2, 'mam')",
+                params![cart, v],
+            )
+            .unwrap();
+
+            let id = volume_identify_corroborated(
+                &conn,
+                &mut store,
+                site_observed(Operation::VolumeIdentify, &mam_serial("SER-DRIVE")),
+            )
+            .unwrap();
+            assert!(id.contradiction.is_some(), "fixture must contradict");
+
+            let (operation, outcome, detail) = only_contact(&conn);
+            assert_eq!(operation, "volume identify");
+            assert_eq!(outcome.as_deref(), Some("failed"));
+            assert!(
+                detail.as_deref().unwrap_or("").contains("wrong cartridge"),
+                "{detail:?}"
+            );
         }
     }
 }

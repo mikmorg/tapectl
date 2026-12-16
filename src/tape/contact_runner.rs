@@ -2343,6 +2343,7 @@ mod tests {
         "volume/restore/span_restore_tests.rs",
         "volume/restore/utf8_tests.rs",
         "volume/span_proofs.rs",
+        "volume/test_support.rs",
     ];
 
     /// Every `.rs` file under `src` but the [`TEST_ONLY_FILES`], as `(path

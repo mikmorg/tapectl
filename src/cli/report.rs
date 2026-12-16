@@ -3555,7 +3555,7 @@ fn event_line(
     // Issue #236 finding 4: an arrow asserts a TRANSITION, which requires a
     // named `field` that actually changed value. Four production writers
     // (`binding::mount_and_record`'s `displaced`, `write::abort_write` and
-    // `write::resume`'s `write_aborted`, `write::log_quarantine`'s
+    // `write::resume`'s `write_aborted`, `quarantine::log_quarantine`'s
     // `write_quarantined`) carry `field = None` and populate exactly ONE of
     // `old_value`/`new_value` as a bare payload, not a "before" half. With
     // the old unconditional arrow, `displaced`'s payload (`old_value =
@@ -6933,7 +6933,7 @@ Read error counter page  [0x3]
         );
     }
 
-    /// The exact shape `write::log_quarantine` logs for `write_quarantined`:
+    /// The exact shape `quarantine::log_quarantine` logs for `write_quarantined`:
     /// `field = None`, `old_value = None`, `new_value = Some(reason)`.
     #[test]
     fn a_write_quarantined_event_with_no_field_renders_the_reason_alone() {

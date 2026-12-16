@@ -29,8 +29,10 @@ use std::cell::RefCell;
 
 use super::*;
 use crate::volume::erase::{EraseOutcome, EraseReport, MediumKind, Recorded};
+use crate::volume::recorded;
+use crate::volume::recovery::{self, CompactReadReport};
 use crate::volume::rewrite::{self, ExpectedVolume, RewriteOptions, RewriteSteps};
-use crate::volume::write::{CapacityNumbers, CompactReadReport, Initialized};
+use crate::volume::write::{CapacityNumbers, Initialized};
 
 /// The algorithms carried (item 285).
 const ALGS: [&str; 3] = ["gzip", "xz", "zstd"];
@@ -448,12 +450,12 @@ fn prove_continues(algorithm: &str) {
     assert_packed(&h, SPAN, algorithm);
     let n = num_slices(&h.conn, SPAN);
     assert_eq!(
-        write::recorded_ranges(&h.conn, T3[0]).unwrap(),
+        recorded::recorded_ranges(&h.conn, T3[0]).unwrap(),
         [range(SPAN, 1, 2)],
         "{algorithm}: tape 1 ends after the slice the warning came in"
     );
     assert_eq!(
-        write::recorded_ranges(&h.conn, T3[1]).unwrap(),
+        recorded::recorded_ranges(&h.conn, T3[1]).unwrap(),
         [range(SPAN, 3, n)],
         "{algorithm}: tape 2 takes the owed slices"
     );
@@ -596,7 +598,7 @@ impl RewriteSteps for MemSteps<'_> {
 
     fn read(&self, source: &str) -> Result<CompactReadReport> {
         let mut store = copy_of(&self.tapes.borrow()[source]);
-        write::compact_read(
+        recovery::compact_read(
             &self.h.conn,
             &self.h.config,
             source,
@@ -813,7 +815,7 @@ fn prove_rewrite(algorithm: &str) {
         "{algorithm}: the new volume holds the very bytes"
     );
     assert_eq!(
-        write::recorded_ranges(&h.conn, "CMP5-R").unwrap(),
+        recorded::recorded_ranges(&h.conn, "CMP5-R").unwrap(),
         [range(SPAN, 1, 2)]
     );
     assert_restores(&h, SPAN, "CMP5-R", &[T3[1]]);
@@ -832,7 +834,7 @@ fn prove_compaction(algorithm: &str) {
     h.volume("CMP5-C");
 
     let mut store = copy_of(&h.tapes[T3[0]]);
-    let read = write::compact_read(
+    let read = recovery::compact_read(
         &h.conn,
         &h.config,
         T3[0],
@@ -847,7 +849,7 @@ fn prove_compaction(algorithm: &str) {
     .unwrap_or_else(|e| panic!("{algorithm}: compact-read: {e}"));
     assert_eq!(read.slices_read, 2, "{algorithm}");
     write_full(&mut h, "CMP5-C", Warn::Never);
-    write::compact_finish(&h.conn, &h.config, T3[0], true)
+    recovery::compact_finish(&h.conn, &h.config, T3[0], true)
         .unwrap_or_else(|e| panic!("{algorithm}: compact-finish: {e}"));
 
     assert_eq!(
@@ -861,7 +863,7 @@ fn prove_compaction(algorithm: &str) {
         "{algorithm}: the new volume holds the very bytes"
     );
     assert_eq!(
-        write::recorded_ranges(&h.conn, "CMP5-C").unwrap(),
+        recorded::recorded_ranges(&h.conn, "CMP5-C").unwrap(),
         [range(SPAN, 1, 2)]
     );
     assert_restores(&h, SPAN, "CMP5-C", &[T3[1]]);
@@ -1054,14 +1056,14 @@ fn prove_plan(algorithm: &str) {
     h.volume(T3[1]);
     h.write(T3[0], Warn::AtBytes(warn_at));
     assert_eq!(
-        write::recorded_ranges(&h.conn, T3[0]).unwrap(),
+        recorded::recorded_ranges(&h.conn, T3[0]).unwrap(),
         [range(SPAN, 1, K as i64)],
         "{algorithm}: tape 1 ends after the slice the warning came in"
     );
     assert!(sealing(&h.conn, T3[0]).1.is_some(), "{algorithm}");
     h.write(T3[1], Warn::Never);
     assert_eq!(
-        write::recorded_ranges(&h.conn, T3[1]).unwrap(),
+        recorded::recorded_ranges(&h.conn, T3[1]).unwrap(),
         [range(SPAN, K as i64 + 1, n as i64)],
         "{algorithm}: the owed slices follow on tape 2"
     );

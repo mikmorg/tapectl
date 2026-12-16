@@ -464,7 +464,7 @@ impl Written {
                 .unwrap();
             }
             Path::ReadSlices => {
-                crate::volume::write::read_slices(
+                crate::volume::recovery::read_slices(
                     &self.conn,
                     &self.config,
                     LABEL,
@@ -476,7 +476,7 @@ impl Written {
                 .unwrap();
             }
             Path::CompactRead => {
-                crate::volume::write::compact_read(
+                crate::volume::recovery::compact_read(
                     &self.conn,
                     &self.config,
                     LABEL,

@@ -89,7 +89,8 @@ use crate::error::{Result, TapectlError};
 use crate::policy::coverage;
 use crate::progress;
 use crate::volume::erase::EraseReport;
-use crate::volume::write::{self, CompactReadReport, Initialized, StagedSlice};
+use crate::volume::recovery::{self, CompactReadReport, StagedSlice};
+use crate::volume::write::{self, Initialized};
 
 // ── The record ──────────────────────────────────────────────────────────────
 
@@ -448,7 +449,7 @@ pub(crate) struct Plan {
     pub source_id: i64,
     pub cartridge_barcode: String,
     pub cartridge_serial: Option<String>,
-    pub slices: Vec<write::RecoverySlice>,
+    pub slices: Vec<recovery::RecoverySlice>,
     pub live_bytes: i64,
     /// Bytes of reclaimable/purged versions on the source: what the rewrite
     /// frees on the cartridge.
@@ -742,7 +743,7 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
         capacity,
     )?;
 
-    let slices = write::live_recovery_slices(conn, source_id)?;
+    let slices = recovery::live_recovery_slices(conn, source_id)?;
     if slices.is_empty() {
         return Err(TapectlError::Other(format!(
             "volume rewrite refused: volume \"{source}\" has no live slices — everything on \
@@ -803,7 +804,7 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
     // Staging has room for the live slices, before a block is read.
     let staging_dir = PathBuf::from(&config.staging.directory);
     let compact_dir = staging_dir.join(format!("compact-{source}"));
-    write::check_recovery_read_space(
+    recovery::check_recovery_read_space(
         &staging_dir,
         &compact_dir,
         &slices,
@@ -1183,6 +1184,16 @@ pub trait RewriteSteps {
     fn resume_write(&self, label: &str) -> Result<()>;
     /// The chip serial of the cartridge in the drive, if it can be read.
     fn chip_serial(&self) -> Option<String>;
+    /// The one refusal every write path gives on an empty drive (issue
+    /// #355, [`crate::tape::media_detect::ensure_medium_loaded`]): "no
+    /// cartridge loaded in <device>", from a non-blocking probe. Asked
+    /// before the quiet-host question and the chip read
+    /// ([`Self::chip_serial`]), whose MAM read falls back on an empty drive
+    /// to a blocking open that waits out the st driver's no-medium timeout
+    /// (~2 minutes) and then blames sg permissions (review round 2 W1).
+    fn ensure_medium_loaded(&self) -> Result<()> {
+        crate::tape::media_detect::ensure_medium_loaded(self.device())
+    }
     /// The drive the rewrite runs on (`--device`): a `--resume`'s rehearsal
     /// plans against its backend, as a fresh rewrite's plan does.
     fn device(&self) -> &str;
@@ -1247,7 +1258,7 @@ impl RewriteSteps for DriveRewriteSteps<'_> {
         )?;
         let mut drive = check.open(crate::cli::volume::DEFAULT_BLOCK_SIZE)?;
         let (store, site) = drive.parts();
-        write::compact_read(self.conn, self.config, source, store, site)
+        recovery::compact_read(self.conn, self.config, source, store, site)
     }
 
     fn erase(&self, confirm_label: &str, cartridge_serial: Option<&str>) -> Result<EraseReport> {
@@ -1552,6 +1563,12 @@ pub fn rewrite(
     let plan = preflight(conn, config, opts)?;
     let source = opts.source;
     let destination = opts.destination;
+
+    // An empty drive is refused here, by name (issue #355; review round 2
+    // W1): after the catalog's refusals, before the quiet-host question and
+    // the chip read, whose MAM read would otherwise wait out the st driver's
+    // no-medium timeout and then blame sg permissions.
+    steps.ensure_medium_loaded()?;
 
     // Everything the run can know before it reads or destroys anything is
     // asked now: the quiet-host question (so the write after the erase is
@@ -1999,6 +2016,15 @@ pub fn resume(
                 &resume_note(destination, true),
             ));
         }
+    }
+    // An erase or an init still to come (no destination volume yet, which
+    // an erase still to come implies: `erase_to_come`) reads the chip first
+    // (`check_same_cartridge`): an empty drive is refused here, by name,
+    // after the rehearsal and before the quiet-host question (issue #355;
+    // review round 2 W1). Past the init no chip is read; the write or the
+    // resumed write `finish_from` runs probes on its own.
+    if destination_facts(conn, destination, &pending.stage_set_ids)?.is_none() {
+        steps.ensure_medium_loaded()?;
     }
     // W7 (ADR-0012 item 347, Q24): the quiet-host question a fresh rewrite
     // asks before its read, asked here before the erase, the init or the
@@ -2866,6 +2892,8 @@ mod tests {
         during_read: RefCell<Option<CatalogChange<'a>>>,
         /// A-1: the staged slices' paths, and what was synced when the erase ran.
         durable: RefCell<(Vec<PathBuf>, Vec<crate::staging::durability::Event>)>,
+        /// The drive's no-medium probe answers "empty" (review round 2 W1).
+        empty_drive: Cell<bool>,
     }
 
     impl<'a> Fake<'a> {
@@ -2891,6 +2919,7 @@ mod tests {
                 capacity_refusal: Cell::new(None),
                 during_read: RefCell::new(None),
                 durable: RefCell::default(),
+                empty_drive: Cell::new(false),
             }
         }
 
@@ -2987,7 +3016,7 @@ mod tests {
                     .execute(&mut Cursor::new(bytes.clone()), bytes.len() as u64, false)
                     .unwrap();
             }
-            let report = write::compact_read(
+            let report = recovery::compact_read(
                 &self.w.conn,
                 &self.w.config,
                 source,
@@ -3156,6 +3185,11 @@ mod tests {
 
         fn chip_serial(&self) -> Option<String> {
             self.serial.borrow().clone()
+        }
+
+        /// The production refusal, with the probe's answer scripted.
+        fn ensure_medium_loaded(&self) -> Result<()> {
+            crate::tape::media_detect::ensure_medium_loaded_with(DEVICE, |_| self.empty_drive.get())
         }
     }
 
@@ -4399,6 +4433,116 @@ mod tests {
         assert!(holds(&s.w.conn).unwrap().is_empty());
     }
 
+    /// Review round 2 W1 (#355, `media_detect::ensure_medium_loaded`'s
+    /// "every WRITE path ... before its own `detect`, and before ... the
+    /// quiet-host question"): a rewrite on an empty drive is refused by
+    /// name at once, after the catalog's refusals and before the host is
+    /// asked about or the chip is read, whose MAM read would wait out the st
+    /// driver's no-medium timeout and then blame sg permissions. Nothing is
+    /// recorded.
+    #[test]
+    fn a_rewrite_on_an_empty_drive_is_refused_by_name_before_the_host_and_the_chip() {
+        let s = scene(1);
+        let fake = Fake::new(&s);
+        fake.empty_drive.set(true);
+        // An empty drive has no chip to read: were it read, the refusal
+        // would be the chip's.
+        *fake.serial.borrow_mut() = None;
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        let err = rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+        assert!(
+            matches!(&err, TapectlError::NoCartridgeLoaded { device } if device == DEVICE),
+            "{err}"
+        );
+        assert!(fake.asked.borrow().is_empty(), "{:?}", fake.asked.borrow());
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        assert_eq!(volume_status(&s.w.conn, "SRC"), "sealed");
+        assert_eq!(
+            scalar::<i64>(&s.w.conn, "SELECT COUNT(*) FROM pending_rewrites"),
+            0
+        );
+        // Exit code unchanged: an unclassified refusal, as the chip's was.
+        assert_eq!(
+            crate::error::WriteOutcome::of(&anyhow::Error::from(err)),
+            None
+        );
+
+        // Positive control: the same rewrite with a cartridge loaded runs.
+        fake.empty_drive.set(false);
+        *fake.serial.borrow_mut() = Some(SERIAL.into());
+        rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap();
+        assert_eq!(volume_status(&s.w.conn, "NEW"), "sealed");
+    }
+
+    /// Review round 2 W1: a `--resume` whose erase or init is still to come
+    /// (each preceded by the chip read, `check_same_cartridge`) refuses an
+    /// empty drive by name after its rehearsal and before the quiet-host
+    /// question, with nothing run and the record where it stopped. A resume
+    /// past its init asks no chip, so the probe is not asked there: what it
+    /// runs next (`volume write`, `volume resume`) probes on its own.
+    #[test]
+    fn a_resumed_rewrite_refuses_an_empty_drive_before_its_erase_or_init() {
+        let s = scene(1);
+        let fake = Fake::new(&s);
+        fake.fail_erase.set(true);
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+        fake.fail_erase.set(false);
+        let state = || scalar::<String>(&s.w.conn, "SELECT state FROM pending_rewrites");
+        assert_eq!(state(), "retired");
+
+        // The erase is to come.
+        fake.empty_drive.set(true);
+        fake.asked.borrow_mut().clear();
+        let before = fake.calls();
+        let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
+        assert!(
+            matches!(&err, TapectlError::NoCartridgeLoaded { device } if device == DEVICE),
+            "{err}"
+        );
+        assert_eq!(
+            *fake.asked.borrow(),
+            ["write_preflight NEW scoped LTO-6 100000000"],
+            "the rehearsal, a fact check, first; the host is not asked"
+        );
+        assert_eq!(fake.calls(), before, "nothing touched the drive");
+        assert_eq!(state(), "retired");
+        assert_eq!(volume_status(&s.w.conn, "SRC"), "retired");
+
+        // The init is to come.
+        fake.empty_drive.set(false);
+        fake.fail_init.set(true);
+        resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
+        fake.fail_init.set(false);
+        assert_eq!(state(), "erased");
+        fake.empty_drive.set(true);
+        fake.asked.borrow_mut().clear();
+        let before = fake.calls();
+        let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
+        assert!(
+            matches!(err, TapectlError::NoCartridgeLoaded { .. }),
+            "{err}"
+        );
+        assert!(fake.asked.borrow().is_empty(), "{:?}", fake.asked.borrow());
+        assert_eq!(fake.calls(), before, "nothing touched the drive");
+        assert_eq!(state(), "erased");
+
+        // Past the init, the write's own probe is the one that answers; the
+        // rewrite asks none (negative control: the fake's write does not
+        // probe, so the resume runs).
+        fake.empty_drive.set(false);
+        fake.fail_write.set(true);
+        resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
+        fake.fail_write.set(false);
+        assert_eq!(state(), "initialized");
+        fake.empty_drive.set(true);
+        let report = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap();
+        assert!(report.resumed);
+        assert_eq!(volume_status(&s.w.conn, "NEW"), "sealed");
+    }
+
     /// W7, ADR-0012 item 347 (Q24): `volume rewrite --resume` asks the
     /// quiet-host question before `finish_from`, as a fresh rewrite asks it
     /// before its read: a "no" leaves the cartridge unerased and the record
@@ -4671,7 +4815,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(msg.contains("LAST eligible copy"), "volume retire: {msg}");
-        let msg = write::compact_finish(c, &s.w.config, "SRC", true)
+        let msg = recovery::compact_finish(c, &s.w.config, "SRC", true)
             .unwrap_err()
             .to_string();
         assert!(
