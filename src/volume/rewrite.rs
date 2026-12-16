@@ -2024,13 +2024,21 @@ pub fn resume(
     // review round 2 W1). Past the init no chip is read; the write or the
     // resumed write `finish_from` runs probes on its own.
     if destination_facts(conn, destination, &pending.stage_set_ids)?.is_none() {
-        steps.ensure_medium_loaded()?;
+        // ADR-0012 item 352 (Q53): exit 4 like every refusal before the erase.
+        steps
+            .ensure_medium_loaded()
+            .map_err(|e| stopped(e, true, &resume_note(destination, true)))?;
     }
     // W7 (ADR-0012 item 347, Q24): the quiet-host question a fresh rewrite
     // asks before its read, asked here before the erase, the init or the
     // write `finish_from` may run, and answered by `--yes`. Once: the write
     // and the resumed write after it pass `--yes` on.
-    steps.host_preflight(&format!("volume rewrite --resume \"{destination}\""))?;
+    // ADR-0012 item 352 (Q53): a decline is a refusal of a rewrite whose
+    // source is retired, so exit 4 (the resume finishes it), as the
+    // rehearsal's refusal is.
+    steps
+        .host_preflight(&format!("volume rewrite --resume \"{destination}\""))
+        .map_err(|e| stopped(e, true, &resume_note(destination, true)))?;
     finish_from(conn, config, steps, pending, keep_staging, &mut report)?;
     Ok(report)
 }
@@ -2323,7 +2331,7 @@ fn finish_from(
         // A resume may find another cartridge in the drive; the erase checks
         // the tape's File 0 label against the source's, and the chip is
         // checked here against the one the rewrite recorded.
-        check_same_cartridge(steps, &pending, "erase")?;
+        check_same_cartridge(steps, &pending, "erase").map_err(|e| stopped(e, true, &note))?;
         let window = window_sentence(
             Path::new(&config.staging.directory)
                 .join(format!("compact-{source}"))
@@ -2376,7 +2384,7 @@ fn finish_from(
     let dest = match dest {
         Some(d) => d,
         None => {
-            check_same_cartridge(steps, &pending, "init")?;
+            check_same_cartridge(steps, &pending, "init").map_err(|e| stopped(e, true, &note))?;
             let init = steps
                 .init(&destination)
                 .map_err(|e| stopped(e, true, &note))?;
@@ -2587,16 +2595,14 @@ fn check_same_cartridge(steps: &dyn RewriteSteps, pending: &Pending, next: &str)
         Some(have) => Err(TapectlError::Other(format!(
             "volume rewrite: the cartridge in the drive reports chip serial {have}, but the \
              rewrite of \"{}\" is on the cartridge with serial {want}. Load that cartridge \
-             before the {next}. Nothing was changed. {}",
-            pending.source,
-            resume_note(&pending.destination, true)
+             before the {next}. Nothing was changed.",
+            pending.source
         ))),
         None => Err(TapectlError::Other(format!(
             "volume rewrite: the chip serial of the cartridge in the drive could not be read, \
              so it cannot be shown to be the cartridge of the rewrite of \"{}\" (serial \
-             {want}). Nothing was changed. {}",
-            pending.source,
-            resume_note(&pending.destination, true)
+             {want}). Nothing was changed.",
+            pending.source
         ))),
     }
 }
@@ -4499,8 +4505,8 @@ mod tests {
         let before = fake.calls();
         let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
         assert!(
-            matches!(&err, TapectlError::NoCartridgeLoaded { device } if device == DEVICE),
-            "{err}"
+            matches!(&err, TapectlError::WriteInterrupted(m) if m.contains(DEVICE)),
+            "exit 4 (item 352 Q53): {err}"
         );
         assert_eq!(
             *fake.asked.borrow(),
@@ -4522,8 +4528,8 @@ mod tests {
         let before = fake.calls();
         let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
         assert!(
-            matches!(err, TapectlError::NoCartridgeLoaded { .. }),
-            "{err}"
+            matches!(err, TapectlError::WriteInterrupted(_)),
+            "exit 4 (item 352 Q53): {err}"
         );
         assert!(fake.asked.borrow().is_empty(), "{:?}", fake.asked.borrow());
         assert_eq!(fake.calls(), before, "nothing touched the drive");
@@ -4541,6 +4547,50 @@ mod tests {
         let report = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap();
         assert!(report.resumed);
         assert_eq!(volume_status(&s.w.conn, "NEW"), "sealed");
+    }
+
+    /// ADR-0012 item 352 (Q53): once the source is retired, a refusal before
+    /// the erase on `--resume` (the wrong cartridge, an unreadable chip, a
+    /// declined quiet-host question) exits 4 as the rehearsal's refusal
+    /// does, and its "Nothing was changed" text keeps naming the resume.
+    #[test]
+    fn a_resumed_rewrite_refused_before_its_erase_exits_4() {
+        let exit =
+            |e: TapectlError| crate::error::ErrorContract::Write.exit_code(&anyhow::Error::from(e));
+        let s = scene(1);
+        let fake = Fake::new(&s);
+        fake.fail_erase.set(true);
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+        fake.fail_erase.set(false);
+
+        *fake.serial.borrow_mut() = Some("SOME-OTHER-TAPE".into());
+        let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
+        assert!(err.to_string().contains("SOME-OTHER-TAPE"), "{err}");
+        assert_eq!(exit(err), 4, "the wrong cartridge");
+
+        *fake.serial.borrow_mut() = None;
+        let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
+        assert!(err.to_string().contains("could not be read"), "{err}");
+        assert_eq!(exit(err), 4, "an unreadable chip");
+
+        *fake.serial.borrow_mut() = Some(SERIAL.into());
+        fake.fail_host.set(true);
+        let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
+        assert!(err.to_string().contains("not quiet"), "{err}");
+        assert_eq!(exit(err), 4, "a declined quiet-host question");
+        fake.fail_host.set(false);
+
+        // Positive control: `require_chip`'s serial refusal of a fresh
+        // rewrite (the source is not retired yet) stays exit 2.
+        let s2 = scene(1);
+        let fake2 = Fake::new(&s2);
+        *fake2.serial.borrow_mut() = Some("SOMEONE-ELSES".into());
+        let mut o2 = opts("SRC", "NEW");
+        o2.only_copy_on_staging = Some("SRC");
+        let err = rewrite(&s2.w.conn, &s2.w.config, &fake2, &o2).unwrap_err();
+        assert_eq!(exit(err), 2, "nothing retired: refused, exit 2");
     }
 
     /// W7, ADR-0012 item 347 (Q24): `volume rewrite --resume` asks the

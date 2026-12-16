@@ -146,6 +146,9 @@ capacity rehearsal or the consent exits 2 with the tape untouched; once the sour
 its cartridge erased, a stop exits **4** and `tapectl volume rewrite --resume NEW` finishes it.
 A `--resume` with the erase still to run rehearses the write again first (with the flags it is
 given, `--allow-missing-escrow` included), and a refusal there leaves the cartridge unerased.
+These refusals of a `--resume` before its erase exit 4 as well (the rehearsal's, an empty drive, the wrong
+cartridge, an unreadable chip, a declined quiet-host question): the source is already retired, so
+"refused, nothing changed" would be untrue, and the resume is what finishes it (ADR-0012 item 352).
 
 `collection run` writes one copy per run, and exits with the worst outcome
 among its copies, in the order 6, 5, 4, 3, 2, 0: a run with any copy
@@ -2299,12 +2302,19 @@ beginning of the same tape; re-initialising it first is not needed. Pass
 slice fully hashed before the tape moves — it costs one extra full read of the
 batch, and a mismatch is then refused before any tape I/O.
 
+One exception (ADR-0012 item 352): when a sealed copy holds the slice that mismatched, the
+write is not aborted but interrupted (exit 4), with the slice's position still owed, the slice
+marked and the session open. The message then names the read-back and the resume instead of the
+abort and the fresh write: `volume read-slices <unit> --from <copy> --version <n>`, then
+`tapectl volume resume <label>`. Where no sealed copy holds it, the abort above stands.
+
 A mismatch can also come while a file is written again after the drive refused
 a write with Logical Block Protection armed (ADR-0012 item 174; the message
 begins `on the re-send after a refusal under Logical Block Protection`). That
 one exits 4 and leaves the session open, not aborted. The slice is named and
-marked in the same way. `volume resume` refuses a marked slice of its session
-before the tape moves, naming it, while it still does not match.
+marked in the same way. `volume resume` refuses a marked slice it still has to send
+before the tape moves, naming it, while it still does not match; a marked slice the session
+already wrote is not judged (ADR-0012 item 352).
 
 When a sealed copy holds the slice (a write of the same staged set that
 recorded it on its tape), read it back, then resume. `volume read-slices`
