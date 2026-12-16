@@ -24,7 +24,7 @@ use tapectl::store::{MemStore, Tier};
 use tapectl::tape::contact::{ContactSite, Medium, Operation};
 use tapectl::volume::rebuild;
 use tapectl::volume::restore::{restore, RestoreDrive, RestoreOptions, RestoreRequest};
-use tapectl::volume::write::volume_verify_with_store;
+use tapectl::volume::verify::volume_verify_with_store;
 
 use crate::heir::Heir;
 

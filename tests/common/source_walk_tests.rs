@@ -1,9 +1,10 @@
-// The tests of `source_walk.rs`'s production cut (issue #654), included
-// by `include!` into the library's `#[cfg(test)] source_walk::tests`, so
-// they run once (lib.rs). The planted needles (`planted_read(`, …) are
-// names no real source scan looks for.
+// The tests of `source_walk.rs`'s production cut (issue #654), the
+// library's `#[cfg(test)] source_walk_tests` module, declared by `#[path]`
+// in lib.rs, so they run once and `cargo fmt` reaches them. The planted
+// needles (`planted_read(`, …) are names no real source scan looks for.
 
-use super::*;
+use crate::source_walk::*;
+use std::collections::BTreeSet;
 
 /// Issue #654's positive control: a production read AFTER a mid-file test
 /// module is kept. The cut every scan used before (the text before the first
@@ -50,6 +51,56 @@ fn a_test_module_of_any_visibility_or_name_is_stripped() {
         assert!(!prod.contains(decl), "{decl}: {prod}");
         assert!(prod.contains("planted_read(a)"), "{decl}: {prod}");
         assert!(prod.contains("planted_read(z)"), "{decl}: {prod}");
+    }
+}
+
+/// A module that is compiled only under `test` and something else
+/// (`#[cfg(all(test, ..))]`, `test` anywhere among `all`'s arguments) is
+/// test code, cut like `#[cfg(test)]`'s, and so is a file it declares; a
+/// `cfg` that holds without `test` (`not(test)`, `any(test, ..)`) is not.
+/// Backlog #654: `cfg(all(test, ..))` was read as production.
+#[test]
+fn a_module_compiled_only_under_test_and_more_is_cut() {
+    for attr in [
+        "#[cfg(all(test, target_os = \"linux\"))]",
+        "#[cfg(all(unix, test))]",
+        "#[cfg( all( feature = \"x\", test ) )]",
+    ] {
+        let src = format!(
+            "fn prod() {{ planted_read(a); }}\n{attr}\nmod tests {{\n    \
+             fn t() {{ planted_test_only(b); }}\n}}\n{attr}\nmod on_disk;\n\
+             fn tail() {{ planted_read(z); }}\n"
+        );
+        let cut = production(&src);
+        assert!(
+            !cut.text.contains("planted_test_only("),
+            "{attr}: {}",
+            cut.text
+        );
+        assert!(cut.text.contains("planted_read(z)"), "{attr}: {}", cut.text);
+        assert_eq!(
+            cut.mods,
+            vec![("on_disk".to_string(), None, true)],
+            "{attr}: the file it declares is test-only"
+        );
+    }
+    // Positive control: these hold without `test`, so they are production.
+    for attr in [
+        "#[cfg(not(test))]",
+        "#[cfg(any(test, feature = \"x\"))]",
+        "#[cfg(all(unix, not(test)))]",
+        "#[cfg(feature = \"test\")]",
+    ] {
+        let src = format!(
+            "{attr}\nmod kept {{\n    fn t() {{ planted_read(b); }}\n}}\n{attr}\nmod on_disk;\n"
+        );
+        let cut = production(&src);
+        assert!(cut.text.contains("planted_read(b)"), "{attr}: {}", cut.text);
+        assert_eq!(
+            cut.mods,
+            vec![("on_disk".to_string(), None, false)],
+            "{attr}: the file it declares is production"
+        );
     }
 }
 
@@ -166,7 +217,20 @@ fn the_real_tree_is_cut_at_every_test_module() {
     for p in ["volume/cost_budget.rs", "volume/span_proofs.rs"] {
         assert!(!names.contains(p), "{p} is test-only, skipped");
     }
-    // This module's own include is cut from lib.rs's production text.
+    // The walk's own include is cut from lib.rs's production text, and this
+    // module, a test module declared by `#[path]` outside `src/`, is no file
+    // of the tree: the walk skips it rather than looking for it under src/.
     let lib = &sources.iter().find(|(p, _)| p == "lib.rs").unwrap().1;
-    assert!(!lib.contains("source_walk_tests.rs"));
+    assert!(!lib.contains("include!(\"../tests/common/source_walk.rs\")"));
+    let lib_full = include_str!("../../src/lib.rs");
+    assert!(
+        production(lib_full).mods.contains(&(
+            "source_walk_tests".to_string(),
+            Some("../tests/common/source_walk_tests.rs".to_string()),
+            true
+        )),
+        "positive control: lib.rs declares this module by #[path], under #[cfg(test)]"
+    );
+    let src = crate_root().join("src");
+    assert!(tree().test_only.iter().all(|f| f.starts_with(&src)));
 }

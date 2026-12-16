@@ -2321,15 +2321,19 @@ tapectl volume resume <label>
 ```
 
 A slice read back whose size is not the one the session recorded is refused
-before the drive is touched, naming the file; the session stays
-`interrupted`.
+before the drive is touched, naming the file and the read-back to run again;
+the session stays `interrupted`. A slice of the session gone from staging
+(its file missing, not marked) fails the resume's revalidation; when a sealed
+copy holds it, that refusal names the same read-back, then `volume resume`.
 
 With no sealed copy of the slice, the session cannot go on: a slice staged
 again is new ciphertext, which cannot match the hash the session already
 recorded on its tape. So clear the session first, then replace the slice and
 write the volume again. The message gives the command that replaces the
-slice (`volume read-slices` from a sealed copy of the version when there is
-one, or else staging it again):
+slice (`volume read-slices` from a sealed copy that holds the slice when
+there is one, or else staging it again; a copy of another staged set of the
+same version is never named, since reading it back restores that set's
+slices, not this one):
 
 ```bash
 tapectl volume abort <label>

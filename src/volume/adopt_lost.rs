@@ -40,10 +40,10 @@
 //! §5.3), as confirm splits it and the rebuild recorded it, for any staging:
 //! `completed` when the tape holds every slice of the set, `range` when it
 //! holds some, and no row when it holds none. A `range` row is adopted when its
-//! positions are one unbroken run of the set's slices at consecutive tape
-//! positions, the run the rows plan; its version is promoted only once every
+//! positions are one unbroken range of the set's slices at consecutive tape
+//! positions, the range the rows plan; its version is promoted only once every
 //! slice of the set is on a sealed volume, this one counted (item 128), and
-//! the `write_completed` event names the range units with their runs, as
+//! the `write_completed` event names the range units with their ranges, as
 //! confirm's does.
 //!
 //! **The file table** (ADR-0012 items 265 and 276; #557): a staging the tape
@@ -220,19 +220,25 @@ pub fn adopt(
             })
         }
     };
+    // The same File 0, asked what it says about the reader it needs (#476,
+    // ADR-0012 2026-10-06 item 15): before the front index or the seal is
+    // read, so a tape this tapectl cannot show is whole is never adopted as
+    // a sealed copy. Asked before its uuid is compared, as every other
+    // reader asks rule 1 first (backlog P3): a tape this tapectl cannot read
+    // is refused as one, whatever volume it names. A File 0 that does not
+    // read, or whose identity does not parse, was refused above, as it
+    // always was, before rule 2's "reads on" warning could be given; one
+    // whose identity parses and whose claims do not is warned about here
+    // (rule 2) and then compared. This is only for a File 0 that reads,
+    // parses, and says no.
+    if let Err(e) = format::check_id_thunk_readable(&file0) {
+        return Ok(LostAdoption::UnreadableFile0 { why: e.to_string() });
+    }
     if identity.uuid != expected_uuid {
         return Ok(LostAdoption::IdentityMismatch {
             expected_uuid,
             found: format!("label {:?}, uuid {:?}", identity.label, identity.uuid),
         });
-    }
-    // The same File 0, asked what it says about the reader it needs (#476,
-    // ADR-0012 2026-10-06 item 15): before the front index or the seal is
-    // read, so a tape this tapectl cannot show is whole is never adopted as
-    // a sealed copy. A File 0 that does not read or parse was refused above,
-    // as it always was; this is only for one that does and says no.
-    if let Err(e) = format::check_id_thunk_readable(&file0) {
-        return Ok(LostAdoption::UnreadableFile0 { why: e.to_string() });
     }
 
     // Condition 1, second half: actually written — a seal binds File 3.
@@ -285,12 +291,7 @@ fn sealed_front_index(
     // it is not a seal that seals this tape.
     let pointers = format::parse_id_thunk_layout_pointers(file0)
         .map_err(|e| (false, format!("File 0 records no layout pointers ({e})")))?;
-    let fi_pos = u32::try_from(pointers.front_index).map_err(|_| {
-        (
-            false,
-            format!("File 0 names front index position {}", pointers.front_index),
-        )
-    })?;
+    let fi_pos = tape_map::front_index_by_file0(&pointers).map_err(|why| (false, why))?;
     let seal_pos = u32::try_from(pointers.seal_marker).map_err(|_| {
         (
             false,
@@ -535,7 +536,7 @@ fn staging_name(conn: &Connection, stage_set_id: i64) -> Result<String> {
 
 /// Condition 3 for one write (#478; ADR-0012 items 121, 130 and 288):
 /// the row says what the tape holds of its stage set. The slices its rows
-/// plan (its `write_positions`) must be one unbroken run in slice order at
+/// plan (its `write_positions`) must be one unbroken range in slice order at
 /// consecutive tape positions (`volume-format-v3.md` §5.3: "a volume holds at
 /// most one unbroken range of a stage set"), and the row's status must be the
 /// split confirm makes, by confirm's own derivation
@@ -726,8 +727,8 @@ fn record_adoption(
             }
         }
     }
-    // A range's run is its row's `written` positions (item 121): the
-    // rebuild left the positions past the end `pending`.
+    // A range is its row's `written` positions (item 121): the rebuild left
+    // the positions past the end `pending`.
     let range_units: Vec<crate::volume::session::RangeUnit> = tx
         .prepare(
             "SELECT u.name, MIN(sl.slice_number), MAX(sl.slice_number)
@@ -761,7 +762,7 @@ fn record_adoption(
     // (`write::write_completed_details`: the ending, `ended_after` and the
     // units planned and not written), with the adoption's account beside them under
     // `adopted`; on a full seal the account alone, as before 1.6.0. #478:
-    // with the range units and their runs, on either ending, as confirm's.
+    // with the range units and their ranges, on either ending, as confirm's.
     let as_written =
         crate::volume::write::write_completed_details(&crate::volume::session::SealedSession {
             volume_id,
@@ -1340,6 +1341,33 @@ mod tests {
         );
     }
 
+    /// Backlog P3 (PR #668's preserved latent issues): adoption asks rule 1
+    /// (`volume-format-v3.md` §1.2, ADR-0012 item 15) of the File 0 it read
+    /// before it compares File 0's uuid with the catalog's, as every other
+    /// reader asks it first: a File 0 that states a feature this tapectl does
+    /// not know is refused as one this tapectl cannot read, whatever volume
+    /// it names, not as another volume's.
+    #[test]
+    fn condition_1_asks_rule_1_before_it_compares_the_uuid() {
+        let lost = Lost::ready();
+        let (fake, mut tape) = on_fake_tape(&lost, "\nrequires = [\"unknown-feature\"]\n");
+        lost.conn
+            .execute(
+                "UPDATE volumes SET uuid = 'another-uuid' WHERE id = ?1",
+                params![lost.volume_id],
+            )
+            .unwrap();
+
+        let verdict = adopt(&lost.conn, &mut tape, lost.volume_id, LABEL, BS).unwrap();
+
+        let expected =
+            format::check_id_thunk_readable(&String::from_utf8_lossy(&fake.state().files[0]))
+                .unwrap_err()
+                .to_string();
+        assert_eq!(verdict, LostAdoption::UnreadableFile0 { why: expected });
+        assert_refused_untouched(&lost, &verdict);
+    }
+
     /// A `requires` that is not a list cannot be shown to be readable.
     #[test]
     fn condition_1_refuses_a_requires_that_is_not_a_list() {
@@ -1859,12 +1887,12 @@ mod tests {
             };
             // What every write's operator envelope carries, made as `volume
             // write` makes it: the on-tape `catalog.db` and the cross-volume
-            // index with this tape's run of the set (a rebuild refuses a tape
+            // index with this tape's range of the set (a rebuild refuses a tape
             // without them).
             let extras_dir = tempfile::tempdir().unwrap();
             let catalog_db = extras_dir.path().join("catalog.db");
             db::ontape_catalog::write(&w.src, &[unit.stage_set_id], &catalog_db).unwrap();
-            let run = crate::policy::coverage::IndexRange {
+            let range = crate::policy::coverage::IndexRange {
                 stage_set_id: unit.stage_set_id,
                 slices: Some((
                     unit.slices.first().unwrap().slice_number,
@@ -1879,7 +1907,7 @@ mod tests {
                     cartridge_serial: "",
                     generation: "LTO-6",
                 },
-                &[run],
+                &[range],
                 &extras_dir.path().join("index"),
             )
             .unwrap();
@@ -2056,7 +2084,7 @@ mod tests {
         /// rebuild records the `range` row; the adoption accepts it, seals
         /// the volume with its ending, leaves the version `staged` (slice 3
         /// is on no sealed volume, item 128), and its `write_completed` event
-        /// names the range with its run, as the confirm's would have.
+        /// names the range with its slices, as the confirm's would have.
         #[test]
         fn a_lost_range_write_is_adopted_and_its_event_names_the_range() {
             let mut w = world();

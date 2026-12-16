@@ -487,7 +487,9 @@ fn still_mismatched(number: i64, slice: &Path, sha256: &str) -> Option<String> {
 /// hash to `sha256`, worded after a `slice N: ` its caller puts first; `None`
 /// when it carries no mark, or matches again (the mark is then removed).
 /// [`staged_slice_problems`] asks it of a set's recorded paths;
-/// `volume resume` of the paths its session froze (ADR-0012 item 349 Q38).
+/// `volume resume` of the paths it sends (the catalog's path where `volume
+/// read-slices` put one, ADR-0012 item 350 Q44; the refusal is item 349
+/// Q38's).
 pub(crate) fn marked_mismatch(slice: &Path, sha256: &str) -> Option<String> {
     let marker = hash_mismatch_marker(slice);
     let what = fs::read_to_string(&marker).ok()?;
@@ -592,6 +594,13 @@ pub(crate) fn incomplete_set_remedy(
 /// again: a marked slice is not hashed a second time, and a mark a send
 /// just made is not removed under the text that names it when the file
 /// happens to hash right again.
+///
+/// A whole copy of the version is named only when it holds every row of
+/// `known_bad`: `volume read-slices --from` restores the rows its source
+/// volume's write names, so a copy of another stage set of the same version
+/// would leave these rows bad. Otherwise the rows are read back from the
+/// copies that hold them ([`read_back_sources`]'s choice), and with none
+/// the version is staged again (item 350 Q44's residual, review round 2).
 pub(crate) fn incomplete_set_remedy_knowing(
     conn: &Connection,
     unit_id: i64,
@@ -608,6 +617,14 @@ pub(crate) fn incomplete_set_remedy_knowing(
         failed_volume_id,
     )?;
     let from = match whole {
+        // `volume read-slices --from` restores the rows the source volume's
+        // own write names: a whole copy of ANOTHER stage set of the version
+        // would restore other rows and leave `known_bad` bad (item 350 Q44's
+        // residual). Those rows are read back from a copy that holds them,
+        // or not at all.
+        Some(from) if !holds_every_row(conn, &from, known_bad)? => {
+            row_sources(conn, known_bad, failed_volume_id)?.unwrap_or_default()
+        }
         Some(from) => vec![from],
         None => span_slice_sources(conn, unit_id, version, failed_volume_id, known_bad)?,
     };
@@ -748,12 +765,23 @@ pub(crate) fn read_back_sources(
     conn: &Connection,
     stage_slice_ids: &[i64],
 ) -> Result<Option<Vec<String>>> {
+    row_sources(conn, stage_slice_ids, None)
+}
+
+/// [`read_back_sources`], never naming `failed_volume_id` (the volume a
+/// caller has just failed to read from, issue #474).
+fn row_sources(
+    conn: &Connection,
+    stage_slice_ids: &[i64],
+    failed_volume_id: Option<i64>,
+) -> Result<Option<Vec<String>>> {
     use crate::volume::slice_holders::{self, Standing};
     let mut missing: Vec<Vec<String>> = Vec::new();
     for id in stage_slice_ids {
         let sources: Vec<String> = slice_holders::holders_of_row(conn, *id)?
             .into_iter()
             .filter(|h| h.standing == Standing::InService)
+            .filter(|h| Some(h.volume_id) != failed_volume_id)
             .map(|h| h.label)
             .collect();
         if sources.is_empty() {
@@ -762,6 +790,23 @@ pub(crate) fn read_back_sources(
         missing.push(sources);
     }
     Ok(Some(cover(&missing)))
+}
+
+/// Whether the volume labelled `label` holds every one of the slice rows
+/// `stage_slice_ids`, in service
+/// ([`crate::volume::slice_holders::holders_of_row`]): what `volume
+/// read-slices --from` it would restore. True of no rows.
+fn holds_every_row(conn: &Connection, label: &str, stage_slice_ids: &[i64]) -> Result<bool> {
+    use crate::volume::slice_holders::{self, Standing};
+    for id in stage_slice_ids {
+        let held = slice_holders::holders_of_row(conn, *id)?
+            .iter()
+            .any(|h| h.standing == Standing::InService && h.label == label);
+        if !held {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Full stage pipeline: validate → tar → cut → pack → encrypt → checksums.

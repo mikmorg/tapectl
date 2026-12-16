@@ -31,9 +31,10 @@ use crate::staging::post_seal::{AfterSeal, StagingRelease};
 use crate::store::{MemStore, Store};
 use crate::tape::contact::{ContactSite, Medium, Operation};
 use crate::volume::format::ParsedIndexEntry;
+use crate::volume::recorded::{self, RecordedRange};
 use crate::volume::restore::repair_tests::tests::{Reply, TestBay};
 use crate::volume::restore::{RestoreOptions, RestoreReport, RestoreTarget};
-use crate::volume::write::{self, RecordedRange};
+use crate::volume::write;
 
 /// The tape's block size: small, so a fixture's slices are a few blocks.
 const BS: usize = 4096;
@@ -331,7 +332,8 @@ impl Home {
     fn operator_identities(&self) -> Vec<crate::crypto::identity::AnyIdentity> {
         let ids =
             crate::crypto::keys::load_tenant_identities(&self.conn, &self.paths.keys_dir, OPERATOR)
-                .unwrap();
+                .unwrap()
+                .identities;
         assert!(!ids.is_empty(), "the operator has a key");
         ids
     }
@@ -585,7 +587,7 @@ fn item_93_two_copies_over_three_tapes_are_range_completed_range() {
         "requires = [\"mlkem768x25519\"]"
     );
     assert_eq!(
-        write::recorded_ranges(c, T93[0]).unwrap(),
+        recorded::recorded_ranges(c, T93[0]).unwrap(),
         [range(B93, 1, 2)]
     );
     assert_eq!(
@@ -620,7 +622,7 @@ fn item_93_two_copies_over_three_tapes_are_range_completed_range() {
         writes_of(c, T93[1]),
         rows(&[(A93, "completed"), (B93, "completed"), (C93, "completed")])
     );
-    assert!(write::recorded_ranges(c, T93[1]).unwrap().is_empty());
+    assert!(recorded::recorded_ranges(c, T93[1]).unwrap().is_empty());
     assert_eq!(
         snapshot_status(c, B93),
         "current",
@@ -645,7 +647,7 @@ fn item_93_two_copies_over_three_tapes_are_range_completed_range() {
     assert_eq!(sealing(c, T93[2]), (true, None));
     assert_eq!(writes_of(c, T93[2]), rows(&[(B93, "range")]));
     assert_eq!(
-        write::recorded_ranges(c, T93[2]).unwrap(),
+        recorded::recorded_ranges(c, T93[2]).unwrap(),
         [range(B93, 3, 3)]
     );
     assert_eq!(
@@ -656,7 +658,7 @@ fn item_93_two_copies_over_three_tapes_are_range_completed_range() {
     assert_eq!(unit_copies(c, B93), 2, "item 127: the least-covered slice");
     assert_eq!(snapshot_status(c, B93), "current");
     assert_eq!(released_slices(c, B93), [1, 2, 3]);
-    let keep = write::keep_together(c, T93[2]).unwrap();
+    let keep = recorded::keep_together(c, T93[2]).unwrap();
     let tapes: Vec<&str> = keep[0].tapes.iter().map(|t| t.label.as_str()).collect();
     assert_eq!(
         (keep.len(), tapes),
@@ -785,7 +787,7 @@ fn tape_bytes(h: &Home, label: &str) -> u64 {
 /// The labels of the tapes holding a range of `unit` that `label` completes,
 /// in slice order (item 134's "keep these together").
 fn span_tapes(conn: &Connection, label: &str) -> Vec<String> {
-    let keep = write::keep_together(conn, label).unwrap();
+    let keep = recorded::keep_together(conn, label).unwrap();
     assert_eq!(keep.len(), 1, "one whole copy across tapes: {keep:?}");
     keep[0].tapes.iter().map(|t| t.label.clone()).collect()
 }
@@ -827,9 +829,9 @@ fn item_94_a_set_larger_than_one_tape_starts_first_and_the_unit_it_displaces_fol
         front_index(h.files(T94[0]))[s1 as usize - 1].type_label != "data_slice",
         "S's slice 1 is the tape's first data file"
     );
-    assert_eq!(write::waiting_units(c, T94[0]).unwrap(), [W94]);
+    assert_eq!(recorded::waiting_units(c, T94[0]).unwrap(), [W94]);
     assert_eq!(
-        write::recorded_ending(c, T94[0]).unwrap().deferred_units,
+        recorded::recorded_ending(c, T94[0]).unwrap().deferred_units,
         [W94]
     );
     assert_eq!(stage_set_status(c, W94), "staged");
@@ -856,7 +858,7 @@ fn item_94_a_set_larger_than_one_tape_starts_first_and_the_unit_it_displaces_fol
     let (first, k2, _) = written_run(c, T94[1], S94);
     assert_eq!(first, k1 + 1, "the owed run continues the range");
     assert!(k2 < n, "tape 2 ends inside S");
-    assert_eq!(write::waiting_units(c, T94[1]).unwrap(), [W94]);
+    assert_eq!(recorded::waiting_units(c, T94[1]).unwrap(), [W94]);
     assert_eq!(snapshot_status(c, S94), "staged", "item 128: not yet");
     assert_eq!(released_slices(c, S94), (1..=k2).collect::<Vec<_>>());
 
@@ -879,9 +881,9 @@ fn item_94_a_set_larger_than_one_tape_starts_first_and_the_unit_it_displaces_fol
         tape_bytes(&h, T94[2]) <= CAP94,
         "item 123: W keeps item 113's bound"
     );
-    assert!(write::waiting_units(c, T94[2]).unwrap().is_empty());
+    assert!(recorded::waiting_units(c, T94[2]).unwrap().is_empty());
     assert_eq!(
-        write::recorded_ranges(c, T94[2]).unwrap(),
+        recorded::recorded_ranges(c, T94[2]).unwrap(),
         [range(S94, k2 + 1, n)]
     );
     assert_eq!(slice_copies(c, S94), vec![1; n as usize]);
@@ -1038,10 +1040,14 @@ fn restore(
             &h.conn,
             &h.paths,
             &h.config,
-            unit,
-            target,
-            options,
-            None,
+            &crate::volume::restore::RestoreRequest {
+                unit,
+                target,
+                from: None,
+                version: None,
+                options: options.clone(),
+                dry_run: false,
+            },
             bay,
             restore_site(h),
         ),
@@ -1814,15 +1820,18 @@ fn a_short_seal_leaves_a_range_and_a_set_planned_and_not_written() {
             rows(&[(A0, "completed"), (B0, "range")]),
             "{label}"
         );
-        assert_eq!(write::recorded_ranges(c, label).unwrap(), [range(B0, 1, 2)]);
-        assert!(write::keep_together(c, label).unwrap().is_empty());
         assert_eq!(
-            write::recorded_ending(c, label).unwrap(),
-            write::RecordedEnding {
+            recorded::recorded_ranges(c, label).unwrap(),
+            [range(B0, 1, 2)]
+        );
+        assert!(recorded::keep_together(c, label).unwrap().is_empty());
+        assert_eq!(
+            recorded::recorded_ending(c, label).unwrap(),
+            recorded::RecordedEnding {
                 ended_after: Some(b1 + 1),
                 range_units: vec![range(B0, 1, 2)],
                 deferred_units: vec![C0.into()],
-                ..write::RecordedEnding::default()
+                ..recorded::RecordedEnding::default()
             },
             "{label}"
         );
@@ -1866,7 +1875,7 @@ fn a_short_seal_leaves_a_range_and_a_set_planned_and_not_written() {
         position_of(c, T0[1], B0, 3) < position_of(c, T0[1], C0, 1),
         "the owed run leads the queue"
     );
-    assert_eq!(write::keep_together(c, T0[1]).unwrap().len(), 1);
+    assert_eq!(recorded::keep_together(c, T0[1]).unwrap().len(), 1);
     assert_eq!(snapshot_status(c, B0), "current");
 }
 

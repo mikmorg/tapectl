@@ -22,7 +22,7 @@ use tapectl::config::{Config, TapectlPaths};
 use tapectl::db;
 use tapectl::error::{ErrorContract, TapectlError, EXIT_CATALOG_BUSY};
 use tapectl::staging::lock;
-use tapectl::volume::write::compact_finish;
+use tapectl::volume::recovery::compact_finish;
 
 const LABEL: &str = "L6-BUSY";
 const BARCODE: &str = "BC-BUSY";

@@ -454,7 +454,9 @@ mod tests {
             std::fs::read(key_path).unwrap(),
             std::fs::read(&path).unwrap()
         );
-        let loaded = keys::load_tenant_identities(&conn, &paths.keys_dir, "fam").unwrap();
+        let loaded = keys::load_tenant_identities(&conn, &paths.keys_dir, "fam")
+            .unwrap()
+            .identities;
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].to_public().to_string(), public);
     }

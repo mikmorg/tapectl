@@ -72,6 +72,7 @@ impl Batch {
 
     /// Fraction of `budget_bytes` this batch's padded bytes occupy —
     /// the fill metric the multi-tape drill asserts on closed batches.
+    #[cfg(test)]
     pub fn fill_fraction(&self, budget_bytes: u64) -> f64 {
         if budget_bytes == 0 {
             return 0.0;
@@ -108,6 +109,7 @@ pub struct BatchRoom {
 
 impl BatchRoom {
     /// What a batch is packed to: the bound, or the fill without one (D19).
+    #[cfg(test)]
     pub fn limit_bytes(self) -> u64 {
         self.bound.unwrap_or(self.fill)
     }

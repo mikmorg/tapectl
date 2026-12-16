@@ -9,7 +9,7 @@
 //! real packing broke every real tape.
 //!
 //! The load-bearing assertion is `restore_resolution_query`: the very
-//! resolution `volume::restore::restore_unit` performs. A rebuild that inserts rows
+//! resolution `volume::restore::restore` performs. A rebuild that inserts rows
 //! which merely look plausible but do not satisfy that query has rebuilt
 //! nothing an operator can restore from.
 
@@ -759,7 +759,7 @@ fn fresh_db(dir: &Path) -> rusqlite::Connection {
     db::open(&dir.join("rebuilt.db")).unwrap()
 }
 
-/// The resolution `volume::restore::restore_unit` itself performs — called,
+/// The resolution `volume::restore::restore` itself performs — called,
 /// not copied. The point: a rebuild is only useful if restore's own
 /// selection finds the slices. This used to be a verbatim copy of the join;
 /// issue #315 put a version selection in front of it
@@ -1281,7 +1281,7 @@ fn rebuild_onto_a_quarantined_row_reports_the_mismatch_and_leaves_the_status_alo
     );
 
     // The mismatch is reported, but the rebuild still did its job: every
-    // unit's slices resolve through the exact join `restore_unit` uses.
+    // unit's slices resolve through the exact join `restore` uses.
     for (unit_name, expected) in &vol.expected_positions {
         let rows = restore_resolution_query(&conn, unit_name);
         assert_eq!(
@@ -5282,7 +5282,7 @@ const SPAN_SLICE_BYTES: usize = 3 * BS as usize - 100;
 /// - tape 2: the owed run is the whole set (1..2 owe one more copy, 3..4
 ///   two), planned whole and sealed full: `completed`, a copy;
 /// - tape 3: the owed run 3..4, its span listing all four slices, sealed
-///   full: a `range`, whose index names tapes 1 and 2 with their runs.
+///   full: a `range`, whose index names tapes 1 and 2 with their ranges.
 struct SpanTapes {
     /// The catalog that wrote all three. Declared before its directory.
     conn: rusqlite::Connection,
@@ -5297,7 +5297,7 @@ struct SpanTapes {
 }
 
 /// One tape of [`span_tapes`]: `units` built onto a new volume of `conn`'s
-/// catalog, its index generated for `runs`, written by the production
+/// catalog, its index generated for `ranges`, written by the production
 /// session into a `MemStore` (its early warning one byte into Layout
 /// position `warning_in` of the slice id named), sealed and confirmed.
 #[allow(clippy::too_many_arguments)]
@@ -5305,7 +5305,7 @@ fn write_span_tape(
     conn: &rusqlite::Connection,
     n: usize,
     units: &[BuildUnit],
-    runs: &[tapectl::policy::coverage::IndexRange],
+    ranges: &[tapectl::policy::coverage::IndexRange],
     tenants: &[&TenantFixture],
     operator: &TenantFixture,
     escrow_public: &str,
@@ -5334,7 +5334,7 @@ fn write_span_tape(
             cartridge_serial: "",
             generation: "LTO-6",
         },
-        runs,
+        ranges,
         &work.path().join("index"),
     )
     .unwrap();
@@ -5600,7 +5600,7 @@ fn span_tapes() -> SpanTapes {
     };
     span.span = Some(every_slice);
     let set = span.stage_set_id;
-    let run = |first, last| tapectl::policy::coverage::IndexRange {
+    let range = |first, last| tapectl::policy::coverage::IndexRange {
         stage_set_id: set,
         slices: Some((first, last)),
     };
@@ -5615,7 +5615,7 @@ fn span_tapes() -> SpanTapes {
         &[whole.clone(), span.clone()],
         &[
             tapectl::policy::coverage::IndexRange::whole(whole.stage_set_id),
-            run(1, n),
+            range(1, n),
         ],
         &[&alpha],
         &operator,
@@ -5628,7 +5628,7 @@ fn span_tapes() -> SpanTapes {
         &conn,
         1,
         std::slice::from_ref(&span),
-        &[run(1, n)],
+        &[range(1, n)],
         &[&alpha],
         &operator,
         &escrow.public_key,
@@ -5644,7 +5644,7 @@ fn span_tapes() -> SpanTapes {
         &conn,
         2,
         &[tail],
-        &[run(3, n)],
+        &[range(3, n)],
         &[&alpha],
         &operator,
         &escrow.public_key,
@@ -6453,7 +6453,7 @@ mod tables {
     use tapectl::volume::format;
     use tapectl::volume::layout_model::{KeyAvailability, Layout, SliceCheck, ZoneKind};
     use tapectl::volume::session::{ConfirmOutcome, ExecuteOutcome};
-    use tapectl::volume::{index, write};
+    use tapectl::volume::{index, recovery, write};
 
     use super::*;
 
@@ -6695,7 +6695,8 @@ mod tables {
             &from.paths.keys_dir,
             OPERATOR,
         )
-        .unwrap();
+        .unwrap()
+        .identities;
         let scratch = tempfile::tempdir().unwrap();
         rebuild::rebuild_from_store(
             dr,
@@ -6719,7 +6720,7 @@ mod tables {
     /// `volume read-slices` of the rebuilt unit from `store` into a staging
     /// directory of its own.
     fn stage_again(dr: &Connection, store: &mut MemStore, label: &str, staging: &std::path::Path) {
-        write::read_slices(
+        recovery::read_slices(
             dr,
             &config(staging),
             label,
@@ -6882,7 +6883,8 @@ mod tables {
 
         let tenant =
             tapectl::crypto::keys::load_tenant_identities(&h.conn, &h.paths.keys_dir, TENANT)
-                .unwrap();
+                .unwrap()
+                .identities;
         let of_a = envelopes(&layout_a, &store_a, &tenant);
         let of_b = envelopes(&layout_b, &store_b, &tenant);
         assert_eq!(of_a.len(), 2, "the envelope and its backup");
@@ -6897,7 +6899,8 @@ mod tables {
         // The second copy's operator `catalog.db` carries the same rows.
         let operator =
             tapectl::crypto::keys::load_tenant_identities(&h.conn, &h.paths.keys_dir, OPERATOR)
-                .unwrap();
+                .unwrap()
+                .identities;
         let operator_b = envelopes(&layout_b, &store_b, &operator);
         let (_, _, members) = operator_b
             .iter()
@@ -7349,14 +7352,14 @@ fn an_unreadable_seal_row_changed_since_is_not_promoted() {
 fn full_verify(
     conn: &rusqlite::Connection,
     vol: &mut SealedVolume,
-) -> tapectl::volume::write::VerifyReport {
+) -> tapectl::volume::verify::VerifyReport {
     let site = ContactSite::new(
         cfg(),
         Operation::VolumeVerify,
         "memstore",
         Medium::NoBackend,
     );
-    tapectl::volume::write::volume_verify_with_store(
+    tapectl::volume::verify::volume_verify_with_store(
         conn,
         &mut vol.store,
         LABEL,

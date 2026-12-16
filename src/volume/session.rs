@@ -852,25 +852,26 @@ pub struct SealedSession {
     /// the slices this tape holds (#478, ADR-0012 items 121 and 288;
     /// `layout-session.md`, "Confirm of a short ending"): a unit with some,
     /// not all, of its stage set's slices on this tape. On a short seal the
-    /// unit the early warning ended inside; on either ending a run that
+    /// unit the early warning ended inside; on either ending a range that
     /// continues one.
     pub range_units: Vec<RangeUnit>,
 }
 
-/// A unit this tape holds as a range (CONTEXT.md "Range"): the run of its
-/// stage set's slices that are `written` here, at or before `ended_after`.
+/// A unit this tape holds as a range (CONTEXT.md "Range"): the unbroken
+/// stretch of its stage set's slices that are `written` here, at or before
+/// `ended_after`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeUnit {
     /// The unit's name.
     pub unit: String,
-    /// The lowest slice number of the run (1-based).
+    /// The lowest slice number of the range (1-based).
     pub first_slice: i64,
-    /// The highest slice number of the run.
+    /// The highest slice number of the range.
     pub last_slice: i64,
 }
 
 impl RangeUnit {
-    /// `name (slices F-L)`, or `name (slice F)` for a run of one.
+    /// `name (slices F-L)`, or `name (slice F)` for a range of one.
     fn describe(&self) -> String {
         if self.first_slice == self.last_slice {
             format!("{} (slice {})", self.unit, self.first_slice)
@@ -927,7 +928,7 @@ impl SealedSession {
     /// The `write_completed` event's `details` (#420, #478;
     /// `layout-session.md` "Confirm of a short ending": the event names the
     /// short ending and the units planned and not written, and the range
-    /// units with their slice runs). A short seal: `{"ending": "short",
+    /// units with their slice ranges). A short seal: `{"ending": "short",
     /// "ended_after": K, "unwritten_units": [..]}`, with `"range_units": [{"unit", "first_slice",
     /// "last_slice"}, ..]` after it when the tape holds a range. A full seal
     /// with a range: `{"ending": "full", "range_units": [..]}`. `None` on a
@@ -1169,10 +1170,15 @@ impl ContactFacts {
     /// [`SealProbe::Unreadable`]; before #460 every failure read as "no
     /// seal", which is right for a blank tape (its positions do not read)
     /// and wrong for a sealed one whose seal does not.
-    fn probe_seal(&mut self, store: &mut dyn Store, planned: u32, medium_blank: bool) -> SealProbe {
+    fn probe_seal(
+        &mut self,
+        store: &mut dyn Store,
+        planned: u32,
+        medium_blank: Option<&tape_map::BlankAtBot>,
+    ) -> SealProbe {
         let find = self.seal_reads.entry(planned).or_insert_with(|| {
-            if medium_blank {
-                tape_map::find_seal_on_a_blank_medium(store, planned)
+            if let Some(blank) = medium_blank {
+                tape_map::find_seal_on_a_blank_medium(store, planned, blank)
             } else {
                 tape_map::find_seal(store, planned)
             }
@@ -1283,7 +1289,7 @@ pub(crate) fn contact_report(
                 if pointers.seal_marker >= 0 {
                     let position = pointers.seal_marker as u32;
                     // File 0 read, so the tape is not blank at BOT.
-                    match facts.probe_seal(store, position, false) {
+                    match facts.probe_seal(store, position, None) {
                         SealProbe::Parses { position } => {
                             return (
                                 ContactOutcome::AlreadySealed {
@@ -1337,12 +1343,14 @@ pub(crate) fn contact_report(
     // stays independent of it: a File-0-unreadable-but-sealed-tail tape is
     // exactly the front/tail damage asymmetry `volume-format-v3.md` §5
     // designs for.
-    let blank = file_zero_error.is_some() && store.blank_at_bot().unwrap_or(false);
+    let blank = file_zero_error
+        .as_ref()
+        .and_then(|_| tape_map::BlankAtBot::prove(store));
 
     // The caller's position — not read again when it is the tape's own
     // pointer, probed just above (issue #403).
     if let Some(seal_pos) = seal_position {
-        match facts.probe_seal(store, seal_pos, blank) {
+        match facts.probe_seal(store, seal_pos, blank.as_ref()) {
             SealProbe::Parses { position } => {
                 return (
                     ContactOutcome::AlreadySealed {
@@ -1360,7 +1368,7 @@ pub(crate) fn contact_report(
 
     let outcome = match file_zero_error {
         None => ContactOutcome::Matches,
-        Some(_) if blank => ContactOutcome::Blank,
+        Some(_) if blank.is_some() => ContactOutcome::Blank,
         Some(error) => ContactOutcome::FileZeroUnreadable { error },
     };
     (outcome, facts)
@@ -2066,6 +2074,8 @@ impl InterruptedSession {
             .collect::<rusqlite::Result<_>>()?;
         let label = self.built.layout.label.clone();
         let mut wrong_size = Vec::new();
+        // Their slice rows: the read-back the refusal names.
+        let mut wrong_rows = Vec::new();
         for entry in &mut self.built.layout.entries {
             let (ZoneKind::Slice { stage_slice_id }, ContentSource::Staged(frozen)) =
                 (&entry.kind, &entry.source)
@@ -2098,6 +2108,7 @@ impl InterruptedSession {
                         .size_bytes
                         .map_or_else(|| "no size".to_string(), |b| b.to_string()),
                 ));
+                wrong_rows.push(*stage_slice_id);
                 continue;
             }
             // Told, not only traced: the operator sees the resume send a
@@ -2115,13 +2126,19 @@ impl InterruptedSession {
         if wrong_size.is_empty() {
             return Ok(());
         }
+        // The read-back by unit, `--from` the sealed copies that hold these
+        // very rows and `--version` (item 350 Q44, as the marked slice
+        // refusal names it); a bare `volume read-slices` where a row has no
+        // such copy.
+        let read_back = read_back_of_rows(conn, &wrong_rows)?
+            .unwrap_or_else(|| "tapectl volume read-slices".to_string());
         Err(TapectlError::Other(format!(
             "volume resume: refusing to resume volume \"{label}\": the catalog records these \
              staged slices of its session at a path other than the one the session froze \
              (where `volume read-slices` put them), and the resume sends a slice from there, \
              but they are not the size the session recorded:\n  - {}\n\
              Nothing was written and the drive was not touched; the session stays \
-             `interrupted`. Read each back again with `tapectl volume read-slices`, then run \
+             `interrupted`. Read each back again with `{read_back}`, then run \
              `tapectl volume resume {label}`; or clear the session with `tapectl volume abort \
              {label}`, then run `tapectl volume write {label}`, which writes the volume again \
              from the beginning.",
@@ -2653,15 +2670,65 @@ impl InterruptedSession {
                     self.built.layout.label
                 )));
             }
+            // Item 350 Q44's residual (review round 2): a staged slice gone
+            // from staging that a sealed copy holds (that very row) is read
+            // back from it, and the resume then sends it from where the
+            // catalog records it ([`Self::follow_read_back`]). Not for a
+            // session whose seal is recorded, which sends nothing.
+            let label = &self.built.layout.label;
+            let missing_rows: Vec<i64> = self
+                .built
+                .layout
+                .entries
+                .iter()
+                .filter_map(|entry| match (&entry.kind, &entry.source) {
+                    (ZoneKind::Slice { stage_slice_id }, ContentSource::Staged(path))
+                        if errs.iter().any(
+                            |e| matches!(e, LayoutError::SliceFileMissing(p) if p == path),
+                        ) =>
+                    {
+                        Some(*stage_slice_id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let read_back = if self.confirm_only(conn)? {
+                None
+            } else {
+                read_back_of_rows(conn, &missing_rows)?
+            };
+            let gone = match read_back {
+                None => format!(
+                    "; or, if the inputs are genuinely gone, abandon the session deliberately \
+                     with `tapectl volume abort {label}`."
+                ),
+                Some(read_back) => {
+                    let others = errs
+                        .iter()
+                        .any(|e| !matches!(e, LayoutError::SliceFileMissing(_)));
+                    format!(
+                        ". A sealed copy holds each staged slice found missing: if one is \
+                         genuinely gone, read it back with `{read_back}`, which restores the \
+                         same ciphertext to a path of its own that the catalog records, then \
+                         run `tapectl volume resume {label}`, which sends it from there, \
+                         checked against the hash the session recorded.{}",
+                        if others {
+                            format!(
+                                " If the other inputs are genuinely gone, abandon the session \
+                                 deliberately with `tapectl volume abort {label}`."
+                            )
+                        } else {
+                            String::new()
+                        }
+                    )
+                }
+            };
             return Err(TapectlError::Other(format!(
                 "volume resume: revalidation failed, so nothing was written and the session was \
                  left untouched in the `interrupted` state — the cartridge is unharmed. Causes: \
                  {detail}. Fix the cause (a staging filesystem that is not mounted, or a key \
                  that is temporarily absent, are both transient and are indistinguishable here \
-                 from permanent loss) and run `tapectl volume resume {label}` again; or, if the \
-                 inputs are genuinely gone, abandon the session deliberately with \
-                 `tapectl volume abort {label}`.",
-                label = self.built.layout.label
+                 from permanent loss) and run `tapectl volume resume {label}` again{gone}"
             )));
         }
 
@@ -3806,8 +3873,9 @@ fn resend_entries(
             // W3 (ADR-0012 item 347 Q18): named and marked as the first
             // send's L2 abort is, with what comes next after a re-send
             // (item 347 Q14): not the resume, which refuses the marked
-            // slice and sends each slice from the path it froze (item 349
-            // Q38).
+            // slice (item 349 Q38) and sends each slice from the catalog's
+            // path where `volume read-slices` put one, else from the path
+            // the session froze (item 350 Q44).
             Verdict::Mismatch(actual) => {
                 return Err(resend_mismatch(
                     conn,
@@ -4256,7 +4324,7 @@ impl SealedPending {
                         )?,
                         Split::Range { .. } => {
                             // The range is the row's `written` positions
-                            // (item 121), and its run is read from them
+                            // (item 121), and its stretch is read from them
                             // (`coverage::index_versions_for_ranges`): a position past
                             // the tape's end is `pending`, never `written`.
                             tx.execute(
@@ -5134,6 +5202,39 @@ enum Stop {
     Retry(String),
 }
 
+/// `volume read-slices --from` the sealed copies that hold these very slice
+/// rows ([`staging::read_back_sources`]), by unit and `--version`, one
+/// command per (unit, version) in first-seen order chained with ` && `
+/// ([`staging::read_back_commands`]); `None` when there are no rows or any
+/// has no such copy. What lets an open session continue: the resume sends
+/// each slice read back from where the catalog records it (ADR-0012 item 350
+/// Q44, [`InterruptedSession::follow_read_back`]).
+fn read_back_of_rows(conn: &Connection, rows: &[i64]) -> Result<Option<String>> {
+    let mut groups: Vec<(staging::SliceOwner, Vec<i64>)> = Vec::new();
+    for id in rows {
+        let owner = staging::slice_owner(conn, *id)?;
+        match groups
+            .iter_mut()
+            .find(|(o, _)| o.unit_id == owner.unit_id && o.version == owner.version)
+        {
+            Some((_, ids)) => ids.push(*id),
+            None => groups.push((owner, vec![*id])),
+        }
+    }
+    let mut commands = Vec::new();
+    for (owner, ids) in &groups {
+        match staging::read_back_sources(conn, ids)? {
+            Some(from) => commands.push(staging::read_back_commands(
+                &owner.unit_name,
+                owner.version,
+                &from,
+            )),
+            None => return Ok(None),
+        }
+    }
+    Ok((!commands.is_empty()).then(|| commands.join(" && ")))
+}
+
 /// Why a session aborts at tri-layer L2's mismatch of `entry` (streamed from
 /// `path`). The first sentence is the one it has always been; for a staged
 /// slice (W3, ADR-0012 item 347 Q18) it goes on to name the slice (its unit,
@@ -5213,7 +5314,7 @@ fn resend_mismatch(
         Ok(marker) => format!("It is marked ({}).", marker.display()),
         Err(e) => format!("It could not be marked ({e})."),
     };
-    if let Some(read_back) = &slice.read_back {
+    if let Some(read_back) = slice.read_back(conn) {
         return TapectlError::WriteInterrupted(format!(
             "{RESEND}{head}. {named} {marked} Volume \"{label}\"'s write session is left open, \
              and a sealed copy holds the slice: read it back with `{read_back}`, which \
@@ -5282,7 +5383,8 @@ fn mismatch_head(
                 named: String::new(),
                 marked,
                 remedy: None,
-                read_back: None,
+                stage_slice_id,
+                owner: None,
             }),
         );
     };
@@ -5299,10 +5401,6 @@ fn mismatch_head(
         &[stage_slice_id],
     )
     .unwrap_or_else(|e| format!("(the remedy could not be worked out: {e})"));
-    let read_back = staging::read_back_sources(conn, &[stage_slice_id])
-        .ok()
-        .flatten()
-        .map(|from| staging::read_back_commands(&owner.unit_name, owner.version, &from));
     let named = format!(
         "That file is slice {} of \"{}\" v{}, staged at {staged}: its bytes no longer match \
          the hash recorded when it was staged.",
@@ -5315,7 +5413,8 @@ fn mismatch_head(
             named,
             marked,
             remedy: Some(remedy),
-            read_back,
+            stage_slice_id,
+            owner: Some(owner),
         }),
     )
 }
@@ -5331,10 +5430,25 @@ struct MismatchedSlice {
     marked: std::result::Result<std::path::PathBuf, String>,
     /// [`staging::incomplete_set_remedy`]'s command, when the owner was read.
     remedy: Option<String>,
+    /// The slice row (`stage_slices.id`).
+    stage_slice_id: i64,
+    /// Its owner, when it could be read.
+    owner: Option<staging::SliceOwner>,
+}
+
+impl MismatchedSlice {
     /// `volume read-slices --from` a sealed copy that holds this very slice
     /// row ([`staging::read_back_sources`]), when there is one and the owner
     /// was read: what lets an open session continue (ADR-0012 item 350 Q44).
-    read_back: Option<String>,
+    /// Asked by [`resend_mismatch`] alone: the first send's abort
+    /// ([`hash_mismatch_reason`]) does not name it.
+    fn read_back(&self, conn: &Connection) -> Option<String> {
+        let owner = self.owner.as_ref()?;
+        staging::read_back_sources(conn, &[self.stage_slice_id])
+            .ok()
+            .flatten()
+            .map(|from| staging::read_back_commands(&owner.unit_name, owner.version, &from))
+    }
 }
 
 fn entry_path(entry: &LayoutEntry) -> Result<&Path> {
@@ -5356,7 +5470,7 @@ fn entry_path(entry: &LayoutEntry) -> Result<&Path> {
 /// 2026-09-23). All three commit together or not at all: a crash can no
 /// longer leave `aborted` rows with no recorded abort, which `volume resume`
 /// would refuse forever (`AbortedAdoption::NoRecordedAbort`). The event's
-/// text has one writer, `write::log_quarantine`, called here on the
+/// text has one writer, `quarantine::log_quarantine`, called here on the
 /// transaction.
 fn record_quarantine(
     conn: &Connection,
@@ -5374,7 +5488,7 @@ fn record_quarantine(
             params![volume_id],
         )?;
         mark_writes_on(&tx, write_ids, "aborted")?;
-        super::write::log_quarantine(&tx, volume_id, label, &reason)?;
+        super::quarantine::log_quarantine(&tx, volume_id, label, &reason)?;
         tx.commit()?;
         Ok(())
     })?;
@@ -5512,7 +5626,7 @@ pub(crate) enum Split {
 /// `volume-format-v3.md` §5.3): of every slice of `write_id`'s stage set, 1
 /// to N, those `written` on this volume at a position at or before
 /// `ended_after` (K on a short seal, M-1 on a full one). All N: `completed`
-/// (item 93's middle tape). At least one: `range`, the run from the lowest
+/// (item 93's middle tape). At least one: `range`, the stretch from the lowest
 /// to the highest of them. None: [`Split::Unwritten`]. A set with no slice
 /// rows has every slice here.
 pub(crate) fn span_split(conn: &Connection, write_id: i64, ended_after: u32) -> Result<Split> {
@@ -10839,7 +10953,7 @@ mod tests {
     /// Issue #324: confirm's Quarantined arm records its own abort — the
     /// `write_quarantined` event lands with `writes.status = 'aborted'`,
     /// with no second call from the caller. Before the fix it was written
-    /// later, by `write::log_quarantine`, so a crash between the two left
+    /// later, by `quarantine::log_quarantine`, so a crash between the two left
     /// `adopt_aborted` with no recorded abort to be later than, forever.
     #[test]
     fn confirm_quarantine_records_its_abort_event_with_the_status_change() {
@@ -10877,7 +10991,7 @@ mod tests {
         assert_eq!(details, None);
         assert_eq!(
             new_value.as_deref(),
-            Some(super::super::write::describe_quarantine(&q.reason).as_str())
+            Some(super::super::quarantine::describe_quarantine(&q.reason).as_str())
         );
         // No event without its status, and no status without its event.
         let statuses: Vec<String> = sa
@@ -10892,7 +11006,7 @@ mod tests {
 
         // And the report path the caller takes afterwards writes nothing
         // more: one abort, one row.
-        let _ = super::super::write::quarantine_error(&q.label, &q.reason);
+        let _ = super::super::quarantine::quarantine_error(&q.label, &q.reason);
         assert_eq!(quarantine_event_count(&sa.conn, sa.volume_id), 1);
     }
 
@@ -10975,7 +11089,7 @@ mod tests {
     }
 
     /// A clean FULL verify, through the production verify path
-    /// (`write::volume_verify_with_store`), recorded now.
+    /// (`verify::volume_verify_with_store`), recorded now.
     fn run_clean_full_verify(sa: &mut SealedAborted) {
         let config = crate::config::Config::default();
         let report = super::super::verify::volume_verify_with_store(
@@ -11057,9 +11171,11 @@ mod tests {
             "SESSTEST",
             "quarantined",
             "initialized",
-            true,
-            false,
-            resume_would_reconfirm(&sa.conn, sa.volume_id).unwrap(),
+            crate::cli::volume::CleanClearFacts {
+                sealed_at_set: true,
+                counts_as_copy: false,
+                resume_would_reconfirm: resume_would_reconfirm(&sa.conn, sa.volume_id).unwrap(),
+            },
         );
         assert!(
             msg.contains("tapectl volume resume SESSTEST"),

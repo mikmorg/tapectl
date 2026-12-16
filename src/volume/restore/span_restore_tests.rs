@@ -352,10 +352,14 @@ fn restore_loaded(
         &h.conn,
         &h.paths,
         &h.config,
-        unit,
-        target,
-        options,
-        None,
+        &super::RestoreRequest {
+            unit,
+            target,
+            from: None,
+            version: None,
+            options: options.clone(),
+            dry_run: false,
+        },
         bay,
         h.site(),
     );

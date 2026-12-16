@@ -7,7 +7,7 @@
 //! TapeAlert log page: parameter codes 0001h..0040h, one flag each), and it
 //! is the only identity a flag has that does not depend on a tool. Until
 //! this module, a flag's number was the ordinal of its line in sg_logs'
-//! text decode (`report::tape_alert_flag_lines`) — right as long as the
+//! text decode (`alert_sightings::tape_alert_flag_lines`) — right as long as the
 //! drive returns every parameter in order and sg_logs prints one line per
 //! parameter, wrong the first time either does not. The journal has kept
 //! the page's raw bytes since migration 023 (`log_page_journal.raw`, one

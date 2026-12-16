@@ -23,7 +23,7 @@
 //!   counted below. So a volume whose last verify failed and which is NOT
 //!   quarantined is named as a note (the drive could not read it), and only
 //!   a PASSED verify is evidence that the cartridge was looked at;
-//! - **quarantines** — its volumes at `observed_condition = 'quarantined'`,
+//! - **quarantines** — its volumes whose `observed_condition` is not `ok`,
 //!   split by the event that set it: medium evidence (a verify's, or a
 //!   write's failed confirm) counts against the cartridge; a session
 //!   divergence (a resume finding another identity, or an existing seal) is
@@ -64,7 +64,7 @@ use crate::error::Result;
 use crate::tape::alert_flags::{self, AlertClass};
 use crate::tape::health;
 
-/// The prefix `write::describe_quarantine` gives a write's failed confirm —
+/// The prefix `quarantine::describe_quarantine` gives a write's failed confirm —
 /// the one write-path quarantine that is medium evidence. Pinned by
 /// [`tests::a_failed_confirm_quarantine_reads_as_medium_evidence`].
 const CONFIRM_FAILED_PREFIX: &str = "confirm chain-walk";
@@ -263,7 +263,7 @@ pub fn fleet(conn: &Connection, rise_factor: f64) -> Result<Fleet> {
         .collect();
     #[allow(clippy::type_complexity)]
     let mut alerts: BTreeMap<String, (Vec<(u8, String)>, Vec<(u8, String)>)> = BTreeMap::new();
-    for s in crate::cli::report::tape_alert_sightings(conn)? {
+    for s in crate::tape::alert_sightings::tape_alert_sightings(conn)? {
         let Some(barcode) = s.cartridge_barcode.clone() else {
             let flags: Vec<(u8, String)> = s
                 .flags
@@ -1158,7 +1158,7 @@ mod tests {
             files_checked: 1,
             mismatches: Vec::new(),
         };
-        let reason = crate::volume::write::describe_quarantine(
+        let reason = crate::volume::quarantine::describe_quarantine(
             &crate::volume::session::QuarantineReason::ConfirmFailed(evidence),
         );
         assert!(reason.starts_with(CONFIRM_FAILED_PREFIX), "{reason}");

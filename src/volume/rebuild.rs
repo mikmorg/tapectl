@@ -966,7 +966,10 @@ fn rebuild_contacted(
         None => false,
     };
 
-    let fi = match tape_map::read_front_index(store, pointers.front_index as u32) {
+    // At File 0's pointer; a negative one names no tape position and is
+    // refused by name, as the adoption of a lost write refuses it.
+    let fi_position = tape_map::front_index_by_file0(&pointers).map_err(TapectlError::Other)?;
+    let fi = match tape_map::read_front_index(store, fi_position) {
         // Item 347 R3: refused by name, as an unreadable File 3 is.
         tape_map::FrontIndexRead::Inconsistent {
             index: tape_map::FrontIndex { position, .. },
@@ -4876,6 +4879,46 @@ mod tests {
                 "{err}"
             );
             assert!(err.contains("restore raw-volume"), "{err}");
+            let volumes: i64 = fresh
+                .query_row("SELECT COUNT(*) FROM volumes", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(volumes, 0, "nothing recorded");
+        }
+
+        /// Backlog P2 (PR #668's preserved latent issues): a File 0 whose
+        /// `[layout] front_index` pointer is negative names no tape position,
+        /// and the rebuild refuses it by name, as the adoption of a lost write
+        /// does, before anything is recorded. It was read `as u32`, so the
+        /// pointer wrapped to file 4294967295 and came back a read failure.
+        #[test]
+        fn a_rebuild_refuses_a_negative_file0_front_index_pointer_by_name() {
+            let mut t = short_tape::full_tape();
+            t.store.files[0] =
+                format::rewrite_file0(&t.store.files[0], "front_index = 3", "front_index = -1");
+            let fresh = crate::db::open_memory().unwrap();
+            let scratch = tempfile::tempdir().unwrap();
+            let err = rebuild_from_store(
+                &fresh,
+                &mut t.store,
+                std::slice::from_ref(&t.operator),
+                Some(LABEL),
+                "recovered",
+                Some("lto0"),
+                scratch.path(),
+                "memstore",
+                ContactSite::new(
+                    cfg(),
+                    Operation::CatalogRebuild,
+                    "memstore",
+                    Medium::NoBackend,
+                ),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("File 0 names front index position -1"),
+                "{err}"
+            );
             let volumes: i64 = fresh
                 .query_row("SELECT COUNT(*) FROM volumes", [], |r| r.get(0))
                 .unwrap();

@@ -210,7 +210,8 @@ impl Home {
     fn identities(&self, tenant: &str) -> Vec<tapectl::crypto::identity::AnyIdentity> {
         let ids =
             tapectl::crypto::keys::load_tenant_identities(&self.conn, &self.paths.keys_dir, tenant)
-                .unwrap();
+                .unwrap()
+                .identities;
         assert!(!ids.is_empty(), "{tenant} has a key");
         ids
     }

@@ -19,8 +19,10 @@ use rusqlite::{params, Connection};
 
 use super::*;
 use crate::volume::erase::{EraseOutcome, EraseReport, MediumKind, Recorded};
+use crate::volume::recorded;
+use crate::volume::recovery::{self, CompactReadReport};
 use crate::volume::rewrite::{self, ExpectedVolume, RewriteOptions, RewriteReport, RewriteSteps};
-use crate::volume::write::{CapacityNumbers, CompactReadReport, Initialized};
+use crate::volume::write::{CapacityNumbers, Initialized};
 
 const CHIP: &str = "CHIP-RANGE-PROOFS";
 
@@ -129,7 +131,7 @@ impl RewriteSteps for MemSteps<'_> {
     fn read(&self, source: &str) -> Result<CompactReadReport> {
         self.log.borrow_mut().push("read".into());
         let mut store = copy_of(&self.tapes.borrow()[source]);
-        write::compact_read(
+        recovery::compact_read(
             &self.h.conn,
             &self.h.config,
             source,
@@ -424,12 +426,12 @@ fn range_only_home() -> Home {
     write_full(&mut h, R1[0], Warn::InSlice(B1, 2));
     write_full(&mut h, R1[1], Warn::Never);
     assert_eq!(
-        write::recorded_ranges(&h.conn, R1[0]).unwrap(),
+        recorded::recorded_ranges(&h.conn, R1[0]).unwrap(),
         [range(B1, 1, 2)],
         "tape 1 holds a range and nothing else"
     );
     assert_eq!(
-        write::recorded_ranges(&h.conn, R1[1]).unwrap(),
+        recorded::recorded_ranges(&h.conn, R1[1]).unwrap(),
         [range(B1, 3, 3)]
     );
     assert_eq!(snapshot_status(&h.conn, B1), "current");
@@ -462,7 +464,7 @@ fn a_source_holding_only_a_range_is_rewritten_and_the_unit_restores_whole() {
     assert_eq!(volume_status(&h.conn, R1[0]), "erased");
     assert_eq!(volume_status(&h.conn, "RNG-T1R"), "sealed");
     assert_eq!(
-        write::recorded_ranges(&h.conn, "RNG-T1R").unwrap(),
+        recorded::recorded_ranges(&h.conn, "RNG-T1R").unwrap(),
         [range(B1, 1, 2)],
         "a carried range stays a range"
     );
@@ -687,7 +689,7 @@ fn another_holder_without_a_full_readback_does_not_hold_the_rewrite_open() {
     };
     assert_eq!(rehearsal, write);
     assert_eq!(
-        write::recorded_ranges(&h.conn, "RNG-T1R").unwrap(),
+        recorded::recorded_ranges(&h.conn, "RNG-T1R").unwrap(),
         [range(B1, 1, 2)]
     );
     assert_eq!(rewrite::holds(&h.conn).unwrap().len(), 0, "no hold is left");
@@ -742,7 +744,7 @@ fn the_stops_remedy_followed_by_resume_closes_the_rewrite_in_every_state_it_is_r
     h.tapes = steps.tapes.into_inner();
     r.unwrap_or_else(|e| panic!("resume closes the rewrite: {e}\n{log:?}"));
     assert_eq!(rewrite::holds(&h.conn).unwrap().len(), 0);
-    let remedy = write::recorded_ranges(&h.conn, "RNG-X").unwrap();
+    let remedy = recorded::recorded_ranges(&h.conn, "RNG-X").unwrap();
     assert!(
         remedy.len() == 1 && remedy[0].last_slice == 2 && remedy[0].first_slice <= 2,
         "the remedy wrote the slice the destination did not take (a carried run is \
@@ -822,7 +824,7 @@ fn resume_after_the_erase_completes_for_a_range_only_source() {
     r.unwrap_or_else(|e| panic!("resume: {e}\n{log:?}"));
     assert_eq!(log, ["write RNG-T1R"]);
     assert_eq!(
-        write::recorded_ranges(&h.conn, "RNG-T1R").unwrap(),
+        recorded::recorded_ranges(&h.conn, "RNG-T1R").unwrap(),
         [range(B1, 1, 2)]
     );
     let c = &h.conn;
@@ -842,7 +844,7 @@ fn an_ordinary_write_still_refuses_a_half_finished_two_cartridge_read_back() {
     let mut h = range_only_home();
     h.volume("RNG-N");
     let mut store = copy_of(&h.tapes[R1[0]]);
-    write::read_slices(
+    recovery::read_slices(
         &h.conn,
         &h.config,
         R1[0],
@@ -895,7 +897,7 @@ fn tail_and_head_home() -> Home {
     write_full(&mut h, T2[1], Warn::InSlice(Y2, 2));
     write_full(&mut h, T2[2], Warn::Never);
     assert_eq!(
-        write::recorded_ranges(&h.conn, T2[1]).unwrap(),
+        recorded::recorded_ranges(&h.conn, T2[1]).unwrap(),
         [range(X2, 3, 3), range(Y2, 1, 2)],
         "tape 2 holds the tail of x and the head of y"
     );
@@ -934,7 +936,7 @@ fn a_volume_holding_a_tail_and_a_head_is_rewritten_and_each_unit_restores_whole(
     let ran = rewrite_with(&mut h, T2[1], "TLH-T2R", false);
     ran.result.unwrap_or_else(|e| panic!("{e}\n{:?}", ran.log));
     assert_eq!(
-        write::recorded_ranges(&h.conn, "TLH-T2R").unwrap(),
+        recorded::recorded_ranges(&h.conn, "TLH-T2R").unwrap(),
         [range(X2, 3, 3), range(Y2, 1, 2)]
     );
     let [(_, rehearsal), (_, write)] = &ran.planned[..] else {
@@ -949,7 +951,7 @@ fn a_volume_holding_a_tail_and_a_head_is_rewritten_and_each_unit_restores_whole(
 /// `volume compact-read` of `label`, from a copy of its recorded medium.
 fn compact_read_from(h: &Home, label: &str) -> Result<CompactReadReport> {
     let mut store = copy_of(&h.tapes[label]);
-    write::compact_read(
+    recovery::compact_read(
         &h.conn,
         &h.config,
         label,
@@ -970,7 +972,7 @@ fn compact_write_to(h: &mut Home, label: &str) {
 }
 
 fn compact_finish(h: &Home, label: &str) -> Result<()> {
-    write::compact_finish(&h.conn, &h.config, label, true).map(|_| ())
+    recovery::compact_finish(&h.conn, &h.config, label, true).map(|_| ())
 }
 
 /// A range-only source is compacted: read, written as the run it was onto a
@@ -996,7 +998,7 @@ fn a_range_only_source_is_compacted_and_compact_finish_waits_for_the_other_holde
 
     compact_write_to(&mut h, "RNG-C");
     assert_eq!(
-        write::recorded_ranges(&h.conn, "RNG-C").unwrap(),
+        recorded::recorded_ranges(&h.conn, "RNG-C").unwrap(),
         [range(B1, 1, 2)],
         "the carried run stays a range"
     );
@@ -1026,7 +1028,7 @@ fn a_volume_holding_a_tail_and_a_head_is_compacted_and_each_unit_restores_whole(
     compact_read_from(&h, T2[1]).unwrap_or_else(|e| panic!("{e}"));
     compact_write_to(&mut h, "TLH-C");
     assert_eq!(
-        write::recorded_ranges(&h.conn, "TLH-C").unwrap(),
+        recorded::recorded_ranges(&h.conn, "TLH-C").unwrap(),
         [range(X2, 3, 3), range(Y2, 1, 2)]
     );
     compact_finish(&h, T2[1]).unwrap_or_else(|e| panic!("{e}"));
@@ -1080,7 +1082,7 @@ fn two_sources_whose_runs_do_not_join_are_refused_naming_the_staging() {
     write_full(&mut h, "JN-T2", Warn::InSlice(unit, 3));
     write_full(&mut h, "JN-T3", Warn::Never);
     assert_eq!(
-        write::recorded_ranges(&h.conn, "JN-T3").unwrap(),
+        recorded::recorded_ranges(&h.conn, "JN-T3").unwrap(),
         [range(unit, 4, 5)]
     );
     compact_read_from(&h, "JN-T1").unwrap_or_else(|e| panic!("{e}"));
@@ -1171,7 +1173,9 @@ fn lto8_drive(h: &mut Home) {
 /// since `files_before` (what `volume init` left on it).
 fn assert_nothing_written(h: &Home, volume: &str, files_before: usize) {
     assert!(
-        write::recorded_ranges(&h.conn, volume).unwrap().is_empty(),
+        recorded::recorded_ranges(&h.conn, volume)
+            .unwrap()
+            .is_empty(),
         "no range was recorded on {volume}"
     );
     assert_eq!(
@@ -1224,7 +1228,7 @@ fn a_head_compacted_to_another_generation_than_the_range_after_it_is_refused() {
     compact_read_from(&h, R1[1]).unwrap_or_else(|e| panic!("{e}"));
     compact_write_to(&mut h, "RNG-C");
     assert_eq!(
-        write::recorded_ranges(&h.conn, "RNG-C").unwrap(),
+        recorded::recorded_ranges(&h.conn, "RNG-C").unwrap(),
         Vec::<_>::new(),
         "the destination holds the whole staging, not a range"
     );
@@ -1254,7 +1258,7 @@ fn a_middle_run_compacted_to_another_generation_than_the_range_after_it_is_refus
     write_full(&mut h, "MD-T2", Warn::InSlice(unit, 3));
     write_full(&mut h, "MD-T3", Warn::Never);
     assert_eq!(
-        write::recorded_ranges(&h.conn, "MD-T2").unwrap(),
+        recorded::recorded_ranges(&h.conn, "MD-T2").unwrap(),
         [range(unit, 3, 3)]
     );
     make_lto8(&h, "MD-T1");
@@ -1279,7 +1283,7 @@ fn a_middle_run_compacted_to_another_generation_than_the_range_after_it_is_refus
     make_lto8(&h, "MD-T3");
     compact_write_to(&mut h, "MD-C");
     assert_eq!(
-        write::recorded_ranges(&h.conn, "MD-C").unwrap(),
+        recorded::recorded_ranges(&h.conn, "MD-C").unwrap(),
         [range(unit, 3, 3)]
     );
 }
@@ -1355,7 +1359,7 @@ fn overlapping_copies_home() -> Home {
 fn the_consent_names_every_slice_the_source_holds_and_the_one_it_holds_alone() {
     let h = overlapping_copies_home();
     assert_eq!(
-        write::recorded_ranges(&h.conn, P8_TAPES[2]).unwrap(),
+        recorded::recorded_ranges(&h.conn, P8_TAPES[2]).unwrap(),
         [range(P8, 3, 4)],
         "tape C holds the owed 3-4"
     );
@@ -1389,7 +1393,7 @@ fn three_tape_span_home() -> Home {
     write_full(&mut h, S8_TAPES[1], Warn::InSlice(S8, 4));
     write_full(&mut h, S8_TAPES[2], Warn::Never);
     assert_eq!(
-        write::recorded_ranges(&h.conn, S8_TAPES[2]).unwrap(),
+        recorded::recorded_ranges(&h.conn, S8_TAPES[2]).unwrap(),
         [range(S8, 5, 6)]
     );
     h
@@ -1406,7 +1410,7 @@ fn three_tape_span_home() -> Home {
 fn staged_slices_the_write_would_not_plan_do_not_refuse_a_rewrite() {
     let mut h = three_tape_span_home();
     let mut store = copy_of(&h.tapes[S8_TAPES[0]]);
-    write::read_slices(
+    recovery::read_slices(
         &h.conn,
         &h.config,
         S8_TAPES[0],
@@ -1427,7 +1431,7 @@ fn staged_slices_the_write_would_not_plan_do_not_refuse_a_rewrite() {
         .unwrap_or_else(|e| panic!("rewrite: {e}\nsteps: {:?}", ran.log));
     assert_eq!(report.slices, 2, "the two slices the source held");
     assert_eq!(
-        write::recorded_ranges(&h.conn, "SPL-3R").unwrap(),
+        recorded::recorded_ranges(&h.conn, "SPL-3R").unwrap(),
         [range(S8, 5, 6)],
         "the run the source held, and only it"
     );
@@ -1444,7 +1448,7 @@ fn a_compaction_read_whose_gap_is_already_staged_is_not_refused() {
     let mut h = three_tape_span_home();
     compact_read_from(&h, S8_TAPES[0]).unwrap_or_else(|e| panic!("{e}"));
     let mut store = copy_of(&h.tapes[S8_TAPES[1]]);
-    write::read_slices(
+    recovery::read_slices(
         &h.conn,
         &h.config,
         S8_TAPES[1],
@@ -1493,7 +1497,7 @@ fn a_rewrite_lays_the_carried_stagings_in_the_order_the_source_held_them() {
     write_full(&mut h, ORDER_TAPES[1], Warn::InSlice(HEAD8, 2));
     write_full(&mut h, ORDER_TAPES[2], Warn::Never);
     assert_eq!(
-        write::recorded_ranges(&h.conn, ORDER_TAPES[1]).unwrap(),
+        recorded::recorded_ranges(&h.conn, ORDER_TAPES[1]).unwrap(),
         [range(TAIL8, 3, 3), range(HEAD8, 1, 2)],
         "tape 2 holds the tail first, then the head"
     );
@@ -1513,7 +1517,7 @@ fn a_rewrite_lays_the_carried_stagings_in_the_order_the_source_held_them() {
         "the source's order, not the unit names'"
     );
     assert_eq!(
-        write::recorded_ranges(&h.conn, "ORD-T2R").unwrap(),
+        recorded::recorded_ranges(&h.conn, "ORD-T2R").unwrap(),
         [range(TAIL8, 3, 3), range(HEAD8, 1, 2)]
     );
 }
@@ -1544,7 +1548,7 @@ fn tail_whole_head_home() -> Home {
     write_full(&mut h, ABC_TAPES[1], Warn::InSlice(HEAD9, 2));
     write_full(&mut h, ABC_TAPES[2], Warn::Never);
     assert_eq!(
-        write::recorded_ranges(&h.conn, ABC_TAPES[1]).unwrap(),
+        recorded::recorded_ranges(&h.conn, ABC_TAPES[1]).unwrap(),
         [range(TAIL9, 3, 3), range(HEAD9, 1, 2)],
         "tape 2 holds A's tail, C whole, B's head"
     );

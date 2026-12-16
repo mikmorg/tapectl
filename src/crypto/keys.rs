@@ -604,34 +604,7 @@ impl KeyOwners {
     }
 }
 
-/// Load every secret key file under `keys_dir` that belongs to
-/// `tenant_name`, by [`KeyOwners`]' rules — exactly its own while the
-/// catalog has key rows, every file it might own when it has none — as age
-/// identities of either kind, for trial decryption. Deactivated keys are included (they
-/// still open what was written before a rotation). Files are read from disk,
-/// never from the database: the catalog only says whose a file is.
-///
-/// Returns an empty vec if the tenant has no key files — the caller decides
-/// whether that's an error. A key file that cannot be read or parsed is
-/// skipped with a warning while another of the tenant's loads; when none
-/// does, the refusal names every file skipped (T7). A `keys_dir` that cannot
-/// be read is an error naming it; one that does not exist holds no keys.
-pub fn load_tenant_identities(
-    conn: &Connection,
-    keys_dir: &Path,
-    tenant_name: &str,
-) -> Result<Vec<AnyIdentity>> {
-    let loaded = load_tenant_identities_reporting(conn, keys_dir, tenant_name)?;
-    if loaded.identities.is_empty() && !loaded.skipped.is_empty() {
-        return Err(TapectlError::Encryption(format!(
-            "no secret key of tenant \"{tenant_name}\" could be loaded: {}",
-            loaded.skipped_list()
-        )));
-    }
-    Ok(loaded.identities)
-}
-
-/// What [`load_tenant_identities_reporting`] loaded, and the key files it
+/// What [`load_tenant_identities`] loaded, and the key files it
 /// had to skip.
 pub struct LoadedIdentities {
     pub identities: Vec<AnyIdentity>,
@@ -650,10 +623,21 @@ impl LoadedIdentities {
     }
 }
 
-/// [`load_tenant_identities`] that hands back the files it skipped instead
-/// of refusing over them, for a caller that loads more than one tenant's
-/// keys and refuses only when none loads at all (a restore, T7).
-pub fn load_tenant_identities_reporting(
+/// Load every secret key file under `keys_dir` that belongs to
+/// `tenant_name`, by [`KeyOwners`]' rules — exactly its own while the
+/// catalog has key rows, every file it might own when it has none — as age
+/// identities of either kind, for trial decryption. Deactivated keys are included (they
+/// still open what was written before a rotation). Files are read from disk,
+/// never from the database: the catalog only says whose a file is.
+///
+/// No key file is an empty [`LoadedIdentities`] — the caller decides
+/// whether that's an error. A key file that cannot be read or parsed is
+/// skipped with a warning and handed back in [`LoadedIdentities::skipped`],
+/// never refused over here: a caller that loads more than one tenant's keys
+/// refuses only when none loads at all, naming every file skipped (a
+/// restore, T7). A `keys_dir` that cannot be read is an error naming it; one
+/// that does not exist holds no keys.
+pub fn load_tenant_identities(
     conn: &Connection,
     keys_dir: &Path,
     tenant_name: &str,
@@ -662,7 +646,7 @@ pub fn load_tenant_identities_reporting(
     load_identities_owned_by(keys_dir, tenant_name, &owners)
 }
 
-/// [`load_tenant_identities_reporting`] with the ownership map supplied —
+/// [`load_tenant_identities`] with the ownership map supplied —
 /// the pure half, so the rules are testable without a catalog.
 fn load_identities_owned_by(
     keys_dir: &Path,
@@ -1248,7 +1232,9 @@ mod tests {
         save_public_key(&x_pub_path, &x_public).unwrap();
         save_secret_key(&x_key_path, &x_secret).unwrap();
         let conn = catalog(&["fam"], &[]);
-        let loaded = load_tenant_identities(&conn, &keys_dir, "fam").unwrap();
+        let loaded = load_tenant_identities(&conn, &keys_dir, "fam")
+            .unwrap()
+            .identities;
         assert_eq!(
             publics(&loaded),
             sorted(vec![public, minted.public_key, x_public])
@@ -1412,17 +1398,26 @@ mod tests {
         assert_eq!(
             load_tenant_identities(&rowless, tmp.path(), "family")
                 .unwrap()
+                .identities
                 .len(),
             2,
             "control: without key rows the file names alone give family both"
         );
         assert_eq!(
-            publics(&load_tenant_identities(&conn, tmp.path(), "family").unwrap()),
+            publics(
+                &load_tenant_identities(&conn, tmp.path(), "family")
+                    .unwrap()
+                    .identities
+            ),
             vec![family.public_key],
             "family loaded another tenant's key"
         );
         assert_eq!(
-            publics(&load_tenant_identities(&conn, tmp.path(), "family-old").unwrap()),
+            publics(
+                &load_tenant_identities(&conn, tmp.path(), "family-old")
+                    .unwrap()
+                    .identities
+            ),
             vec![old.public_key],
         );
     }
@@ -1444,7 +1439,11 @@ mod tests {
         let conn = catalog(&["op", "family", "family-old"], &[]);
 
         assert_eq!(
-            publics(&load_tenant_identities(&conn, tmp.path(), "family").unwrap()),
+            publics(
+                &load_tenant_identities(&conn, tmp.path(), "family")
+                    .unwrap()
+                    .identities
+            ),
             sorted(vec![
                 family.public_key,
                 family_b.public_key,
@@ -1452,7 +1451,11 @@ mod tests {
             ]),
         );
         assert_eq!(
-            publics(&load_tenant_identities(&conn, tmp.path(), "family-old").unwrap()),
+            publics(
+                &load_tenant_identities(&conn, tmp.path(), "family-old")
+                    .unwrap()
+                    .identities
+            ),
             vec![old.public_key],
         );
     }
@@ -1476,11 +1479,19 @@ mod tests {
         );
 
         assert_eq!(
-            publics(&load_tenant_identities(&conn, tmp.path(), "family").unwrap()),
+            publics(
+                &load_tenant_identities(&conn, tmp.path(), "family")
+                    .unwrap()
+                    .identities
+            ),
             vec![fam_old_primary.public_key],
         );
         assert_eq!(
-            publics(&load_tenant_identities(&conn, tmp.path(), "family-old").unwrap()),
+            publics(
+                &load_tenant_identities(&conn, tmp.path(), "family-old")
+                    .unwrap()
+                    .identities
+            ),
             vec![old_backup.public_key],
         );
     }
@@ -1501,14 +1512,22 @@ mod tests {
         let old = generate_and_save(tmp.path(), "family-old", "primary").unwrap();
         let conn = catalog(&["op", "family", "family-old"], &[]);
 
-        let fam = publics(&load_tenant_identities(&conn, tmp.path(), "family").unwrap());
+        let fam = publics(
+            &load_tenant_identities(&conn, tmp.path(), "family")
+                .unwrap()
+                .identities,
+        );
         assert!(
             fam.contains(&laptop.public_key),
             "family lost its own key family-old-laptop after a rebuild: {fam:?}"
         );
         assert!(fam.contains(&family.public_key), "{fam:?}");
         // Still no key of a tenant that does not prefix the file.
-        let fam_old = publics(&load_tenant_identities(&conn, tmp.path(), "family-old").unwrap());
+        let fam_old = publics(
+            &load_tenant_identities(&conn, tmp.path(), "family-old")
+                .unwrap()
+                .identities,
+        );
         assert!(fam_old.contains(&old.public_key), "{fam_old:?}");
         assert!(!fam_old.contains(&family.public_key), "{fam_old:?}");
     }
@@ -1517,7 +1536,8 @@ mod tests {
     /// cannot be read is that error, naming the directory, never "no
     /// secret keys" (a missing one still is none); and one key file that
     /// cannot be read or parsed is skipped with a warning when the tenant's
-    /// other keys load, and named in the refusal when none does.
+    /// other keys load, and handed back for the refusal (restore's) when
+    /// none does.
     #[test]
     fn t7_an_unreadable_keys_dir_is_an_error_and_one_bad_file_is_skipped() {
         use std::os::unix::fs::PermissionsExt;
@@ -1527,18 +1547,21 @@ mod tests {
         let stray = tmp.path().join("fam-stray.age.key");
         fs::write(&stray, "not a key\n").unwrap();
 
-        let loaded = load_tenant_identities(&conn, tmp.path(), "fam").unwrap();
+        let loaded = load_tenant_identities(&conn, tmp.path(), "fam")
+            .unwrap()
+            .identities;
         assert_eq!(publics(&loaded), vec![good.public_key.clone()]);
 
         fs::remove_file(tmp.path().join("fam-primary.age.key")).unwrap();
-        let err = load_tenant_identities(&conn, tmp.path(), "fam")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("fam-stray.age.key"), "{err}");
+        let none = load_tenant_identities(&conn, tmp.path(), "fam").unwrap();
+        assert!(none.identities.is_empty());
+        let skipped = none.skipped_list();
+        assert!(skipped.contains("fam-stray.age.key"), "{skipped}");
 
         assert!(
             load_tenant_identities(&conn, &tmp.path().join("absent"), "fam")
                 .unwrap()
+                .identities
                 .is_empty(),
             "a keys directory that does not exist holds no keys"
         );
@@ -1553,7 +1576,7 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         let got = load_tenant_identities(&conn, &locked, "fam");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-        let err = got.map(|v| v.len()).unwrap_err().to_string();
+        let err = got.map(|v| v.identities.len()).unwrap_err().to_string();
         assert!(err.contains(&*locked.to_string_lossy()), "{err}");
     }
 
@@ -1571,11 +1594,13 @@ mod tests {
         assert_eq!(
             load_tenant_identities(&conn, tmp.path(), "alice")
                 .unwrap()
+                .identities
                 .len(),
             3
         );
         assert!(load_tenant_identities(&conn, tmp.path(), "nobody")
             .unwrap()
+            .identities
             .is_empty());
     }
 }

@@ -848,6 +848,7 @@ impl IntegrityDetail {
 impl IntegrityReport {
     /// How many paths were checked — each one stat'd, and hashed at most
     /// once.
+    #[cfg(test)]
     pub fn paths_checked(&self) -> i64 {
         self.ok + self.changed + self.bitrot + self.missing + self.size_mismatch
     }

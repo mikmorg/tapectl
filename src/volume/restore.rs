@@ -321,17 +321,7 @@ pub fn restore(
     match only_holder.as_deref().or(req.from) {
         Some(volume_label) => restore_through_drive(conn, paths, config, req, volume_label, drive),
         None => drive.reach(conn, config, Operation::RestoreUnit, |bay, site| {
-            restore_unit_from_loaded_bay(
-                conn,
-                paths,
-                config,
-                req.unit,
-                req.target,
-                &req.options,
-                req.version,
-                bay,
-                site,
-            )
+            restore_unit_from_loaded_bay(conn, paths, config, req, bay, site)
         }),
     }
 }
@@ -350,15 +340,8 @@ fn restore_through_drive(
     drive: RestoreDrive<'_>,
 ) -> Result<RestoreReport> {
     let (unit_name, target, options) = (req.unit, req.target, &req.options);
-    let (selection, plan) = plan_before_tape(
-        conn,
-        config,
-        unit_name,
-        volume_label,
-        target,
-        options,
-        req.version,
-    )?;
+    let (selection, plan) =
+        plan_before_tape(conn, unit_name, volume_label, target, options, req.version)?;
 
     if req.dry_run {
         return Ok(RestoreReport {
@@ -403,7 +386,6 @@ fn restore_through_drive(
 /// code right after.
 fn plan_before_tape(
     conn: &Connection,
-    _config: &Config,
     unit_name: &str,
     volume_label: &str,
     target: RestoreTarget<'_>,
@@ -432,7 +414,7 @@ fn plan_before_tape(
     // for a large unit), or never. A dry run takes the same checks, so a
     // dry run that says "would restore" means it.
     let scratch = scratch_dir(Path::new(target.destination()), options.scratch.as_deref());
-    preflight_checks(conn, unit_name, &selection, target, &scratch, options)?;
+    preflight_checks(target, &scratch, options)?;
     // The file table decides which members, and so which slices, this
     // restore reads: decided here, so the space check asks for what this
     // restore will actually write.
@@ -479,33 +461,29 @@ pub(crate) fn restore_unit_from_loaded_store(
     store: &mut dyn Store,
     site: ContactSite<'_>,
 ) -> Result<RestoreReport> {
-    restore_unit_from_loaded_bay(
-        conn,
-        paths,
-        config,
-        unit_name,
+    let req = RestoreRequest {
+        unit: unit_name,
         target,
-        options,
+        from: None,
         version,
-        &mut FixedBay(store),
-        site,
-    )
+        options: options.clone(),
+        dry_run: false,
+    };
+    restore_unit_from_loaded_bay(conn, paths, config, &req, &mut FixedBay(store), site)
 }
 
 /// [`restore_unit_from_loaded_store`] over a [`Bay`]: the drive that can
-/// also be asked for another cartridge.
-#[allow(clippy::too_many_arguments)]
+/// also be asked for another cartridge. `req` is a request with no volume
+/// named (`from` is `None`): the tape names itself; it is not a dry run.
 pub(crate) fn restore_unit_from_loaded_bay(
     conn: &Connection,
     paths: &TapectlPaths,
     config: &Config,
-    unit_name: &str,
-    target: RestoreTarget<'_>,
-    options: &RestoreOptions,
-    version: Option<i64>,
+    req: &RestoreRequest<'_>,
     bay: &mut dyn Bay,
     site: ContactSite<'_>,
 ) -> Result<RestoreReport> {
+    let (unit_name, target, options, version) = (req.unit, req.target, &req.options, req.version);
     let started_at = restore_record::now_sqlite();
     let open = site.open_contact(conn, None);
     let kind = target.kind();
@@ -515,18 +493,11 @@ pub(crate) fn restore_unit_from_loaded_bay(
     };
     open.record_volume(found.volume_id);
     crate::volume::loaded::announce("restoring from", &found);
-    let (selection, _plan) = match plan_before_tape(
-        conn,
-        config,
-        unit_name,
-        &found.label,
-        target,
-        options,
-        version,
-    ) {
-        Ok(planned) => planned,
-        Err(e) => return refuse_loaded_contact(conn, open, &site, kind, e),
-    };
+    let (selection, _plan) =
+        match plan_before_tape(conn, unit_name, &found.label, target, options, version) {
+            Ok(planned) => planned,
+            Err(e) => return refuse_loaded_contact(conn, open, &site, kind, e),
+        };
     restore_unit_in_contact(
         conn,
         paths,
@@ -577,9 +548,6 @@ fn refuse_loaded_contact<T>(
 /// directory, the destination. (The requested file is checked against the
 /// file table by [`plan_restore`], and the space after it.)
 fn preflight_checks(
-    _conn: &Connection,
-    _unit_name: &str,
-    _selection: &RestoreSelection,
     target: RestoreTarget<'_>,
     scratch: &Path,
     options: &RestoreOptions,
@@ -942,16 +910,14 @@ struct RawFollow<'r> {
 
 impl Follow<crate::volume::raw::RawRestoreReport> for RawFollow<'_> {
     fn ending(&self, r: &Result<crate::volume::raw::RawRestoreReport>) -> Ending {
-        // A dump whose checksums did not all verify is how this contact ENDED,
-        // even though the function returns `Ok` — the CLI's exit status says the
-        // same thing (`RawRestoreReport::all_verified`).
-        match r {
-            Ok(report) if !report.all_verified() => Ending {
+        // A dump whose checksums did not all verify, or that could not read a
+        // file it was asked for, is how this contact ENDED, even though the
+        // function returns `Ok`: the CLI's exit status says the same thing
+        // (`RawRestoreReport::failure`, item 349 Q32).
+        match r.as_ref().map(|report| report.failure()) {
+            Ok(Some(why)) => Ending {
                 outcome: contact::OUTCOME_FAILED,
-                detail: Some(format!(
-                    "{} of {} files mismatched",
-                    report.mismatched_count, report.files_dumped
-                )),
+                detail: Some(why),
             },
             _ => Ending::of(r),
         }
@@ -999,7 +965,7 @@ impl Follow<crate::volume::raw::RawRestoreReport> for RawFollow<'_> {
 /// the contact corroboration through the tar extract.
 ///
 /// Split at the store seam for the reason ADR-0006 gives generally and
-/// [`crate::volume::write::volume_verify_with_store`] already demonstrates:
+/// [`crate::volume::verify::volume_verify_with_store`] already demonstrates:
 /// with a `&mut dyn Store` the contact discipline is exercisable against a
 /// `MemStore` with no hardware, which is the only way to prove that restore
 /// actually corroborates (issue #193: "a contact that skips corroboration is
@@ -1354,10 +1320,10 @@ fn load_identities(
 ) -> Result<Vec<AnyIdentity>> {
     // A key file that cannot be read or parsed is skipped while another
     // identity loads, and named in the refusal when none does (T7).
-    let mut loaded = keys::load_tenant_identities_reporting(conn, &paths.keys_dir, &tenant.name)?;
+    let mut loaded = keys::load_tenant_identities(conn, &paths.keys_dir, &tenant.name)?;
     if !tenant.is_operator {
         if let Some(operator) = queries::get_operator_tenant(conn)? {
-            let op = keys::load_tenant_identities_reporting(conn, &paths.keys_dir, &operator.name)?;
+            let op = keys::load_tenant_identities(conn, &paths.keys_dir, &operator.name)?;
             loaded.identities.extend(op.identities);
             loaded.skipped.extend(op.skipped);
         }
@@ -2256,7 +2222,7 @@ fn plan_set(
             };
             let scratch = scratch_dir(Path::new(&req.dest_dir), options.scratch.as_deref());
             let plan = plan_restore(conn, &selection, target)?;
-            preflight_checks(conn, &req.unit, &selection, target, &scratch, options)?;
+            preflight_checks(target, &scratch, options)?;
             let n = space_needs(Path::new(&req.dest_dir), &scratch, plan.bytes, None);
             Ok((
                 PlannedUnit {

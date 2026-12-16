@@ -1041,53 +1041,24 @@ mod tests {
             assert_eq!(unattributed_is_debug(reading), debug, "{reading:?}");
         }
         // ADR-0012 item 343: the sweep moved to `contact_runner/sweep.rs`
-        // (no test module), and verify sweeps through the runner, so its
-        // own site is gone; write.rs is still read for a site of its own.
-        const SWEEP: &str = include_str!("contact_runner/sweep.rs");
-        const SRC: &str = include_str!("../volume/write.rs");
-        let write_prod = crate::source_walk::production_text(SRC);
-        assert!(
-            write_prod.len() < SRC.len(),
-            "positive control: write.rs's test module was separated"
-        );
-        // The runner's own production half too: `note_unattributed` is
-        // `pub(super)` in the sweep, so the runner can reach it as well.
-        const RUNNER: &str = include_str!("contact_runner.rs");
-        let runner_prod = production_half(RUNNER);
-        assert!(
-            runner_prod.len() < RUNNER.len() / 2,
-            "positive control: contact_runner.rs's test module was separated"
-        );
-        // `volume verify`, moved out of write.rs (A5), is read the same way.
-        const VERIFY: &str = include_str!("../volume/verify.rs");
-        let verify_prod = crate::source_walk::production_text(VERIFY);
-        assert!(
-            verify_prod.len() < VERIFY.len(),
-            "positive control: verify.rs's test module was separated"
-        );
-        // And the recovery reader and compaction, moved out of write.rs (A5).
-        const RECOVERY: &str = include_str!("../volume/recovery.rs");
-        let recovery_prod = crate::source_walk::production_text(RECOVERY);
-        assert!(
-            recovery_prod.len() < RECOVERY.len(),
-            "positive control: recovery.rs's test module was separated"
-        );
-        // And the quarantine family and the catalog queries (A5).
-        const QUARANTINE: &str = include_str!("../volume/quarantine.rs");
-        let quarantine_prod = crate::source_walk::production_text(QUARANTINE);
-        assert!(
-            quarantine_prod.len() < QUARANTINE.len(),
-            "positive control: quarantine.rs's test module was separated"
-        );
-        const RECORDED: &str = include_str!("../volume/recorded.rs");
-        let recorded_prod = crate::source_walk::production_text(RECORDED);
-        assert!(
-            recorded_prod.len() < RECORDED.len(),
-            "positive control: recorded.rs's test module was separated"
-        );
-        let prod = format!(
-            "{SWEEP}{write_prod}{verify_prod}{recovery_prod}{quarantine_prod}{recorded_prod}{runner_prod}"
-        );
+        // and verify sweeps through the runner, so its own site is gone.
+        // The whole production tree is read (review round 2's A3), not a
+        // list of the files split out of write.rs: `note_unattributed` is
+        // `pub(super)` in the sweep, so only the runner can reach it, and the
+        // warn! checks below hold of any file.
+        let corpus = production_corpus();
+        for read in [
+            "tape/contact_runner/sweep.rs",
+            "tape/contact_runner.rs",
+            "volume/write.rs",
+            "volume/verify.rs",
+        ] {
+            assert!(
+                corpus.iter().any(|(p, _)| p == read),
+                "positive control: {read} was read"
+            );
+        }
+        let prod: String = corpus.iter().map(|(_, code)| format!("{code}\n")).collect();
         assert!(
             prod.contains("fn collect_health_best_effort(")
                 && !prod.contains("warn!(\"{unattributed}\");\n            if let Ok(report)")
@@ -1206,31 +1177,6 @@ mod tests {
     /// with no target, which shows this module's own.
     #[test]
     fn the_moved_health_events_keep_their_write_rs_target() {
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::prelude::*;
-
-        #[derive(Clone, Default)]
-        struct Buffer(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buffer {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let buffer = Buffer::default();
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer({
-                    let b = buffer.clone();
-                    move || b.clone()
-                })
-                .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG),
-        );
         let conn = crate::db::open_memory().unwrap();
         // A catalog whose two tables are gone: the health row's INSERT and
         // the drive's upsert each fail, and each warns.
@@ -1242,32 +1188,37 @@ mod tests {
             )
             .unwrap();
         let counters = health::HealthCounters::default();
-        tracing::subscriber::with_default(subscriber, || {
-            note_unattributed(health::Reading::Write, "R16-unattributed-warn");
-            note_unattributed(health::Reading::Restore, "R16-unattributed-debug");
-            record_health_and_drive(
-                &conn,
-                None,
-                None,
-                None,
-                health::Reading::Write,
-                None,
-                identity_with_serial(None),
-                "R16-no-serial-device",
-            );
-            record_health_and_drive(
-                &broken,
-                None,
-                None,
-                None,
-                health::Reading::Write,
-                Some((&counters, "raw")),
-                identity_with_serial(Some("R16-SERIAL")),
-                "R16-broken-device",
-            );
-            tracing::warn!("R16-control");
-        });
-        let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        // Through the shared capture (review round 2's A1): a plain
+        // `with_default` can hear nothing when another test's thread reaches
+        // one of these callsites first.
+        let ((), text) = crate::progress::heard::events_during(
+            tracing_subscriber::filter::LevelFilter::DEBUG,
+            || {
+                note_unattributed(health::Reading::Write, "R16-unattributed-warn");
+                note_unattributed(health::Reading::Restore, "R16-unattributed-debug");
+                record_health_and_drive(
+                    &conn,
+                    None,
+                    None,
+                    None,
+                    health::Reading::Write,
+                    None,
+                    identity_with_serial(None),
+                    "R16-no-serial-device",
+                );
+                record_health_and_drive(
+                    &broken,
+                    None,
+                    None,
+                    None,
+                    health::Reading::Write,
+                    Some((&counters, "raw")),
+                    identity_with_serial(Some("R16-SERIAL")),
+                    "R16-broken-device",
+                );
+                tracing::warn!("R16-control");
+            },
+        );
         let line_of = |needle: &str| -> String {
             text.lines()
                 .find(|l| l.contains(needle))
@@ -2349,26 +2300,17 @@ mod tests {
     /// Every `.rs` file under `src` but the [`TEST_ONLY_FILES`], as `(path
     /// relative to src, production half)`.
     fn production_corpus() -> Vec<(String, String)> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut out = Vec::new();
-        let mut dirs = vec![root.clone()];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    let rel = path.strip_prefix(&root).unwrap().display().to_string();
-                    if TEST_ONLY_FILES.contains(&rel.as_str()) {
-                        continue;
-                    }
-                    let src = std::fs::read_to_string(&path).unwrap();
-                    out.push((rel, production_half(&src)));
-                }
-            }
-        }
-        out.sort();
-        out
+        crate::source_walk::production_sources()
+            .into_iter()
+            .map(|(path, prod)| {
+                let code = prod
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (path, code)
+            })
+            .collect()
     }
 
     /// R13 (ADR-0012 item 343). Only the contact runner opens a contact,
@@ -2439,11 +2381,15 @@ mod tests {
             "positive control: the runner opens"
         );
 
-        // Positive control: every whole-file test module is there, and was
-        // skipped; the guard's definer was read and holds what it is exempt
-        // for; each named entry point's file was read.
+        // Positive control: whole-file test modules exist and were skipped;
+        // the guard's definer was read and holds what it is exempt for; each
+        // named entry point's file was read.
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for f in TEST_ONLY_FILES {
+        for f in [
+            "volume/span_proofs.rs",
+            "tape/fake.rs",
+            "volume/restore/fixture.rs",
+        ] {
             assert!(
                 src_dir.join(f).is_file(),
                 "positive control: the test-only file {f} exists"
@@ -2453,21 +2399,6 @@ mod tests {
                 "positive control: the test-only file {f} was skipped"
             );
         }
-        // The list is the shared walk's own (issue #654): the files only
-        // `#[cfg(test)]` reaches, found from their declarations, so the two
-        // cannot drift apart.
-        let walked: Vec<String> = crate::source_walk::tree()
-            .test_only
-            .iter()
-            .map(|p| {
-                let rel = p.strip_prefix(&src_dir).unwrap().to_string_lossy();
-                rel.replace('\\', "/")
-            })
-            .collect();
-        assert_eq!(
-            walked, TEST_ONLY_FILES,
-            "TEST_ONLY_FILES is the walk's test-only set"
-        );
         let definer = runner("tape/contact.rs");
         for needle in ["ContactGuard::open_full(", "finish_result("] {
             assert!(

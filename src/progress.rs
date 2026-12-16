@@ -899,6 +899,7 @@ fn open_private_log(path: &Path) -> io::Result<File> {
 
 /// A recorder with no log file, no display and no ticker, installed on this
 /// thread — for tests that assert on the phases an operation records.
+#[cfg(test)]
 pub fn start_capture() -> SessionGuard {
     start_session(None, "capture", Display::Off, false)
 }
@@ -1119,11 +1120,60 @@ pub(crate) mod heard {
         }
     }
 
+    /// Run `f` with `subscriber` as this thread's default, so that it hears
+    /// every event `f` raises: the one way a test listens to `tracing`.
+    ///
+    /// A plain `with_default` can hear nothing (review round 2's A1/T1, the
+    /// backlog's FLAKE). tracing-core caches each callsite's interest for the
+    /// whole process. While one dispatcher is registered, it builds a newly
+    /// reached callsite's interest from the registering THREAD's default:
+    /// another test's thread, with no subscriber, caches "never", and the
+    /// event on this thread is then dropped before any layer sees it. A
+    /// second live dispatcher for the length of the scope makes every
+    /// rebuild ask each registered one, this one included; the rebuild
+    /// inside the scope fixes a callsite cached before it.
+    pub(crate) fn with_subscriber<S, T>(subscriber: S, f: impl FnOnce() -> T) -> T
+    where
+        S: tracing::Subscriber + Send + Sync + 'static,
+    {
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        })
+    }
+
+    /// Every `tracing` event at `level` and above that `f` raises on this
+    /// thread, one per line as a `fmt` layer with no colour prints it
+    /// (its target included), heard through [`with_subscriber`].
+    pub(crate) fn events_during<T>(
+        level: tracing_subscriber::filter::LevelFilter,
+        f: impl FnOnce() -> T,
+    ) -> (T, String) {
+        use tracing_subscriber::prelude::*;
+        use tracing_subscriber::Layer;
+
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer({
+                    let b = buffer.clone();
+                    move || b.clone()
+                })
+                .with_filter(level),
+        );
+        let out = with_subscriber(subscriber, f);
+        let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        (out, text)
+    }
+
     /// Run `f` on this thread as `main` runs a command, and return what it
     /// told the operator: what [`super::stderr_println`] printed, what a
     /// session opened in a temp home logged, and every `tracing` event
     /// through a subscriber built as `main`'s is with no `[logging]` set
-    /// (WARN and above on stderr, INFO and above teed into the session log).
+    /// (WARN and above on stderr, INFO and above teed into the session log),
+    /// heard through [`with_subscriber`].
     pub(crate) fn during<T>(f: impl FnOnce() -> T) -> (T, Heard) {
         use tracing_subscriber::filter::LevelFilter;
         use tracing_subscriber::prelude::*;
@@ -1153,7 +1203,7 @@ pub(crate) mod heard {
             );
         STDERR.with(|s| *s.borrow_mut() = Some(Vec::new()));
         let session = super::start_session(Some(home.path()), "heard", super::Display::Off, false);
-        let out = tracing::subscriber::with_default(subscriber, f);
+        let out = with_subscriber(subscriber, f);
         let log_path = session.log_path().map(Path::to_path_buf);
         drop(session);
         let mut stderr = STDERR.with(|s| s.borrow_mut().take()).unwrap_or_default();
@@ -1449,6 +1499,31 @@ mod tests {
         assert_eq!(heard.count("note: traced and logged"), (0, 2));
         let ((), heard) = heard::during(|| log("note: logged"));
         assert_eq!(heard.count("note: logged"), (0, 1));
+    }
+
+    /// Review round 2's A1/T1 (the backlog's FLAKE, R15): a `tracing`
+    /// callsite another thread reaches first, while the capture's dispatcher
+    /// is the only one registered, is still heard. tracing-core then builds
+    /// the callsite's interest from the registering thread's own default
+    /// (none: a test thread with no capture) and caches "never", so the
+    /// event on the capturing thread was dropped before any layer saw it:
+    /// `heard.count` was 0 and `heard.stderr` empty, as the flake recorded.
+    /// The callsite is this test's own, so it is fresh; run alone, nothing
+    /// else registers a dispatcher, which is the case that went blind.
+    #[test]
+    fn a_callsite_another_thread_reaches_first_is_still_heard() {
+        fn warned() {
+            tracing::warn!("A1: first reached on another thread");
+        }
+        let ((), heard) = heard::during(|| {
+            std::thread::spawn(warned).join().unwrap();
+            warned();
+        });
+        assert_eq!(
+            heard.count("A1: first reached on another thread"),
+            (1, 1),
+            "the capturing thread's event, on stderr and in the session log"
+        );
     }
 
     /// ADR-0012 item 220: the ssh warning is held until the work begins. A

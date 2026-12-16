@@ -71,24 +71,30 @@ pub struct BatchExecutionReport {
     /// estimate and the plan did not yet pass its bound (ADR-0012 item 289).
     pub rounds_staged: Vec<String>,
     pub copies_written: usize,
-    /// The whole-set release of the batch's covered units (ADR-0012 item
-    /// 217, per unit): `Some` when it ran — over every unit of the batch
-    /// when none was short, else over the covered ones — and `None` when no
-    /// unit of the batch was covered. See [`crate::staging::release`].
+    /// The whole-set release of the covered units among those the copy's
+    /// tape took (ADR-0012 item 217, per unit): every staged set it carried,
+    /// so possibly units outside the batch (finding W8, ADR-0012 items 347
+    /// Q25 and 349 Q42). `Some` when it ran — over every such unit when none
+    /// was short, else over the covered ones — and `None` when none was
+    /// covered. See [`crate::staging::release`].
     pub cleaned: Option<CleanReport>,
-    /// The units of the batch whose staging this release freed, by name, in
-    /// batch order.
+    /// The units the copy's tape took whose staging this release freed, by
+    /// name, possibly outside the batch, in the order
+    /// [`crate::staging::release::unit_ids_written_to`] gives them (by unit
+    /// id), not batch order.
     pub released_units: Vec<String>,
-    /// The units of the batch still short of their copy floor, and by how
-    /// much: their staging was kept.
+    /// The units the copy's tape took that are still short of their copy
+    /// floor, and by how much, possibly outside the batch: their staging was
+    /// kept.
     pub under_copied: Vec<CopyProgress>,
-    /// The per-slice release of the batch's stage sets that hold a range
-    /// (1.7.0, #478; ADR-0012 item 129), made whatever `cleaned` says: per
+    /// The per-slice release of the stage sets that hold a range, of the
+    /// units the copy's tape took (1.7.0, #478; ADR-0012 item 129; possibly
+    /// outside the batch, item 349 Q42), made whatever `cleaned` says: per
     /// stage set, the slices released (`slices_released`) and those kept
     /// because they are short of copies (`slices_short`), a set whose last
     /// slice went (`sets_cleaned`), and any file it could not remove
     /// (`stranded`, #108). Its counts are never also in `cleaned`. Empty when
-    /// no set of the batch spans cartridges, or the release failed.
+    /// no set the tape took spans cartridges, or the release failed.
     pub slices: CleanReport,
     /// `Some` when releasing staging failed after every copy was sealed and
     /// confirmed (a catalog error): the warning naming the unfinished step
@@ -734,11 +740,11 @@ mod tests {
     /// every copy.
     #[test]
     fn execute_batch_asks_the_confirm_choice_per_copy() {
-        const SRC: &str = include_str!("batch.rs");
+        let src: &str = &crate::source_walk::production_text(include_str!("batch.rs"));
         let f = "pub fn execute_batch_rounds(";
-        let start = SRC.find(f).unwrap();
-        let end = SRC[start..].find("\n}\n").unwrap() + start;
-        let body = &SRC[start..end];
+        let start = src.find(f).unwrap();
+        let end = src[start..].find("\n}\n").unwrap() + start;
+        let body = &src[start..end];
         assert!(
             !body[f.len()..].contains("\nfn ") && !body[f.len()..].contains("\npub fn "),
             "body extraction overran into another function"
@@ -1292,12 +1298,12 @@ mod tests {
     /// driven end-to-end without a tape drive, not an improvisation here.
     #[test]
     fn execute_batch_still_delegates_release_to_the_scoped_helper() {
-        const SRC: &str = include_str!("batch.rs");
+        let src: &str = &crate::source_walk::production_text(include_str!("batch.rs"));
         let f = "pub fn execute_batch_rounds(";
-        let start = SRC.find(f).unwrap_or_else(|| panic!("no fn {f}"));
+        let start = src.find(f).unwrap_or_else(|| panic!("no fn {f}"));
         // Function bodies end at the first `\n}` in column 0.
-        let end = SRC[start..].find("\n}\n").unwrap() + start;
-        let body = &SRC[start..end];
+        let end = src[start..].find("\n}\n").unwrap() + start;
+        let body = &src[start..end];
         // Guard the FALSE PASS: if the `\n}\n` scan ever ran past the end of
         // `execute_batch`, `body` could pick up a sibling function's own
         // content and report a deleted call as present. Checked against
@@ -1316,7 +1322,7 @@ mod tests {
         // scope `volume write` releases by (issue #440, finding W8).
         assert!(
             body.contains("release_after_copies(")
-                && SRC.contains("crate::staging::post_seal::release_units_written_to("),
+                && src.contains("crate::staging::post_seal::release_units_written_to("),
             "execute_batch no longer delegates its release step to post_seal \
              -- the #248 scope decision must live in exactly one place (issue #284)"
         );

@@ -615,7 +615,29 @@ mod tests {
                 production("volume/recovery.rs", include_str!("../volume/recovery.rs")),
             ),
         ];
-        for (name, src) in &callers {
+        // Every production file, not the list above (review round 2's A3):
+        // a file split out next (quick_archive.rs, quarantine.rs, recorded.rs
+        // were) is read without a list edit. Comment lines dropped.
+        let sources = crate::source_walk::production_sources();
+        for read in [
+            "cli/quick_archive.rs",
+            "volume/quarantine.rs",
+            "volume/recorded.rs",
+        ] {
+            assert!(
+                sources.iter().any(|(p, _)| p == read),
+                "positive control: {read} was read"
+            );
+        }
+        for (name, text) in &sources {
+            if name == "staging/release.rs" || name == "staging/post_seal.rs" {
+                continue;
+            }
+            let src: String = text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .map(|l| format!("{l}\n"))
+                .collect();
             for primitive in ["unit_ids_written_to(", "release_if_covered_holding("] {
                 assert!(
                     !src.contains(primitive),
