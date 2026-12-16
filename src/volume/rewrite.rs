@@ -792,7 +792,9 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
         };
         if (live_bytes + extra) as u64 > budget_bytes {
             return Err(TapectlError::Other(format!(
-                "volume rewrite refused: --with-staged adds {} of other staged data to the {}                  of live data, which does not fit one tape at the {}% fill ceiling ({}).                  Nothing was changed.",
+                "volume rewrite refused: --with-staged adds {} of other staged data to the {} \
+                 of live data, which does not fit one tape at the {}% fill ceiling ({}). \
+                 Nothing was changed.",
                 crate::util::format_bytes_binary(extra),
                 crate::util::format_bytes_binary(live_bytes),
                 (backend.fill_ceiling * 100.0).round() as i64,
@@ -5028,6 +5030,35 @@ mod tests {
             msg.contains("--with-staged adds") && msg.contains("does not fit one tape"),
             "{msg}"
         );
+    }
+
+    /// Item 355 (Q72), finding W1: the refusal is one sentence, with no runs of
+    /// spaces where a lost line continuation left the source's indentation.
+    #[test]
+    fn the_with_staged_refusal_has_no_runs_of_spaces() {
+        let s = scene(1);
+        let extra = add_version(&s.w, "extra", 1, "current", &data("extra", 3));
+        s.w.conn
+            .execute_batch(&format!(
+                "UPDATE stage_sets SET status = 'staged' WHERE id = {0};
+                 UPDATE stage_slices SET staging_path = '/staging/extra' WHERE stage_set_id = {0};",
+                extra.stage_set_id
+            ))
+            .unwrap();
+        let live: i64 = recovery::live_recovery_slices(&s.w.conn, s.src)
+            .unwrap()
+            .iter()
+            .map(|x| x.encrypted_bytes)
+            .sum();
+        let mut c = s.w.config.clone();
+        c.backends.lto[0].fill_ceiling = (live + 500) as f64 / 100_000_000.0;
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        o.with_staged = true;
+        let msg = plan(&s.w.conn, &c, &o).unwrap_err().to_string();
+        assert!(msg.contains("--with-staged adds"), "the refusal under test: {msg}");
+        assert!(!msg.contains("  "), "no run of spaces: {msg:?}");
+        assert!(!msg.contains('\n'), "one line: {msg:?}");
     }
 
     // ── what counts as a copy elsewhere ─────────────────────────────────────
