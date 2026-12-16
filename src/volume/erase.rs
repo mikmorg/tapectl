@@ -1462,7 +1462,12 @@ fn record(
     // record that did not finish: the erase stands
     // (`ErasedBy::TheErase`, `IfTheRowChanged::WarnAfterTheErase`).
     crate::destructive::before_the_commit();
-    let tx = conn.unchecked_transaction()?;
+    // IMMEDIATE (`db::busy` rule 2, finding T2): the serial-less and
+    // unknown-cartridge paths below read first (`record_medium_serial`,
+    // `register_from_chip`), and a DEFERRED transaction that read, then
+    // lost the write lock to another commit, fails at once
+    // (SQLITE_BUSY_SNAPSHOT) after a real erase.
+    let tx = crate::db::busy::immediate_tx(conn)?;
     let erased_volumes: Vec<(i64, &str)> = checked
         .volumes
         .iter()
@@ -1666,6 +1671,61 @@ mod tests {
                 ..MamCapture::default()
             },
         }
+    }
+
+    /// Finding T2, busy.rs rule 2: the record of a medium the catalog does
+    /// not know starts with a read (`register_from_chip`). Another command
+    /// holding the write lock for 300 ms, well inside `busy_timeout`, must
+    /// be waited out, not fail the record at once after the erase.
+    #[test]
+    fn the_record_waits_out_a_writer_instead_of_failing_after_the_erase() {
+        let record_unknown = |hold: Option<std::time::Duration>| {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let db_file = tmp.path().join("tapectl.db");
+            let conn = crate::db::open(&db_file).unwrap();
+            let holder = hold.map(|hold| {
+                let path = db_file.clone();
+                let (ready, held) = std::sync::mpsc::channel();
+                let h = std::thread::spawn(move || {
+                    let c = Connection::open(&path).unwrap();
+                    c.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    c.execute(
+                        "INSERT INTO tenants (name, is_operator, status) \
+                         VALUES ('holder', 0, 'active')",
+                        [],
+                    )
+                    .unwrap();
+                    ready.send(()).unwrap();
+                    std::thread::sleep(hold);
+                    c.execute_batch("COMMIT").unwrap();
+                });
+                held.recv().unwrap();
+                h
+            });
+            let checked = CrossChecked {
+                cartridge: None,
+                volumes: Vec::new(),
+                _locks: Vec::new(),
+            };
+            let mut recorded = Recorded::default();
+            let r = record(
+                &conn,
+                &checked,
+                Some(SERIAL),
+                &detected(Some(SERIAL)),
+                crate::media::Generation::parse("LTO-6").unwrap(),
+                "test",
+                &mut recorded,
+            );
+            if let Some(h) = holder {
+                h.join().unwrap();
+            }
+            r
+        };
+        // Positive control: with no other writer the same call records.
+        assert!(record_unknown(None).unwrap().is_some());
+        let r = record_unknown(Some(std::time::Duration::from_millis(300)));
+        assert!(r.is_ok(), "the record waits for the lock: {r:?}");
     }
 
     fn opts(mode: EraseMode, confirm: Option<&str>, dry_run: bool) -> EraseOptions<'_> {
