@@ -10984,7 +10984,7 @@ mod tests {
         assert_eq!(details, None);
         assert_eq!(
             new_value.as_deref(),
-            Some(super::super::write::describe_quarantine(&q.reason).as_str())
+            Some(super::super::quarantine::describe_quarantine(&q.reason).as_str())
         );
         // No event without its status, and no status without its event.
         let statuses: Vec<String> = sa
