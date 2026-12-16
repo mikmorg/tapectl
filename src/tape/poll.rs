@@ -96,7 +96,11 @@ impl TestUnitReady {
     pub fn ask(sg_device: &str) -> TestUnitReady {
         let out = crate::progress::waited(
             || format!("sg_turs on {sg_device}"),
-            || std::process::Command::new("sg_turs").arg(sg_device).output(),
+            || {
+                std::process::Command::new("sg_turs")
+                    .arg(sg_device)
+                    .output()
+            },
         );
         match out {
             Ok(o) => TestUnitReady {
@@ -118,7 +122,11 @@ impl TestUnitReady {
     /// (ASC 0x3A): the wording `sg_turs` printed on an empty drive
     /// (docs/runs/2026-11-02-1.8.1-handoff-i.md).
     fn says_no_medium(&self) -> bool {
-        self.status == Some(2) && self.text.to_ascii_lowercase().contains("medium not present")
+        self.status == Some(2)
+            && self
+                .text
+                .to_ascii_lowercase()
+                .contains("medium not present")
     }
 }
 
@@ -542,7 +550,12 @@ mod tests {
     /// What the drive answers TEST UNIT READY beside `read`: the real
     /// empty-drive answer for the empty-drive fixture, ready otherwise.
     fn turs_for(read: &MamRead) -> TestUnitReady {
-        if read.capture.error.as_deref().is_some_and(|e| e.ends_with("Not ready")) {
+        if read
+            .capture
+            .error
+            .as_deref()
+            .is_some_and(|e| e.ends_with("Not ready"))
+        {
             turs_empty()
         } else {
             TestUnitReady {
@@ -897,14 +910,26 @@ mod tests {
         // beside a bare category on sg_read_attr is the empty drive.
         let invented = mam_failing("Read attribute failed: Not ready, medium not present");
         assert_eq!(
-            NoSerial::of(&invented, Some(&TestUnitReady { status: Some(0), text: String::new() })),
+            NoSerial::of(
+                &invented,
+                Some(&TestUnitReady {
+                    status: Some(0),
+                    text: String::new()
+                })
+            ),
             NoSerial::CannotTell
         );
         assert_eq!(NoSerial::of(&invented, None), NoSerial::CannotTell);
         let bare = mam_failing("Not ready");
         assert_eq!(NoSerial::of(&bare, Some(&turs_empty())), NoSerial::NoMedium);
-        let unit_attention = TestUnitReady { status: Some(6), text: "Unit attention".into() };
-        assert_eq!(NoSerial::of(&bare, Some(&unit_attention)), NoSerial::CannotTell);
+        let unit_attention = TestUnitReady {
+            status: Some(6),
+            text: "Unit attention".into(),
+        };
+        assert_eq!(
+            NoSerial::of(&bare, Some(&unit_attention)),
+            NoSerial::CannotTell
+        );
         // A serial needs no judgement at all.
         let loaded = counts(mam(Some(crate::tape::mam::tests_support::LTO6_SAMPLE)));
         assert!(loaded.medium_serial.is_some());
