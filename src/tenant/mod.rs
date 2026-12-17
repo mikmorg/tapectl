@@ -26,50 +26,66 @@ pub fn add_tenant(
     // `generate_and_save` only after the tenant row is written.
     refuse_stray_key_files(paths, name, MINTED_ALIASES)?;
 
-    let tenant_id = queries::insert_tenant(conn, name, description, is_operator)?;
-    events::log_created(conn, "tenant", tenant_id, name, None)?;
+    // Item 354 Q65: the tenant row, both key rows and their events commit
+    // together, after both key pairs are on disk; a failure anywhere removes
+    // the files and rolls the rows back, so the add can be retried
+    // (`add_tenant_adopting`'s shape).
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    let result = (|| -> Result<i64> {
+        let tenant_id = queries::insert_tenant(&tx, name, description, is_operator)?;
+        events::log_created(&tx, "tenant", tenant_id, name, None)?;
 
-    // Generate primary keypair
-    let alias = "primary";
-    let kp = keys::generate_and_save(&paths.keys_dir, name, alias)?;
-    let key_id = queries::insert_key(
-        conn,
-        tenant_id,
-        &format!("{name}-{alias}"),
-        &kp.fingerprint,
-        &kp.public_key,
-        "primary",
-        Some("Auto-generated primary key"),
-    )?;
-    events::log_created(
-        conn,
-        "encryption_key",
-        key_id,
-        &format!("{name}-{alias}"),
-        Some(tenant_id),
-    )?;
+        // Generate primary keypair
+        let alias = "primary";
+        let kp = keys::generate_and_save(&paths.keys_dir, name, alias)?;
+        let key_id = queries::insert_key(
+            &tx,
+            tenant_id,
+            &format!("{name}-{alias}"),
+            &kp.fingerprint,
+            &kp.public_key,
+            "primary",
+            Some("Auto-generated primary key"),
+        )?;
+        events::log_created(
+            &tx,
+            "encryption_key",
+            key_id,
+            &format!("{name}-{alias}"),
+            Some(tenant_id),
+        )?;
 
-    // Generate backup keypair
-    let backup_alias = "backup";
-    let backup_kp = keys::generate_and_save(&paths.keys_dir, name, backup_alias)?;
-    let backup_key_id = queries::insert_key(
-        conn,
-        tenant_id,
-        &format!("{name}-{backup_alias}"),
-        &backup_kp.fingerprint,
-        &backup_kp.public_key,
-        "backup",
-        Some("Auto-generated backup key"),
-    )?;
-    events::log_created(
-        conn,
-        "encryption_key",
-        backup_key_id,
-        &format!("{name}-{backup_alias}"),
-        Some(tenant_id),
-    )?;
+        // Generate backup keypair
+        let backup_alias = "backup";
+        let backup_kp = keys::generate_and_save(&paths.keys_dir, name, backup_alias)?;
+        let backup_key_id = queries::insert_key(
+            &tx,
+            tenant_id,
+            &format!("{name}-{backup_alias}"),
+            &backup_kp.fingerprint,
+            &backup_kp.public_key,
+            "backup",
+            Some("Auto-generated backup key"),
+        )?;
+        events::log_created(
+            &tx,
+            "encryption_key",
+            backup_key_id,
+            &format!("{name}-{backup_alias}"),
+            Some(tenant_id),
+        )?;
 
-    Ok(tenant_id)
+        Ok(tenant_id)
+    })();
+    let result = result.and_then(|id| tx.commit().map(|_| id).map_err(Into::into));
+    if result.is_err() {
+        for alias in MINTED_ALIASES {
+            let (pub_path, key_path) = keys::key_paths(&paths.keys_dir, name, alias);
+            let _ = std::fs::remove_file(key_path);
+            let _ = std::fs::remove_file(pub_path);
+        }
+    }
+    result
 }
 
 /// The alias an adopted identity is registered under: the tenant's primary.
@@ -325,6 +341,42 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let conn = crate::db::open_memory().unwrap();
         (conn, tmp, paths)
+    }
+
+    /// ADR-0012 item 354 (Q65): a failed key write leaves no tenant row and
+    /// no stray file, so the add can be retried.
+    #[test]
+    fn a_failed_key_write_leaves_no_tenant_and_the_add_can_be_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        let (conn, _tmp, paths) = fixture();
+        let keys_dir = paths.keys_dir.clone();
+        std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::File::create(keys_dir.join(".probe")).is_ok() {
+            // Running as root: the directory cannot be made unwritable.
+            let _ = std::fs::remove_file(keys_dir.join(".probe"));
+            std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("SKIPPED: the key directory stays writable for this user");
+            return;
+        }
+
+        add_tenant(&conn, &paths, "alice", None, false)
+            .expect_err("the key write must fail in an unwritable keys dir");
+        assert!(
+            queries::get_tenant_by_name(&conn, "alice")
+                .unwrap()
+                .is_none(),
+            "a failed add left the tenant row behind"
+        );
+        assert_eq!(std::fs::read_dir(&keys_dir).unwrap().count(), 0);
+
+        // Control: once the directory is writable the same add succeeds and
+        // writes both pairs.
+        std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        add_tenant(&conn, &paths, "alice", None, false).unwrap();
+        assert!(queries::get_tenant_by_name(&conn, "alice")
+            .unwrap()
+            .is_some());
+        assert_eq!(std::fs::read_dir(&keys_dir).unwrap().count(), 4);
     }
 
     #[test]
