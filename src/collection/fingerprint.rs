@@ -98,9 +98,10 @@ pub struct RefusedUnit {
     /// explicitly rather than left only inside `reason`'s free-text message
     /// so a `--json` caller can act on it without parsing prose.
     pub path: String,
-    /// `read_dotfile`'s own error text — already path-and-key-qualified
-    /// (issue #285's "every dotfile parse error names the file path" half,
-    /// `unit::dotfile::read_dotfile`).
+    /// The walk's error text: `read_dotfile`'s, already path-and-key-qualified
+    /// (issue #285, `unit::dotfile::read_dotfile`), or "unreadable: ..." naming
+    /// what the walk could not read (item 358, Q88; `path` is then still the
+    /// dotfile's).
     pub reason: String,
 }
 
@@ -146,7 +147,15 @@ pub struct PendingScan {
 fn walk_fingerprint(unit_path: &Path, global_excludes: &[String]) -> Result<Vec<FileStamp>> {
     let exclude_compiled = crate::staging::exclude::effective_compiled(unit_path, global_excludes)?;
     let mut out = Vec::new();
-    for entry in WalkDir::new(unit_path).follow_links(false) {
+    // The same pruning as `walk_directory`: nothing inside a pruned subtree
+    // is descended, so what cannot be read there fails neither walk.
+    let walker = WalkDir::new(unit_path)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            !(e.file_type().is_dir() && exclude_compiled.excludes_dir_entry(e.path()))
+        });
+    for entry in walker {
         // A walk or metadata error is the unit's, not a missing file's: it is
         // returned, as `staging::walk_directory` returns it, so the caller
         // reports the unit unreadable and not its files removed (ADR-0012
@@ -222,8 +231,8 @@ pub fn classify(
 /// The post-walk half of `classify`: compare an already-computed fresh walk
 /// against the unit's latest snapshot. Split out (issue #285) so
 /// `pending_units_for_collection` can run the fallible walk step itself,
-/// catch ONLY a dotfile-parsing failure there — the one thing
-/// `walk_fingerprint` can fail on; see its own doc comment — and refuse
+/// catch ONLY a failure of that step — a bad dotfile or an unreadable entry,
+/// see `walk_fingerprint`'s doc comment — and refuse
 /// just that unit, while every error this half can still raise (a
 /// `Database` error from `content_match`'s queries) stays a hard `Err` for
 /// the whole scan. `classify` itself is behaviourally UNCHANGED by this
@@ -301,9 +310,9 @@ fn classify_from_walk(
 /// caller (`collection plan|status|sync|run`) propagated that `Err` all the
 /// way up, archiving ZERO of N units where N-1 were archivable. This is the
 /// single funnel all four commands share, so the fix lives here once: the
-/// walk step (the only thing that can fail on a bad dotfile — see
+/// walk step (which fails on a bad dotfile or an unreadable entry — see
 /// `walk_fingerprint`'s doc comment) is run and matched directly instead of
-/// going through `classify`, so a per-unit parse failure is caught and
+/// going through `classify`, so a per-unit failure is caught and
 /// recorded in [`PendingScan::refused`] instead of aborting the loop. A DB
 /// error from the content-match half (`classify_from_walk`'s own `?`) is
 /// NOT a per-unit fault — it says nothing about any one unit's file — and
@@ -369,8 +378,9 @@ pub fn pending_units_with_overlay(
             Err(e) => {
                 // The offending unit is REFUSED, never best-effort
                 // archived with its excludes silently dropped (ADR-0012's
-                // 2026-09-22 amendment) — named here with its own dotfile
-                // path, and the loop continues to every other unit.
+                // 2026-09-22 amendment) or with what could not be read left
+                // out (item 358, Q88); the reason names what failed, and the
+                // loop continues to every other unit.
                 scan.refused.push(RefusedUnit {
                     unit_name: unit.name.clone(),
                     path: unit_path.join(".tapectl-unit.toml").display().to_string(),
@@ -1043,6 +1053,32 @@ mod tests {
         }
         let err = walked.expect_err("a subtree that cannot be read must not walk clean");
         assert!(err.to_string().contains("unreadable"), "{err}");
+    }
+
+    /// Q88: an unreadable folder inside a pruned subtree is never entered, as
+    /// `walk_directory` never enters it.
+    #[test]
+    fn an_unreadable_folder_inside_a_pruned_subtree_does_not_fail_the_walk() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("keep.txt"), b"x").unwrap();
+        let deep = tmp.path().join(".cache/deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let excludes = vec![".cache/".to_string()];
+        let walked = walk_fingerprint(tmp.path(), &excludes);
+        let directory = crate::staging::walk_directory_relative_paths_for_test(
+            tmp.path().to_str().unwrap(),
+            &excludes,
+        );
+        std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        directory.expect("walk_directory prunes it");
+        let paths: Vec<String> = walked
+            .expect("a pruned subtree must not be read")
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        assert_eq!(paths, ["keep.txt"]);
     }
 
     // ── issue #49: shared exclude matcher, walk_directory/walk_fingerprint lockstep ──
