@@ -251,7 +251,13 @@ pub fn elf_facts(path: &Path) -> std::io::Result<Option<ElfFacts>> {
         if (phentsize as usize) < 4 {
             return Ok(None);
         }
-        let mut table = vec![0u8; phentsize as usize * phnum as usize];
+        // T3-5: the header's own fields size the buffer only once they fit
+        // inside the file (a damaged or hostile header asks for ~4 GiB).
+        let Some(table_len) = program_table_len(phoff, phentsize, phnum, f.metadata()?.len())
+        else {
+            return Ok(None);
+        };
+        let mut table = vec![0u8; table_len];
         f.seek(SeekFrom::Start(phoff))?;
         if read_up_to(&mut f, &mut table)? < table.len() {
             return Ok(None);
@@ -264,6 +270,14 @@ pub fn elf_facts(path: &Path) -> std::io::Result<Option<ElfFacts>> {
         is_static,
         x86_64: machine == EM_X86_64,
     }))
+}
+
+/// The byte length of the program header table, or `None` when it does not
+/// lie wholly inside a file of `file_len` bytes. Checked before anything is
+/// allocated from the header's own fields.
+fn program_table_len(phoff: u64, phentsize: u16, phnum: u16, file_len: u64) -> Option<usize> {
+    let len = u64::from(phentsize) * u64::from(phnum);
+    (phoff.checked_add(len)? <= file_len).then_some(len as usize)
 }
 
 /// `read` until `buf` is full or the file ends; the bytes read.
@@ -2843,6 +2857,17 @@ mod tests {
     /// #486: the ELF reader tells a static program (no PT_INTERP) from a
     /// dynamic one, and a script from either. The positive control is a real
     /// ELF: this test binary, dynamically linked on a gnu target.
+    /// T3-5: a table that does not fit the file is refused before it is
+    /// sized into an allocation.
+    #[test]
+    fn a_program_table_past_the_end_of_the_file_is_refused_unallocated() {
+        assert_eq!(program_table_len(64, 56, 2, 4096), Some(112));
+        assert_eq!(program_table_len(64, 56, 2, 64 + 112), Some(112));
+        assert_eq!(program_table_len(64, 56, 2, 64 + 111), None);
+        assert_eq!(program_table_len(64, 0xFFFF, 0xFFFF, 4096), None);
+        assert_eq!(program_table_len(u64::MAX, 56, 1, u64::MAX), None);
+    }
+
     #[test]
     fn elf_facts_tell_static_from_dynamic_and_a_script_from_both() {
         let st = elf_facts(elf_stand_in(false, X86_64).path()).unwrap();
