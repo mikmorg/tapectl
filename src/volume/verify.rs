@@ -1020,8 +1020,11 @@ fn verify_contacted(
     // passes, above), so `layout` is that Layout here.
     if let (Tier::Integrity, true, Some(layout)) = (tier, evidence.mismatches.is_empty(), &layout) {
         tx.execute(
-            "UPDATE writes SET write_verified = 1
-             WHERE volume_id = ?1 AND status IN ('completed', 'range')",
+            &format!(
+                "UPDATE writes SET write_verified = 1
+             WHERE volume_id = ?1 AND {holds_bare}",
+                holds_bare = crate::policy::coverage::holds_slices_bare()
+            ),
             params![volume_id],
         )?;
         figures = super::figures::record_after_verify(&tx, volume_id, label, layout, session_id)?;

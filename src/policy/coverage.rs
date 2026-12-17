@@ -319,8 +319,11 @@ pub fn is_write_target(status: &str, condition: &str) -> bool {
 /// already has, not add one.
 pub fn has_completed_write(conn: &Connection, volume_id: i64) -> crate::error::Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM writes
-                       WHERE volume_id = ?1 AND status IN ('completed', 'range'))",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM writes
+                           WHERE volume_id = ?1 AND {})",
+            holds_slices_bare()
+        ),
         params![volume_id],
         |row| row.get(0),
     )?)
@@ -737,10 +740,47 @@ impl Partition<'_> {
     }
 }
 
+/// The write statuses whose slices can count: a whole `completed` write, or
+/// a `range` (a span's carried part). The one place the pair is spelled
+/// (T2-6; `tests/coverage_owns_volume_status.rs` bans it elsewhere). A
+/// whole-copy question (`= 'completed'` alone) is a different intent and
+/// keeps its own spelling.
+const HOLDS_SLICES: [&str; 2] = ["completed", "range"];
+
 /// `{write_alias}`'s status is one whose slices can count: `completed` or
 /// `range`.
-fn holds_slices(write_alias: &str) -> String {
-    status_in(write_alias, &["completed", "range"])
+pub fn holds_slices(write_alias: &str) -> String {
+    status_in(write_alias, &HOLDS_SLICES)
+}
+
+/// [`holds_slices`] for a query with no alias on `writes`: `status IN (..)`.
+pub fn holds_slices_bare() -> String {
+    format!("status IN ({})", holds_slices_list())
+}
+
+/// The complement of [`holds_slices`]: `{write_alias}`'s status is one
+/// whose slices cannot count.
+pub fn lacks_slices(write_alias: &str) -> String {
+    status_not_in(write_alias, &HOLDS_SLICES)
+}
+
+/// [`lacks_slices`] for a query with no alias on `writes`.
+pub fn lacks_slices_bare() -> String {
+    format!("status NOT IN ({})", holds_slices_list())
+}
+
+/// [`holds_slices`] for an arbitrary value (a bound `?N`, a column
+/// expression): `{value} IN (..)`.
+pub fn holds_slices_value(value: &str) -> String {
+    format!("{value} IN ({})", holds_slices_list())
+}
+
+fn holds_slices_list() -> String {
+    HOLDS_SLICES
+        .iter()
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// A SQL boolean: the `range` write `cw` has a `written` position of the
@@ -1302,7 +1342,7 @@ pub fn tape_only_multiplier(config: &crate::config::Config, unit_status: &str) -
 /// it a count of distinct places: those are not multiplied (ADR-0012
 /// 2026-10-12 item 46).
 pub fn copy_floor(config: &crate::config::Config, base: i64, unit_status: &str) -> i64 {
-    base * tape_only_multiplier(config, unit_status)
+    base.saturating_mul(tape_only_multiplier(config, unit_status))
 }
 
 /// The suffix a copy floor's message carries when the multiplier raised it:

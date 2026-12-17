@@ -1559,7 +1559,7 @@ fn tail_whole_head_home() -> Home {
 fn laid_on(h: &Home, label: &str) -> Vec<(String, i64)> {
     let mut stmt = h
         .conn
-        .prepare(
+        .prepare(&format!(
             "SELECT u.name, sl.slice_number
                FROM write_positions wp
                JOIN writes w ON w.id = wp.write_id
@@ -1569,9 +1569,10 @@ fn laid_on(h: &Home, label: &str) -> Vec<(String, i64)> {
                JOIN snapshots s ON s.id = ss.snapshot_id
                JOIN units u ON u.id = s.unit_id
               WHERE v.label = ?1 AND wp.status = 'written'
-                AND w.status IN ('completed', 'range')
+                AND {holds_w}
               ORDER BY CAST(wp.position AS INTEGER)",
-        )
+            holds_w = crate::policy::coverage::holds_slices("w")
+        ))
         .unwrap();
     let rows = stmt
         .query_map(params![label], |r| Ok((r.get(0)?, r.get(1)?)))

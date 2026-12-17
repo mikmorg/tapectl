@@ -6250,11 +6250,14 @@ fn carried_order_key(
 ) -> Result<Option<(String, i64)>> {
     for (volume_id, label) in sources {
         let first: Option<i64> = conn.query_row(
-            "SELECT MIN(CAST(wp.position AS INTEGER)) FROM write_positions wp
+            &format!(
+                "SELECT MIN(CAST(wp.position AS INTEGER)) FROM write_positions wp
                JOIN writes w ON w.id = wp.write_id
                JOIN stage_slices sl ON sl.id = wp.stage_slice_id
               WHERE w.volume_id = ?1 AND sl.stage_set_id = ?2 AND wp.status = 'written'
-                AND w.status IN ('completed', 'range')",
+                AND {holds_w}",
+                holds_w = crate::policy::coverage::holds_slices("w")
+            ),
             params![volume_id, stage_set_id],
             |r| r.get(0),
         )?;
@@ -6311,10 +6314,11 @@ fn released_slice_refusal(
                  JOIN writes w ON w.id = wp.write_id
                  JOIN volumes v ON v.id = w.volume_id
                  WHERE wp.stage_slice_id = ?1 AND wp.status = 'written'
-                   AND w.status IN ('completed', 'range') AND {}
+                   AND {holds_w} AND {}
                    AND (v.ended_after IS NULL OR CAST(wp.position AS INTEGER) <= v.ended_after)
                  ORDER BY w.id DESC LIMIT 1",
-                coverage::in_service("v")
+                coverage::in_service("v"),
+                holds_w = crate::policy::coverage::holds_slices("w")
             ),
             params![slice.slice_id],
             |r| r.get(0),

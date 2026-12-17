@@ -136,13 +136,14 @@ fn tape_rows(
          LEFT JOIN verification_sessions vs
                 ON vs.volume_id = v.id AND vs.outcome = 'passed'
                AND vs.verify_type = 'full'
-         WHERE s.unit_id = ?1 AND w.status IN ('completed', 'range')
+         WHERE s.unit_id = ?1 AND {holds_w}
            {current_clause}
            {exclude_clause}
            {eligible_clause}
          GROUP BY v.id, v.label
          ORDER BY v.label",
         dated = full_readback_date("vs"),
+        holds_w = crate::policy::coverage::holds_slices("w")
     );
     let mut stmt = conn.prepare(&sql)?;
     let tape_row = |row: &rusqlite::Row| -> rusqlite::Result<CoverageEvidence> {
@@ -249,7 +250,7 @@ pub fn volumes_past_verify_interval(
                    JOIN units u2 ON u2.id = s2.unit_id
                    LEFT JOIN archive_sets a ON a.id = u2.archive_set_id
                   WHERE w2.volume_id = v.id
-                    AND w2.status IN ('completed', 'range')) AS interval_days
+                    AND {holds_w2}) AS interval_days
            FROM volumes v
            JOIN verification_sessions vs
              ON vs.volume_id = v.id AND vs.outcome = 'passed' AND vs.verify_type = 'full'
@@ -258,11 +259,13 @@ pub fn volumes_past_verify_interval(
            LEFT JOIN locations l ON l.id = v.location_id
           WHERE {eligible}
             AND EXISTS (SELECT 1 FROM writes w
-                         WHERE w.volume_id = v.id AND w.status IN ('completed', 'range'))
+                         WHERE w.volume_id = v.id AND {holds_w})
           GROUP BY v.id
           ORDER BY v.label",
         dated = full_readback_date("vs"),
         eligible = crate::policy::coverage::eligible("v"),
+        holds_w2 = crate::policy::coverage::holds_slices("w2"),
+        holds_w = crate::policy::coverage::holds_slices("w")
     ))?;
     let rows = stmt
         .query_map(params![defaults_interval], |r| {
@@ -405,11 +408,12 @@ pub fn remaining_coverage_evidence(
              FROM writes w
              JOIN stage_sets ss ON ss.id = w.stage_set_id
              JOIN snapshots s ON s.id = ss.snapshot_id
-             WHERE s.unit_id = ?1 AND w.status IN ('completed', 'range')
+             WHERE s.unit_id = ?1 AND {holds_w}
                AND s.status = 'current' {deposit_exclude}
          )
          ORDER BY v.label, l.name",
-        crate::policy::coverage::eligible("v")
+        crate::policy::coverage::eligible("v"),
+        holds_w = crate::policy::coverage::holds_slices("w")
     );
     let mut deposit_stmt = conn.prepare(&deposit_sql)?;
     let deposit_row = |row: &rusqlite::Row| -> rusqlite::Result<CoverageEvidence> {

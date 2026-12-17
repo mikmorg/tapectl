@@ -1652,9 +1652,10 @@ fn check_encryption(
                  JOIN snapshots s ON s.id = ss.snapshot_id
                  JOIN volumes v ON v.id = w.volume_id
                  WHERE s.unit_id = ?1 AND s.status = 'current'
-                   AND w.status IN ('completed', 'range')
+                   AND {holds_w}
                    AND ss.encrypted = 0 AND {}",
-                policy::coverage::in_service("v")
+                policy::coverage::in_service("v"),
+                holds_w = crate::policy::coverage::holds_slices("w")
             );
             ctx.conn
                 .query_row(&sql, params![unit.id], |row| row.get(0))?
@@ -1673,10 +1674,11 @@ fn check_encryption(
                      JOIN snapshots s ON s.id = ss.snapshot_id
                      JOIN volumes v ON v.id = w.volume_id
                      WHERE s.unit_id = ?1 AND s.status = 'current'
-                       AND w.status IN ('completed', 'range')
+                       AND {holds_w}
                        AND ss.encrypted = 0 AND {}
                      ORDER BY s.version",
-                    policy::coverage::in_service("v")
+                    policy::coverage::in_service("v"),
+                    holds_w = crate::policy::coverage::holds_slices("w")
                 );
                 ctx.conn
                     .prepare(&sql)?
@@ -1748,10 +1750,11 @@ fn escrow_identity_findings(conn: &Connection, escrow: Option<&str>) -> Result<V
     let mut stmt = conn.prepare(&format!(
         "SELECT DISTINCT ss.id, ss.key_fingerprints
            FROM stage_sets ss
-           JOIN writes w ON w.stage_set_id = ss.id AND w.status IN ('completed', 'range')
+           JOIN writes w ON w.stage_set_id = ss.id AND {holds_w}
            JOIN volumes v ON v.id = w.volume_id
           WHERE ss.encrypted = 1 AND ss.key_fingerprints IS NOT NULL AND {}",
-        crate::policy::coverage::eligible("v")
+        crate::policy::coverage::eligible("v"),
+        holds_w = crate::policy::coverage::holds_slices("w")
     ))?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
 
@@ -1875,9 +1878,10 @@ fn escrow_kit_findings(conn: &Connection) -> Result<Vec<AuditFinding>> {
     let stale_count: i64 = conn.query_row(
         &format!(
             "SELECT COUNT(DISTINCT v.id) FROM volumes v
-             JOIN writes w ON w.volume_id = v.id AND w.status IN ('completed', 'range')
+             JOIN writes w ON w.volume_id = v.id AND {holds_w}
              WHERE {} AND w.completed_at > ?1",
-            crate::policy::coverage::eligible("v")
+            crate::policy::coverage::eligible("v"),
+            holds_w = crate::policy::coverage::holds_slices("w")
         ),
         rusqlite::params![last_kit],
         |r| r.get(0),
@@ -2651,10 +2655,11 @@ fn span_in_progress_findings(conn: &Connection, config: &Config) -> Result<Vec<A
          CROSS JOIN write_positions hp ON hp.write_id = hw.id AND hp.status = 'written'
          CROSS JOIN stage_slices hl ON hl.id = hp.stage_slice_id
          WHERE {span_where}
-           AND hw.status IN ('completed', 'range') AND {hv_sealed}
+           AND {holds_hw} AND {hv_sealed}
          GROUP BY w.id, hw.id",
         holder_sealed = policy::coverage::index_holder("qv"),
         hv_sealed = policy::coverage::index_holder("hv"),
+        holds_hw = crate::policy::coverage::holds_slices("hw")
     ))?;
     let rows = stmt
         .query_map([], |r| {

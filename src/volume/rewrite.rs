@@ -810,14 +810,17 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
     // What the volume holds of reclaimable and purged versions, slice by
     // slice: a `range` holds a run of its set, not all of it (item 122).
     let reclaimable_bytes: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(sl.encrypted_bytes), 0)
+        &format!(
+            "SELECT COALESCE(SUM(sl.encrypted_bytes), 0)
          FROM writes w
          JOIN write_positions wp ON wp.write_id = w.id AND wp.status = 'written'
          JOIN stage_slices sl ON sl.id = wp.stage_slice_id
          JOIN stage_sets sts ON sts.id = w.stage_set_id
          JOIN snapshots s ON s.id = sts.snapshot_id
-         WHERE w.volume_id = ?1 AND w.status IN ('completed', 'range')
+         WHERE w.volume_id = ?1 AND {holds_w}
            AND s.status IN ('reclaimable', 'purged')",
+            holds_w = crate::policy::coverage::holds_slices("w")
+        ),
         params![source_id],
         |r| r.get(0),
     )?;
@@ -935,10 +938,13 @@ fn partly_held_versions(
         }
         held.sort_unstable();
         let on_source: i64 = conn.query_row(
-            "SELECT COUNT(DISTINCT wp.stage_slice_id) FROM write_positions wp
+            &format!(
+                "SELECT COUNT(DISTINCT wp.stage_slice_id) FROM write_positions wp
              JOIN writes w ON w.id = wp.write_id
              WHERE w.volume_id = ?1 AND w.stage_set_id = ?2 AND wp.status = 'written'
-               AND w.status IN ('completed', 'range')",
+               AND {holds_w}",
+                holds_w = crate::policy::coverage::holds_slices("w")
+            ),
             params![source_id, set],
             |r| r.get(0),
         )?;
@@ -953,9 +959,10 @@ fn partly_held_versions(
                  JOIN writes w ON w.id = wp.write_id
                  JOIN volumes v ON v.id = w.volume_id
                  WHERE w.stage_set_id = ?1 AND w.volume_id <> ?2 AND wp.status = 'written'
-                   AND w.status IN ('completed', 'range') AND {}
+                   AND {holds_w} AND {}
                  ORDER BY v.label",
-                coverage::eligible("v")
+                coverage::eligible("v"),
+                holds_w = crate::policy::coverage::holds_slices("w")
             ))?
             .query_map(params![set, source_id], |r| r.get::<_, String>(0))?
             .collect::<std::result::Result<_, _>>()?;
@@ -967,14 +974,15 @@ fn partly_held_versions(
         // Every slice the source holds, whoever else holds it too (#598 8-4):
         // the consent says which slices of the version leave with the source.
         let mut on_source_numbers: Vec<i64> = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT DISTINCT sl.slice_number FROM write_positions wp
                  JOIN writes w ON w.id = wp.write_id
                  JOIN stage_slices sl ON sl.id = wp.stage_slice_id
                  WHERE w.volume_id = ?1 AND w.stage_set_id = ?2 AND wp.status = 'written'
-                   AND w.status IN ('completed', 'range')
+                   AND {holds_w}
                  ORDER BY sl.slice_number",
-            )?
+                holds_w = crate::policy::coverage::holds_slices("w")
+            ))?
             .query_map(params![source_id, set], |r| r.get(0))?
             .collect::<std::result::Result<_, _>>()?;
         on_source_numbers.sort_unstable();
@@ -2045,9 +2053,10 @@ fn fully_read_back_holders(conn: &Connection, stage_sets: &[i64]) -> Result<Vec<
     let mut labels = std::collections::BTreeSet::new();
     let mut stmt = conn.prepare(&format!(
         "SELECT DISTINCT hv.label FROM writes hw JOIN volumes hv ON hv.id = hw.volume_id
-         WHERE hw.stage_set_id = ?1 AND hw.status IN ('completed', 'range')
+         WHERE hw.stage_set_id = ?1 AND {holds_hw}
            AND hw.write_verified = 1 AND {}",
-        coverage::eligible("hv")
+        coverage::eligible("hv"),
+        holds_hw = crate::policy::coverage::holds_slices("hw")
     ))?;
     for ss in stage_sets {
         for label in stmt.query_map(params![ss], |r| r.get::<_, String>(0))? {

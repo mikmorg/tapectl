@@ -129,9 +129,10 @@ pub fn is_lost_write(conn: &Connection, volume_id: i64) -> Result<bool> {
                     AND EXISTS(SELECT 1 FROM writes WHERE volume_id = v.id)
                     AND NOT EXISTS(SELECT 1 FROM writes
                                    WHERE volume_id = v.id
-                                     AND status NOT IN ('completed', 'range'))
+                                     AND {lacks_bare})
              FROM volumes v WHERE v.id = ?1",
-            crate::policy::coverage::initialized_never_sealed("v")
+            crate::policy::coverage::initialized_never_sealed("v"),
+            lacks_bare = crate::policy::coverage::lacks_slices_bare()
         ),
         params![volume_id],
         |r| r.get(0),

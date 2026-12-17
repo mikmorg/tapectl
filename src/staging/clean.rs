@@ -134,8 +134,9 @@ fn writes_finished_sql(id_expr: &str) -> String {
         "NOT EXISTS (
              SELECT 1 FROM writes w
              WHERE w.stage_set_id = {id_expr}
-               AND w.status NOT IN ('completed', 'range')
-         )"
+               AND {lacks_w}
+         )",
+        lacks_w = crate::policy::coverage::lacks_slices("w")
     )
 }
 
@@ -1066,7 +1067,7 @@ fn find_prefix_orphans(
 /// 121). A set released in part, slice by slice (item 129), lists the slices
 /// released and those still staged.
 pub fn staging_status(conn: &Connection) -> Result<Vec<StagingInfo>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT ss.id, u.name, s.version, ss.status, ss.num_slices,
                 ss.total_encrypted_size, ss.staged_at,
                 COUNT(w.id) as write_count
@@ -1074,11 +1075,12 @@ pub fn staging_status(conn: &Connection) -> Result<Vec<StagingInfo>> {
          JOIN snapshots s ON s.id = ss.snapshot_id
          JOIN units u ON u.id = s.unit_id
          LEFT JOIN writes w ON w.stage_set_id = ss.id
-                           AND w.status IN ('completed', 'range')
+                           AND {holds_w}
          WHERE ss.status IN ('staged', 'staging')
          GROUP BY ss.id
          ORDER BY ss.staged_at DESC",
-    )?;
+        holds_w = crate::policy::coverage::holds_slices("w")
+    ))?;
 
     let rows = stmt
         .query_map([], |row| {

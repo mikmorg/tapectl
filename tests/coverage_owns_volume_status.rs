@@ -921,3 +921,110 @@ fn b(conn: &Connection) {
 "##;
     assert_eq!(scan_ranges("not.rs", not_spans), Vec::<Hit>::new());
 }
+
+// ── The writes side: "this write holds slices" (T2-6) ──
+//
+// `writes.status IN ('completed','range')` is one intent, "the write's
+// slices count". `coverage::holds_slices` (and its bare, negated and
+// value spellings) name it; no other file spells the pair of statuses
+// together, in either order, so there is no exemption list. What a
+// whole-copy `= 'completed'` means is not scanned: each of those is a
+// different, deliberate question.
+
+/// The one literal the pair may stay in: RECOVERY.md's sqlite3 query is
+/// text for an operator reading a tape without tapectl, pinned byte for byte
+/// by `tests/on_tape_golden.rs`; it is documentation, not a predicate tapectl
+/// runs, and the helpers' spelling (`'completed','range'`) would move the
+/// pinned bytes. (file, hits it must show)
+const HOLDS_SLICES_TEXT: (&str, usize) = ("src/volume/layout.rs", 1);
+
+/// Every string literal of `src`'s production text that lists `'completed'`
+/// and `'range'` side by side (either order, any whitespace), as
+/// `line: text`.
+fn scan_holds_slices_literal(src: &str) -> Vec<String> {
+    let prod = production(src);
+    let mut out = Vec::new();
+    for (line, lit) in literals(&prod.text) {
+        let toks = tokens(lit);
+        for k in 0..toks.len() {
+            let (Tok::Quoted(a), Some((_, Tok::Punct(","))), Some((_, Tok::Quoted(b)))) =
+                (&toks[k].1, toks.get(k + 1), toks.get(k + 2))
+            else {
+                continue;
+            };
+            if matches!(
+                (*a, *b),
+                ("'completed'", "'range'") | ("'range'", "'completed'")
+            ) {
+                out.push(format!(
+                    "{}: {a}, {b}",
+                    line + lit[..toks[k].0].matches('\n').count()
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn no_holds_slices_status_pair_outside_policy_coverage() {
+    let tree = tree();
+    let (mut found, mut files) = (Vec::new(), 0);
+    for (path, src) in &tree.files {
+        if rel(path) == COVERAGE || tree.test_only.contains(path) {
+            continue;
+        }
+        files += 1;
+        let hits = scan_holds_slices_literal(src);
+        if rel(path) == HOLDS_SLICES_TEXT.0 {
+            assert_eq!(
+                hits.len(),
+                HOLDS_SLICES_TEXT.1,
+                "the recovery guide's query text moved: {hits:?}"
+            );
+            continue;
+        }
+        for hit in hits {
+            found.push(format!("{}:{hit}", rel(path)));
+        }
+    }
+    // Positive control (b): the scan searched the tree, not nothing.
+    assert!(files > 150, "scanned only {files} files");
+    assert!(
+        found.is_empty(),
+        "the `completed`/`range` pair outside policy::coverage (T2-6): use \
+         coverage::holds_slices, holds_slices_bare, lacks_slices or holds_slices_value.\n{}",
+        found.join("\n")
+    );
+}
+
+/// Positive control (a): the planted pair is seen in each spelling, and
+/// test code, comments and one status alone are not.
+#[test]
+fn the_holds_slices_scan_sees_a_planted_pair() {
+    let planted = r##"
+fn a(conn: &Connection) {
+    conn.query_row("SELECT 1 FROM writes w WHERE w.status IN ('completed', 'range')", [], f);
+    conn.query_row("SELECT 1 FROM writes WHERE status IN ('completed','range')", [], f);
+    conn.query_row("SELECT 1 FROM writes w WHERE w.status NOT IN ('range' ,
+                    'completed')", [], f);
+    conn.query_row("SELECT CASE WHEN ?4 IN ('completed', 'range') THEN 1 END", [], f);
+}
+"##;
+    let got = scan_holds_slices_literal(planted);
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert!(got[0].starts_with("3: "), "{got:?}");
+
+    let not_it = r##"
+// w.status IN ('completed', 'range')
+fn b(conn: &Connection) {
+    conn.query_row("SELECT 1 FROM writes w WHERE w.status = 'completed'", [], f);
+    conn.query_row("SELECT 1 FROM writes w WHERE w.status IN ('completed', 'failed')", [], f);
+}
+#[cfg(test)]
+mod tests {
+    fn t() { f("w.status IN ('completed', 'range')"); }
+}
+"##;
+    assert_eq!(scan_holds_slices_literal(not_it), Vec::<String>::new());
+}

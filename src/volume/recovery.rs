@@ -164,7 +164,7 @@ pub(crate) fn live_recovery_slices(
     conn: &Connection,
     volume_id: i64,
 ) -> Result<Vec<RecoverySlice>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT wp.position, wp.sha256_on_volume,
                 ss.encrypted_bytes, ss.sha256_encrypted, ss.stage_set_id, ss.id as slice_id,
                 s.version
@@ -173,10 +173,11 @@ pub(crate) fn live_recovery_slices(
          JOIN stage_slices ss ON ss.id = wp.stage_slice_id
          JOIN stage_sets sts ON sts.id = w.stage_set_id
          JOIN snapshots s ON s.id = sts.snapshot_id
-         WHERE w.volume_id = ?1 AND w.status IN ('completed', 'range') AND wp.status = 'written'
+         WHERE w.volume_id = ?1 AND {holds_w} AND wp.status = 'written'
            AND s.status NOT IN ('reclaimable', 'purged')
          ORDER BY CAST(wp.position AS INTEGER)",
-    )?;
+        holds_w = crate::policy::coverage::holds_slices("w")
+    ))?;
     let slices = stmt
         .query_map(params![volume_id], RecoverySlice::from_row)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
