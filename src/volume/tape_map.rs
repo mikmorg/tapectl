@@ -179,8 +179,11 @@ pub(crate) enum FrontIndexRead {
     /// It read and parsed, and breaks the self-consistency rules
     /// ([`format::validate_consistency`]: positions 0, 1, 2… with no gap,
     /// one `front_index` entry at 3, one `seal_marker` entry and it last, a
-    /// size and a hash on every content file): not a plan a reader goes by,
-    /// as RESTORE.sh's rung 1 does not (item 347 R3).
+    /// size and a hash on every content file): not a plan a reader goes by.
+    /// RESTORE.sh's rung 1 (`AWK_CONSISTENT`) holds the shape rules only, not
+    /// the size and hash presence rules (item 357, Q84: the script is not
+    /// changed for them; a damaged File 3 no longer matches the seal's
+    /// `front_index` hash, so the heir falls back to the seal's copy).
     ///
     /// `index` is the front index as read and parsed, for the readers that
     /// still go by what it says: where its `seal_marker` entry plans the seal
@@ -194,7 +197,8 @@ pub(crate) enum FrontIndexRead {
 }
 
 /// Why a front index at `position` is not consistent: the one sentence for
-/// every reader that says so (item 347 R3), in RESTORE.sh's words.
+/// every reader that says so (item 347 R3), in RESTORE.sh's words for the
+/// shape rules it shares (the size and hash rules are the Rust readers' own).
 pub(crate) fn not_consistent(position: u32, violations: &[format::ConsistencyViolation]) -> String {
     let said: Vec<String> = violations.iter().map(ToString::to_string).collect();
     format!(

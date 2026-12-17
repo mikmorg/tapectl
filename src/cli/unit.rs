@@ -481,13 +481,14 @@ pub fn run(
             // Issue #241: pure precheck-then-UPDATE with no policy gate —
             // compute the resulting set in memory instead of writing it.
             if dry_run {
-                let mut tags = queries::get_tags_for_unit(conn, unit.id)?;
                 for tag in add {
-                    if !tags.contains(tag) {
-                        tags.push(tag.clone());
-                    }
+                    crate::unit::validate_tag(tag)?;
                 }
-                tags.retain(|t| !remove.contains(t));
+                let tags = crate::unit::preview_tags(
+                    queries::get_tags_for_unit(conn, unit.id)?,
+                    add,
+                    remove,
+                );
                 if json_output {
                     let mut obj = serde_json::json!({"name": unit.name, "tags": tags});
                     obj["dry_run"] = serde_json::json!(true);
@@ -1729,6 +1730,131 @@ mod tag_tests {
         );
         let unit = queries::get_unit_by_name(&conn, "photos").unwrap().unwrap();
         assert_eq!(queries::get_tags_for_unit(&conn, unit.id).unwrap(), df.tags);
+    }
+
+    fn photos_unit(conn: &Connection, paths: &TapectlPaths, tmp: &tempfile::TempDir) {
+        let src = tmp.path().join("photos");
+        std::fs::create_dir_all(&src).unwrap();
+        run_cmd(
+            conn,
+            paths,
+            UnitCommands::Init {
+                path: src.to_string_lossy().to_string(),
+                tenant: "alice".into(),
+                name: Some("photos".into()),
+                tag: vec!["old".into()],
+                archive_set: None,
+            },
+        );
+    }
+
+    fn tag_events(conn: &Connection) -> Vec<(String, String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT action, old_value, new_value FROM events
+                 WHERE entity_type = 'unit' AND field = 'tags' ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Item 357 (Q81): one event per applied change; a tag already there or
+    /// already absent is no change.
+    #[test]
+    fn unit_tag_writes_one_event_per_applied_change() {
+        let (conn, tmp, paths) = harness();
+        photos_unit(&conn, &paths, &tmp);
+        let before = tag_events(&conn).len();
+        run_cmd(
+            &conn,
+            &paths,
+            UnitCommands::Tag {
+                name: "photos".into(),
+                add: vec!["family".into(), "old".into()],
+                remove: vec!["old".into(), "never-had".into()],
+            },
+        );
+        let events = tag_events(&conn);
+        let new: Vec<_> = events[before..].to_vec();
+        assert_eq!(
+            new,
+            vec![
+                (
+                    "tag_added".to_string(),
+                    "old".to_string(),
+                    "family, old".to_string()
+                ),
+                (
+                    "tag_removed".to_string(),
+                    "family, old".to_string(),
+                    "family".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// Item 357 (Q81): an empty tag and a tag with a comma are refused, and
+    /// nothing before them in the same call is applied.
+    #[test]
+    fn unit_tag_refuses_an_empty_tag_and_a_comma_and_applies_nothing() {
+        let (conn, tmp, paths) = harness();
+        photos_unit(&conn, &paths, &tmp);
+        for bad in ["", "a,b"] {
+            let err = run(
+                &conn,
+                &paths,
+                &Config::default(),
+                &UnitCommands::Tag {
+                    name: "photos".into(),
+                    add: vec!["fine".into(), bad.into()],
+                    remove: vec![],
+                },
+                Globals::default(),
+            )
+            .expect_err(bad)
+            .to_string();
+            assert!(err.contains("invalid tag"), "{bad:?}: {err}");
+            let unit = queries::get_unit_by_name(&conn, "photos").unwrap().unwrap();
+            assert_eq!(
+                queries::get_tags_for_unit(&conn, unit.id).unwrap(),
+                vec!["old".to_string()],
+                "{bad:?}: nothing applied"
+            );
+            let created: i64 = conn
+                .query_row("SELECT COUNT(*) FROM tags WHERE name = 'fine'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(created, 0, "{bad:?}: no tag row created");
+        }
+        // The dry run refuses what the real run refuses.
+        let err = run(
+            &conn,
+            &paths,
+            &Config::default(),
+            &UnitCommands::Tag {
+                name: "photos".into(),
+                add: vec!["a,b".into()],
+                remove: vec![],
+            },
+            Globals {
+                dry_run: true,
+                ..Globals::default()
+            },
+        );
+        assert!(err.is_err());
+    }
+
+    /// Item 357 (Q81): the dry run lists the tags sorted, as the real run
+    /// reports them.
+    #[test]
+    fn unit_tag_dry_run_preview_is_sorted() {
+        let got =
+            crate::unit::preview_tags(vec!["m".into()], &["z".to_string(), "a".to_string()], &[]);
+        assert_eq!(got, vec!["a", "m", "z"]);
     }
 
     /// A dry run changes nothing -- neither the database nor the dotfile.
