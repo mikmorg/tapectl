@@ -553,14 +553,20 @@ pub fn save_adopted_keypair(
         crate::staging::make_durable(&file, &key_path)
             .map_err(|e| std::io::Error::other(e.to_string()))
     };
+    // Each file is ours to remove only if this call created it (item 356
+    // W1, as `generate_and_save`): AlreadyExists means a racing writer's.
     if let Err(e) = write_secret() {
-        let _ = fs::remove_file(&key_path);
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(&key_path);
+        }
         return Err(e.into());
     }
-    if let Err(e) = save_public_key(&pub_path, &identity.public_key) {
+    if let Err(e) = save_public_key_new(&pub_path, &identity.public_key) {
         let _ = fs::remove_file(&key_path);
-        let _ = fs::remove_file(&pub_path);
-        return Err(e);
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(&pub_path);
+        }
+        return Err(e.into());
     }
     Ok(())
 }
@@ -1374,6 +1380,44 @@ mod tests {
 
         let err = save_adopted_keypair(&keys_dir, "fam", "primary", &id).unwrap_err();
         assert!(matches!(err, TapectlError::KeyAlreadyExists(_)));
+    }
+
+    /// T3-6: a file another writer created between the `exists()` check and
+    /// the open (a dangling symlink stands in: `exists()` is false, `O_EXCL`
+    /// still says AlreadyExists) is left alone, as `generate_and_save` does.
+    #[test]
+    fn an_adopted_save_removes_only_what_this_call_wrote() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let (path, _) = keygen_file(tmp.path(), "in.key");
+        let id = read_adoptable_identity(&path).unwrap();
+        let keys_dir = tmp.path().join("keys");
+        fs::create_dir_all(&keys_dir).unwrap();
+        let (pub_path, key_path) = key_paths(&keys_dir, "fam", "primary");
+
+        // The secret name is taken: it survives, and no .pub is written.
+        symlink(tmp.path().join("nowhere-a"), &key_path).unwrap();
+        assert!(save_adopted_keypair(&keys_dir, "fam", "primary", &id).is_err());
+        assert!(
+            key_path.symlink_metadata().is_ok(),
+            "the other writer's file was removed"
+        );
+        assert!(!pub_path.exists());
+        fs::remove_file(&key_path).unwrap();
+
+        // The public name is taken: it survives (not written through), and
+        // this call's own secret is removed.
+        symlink(tmp.path().join("nowhere-b"), &pub_path).unwrap();
+        assert!(save_adopted_keypair(&keys_dir, "fam", "primary", &id).is_err());
+        assert!(
+            pub_path.symlink_metadata().is_ok(),
+            "the other writer's file was removed"
+        );
+        assert!(
+            !tmp.path().join("nowhere-b").exists(),
+            "written through the link"
+        );
+        assert!(!key_path.exists(), "this call's own secret stayed");
     }
 
     #[test]
