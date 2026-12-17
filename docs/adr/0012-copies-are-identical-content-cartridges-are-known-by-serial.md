@@ -5452,3 +5452,31 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        twenty copies, the copied pre-contact sequence, `lbp::clear_leftover`'s missing read-back,
        the cleaning-cartridge small-life wording, and a length cap on RESTORE.sh `load_members`
        (it moves the RESTORE.sh pin).
+
+356. **Review round 6's behaviour changes.** (2026-12-17; the CTO ratified every recommendation, Q73-Q78.)
+     - **A deleted tenant is not a target at the five remaining places (Q73).** `collection add`,
+       the setup wizard's tenant check, `Collection` validation in collection/mod.rs, collection
+       sync's `plan_adoption` and `unit discover` refuse a deleted tenant as item 355 Q67 does the
+       others, and `collection sync` shows it as an Error like an unknown tenant (it was a Warning).
+       Reads (`unit info`, `tenant info`, `key list`) stay lenient.
+     - **`unit discover` validates like `unit init` (Q74).** A dotfile's `name` goes through
+       `validate_unit_name` and `check_nesting`; a folder that fails is refused and the others
+       carry on. The row, its event and its tags are written in one transaction.
+     - **`snapshot diff` compares hashes only when both sides have one (Q75).** Otherwise it
+       compares size and mtime_ns. Its lists, and the `--json` `files` arrays, are sorted by path.
+     - **The remaining busy-catalog lookups exit 75 (Q76).** The thirteen `map_err(|_| ... not
+       found)` lookups outside src/cli (destructive/*, volume/write.rs, volume/rewrite.rs,
+       staging/mod.rs) use `cli::not_found_or_db_error`'s rule.
+     - **Smaller refusals and help (Q77).** `catalog list --version <purged>` refuses by name;
+       `key import` removes its catalog row when the `.pub` write fails; the help of `tenant
+       delete` and `tenant reassign` states item 355's refusals (docs/cli and man regenerated).
+     - **RESTORE.sh's front-index reader drops its `total_files` clause (Q78).** File 3 is no
+       longer held to File 0's count, as no Rust reader holds it and the format's principle is that
+       a damaged File 0 never becomes a hard stop (volume-format-v3.md section 1.2). This moves the RESTORE.sh pin in tests/on_tape_golden.rs, in a commit of
+       its own, proved in the `tapectl-u26` container and the gate.
+     - **Built without a ruling (item 14's class):** `tenant add` and `key generate` create key
+       files with `create_new` and clean up only the files this call wrote; the dead
+       `collection::precheck::refusal` goes; stale comments are fixed. Left filed, not built: the
+       first-path event in `unit_path_history`, `copy_database_in_one_step`'s unbounded Busy retry,
+       the xorshift fixture's ten copies, `copies_in_all` for the nine `copy_count_expr` spellings,
+       the hand-spawned test binaries, `latest_for_stage_set`.
