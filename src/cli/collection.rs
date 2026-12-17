@@ -2675,8 +2675,11 @@ pattern = ["*.tmp"]
             .expect_err("a deleted tenant is not a target")
             .to_string();
         assert!(err.contains("\"gone\" is deleted"), "{err}");
-        conn.execute("UPDATE tenants SET status = 'active' WHERE name = 'gone'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE tenants SET status = 'active' WHERE name = 'gone'",
+            [],
+        )
+        .unwrap();
         if let Err(e) = cmd_add(&conn, &paths, &Config::default(), &new, Globals::default()) {
             assert!(!e.to_string().contains("is deleted"), "{e}");
         }

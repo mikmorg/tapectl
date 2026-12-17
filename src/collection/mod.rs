@@ -251,14 +251,20 @@ mod tests {
         let mut lib = with_collections(&["c"]).collections.remove(0);
         lib.root = tmp.path().to_string_lossy().to_string();
         let unknown = collection_problems(&conn, &lib).unwrap();
-        assert!(unknown.iter().any(|p| p.contains("does not exist")), "{unknown:?}");
+        assert!(
+            unknown.iter().any(|p| p.contains("does not exist")),
+            "{unknown:?}"
+        );
         conn.execute(
             "INSERT INTO tenants (name, is_operator, status) VALUES ('t', 0, 'deleted')",
             [],
         )
         .unwrap();
         let deleted = collection_problems(&conn, &lib).unwrap();
-        assert!(deleted.iter().any(|p| p.contains("is deleted")), "{deleted:?}");
+        assert!(
+            deleted.iter().any(|p| p.contains("is deleted")),
+            "{deleted:?}"
+        );
         conn.execute("UPDATE tenants SET status = 'active' WHERE name = 't'", [])
             .unwrap();
         assert!(collection_problems(&conn, &lib).unwrap().is_empty());

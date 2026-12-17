@@ -1,24 +1,3 @@
-    // Item 356 Q74: the row, its event and its tags commit together; a failed
-    // tag leaves no half-registered unit that the next run reads as Unchanged.
-    let tx = crate::db::busy::immediate_tx(conn)?;
-    let unit_id = queries::insert_unit(
-        &tx,
-        &df.uuid,
-        &df.name,
-        tenant.id,
-        archive_set_id,
-        dir_path,
-        &checksum_mode,
-        true,
-    )?;
-    events::log_created(&tx, "unit", unit_id, &df.name, Some(tenant.id))?;
-
-    // Tags
-    for tag in &df.tags {
-        queries::add_tag_to_unit(&tx, unit_id, tag)?;
-    }
-    tx.commit()?;
-
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -220,8 +199,11 @@ fn sync_discovered_unit(
     let checksum_mode =
         super::creation_checksum_mode(conn, config, &df.name, archive_set_id, dir_path)?;
 
+    // Item 356 Q74: the row, its event and its tags commit together; a failed
+    // tag leaves no half-registered unit that the next run reads as Unchanged.
+    let tx = crate::db::busy::immediate_tx(conn)?;
     let unit_id = queries::insert_unit(
-        conn,
+        &tx,
         &df.uuid,
         &df.name,
         tenant.id,
@@ -230,12 +212,13 @@ fn sync_discovered_unit(
         &checksum_mode,
         true,
     )?;
-    events::log_created(conn, "unit", unit_id, &df.name, Some(tenant.id))?;
+    events::log_created(&tx, "unit", unit_id, &df.name, Some(tenant.id))?;
 
     // Tags
     for tag in &df.tags {
-        queries::add_tag_to_unit(conn, unit_id, tag)?;
+        queries::add_tag_to_unit(&tx, unit_id, tag)?;
     }
+    tx.commit()?;
 
     Ok(SyncAction::Created)
 }
@@ -473,9 +456,17 @@ mod tests {
         let report = discover(&conn, &watching(tmp.path())).unwrap();
         assert_eq!(report.created, 1, "errors: {:?}", report.errors);
         assert_eq!(report.errors.len(), 1, "errors: {:?}", report.errors);
-        assert!(report.errors[0].contains("invalid unit name"), "{:?}", report.errors);
-        assert!(queries::get_unit_by_uuid(&conn, &bad_df.uuid).unwrap().is_none());
-        assert!(queries::get_unit_by_uuid(&conn, &good_df.uuid).unwrap().is_some());
+        assert!(
+            report.errors[0].contains("invalid unit name"),
+            "{:?}",
+            report.errors
+        );
+        assert!(queries::get_unit_by_uuid(&conn, &bad_df.uuid)
+            .unwrap()
+            .is_none());
+        assert!(queries::get_unit_by_uuid(&conn, &good_df.uuid)
+            .unwrap()
+            .is_some());
     }
 
     /// Item 356 Q74: a dotfile inside another unit is refused as `unit init`
@@ -494,7 +485,10 @@ mod tests {
             &conn,
             &outer_df.uuid,
             "outer-unit",
-            queries::get_tenant_by_name(&conn, "alice").unwrap().unwrap().id,
+            queries::get_tenant_by_name(&conn, "alice")
+                .unwrap()
+                .unwrap()
+                .id,
             None,
             outer_path.to_str().unwrap(),
             "mtime_size",
@@ -511,7 +505,9 @@ mod tests {
             "{:?}",
             report.errors
         );
-        assert!(queries::get_unit_by_uuid(&conn, &inner_df.uuid).unwrap().is_none());
+        assert!(queries::get_unit_by_uuid(&conn, &inner_df.uuid)
+            .unwrap()
+            .is_none());
     }
 
     /// Item 356 Q73: a deleted tenant is not a target of discovery.
@@ -529,8 +525,14 @@ mod tests {
         let df = write_test_dotfile(&dir, None);
         let report = discover(&conn, &watching(tmp.path())).unwrap();
         assert_eq!(report.created, 0);
-        assert!(report.errors[0].contains("is deleted"), "{:?}", report.errors);
-        assert!(queries::get_unit_by_uuid(&conn, &df.uuid).unwrap().is_none());
+        assert!(
+            report.errors[0].contains("is deleted"),
+            "{:?}",
+            report.errors
+        );
+        assert!(queries::get_unit_by_uuid(&conn, &df.uuid)
+            .unwrap()
+            .is_none());
     }
 
     /// Item 356 Q74: the row, event and tags are one transaction: a tag that
@@ -554,11 +556,17 @@ mod tests {
         assert_eq!(report.created, 0);
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
         assert!(
-            queries::get_unit_by_uuid(&conn, &df.uuid).unwrap().is_none(),
+            queries::get_unit_by_uuid(&conn, &df.uuid)
+                .unwrap()
+                .is_none(),
             "a half-registered unit was left behind"
         );
         let events: i64 = conn
-            .query_row("SELECT COUNT(*) FROM events WHERE entity_type = 'unit'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE entity_type = 'unit'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(events, 0);
     }

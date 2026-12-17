@@ -447,8 +447,14 @@ mod tests {
             );
             for alias in MINTED_ALIASES {
                 let (pub_path, key_path) = keys::key_paths(&paths.keys_dir, "alice", alias);
-                assert!(pub_path.exists(), "round {round}: winner's {pub_path:?} gone");
-                assert!(key_path.exists(), "round {round}: winner's {key_path:?} gone");
+                assert!(
+                    pub_path.exists(),
+                    "round {round}: winner's {pub_path:?} gone"
+                );
+                assert!(
+                    key_path.exists(),
+                    "round {round}: winner's {key_path:?} gone"
+                );
             }
         }
     }

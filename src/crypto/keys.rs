@@ -763,10 +763,7 @@ pub fn generate_and_save(
     // this call created.
     let taken = |p: &Path, e: std::io::Error| -> TapectlError {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
-            TapectlError::KeyAlreadyExists(format!(
-                "{tenant_name}-{alias} ({})",
-                p.display()
-            ))
+            TapectlError::KeyAlreadyExists(format!("{tenant_name}-{alias} ({})", p.display()))
         } else {
             e.into()
         }
@@ -796,7 +793,10 @@ mod tests {
     fn the_exclusive_key_writers_never_touch_an_existing_file() {
         let tmp = TempDir::new().unwrap();
         for (name, f) in [
-            ("a.pub", save_public_key_new as fn(&Path, &str) -> std::io::Result<()>),
+            (
+                "a.pub",
+                save_public_key_new as fn(&Path, &str) -> std::io::Result<()>,
+            ),
             ("a.key", save_secret_key_new),
         ] {
             let path = tmp.path().join(name);
