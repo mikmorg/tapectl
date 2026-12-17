@@ -5514,3 +5514,38 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        raw dump's file name from an unauthenticated type label, the `catalog_snapshot` shim,
        queries.rs's repeated row mappers, `move_together`'s pre-transaction reads, `cartridge
        move`'s bare "not found".
+
+358. **Review round 8's behaviour changes.** (2026-12-17; the CTO ruled that questions of this kind, high
+     confidence and low downside, proceed on the recommendation without a confirmation, Q85-Q92.)
+     - **The cartridge prompt re-asks (Q85).** In a restore, an unrecognised answer at the "load
+       cartridge" prompt asks again and no longer abandons the restore (`parse_answer`); RESTORE.sh
+       is unchanged.
+     - **Errors after an erase carry the resume note (Q86).** In `volume rewrite`'s `finish_from`
+       (after the erase, the init and the verified write) and in `finish_confirm`'s inconclusive
+       arm, a catalog error goes through the same wrapper as its neighbours, so the operator is
+       told the cartridge is already erased and how to `--resume`.
+     - **`first_failure` says what happened (Q87).** A signal between units, or every staging
+       thread failing to start, is reported as that and as `Interrupted`, not as "an earlier unit
+       failed".
+     - **An unreadable subtree is "unreadable" (Q88).** The collection fingerprint walk reports a
+       walk or metadata error as unreadable, as `walk_directory` does, and no longer as removed
+       files.
+     - **An unreadable unit directory is an error (Q89).** `policy::resolve`, `freeze_copies_at`
+       and the shadowing scans use `try_exists()`; EACCES, EIO or ESTALE is refused with the
+       error and never read as "no dotfile" (the rule of item 105).
+     - **Three texts (Q90).** A filtered `cartridge list` that matches nothing says none matched;
+       the `cartridge retire` help loses its changelog paragraph; the `report` family's exit-status
+       help names 75 (docs/cli and man regenerated).
+     - **`location` lookups exit 75 on a busy catalog (Q91).** The known-locations lookup in
+       src/location.rs follows item 356 Q76 and no longer reads a busy catalog as "no locations
+       defined yet".
+     - **Not built (Q92):** the double `path_change` event of `collection sync` and `unit
+       discover`. Filed with: the escrow kit's stale COVER.txt and escrow-kit.html after a failed
+       run, the advisory `config check` scans turning a catalog error into "no findings", and the
+       two PATH-search loops.
+     - **Built without a ruling (item 14's class):** `cartridge list --location` trims its name as
+       its check does; one `known_locations_hint` replaces five copies; `config check` knows
+       `compression_level` and `drill_interval_days`; `policy::coverage::status_holds_slices` is
+       the Rust-side owner of the holds-slices pair, held by a second scan; the ELF program table is
+       bounded before it is allocated; `save_adopted_keypair` removes only what it wrote;
+       `recover_orphaned_sessions` counts changed rows only.
