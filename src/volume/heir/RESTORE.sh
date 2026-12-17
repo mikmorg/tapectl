@@ -1088,7 +1088,9 @@ END { if (p != "") print p "|" t "|" s "|" h }
 
 # A front index (or the seal's copy of it) is a total, ordered map: positions
 # 0, 1, 2 ... with no gap, one front_index entry at 3, one seal_marker entry
-# and it last, and (when given) exactly `total` entries. A position is written
+# and it last, and (when `total` is given, as the seal's own count is) exactly
+# `total` entries; File 3 is not held to File 0's count (volume-format-v3.md
+# section 1.2: a damaged File 0 never becomes a hard stop). A position is written
 # as a plain decimal number, with no leading zero: bash would read one as octal.
 AWK_CONSISTENT='
 BEGIN { FS = "|" }
@@ -1340,7 +1342,7 @@ try_front_index() {
   sed -n '/^\[index\]/,$p' "$WORK/front_index.stripped" >"$WORK/index.toml"
   write_held "$WORK/files_from_index.txt" "the front index's map" awk "$AWK_FILES" "$WORK/index.toml"
   [ -s "$WORK/files_from_index.txt" ] || return 1
-  awk -v total="$TOTAL_FILES" "$AWK_CONSISTENT" "$WORK/files_from_index.txt" 2>"$WORK/consistent.err" || {
+  awk "$AWK_CONSISTENT" "$WORK/files_from_index.txt" 2>"$WORK/consistent.err" || {
     note "the front index is not consistent: $(head -n 1 "$WORK/consistent.err")"
     return 1
   }
