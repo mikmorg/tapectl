@@ -268,7 +268,9 @@ fn snapshot_diff_sees_an_unstaged_same_size_edit_by_its_mtime() {
 /// Q75, U2: the lists, in text and in --json, are sorted by path.
 #[test]
 fn snapshot_diff_lists_are_sorted_by_path() {
-    let names: Vec<String> = (0..24).map(|i| format!("f{:02}.txt", (i * 7) % 24)).collect();
+    let names: Vec<String> = (0..24)
+        .map(|i| format!("f{:02}.txt", (i * 7) % 24))
+        .collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let (home, _root, d) = unit_v1(&["keep.txt"]);
     for n in &refs {
@@ -297,5 +299,29 @@ fn snapshot_diff_lists_are_sorted_by_path() {
         let mut sorted = lines.clone();
         sorted.sort();
         assert_eq!(lines, sorted, "{text}");
+    }
+}
+
+/// ADR-0012 item 356 (Q77), U5: `catalog list --version` of a purged
+/// version is refused by name, not read as an empty version.
+#[test]
+fn catalog_list_refuses_a_purged_version() {
+    let (home, _root) = unit_with_two_versions();
+    // positive control: the live version lists its files.
+    let live = ok(home.path(), &["catalog", "list", "u1", "--version", "1"]);
+    assert!(stdout(&live).contains("a.txt"), "{}", shown(&live));
+    db(home.path())
+        .execute(
+            "UPDATE snapshots SET status = 'purged' WHERE version = 1",
+            [],
+        )
+        .unwrap();
+    for extra in [vec![], vec!["--json"]] {
+        let mut args = vec!["catalog", "list", "u1", "--version", "1"];
+        args.extend(extra);
+        let out = run(home.path(), &args);
+        assert!(!out.status.success(), "{}", shown(&out));
+        let e = stderr(&out);
+        assert!(e.contains("v1") && e.contains("purged"), "{}", shown(&out));
     }
 }

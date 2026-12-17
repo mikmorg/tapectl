@@ -564,16 +564,26 @@ fn dispatch(
                 .ok_or_else(|| TapectlError::UnitNotFound(unit.clone()))?;
 
             let snapshot_id: i64 = if let Some(v) = version {
-                conn.query_row(
-                    "SELECT id FROM snapshots WHERE unit_id = ?1 AND version = ?2",
-                    params![unit_row.id, v],
-                    |row| row.get(0),
-                )
-                .map_err(|e| {
-                    crate::cli::not_found_or_db_error(e, || {
-                        TapectlError::Other(format!("snapshot v{v} not found"))
-                    })
-                })?
+                let (id, status): (i64, String) = conn
+                    .query_row(
+                        "SELECT id, status FROM snapshots WHERE unit_id = ?1 AND version = ?2",
+                        params![unit_row.id, v],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(|e| {
+                        crate::cli::not_found_or_db_error(e, || {
+                            TapectlError::Other(format!("snapshot v{v} not found"))
+                        })
+                    })?;
+                // Q77 (U5): a purged version's file list was removed; it
+                // would read as an empty version.
+                if status == "purged" {
+                    return Err(TapectlError::Other(format!(
+                        "snapshot {unit} v{v} is purged: its file list was removed, so \
+                         there is nothing to list"
+                    )));
+                }
+                id
             } else {
                 conn.query_row(
                     "SELECT id FROM snapshots WHERE unit_id = ?1 ORDER BY version DESC LIMIT 1",
