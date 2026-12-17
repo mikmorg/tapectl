@@ -5480,3 +5480,37 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        first-path event in `unit_path_history`, `copy_database_in_one_step`'s unbounded Busy retry,
        the xorshift fixture's ten copies, `copies_in_all` for the nine `copy_count_expr` spellings,
        the hand-spawned test binaries, `latest_for_stage_set`.
+
+357. **Review round 7's behaviour changes.** (2026-12-17; the CTO ratified every recommendation, Q79-Q84.)
+     - **A refused `snapshot_command` tells the truth (Q79).** When the command exits 0 but prints
+       an unusable path, the refusal says a snapshot may exist and must be released by hand. It
+       does not run `release_command` (for a path inside the live root the printed path is the
+       live data). Item 75's refusal itself is unchanged.
+     - **`stage for-location` is a session (Q80).** It gets a session log and progress, shows in
+       `status`, and carries the ssh warning, as every long command does (items 220, 347); the
+       `--quiet` help list names it, docs/cli and man are regenerated, and the U12 test covers it.
+     - **`unit tag` is one transaction (Q81).** It writes one `log_field_change` event per applied
+       change, and its dry-run lists changes sorted. An empty tag and a tag containing a comma are
+       refused (a new refusal).
+     - **Four small CLI fixes (Q82).** `config set|add|remove --json` prints through `print_json`
+       as item 212 says; `cartridge list --location` and `volume deposit list --volume` refuse an
+       unknown name instead of printing "none found" with exit 0; `location add` and `location
+       rename` refuse a name containing `,` or `=`; `location rename` prints a fixed one-line
+       reminder that `[defaults] copies_at` names locations (item 155; the config is not touched).
+     - **`db fsck --repair` counts its cascades (Q83).** The event also reports rows removed or
+       changed by cascade deletes (a `total_changes()` delta).
+     - **RESTORE.sh keeps its size and hash rules out of the front-index reader (Q84).** The Rust
+       reader's size and hash presence rules are not added to the script (it would move the pin and
+       need another u26 proof): a damaged File 3 no longer matches the seal's `front_index` hash, so
+       the heir falls back to the seal's copy. The overclaiming parity comments in tape_map.rs
+       are corrected instead.
+     - **Built without a ruling (item 14's class):** `release_if_covered` and `save_secret_key` are
+       test-only; `save_adopted_keypair` syncs its directory entry; `copy_floor` saturates; the
+       `writes` holds-slices status pair has one owner, `policy::coverage::holds_slices`, held by
+       a source scan (one named exemption: RECOVERY.md's query text, pinned byte for byte); stale
+       docs fixed. Left filed, not built: the intent of `freeable_bytes_expr` and
+       `in_service_copy_of_version_excluding` reading only `completed` writes (a range-held set
+       reads 0 freeable bytes), `cartridge_and_volumes`'s DB-error-as-unregistered message, the
+       raw dump's file name from an unauthenticated type label, the `catalog_snapshot` shim,
+       queries.rs's repeated row mappers, `move_together`'s pre-transaction reads, `cartridge
+       move`'s bare "not found".
