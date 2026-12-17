@@ -4806,7 +4806,9 @@ fn volume_info(conn: &Connection, label: &str, include_units: bool) -> Result<Vo
                 ))
             },
         )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || TapectlError::VolumeNotFound(label.to_string()))
+        })?;
 
     // The write check (#388) rides on this statement, so `volume info` sends
     // no more statements than it did (`tests/catalog_budget.rs`).

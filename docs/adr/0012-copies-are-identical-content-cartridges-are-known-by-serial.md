@@ -5418,3 +5418,37 @@ three that change no behaviour (#700). It put the four below to the CTO, who ans
      - **`quick-archive` refuses a closed volume before it stages (Q66).** A `--volume` label that
        is sealed, retired or quarantined is refused at step 0, with `collection plan`'s guard
        (#224) shared by both, not after the unit, snapshot and stage set exist.
+
+## Amendment, 2026-12-16 (later still): what review round 5 left to rule
+
+Review round 5 (master 008c0cbf) confirmed findings from four finders and refuted none; it was not
+clean (one medium, the rest low or nit). The coordinator put six questions to the CTO, who answered
+"Ratify all recommendations" (Q67 to Q72, all as recommended).
+
+355. **Review round 5's behaviour changes.** (2026-12-16.)
+     - **A deleted tenant is not a target (Q67).** `tenant reassign --to`, `unit init --tenant` and
+       `key generate`, `import` and `rotate --tenant` use one active-tenant lookup and refuse a
+       deleted tenant by name. A second `tenant delete` of the same tenant, and `tenant reassign A
+       --to A`, are refused with a clear message and log no event.
+     - **`tenant delete` refuses the operator tenant (Q68).**
+     - **`key` commands refuse bad input before they write (Q69).** `--key-type` accepts only
+       `primary` or `backup`; `--alias` is validated like any path segment (no `/`, no `..`); the
+       catalog row is inserted before the key file is written, so a refusal leaves no orphan file.
+     - **`cartridge` commands share `register`'s guards (Q70).** `cartridge edit --serial` refuses
+       a serial that is another cartridge's chip-confirmed serial, through one check shared with
+       `register`; `edit --generation G --serial S` asks the serial's consent before it commits the
+       generation; an empty barcode or serial is refused by `register`, `relabel` and `edit`.
+     - **`snapshot diff` refuses a purged version, and `--json` carries what the text shows
+       (Q71).** The facts missing from `unit init-bulk`'s and `snapshot diff`'s `--json` (and
+       `unit discover`'s, where the same gap holds) are added as new keys only. `snapshot create
+       --all-pending`'s array is left as it is.
+     - **Q72: the write-path and smaller fixes.** `quick-archive` step 0 also runs the pre-contact
+       refusal `volume write` and `collection plan` run (extends item 354 Q66). `volume rewrite
+       --with-staged`'s refusal text loses its stray runs of spaces, and its fit check counts only
+       slices still in staging (padded to the block size, as `already_staged_on_tape_bytes` does).
+       A lookup in src/cli that turns a busy catalog into "not found" exits 75 instead, as the
+       catalog's contract says. `tenant info` shows a fingerprint as `key list` does (24 characters
+       and an ellipsis, with no unguarded slice). Left filed, not built: the `sha_hex` helper's
+       twenty copies, the copied pre-contact sequence, `lbp::clear_leftover`'s missing read-back,
+       the cleaning-cartridge small-life wording, and a length cap on RESTORE.sh `load_members`
+       (it moves the RESTORE.sh pin).
