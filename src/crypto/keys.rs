@@ -45,6 +45,33 @@ pub fn save_public_key(path: &Path, public_key: &str) -> Result<()> {
     Ok(())
 }
 
+/// `save_public_key` that refuses an existing file (`O_EXCL`): the file is this
+/// call's own or the call fails and writes nothing.
+fn save_public_key_new(path: &Path, public_key: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(format!("{public_key}\n").as_bytes())
+}
+
+/// `save_secret_key` that refuses an existing file (`O_EXCL`).
+fn save_secret_key_new(path: &Path, secret_key: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(format!("{secret_key}\n").as_bytes())?;
+    crate::staging::make_durable(&file, path).map_err(|e| std::io::Error::other(e.to_string()))
+}
+
 /// Save a secret key to a file with restrictive permissions, synced with its
 /// directory entry before it returns (A-6, #613): `key rotate` deactivates the
 /// old keys once the mint returns, and a key a power loss can take would leave
@@ -731,12 +758,28 @@ pub fn generate_and_save(
         )));
     }
 
-    save_public_key(&pub_path, &kp.public_key)?;
-    if let Err(e) = save_secret_key(&key_path, &kp.secret_key) {
+    // W1 (review round 6): both files are created with O_EXCL, so a racing
+    // writer's file is never truncated, and a failure removes only the files
+    // this call created.
+    let taken = |p: &Path, e: std::io::Error| -> TapectlError {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            TapectlError::KeyAlreadyExists(format!(
+                "{tenant_name}-{alias} ({})",
+                p.display()
+            ))
+        } else {
+            e.into()
+        }
+    };
+    save_public_key_new(&pub_path, &kp.public_key).map_err(|e| taken(&pub_path, e))?;
+    if let Err(e) = save_secret_key_new(&key_path, &kp.secret_key) {
         // Item 354 Q65: no stray .pub from a pair that was never complete.
         let _ = fs::remove_file(&pub_path);
-        let _ = fs::remove_file(&key_path);
-        return Err(e);
+        // The secret file is ours to remove only if this call created it.
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(&key_path);
+        }
+        return Err(taken(&key_path, e));
     }
 
     Ok(kp)
@@ -746,6 +789,23 @@ pub fn generate_and_save(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// W1: the writers behind `generate_and_save` create exclusively: an
+    /// existing file is neither truncated nor replaced.
+    #[test]
+    fn the_exclusive_key_writers_never_touch_an_existing_file() {
+        let tmp = TempDir::new().unwrap();
+        for (name, f) in [
+            ("a.pub", save_public_key_new as fn(&Path, &str) -> std::io::Result<()>),
+            ("a.key", save_secret_key_new),
+        ] {
+            let path = tmp.path().join(name);
+            fs::write(&path, "winner\n").unwrap();
+            let e = f(&path, "loser").unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "winner\n");
+        }
+    }
 
     /// Item 336: every key tapectl mints is post-quantum.
     #[test]

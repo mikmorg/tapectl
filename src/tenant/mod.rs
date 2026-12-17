@@ -31,6 +31,9 @@ pub fn add_tenant(
     // the files and rolls the rows back, so the add can be retried
     // (`add_tenant_adopting`'s shape).
     let tx = crate::db::busy::immediate_tx(conn)?;
+    // W1: the aliases whose files THIS call wrote; the cleanup removes only
+    // those, never a racing winner's.
+    let mut written: Vec<&str> = Vec::new();
     let result = (|| -> Result<i64> {
         let tenant_id = queries::insert_tenant(&tx, name, description, is_operator)?;
         events::log_created(&tx, "tenant", tenant_id, name, None)?;
@@ -38,6 +41,7 @@ pub fn add_tenant(
         // Generate primary keypair
         let alias = "primary";
         let kp = keys::generate_and_save(&paths.keys_dir, name, alias)?;
+        written.push(alias);
         let key_id = queries::insert_key(
             &tx,
             tenant_id,
@@ -58,6 +62,7 @@ pub fn add_tenant(
         // Generate backup keypair
         let backup_alias = "backup";
         let backup_kp = keys::generate_and_save(&paths.keys_dir, name, backup_alias)?;
+        written.push(backup_alias);
         let backup_key_id = queries::insert_key(
             &tx,
             tenant_id,
@@ -79,7 +84,7 @@ pub fn add_tenant(
     })();
     let result = result.and_then(|id| tx.commit().map(|_| id).map_err(Into::into));
     if result.is_err() {
-        for alias in MINTED_ALIASES {
+        for alias in &written {
             let (pub_path, key_path) = keys::key_paths(&paths.keys_dir, name, alias);
             let _ = std::fs::remove_file(key_path);
             let _ = std::fs::remove_file(pub_path);
@@ -411,6 +416,52 @@ mod tests {
             .unwrap()
             .is_some());
         assert_eq!(std::fs::read_dir(&keys_dir).unwrap().count(), 4);
+    }
+
+    /// W1 (review round 6): two `tenant add` of one name at once. The loser
+    /// is refused and its cleanup must not delete the winner's key files.
+    #[test]
+    fn a_racing_duplicate_add_never_deletes_the_winners_keys() {
+        for round in 0..20 {
+            let tmp = TempDir::new().unwrap();
+            let paths = TapectlPaths::new(tmp.path().join(".tapectl"));
+            paths.ensure_dirs().unwrap();
+            let db = tmp.path().join("t.db");
+            drop(crate::db::open(&db).unwrap());
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let (db, paths, barrier) = (db.clone(), paths.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        let conn = crate::db::open(&db).unwrap();
+                        barrier.wait();
+                        add_tenant(&conn, &paths, "alice", None, false).map(|_| ())
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert_eq!(
+                results.iter().filter(|r| r.is_ok()).count(),
+                1,
+                "round {round}: exactly one add wins: {results:?}"
+            );
+            for alias in MINTED_ALIASES {
+                let (pub_path, key_path) = keys::key_paths(&paths.keys_dir, "alice", alias);
+                assert!(pub_path.exists(), "round {round}: winner's {pub_path:?} gone");
+                assert!(key_path.exists(), "round {round}: winner's {key_path:?} gone");
+            }
+        }
+    }
+
+    /// W1: a key file already on disk is neither overwritten nor deleted by
+    /// a refused add.
+    #[test]
+    fn a_pre_existing_key_file_survives_a_refused_add() {
+        let (conn, _tmp, paths) = fixture();
+        let (_p, key_path) = keys::key_paths(&paths.keys_dir, "alice", "backup");
+        std::fs::write(&key_path, "precious\n").unwrap();
+        add_tenant(&conn, &paths, "alice", None, false).expect_err("stray file refuses");
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "precious\n");
     }
 
     #[test]
