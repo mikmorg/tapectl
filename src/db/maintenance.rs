@@ -932,6 +932,10 @@ fn repair_foreign_key_violations(conn: &Connection) -> Result<(usize, Vec<String
     tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
 
     let mut deleted: Vec<String> = Vec::new();
+    // `total_changes()` counts the rows a delete's foreign key actions
+    // removed (ON DELETE CASCADE) or changed (SET NULL) too; the delta over
+    // what the named deletes did is what the event adds (item 357, Q83).
+    let changes_before: i64 = tx.query_row("SELECT total_changes()", [], |r| r.get(0))?;
     loop {
         // A WITHOUT ROWID table's violations come back with a NULL rowid
         // and are deleted by their foreign key instead (migration 030).
@@ -978,6 +982,13 @@ fn repair_foreign_key_violations(conn: &Connection) -> Result<(usize, Vec<String
 
     let repaired = deleted.len();
     if repaired > 0 {
+        let changes_after: i64 = tx.query_row("SELECT total_changes()", [], |r| r.get(0))?;
+        let cascaded = (changes_after - changes_before - repaired as i64).max(0);
+        let cascade_note = if cascaded > 0 {
+            format!("; cascades removed or changed {cascaded} more rows")
+        } else {
+            String::new()
+        };
         events::log_event(
             &tx,
             "system",
@@ -987,7 +998,10 @@ fn repair_foreign_key_violations(conn: &Connection) -> Result<(usize, Vec<String
             None,
             None,
             None,
-            Some(&format!("deleted {repaired}: {}", deleted.join("; "))),
+            Some(&format!(
+                "deleted {repaired}: {}{cascade_note}",
+                deleted.join("; ")
+            )),
             None,
         )?;
     }
@@ -2342,6 +2356,46 @@ mod tests {
                 "the event names each deleted row: {detail}"
             );
         }
+    }
+
+    /// Item 357 (Q83): rows a delete's cascade removed are reported by the
+    /// event too. An orphan `stage_sets` row takes its `stage_ids` rows with
+    /// it; the event names the two, not only the one.
+    #[test]
+    fn fsck_repair_event_counts_cascaded_rows() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        conn.execute(
+            "INSERT INTO stage_sets (id, snapshot_id, slice_size) VALUES (9001, 9999, 1024)",
+            [],
+        )
+        .unwrap();
+        for id in [1, 2] {
+            conn.execute(
+                "INSERT INTO stage_ids (stage_set_id, kind, id) VALUES (9001, 'u', ?1)",
+                params![id],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+
+        let report = db_fsck(&conn, true, false).unwrap();
+        assert_eq!(report.deleted, vec!["stage_sets rowid 9001".to_string()]);
+        let detail: String = conn
+            .query_row(
+                "SELECT details FROM events WHERE action = 'db_fsck_repair'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            detail.contains("cascades removed or changed 2 more rows"),
+            "{detail}"
+        );
+        let ids: i64 = conn
+            .query_row("SELECT COUNT(*) FROM stage_ids", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ids, 0, "premise: the cascade took the children");
     }
 
     /// A file-backed catalog at `db_file` holding two `writes` rows whose
