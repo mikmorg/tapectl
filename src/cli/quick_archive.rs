@@ -166,9 +166,11 @@ pub fn quick_archive(
     };
     // ...and it must be one `volume write` will accept (ADR-0012 item 354,
     // Q66): the same guard `collection plan` applies before it stages
-    // (#224), so a sealed, retired or quarantined label is refused before the
-    // unit, snapshot and stage set are made, not after.
-    crate::volume::write::write_target_guard(
+    // (#224), and the pre-contact pair `volume write` adds (an unresolved write
+    // session, a recorded seal; item 355 Q72), so a sealed, retired,
+    // quarantined or mid-write label is refused before the unit, snapshot and
+    // stage set are made, not after.
+    crate::volume::write::write_catalog_guard(
         conn,
         volume,
         volume_id,
@@ -528,6 +530,70 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM units", [], |r| r.get(0))
             .unwrap();
         assert_eq!(units, 1, "the open volume's run made its unit");
+    }
+
+    /// ADR-0012 item 355 (Q72, finding A1): step 0 also runs the catalog-only
+    /// refusals `volume write` and `collection plan` make after the target
+    /// guard (an unresolved write session, a recorded seal), so an
+    /// `initialized` volume that is mid-write or recorded sealed is refused
+    /// before any unit, snapshot or stage set exists. Positive control: the
+    /// fixture's clean volume is not refused by them (the test above).
+    #[test]
+    fn quick_archive_refuses_an_interrupted_or_seal_recorded_volume_before_creating_anything() {
+        for case in ["interrupted", "seal-recorded"] {
+            let (_tmp, paths, conn, config, src, device) = quick_archive_fixture();
+            let mut preexisting = 0;
+            if case == "interrupted" {
+                conn.execute_batch(
+                    "INSERT INTO tenants (id, name, is_operator, status) VALUES (900, 'media', 0, 'active');
+                     INSERT INTO units (id, uuid, name, tenant_id, checksum_mode, encrypt, status)
+                         VALUES (900, 'u-old', 'old', 900, 'mtime_size', 1, 'active');
+                     INSERT INTO snapshots (id, unit_id, version, status, source_path, file_count, total_size)
+                         VALUES (900, 900, 1, 'staged', '/tmp', 1, 10);
+                     INSERT INTO stage_sets (id, snapshot_id, status, slice_size) VALUES (900, 900, 'staged', 524288);
+                     INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                         SELECT 900, 900, id, 'interrupted' FROM volumes WHERE label = 'VOL-Q';",
+                )
+                .unwrap();
+                preexisting = 1;
+            } else {
+                conn.execute(
+                    "UPDATE volumes SET sealed_at = datetime('now') WHERE label = 'VOL-Q'",
+                    [],
+                )
+                .unwrap();
+            }
+            let err = quick_archive(
+                &conn,
+                &paths,
+                &config,
+                src.to_str().unwrap(),
+                "alice",
+                "VOL-Q",
+                &[],
+                Some(&device),
+                QuickArchiveOptions::default(),
+                Globals {
+                    yes: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("refused at step 0");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("unresolved write session") || msg.contains("RECORDS its seal"),
+                "{case}: {msg}"
+            );
+            for table in ["units", "snapshots", "stage_sets"] {
+                let n: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(
+                    n, preexisting,
+                    "{case}: no new {table} row before the refusal"
+                );
+            }
+        }
     }
 
     /// #132: quick-archive's `--volume` must already exist, and the failure

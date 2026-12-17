@@ -548,8 +548,10 @@ pub fn run(
                         ))
                     },
                 )
-                .map_err(|_| {
-                    TapectlError::Other(format!("no stage set for \"{name}\" v{version}"))
+                .map_err(|e| {
+                    crate::cli::not_found_or_db_error(e, || {
+                        TapectlError::Other(format!("no stage set for \"{name}\" v{version}"))
+                    })
                 })?;
 
             // Once issue #53 lets a snapshot carry several stage sets (a
@@ -897,10 +899,10 @@ fn snapshot_to_stage(
                 params![unit.id],
                 |row| row.get(0),
             )
-            .map_err(|_| {
-                TapectlError::Other(format!(
+            .map_err(|e| {
+                crate::cli::not_found_or_db_error(e, || TapectlError::Other(format!(
                     "no unstaged snapshot for unit \"{name}\" — run `tapectl snapshot create {name}` first if the contents changed, or re-stage an existing version with `tapectl stage create {name} --version <N>` (`tapectl snapshot list --unit {name}` shows them)"
-                ))
+                )))
             })?
         }
         Some(v) => {
@@ -913,8 +915,12 @@ fn snapshot_to_stage(
                     params![unit.id, v],
                     |row| row.get(0),
                 )
-                .map_err(|_| {
-                    TapectlError::Other(format!("unit \"{name}\" has no snapshot at version {v}"))
+                .map_err(|e| {
+                    crate::cli::not_found_or_db_error(e, || {
+                        TapectlError::Other(format!(
+                            "unit \"{name}\" has no snapshot at version {v}"
+                        ))
+                    })
                 })?;
 
             let stage_sets: Vec<(i64, String)> = conn

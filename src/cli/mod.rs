@@ -978,9 +978,61 @@ pub(crate) fn refuse_dry_run(command: &str, why: &str) -> crate::error::TapectlE
     ))
 }
 
+/// The error for a catalog lookup that found no row: `not_found()` when the
+/// database said "no rows", the database's own error otherwise, so a busy
+/// catalog reaches `main` as such and exits 75 (item 355 Q72, finding U10)
+/// instead of reading as a missing entity with exit 2.
+pub(crate) fn not_found_or_db_error(
+    e: rusqlite::Error,
+    not_found: impl FnOnce() -> crate::error::TapectlError,
+) -> crate::error::TapectlError {
+    match e {
+        rusqlite::Error::QueryReturnedNoRows => not_found(),
+        other => other.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 355 (Q72), finding U10: a lookup that found nothing keeps its own
+    /// words; a busy catalog (and any other database error) is passed on as
+    /// the database error, which `main` maps to exit 75 when busy.
+    #[test]
+    fn a_lookup_error_is_not_found_only_for_no_rows() {
+        let missing = not_found_or_db_error(rusqlite::Error::QueryReturnedNoRows, || {
+            crate::error::TapectlError::Other("thing not found".into())
+        });
+        assert_eq!(missing.to_string(), "thing not found");
+        assert!(!crate::db::busy::is_busy_error(&missing));
+
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        let err = not_found_or_db_error(busy, || {
+            crate::error::TapectlError::Other("thing not found".into())
+        });
+        assert!(crate::db::busy::is_busy_error(&err), "{err:?}");
+        assert!(crate::db::busy::is_catalog_busy(&anyhow::Error::from(err)));
+    }
+
+    /// The call sites: a real missing row still says "not found" (the control
+    /// for the test above), here through `location info`.
+    #[test]
+    fn location_info_of_a_missing_location_still_says_not_found() {
+        let conn = crate::db::open_memory().unwrap();
+        let err = crate::cli::location::run(
+            &conn,
+            &crate::cli::location::LocationCommands::Info {
+                name: "nowhere".into(),
+            },
+            Globals::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "location \"nowhere\" not found");
+    }
 
     /// `tapectl completions SHELL`'s script, as `main` generates it.
     fn completion_script(shell: clap_complete::Shell) -> String {

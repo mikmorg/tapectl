@@ -891,7 +891,11 @@ pub fn run(
                     params![name],
                     |row| row.get(0),
                 )
-                .map_err(|_| TapectlError::Other(format!("archive set \"{name}\" not found")))?;
+                .map_err(|e| {
+                    crate::cli::not_found_or_db_error(e, || {
+                        TapectlError::Other(format!("archive set \"{name}\" not found"))
+                    })
+                })?;
 
             // Issue #241: every validation and the existence lookup just
             // above already refuse what the real edit would refuse; a dry run

@@ -7,7 +7,8 @@
 //!
 //! The predicate and its texts live in one place,
 //! [`crate::volume::write::precontact_refusal`]; this module only names it
-//! for the collection layer, and its tests drive both entry points over one
+//! for the collection layer (`collection plan` and `quick-archive` reach it
+//! through [`crate::volume::write::write_catalog_guard`]), and its tests drive both entry points over one
 //! catalog so they cannot drift apart.
 
 use rusqlite::Connection;

@@ -515,6 +515,14 @@ impl DestinationBudget {
 /// second retained batch's `Layout` is never built until its own `volume
 /// write` runs.
 pub(super) fn already_staged_on_tape_bytes(conn: &Connection) -> Result<u64> {
+    staged_on_tape_bytes_excluding(conn, &[])
+}
+
+/// [`already_staged_on_tape_bytes`] leaving out the named stage sets: `volume
+/// rewrite --with-staged` sizes what rides along beside the live slices, which
+/// are already counted (item 355 Q72, W2). One query, so the two cannot count
+/// differently.
+pub(crate) fn staged_on_tape_bytes_excluding(conn: &Connection, exclude: &[i64]) -> Result<u64> {
     // Padding is applied per-slice, not to the aggregate sum: summing first
     // and padding once would round a batch of small slices up only a single
     // time instead of once per slice, understating the total in a way
@@ -522,16 +530,17 @@ pub(super) fn already_staged_on_tape_bytes(conn: &Connection) -> Result<u64> {
     // summing). So this reads every live slice's raw bytes and pads each
     // individually before adding it in.
     let mut stmt = conn.prepare(
-        "SELECT sl.encrypted_bytes
+        "SELECT ss.id, sl.encrypted_bytes
          FROM stage_sets ss
          JOIN stage_slices sl ON sl.stage_set_id = ss.id
          WHERE ss.status = 'staged' AND sl.staging_path IS NOT NULL",
     )?;
     let total: u64 = stmt
-        .query_map([], |r| r.get::<_, i64>(0))?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<std::result::Result<Vec<_>, _>>()?
         .into_iter()
-        .map(|bytes| pad_to_blocks(bytes.max(0) as u64, BLOCK_SIZE))
+        .filter(|(id, _)| !exclude.contains(id))
+        .map(|(_, bytes)| pad_to_blocks(bytes.max(0) as u64, BLOCK_SIZE))
         .sum();
     Ok(total)
 }
@@ -551,6 +560,28 @@ fn riding_stage_set_ids(conn: &Connection) -> Result<Vec<i64>> {
         .query_map([], |r| r.get(0))?
         .collect::<std::result::Result<Vec<i64>, _>>()?;
     Ok(ids)
+}
+
+/// The refusal for a destination label no volume carries (ADR-0012 item
+/// 216): most often a fresh cartridge not yet initialized, so it says how.
+/// It keeps `volume not found`, which scripts route on, and suggests no
+/// near label: the next label is near the last one by design.
+fn uninitialized_destination(label: &str) -> TapectlError {
+    TapectlError::Other(format!(
+        "volume not found: {label} — a destination volume must already be initialized: \
+         load a blank cartridge, run `tapectl volume init {label}`, then run this command \
+         again"
+    ))
+}
+
+/// [`uninitialized_destination`] for `collection run`, which can initialize
+/// its destination itself (ADR-0012 items 210 and 220).
+fn uninitialized_run_destination(label: &str) -> TapectlError {
+    TapectlError::Other(format!(
+        "volume not found: {label} — a destination volume must already be initialized: \
+         load a blank cartridge, and run `tapectl volume init {label}` then this command \
+         again, or pass --init to this command to initialize it first"
+    ))
 }
 
 /// Resolve `collection run`'s budget from the destination volumes' own
@@ -618,28 +649,6 @@ fn riding_stage_set_ids(conn: &Connection) -> Result<Vec<i64>> {
 /// no drive has touched anything yet. `destination_budget` has no business
 /// asking that question, so it has no reason to share the query that asks
 /// it.
-/// The refusal for a destination label no volume carries (ADR-0012 item
-/// 216): most often a fresh cartridge not yet initialized, so it says how.
-/// It keeps `volume not found`, which scripts route on, and suggests no
-/// near label: the next label is near the last one by design.
-fn uninitialized_destination(label: &str) -> TapectlError {
-    TapectlError::Other(format!(
-        "volume not found: {label} — a destination volume must already be initialized: \
-         load a blank cartridge, run `tapectl volume init {label}`, then run this command \
-         again"
-    ))
-}
-
-/// [`uninitialized_destination`] for `collection run`, which can initialize
-/// its destination itself (ADR-0012 items 210 and 220).
-fn uninitialized_run_destination(label: &str) -> TapectlError {
-    TapectlError::Other(format!(
-        "volume not found: {label} — a destination volume must already be initialized: \
-         load a blank cartridge, and run `tapectl volume init {label}` then this command \
-         again, or pass --init to this command to initialize it first"
-    ))
-}
-
 pub fn destination_budget(
     conn: &Connection,
     config: &Config,
@@ -690,23 +699,13 @@ pub fn destination_budget_moving_to(
         //
         // ADR-0012's 2026-09-17 amendment (issue #242): same distinguishable
         // two-part refusal as `volume_write` -- see its comment for why.
-        crate::volume::write::write_target_guard(
+        crate::volume::write::write_catalog_guard(
             conn,
             label,
             volume_id,
             &status,
             &observed_condition,
         )?;
-        // The other two catalog-only refusals `volume_write` makes before it
-        // touches anything (issue #475), in its order: an unresolved write
-        // session (a retry after an interrupted write is `volume resume`'s,
-        // not a fresh run's) and a recorded seal. Without them a `collection
-        // run --label L` retried after an interrupted write planned, staged
-        // for hours, and was only then refused -- the late refusal #224
-        // removed for the other two.
-        if let Some(refusal) = super::precheck::refusal(conn, label, volume_id)? {
-            return Err(TapectlError::Other(refusal));
-        }
         // Copy distinctness (ADR-0012 2026-10-07 item 26, issue #144), the
         // check `volume_write` makes at its plan time, made here against the
         // stage sets that are already staged and will ride along — the

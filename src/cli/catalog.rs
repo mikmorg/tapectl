@@ -569,14 +569,22 @@ fn dispatch(
                     params![unit_row.id, v],
                     |row| row.get(0),
                 )
-                .map_err(|_| TapectlError::Other(format!("snapshot v{v} not found")))?
+                .map_err(|e| {
+                    crate::cli::not_found_or_db_error(e, || {
+                        TapectlError::Other(format!("snapshot v{v} not found"))
+                    })
+                })?
             } else {
                 conn.query_row(
                     "SELECT id FROM snapshots WHERE unit_id = ?1 ORDER BY version DESC LIMIT 1",
                     params![unit_row.id],
                     |row| row.get(0),
                 )
-                .map_err(|_| TapectlError::Other("no snapshots found".into()))?
+                .map_err(|e| {
+                    crate::cli::not_found_or_db_error(e, || {
+                        TapectlError::Other("no snapshots found".into())
+                    })
+                })?
             };
 
             let mut stmt = conn.prepare(&format!(
