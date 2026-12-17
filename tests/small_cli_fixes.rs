@@ -36,6 +36,33 @@ fn cartridge_list_refuses_an_unknown_location() {
     assert!(stderr(&out).contains("nowhere"), "{}", shown(&out));
 }
 
+/// Round 8 U1/A2: a padded `--location` is trimmed for the check AND the
+/// filter, as `report needs` does; the cartridge at "shed" is listed.
+#[test]
+fn cartridge_list_trims_a_padded_location() {
+    let h = home();
+    ok(h.path(), &["location", "add", "shed"]);
+    ok(
+        h.path(),
+        &[
+            "cartridge",
+            "register",
+            "--barcode",
+            "A100L6",
+            "--generation",
+            "LTO-6",
+        ],
+    );
+    ok(h.path(), &["cartridge", "move", "A100L6", "--to", "shed"]);
+    for loc in ["shed", " shed "] {
+        let out = ok(
+            h.path(),
+            &["cartridge", "list", "--location", loc, "--json"],
+        );
+        assert!(stdout(&out).contains("A100L6"), "{loc:?}: {}", shown(&out));
+    }
+}
+
 /// U3: an unknown `--volume` is an error; with no filter it still lists.
 #[test]
 fn deposit_list_refuses_an_unknown_volume() {

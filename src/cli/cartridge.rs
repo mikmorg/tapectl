@@ -689,7 +689,10 @@ pub fn run(
             }
             // ADR-0012 item 357 (Q82): an unknown --location is an error,
             // never an empty list.
-            if let Some(x) = location.as_deref().map(str::trim) {
+            // The check and the filter use the same trimmed name (as
+            // `report needs` does).
+            let location = location.as_deref().map(str::trim);
+            if let Some(x) = location {
                 let known: Vec<String> = conn
                     .prepare("SELECT name FROM locations ORDER BY name")?
                     .query_map([], |r| r.get(0))?
@@ -706,7 +709,7 @@ pub fn run(
                     )));
                 }
             }
-            let rows = cartridge_rows(conn, status.as_deref(), location.as_deref())?;
+            let rows = cartridge_rows(conn, status.as_deref(), location)?;
             if json_output {
                 println!(
                     "{}",
