@@ -532,15 +532,16 @@ pub(crate) fn under_copied_units(
 /// and which stage sets `clean_staging` is allowed to consider, never
 /// whether any of them may be released.
 pub fn unit_ids_written_to(conn: &Connection, volume_label: &str) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT DISTINCT sn.unit_id
          FROM writes w
          JOIN volumes v ON v.id = w.volume_id
          JOIN stage_sets ss ON ss.id = w.stage_set_id
          JOIN snapshots sn ON sn.id = ss.snapshot_id
-         WHERE v.label = ?1 AND w.status IN ('completed', 'range')
+         WHERE v.label = ?1 AND {}
          ORDER BY sn.unit_id",
-    )?;
+        crate::policy::coverage::holds_slices("w")
+    ))?;
     let ids = stmt
         .query_map(params![volume_label], |row| row.get(0))?
         .collect::<std::result::Result<Vec<i64>, _>>()?;

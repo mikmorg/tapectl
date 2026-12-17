@@ -1342,7 +1342,7 @@ pub fn tape_only_multiplier(config: &crate::config::Config, unit_status: &str) -
 /// it a count of distinct places: those are not multiplied (ADR-0012
 /// 2026-10-12 item 46).
 pub fn copy_floor(config: &crate::config::Config, base: i64, unit_status: &str) -> i64 {
-    base * tape_only_multiplier(config, unit_status)
+    base.saturating_mul(tape_only_multiplier(config, unit_status))
 }
 
 /// The suffix a copy floor's message carries when the multiplier raised it:
