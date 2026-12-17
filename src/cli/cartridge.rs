@@ -693,17 +693,9 @@ pub fn run(
             // `report needs` does).
             let location = location.as_deref().map(str::trim);
             if let Some(x) = location {
-                let known: Vec<String> = conn
-                    .prepare("SELECT name FROM locations ORDER BY name")?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<std::result::Result<_, _>>()?;
+                let known = crate::location::known_location_names(conn)?;
                 if !known.iter().any(|k| k == x) {
-                    let list = if known.is_empty() {
-                        "no locations are defined yet — add one with `tapectl location add <NAME>`"
-                            .to_string()
-                    } else {
-                        format!("known locations: {}", known.join(", "))
-                    };
+                    let list = crate::location::known_locations_hint(&known);
                     return Err(crate::error::TapectlError::Other(format!(
                         "location \"{x}\" not found ({list})"
                     )));

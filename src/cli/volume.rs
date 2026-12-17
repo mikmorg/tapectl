@@ -1792,16 +1792,8 @@ pub(crate) fn check_move_destination(conn: &Connection, location: &str) -> Resul
         ))),
         Some(_) => Ok(()),
         None => {
-            let mut stmt = conn.prepare("SELECT name FROM locations ORDER BY name")?;
-            let known: Vec<String> = stmt
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            let list = if known.is_empty() {
-                "no locations are defined yet — add one with `tapectl location add <NAME>`"
-                    .to_string()
-            } else {
-                format!("known locations: {}", known.join(", "))
-            };
+            let known = crate::location::known_location_names(conn)?;
+            let list = crate::location::known_locations_hint(&known);
             Err(TapectlError::Other(format!(
                 "--move-to location \"{name}\" not found ({list}). Nothing was written."
             )))
