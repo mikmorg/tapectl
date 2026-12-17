@@ -69,13 +69,10 @@ fn move_together(
         )
         .optional()?
         .ok_or_else(|| {
+            // Kept as it was: a failing list reads as "none defined" here
+            // (A3: whether a busy catalog should go up as 75 is the CTO's call).
             let known = known_location_names(conn).unwrap_or_default();
-            let list = if known.is_empty() {
-                "no locations are defined yet — add one with `tapectl location add <NAME>`"
-                    .to_string()
-            } else {
-                format!("known locations: {}", known.join(", "))
-            };
+            let list = crate::location::known_locations_hint(&known);
             TapectlError::Other(format!("location \"{location_name}\" not found ({list})"))
         })?;
 
@@ -301,7 +298,18 @@ fn resolve_location_name(conn: &Connection, location_id: Option<i64>) -> Result<
         .optional()?)
 }
 
-fn known_location_names(conn: &Connection) -> Result<Vec<String>> {
+/// The parenthesised tail of every "location ... not found" refusal: the
+/// registered names, or how to add the first one. The one spelling (round 8
+/// U2/A3); each caller adds its own prefix and suffix.
+pub(crate) fn known_locations_hint(known: &[String]) -> String {
+    if known.is_empty() {
+        "no locations are defined yet — add one with `tapectl location add <NAME>`".to_string()
+    } else {
+        format!("known locations: {}", known.join(", "))
+    }
+}
+
+pub(crate) fn known_location_names(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare("SELECT name FROM locations ORDER BY name")?;
     let names = stmt
         .query_map([], |row| row.get(0))?

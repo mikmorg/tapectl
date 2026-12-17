@@ -75,16 +75,8 @@ pub fn check_location(conn: &Connection, config: &Config, location: &str) -> Res
         Some("warehouse") => Err(TapectlError::Other(warehouse_refusal(conn, config, name)?)),
         Some(_) => Ok(name.to_string()),
         None => {
-            let known: Vec<String> = conn
-                .prepare("SELECT name FROM locations ORDER BY name")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            let list = if known.is_empty() {
-                "no locations are defined yet — add one with `tapectl location add <NAME>`"
-                    .to_string()
-            } else {
-                format!("known locations: {}", known.join(", "))
-            };
+            let known = crate::location::known_location_names(conn)?;
+            let list = crate::location::known_locations_hint(&known);
             Err(TapectlError::Other(format!(
                 "location \"{name}\" not found ({list}). Nothing was staged or written."
             )))
