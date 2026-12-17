@@ -299,7 +299,7 @@ fn unheld_reasons(
             "is given up, retired or erased".to_string()
         } else if t.position_status == "pending" {
             "planned it, but its tape ended before it".to_string()
-        } else if t.write_status != "completed" && t.write_status != "range" {
+        } else if !crate::policy::coverage::status_holds_slices(&t.write_status) {
             format!("holds it in a write that is {}", t.write_status)
         } else if t.position_status != "written" {
             format!("records it {}", t.position_status)

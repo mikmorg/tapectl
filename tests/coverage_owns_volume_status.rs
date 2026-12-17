@@ -966,6 +966,64 @@ fn scan_holds_slices_literal(src: &str) -> Vec<String> {
     out
 }
 
+/// Every production line of `src` that spells `"completed"` and `"range"`
+/// (double-quoted, the Rust twin of the SQL pair) side by side, as `line: text`.
+fn scan_holds_slices_rust(src: &str) -> Vec<String> {
+    production(src)
+        .text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| {
+            !l.trim_start().starts_with("//")
+                && l.contains("\"completed\"")
+                && l.contains("\"range\"")
+        })
+        .map(|(i, l)| format!("{}: {}", i + 1, l.trim()))
+        .collect()
+}
+
+#[test]
+fn no_rust_holds_slices_status_pair_outside_policy_coverage() {
+    let tree = tree();
+    let (mut found, mut files) = (Vec::new(), 0);
+    for (path, src) in &tree.files {
+        if rel(path) == COVERAGE || tree.test_only.contains(path) {
+            continue;
+        }
+        files += 1;
+        for hit in scan_holds_slices_rust(src) {
+            found.push(format!("{}:{hit}", rel(path)));
+        }
+    }
+    assert!(files > 150, "scanned only {files} files");
+    assert!(
+        found.is_empty(),
+        "the \"completed\"/\"range\" pair outside policy::coverage (A1): use \
+         coverage::status_holds_slices.\n{}",
+        found.join("\n")
+    );
+}
+
+/// Positive control: the planted Rust twins are seen; comments, test code
+/// and one status alone are not.
+#[test]
+fn the_rust_holds_slices_scan_sees_a_planted_pair() {
+    let planted = r##"
+fn a(s: &str) -> bool { s == "completed" || s == "range" }
+fn b(s: &str) -> bool { s != "range" && s != "completed" }
+"##;
+    assert_eq!(scan_holds_slices_rust(planted).len(), 2);
+    let not_it = r##"
+// s == "completed" || s == "range"
+fn c(s: &str) -> bool { s == "completed" }
+#[cfg(test)]
+mod tests {
+    fn t(s: &str) -> bool { s == "completed" || s == "range" }
+}
+"##;
+    assert!(scan_holds_slices_rust(not_it).is_empty());
+}
+
 #[test]
 fn no_holds_slices_status_pair_outside_policy_coverage() {
     let tree = tree();

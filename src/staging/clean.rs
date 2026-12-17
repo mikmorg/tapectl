@@ -219,7 +219,10 @@ pub(crate) fn release_blocker(conn: &Connection, stage_set_id: i64) -> Result<Re
     if statuses.is_empty() {
         return Ok(ReleaseBlocker::NeverWritten);
     }
-    if statuses.iter().all(|s| s == "completed" || s == "range") {
+    if statuses
+        .iter()
+        .all(|s| crate::policy::coverage::status_holds_slices(s))
+    {
         return Ok(ReleaseBlocker::None);
     }
 
