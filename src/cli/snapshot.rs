@@ -869,11 +869,19 @@ pub fn snapshot_diff(
     let mut modified = Vec::new();
     let mut unchanged = 0;
 
-    for (path, (size2, hash2)) in &files2 {
+    for (path, (size2, mtime2, hash2)) in &files2 {
         match files1.get(path) {
             None => added.push((path.clone(), *size2)),
-            Some((size1, hash1)) => {
-                if hash1 != hash2 || size1 != size2 {
+            Some((size1, mtime1, hash1)) => {
+                // Q75: a hash is compared only when both sides have one (a
+                // version is hashed when it is staged, not when it is
+                // snapshotted); otherwise the dirty check's own rule, size
+                // and mtime.
+                let differs = match (hash1, hash2) {
+                    (Some(h1), Some(h2)) => h1 != h2 || size1 != size2,
+                    _ => size1 != size2 || mtime1 != mtime2,
+                };
+                if differs {
                     modified.push((path.clone(), *size1, *size2));
                 } else {
                     unchanged += 1;
@@ -931,9 +939,10 @@ pub fn snapshot_diff(
 fn get_file_map(
     conn: &Connection,
     snapshot_id: i64,
-) -> Result<std::collections::HashMap<String, (i64, Option<String>)>> {
+) -> Result<std::collections::BTreeMap<String, (i64, Option<i64>, Option<String>)>> {
+    // A BTreeMap: the lists come out sorted by path (Q75).
     let mut stmt = conn.prepare(&format!(
-        "SELECT p.path, fv.size_bytes, fv.sha256 FROM {}
+        "SELECT p.path, fv.size_bytes, fv.mtime_ns, fv.sha256 FROM {}
          WHERE fv.snapshot_id = ?1 AND fv.kind <> 0",
         crate::db::files::VERSION_FILES
     ))?;
@@ -943,11 +952,12 @@ fn get_file_map(
                 row.get::<_, String>(0)?,
                 (
                     row.get::<_, i64>(1)?,
-                    crate::db::files::sha256_column(row.get(2)?),
+                    row.get::<_, Option<i64>>(2)?,
+                    crate::db::files::sha256_column(row.get(3)?),
                 ),
             ))
         })?
-        .collect::<std::result::Result<std::collections::HashMap<_, _>, _>>()?;
+        .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()?;
     Ok(map)
 }
 
