@@ -586,12 +586,13 @@ fn recover_orphaned_sessions(conn: &Connection, db_path: &Path) -> Result<()> {
     let mut crashed = 0u64;
     for stage_set_id in staging_ids {
         if crate::staging::lock::is_crashed(db_path, stage_set_id) {
-            conn.execute(
+            // Count only rows this UPDATE changed: a concurrent open that
+            // got there first leaves 0 here, and must not log the event too.
+            crashed += conn.execute(
                 "UPDATE stage_sets SET status = 'failed'
                  WHERE id = ?1 AND status = 'staging'",
                 [stage_set_id],
-            )?;
-            crashed += 1;
+            )? as u64;
         }
     }
     if crashed > 0 {
@@ -843,6 +844,42 @@ mod tests {
             .unwrap();
         // In-memory databases use "memory" journal mode, but WAL was requested
         assert!(mode == "wal" || mode == "memory");
+    }
+
+    /// T3-7: a stage set whose UPDATE changes no row (another open's sweep
+    /// got there first) is not counted as recovered, and logs no event.
+    /// A `RAISE(IGNORE)` trigger stands in for the winning process.
+    #[test]
+    fn t3_7_recovery_counts_only_rows_it_changed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("t37.db");
+        let conn = open(&db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute(
+            "INSERT INTO stage_sets (id, snapshot_id, status, slice_size)
+             VALUES (7, 1, 'staging', 524288)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER t37_ignore BEFORE UPDATE ON stage_sets
+             BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+        let events = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM events WHERE action = 'crash_recovery'
+                   AND field = 'stage_sets.status'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        recover_orphaned_sessions(&conn, &db_path).unwrap();
+        assert_eq!(events(&conn), 0, "no row changed, so nothing recovered");
+        conn.execute_batch("DROP TRIGGER t37_ignore").unwrap();
+        recover_orphaned_sessions(&conn, &db_path).unwrap();
+        assert_eq!(events(&conn), 1, "a real recovery still logs once");
     }
 
     fn user_version(conn: &Connection) -> i64 {

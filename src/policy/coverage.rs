@@ -747,6 +747,14 @@ impl Partition<'_> {
 /// keeps its own spelling.
 const HOLDS_SLICES: [&str; 2] = ["completed", "range"];
 
+/// A write status's Rust-side twin of [`holds_slices`]: `status` is one
+/// whose slices can count. The one Rust spelling of the pair (A1;
+/// `tests/coverage_owns_volume_status.rs` bans `"completed"`/`"range"`
+/// side by side elsewhere).
+pub fn status_holds_slices(status: &str) -> bool {
+    HOLDS_SLICES.contains(&status)
+}
+
 /// `{write_alias}`'s status is one whose slices can count: `completed` or
 /// `range`.
 pub fn holds_slices(write_alias: &str) -> String {
