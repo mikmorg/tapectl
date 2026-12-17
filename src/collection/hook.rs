@@ -56,14 +56,23 @@ pub fn take_snapshot(lib: &CollectionConfig) -> Result<Option<Held>> {
     };
     let root = super::canonical_root(lib)?;
     // The refusal names the command and, when it ran, what it said on stderr.
-    let refuse = |what: String, output: Option<&Output>| -> TapectlError {
+    // `ran_ok` is true once the command exited 0: it may then have taken a
+    // snapshot whose path we cannot use, so the text must not say otherwise.
+    let refuse_with = |what: String, output: Option<&Output>, ran_ok: bool| -> TapectlError {
+        let tail = if ran_ok {
+            "The run is refused before any unit is read; nothing was staged. The command ran \
+             to success, so a snapshot may exist; release_command was not run because no \
+             usable snapshot path was printed, so release it by hand."
+        } else {
+            "The run is refused before any unit is read; nothing was snapshotted or staged."
+        };
         TapectlError::Other(format!(
-            "collection \"{}\": snapshot_command `{command}` {what}.{}\nThe run is refused \
-             before any unit is read; nothing was snapshotted or staged.",
+            "collection \"{}\": snapshot_command `{command}` {what}.{}\n{tail}",
             lib.name,
             output.map(stderr_of).unwrap_or_default()
         ))
     };
+    let refuse = |what: String, output: Option<&Output>| refuse_with(what, output, false);
 
     let output = crate::progress::waited(
         || format!("collection \"{}\" snapshot_command", lib.name),
@@ -74,6 +83,8 @@ pub fn take_snapshot(lib: &CollectionConfig) -> Result<Option<Held>> {
         return Err(refuse(format!("failed ({})", output.status), Some(&output)));
     }
     echo_stderr(&output);
+    // From here the command succeeded.
+    let refuse = |what: String, output: Option<&Output>| refuse_with(what, output, true);
 
     let stdout = String::from_utf8(output.stdout.clone()).map_err(|_| {
         refuse(

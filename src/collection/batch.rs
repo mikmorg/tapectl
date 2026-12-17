@@ -2069,12 +2069,25 @@ mod tests {
             let mut lib = w.lib("", Some(&release));
             lib.snapshot_command = Some(command.clone());
             let err = w.stage(&lib, true).expect_err(what).to_string();
-            for needle in needles.iter().map(String::as_str).chain([
-                "snapshot_command",
-                command.as_str(),
-                "nothing was snapshotted or staged",
-            ]) {
+            // A command that exited non-zero took nothing; one that exited 0
+            // and printed an unusable path may have (item 357, Q79).
+            let tail: &[&str] = if what == "non-zero exit" {
+                &["nothing was snapshotted or staged"]
+            } else {
+                &["a snapshot may exist", "by hand"]
+            };
+            for needle in needles.iter().map(String::as_str).chain(
+                ["snapshot_command", command.as_str()]
+                    .into_iter()
+                    .chain(tail.iter().copied()),
+            ) {
                 assert!(err.contains(needle), "{what}: {needle}: {err}");
+            }
+            if what != "non-zero exit" {
+                assert!(
+                    !err.contains("nothing was snapshotted"),
+                    "{what}: false claim: {err}"
+                );
             }
             assert_eq!(w.count("snapshots"), 0, "{what}: no unit was read");
             assert_eq!(w.count("stage_sets"), 0, "{what}");
