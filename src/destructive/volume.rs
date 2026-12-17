@@ -44,7 +44,9 @@ pub(crate) fn plan_retire(conn: &Connection, label: &str, dry_run: bool) -> Resu
             params![label],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || TapectlError::VolumeNotFound(label.to_string()))
+        })?;
 
     // Issue #461: a live session on this volume (a write, a resume, a
     // verify, a re-confirm) records the volume's status when it finishes, so

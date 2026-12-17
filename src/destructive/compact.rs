@@ -41,7 +41,9 @@ pub(crate) fn plan_finish(conn: &Connection, label: &str) -> Result<CompactFinis
             params![label],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || TapectlError::VolumeNotFound(label.to_string()))
+        })?;
 
     // Issue #461: as `volume retire` — a live session on the source volume
     // refuses this retirement, without waiting and before anything is

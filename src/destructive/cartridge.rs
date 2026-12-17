@@ -270,7 +270,11 @@ pub(crate) fn plan_retire(
             params![barcode],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::Other(format!("cartridge \"{barcode}\" not found"))
+            })
+        })?;
 
     if status == "retired_permanent" {
         return Ok(CartridgeRetirePlan::AlreadyRetired { status });
@@ -520,7 +524,11 @@ pub(crate) fn plan_mark_erased(
             params![barcode],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::Other(format!("cartridge \"{barcode}\" not found"))
+            })
+        })?;
 
     // ADR-0011 (corrected 2026-09-14): `cartridge unretire` REPLACED
     // mark-erased as the way back from `retired_permanent` -- the
@@ -722,7 +730,11 @@ pub(crate) fn plan_unretire(
             params![barcode],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::Other(format!("cartridge \"{barcode}\" not found"))
+            })
+        })?;
 
     if status != "retired_permanent" {
         return Err(TapectlError::Other(format!(

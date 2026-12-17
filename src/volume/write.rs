@@ -958,7 +958,9 @@ fn volume_media(conn: &Connection, volume_id: i64, label: &str) -> Result<(i64, 
         params![volume_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
-    .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))
+    .map_err(|e| {
+        crate::cli::not_found_or_db_error(e, || TapectlError::VolumeNotFound(label.to_string()))
+    })
 }
 
 /// What File 0's `[media]` says about the cartridge's identity: the serial
@@ -1214,7 +1216,9 @@ fn volume_write_contacted<'c>(
             params![label],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || TapectlError::VolumeNotFound(label.to_string()))
+        })?;
 
     // Issue #376: the volume's session lock, held from here through plan,
     // execute, seal and confirm (`finish_session` runs inside this
@@ -2984,7 +2988,9 @@ fn volume_resume_contacted<'c>(
             params![label],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || TapectlError::VolumeNotFound(label.to_string()))
+        })?;
 
     // Issue #376: same session lock as `volume_write`, held through the
     // resumed session's confirm. A live writer on this volume is refused
@@ -5238,7 +5244,9 @@ pub fn stopped_write(conn: &Connection, label: &str) -> Result<StoppedWrite> {
             params![label],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || TapectlError::VolumeNotFound(label.to_string()))
+        })?;
     if !coverage::is_write_target(&status, &condition) {
         return Ok(StoppedWrite::Other);
     }
@@ -23268,5 +23276,25 @@ mod layout_3_tables_tests {
             );
         }
         assert!(positions.iter().all(|e| e.type_label != "file_table"));
+    }
+}
+
+/// ADR-0012 item 356 (Q76), finding U3: a busy catalog is not "volume not
+/// found" on the write path's lookups.
+#[cfg(test)]
+mod busy_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_catalog_is_not_a_missing_volume() {
+        let (_dir, _writer, conn) = crate::cli::busy_catalog::pair();
+        let err = volume_media(&conn, 1, "L6-0001").err().expect("an error");
+        crate::cli::busy_catalog::assert_busy(&err);
+        // Control: a catalog that answers, with no such row, says not found.
+        let ok = crate::db::open_memory().unwrap();
+        assert!(matches!(
+            volume_media(&ok, 1, "L6-0001").err().expect("an error"),
+            TapectlError::VolumeNotFound(_)
+        ));
     }
 }
