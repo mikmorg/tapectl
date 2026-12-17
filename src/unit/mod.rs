@@ -215,6 +215,24 @@ pub struct NewUnit {
     pub tags: Vec<String>,
 }
 
+/// A unit's own root as text, or the refusal that names it. A unit's root is
+/// configuration text and stays UTF-8 (ADR-0012 item 297, #569): what is
+/// inside a unit is carried by its bytes, the root it is registered under is
+/// not. Refused by name, never converted lossily. The one refusal `unit
+/// init`, `unit init --bulk`, `collection sync` and `unit discover` share
+/// (item 354 Q64).
+pub(crate) fn utf8_root_or_refuse(path: &std::path::Path) -> Result<String> {
+    match path.to_str() {
+        Some(s) => Ok(s.to_string()),
+        None => Err(TapectlError::Other(format!(
+            "cannot register {}: the unit's own folder path is not valid UTF-8, and a unit's \
+             root is recorded as text (names inside a unit may be any bytes). Rename the \
+             folder, or register it through a link whose path is UTF-8.",
+            crate::volume::index::escape_os(path.as_os_str())
+        ))),
+    }
+}
+
 /// Every check [`register_unit`] makes before it writes, in its order.
 pub fn plan_new_unit(
     conn: &Connection,
@@ -227,17 +245,7 @@ pub fn plan_new_unit(
 ) -> Result<NewUnit> {
     let abs_path = std::fs::canonicalize(dir_path)
         .map_err(|_| TapectlError::UnitPathNotFound(dir_path.to_string()))?;
-    // A unit's own root is configuration text and stays UTF-8 (ADR-0012 item
-    // 297, #569): what is inside a unit is carried by its bytes, the root it
-    // is registered under is not. Refused by name, never converted lossily.
-    let Some(abs_str) = abs_path.to_str().map(str::to_string) else {
-        return Err(TapectlError::Other(format!(
-            "cannot register {}: the unit's own folder path is not valid UTF-8, and a unit's \
-             root is recorded as text (names inside a unit may be any bytes). Rename the \
-             folder, or register it through a link whose path is UTF-8.",
-            crate::volume::index::escape_os(abs_path.as_os_str())
-        )));
-    };
+    let abs_str = utf8_root_or_refuse(&abs_path)?;
 
     // Check the directory exists
     if !abs_path.is_dir() {
@@ -635,14 +643,13 @@ pub fn init_bulk(
 
         // A unit's root stays UTF-8 text (item 297): one that is not is
         // refused by name, as `unit init` refuses it, never lossily renamed.
-        let Some(path_str) = path.to_str().map(str::to_string) else {
-            let shown = crate::volume::index::escape_os(path.as_os_str()).into_owned();
-            let refusal = TapectlError::Other(format!(
-                "cannot register {shown}: the unit's own folder path is not valid UTF-8, and a \
-                 unit's root is recorded as text"
-            ));
-            results.push((shown, Err(refusal)));
-            continue;
+        let path_str = match utf8_root_or_refuse(&path) {
+            Ok(p) => p,
+            Err(refusal) => {
+                let shown = crate::volume::index::escape_os(path.as_os_str()).into_owned();
+                results.push((shown, Err(refusal)));
+                continue;
+            }
         };
         let result = init_unit_with_config(conn, config, &path_str, tenant_name, None, tags, None);
         results.push((path_str, result));

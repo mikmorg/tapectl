@@ -732,7 +732,12 @@ pub fn generate_and_save(
     }
 
     save_public_key(&pub_path, &kp.public_key)?;
-    save_secret_key(&key_path, &kp.secret_key)?;
+    if let Err(e) = save_secret_key(&key_path, &kp.secret_key) {
+        // Item 354 Q65: no stray .pub from a pair that was never complete.
+        let _ = fs::remove_file(&pub_path);
+        let _ = fs::remove_file(&key_path);
+        return Err(e);
+    }
 
     Ok(kp)
 }

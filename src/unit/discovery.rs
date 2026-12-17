@@ -72,7 +72,21 @@ pub fn discover(conn: &Connection, config: &Config) -> Result<DiscoverReport> {
 
         match df {
             Ok(df) => {
-                let dir_str = unit_dir.to_string_lossy().to_string();
+                // The resolved path, as `unit init` records it (item 354
+                // Q64b), and UTF-8 or refused by name (Q64a, item 297).
+                let resolved = std::fs::canonicalize(unit_dir)
+                    .map_err(crate::error::TapectlError::from)
+                    .and_then(|p| super::utf8_root_or_refuse(&p));
+                let dir_str = match resolved {
+                    Ok(d) => d,
+                    Err(e) => {
+                        // The refusal names the folder escaped; the lossy
+                        // display of the dotfile path would add a U+FFFD.
+                        warn!(error = %e, "refused a unit folder");
+                        report.errors.push(e.to_string());
+                        continue;
+                    }
+                };
                 match sync_discovered_unit(conn, config, &df, &dir_str) {
                     Ok(SyncAction::Created) => {
                         info!(uuid = %df.uuid, name = %df.name, "discovered new unit");
@@ -368,5 +382,81 @@ mod tests {
         assert!(queries::get_unit_by_uuid(&conn, &df.uuid)
             .unwrap()
             .is_none());
+    }
+
+    fn rename_in_dotfile(dir: &std::path::Path, mut df: dotfile::UnitDotfile, name: &str) {
+        df.name = name.to_string();
+        dotfile::write_dotfile(&dir.join(".tapectl-unit.toml"), &df).unwrap();
+    }
+
+    /// ADR-0012 item 354 (Q64a), item 297: a unit folder whose path is not
+    /// UTF-8 is refused by name, not registered at a lossy path; the rest of
+    /// the walk goes on.
+    #[test]
+    fn discover_refuses_a_non_utf8_unit_folder_by_name_and_goes_on() {
+        use std::os::unix::ffi::OsStrExt;
+        let conn = fresh_conn();
+        seed_alice(&conn);
+        let tmp = TempDir::new().unwrap();
+        let bad = tmp.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir_all(&bad).unwrap();
+        let bad_df = write_test_dotfile(&bad, None);
+        let good = tmp.path().join("good");
+        std::fs::create_dir_all(&good).unwrap();
+        let good_df = write_test_dotfile(&good, None);
+        rename_in_dotfile(&good, good_df.clone(), "good-unit");
+
+        let report = discover(&conn, &watching(tmp.path())).unwrap();
+        assert_eq!(report.created, 1, "errors: {:?}", report.errors);
+        assert_eq!(report.errors.len(), 1, "errors: {:?}", report.errors);
+        assert!(
+            report.errors[0].contains("not valid UTF-8") && report.errors[0].contains("caf"),
+            "{:?}",
+            report.errors
+        );
+        assert!(!report.errors[0].contains('\u{FFFD}'));
+        assert!(queries::get_unit_by_uuid(&conn, &bad_df.uuid)
+            .unwrap()
+            .is_none());
+        // Positive control: the UTF-8 folder was registered.
+        assert!(queries::get_unit_by_uuid(&conn, &good_df.uuid)
+            .unwrap()
+            .is_some());
+    }
+
+    /// Item 354 (Q64b): the path is compared and stored resolved, as `unit
+    /// init` records it, so reaching a registered unit through a symlinked
+    /// watch root is not an update.
+    #[test]
+    fn discover_through_a_symlinked_root_does_not_update_a_registered_unit() {
+        let conn = fresh_conn();
+        seed_alice(&conn);
+        let tmp = TempDir::new().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let real = base.join("real");
+        let unit = real.join("u");
+        std::fs::create_dir_all(&unit).unwrap();
+        let df = write_test_dotfile(&unit, None);
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let first = discover(&conn, &watching(&real)).unwrap();
+        assert_eq!(first.created, 1, "errors: {:?}", first.errors);
+        let second = discover(&conn, &watching(&link)).unwrap();
+        assert_eq!(second.updated, 0, "errors: {:?}", second.errors);
+        assert_eq!(second.unchanged, 1);
+        let stored = queries::get_unit_by_uuid(&conn, &df.uuid).unwrap().unwrap();
+        assert_eq!(stored.current_path.as_deref(), Some(unit.to_str().unwrap()));
+
+        // Control: a real move still updates.
+        let moved = real.join("u2");
+        std::fs::rename(&unit, &moved).unwrap();
+        let third = discover(&conn, &watching(&link)).unwrap();
+        assert_eq!(third.updated, 1, "errors: {:?}", third.errors);
+        let stored = queries::get_unit_by_uuid(&conn, &df.uuid).unwrap().unwrap();
+        assert_eq!(
+            stored.current_path.as_deref(),
+            Some(moved.to_str().unwrap())
+        );
     }
 }
