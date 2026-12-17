@@ -1278,6 +1278,9 @@ Its stderr:
 The run is refused before any unit is read; nothing was snapshotted or staged.
 ```
 
+When the command ran to success but printed a path tapectl cannot use, the last line instead
+says a snapshot may exist and that `release_command` was not run: release it by hand.
+
 The words after `` snapshot_command `…` `` say what was wrong:
 
 | It says | What happened and what to do |
