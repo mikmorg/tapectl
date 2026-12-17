@@ -174,15 +174,8 @@ pub fn detect(device_tape: &str, device_sg: &str) -> Detected {
 /// touch, deliberately: distinguishing "briefly busy" from "truly stuck" is
 /// not this probe's job.
 ///
-/// The `MTIOCGET` request number and `mtget` layout are duplicated here from
-/// `tape::ioctl` (private there) rather than exposed from that module: this
-/// probe's entire reason to exist is a DIFFERENT open mode than every
-/// `tape::ioctl` caller uses, so sharing code would mean either splitting
-/// `tape::ioctl`'s open from its ioctl calls (a real refactor, out of scope
-/// for this fix) or making its blocking-open internals `pub` for a caller
-/// that specifically must not use them. Duplicating ~10 lines of ioctl
-/// plumbing seemed the smaller risk; see the issue #152 report for the
-/// alternative considered.
+/// The `MTIOCGET` request and `mtget` layout are `tape::ioctl`'s, shared
+/// here; only the open mode differs.
 ///
 /// Best-effort like every other source in this module: `detect` itself never
 /// returns an `Err`, and neither does this. If the device can't even be
@@ -253,14 +246,7 @@ fn gstat_reports_no_medium(gstat: i64) -> bool {
     gstat & 0x0004_0000 != 0
 }
 
-// Duplicated from `tape::ioctl` (private there — see `probe_no_medium`'s doc
-// comment for why). `MTIOCGET` from <linux/mtio.h>: `_IOR('m', 2, struct
-// mtget)`.
 use crate::tape::ioctl::{MtGet, MTIOCGET};
-
-// Duplicated from `tape::ioctl` (private there): the `mtget` struct shape
-// from <linux/mtio.h>. Only `mt_gstat` is read; the rest exist so the ioctl
-// writes into a correctly-sized buffer.
 
 /// Open `device_tape` with `O_NONBLOCK` and read `MTIOCGET`'s `mt_gstat`
 /// register. `None` on any failure (open or ioctl) — logged at `warn` and
