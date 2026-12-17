@@ -164,6 +164,23 @@ fn cartridges_at(
 /// it to this dispatcher at all, so `location add`/`location rename`
 /// accepted the flag clap advertises on every subcommand and wrote the row
 /// anyway. `List`/`Info` are reads and have nothing to suppress.
+/// ADR-0012 item 357 (Q82, U6): printed after every human-path rename; the
+/// config file is not touched (item 155).
+const COPIES_AT_REMINDER: &str =
+    "  If config.toml's [defaults] copies_at names locations, change it there too.";
+
+/// ADR-0012 item 357 (Q82, U4): `required_locations` splits on ',' and
+/// `copies_at` on '=', so a name holding either could never be named there.
+fn refuse_list_syntax(name: &str) -> Result<()> {
+    if name.contains([',', '=']) {
+        return Err(TapectlError::Other(format!(
+            "location name \"{name}\" must not contain ',' or '=' \
+             (they separate locations in required_locations and copies_at)"
+        )));
+    }
+    Ok(())
+}
+
 pub fn run(conn: &Connection, command: &LocationCommands, globals: Globals) -> Result<()> {
     let Globals {
         json: json_output,
@@ -189,6 +206,7 @@ pub fn run(conn: &Connection, command: &LocationCommands, globals: Globals) -> R
                     "location name must not be blank".to_string(),
                 ));
             }
+            refuse_list_syntax(name)?;
             // Pre-check and refuse by name rather than surface the raw
             // `UNIQUE constraint failed: locations.name` -- same discipline
             // as `cartridge relabel` (src/cli/cartridge.rs). Done for both
@@ -370,6 +388,7 @@ pub fn run(conn: &Connection, command: &LocationCommands, globals: Globals) -> R
                     "location name must not be blank".to_string(),
                 ));
             }
+            refuse_list_syntax(new)?;
             let id: i64 = conn
                 .query_row(
                     "SELECT id FROM locations WHERE name = ?1",
@@ -461,6 +480,7 @@ pub fn run(conn: &Connection, command: &LocationCommands, globals: Globals) -> R
                 }));
             } else {
                 println!("location \"{current}\" renamed to \"{new}\"");
+                println!("{COPIES_AT_REMINDER}");
                 if !sets.is_empty() {
                     println!(
                         "  {} {} now require \"{new}\". If config.toml's \

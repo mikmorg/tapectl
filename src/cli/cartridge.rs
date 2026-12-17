@@ -687,6 +687,25 @@ pub fn run(
             if let Some(s) = status {
                 validate_cartridge_status(s)?;
             }
+            // ADR-0012 item 357 (Q82): an unknown --location is an error,
+            // never an empty list.
+            if let Some(x) = location.as_deref().map(str::trim) {
+                let known: Vec<String> = conn
+                    .prepare("SELECT name FROM locations ORDER BY name")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<std::result::Result<_, _>>()?;
+                if !known.iter().any(|k| k == x) {
+                    let list = if known.is_empty() {
+                        "no locations are defined yet — add one with `tapectl location add <NAME>`"
+                            .to_string()
+                    } else {
+                        format!("known locations: {}", known.join(", "))
+                    };
+                    return Err(crate::error::TapectlError::Other(format!(
+                        "location \"{x}\" not found ({list})"
+                    )));
+                }
+            }
             let rows = cartridge_rows(conn, status.as_deref(), location.as_deref())?;
             if json_output {
                 println!(
