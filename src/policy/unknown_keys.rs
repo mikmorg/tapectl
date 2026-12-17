@@ -31,6 +31,7 @@ pub struct UnknownKeyHit {
 const DEFAULTS_FIELDS: &[&str] = &[
     "slice_size",
     "compression",
+    "compression_level",
     "checksum_mode",
     "encrypt",
     "preserve_xattrs",
@@ -43,6 +44,7 @@ const DEFAULTS_FIELDS: &[&str] = &[
     "warehouse_copies",
     "verify_interval_days",
     "copies_at",
+    "drill_interval_days",
 ];
 
 /// Every unknown key in the `[defaults]` table of `toml_text`.
@@ -198,5 +200,41 @@ min_copies = 5
             "DEFAULTS_FIELDS is out of sync with DefaultsConfig: {:?}",
             scan(&text)
         );
+    }
+
+    /// The names a fully-populated `DefaultsConfig` serialises under (every
+    /// optional key `Some`, `copies_at` non-empty), so the list below is
+    /// checked against the real struct and not against itself.
+    fn serialized_defaults_keys() -> std::collections::BTreeSet<String> {
+        let mut cfg = crate::config::Config::default();
+        cfg.defaults.compression_level = Some(3);
+        cfg.defaults.drill_interval_days = Some(30);
+        cfg.defaults.copies_at.insert("home".into(), 1);
+        let value = toml::Value::try_from(&cfg.defaults).unwrap();
+        value.as_table().unwrap().keys().cloned().collect()
+    }
+
+    /// DEFAULTS_FIELDS is exactly the struct's fields. Positive control: the
+    /// comparison sees a list that lacks one (the 2.0 omission of
+    /// `compression_level` and `drill_interval_days`).
+    #[test]
+    fn defaults_fields_matches_the_real_struct() {
+        let real = serialized_defaults_keys();
+        let listed: std::collections::BTreeSet<String> =
+            DEFAULTS_FIELDS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            listed, real,
+            "DEFAULTS_FIELDS is out of sync with DefaultsConfig"
+        );
+        assert!(real.contains("compression_level") && real.contains("drill_interval_days"));
+        let mut short = listed.clone();
+        short.remove("drill_interval_days");
+        assert_ne!(short, real, "the comparison cannot see a missing field");
+    }
+
+    /// `config check` must not call a loadable config unloadable.
+    #[test]
+    fn the_optional_defaults_keys_are_known() {
+        assert!(scan("[defaults]\ncompression_level = 3\ndrill_interval_days = 30\n").is_empty());
     }
 }
