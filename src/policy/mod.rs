@@ -343,7 +343,19 @@ pub fn resolve(conn: &Connection, config: &Config, unit: &Unit) -> Result<Resolv
         // including the TOCTOU case where it is removed between the check
         // and the read, which is NOT the same as never having existed and
         // must not be quietly folded back into "absent".
-        if dotfile_path.exists() {
+        // `try_exists()`, not `exists()`: EACCES, EIO or ESTALE on the look is
+        // not "no dotfile" (item 358, Q89; the rule of #105).
+        let there = dotfile_path
+            .try_exists()
+            .map_err(|e| TapectlError::PolicyUnresolvable {
+                layer: PolicyLayer::Dotfile,
+                detail: format!(
+                    "unit \"{}\": cannot look for the .tapectl-unit.toml at {} ({e})",
+                    unit.name,
+                    dotfile_path.display()
+                ),
+            })?;
+        if there {
             dotfile_present = true;
             let contents = std::fs::read_to_string(&dotfile_path).map_err(|e| {
                 TapectlError::PolicyUnresolvable {
@@ -581,7 +593,15 @@ pub fn freeze_copies_at(conn: &Connection, unit: &Unit) -> Result<bool> {
         return Ok(false);
     };
     let dotfile_path = std::path::Path::new(path).join(crate::unit::dotfile::UNIT_DOTFILE);
-    if !dotfile_path.exists() {
+    // An error other than "absent" is refused, never read as no dotfile (Q89).
+    let there = dotfile_path.try_exists().map_err(|e| {
+        TapectlError::Other(format!(
+            "unit \"{}\": cannot look for the dotfile at {} ({e})",
+            unit.name,
+            dotfile_path.display()
+        ))
+    })?;
+    if !there {
         return Ok(false);
     }
     let dotfile = crate::unit::dotfile::read_dotfile(&dotfile_path)?;
@@ -1353,6 +1373,31 @@ slice_size = "500M"
 
         let p = resolve(&conn, &config, &unit).expect("an absent dotfile defers upward");
         assert_eq!(p.min_copies, config.defaults.min_copies as i64);
+    }
+
+    /// Q89: a unit directory that cannot be searched is not "no dotfile".
+    #[test]
+    fn an_unsearchable_unit_directory_is_refused_not_read_as_no_dotfile() {
+        use std::os::unix::fs::PermissionsExt;
+        let conn = fresh_conn();
+        let config = Config::default();
+        let tmp = dotfile_dir("[policy]\nwarehouse_copies = 2\n");
+        let dir = tmp.path().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let enforced = std::fs::metadata(dir.join(".tapectl-unit.toml")).is_err();
+        let unit = make_unit(None, path_of(&tmp));
+        let resolved = resolve(&conn, &config, &unit);
+        let frozen = freeze_copies_at(&conn, &unit);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !enforced {
+            return; // root: mode 0o000 is not enforced, nothing to prove
+        }
+        let err = resolved.expect_err("an unsearchable unit directory must not resolve");
+        assert!(
+            matches!(err, TapectlError::PolicyUnresolvable { .. }),
+            "{err}"
+        );
+        assert!(frozen.is_err(), "freeze_copies_at must refuse it too");
     }
 
     /// A dotfile that is PRESENT but not valid TOML is corruption, and the
