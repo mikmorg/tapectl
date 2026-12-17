@@ -253,7 +253,7 @@ pub fn require_active_tenant(conn: &Connection, name: &str) -> Result<crate::db:
     Ok(tenant)
 }
 
-fn refuse_deleted(tenant: &crate::db::models::Tenant) -> Result<()> {
+pub(crate) fn refuse_deleted(tenant: &crate::db::models::Tenant) -> Result<()> {
     if tenant.status == "deleted" {
         return Err(TapectlError::Other(format!(
             "tenant \"{}\" is deleted, and a tenant name is not reused: it cannot be a target \

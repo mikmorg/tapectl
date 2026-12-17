@@ -705,6 +705,11 @@ fn plan_adoption(
                 ),
             )
         })?;
+    // Item 356 Q73: a deleted tenant is not a target; an Error like an
+    // unknown tenant.
+    if let Err(e) = crate::tenant::refuse_deleted(&tenant) {
+        return Err((Severity::Error, format!("its {}: {e}", dotfile::UNIT_DOTFILE)));
+    }
     // Resolve `df.archive_set` exactly as `unit::discovery::sync_discovered_unit`
     // does (issue #48 item 3). Both functions adopt a pre-existing dotfile for a
     // unit not yet in the DB, from the same field — so if only one of them read

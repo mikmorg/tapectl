@@ -1,3 +1,24 @@
+    // Item 356 Q74: the row, its event and its tags commit together; a failed
+    // tag leaves no half-registered unit that the next run reads as Unchanged.
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    let unit_id = queries::insert_unit(
+        &tx,
+        &df.uuid,
+        &df.name,
+        tenant.id,
+        archive_set_id,
+        dir_path,
+        &checksum_mode,
+        true,
+    )?;
+    events::log_created(&tx, "unit", unit_id, &df.name, Some(tenant.id))?;
+
+    // Tags
+    for tag in &df.tags {
+        queries::add_tag_to_unit(&tx, unit_id, tag)?;
+    }
+    tx.commit()?;
+
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -166,9 +187,18 @@ fn sync_discovered_unit(
         return Ok(SyncAction::Unchanged);
     }
 
+    // Item 356 Q74: a dotfile's name and place are judged as `unit init`
+    // judges them (a hand-edited or older dotfile can carry what init refuses).
+    crate::naming::validate_unit_name(&df.name)?;
+    super::nesting::check_nesting(conn, dir_path)?;
+
     // Unit not in DB — resolve tenant and register
+    // Item 356 Q73: a deleted tenant is not a target.
     let tenant = match queries::get_tenant_by_name(conn, &df.tenant)? {
-        Some(t) => t,
+        Some(t) => {
+            crate::tenant::refuse_deleted(&t)?;
+            t
+        }
         None => {
             return Err(crate::error::TapectlError::TenantNotFound(
                 df.tenant.clone(),
@@ -422,6 +452,115 @@ mod tests {
         assert!(queries::get_unit_by_uuid(&conn, &good_df.uuid)
             .unwrap()
             .is_some());
+    }
+
+    /// Item 356 Q74: a dotfile's name goes through `validate_unit_name`, and
+    /// a folder that fails is refused while the others carry on.
+    #[test]
+    fn discover_refuses_a_bad_dotfile_name_and_goes_on() {
+        let conn = fresh_conn();
+        seed_alice(&conn);
+        let tmp = TempDir::new().unwrap();
+        let bad = tmp.path().join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        let bad_df = write_test_dotfile(&bad, None);
+        rename_in_dotfile(&bad, bad_df.clone(), "../escape");
+        let good = tmp.path().join("good");
+        std::fs::create_dir_all(&good).unwrap();
+        let good_df = write_test_dotfile(&good, None);
+        rename_in_dotfile(&good, good_df.clone(), "good-unit");
+
+        let report = discover(&conn, &watching(tmp.path())).unwrap();
+        assert_eq!(report.created, 1, "errors: {:?}", report.errors);
+        assert_eq!(report.errors.len(), 1, "errors: {:?}", report.errors);
+        assert!(report.errors[0].contains("invalid unit name"), "{:?}", report.errors);
+        assert!(queries::get_unit_by_uuid(&conn, &bad_df.uuid).unwrap().is_none());
+        assert!(queries::get_unit_by_uuid(&conn, &good_df.uuid).unwrap().is_some());
+    }
+
+    /// Item 356 Q74: a dotfile inside another unit is refused as `unit init`
+    /// refuses a nested unit.
+    #[test]
+    fn discover_refuses_a_dotfile_nested_in_a_registered_unit() {
+        let conn = fresh_conn();
+        seed_alice(&conn);
+        let tmp = TempDir::new().unwrap();
+        let outer = tmp.path().join("outer");
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let outer_df = write_test_dotfile(&outer, None);
+        let outer_path = std::fs::canonicalize(&outer).unwrap();
+        queries::insert_unit(
+            &conn,
+            &outer_df.uuid,
+            "outer-unit",
+            queries::get_tenant_by_name(&conn, "alice").unwrap().unwrap().id,
+            None,
+            outer_path.to_str().unwrap(),
+            "mtime_size",
+            true,
+        )
+        .unwrap();
+        let inner_df = write_test_dotfile(&inner, None);
+        rename_in_dotfile(&inner, inner_df.clone(), "inner-unit");
+
+        let report = discover(&conn, &watching(tmp.path())).unwrap();
+        assert_eq!(report.created, 0, "errors: {:?}", report.errors);
+        assert!(
+            report.errors.iter().any(|e| e.contains("inside")),
+            "{:?}",
+            report.errors
+        );
+        assert!(queries::get_unit_by_uuid(&conn, &inner_df.uuid).unwrap().is_none());
+    }
+
+    /// Item 356 Q73: a deleted tenant is not a target of discovery.
+    #[test]
+    fn discover_refuses_a_deleted_tenant() {
+        let conn = fresh_conn();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('alice', 0, 'deleted')",
+            [],
+        )
+        .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("u");
+        std::fs::create_dir_all(&dir).unwrap();
+        let df = write_test_dotfile(&dir, None);
+        let report = discover(&conn, &watching(tmp.path())).unwrap();
+        assert_eq!(report.created, 0);
+        assert!(report.errors[0].contains("is deleted"), "{:?}", report.errors);
+        assert!(queries::get_unit_by_uuid(&conn, &df.uuid).unwrap().is_none());
+    }
+
+    /// Item 356 Q74: the row, event and tags are one transaction: a tag that
+    /// cannot be written leaves no unit row.
+    #[test]
+    fn discover_registers_row_event_and_tags_together() {
+        let conn = fresh_conn();
+        seed_alice(&conn);
+        conn.execute_batch(
+            "CREATE TRIGGER no_tags BEFORE INSERT ON unit_tags
+             BEGIN SELECT RAISE(ABORT, 'no tags today'); END;",
+        )
+        .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("u");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut df = write_test_dotfile(&dir, None);
+        df.tags = vec!["t".to_string()];
+        dotfile::write_dotfile(&dir.join(".tapectl-unit.toml"), &df).unwrap();
+        let report = discover(&conn, &watching(tmp.path())).unwrap();
+        assert_eq!(report.created, 0);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            queries::get_unit_by_uuid(&conn, &df.uuid).unwrap().is_none(),
+            "a half-registered unit was left behind"
+        );
+        let events: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events WHERE entity_type = 'unit'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(events, 0);
     }
 
     /// Item 354 (Q64b): the path is compared and stored resolved, as `unit

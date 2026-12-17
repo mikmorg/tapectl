@@ -1172,12 +1172,16 @@ fn cmd_add(
                 .to_string(),
         );
     }
-    if crate::db::queries::get_tenant_by_name(conn, new.tenant)?.is_none() {
-        return refuse(format!(
-            "tenant \"{}\" does not exist: `tapectl tenant list` names the tenants, and \
-             `tapectl tenant add NAME` adds one",
-            new.tenant
-        ));
+    match crate::db::queries::get_tenant_by_name(conn, new.tenant)? {
+        None => {
+            return refuse(format!(
+                "tenant \"{}\" does not exist: `tapectl tenant list` names the tenants, and \
+                 `tapectl tenant add NAME` adds one",
+                new.tenant
+            ));
+        }
+        // Item 356 Q73: a deleted tenant is not a target.
+        Some(t) => crate::tenant::refuse_deleted(&t)?,
     }
     crate::db::queries::resolve_archive_set(conn, new.archive_set)?;
     if let Some(other) = config
