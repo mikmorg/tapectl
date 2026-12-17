@@ -266,15 +266,16 @@ fn stage_set_coverage_via_writes(
     volumes: Volumes,
     escrow: &str,
 ) -> crate::error::Result<Vec<CoveredStageSet>> {
-    let mut sql = String::from(
+    let mut sql = String::from(&format!(
         "SELECT ss.id, u.name, v.label, ss.key_fingerprints, ss.origin, ss.encrypted
          FROM writes w
          JOIN stage_sets ss ON ss.id = w.stage_set_id
          JOIN snapshots s ON s.id = ss.snapshot_id
          JOIN units u ON u.id = s.unit_id
          JOIN volumes v ON v.id = w.volume_id
-         WHERE w.status IN ('completed', 'range')",
-    );
+         WHERE {holds_w}",
+        holds_w = crate::policy::coverage::holds_slices("w")
+    ));
     if volumes == Volumes::InService {
         sql.push_str(&format!(
             " AND {} AND ss.encrypted = 1",

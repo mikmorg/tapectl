@@ -4517,7 +4517,7 @@ fn volume_rows(conn: &Connection, status: Option<&str>) -> Result<Vec<VolumeRow>
                     JOIN stage_sets css2 ON css2.id = cw2.stage_set_id
                     JOIN snapshots cs2 ON cs2.id = css2.snapshot_id
                     JOIN units cu ON cu.id = cs2.unit_id
-                    WHERE cw2.volume_id = v.id AND cw2.status IN ('completed', 'range')
+                    WHERE cw2.volume_id = v.id AND {holds_cw2}
                  ) per) AS copies,
                 (SELECT MAX({dated}) FROM verification_sessions vs
                   WHERE vs.volume_id = v.id AND vs.outcome = 'passed'
@@ -4528,6 +4528,7 @@ fn volume_rows(conn: &Connection, status: Option<&str>) -> Result<Vec<VolumeRow>
          LEFT JOIN cartridges c ON c.id = cv.cartridge_id
          LEFT JOIN locations l ON l.id = v.location_id",
         dated = crate::policy::evidence::full_readback_date("vs"),
+        holds_cw2 = crate::policy::coverage::holds_slices("cw2")
     );
     if status.is_some() {
         sql.push_str(" WHERE v.status = ?1");

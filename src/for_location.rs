@@ -113,12 +113,13 @@ fn warehouse_refusal(conn: &Connection, config: &Config, name: &str) -> Result<S
                JOIN snapshots sn ON sn.id = ss.snapshot_id
                JOIN volumes v ON v.id = w.volume_id
               WHERE sn.unit_id = ?1 AND sn.status = 'current'
-                AND w.status IN ('completed', 'range') AND {eligible}
+                AND {holds_w} AND {eligible}
                 AND NOT EXISTS (SELECT 1 FROM volume_deposits d
                                   JOIN locations l ON l.id = d.location_id
                                  WHERE d.volume_id = v.id AND l.name = ?2)
               ORDER BY v.label, sn.version",
             eligible = coverage::eligible("v"),
+            holds_w = crate::policy::coverage::holds_slices("w")
         ))?;
         let rows: Vec<(String, i64)> = stmt
             .query_map(params![unit.id, name], |r| Ok((r.get(0)?, r.get(1)?)))?

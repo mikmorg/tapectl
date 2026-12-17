@@ -42,10 +42,13 @@ pub(crate) fn snapshot_on_tape_refusal(
     version: i64,
 ) -> Result<Option<String>> {
     let (completed, ranges): (i64, i64) = conn.query_row(
-        "SELECT COALESCE(SUM(w.status = 'completed'), 0), COALESCE(SUM(w.status = 'range'), 0)
+        &format!(
+            "SELECT COALESCE(SUM(w.status = 'completed'), 0), COALESCE(SUM(w.status = 'range'), 0)
          FROM writes w
          JOIN stage_sets ss ON ss.id = w.stage_set_id
-         WHERE ss.snapshot_id = ?1 AND w.status IN ('completed', 'range')",
+         WHERE ss.snapshot_id = ?1 AND {holds_w}",
+            holds_w = crate::policy::coverage::holds_slices("w")
+        ),
         params![snap_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;

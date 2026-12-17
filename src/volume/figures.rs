@@ -87,8 +87,11 @@ pub(crate) fn record_after_verify(
     // first unit holds only a range, and a continuation tape may hold
     // nothing else.
     let (written, begun_here, last_completed): (i64, i64, Option<String>) = conn.query_row(
-        "SELECT COUNT(*), COUNT(started_at), MAX(completed_at)
-         FROM writes WHERE volume_id = ?1 AND status IN ('completed', 'range')",
+        &format!(
+            "SELECT COUNT(*), COUNT(started_at), MAX(completed_at)
+         FROM writes WHERE volume_id = ?1 AND {holds_bare}",
+            holds_bare = crate::policy::coverage::holds_slices_bare()
+        ),
         params![volume_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -272,14 +275,15 @@ fn disagreement(
     ended_after: Option<i64>,
 ) -> Result<Option<String>> {
     let rows: Vec<(i64, Option<String>, String)> = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT CAST(wp.position AS INTEGER), wp.sha256_on_volume, sl.sha256_encrypted
              FROM write_positions wp
              JOIN writes w ON w.id = wp.write_id
              JOIN stage_slices sl ON sl.id = wp.stage_slice_id
-             WHERE w.volume_id = ?1 AND w.status IN ('completed', 'range')
+             WHERE w.volume_id = ?1 AND {holds_w}
                AND (?2 IS NULL OR CAST(wp.position AS INTEGER) <= ?2)",
-        )?
+            holds_w = crate::policy::coverage::holds_slices("w")
+        ))?
         .query_map(params![volume_id, ended_after], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?

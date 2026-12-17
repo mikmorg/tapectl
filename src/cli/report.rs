@@ -664,8 +664,11 @@ pub(crate) fn summarize(conn: &Connection, config: &Config) -> Result<Summary> {
     // Whole copies and ranges apart (#478): a range is part of a copy, and
     // one count of both would read as that many copies.
     let (writes, ranges): (i64, i64) = conn.query_row(
-        "SELECT COALESCE(SUM(status = 'completed'), 0), COALESCE(SUM(status = 'range'), 0)
-         FROM writes WHERE status IN ('completed', 'range')",
+        &format!(
+            "SELECT COALESCE(SUM(status = 'completed'), 0), COALESCE(SUM(status = 'range'), 0)
+         FROM writes WHERE {holds_bare}",
+            holds_bare = crate::policy::coverage::holds_slices_bare()
+        ),
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -1298,14 +1301,15 @@ pub(crate) fn copies_rows(conn: &Connection, unit_filter: Option<&str>) -> Resul
         crate::policy::coverage::location_count_expr(&scope),
         crate::policy::coverage::deposit_count_expr(&scope),
     );
-    sql.push_str(
+    sql.push_str(&format!(
         "
          LEFT JOIN snapshots s ON s.unit_id = u.id AND s.status = 'current'
          LEFT JOIN stage_sets ss ON ss.snapshot_id = s.id
-         LEFT JOIN writes w ON w.stage_set_id = ss.id AND w.status IN ('completed', 'range')
+         LEFT JOIN writes w ON w.stage_set_id = ss.id AND {holds_w}
          LEFT JOIN volumes v ON v.id = w.volume_id
          WHERE ",
-    );
+        holds_w = crate::policy::coverage::holds_slices("w")
+    ));
     sql.push_str(&judged_unit_status("u"));
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
     if let Some(name) = unit_filter {
@@ -3489,7 +3493,7 @@ pub(crate) fn compaction_candidate_rows(conn: &Connection) -> Result<Vec<Compact
                 SUM(CASE WHEN s.status NOT IN ('reclaimable','purged') THEN ss.encrypted_bytes ELSE 0 END) as live_bytes,
                 SUM(CASE WHEN s.status IN ('reclaimable','purged') THEN ss.encrypted_bytes ELSE 0 END) as reclaimable_bytes
          FROM volumes v
-         JOIN writes w ON w.volume_id = v.id AND w.status IN ('completed', 'range')
+         JOIN writes w ON w.volume_id = v.id AND {holds_w}
          JOIN stage_sets sts ON sts.id = w.stage_set_id
          JOIN snapshots s ON s.id = sts.snapshot_id
          JOIN stage_slices ss ON ss.stage_set_id = sts.id
@@ -3500,8 +3504,7 @@ pub(crate) fn compaction_candidate_rows(conn: &Connection) -> Result<Vec<Compact
          WHERE {}
          GROUP BY v.id
          ORDER BY live_bytes * 1.0 / NULLIF(live_bytes + reclaimable_bytes, 0) ASC, v.label ASC",
-        crate::policy::coverage::eligible("v")
-    );
+        crate::policy::coverage::eligible("v"), holds_w = crate::policy::coverage::holds_slices("w"));
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map([], |row| {
@@ -3744,10 +3747,10 @@ fn plan_candidates(conn: &Connection, config: &Config) -> Result<Vec<PlanCandida
     {
         // The live slices `compact-read` would stage: the slices a completed
         // write or a range of a snapshot neither reclaimable nor purged holds.
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT sl.id, sl.encrypted_bytes, sts.id, sl.slice_number
              FROM volumes v
-             JOIN writes w ON w.volume_id = v.id AND w.status IN ('completed', 'range')
+             JOIN writes w ON w.volume_id = v.id AND {holds_w}
              JOIN stage_sets sts ON sts.id = w.stage_set_id
              JOIN snapshots s ON s.id = sts.snapshot_id
              JOIN stage_slices sl ON sl.stage_set_id = sts.id
@@ -3756,7 +3759,8 @@ fn plan_candidates(conn: &Connection, config: &Config) -> Result<Vec<PlanCandida
                                    WHERE wp.write_id = w.id AND wp.stage_slice_id = sl.id
                                      AND wp.status = 'written'))
              WHERE v.label = ?1 AND s.status NOT IN ('reclaimable', 'purged')",
-        )?;
+            holds_w = crate::policy::coverage::holds_slices("w")
+        ))?;
         let held = stmt
             .query_map([&row.label], |r| {
                 Ok((

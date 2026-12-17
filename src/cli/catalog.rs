@@ -393,8 +393,9 @@ fn locate_rows(conn: &Connection, unit_id: i64) -> Result<Vec<LocationRow>> {
          JOIN writes w ON w.stage_set_id = ss.id
          JOIN volumes v ON v.id = w.volume_id
          LEFT JOIN locations l ON l.id = v.location_id
-         WHERE s.unit_id = ?1 AND w.status IN ('completed', 'range')
-         ORDER BY s.version DESC, v.label"
+         WHERE s.unit_id = ?1 AND {holds_w}
+         ORDER BY s.version DESC, v.label",
+        holds_w = crate::policy::coverage::holds_slices("w")
     );
 
     // The escrow marker's source: one call to `policy::escrow`, indexed by

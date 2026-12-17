@@ -54,10 +54,11 @@ const ON_TAPE: &str = "(v.ended_after IS NULL OR CAST(wp.position AS INTEGER) <=
 /// question this module answers about a slice's holders is asked with it.
 fn holds() -> String {
     format!(
-        "w.status IN ('completed', 'range') AND wp.status = 'written' AND {ON_TAPE}
+        "{holds_w} AND wp.status = 'written' AND {ON_TAPE}
          AND ({in_service} OR {bytes})",
         in_service = coverage::in_service("v"),
         bytes = coverage::holds_bytes_to_verify("v"),
+        holds_w = crate::policy::coverage::holds_slices("w")
     )
 }
 
@@ -354,10 +355,11 @@ pub fn other_copies_of_version(
            JOIN stage_sets ss ON ss.id = w.stage_set_id
            JOIN volumes v ON v.id = w.volume_id
           WHERE ss.snapshot_id = ?1 AND ss.id <> ?2
-            AND w.status IN ('completed', 'range')
+            AND {holds_w}
             AND ({in_service} OR {bytes})
           ORDER BY w.stage_set_id DESC, (NOT {in_service}), (w.status = 'range'), v.id",
         bytes = coverage::holds_bytes_to_verify("v"),
+        holds_w = crate::policy::coverage::holds_slices("w")
     ))?;
     let rows = stmt.query_map(params![snapshot_id, except_stage_set_id], |r| {
         Ok((

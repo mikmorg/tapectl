@@ -103,10 +103,11 @@ pub fn written_stage_sets(
          JOIN stage_sets ss ON ss.id = w.stage_set_id
          JOIN snapshots s ON s.id = ss.snapshot_id
          JOIN volumes v ON v.id = w.volume_id
-         WHERE w.status IN ('completed', 'range') AND ss.encrypted = 1 AND {}
+         WHERE {holds_w} AND ss.encrypted = 1 AND {}
            AND (?1 IS NULL OR s.unit_id = ?1)
          ORDER BY v.label, ss.id",
-        crate::policy::coverage::in_service("v")
+        crate::policy::coverage::in_service("v"),
+        holds_w = crate::policy::coverage::holds_slices("w")
     ))?;
     let mut out: BTreeMap<i64, Vec<WrittenSet>> = BTreeMap::new();
     for row in stmt.query_map(params![unit_id], |r| {

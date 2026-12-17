@@ -97,20 +97,26 @@ impl CopySummary {
 /// [`CopySummary`] of the volume labelled `label`: three statements.
 pub fn copy_summary(conn: &Connection, label: &str) -> Result<CopySummary> {
     let units: i64 = conn.query_row(
-        "SELECT COUNT(DISTINCT sn.unit_id) FROM writes w
+        &format!(
+            "SELECT COUNT(DISTINCT sn.unit_id) FROM writes w
            JOIN volumes v ON v.id = w.volume_id
            JOIN stage_sets ss ON ss.id = w.stage_set_id
            JOIN snapshots sn ON sn.id = ss.snapshot_id
-          WHERE v.label = ?1 AND w.status IN ('completed', 'range')",
+          WHERE v.label = ?1 AND {holds_w}",
+            holds_w = crate::policy::coverage::holds_slices("w")
+        ),
         params![label],
         |r| r.get(0),
     )?;
     let (slices, bytes): (i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(sl.encrypted_bytes), 0) FROM write_positions wp
+        &format!(
+            "SELECT COUNT(*), COALESCE(SUM(sl.encrypted_bytes), 0) FROM write_positions wp
            JOIN writes w ON w.id = wp.write_id
            JOIN volumes v ON v.id = w.volume_id
            JOIN stage_slices sl ON sl.id = wp.stage_slice_id
-          WHERE v.label = ?1 AND w.status IN ('completed', 'range') AND wp.status = 'written'",
+          WHERE v.label = ?1 AND {holds_w} AND wp.status = 'written'",
+            holds_w = crate::policy::coverage::holds_slices("w")
+        ),
         params![label],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -137,14 +143,15 @@ pub fn copy_summary(conn: &Connection, label: &str) -> Result<CopySummary> {
 /// still owed the rest of its slices, so the next command a write ends with
 /// judges it too (ADR-0012 item 216).
 pub fn units_planned_onto(conn: &Connection, label: &str) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT DISTINCT sn.unit_id FROM writes w
            JOIN volumes v ON v.id = w.volume_id
            JOIN stage_sets ss ON ss.id = w.stage_set_id
            JOIN snapshots sn ON sn.id = ss.snapshot_id
-          WHERE v.label = ?1 AND w.status IN ('completed', 'range')
+          WHERE v.label = ?1 AND {holds_w}
           ORDER BY sn.unit_id",
-    )?;
+        holds_w = crate::policy::coverage::holds_slices("w")
+    ))?;
     let ids = stmt
         .query_map(params![label], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;

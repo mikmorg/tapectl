@@ -2667,13 +2667,14 @@ pub fn sole_holder(conn: &Connection, unit_name: &str, version: Option<i64>) -> 
            JOIN snapshots s ON s.id = ss.snapshot_id
            JOIN volumes v ON v.id = w.volume_id
           WHERE s.unit_id = ?1 AND (?2 IS NULL OR s.version = ?2) AND {}
-            AND w.status IN ('completed', 'range')
+            AND {holds_w}
             AND EXISTS (SELECT 1 FROM write_positions wp
                           JOIN stage_slices sl ON sl.id = wp.stage_slice_id
                          WHERE wp.write_id = w.id AND wp.status = 'written'
                            AND (w.status = 'completed' OR sl.slice_number = 1))
           ORDER BY v.label, s.version",
-        crate::policy::coverage::in_service("v")
+        crate::policy::coverage::in_service("v"),
+        holds_w = crate::policy::coverage::holds_slices("w")
     ))?;
     let rows = stmt
         .query_map(params![unit.id, version], |r| {
@@ -2731,18 +2732,19 @@ fn select(
     // picked as RESTORE.sh picks it (the newest on the tape, or `--version`)
     // and read across cartridges (`volume-format-v3.md` §5.3). A set the tape
     // was planned to take and did not (ADR-0012 item 288) has no row.
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT DISTINCT s.version, ss.id, w.status, v.ended_after
          FROM writes w
          JOIN stage_sets ss ON ss.id = w.stage_set_id
          JOIN snapshots s ON s.id = ss.snapshot_id
          JOIN volumes v ON v.id = w.volume_id
          WHERE s.unit_id = ?1 AND v.label = ?2
-           AND w.status IN ('completed', 'range')
+           AND {holds_w}
            AND EXISTS (SELECT 1 FROM write_positions wp
                         WHERE wp.write_id = w.id AND wp.status = 'written')
          ORDER BY s.version DESC, ss.id DESC",
-    )?;
+        holds_w = crate::policy::coverage::holds_slices("w")
+    ))?;
     let candidates = stmt
         .query_map(params![unit.id, volume_label], |r| {
             Ok((
@@ -2862,7 +2864,7 @@ pub fn units_on_volume(conn: &Connection, volume_label: &str) -> Result<Vec<Stri
             "no volume \"{volume_label}\" in the catalog. Nothing was read from tape."
         )));
     }
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT u.name, MIN(CAST(wp.position AS INTEGER)) AS first
          FROM write_positions wp
          JOIN writes w ON w.id = wp.write_id
@@ -2871,10 +2873,11 @@ pub fn units_on_volume(conn: &Connection, volume_label: &str) -> Result<Vec<Stri
          JOIN snapshots s ON s.id = ss.snapshot_id
          JOIN units u ON u.id = s.unit_id
          JOIN volumes v ON v.id = w.volume_id
-         WHERE v.label = ?1 AND w.status IN ('completed', 'range') AND wp.status = 'written'
+         WHERE v.label = ?1 AND {holds_w} AND wp.status = 'written'
          GROUP BY u.id
          ORDER BY first, u.name",
-    )?;
+        holds_w = crate::policy::coverage::holds_slices("w")
+    ))?;
     let names = stmt
         .query_map(params![volume_label], |r| r.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2903,15 +2906,15 @@ fn get_write_positions(
     volume_label: &str,
 ) -> Result<Vec<WritePositionInfo>> {
     let mut stmt = conn.prepare(
-        "SELECT sl.slice_number, wp.position, sl.sha256_plain, sl.sha256_encrypted, sl.encrypted_bytes,
+        &format!("SELECT sl.slice_number, wp.position, sl.sha256_plain, sl.sha256_encrypted, sl.encrypted_bytes,
                 sl.stage_set_id, v.id, sl.size_bytes
          FROM write_positions wp
          JOIN writes w ON w.id = wp.write_id
          JOIN stage_slices sl ON sl.id = wp.stage_slice_id
          JOIN volumes v ON v.id = w.volume_id
-         WHERE sl.stage_set_id = ?1 AND v.label = ?2 AND w.status IN ('completed', 'range')
+         WHERE sl.stage_set_id = ?1 AND v.label = ?2 AND {holds_w}
            AND wp.status = 'written'
-         ORDER BY CAST(wp.position AS INTEGER), sl.slice_number",
+         ORDER BY CAST(wp.position AS INTEGER), sl.slice_number", holds_w = crate::policy::coverage::holds_slices("w")),
     )?;
 
     let rows = stmt

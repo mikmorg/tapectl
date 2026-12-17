@@ -3051,10 +3051,13 @@ fn ensure_write(
     // own: its slices count one by one (item 127).
     let (status, notes) = write_status(written);
     tx.execute(
-        "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status, write_verified,
+        &format!(
+            "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status, write_verified,
                              completed_at, notes)
          VALUES (?1, ?2, ?3, ?4, 0,
-                 CASE WHEN ?4 IN ('completed', 'range') THEN datetime('now') END, ?5)",
+                 CASE WHEN {holds_p4} THEN datetime('now') END, ?5)",
+            holds_p4 = crate::policy::coverage::holds_slices_value("?4")
+        ),
         params![stage_set_id, snapshot_id, volume_id, status, notes],
     )?;
     report.writes += 1;
