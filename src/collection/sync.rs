@@ -807,7 +807,7 @@ fn plan_path_keyed_unit(
     name: &str,
     abs_str: &str,
 ) -> Result<PathKeyedUnit> {
-    let tenant = crate::tenant::require_tenant(conn, &lib.tenant)?;
+    let tenant = crate::tenant::require_active_tenant(conn, &lib.tenant)?;
     if queries::get_unit_by_name(conn, name)?.is_some() {
         return Err(TapectlError::UnitAlreadyExists(name.to_string()));
     }
@@ -1624,6 +1624,45 @@ mod tests {
         assert_eq!(counts(&dry), (1, 0, 1, 0));
         let (real, _) = sync_collection(&conn, &lib, false, &[]).unwrap();
         assert_eq!(counts(&real), counts(&dry));
+    }
+
+    /// ADR-0012 item 355 (Q67): a deleted tenant is not a target. A
+    /// path-keyed folder (`dotfiles = false`) is not registered under one;
+    /// the problem names the tenant as deleted.
+    #[test]
+    fn a_deleted_tenant_is_not_a_target_of_a_path_keyed_registration() {
+        let conn = db::open_memory().unwrap();
+        seed_tenant(&conn, "media");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("alpha")).unwrap();
+        let mut lib = test_lib(root.path(), "media");
+        lib.dotfiles = false;
+        // Positive control: the live tenant registers the folder.
+        let (report, _) = sync_collection(&conn, &lib, true, &[]).unwrap();
+        assert_eq!(report.created, 1, "a dry run counts the folder as new");
+        conn.execute(
+            "UPDATE tenants SET status = 'deleted' WHERE name = 'media'",
+            [],
+        )
+        .unwrap();
+        let (report, _) = sync_collection(&conn, &lib, false, &[]).unwrap();
+        assert_eq!(
+            unit_count(&conn),
+            0,
+            "nothing registered under a deleted tenant"
+        );
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.message.contains("\"media\" is deleted")),
+            "{:?}",
+            report
+                .problems
+                .iter()
+                .map(|p| &p.message)
+                .collect::<Vec<_>>()
+        );
     }
 
     /// A collection whose tenant does not exist is that collection's error:

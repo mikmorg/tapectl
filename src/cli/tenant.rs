@@ -207,7 +207,7 @@ pub fn run(
                         // Issue #363: `escrow` for the escrow key, as `key
                         // list` shows it (#350); its stored type is `primary`.
                         crate::cli::key::displayed_key_type(key),
-                        &key.fingerprint[..20],
+                        crate::cli::key::truncate_fingerprint(&key.fingerprint),
                         key.is_active,
                     );
                 }
@@ -215,7 +215,12 @@ pub fn run(
         }
         TenantCommands::Reassign { source, to } => {
             let src = crate::tenant::require_tenant(conn, source)?;
-            let dst = crate::tenant::require_tenant(conn, to)?;
+            let dst = crate::tenant::require_active_tenant(conn, to)?;
+            if src.id == dst.id {
+                return Err(crate::error::TapectlError::Other(format!(
+                    "cannot reassign tenant \"{source}\" to itself: nothing would move"
+                )));
+            }
             // Issue #241: both lookups above already refuse an unknown
             // tenant on either side; a dry run counts what would move
             // instead of running the UPDATE.
@@ -315,15 +320,12 @@ pub fn run(
             }
         }
         TenantCommands::Delete { name } => {
-            // Issue #241: reproduces `delete_tenant`'s own precondition
+            // Issue #241: runs `delete_tenant`'s own precondition
             // (no unit `audit` judges: active, tape-only or missing, LC-3)
             // so a dry run refuses exactly what the real delete would
             // refuse, without writing the soft-delete.
             if dry_run {
-                let tenant = crate::tenant::require_tenant(conn, name)?;
-                if queries::count_judged_units_for_tenant(conn, tenant.id)? > 0 {
-                    return Err(crate::error::TapectlError::TenantHasActiveUnits);
-                }
+                crate::tenant::check_deletable(conn, name)?;
                 if json_output {
                     crate::render::print_json(&serde_json::json!({"name": name, "dry_run": true}));
                 } else {

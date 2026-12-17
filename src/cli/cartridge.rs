@@ -577,6 +577,10 @@ pub fn run(
             // and that would never match the medium.
             let barcode = barcode.trim();
             let serial = serial.as_deref().map(str::trim);
+            refuse_empty_barcode(barcode)?;
+            if let Some(s) = serial {
+                refuse_empty_serial(s)?;
+            }
 
             // Pre-check both UNIQUE columns and refuse by name — the
             // established idiom in this crate (see
@@ -610,23 +614,7 @@ pub fn run(
             // declines to be. A duplicate, unconfirmed claim is tolerated;
             // it resolves itself the first time either cartridge is loaded.
             if let Some(s) = serial {
-                let confirmed_elsewhere: Option<String> = conn
-                    .query_row(
-                        "SELECT barcode FROM cartridges WHERE serial_number = ?1",
-                        params![s],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if let Some(other_barcode) = confirmed_elsewhere {
-                    return Err(TapectlError::Other(format!(
-                        "medium serial \"{s}\" is already the CHIP-CONFIRMED serial of \
-                         cartridge \"{other_barcode}\" (a real MAM read put it there). \
-                         Registering it as \"{barcode}\"'s claimed serial would name a \
-                         cartridge that already has a different, verified identity -- almost \
-                         certainly a typo. If \"{barcode}\" and \"{other_barcode}\" are the \
-                         same physical cartridge, it is already registered; use that barcode."
-                    )));
-                }
+                refuse_serial_confirmed_elsewhere(conn, s, barcode)?;
             }
 
             // ADR-0010: stored canonical, not the operator's raw spelling,
@@ -766,7 +754,11 @@ pub fn run(
                         ))
                     },
                 )
-                .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+                .map_err(|e| {
+                    crate::cli::not_found_or_db_error(e, || {
+                        TapectlError::Other(format!("cartridge \"{barcode}\" not found"))
+                    })
+                })?;
 
             // Issue #307: the last BIND (`last_use` — only binding sets it)
             // and the last CONTACT (`cartridge_contacts`), labelled for what
@@ -964,13 +956,18 @@ pub fn run(
                 ));
             }
 
+            // Q70: the serial's refusals and consent come BEFORE the
+            // generation commits, so a refused prompt leaves nothing applied.
+            let serial_plan = serial
+                .as_deref()
+                .map(|s| plan_serial_edit(conn, barcode, s, globals))
+                .transpose()?;
             let generation_outcome = generation
                 .as_deref()
                 .map(|g| cartridge_edit(conn, barcode, g, dry_run))
                 .transpose()?;
-            let serial_outcome = serial
-                .as_deref()
-                .map(|s| cartridge_edit_serial(conn, barcode, s, globals))
+            let serial_outcome = serial_plan
+                .map(|p| apply_serial_edit(conn, barcode, p))
                 .transpose()?;
 
             if json_output {
@@ -1076,13 +1073,18 @@ pub fn run(
             // cannot catch and that `register`/`info`/`move` would never
             // match again. (`named` trims the cartridge argument.)
             let new_barcode = new_barcode.trim();
+            refuse_empty_barcode(new_barcode)?;
             let id: i64 = conn
                 .query_row(
                     "SELECT id FROM cartridges WHERE barcode = ?1",
                     params![barcode],
                     |row| row.get(0),
                 )
-                .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+                .map_err(|e| {
+                    crate::cli::not_found_or_db_error(e, || {
+                        TapectlError::Other(format!("cartridge \"{barcode}\" not found"))
+                    })
+                })?;
             // `barcode` is `TEXT NOT NULL UNIQUE` (012_cartridge_lifecycle.sql).
             // Refuse a taken destination by name rather than surface the raw
             // constraint failure — same discipline as the auto-register
@@ -1472,7 +1474,11 @@ fn cartridge_edit(
             params![barcode],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::Other(format!("cartridge \"{barcode}\" not found"))
+            })
+        })?;
 
     // Step 4: same value -> no-op. No UPDATE, no event, exit 0.
     if old_media_type == new_media_type {
@@ -1596,6 +1602,59 @@ fn cartridge_edit(
     })
 }
 
+/// An empty (or whitespace-only) barcode names no cartridge: `register` and
+/// `relabel` refuse it (ADR-0012 item 355, Q70).
+fn refuse_empty_barcode(barcode: &str) -> Result<()> {
+    if barcode.is_empty() {
+        return Err(TapectlError::Other(
+            "the barcode is empty: give the cartridge's label".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// An empty serial claims nothing: `register --serial` and `edit --serial`
+/// refuse it, as the catalog's other serial columns do (`length(serial) > 0`).
+fn refuse_empty_serial(serial: &str) -> Result<()> {
+    if serial.is_empty() {
+        return Err(TapectlError::Other(
+            "the serial is empty: give the medium serial, or leave --serial out".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The claim check `register --serial` and `edit --serial` share (ADR-0012
+/// item 355, Q70). `serial` is an unconfirmed operator CLAIM, stored in
+/// `operator_serial`, never `serial_number` (that comes only from a MAM read).
+/// So it is checked only against OTHER cartridges' `serial_number`: a chip
+/// cannot report two cartridges' identity, so a value that is already
+/// someone else's CONFIRMED serial is almost certainly a typo. Other rows'
+/// `operator_serial` is deliberately not checked (two operators can mistype
+/// the same wrong value; `operator_serial` declines to be a UNIQUE column).
+/// `barcode` is the cartridge the claim is for; its own chip serial is no
+/// conflict.
+fn refuse_serial_confirmed_elsewhere(conn: &Connection, serial: &str, barcode: &str) -> Result<()> {
+    let confirmed_elsewhere: Option<String> = conn
+        .query_row(
+            "SELECT barcode FROM cartridges WHERE serial_number = ?1 AND barcode <> ?2",
+            params![serial, barcode],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(other_barcode) = confirmed_elsewhere {
+        return Err(TapectlError::Other(format!(
+            "medium serial \"{serial}\" is already the CHIP-CONFIRMED serial of \
+             cartridge \"{other_barcode}\" (a real MAM read put it there). \
+             Claiming it for \"{barcode}\" would name a \
+             cartridge that already has a different, verified identity -- almost \
+             certainly a typo. If \"{barcode}\" and \"{other_barcode}\" are the \
+             same physical cartridge, it is already registered; use that barcode."
+        )));
+    }
+    Ok(())
+}
+
 /// The result of `cartridge edit --serial` (ADR-0012 amendment, 2026-09-16;
 /// issue #197), split out from printing for the same reason as
 /// [`EditOutcome`].
@@ -1605,6 +1664,19 @@ struct SerialEditOutcome {
     changed: bool,
     old: Option<String>,
     new: String,
+}
+
+/// What `edit --serial` has decided: refusals made, consent asked, nothing
+/// written. `edit --generation G --serial S` runs this BEFORE the generation
+/// commits (ADR-0012 item 355, Q70), so a refused consent leaves both edits
+/// unapplied.
+struct SerialEditPlan {
+    id: i64,
+    old: Option<String>,
+    new: String,
+    /// `false` for the same-value no-op or a dry run: nothing to write.
+    write: bool,
+    changed: bool,
 }
 
 /// `cartridge edit --serial`: corrects the OPERATOR's claim about a
@@ -1628,40 +1700,53 @@ struct SerialEditOutcome {
 /// `dry_run` follows the same convention as every other mutating command in
 /// this file: the outcome is computed and returned for display, but neither
 /// the consent prompt nor the transaction runs.
-fn cartridge_edit_serial(
+///
+/// This is the deciding half (refusals, consent); `apply_serial_edit` writes.
+fn plan_serial_edit(
     conn: &Connection,
     barcode: &str,
     serial: &str,
     globals: Globals,
-) -> Result<SerialEditOutcome> {
+) -> Result<SerialEditPlan> {
     let Globals {
         dry_run,
         yes: assume_yes,
         ..
     } = globals;
     let serial = serial.trim();
+    refuse_empty_serial(serial)?;
     let (id, old_operator_serial, chip_confirmed): (i64, Option<String>, Option<String>) = conn
         .query_row(
             "SELECT id, operator_serial, serial_number FROM cartridges WHERE barcode = ?1",
             params![barcode],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .map_err(|_| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::Other(format!("cartridge \"{barcode}\" not found"))
+            })
+        })?;
 
     // Same-value no-op: nothing to confirm, nothing to write.
     if old_operator_serial.as_deref() == Some(serial) {
-        return Ok(SerialEditOutcome {
-            changed: false,
+        return Ok(SerialEditPlan {
+            id,
             old: old_operator_serial,
             new: serial.to_string(),
+            write: false,
+            changed: false,
         });
     }
 
+    refuse_serial_confirmed_elsewhere(conn, serial, barcode)?;
+
     if dry_run {
-        return Ok(SerialEditOutcome {
-            changed: true,
+        return Ok(SerialEditPlan {
+            id,
             old: old_operator_serial,
             new: serial.to_string(),
+            write: false,
+            changed: true,
         });
     }
 
@@ -1674,30 +1759,44 @@ fn cartridge_edit_serial(
         ));
     }
     crate::cli::consent::confirm(&action, &facts, assume_yes)?;
-
-    // A-4 (#613): the change and its audit row in one transaction.
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE cartridges SET operator_serial = ?1 WHERE id = ?2",
-        params![serial, id],
-    )?;
-    events::log_field_change(
-        &tx,
-        "cartridge",
+    Ok(SerialEditPlan {
         id,
-        barcode,
-        "updated",
-        "operator_serial",
-        old_operator_serial.as_deref(),
-        serial,
-        None,
-    )?;
-    tx.commit()?;
-
-    Ok(SerialEditOutcome {
-        changed: true,
         old: old_operator_serial,
         new: serial.to_string(),
+        write: true,
+        changed: true,
+    })
+}
+
+fn apply_serial_edit(
+    conn: &Connection,
+    barcode: &str,
+    plan: SerialEditPlan,
+) -> Result<SerialEditOutcome> {
+    if plan.write {
+        // A-4 (#613): the change and its audit row in one transaction.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE cartridges SET operator_serial = ?1 WHERE id = ?2",
+            params![plan.new, plan.id],
+        )?;
+        events::log_field_change(
+            &tx,
+            "cartridge",
+            plan.id,
+            barcode,
+            "updated",
+            "operator_serial",
+            plan.old.as_deref(),
+            &plan.new,
+            None,
+        )?;
+        tx.commit()?;
+    }
+    Ok(SerialEditOutcome {
+        changed: plan.changed,
+        old: plan.old,
+        new: plan.new,
     })
 }
 

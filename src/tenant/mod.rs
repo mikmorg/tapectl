@@ -238,15 +238,49 @@ pub fn require_tenant(conn: &Connection, name: &str) -> Result<crate::db::models
         .ok_or_else(|| TapectlError::TenantNotFound(name.to_string()))
 }
 
+/// The tenant a command may TARGET (ADR-0012 item 355, Q67): [`require_tenant`]
+/// that is still active. A deleted tenant is refused by name; a name is never
+/// reused, so it cannot come back. Reads (`tenant info`, `key list`) keep
+/// using [`require_tenant`].
+pub fn require_active_tenant(conn: &Connection, name: &str) -> Result<crate::db::models::Tenant> {
+    let tenant = require_tenant(conn, name)?;
+    refuse_deleted(&tenant)?;
+    Ok(tenant)
+}
+
+fn refuse_deleted(tenant: &crate::db::models::Tenant) -> Result<()> {
+    if tenant.status == "deleted" {
+        return Err(TapectlError::Other(format!(
+            "tenant \"{}\" is deleted, and a tenant name is not reused: it cannot be a target \
+             (`tapectl tenant list --all` shows it; add a tenant under another name)",
+            tenant.name
+        )));
+    }
+    Ok(())
+}
+
+/// What `tenant delete` refuses before it writes, shared with its dry run:
+/// an unknown or already-deleted tenant, the operator tenant (Q68) and a
+/// tenant that still has units `audit` judges.
+pub fn check_deletable(conn: &Connection, name: &str) -> Result<crate::db::models::Tenant> {
+    let tenant = require_active_tenant(conn, name)?;
+    if tenant.is_operator {
+        return Err(TapectlError::Other(format!(
+            "cannot delete tenant \"{name}\": it is the operator tenant, whose keys are the \
+             operator recipients every written volume's operator envelope rests on"
+        )));
+    }
+    if queries::count_judged_units_for_tenant(conn, tenant.id)? > 0 {
+        return Err(TapectlError::TenantHasActiveUnits);
+    }
+    Ok(tenant)
+}
+
 /// Delete a tenant (soft delete — marks as 'deleted').
 /// Fails while the tenant has any unit `audit` judges (active, tape-only or
 /// missing: LC-3, #613), whose data its keys may still open.
 pub fn delete_tenant(conn: &Connection, name: &str) -> Result<()> {
-    let tenant = require_tenant(conn, name)?;
-
-    if queries::count_judged_units_for_tenant(conn, tenant.id)? > 0 {
-        return Err(TapectlError::TenantHasActiveUnits);
-    }
+    let tenant = check_deletable(conn, name)?;
 
     conn.execute(
         "UPDATE tenants SET status = 'deleted' WHERE id = ?1",

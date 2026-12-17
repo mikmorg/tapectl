@@ -113,6 +113,13 @@ pub fn validate_tenant_name(name: &str) -> Result<()> {
     validate_segment(name, "tenant name", name)
 }
 
+/// Validate a key alias. Single segment, as a tenant name: the alias is the
+/// second half of a key FILE name (`<tenant>-<alias>.age.key`), so `/` or
+/// `..` would write the key outside the flat `keys/` directory.
+pub fn validate_key_alias(alias: &str) -> Result<()> {
+    validate_segment(alias, "key alias", alias)
+}
+
 /// Validate a backend name (#126). Single segment, same allowlist: it is a
 /// TOML key value an operator types on a command line and that `volume write`
 /// resolves by string match, so the path-separator and shell-metacharacter

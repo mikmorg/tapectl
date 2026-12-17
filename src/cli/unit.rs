@@ -329,7 +329,15 @@ pub fn run(
             let results = crate::unit::init_bulk(conn, config, path, tenant, tag)?;
             let mut success = 0;
             let mut failed = 0;
+            // Q71: the text's per-folder lines, as a new `units` key.
+            let mut listed = Vec::new();
             for (dir, result) in &results {
+                listed.push(match result {
+                    Ok(id) => serde_json::json!({"path": dir, "id": id, "error": null}),
+                    Err(e) => {
+                        serde_json::json!({"path": dir, "id": null, "error": e.to_string()})
+                    }
+                });
                 match result {
                     Ok(id) => {
                         if !json_output {
@@ -347,7 +355,7 @@ pub fn run(
             }
             if json_output {
                 crate::render::print_json(
-                    &serde_json::json!({"success": success, "failed": failed}),
+                    &serde_json::json!({"success": success, "failed": failed, "units": listed}),
                 );
             } else {
                 println!(
@@ -554,6 +562,8 @@ pub fn run(
                     "updated": report.updated,
                     "unchanged": report.unchanged,
                     "errors": report.errors,
+                    // Q71: the text's "skipped roots" line, as a new key.
+                    "skipped_roots": report.skipped_roots,
                 }));
             } else {
                 println!(
