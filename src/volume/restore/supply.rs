@@ -337,10 +337,15 @@ impl Bay for DeviceBay<'_> {
                 Ok(_) => match parse_answer(&input) {
                     Some(answer) => return answer,
                     None => {
-                        progress::stderr_println(
+                        progress::stderr_println(&format!(
                             "Not understood: press Enter when the cartridge is loaded, or type \
-                             \"stop\" to give up.",
-                        );
+                             {}\"stop\" to give up.",
+                            if want.skip_means.is_some() {
+                                "\"skip\", or "
+                            } else {
+                                ""
+                            }
+                        ));
                         eprint!("> ");
                         let _ = std::io::stderr().flush();
                     }
