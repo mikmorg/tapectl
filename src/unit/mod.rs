@@ -701,6 +701,34 @@ pub fn rename_unit(conn: &Connection, current_name: &str, new_name: &str) -> Res
     Ok(())
 }
 
+/// A tag `unit tag --add` may create: not empty, no comma (the tag list is
+/// shown and read as comma-separated; item 357, Q81).
+pub fn validate_tag(tag: &str) -> Result<()> {
+    if tag.trim().is_empty() {
+        return Err(TapectlError::Other("invalid tag: it is empty".to_string()));
+    }
+    if tag.contains(',') {
+        return Err(TapectlError::Other(format!(
+            "invalid tag \"{tag}\": a tag cannot contain a comma"
+        )));
+    }
+    Ok(())
+}
+
+/// The tag set `unit tag` would leave: what `--dry-run` shows. Sorted, as
+/// the real command's result is.
+pub fn preview_tags(current: Vec<String>, add: &[String], remove: &[String]) -> Vec<String> {
+    let mut tags = current;
+    for tag in add {
+        if !tags.contains(tag) {
+            tags.push(tag.clone());
+        }
+    }
+    tags.retain(|t| !remove.contains(t));
+    tags.sort();
+    tags
+}
+
 /// Add and remove tags on `unit`, then mirror the resulting set into its
 /// `.tapectl-unit.toml` (issue #359). Returns the tag set the database now
 /// holds.
@@ -718,11 +746,50 @@ pub fn tag_unit(
     remove: &[String],
 ) -> Result<Vec<String>> {
     for tag in add {
-        queries::add_tag_to_unit(conn, unit.id, tag)?;
+        validate_tag(tag)?;
+    }
+    // One transaction (item 357, Q81): a failure on a later tag leaves
+    // nothing applied, and each applied change is one event.
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    let log = |before: &[String], after: &[String], action: &str| -> Result<()> {
+        crate::db::events::log_field_change(
+            &tx,
+            "unit",
+            unit.id,
+            &unit.name,
+            action,
+            "tags",
+            Some(&before.join(", ")),
+            &after.join(", "),
+            Some(unit.tenant_id),
+        )?;
+        Ok(())
+    };
+    for tag in add {
+        let before = queries::get_tags_for_unit(&tx, unit.id)?;
+        if before.contains(tag) {
+            continue;
+        }
+        queries::add_tag_to_unit(&tx, unit.id, tag)?;
+        log(
+            &before,
+            &queries::get_tags_for_unit(&tx, unit.id)?,
+            "tag_added",
+        )?;
     }
     for tag in remove {
-        queries::remove_tag_from_unit(conn, unit.id, tag)?;
+        let before = queries::get_tags_for_unit(&tx, unit.id)?;
+        if !before.contains(tag) {
+            continue;
+        }
+        queries::remove_tag_from_unit(&tx, unit.id, tag)?;
+        log(
+            &before,
+            &queries::get_tags_for_unit(&tx, unit.id)?,
+            "tag_removed",
+        )?;
     }
+    tx.commit()?;
     let tags = queries::get_tags_for_unit(conn, unit.id)?;
 
     rewrite_dotfile(
