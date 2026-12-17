@@ -1322,10 +1322,12 @@ impl Config {
     /// or the unit it was resolved for). `None` when it fits, or when no
     /// drive declares a room.
     ///
-    /// Shared by [`Config::slice_cap_problems`] (the file-level check behind
-    /// `config check` and `config set`) and `stage create` (which holds the
-    /// slice size the unit's dotfile, archive set and `[defaults]` resolve
-    /// to), so the two cannot disagree.
+    /// The default-profile form of [`Config::slice_cap_problem_for`], which
+    /// [`Config::slice_cap_problems`] (the file-level check behind `config
+    /// check` and `config set`) and `stage create` (which holds the slice
+    /// size the unit's dotfile, archive set and `[defaults]` resolve to)
+    /// both go through, so the two cannot disagree. Only tests call this
+    /// wrapper itself.
     pub fn slice_cap_problem(&self, what: &str, slice_bytes: u64) -> Option<String> {
         self.slice_cap_problem_for(what, slice_bytes, None)
     }
