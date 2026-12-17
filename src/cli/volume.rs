@@ -3964,6 +3964,18 @@ fn run_deposit(conn: &Connection, command: &DepositCommands, globals: Globals) -
         }
 
         DepositCommands::List { volume } => {
+            // ADR-0012 item 357 (Q82): an unknown --volume is an error,
+            // never "none recorded".
+            if let Some(label) = volume {
+                let known: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM volumes WHERE label = ?1)",
+                    [label],
+                    |r| r.get(0),
+                )?;
+                if !known {
+                    return Err(crate::error::TapectlError::VolumeNotFound(label.clone()));
+                }
+            }
             let mut sql = String::from(
                 "SELECT v.label, l.name, d.deposited_at, d.receipt, d.storage_class, d.notes
                  FROM volume_deposits d

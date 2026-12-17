@@ -16,10 +16,7 @@ fn home() -> TempDir {
 #[test]
 fn config_set_json_is_pretty_printed() {
     let h = home();
-    let out = ok(
-        h.path(),
-        &["config", "set", "staging.jobs", "3", "--json"],
-    );
+    let out = ok(h.path(), &["config", "set", "staging.jobs", "3", "--json"]);
     let text = stdout(&out);
     assert!(text.trim().lines().count() > 1, "compact JSON: {text}");
     let v: serde_json::Value = serde_json::from_str(&text).expect("one JSON document");
@@ -45,7 +42,10 @@ fn deposit_list_refuses_an_unknown_volume() {
     let h = home();
     let all = ok(h.path(), &["volume", "deposit", "list"]);
     assert!(all.status.success());
-    let out = run(h.path(), &["volume", "deposit", "list", "--volume", "L6-9999"]);
+    let out = run(
+        h.path(),
+        &["volume", "deposit", "list", "--volume", "L6-9999"],
+    );
     assert!(!out.status.success(), "{}", shown(&out));
     assert!(
         stderr(&out).contains("L6-9999") || stdout(&out).contains("L6-9999"),
@@ -75,8 +75,15 @@ fn location_names_refuse_comma_and_equals() {
 fn location_rename_reminds_about_defaults_copies_at() {
     let h = home();
     ok(h.path(), &["location", "add", "shed"]);
-    let dry = ok(h.path(), &["location", "rename", "shed", "barn", "--dry-run"]);
-    assert!(!stdout(&dry).contains("[defaults] copies_at"), "{}", shown(&dry));
+    let dry = ok(
+        h.path(),
+        &["location", "rename", "shed", "barn", "--dry-run"],
+    );
+    assert!(
+        !stdout(&dry).contains("[defaults] copies_at"),
+        "{}",
+        shown(&dry)
+    );
     let out = ok(h.path(), &["location", "rename", "shed", "barn"]);
     assert!(
         stdout(&out).contains("[defaults] copies_at"),

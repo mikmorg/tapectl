@@ -169,7 +169,7 @@ fn apply_planned(
         if !planned.remaining_problems.is_empty() {
             obj["remaining_problems"] = serde_json::json!(planned.remaining_problems);
         }
-        println!("{obj}");
+        crate::render::print_json(&obj);
     } else if !planned.changed {
         println!(
             "no change: {} already says so ({})",
