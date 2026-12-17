@@ -1620,7 +1620,14 @@ impl Setup<'_> {
             return Ok(());
         };
         let tenant_exists = match self.conn()? {
-            Some(conn) => crate::db::queries::get_tenant_by_name(conn, &tenant)?.is_some(),
+            Some(conn) => match crate::db::queries::get_tenant_by_name(conn, &tenant)? {
+                // Item 356 Q73: a deleted tenant is not a target.
+                Some(t) => {
+                    crate::tenant::refuse_deleted(&t)?;
+                    true
+                }
+                None => false,
+            },
             None => false,
         };
         if !tenant_exists {
