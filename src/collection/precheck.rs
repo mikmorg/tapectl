@@ -1,32 +1,27 @@
-//! The catalog-only refusals `volume write` makes before it touches a
-//! backend, a MAM or the drive, which `collection run`'s destination check
-//! must make too (issue #475): an unresolved write session, then a recorded
-//! seal. `collection run` stages a whole batch before it calls `volume
-//! write`, so [`super::plan::destination_budget`] asks them first (the late
-//! refusal issue #224 removed).
+//! The pins that `collection run`'s destination check and `volume write`
+//! refuse a volume in the same words (issue #475): an unresolved write
+//! session, then a recorded seal. `collection run` stages a whole batch
+//! before it calls `volume write`, so [`super::plan::destination_budget`]
+//! asks them first (the late refusal issue #224 removed).
 //!
 //! The predicate and its texts live in one place,
-//! [`crate::volume::write::precontact_refusal`]; this module only names it
-//! for the collection layer (`collection plan` and `quick-archive` reach it
-//! through [`crate::volume::write::write_catalog_guard`]), and its tests drive both entry points over one
-//! catalog so they cannot drift apart.
-
-use rusqlite::Connection;
-
-use crate::error::Result;
-
-/// [`crate::volume::write::precontact_refusal`]: `None` when the catalog
-/// lets the volume through to the tape's own checks.
-pub fn refusal(conn: &Connection, label: &str, volume_id: i64) -> Result<Option<String>> {
-    crate::volume::write::precontact_refusal(conn, label, volume_id)
-}
+//! [`crate::volume::write::precontact_refusal`], and `collection plan` and
+//! `quick-archive` reach it through [`crate::volume::write::write_catalog_guard`].
+//! This module holds no code of its own, only the tests that drive both
+//! entry points over one catalog so they cannot drift apart.
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::config::{Config, TapectlPaths};
     use crate::db;
-    use rusqlite::params;
+    use crate::error::Result;
+    use rusqlite::{params, Connection};
+
+    /// [`crate::volume::write::precontact_refusal`]: `None` when the catalog
+    /// lets the volume through to the tape's own checks.
+    fn refusal(conn: &Connection, label: &str, volume_id: i64) -> Result<Option<String>> {
+        crate::volume::write::precontact_refusal(conn, label, volume_id)
+    }
 
     /// `L1`, `initialized`, with one write session of `write_status` and its
     /// seal recorded or not.

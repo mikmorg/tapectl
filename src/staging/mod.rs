@@ -2158,7 +2158,11 @@ fn get_snapshot(conn: &Connection, id: i64) -> Result<models::Snapshot> {
             })
         },
     )
-    .map_err(|_| TapectlError::Other(format!("snapshot {id} not found")))
+    .map_err(|e| {
+        crate::cli::not_found_or_db_error(e, || {
+            TapectlError::Other(format!("snapshot {id} not found"))
+        })
+    })
 }
 
 fn get_unit_for_snapshot(conn: &Connection, snapshot: &models::Snapshot) -> Result<models::Unit> {
@@ -7724,5 +7728,21 @@ mod tests {
         config.backends.lto.push(drive(None));
         stage_create(&conn, &paths, &config, snap_id, false)
             .expect("with no post_warning_bytes nothing is checked");
+    }
+}
+
+/// ADR-0012 item 356 (Q76), finding U3: a busy catalog is not "snapshot N
+/// not found".
+#[cfg(test)]
+mod busy_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_catalog_is_not_a_missing_snapshot() {
+        let (_dir, _writer, conn) = crate::cli::busy_catalog::pair();
+        crate::cli::busy_catalog::assert_busy(&get_snapshot(&conn, 1).expect_err("an error"));
+        let ok = crate::db::open_memory().unwrap();
+        let err = get_snapshot(&ok, 1).expect_err("an error");
+        assert_eq!(err.to_string(), "snapshot 1 not found");
     }
 }

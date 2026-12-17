@@ -632,8 +632,10 @@ pub struct UnitPathRecord {
 /// - It records DESTINATIONS ([`update_unit_path`] inserts the new path),
 ///   so the most recent row is the unit's current path and is dropped here.
 ///   Everything behind it is a genuine prior location.
-/// - `unit init` writes no row at all, so a unit's FIRST path is absent from
-///   the trail unless it has since moved away from it and back. That is
+/// - `unit init` and `collection sync`'s creation (`write_new_unit`) record
+///   the first path (a `path_change` event beside `created`); `unit
+///   discover` writes no row, so a unit it adopted has its FIRST path absent
+///   from the trail unless it has since moved away from it and back. That is
 ///   unrecoverable after the fact; this does not paper over it by
 ///   synthesising a row.
 pub fn unit_path_history(conn: &Connection, unit_id: i64) -> Result<Vec<UnitPathRecord>> {

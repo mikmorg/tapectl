@@ -958,7 +958,9 @@ fn volume_media(conn: &Connection, volume_id: i64, label: &str) -> Result<(i64, 
         params![volume_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
-    .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))
+    .map_err(|e| {
+        crate::cli::not_found_or_db_error(e, || TapectlError::VolumeNotFound(label.to_string()))
+    })
 }
 
 /// What File 0's `[media]` says about the cartridge's identity: the serial
@@ -1214,7 +1216,9 @@ fn volume_write_contacted<'c>(
             params![label],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || TapectlError::VolumeNotFound(label.to_string()))
+        })?;
 
     // Issue #376: the volume's session lock, held from here through plan,
     // execute, seal and confirm (`finish_session` runs inside this
@@ -1222,25 +1226,6 @@ fn volume_write_contacted<'c>(
     // Refused, before anything else, while another process holds it.
     let _volume_lock = crate::staging::lock::acquire_volume(conn, volume_id, label)?;
 
-    // ADR-0012 (issue #161): the catalog's own statement that this volume is
-    // finished, gone, or untrusted is a fact, not a risk judgement -- refuse
-    // it before ANY other check, including the unresolved-session check
-    // just below. A sealed volume's writes are all `completed`, so that
-    // check would never fire on it and this status refusal is the truer
-    // message; refusing here also means nothing after this point --
-    // `find_staged_data`, the MAM `UPDATE`, `check_loaded_generation`,
-    // `TapeStore::open`, `check_fresh_write_contact`, `bind_late` -- ever
-    // runs for a non-target row, which is what keeps a closed binding
-    // permanent (#154).
-    //
-    // ADR-0012's 2026-09-17 amendment (issue #242): `is_write_target` now
-    // also consults `observed_condition`, so a genuine refusal can be
-    // either half. Re-checked separately here (a cheap string compare, not
-    // a second query) purely so the two halves get DISTINGUISHABLE
-    // messages -- `VolumeNotWriteTarget`'s wording asserts the status is
-    // the problem, which would be actively misleading for a volume that
-    // reads `initialized` (the one legal write-target status) and was
-    // refused on its condition instead.
     // Refuse fast, before any real work, if this volume already has an
     // unresolved write session. `ValidatedLayout::plan` would otherwise hit
     // `writes`' `UNIQUE(stage_set_id, volume_id)` with a raw constraint
@@ -2984,7 +2969,9 @@ fn volume_resume_contacted<'c>(
             params![label],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || TapectlError::VolumeNotFound(label.to_string()))
+        })?;
 
     // Issue #376: same session lock as `volume_write`, held through the
     // resumed session's confirm. A live writer on this volume is refused
@@ -5055,6 +5042,20 @@ pub(crate) fn record_write_bookkeeping(
 /// anything, `collection plan` (#224) and `quick-archive`'s step 0 (ADR-0012
 /// item 354, Q66) before they stage a single unit, so none can reject a
 /// label another would accept.
+///
+/// ADR-0012 (issue #161): the catalog's own statement that a volume is
+/// finished, gone, or untrusted is a fact, not a risk judgement, so it is
+/// refused before ANY other check, including the unresolved-session check
+/// of [`precontact_refusal`]. A sealed volume's writes are all `completed`,
+/// so that check would never fire on it and this status refusal is the truer
+/// message; refusing first also means nothing after the guard (the MAM
+/// `UPDATE`, `check_loaded_generation`, `TapeStore::open`,
+/// `check_fresh_write_contact`, `bind_late`) ever runs for a non-target row,
+/// which keeps a closed binding permanent (#154). The two halves of
+/// `is_write_target` (status, `observed_condition`, issue #242) get
+/// DISTINGUISHABLE messages: `VolumeNotWriteTarget`'s wording asserts the
+/// status is the problem, which would be misleading for a volume that reads
+/// `initialized` and was refused on its condition.
 pub(crate) fn write_target_guard(
     conn: &Connection,
     label: &str,
@@ -5238,7 +5239,9 @@ pub fn stopped_write(conn: &Connection, label: &str) -> Result<StoppedWrite> {
             params![label],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
-        .map_err(|_| TapectlError::VolumeNotFound(label.to_string()))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || TapectlError::VolumeNotFound(label.to_string()))
+        })?;
     if !coverage::is_write_target(&status, &condition) {
         return Ok(StoppedWrite::Other);
     }
@@ -23268,5 +23271,25 @@ mod layout_3_tables_tests {
             );
         }
         assert!(positions.iter().all(|e| e.type_label != "file_table"));
+    }
+}
+
+/// ADR-0012 item 356 (Q76), finding U3: a busy catalog is not "volume not
+/// found" on the write path's lookups.
+#[cfg(test)]
+mod busy_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_catalog_is_not_a_missing_volume() {
+        let (_dir, _writer, conn) = crate::cli::busy_catalog::pair();
+        let err = volume_media(&conn, 1, "L6-0001").expect_err("an error");
+        crate::cli::busy_catalog::assert_busy(&err);
+        // Control: a catalog that answers, with no such row, says not found.
+        let ok = crate::db::open_memory().unwrap();
+        assert!(matches!(
+            volume_media(&ok, 1, "L6-0001").expect_err("an error"),
+            TapectlError::VolumeNotFound(_)
+        ));
     }
 }

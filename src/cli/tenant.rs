@@ -46,6 +46,9 @@ pub enum TenantCommands {
     },
 
     /// Reassign all units from one tenant to another
+    ///
+    /// `--to` must be an active tenant other than SOURCE: a deleted tenant,
+    /// an unknown one and SOURCE itself are refused.
     Reassign {
         /// Source tenant name
         source: String,
@@ -55,6 +58,10 @@ pub enum TenantCommands {
     },
 
     /// Delete a tenant (soft delete)
+    ///
+    /// Refused for the operator tenant, for a tenant already deleted, and
+    /// for a tenant that still has units audit judges (active, tape-only or
+    /// missing): reassign or retire them first.
     Delete {
         /// Tenant name
         name: String,

@@ -169,8 +169,10 @@ fn delete_checks(
             params![unit_id, version],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|_| {
-            TapectlError::Other(format!("snapshot v{version} not found for \"{unit_name}\""))
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::Other(format!("snapshot v{version} not found for \"{unit_name}\""))
+            })
         })?;
 
     // Check if snapshot has been written to tape: a completed write, or a
@@ -466,8 +468,10 @@ pub(crate) fn plan_purge(
             params![unit.id, version],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|_| {
-            TapectlError::Other(format!("snapshot v{version} not found for \"{unit_name}\""))
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::Other(format!("snapshot v{version} not found for \"{unit_name}\""))
+            })
         })?;
 
     if status != "reclaimable" {
@@ -559,8 +563,10 @@ pub(crate) fn plan_mark_reclaimable(
             params![unit.id, version],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|_| {
-            TapectlError::Other(format!("snapshot v{version} not found for \"{unit_name}\""))
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::Other(format!("snapshot v{version} not found for \"{unit_name}\""))
+            })
         })?;
 
     if status == "reclaimable" {

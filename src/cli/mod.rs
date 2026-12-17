@@ -992,9 +992,55 @@ pub(crate) fn not_found_or_db_error(
     }
 }
 
+/// Test support for item 356 (Q76): a catalog that answers every read with
+/// SQLITE_BUSY, so a lookup's error can be told from "no such row".
+#[cfg(test)]
+pub(crate) mod busy_catalog {
+    /// A rollback-journal catalog file whose writer holds an EXCLUSIVE lock,
+    /// and a reader on it that gives up at once. Keep the first element
+    /// alive for as long as the reader is used.
+    pub(crate) fn pair() -> (
+        tempfile::TempDir,
+        rusqlite::Connection,
+        rusqlite::Connection,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tapectl.db");
+        {
+            // WAL readers are never blocked by a writer: leave WAL first.
+            let c = crate::db::open(&path).unwrap();
+            c.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        }
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+        (dir, writer, reader)
+    }
+
+    /// The control: the reader really is refused with a busy error.
+    pub(crate) fn assert_busy(err: &crate::error::TapectlError) {
+        assert!(
+            crate::db::busy::is_busy_error(err),
+            "a busy catalog must reach main as busy (exit 75), not as a missing row: {err:?}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fixture's reader really is refused (the positive control for
+    /// every test that uses it).
+    #[test]
+    fn the_busy_catalog_fixture_refuses_reads() {
+        let (_dir, _writer, reader) = busy_catalog::pair();
+        let e = reader
+            .query_row("SELECT COUNT(*) FROM volumes", [], |r| r.get::<_, i64>(0))
+            .unwrap_err();
+        assert!(crate::db::busy::is_busy(&e), "{e:?}");
+    }
 
     /// Item 355 (Q72), finding U10: a lookup that found nothing keeps its own
     /// words; a busy catalog (and any other database error) is passed on as

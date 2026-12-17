@@ -615,7 +615,11 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
             params![source],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .map_err(|_| TapectlError::VolumeNotFound(source.to_string()))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::VolumeNotFound(source.to_string())
+            })
+        })?;
 
     if destination.trim().is_empty() {
         return Err(TapectlError::Other(
@@ -5760,5 +5764,28 @@ mod tests {
                 path.display()
             );
         }
+    }
+}
+
+/// ADR-0012 item 356 (Q76), finding U3: a busy catalog is not "volume not
+/// found" at the rewrite's source lookup.
+#[cfg(test)]
+mod busy_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_catalog_is_not_a_missing_source_volume() {
+        let (_dir, _writer, conn) = crate::cli::busy_catalog::pair();
+        let opts = RewriteOptions {
+            source: "L6-0001",
+            destination: "L6-0002",
+            device: "/dev/null",
+            only_copy_on_staging: None,
+            assume_yes: false,
+            with_staged: false,
+            keep_staging: false,
+        };
+        let err = plan(&conn, &Config::default(), &opts).expect_err("an error");
+        crate::cli::busy_catalog::assert_busy(&err);
     }
 }
