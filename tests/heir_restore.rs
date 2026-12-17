@@ -3775,6 +3775,44 @@ fn a_damaged_front_index_falls_back_to_the_seals_copy_and_restores() {
     );
 }
 
+/// Q78 (ADR-0012 item 356; `volume-format-v3.md` 1.2 rule 2): File 3 is not
+/// held to File 0's `total_files`, as no Rust reader holds it. An interrupted
+/// tape with no seal whose File 0 states a count that differs from File 3's
+/// entries by a flipped digit still reads its map from File 3; it is not "no
+/// map of the tape".
+#[test]
+fn an_unsealed_tape_whose_file_0_count_differs_from_the_front_index_still_has_its_map() {
+    let t = two();
+    let file0 = String::from_utf8_lossy(&t.files[0])
+        .trim_end_matches('\0')
+        .to_string();
+    let line = format!("\ntotal_files = {}\n", t.files.len());
+    assert!(file0.contains(&line), "{file0}");
+    let flipped = format!("\ntotal_files = {}\n", t.files.len() + 10);
+    let h = Heir::of(t);
+    h.replace(0, file0.replacen(&line, &flipped, 1).as_bytes());
+    // No seal: File 3 is the only map there is.
+    h.cut_after(t.files.len() - 1);
+    let o = h.run(&["--info"]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        !o.stderr.contains("there is no map of the tape")
+            && !o.stderr.contains("the front index is not consistent"),
+        "{}",
+        o.stderr
+    );
+    let dest = h.dest("out");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dest.to_str().unwrap(),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_A, &dest);
+}
+
 // ---- a seal that disagrees with the front index; the gaps of the ledger ----
 
 /// §7.2 step 3 with R2: a seal that parses but does not bind File 3 reads as
