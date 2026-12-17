@@ -712,10 +712,9 @@ fn check_copies_at(
 /// one whose set carries no interval, takes the default, so a home whose
 /// interval lives only in `[defaults]` bounds a continued readback as `audit`
 /// judges overdue. Every `writes` row counts, whatever its status (a write's
-/// own confirm runs while its rows are still `in_progress`), except a `cut`
-/// one (#420): the early end of the tape cut that unit, so the volume holds
-/// no copy of it and answers to none of its policy. A sealed volume holding
-/// only cut writes has no interval.
+/// own confirm runs while its rows are still `in_progress`). A unit the tape
+/// did not take has no `writes` row at all (item 288), so the volume answers
+/// to none of that unit's policy.
 pub fn volume_verify_interval_days(
     conn: &Connection,
     volume_id: i64,

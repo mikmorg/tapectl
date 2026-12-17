@@ -72,11 +72,13 @@ fn save_secret_key_new(path: &Path, secret_key: &str) -> std::io::Result<()> {
     crate::staging::make_durable(&file, path).map_err(|e| std::io::Error::other(e.to_string()))
 }
 
-/// Save a secret key to a file with restrictive permissions, synced with its
-/// directory entry before it returns (A-6, #613): `key rotate` deactivates the
-/// old keys once the mint returns, and a key a power loss can take would leave
-/// the tenant's next slices sealed to a key nobody holds.
-pub fn save_secret_key(path: &Path, secret_key: &str) -> Result<()> {
+/// Save a secret key to a file with restrictive permissions, replacing any
+/// file there, synced with its directory entry before it returns. Test-only:
+/// every production mint goes through `save_secret_key_new` (which refuses an
+/// existing file, A-6, #613) or [`save_adopted_keypair`]; this overwriting
+/// form is what the tests use to lay down a key file.
+#[cfg(test)]
+pub(crate) fn save_secret_key(path: &Path, secret_key: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -524,7 +526,7 @@ impl KeyFile {
 
 /// Store an adopted identity (#424) where a minted one lives: the secret at
 /// `keys/<tenant>-<alias>.age.key`, its bytes exactly as given, created mode
-/// 0600 by this process as [`save_secret_key`] does; the public half beside
+/// 0600 by this process as a minted one is; the public half beside
 /// it as `.age.pub`. Refuses to replace either file. On a failure part-way,
 /// removes what it wrote.
 pub fn save_adopted_keypair(
@@ -547,7 +549,9 @@ pub fn save_adopted_keypair(
             .mode(0o600)
             .open(&key_path)?;
         file.write_all(identity.bytes())?;
-        file.sync_all()
+        // As a minted key: the file and its directory entry reach the disk.
+        crate::staging::make_durable(&file, &key_path)
+            .map_err(|e| std::io::Error::other(e.to_string()))
     };
     if let Err(e) = write_secret() {
         let _ = fs::remove_file(&key_path);

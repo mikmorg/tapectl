@@ -37,7 +37,7 @@
 //! copies meet the set's copy floor, and independently of every other unit
 //! the write judges (coordinator ruling X15): tape 1's slices need not wait
 //! for tape 3, nor for another unit's next copy. A unit whose staged data is
-//! only sets holding a range is not judged whole ([`release_if_covered`]
+//! only sets holding a range is not judged whole (`release_if_covered`
 //! says why).
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -124,7 +124,7 @@ pub enum Hold {
     EveryLocation,
 }
 
-/// What [`release_if_covered`] decided and did.
+/// What `release_if_covered` decided and did.
 #[derive(Debug)]
 pub struct ReleaseOutcome {
     /// `Some` when `clean_staging` ran: over every unit given when none was
@@ -177,6 +177,7 @@ pub struct ReleaseOutcome {
 /// sets is not judged whole: its version is not `current` until every slice
 /// is on a sealed volume (item 128), so the unit reads 0 copies for the
 /// whole span, and naming it short would say nothing its slices do not.
+#[cfg(test)]
 pub fn release_if_covered(
     conn: &Connection,
     config: &Config,
@@ -185,7 +186,7 @@ pub fn release_if_covered(
     release_if_covered_holding(conn, config, unit_ids, Hold::CopyFloor)
 }
 
-/// [`release_if_covered`], waiting for `hold` (#493, ADR-0012 items 154 and
+/// `release_if_covered`, waiting for `hold` (#493, ADR-0012 items 154 and
 /// 217). Each unit judged whole is released or kept on its own: short of
 /// its floor, or under [`Hold::EveryLocation`] of a per-location target of
 /// its current coverage (the write just promoted the version it wrote, and
@@ -365,7 +366,7 @@ fn unit_and_policy(
 }
 
 /// `unit_ids` less the units whose `'staged'` data is only stage sets that
-/// hold a range, in `unit_ids` order: the units [`release_if_covered`]'s
+/// hold a range, in `unit_ids` order: the units `release_if_covered`'s
 /// per-unit gate judges whole (ADR-0012 item 217). A unit with no staged set at all stays, as in
 /// 1.6.0; so does one with any staged set that holds no range.
 fn units_judged_whole(conn: &Connection, unit_ids: &[i64]) -> Result<Vec<i64>> {
@@ -396,7 +397,7 @@ fn units_judged_whole(conn: &Connection, unit_ids: &[i64]) -> Result<Vec<i64>> {
 /// The copy floor the slices of `unit_id`'s stage sets are released
 /// against: its resolved policy's `copy_floor_base` (the larger of
 /// `min_copies` and the `copies_at` sum, #493 ADR-0012 item 149) through the
-/// one tape-only rule ([`copy_floor`]), the floor [`release_if_covered`]
+/// one tape-only rule ([`copy_floor`]), the floor `release_if_covered`
 /// judges a whole unit by ([`copies_and_floor`]).
 fn unit_copy_floor(conn: &Connection, config: &Config, unit_id: i64) -> Result<i64> {
     let (unit, resolved) = unit_and_policy(conn, config, unit_id)?;
@@ -404,7 +405,7 @@ fn unit_copy_floor(conn: &Connection, config: &Config, unit_id: i64) -> Result<i
 }
 
 /// `unit`'s eligible copies and its copy floor: the one count-and-floor rule
-/// [`release_if_covered`] judges a whole unit by.
+/// `release_if_covered` judges a whole unit by.
 ///
 /// Routed through `policy::coverage::copy_count_expr` — the declared sole
 /// owner of "how many copies does this unit have" (issue #96's
@@ -441,7 +442,7 @@ fn copies_and_floor(
 /// every `'staged'` stage set within `scope` that holds a range, each
 /// against its own unit's copy floor ([`unit_copy_floor`]): the policy half
 /// in front of `clean::release_covered_slices`, which stays policy-free, as
-/// [`release_if_covered`] is in front of `clean_staging`. Shared by
+/// `release_if_covered` is in front of `clean_staging`. Shared by
 /// `release_if_covered` (so `volume write`, `volume resume` and `collection
 /// run`) and `stage clean`.
 pub(crate) fn release_ranges(
@@ -494,7 +495,7 @@ pub(crate) fn release_blocker_judged(
 }
 
 /// Which of `unit_ids` still have fewer eligible copies than their own
-/// copy floor, in `unit_ids` order: [`release_if_covered`]'s judgement of a
+/// copy floor, in `unit_ids` order: `release_if_covered`'s judgement of a
 /// whole unit ([`unit_and_policy`], [`copies_and_floor`]) without the
 /// release, for the tests that ask it directly.
 #[cfg(test)]
@@ -523,7 +524,7 @@ pub(crate) fn under_copied_units(
 /// The ids of the units that have a `completed` or `range` write on the
 /// volume labelled `volume_label`, in id order — the units a `volume write`
 /// or `volume resume` of that volume has just put on tape, and so the units
-/// [`release_if_covered`] must judge together. A `range` write (1.7.0, issue
+/// `release_if_covered` must judge together. A `range` write (1.7.0, issue
 /// #478; ADR-0012 item 121) put some of its set's slices on the tape, and
 /// those slices may now have their copies (item 129).
 ///
