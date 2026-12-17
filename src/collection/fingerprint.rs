@@ -42,7 +42,7 @@ use walkdir::WalkDir;
 
 use crate::config::CollectionConfig;
 use crate::db::models::Unit;
-use crate::error::Result;
+use crate::error::{Result, TapectlError};
 use crate::unit::content_match::{self, FileStamp};
 
 pub use crate::unit::content_match::FingerprintDiff;
@@ -139,21 +139,26 @@ pub struct PendingScan {
 /// uses — same predicate, same source, same combination logic, so the two
 /// walks cannot independently disagree about the same fact (issues
 /// #33/#36/#48's shared failure shape).
+///
+/// It fails on a dotfile that cannot be parsed and on a directory or entry
+/// the walk cannot read (item 358, Q88); never by dropping what it could not
+/// see.
 fn walk_fingerprint(unit_path: &Path, global_excludes: &[String]) -> Result<Vec<FileStamp>> {
     let exclude_compiled = crate::staging::exclude::effective_compiled(unit_path, global_excludes)?;
     let mut out = Vec::new();
-    for entry in WalkDir::new(unit_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
+    for entry in WalkDir::new(unit_path).follow_links(false) {
+        // A walk or metadata error is the unit's, not a missing file's: it is
+        // returned, as `staging::walk_directory` returns it, so the caller
+        // reports the unit unreadable and not its files removed (ADR-0012
+        // item 358, Q88).
+        let entry = entry.map_err(|e| TapectlError::Other(format!("unreadable: {e}")))?;
         let path = entry.path();
         if path == unit_path {
             continue; // skip root, same as walk_directory
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
+        let meta = entry
+            .metadata()
+            .map_err(|e| TapectlError::Other(format!("unreadable: {}: {e}", path.display())))?;
         if meta.is_dir() {
             continue;
         }
@@ -1018,6 +1023,26 @@ mod tests {
             .unwrap();
 
         assert!(classify(&conn, &unit, &[]).unwrap().is_none());
+    }
+
+    /// Q88: a subtree the walk cannot read is an error naming the unit
+    /// unreadable, not a set of files that "were removed".
+    #[test]
+    fn an_unreadable_subtree_is_an_error_not_removed_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("f.txt"), b"x").unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let enforced = std::fs::read_dir(&sub).is_err();
+        let walked = walk_fingerprint(tmp.path(), &[]);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !enforced {
+            return; // root: mode 0o000 is not enforced, nothing to prove
+        }
+        let err = walked.expect_err("a subtree that cannot be read must not walk clean");
+        assert!(err.to_string().contains("unreadable"), "{err}");
     }
 
     // ── issue #49: shared exclude matcher, walk_directory/walk_fingerprint lockstep ──
