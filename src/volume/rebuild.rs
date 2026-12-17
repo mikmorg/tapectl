@@ -1680,13 +1680,7 @@ struct UnreadableEnvelope {
 impl UnreadableEnvelope {
     /// The operator envelope is the one the rebuild cannot do without.
     fn is_operator(&self) -> bool {
-        matches!(
-            crate::volume::layout_model::ZoneKind::from_type_label(&self.type_label),
-            Some(
-                crate::volume::layout_model::ZoneKind::OperatorEnvelope
-                    | crate::volume::layout_model::ZoneKind::OperatorEnvelopeBackup
-            )
-        )
+        crate::volume::envelope::is_operator_label(&self.type_label)
     }
 
     /// One line for the report: which envelope, where, and why.

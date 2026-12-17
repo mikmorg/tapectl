@@ -84,6 +84,19 @@ pub fn parse_manifest(text: &str) -> Result<EnvelopeManifest> {
     })
 }
 
+/// Whether a front-index type label names an operator envelope
+/// (`operator_envelope`, `operator_envelope_backup`): the one spelling of the
+/// test (issue #459: never the manifest's tenant string).
+pub(crate) fn is_operator_label(label: &str) -> bool {
+    matches!(
+        crate::volume::layout_model::ZoneKind::from_type_label(label),
+        Some(
+            crate::volume::layout_model::ZoneKind::OperatorEnvelope
+                | crate::volume::layout_model::ZoneKind::OperatorEnvelopeBackup
+        )
+    )
+}
+
 /// An envelope opened off tape.
 #[derive(Debug, Clone)]
 pub struct OpenedEnvelope {
@@ -140,13 +153,7 @@ impl OpenedEnvelope {
     /// `operator` (`validate_tenant_name` accepts it, and `operator_name_for_init`
     /// falls back to it), and tenant envelopes come first on the tape.
     pub fn is_operator(&self) -> bool {
-        matches!(
-            crate::volume::layout_model::ZoneKind::from_type_label(&self.type_label),
-            Some(
-                crate::volume::layout_model::ZoneKind::OperatorEnvelope
-                    | crate::volume::layout_model::ZoneKind::OperatorEnvelopeBackup
-            )
-        )
+        is_operator_label(&self.type_label)
     }
 
     /// Where the member this envelope's block of `stage_set_id` names under
@@ -317,13 +324,7 @@ fn unpack_envelope(
     let mut catalog_db: Option<PathBuf> = None;
     let mut index_units: Option<PathBuf> = None;
     let mut tables: Vec<ExtractedTable> = Vec::new();
-    let from_operator = matches!(
-        crate::volume::layout_model::ZoneKind::from_type_label(&entry.type_label),
-        Some(
-            crate::volume::layout_model::ZoneKind::OperatorEnvelope
-                | crate::volume::layout_model::ZoneKind::OperatorEnvelopeBackup
-        )
-    );
+    let from_operator = is_operator_label(&entry.type_label);
 
     let mut archive = tar::Archive::new(reader);
     for member in archive.entries().map_err(TapectlError::from)? {
@@ -437,6 +438,15 @@ fn scratch_write_error(path: &Path, e: std::io::Error) -> TapectlError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_label_is_the_two_operator_envelope_types_only() {
+        assert!(is_operator_label("operator_envelope"));
+        assert!(is_operator_label("operator_envelope_backup"));
+        assert!(!is_operator_label("tenant_envelope"));
+        assert!(!is_operator_label("operator"));
+        assert!(!is_operator_label(""));
+    }
     use crate::volume::layout::{self, ManifestSlice as GenSlice, ManifestUnit as GenUnit};
 
     fn gen_unit(stage_set_id: i64, tables: bool) -> GenUnit {
