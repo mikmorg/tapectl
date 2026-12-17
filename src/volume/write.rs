@@ -1226,25 +1226,6 @@ fn volume_write_contacted<'c>(
     // Refused, before anything else, while another process holds it.
     let _volume_lock = crate::staging::lock::acquire_volume(conn, volume_id, label)?;
 
-    // ADR-0012 (issue #161): the catalog's own statement that this volume is
-    // finished, gone, or untrusted is a fact, not a risk judgement -- refuse
-    // it before ANY other check, including the unresolved-session check
-    // just below. A sealed volume's writes are all `completed`, so that
-    // check would never fire on it and this status refusal is the truer
-    // message; refusing here also means nothing after this point --
-    // `find_staged_data`, the MAM `UPDATE`, `check_loaded_generation`,
-    // `TapeStore::open`, `check_fresh_write_contact`, `bind_late` -- ever
-    // runs for a non-target row, which is what keeps a closed binding
-    // permanent (#154).
-    //
-    // ADR-0012's 2026-09-17 amendment (issue #242): `is_write_target` now
-    // also consults `observed_condition`, so a genuine refusal can be
-    // either half. Re-checked separately here (a cheap string compare, not
-    // a second query) purely so the two halves get DISTINGUISHABLE
-    // messages -- `VolumeNotWriteTarget`'s wording asserts the status is
-    // the problem, which would be actively misleading for a volume that
-    // reads `initialized` (the one legal write-target status) and was
-    // refused on its condition instead.
     // Refuse fast, before any real work, if this volume already has an
     // unresolved write session. `ValidatedLayout::plan` would otherwise hit
     // `writes`' `UNIQUE(stage_set_id, volume_id)` with a raw constraint
@@ -5061,6 +5042,20 @@ pub(crate) fn record_write_bookkeeping(
 /// anything, `collection plan` (#224) and `quick-archive`'s step 0 (ADR-0012
 /// item 354, Q66) before they stage a single unit, so none can reject a
 /// label another would accept.
+///
+/// ADR-0012 (issue #161): the catalog's own statement that a volume is
+/// finished, gone, or untrusted is a fact, not a risk judgement, so it is
+/// refused before ANY other check, including the unresolved-session check
+/// of [`precontact_refusal`]. A sealed volume's writes are all `completed`,
+/// so that check would never fire on it and this status refusal is the truer
+/// message; refusing first also means nothing after the guard (the MAM
+/// `UPDATE`, `check_loaded_generation`, `TapeStore::open`,
+/// `check_fresh_write_contact`, `bind_late`) ever runs for a non-target row,
+/// which keeps a closed binding permanent (#154). The two halves of
+/// `is_write_target` (status, `observed_condition`, issue #242) get
+/// DISTINGUISHABLE messages: `VolumeNotWriteTarget`'s wording asserts the
+/// status is the problem, which would be misleading for a volume that reads
+/// `initialized` and was refused on its condition.
 pub(crate) fn write_target_guard(
     conn: &Connection,
     label: &str,

@@ -68,8 +68,10 @@ pub enum CleanScope<'a> {
 /// The exact non-force `'staged'` eligibility condition [`clean_staging`]
 /// enforces, as a reusable SQL boolean expression (issue #96's
 /// single-derivation rule, restated for issue #279): at least one `writes`
-/// row of the stage_set named by `id_expr` is `'completed'`, and every
-/// other is `'completed'`. `id_expr` is the caller's own
+/// row of the stage_set named by `id_expr` is `'completed'`, every other is
+/// `'completed'` or `'range'` ([`writes_finished_sql`]), and it holds no
+/// `'range'` row at all (a set with one is released slice by slice, below).
+/// `id_expr` is the caller's own
 /// qualified column or placeholder (`stage_sets.id`, `ss.id`, `?1`) so this
 /// drops into any query's WHERE clause without forcing a particular alias.
 ///
@@ -289,8 +291,9 @@ fn in_the_window() {}
 ///
 /// The `'staged'` default guard requires (a) at least one `writes` row for
 /// the stage_set is `'completed'` (it was actually written whole somewhere),
-/// AND (b) no `writes` row for it is anything other than `'completed'`
-/// (see [`release_candidate_predicate_sql`]). This is
+/// AND (b) no `writes` row for it is unfinished: every one is `'completed'`
+/// (a `'range'` row is finished too, but a set holding one is not released
+/// whole: see [`release_candidate_predicate_sql`] and [`writes_finished_sql`]). This is
 /// stricter than "at least one completed write": a stage_set batched onto
 /// two cartridges (2 copies) with one sealed and the other still
 /// `'planned'`/`'in_progress'`/`'interrupted'` — or terminally `'aborted'`/
