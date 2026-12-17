@@ -5471,8 +5471,8 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        `key import` removes its catalog row when the `.pub` write fails; the help of `tenant
        delete` and `tenant reassign` states item 355's refusals (docs/cli and man regenerated).
      - **RESTORE.sh's front-index reader drops its `total_files` clause (Q78).** File 3 is no
-       longer held to File 0's count, as no Rust reader holds it and volume-format-v3.md section
-       1.2 rule 2 says. This moves the RESTORE.sh pin in tests/on_tape_golden.rs, in a commit of
+       longer held to File 0's count, as no Rust reader holds it and the format's principle is that
+       a damaged File 0 never becomes a hard stop (volume-format-v3.md section 1.2). This moves the RESTORE.sh pin in tests/on_tape_golden.rs, in a commit of
        its own, proved in the `tapectl-u26` container and the gate.
      - **Built without a ruling (item 14's class):** `tenant add` and `key generate` create key
        files with `create_new` and clean up only the files this call wrote; the dead

@@ -121,12 +121,22 @@ pub fn collection_problems(
             lib.root
         ));
     }
-    if crate::db::queries::get_tenant_by_name(conn, &lib.tenant)?.is_none() {
-        problems.push(format!(
+    match crate::db::queries::get_tenant_by_name(conn, &lib.tenant)? {
+        None => problems.push(format!(
             "tenant \"{}\" does not exist (`tapectl tenant list` names the tenants); fix it \
              with: tapectl config set 'collections[{}].tenant' TENANT",
             lib.tenant, lib.name
-        ));
+        )),
+        // Item 356 Q73: a deleted tenant is an error of the collection, shown
+        // as an unknown tenant is (so `collection sync` exits as for that).
+        Some(t) => {
+            if let Err(e) = crate::tenant::refuse_deleted(&t) {
+                problems.push(format!(
+                    "{e}; fix it with: tapectl config set 'collections[{}].tenant' TENANT",
+                    lib.name
+                ));
+            }
+        }
     }
     if let Err(e) = crate::db::queries::resolve_archive_set(conn, lib.archive_set.as_deref()) {
         problems.push(e.to_string());
@@ -230,6 +240,34 @@ mod tests {
             });
         }
         config
+    }
+
+    /// Item 356 Q73: a deleted tenant is a problem of the collection, as an
+    /// unknown tenant is (so `collection sync` shows an Error, not a Warning).
+    #[test]
+    fn a_deleted_tenant_is_a_collection_problem_like_an_unknown_one() {
+        let conn = crate::db::open_memory().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut lib = with_collections(&["c"]).collections.remove(0);
+        lib.root = tmp.path().to_string_lossy().to_string();
+        let unknown = collection_problems(&conn, &lib).unwrap();
+        assert!(
+            unknown.iter().any(|p| p.contains("does not exist")),
+            "{unknown:?}"
+        );
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('t', 0, 'deleted')",
+            [],
+        )
+        .unwrap();
+        let deleted = collection_problems(&conn, &lib).unwrap();
+        assert!(
+            deleted.iter().any(|p| p.contains("is deleted")),
+            "{deleted:?}"
+        );
+        conn.execute("UPDATE tenants SET status = 'active' WHERE name = 't'", [])
+            .unwrap();
+        assert!(collection_problems(&conn, &lib).unwrap().is_empty());
     }
 
     #[test]
