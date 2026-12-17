@@ -7740,9 +7740,9 @@ mod busy_lookup_tests {
     #[test]
     fn a_busy_catalog_is_not_a_missing_snapshot() {
         let (_dir, _writer, conn) = crate::cli::busy_catalog::pair();
-        crate::cli::busy_catalog::assert_busy(&get_snapshot(&conn, 1).err().expect("an error"));
+        crate::cli::busy_catalog::assert_busy(&get_snapshot(&conn, 1).expect_err("an error"));
         let ok = crate::db::open_memory().unwrap();
-        let err = get_snapshot(&ok, 1).err().expect("an error");
+        let err = get_snapshot(&ok, 1).expect_err("an error");
         assert_eq!(err.to_string(), "snapshot 1 not found");
     }
 }

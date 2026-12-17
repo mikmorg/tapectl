@@ -936,10 +936,10 @@ pub fn snapshot_diff(
     Ok(())
 }
 
-fn get_file_map(
-    conn: &Connection,
-    snapshot_id: i64,
-) -> Result<std::collections::BTreeMap<String, (i64, Option<i64>, Option<String>)>> {
+/// path -> (size, mtime_ns, sha256), sorted by path.
+type FileMap = std::collections::BTreeMap<String, (i64, Option<i64>, Option<String>)>;
+
+fn get_file_map(conn: &Connection, snapshot_id: i64) -> Result<FileMap> {
     // A BTreeMap: the lists come out sorted by path (Q75).
     let mut stmt = conn.prepare(&format!(
         "SELECT p.path, fv.size_bytes, fv.mtime_ns, fv.sha256 FROM {}

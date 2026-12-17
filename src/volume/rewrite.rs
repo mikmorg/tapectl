@@ -5785,9 +5785,7 @@ mod busy_lookup_tests {
             with_staged: false,
             keep_staging: false,
         };
-        let err = plan(&conn, &Config::default(), &opts)
-            .err()
-            .expect("an error");
+        let err = plan(&conn, &Config::default(), &opts).expect_err("an error");
         crate::cli::busy_catalog::assert_busy(&err);
     }
 }

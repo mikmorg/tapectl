@@ -23283,12 +23283,12 @@ mod busy_lookup_tests {
     #[test]
     fn a_busy_catalog_is_not_a_missing_volume() {
         let (_dir, _writer, conn) = crate::cli::busy_catalog::pair();
-        let err = volume_media(&conn, 1, "L6-0001").err().expect("an error");
+        let err = volume_media(&conn, 1, "L6-0001").expect_err("an error");
         crate::cli::busy_catalog::assert_busy(&err);
         // Control: a catalog that answers, with no such row, says not found.
         let ok = crate::db::open_memory().unwrap();
         assert!(matches!(
-            volume_media(&ok, 1, "L6-0001").err().expect("an error"),
+            volume_media(&ok, 1, "L6-0001").expect_err("an error"),
             TapectlError::VolumeNotFound(_)
         ));
     }
