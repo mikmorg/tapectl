@@ -74,7 +74,7 @@ pub struct Cli {
     /// No live progress on stderr
     ///
     /// Long operations still write their session log under <home>/logs/:
-    /// stage create, quick-archive, collection run, volume init, write,
+    /// stage create, stage for-location, quick-archive, collection run, volume init, write,
     /// resume, verify, read-slices, compact-read, compact-write, compact,
     /// rewrite, restore (not a dry run), and cartridge erase.
     #[arg(long, short, global = true, help_heading = GLOBAL_OPTIONS)]
@@ -868,6 +868,10 @@ pub fn progress_session_name(command: &Commands) -> Option<String> {
             [one] => format!("stage create {one}"),
             [first, rest @ ..] => format!("stage create {first} +{} more", rest.len()),
         },
+        // ADR-0012 item 357 (Q80): it stages units like `stage create`.
+        Commands::Stage {
+            command: S::ForLocation { location, .. },
+        } => format!("stage for-location {location}"),
         Commands::QuickArchive { volume, .. } => format!("quick-archive {volume}"),
         Commands::Collection {
             command: C::Run { collection, .. },
@@ -1243,6 +1247,10 @@ mod tests {
         let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
         let cases: &[(&[&str], &str)] = &[
             (&["stage", "create", "u"], "stage create"),
+            (
+                &["stage", "for-location", "loc", "--volume", "L"],
+                "stage for-location",
+            ),
             (
                 &["quick-archive", "/src", "--tenant", "t", "--volume", "L"],
                 "quick-archive",
