@@ -949,3 +949,32 @@ fn a_config_naming_a_tar_at_the_floor_gets_past_it() {
     assert_ok(&out, "setup with a good [tar] binary");
     assert!(w.home().join("tapectl.db").exists());
 }
+
+/// Item 356 Q73: the wizard does not take a deleted tenant as a collection's
+/// tenant.
+#[test]
+fn setup_refuses_a_deleted_tenant_for_the_collection() {
+    let w = World::new();
+    // A first run that stops at the collection question leaves the home made
+    // and no collection (as `yes_refuses_a_question_without_a_default...`).
+    let mut args = w.setup_args();
+    let at = args.iter().position(|a| a == "--collection-root").unwrap();
+    args.drain(at..at + 2);
+    let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+    assert_eq!(w.tapectl(&args_ref).status.code(), Some(2));
+    let conn = rusqlite::Connection::open(w.home().join("tapectl.db")).unwrap();
+    conn.execute(
+        "INSERT INTO tenants (name, is_operator, status) VALUES ('gone', 0, 'deleted')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let out = w.setup(&["--tenant", "gone"]);
+    let (stdout, stderr) = text(&out);
+    assert!(
+        !out.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let all = format!("{stdout}\n{stderr}");
+    assert!(all.contains("\"gone\" is deleted"), "{all}");
+}

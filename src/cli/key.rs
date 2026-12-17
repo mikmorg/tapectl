@@ -550,8 +550,12 @@ pub fn run(
                     return Ok(());
                 }
 
+                // Item 356 Q77: the row, its event and the `.pub` copy stand or
+                // fall together; a failed `.pub` write leaves no catalog row
+                // (the retry would be refused for the alias).
+                let tx = crate::db::busy::immediate_tx(conn)?;
                 let key_id = queries::insert_key(
-                    conn,
+                    &tx,
                     t.id,
                     &full_alias,
                     &fingerprint,
@@ -559,11 +563,12 @@ pub fn run(
                     key_type,
                     None,
                 )?;
-                events::log_created(conn, "encryption_key", key_id, &full_alias, Some(t.id))?;
+                events::log_created(&tx, "encryption_key", key_id, &full_alias, Some(t.id))?;
 
                 // Save a copy of the public key
                 let pub_path = paths.keys_dir.join(format!("{full_alias}.age.pub"));
                 keys::save_public_key(&pub_path, &pub_key)?;
+                tx.commit()?;
 
                 if json_output {
                     crate::render::print_json(&serde_json::json!({
@@ -1784,6 +1789,44 @@ mod tests {
             serde_json::to_string(&value).unwrap(),
             r#"[{"alias":"tenantA-primary","created_at":"2026-01-01T00:00:00Z","escrow":"","fingerprint":"AB12...","is_active":"yes","key_type":"primary"},{"alias":"operator-escrow","created_at":"2026-02-01T00:00:00Z","escrow":"ESCROW (ADR-0005)","fingerprint":"CD34...","is_active":"no","key_type":"escrow"}]"#
         );
+    }
+
+    /// Item 356 Q77 (U6): `key import` whose `.pub` copy cannot be written
+    /// leaves no catalog row, so the same import can be retried.
+    #[test]
+    fn a_failed_pub_write_leaves_no_imported_key_row() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = TapectlPaths::new(tmp.path().join("h"));
+        paths.ensure_dirs().unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        crate::tenant::add_tenant(&conn, &paths, "alice", None, false).unwrap();
+        let offered = tmp.path().join("offered.pub");
+        std::fs::write(
+            &offered,
+            format!("{}\n", crate::crypto::keys::generate_keypair().public_key),
+        )
+        .unwrap();
+        // A directory where the copy goes: the write fails even as root.
+        std::fs::create_dir(paths.keys_dir.join("alice-extra.age.pub")).unwrap();
+        let import = KeyCommands::Import {
+            tenant: Some("alice".to_string()),
+            alias: Some("extra".to_string()),
+            path: offered.to_string_lossy().to_string(),
+            key_type: "primary".to_string(),
+            escrow: false,
+            reactivate: false,
+        };
+        run(&conn, &paths, &import, Globals::default()).expect_err("the copy cannot be written");
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM encryption_keys WHERE alias = 'alice-extra'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "a failed import left its row behind");
+        std::fs::remove_dir(paths.keys_dir.join("alice-extra.age.pub")).unwrap();
+        run(&conn, &paths, &import, Globals::default()).expect("the retry succeeds");
     }
 
     /// T3 (review round 1, ADR-0012 item 347 Q14): a rotation that wrote
