@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::Serialize;
 
 use crate::cli::Globals;
@@ -844,8 +844,11 @@ pub fn snapshot_diff(
                 params![unit.id, v],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()?
-            .ok_or_else(|| TapectlError::Other(format!("snapshot v{v} not found")))?;
+            .map_err(|e| {
+                crate::cli::not_found_or_db_error(e, || {
+                    TapectlError::Other(format!("snapshot v{v} not found"))
+                })
+            })?;
         if status == "purged" {
             return Err(TapectlError::Other(format!(
                 "snapshot {unit_name} v{v} is purged: its file list was removed, so there is \

@@ -754,8 +754,11 @@ pub fn run(
                         ))
                     },
                 )
-                .optional()?
-                .ok_or_else(|| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+                .map_err(|e| {
+                    crate::cli::not_found_or_db_error(e, || {
+                        TapectlError::Other(format!("cartridge \"{barcode}\" not found"))
+                    })
+                })?;
 
             // Issue #307: the last BIND (`last_use` — only binding sets it)
             // and the last CONTACT (`cartridge_contacts`), labelled for what
@@ -1077,8 +1080,11 @@ pub fn run(
                     params![barcode],
                     |row| row.get(0),
                 )
-                .optional()?
-                .ok_or_else(|| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+                .map_err(|e| {
+                    crate::cli::not_found_or_db_error(e, || {
+                        TapectlError::Other(format!("cartridge \"{barcode}\" not found"))
+                    })
+                })?;
             // `barcode` is `TEXT NOT NULL UNIQUE` (012_cartridge_lifecycle.sql).
             // Refuse a taken destination by name rather than surface the raw
             // constraint failure — same discipline as the auto-register
@@ -1468,8 +1474,11 @@ fn cartridge_edit(
             params![barcode],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()?
-        .ok_or_else(|| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::Other(format!("cartridge \"{barcode}\" not found"))
+            })
+        })?;
 
     // Step 4: same value -> no-op. No UPDATE, no event, exit 0.
     if old_media_type == new_media_type {
@@ -1712,8 +1721,11 @@ fn plan_serial_edit(
             params![barcode],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()?
-        .ok_or_else(|| TapectlError::Other(format!("cartridge \"{barcode}\" not found")))?;
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::Other(format!("cartridge \"{barcode}\" not found"))
+            })
+        })?;
 
     // Same-value no-op: nothing to confirm, nothing to write.
     if old_operator_serial.as_deref() == Some(serial) {
