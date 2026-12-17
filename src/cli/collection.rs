@@ -2645,6 +2645,42 @@ pattern = ["*.tmp"]
         .unwrap();
         assert_eq!(code, 0, "what was left out does not change the exit status");
     }
+
+    /// Item 356 Q73: `collection add` refuses a deleted tenant, and the same
+    /// tenant active is not refused for that reason.
+    #[test]
+    fn collection_add_refuses_a_deleted_tenant() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = TapectlPaths::new(tmp.path().join("h"));
+        paths.ensure_dirs().unwrap();
+        let conn = db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('gone', 0, 'deleted')",
+            [],
+        )
+        .unwrap();
+        let root = tmp.path().join("media");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.to_string_lossy().to_string();
+        let new = NewCollection {
+            name: "media",
+            root: &root,
+            tenant: "gone",
+            unit_depth: 1,
+            exclude: &[],
+            archive_set: None,
+            dotfiles: true,
+        };
+        let err = cmd_add(&conn, &paths, &Config::default(), &new, Globals::default())
+            .expect_err("a deleted tenant is not a target")
+            .to_string();
+        assert!(err.contains("\"gone\" is deleted"), "{err}");
+        conn.execute("UPDATE tenants SET status = 'active' WHERE name = 'gone'", [])
+            .unwrap();
+        if let Err(e) = cmd_add(&conn, &paths, &Config::default(), &new, Globals::default()) {
+            assert!(!e.to_string().contains("is deleted"), "{e}");
+        }
+    }
 }
 
 #[cfg(test)]

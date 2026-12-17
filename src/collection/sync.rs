@@ -1689,4 +1689,43 @@ mod tests {
         assert_eq!(report.severities(), vec![Severity::Error]);
         assert_eq!(unit_count(&conn), 0);
     }
+
+    /// Item 356 Q73: `plan_adoption` refuses a dotfile whose tenant is
+    /// deleted, as an Error, and adopts it while the tenant is active.
+    #[test]
+    fn plan_adoption_refuses_a_deleted_tenant_as_an_error() {
+        let conn = db::open_memory().unwrap();
+        seed_tenant(&conn, "media");
+        let df = dotfile::UnitDotfile {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            name: "testlib/alpha".to_string(),
+            created: chrono::Utc::now().to_rfc3339(),
+            tags: vec![],
+            tenant: "media".to_string(),
+            archive_set: None,
+            checksum_mode: Some("mtime_size".to_string()),
+            compression: Some("none".to_string()),
+            compression_level: None,
+            slice_size: None,
+            warehouse_copies: None,
+            copies_at: None,
+            exclude_patterns: vec![],
+        };
+        let config = Config::default();
+        assert!(
+            plan_adoption(&conn, &config, &df, "/srv/alpha").is_ok(),
+            "control: an active tenant adopts"
+        );
+        conn.execute(
+            "UPDATE tenants SET status = 'deleted' WHERE name = 'media'",
+            [],
+        )
+        .unwrap();
+        let (severity, why) = match plan_adoption(&conn, &config, &df, "/srv/alpha") {
+            Ok(_) => panic!("a deleted tenant must not adopt"),
+            Err(e) => e,
+        };
+        assert_eq!(severity, Severity::Error);
+        assert!(why.contains("\"media\" is deleted"), "{why}");
+    }
 }
