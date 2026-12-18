@@ -269,12 +269,11 @@ min_locations = 2           # distinct locations those copies must be in
 watch_roots = ["/media/tv", "/media/movies"]
 ```
 
-Unknown keys are errors, everywhere. That includes the two `[defaults]` keys
-that were renamed on 2026-09-29: a config written earlier carries
-`min_copies_for_tape_only` and `min_locations_for_tape_only`, and it will not
-load until you rename them to `min_copies` and `min_locations` — the meaning
-and the values are unchanged, and the refusal says exactly that. (On an install
-made with `first-run.sh`, re-running it offers the rename at step 0.)
+Unknown keys are errors, everywhere. That includes keys an older version wrote,
+such as the 1.x `[defaults]` `min_copies_for_tape_only` and
+`min_locations_for_tape_only` (now `min_copies` and `min_locations`, with the
+same meaning and values). Since 2.0 such a key is refused as an unknown key, like
+a typo (ADR-0012 item 258(d)); rename or delete the line.
 
 Validate with:
 
@@ -4147,7 +4146,8 @@ writer's GNU tar 1.35. RESTORE.sh checks, when a mode starts and before it reads
 tape, only the tools that mode runs: `--info` and `--verify` need `mt`, `dd`,
 `sha256sum` and `head`; `--find-envelope`, `--list`, `--where`, `--find` and a
 whole-unit `--restore` add `age` and `tar`; `--restore --path` and `--paths-from`
-add `tail`. A tape 2.2.0 wrote needs `age` 1.3 or later (its keys are
+add `tail`, and so does a whole-unit restore that continues an earlier run (checked
+when it continues). A tape 2.2.0 wrote needs `age` 1.3 or later (its keys are
 post-quantum): RESTORE.sh asks `age --version` before it decrypts anything and
 refuses an older age by name, with its version and path. The Heir Kit carries age
 1.3.2; the 1.2.1 that Ubuntu 26.04 and Debian 13 install is too old.
@@ -4517,7 +4517,7 @@ tapectl drive add --name lto8 --device-tape /dev/tape/by-id/scsi-XYZZY_A1-nst \
 ```
 
 ```text
-backend "lto8" added to ~/.tapectl/config.toml (LTO-8, tape=/dev/tape/by-id/scsi-XYZZY_A1-nst, sg=/dev/sg5 (derived from device_tape))
+drive "lto8" added to ~/.tapectl/config.toml (LTO-8, tape=/dev/tape/by-id/scsi-XYZZY_A1-nst, sg=/dev/sg5 (derived from device_tape))
 verify it with: tapectl config check
 ```
 

@@ -912,7 +912,7 @@ const BACKUP_TIMER: &str = "# Written by `tapectl setup`.\n\
      [Install]\n\
      WantedBy=timers.target\n";
 
-/// The weekly catalog-backup timer every setup before 2.4.1 wrote (v1.9.1 to
+/// The weekly catalog-backup timer every setup before 2.5.0 wrote (v1.9.1 to
 /// v2.4.0, byte for byte). A second run of setup replaces exactly this text
 /// with [`BACKUP_TIMER`] (ADR-0012 item 349, Q41); a timer edited by hand is
 /// left as it is.

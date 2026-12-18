@@ -733,7 +733,7 @@ fn timers_written_for_another_home_are_not_already_done() {
     );
 }
 
-/// The catalog-backup timer every `tapectl setup` wrote before 2.4.1 (v1.9.1
+/// The catalog-backup timer every `tapectl setup` wrote before 2.5.0 (v1.9.1
 /// to v2.4.0), byte for byte: weekly, on Sunday nights.
 const WEEKLY_BACKUP_TIMER: &str = "# Written by `tapectl setup`.
 [Unit]

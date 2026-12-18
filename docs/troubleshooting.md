@@ -532,45 +532,33 @@ is no `backend edit` command. See [configuration.md](configuration.md).
 
 ### Config: a key an older version wrote
 
-Several keys have been removed, moved or renamed. For these, tapectl replaces
-the generic "unknown field" error with a specific explanation. Delete the
-line, or rename it where the message says so:
+Several keys have been removed, moved or renamed. Since 2.0 (ADR-0012 item
+258(d)) each is refused like a typo, as an unknown key, with no message of its
+own. Delete the line, or rename it as this table says:
 
-| Key in your config | What the message tells you |
+| Key in your config | What to do |
 |---|---|
-| `[defaults]` `min_copies_for_tape_only`, `min_locations_for_tape_only` | renamed: the keys are now `min_copies` and `min_locations`, with the same meaning and values. Rename the lines. `first-run.sh` offers to do it at step 0 |
+| `[defaults]` `min_copies_for_tape_only`, `min_locations_for_tape_only` | renamed: the keys are now `min_copies` and `min_locations`, with the same meaning and values. Rename the lines |
 | `[[backends.lto]]` `media_type`, `nominal_capacity` | moved: declare the **drive's** generation as `generation = "LTO-6"`; capacity now follows the cartridge's detected generation ([ADR-0010](adr/0010-media-generation-is-a-cartridge-property.md)); `capacity_override` is for virtual drives only |
-| `[[backends.lto]]` `usable_capacity_factor` | renamed: the key is now `fill_ceiling`, with the same meaning (the fraction of a cartridge's capacity a write may fill). Rename the line to keep your value, or delete it to take the new default, 0.97. `first-run.sh` offers the rename at step 0 |
+| `[[backends.lto]]` `usable_capacity_factor` | renamed: the key is now `fill_ceiling`, with the same meaning (the fraction of a cartridge's capacity a write may fill). Rename the line to keep your value, or delete it to take the new default, 0.97 |
 | `[[backends.lto]]` `block_size` | removed: the block size is a format constant (512 KiB) |
 | `[[backends.lto]]` `hardware_compression` | removed: drive compression is always switched off |
 | `[packing]` (`min_free_for_append`, `strategy`, `fill_threshold`) | removed: there is no append, and the batch selector is not configurable |
 | `[labels]` `format` | removed: volume labels are always given by you |
 | `[defaults]` `hash` | removed: every checksum is sha256; `checksum_mode` is the real knob |
 
-A config written by an older `init` carries both renamed keys, and every
-command refuses it until they are renamed:
+A config that still carries one of these keys is refused, and `config check`
+shows it like this (the elisions stand for the parser's `expected one of` list
+and caret lines):
 
 ```text
-error: failed to load config: configuration error: <path>/config.toml: defaults.min_copies_for_tape_only and
-defaults.min_locations_for_tape_only were renamed: the keys are now defaults.min_copies and
-defaults.min_locations, with the same meaning — the copy requirement every unit starts from (an
-[[archive_sets]] entry's min_copies overrides it) and the number of distinct locations a tape-only unit's copies
-must span. Rename the lines; the values carry over unchanged.
-```
+config: INVALID
+  - configuration error: <home>/config.toml: TOML parse error at line <n>, column 1
+   …
+unknown field `min_copies_for_tape_only`, expected one of …
 
-`config check` names each one on a line of its own:
-
-```text
-[defaults].min_copies_for_tape_only was renamed to [defaults].min_copies — the config will not load while the
-old name is present. Rename the key; its meaning and value are unchanged.
-```
-
-Another example, from a config written before generations were detected:
-
-```text
-error: failed to load config: configuration error: <path>/config.toml: backends.lto["a"]: "media_type" and
-"nominal_capacity" moved — declare the DRIVE's generation as generation = "LTO-6"; capacity now follows the
-cartridge's generation (ADR-0010); capacity_override is for virtual drives only
+  - unknown key: defaults.min_copies_for_tape_only
+[defaults].min_copies_for_tape_only is not a recognised setting — the config will not load while it is present; check the spelling, or remove it.
 ```
 
 ### An archive set names a location that is not registered
@@ -1068,14 +1056,14 @@ So a short staging directory is never refused outright:
 
 ```text
 staging directory <directory> may be too small for unit "<unit>": 1.0 MiB free, and staging it needs up to 5.7
-MiB, its encrypted slices at the snapshot's full size (less if tar stores a
-hard-linked file once); if it runs out, the stage stops there and its partial slices are removed.
+MiB, its encrypted slices at the snapshot's full size and tar's headers (less if a hard-linked file is stored
+once); if it runs out, the stage stops there and its partial slices are removed.
 `tapectl stage list` shows what staging holds; a bare `tapectl stage clean` frees what failed
 stages left and what is already on tape
 ```
 
-With compression on, the bracket reads `(less if its data may compress
-(compression = "<algorithm>"))`. When other stages are running at the same time
+With compression on, the bracket reads `(less if a hard-linked file is stored once,
+or its data may compress (compression = "<algorithm>"))`. When other stages are running at the same time
 (`stage create --jobs`, `collection run --jobs`, or another `stage create`),
 what they may still write is not free for this unit, and the free figure says so:
 `… 40.0 GiB free (12.5 GiB of it may still be written by 2 other stages running
@@ -2505,14 +2493,18 @@ and run `tapectl volume compact-write --to <DEST>`, then `tapectl volume compact
 ```
 
 If you decline step 3's question, the destination is already written and
-sealed, and nothing needs redoing. Just before the usual `error: …: aborted,
-not confirmed` line, tapectl prints the one command that finishes the job:
+sealed, and nothing needs redoing. The command warns on stderr, names the one
+command that finishes the job, and exits 0 (`--json`: `"status":
+"source_not_retired"`):
 
 ```text
-Nothing was lost: destination "L6-0010" is written and sealed, and source "L6-0001" is simply not retired yet.
-To complete step 3 without re-reading or re-writing anything:
-    tapectl volume compact-finish L6-0001 --force
+warning: volume "L6-0010" is sealed and confirmed and counts as a copy, but step 3, retiring the source "L6-0001", did not finish: retire volume "L6-0001" (compact-finish): aborted, not confirmed. The tape needs nothing. To finish it: tapectl volume compact-finish L6-0001 --force
+
+compaction written: L6-0001 → L6-0010; "L6-0001" is not retired
 ```
+
+The first line goes to stderr and the last to stdout. Off a terminal with no
+`--yes`, the embedded refusal is the non-interactive-session text instead.
 
 ---
 
@@ -2846,12 +2838,8 @@ and restore again.
 
 ### Restoring as a non-root user
 
-When the restore runs as anyone but root, tapectl prints one line on stderr,
-once, before the restore:
-
-```text
-note: restoring as a non-root user, so the restored files are owned by you, not by the owners the archive recorded
-```
+As anyone but root, `tar` cannot set the owners the stream recorded, so the
+restored files are yours. tapectl prints no note about it.
 
 The contents are exact, and the files come back by the numeric ids the stream
 recorded; `restore` prints the unit's id map (each id with the name the writing host
@@ -3087,6 +3075,19 @@ against the file table) fails the run as `INCOMPLETE` and names any file that is
 wrong. The repair, `--paths-from LIST`, refuses a directory whose damaged-file list is
 not that unit's and version's.
 
+### RESTORE.sh: `--path`: `… is already in <dest>`
+
+```text
+FATAL: docs/a.txt is already in /restore. Give --overwrite to replace the named files (nothing has been read from a slice).
+FATAL: docs/a.txt is already in /restore and is not the file the table holds: it is the first name of a hard-linked path named, which is restored first and would replace it. Give --overwrite to replace it (nothing has been read from a slice).
+```
+
+A `--path` restore may go into a directory that already holds files, but it does not
+replace one without `--overwrite`. The second form is for a hard link: the path you
+named shares its file with an earlier name in the unit, and tar restores that first
+name first. If that name is in `--to` with other content, it would be replaced. Give
+`--overwrite`, or restore into another `--to`. Nothing has been read from tape.
+
 ### RESTORE.sh: every read fails with an I/O error
 
 If every read of a tape fails at once with `Input/output error` (RESTORE.sh,
@@ -3105,14 +3106,15 @@ opens a tape in the drive clears it too (`tapectl volume identify`), and
 `tapectl drive status` shows whether it is on (`LBP page:  ARMED`) without
 changing it. The Heir Kit's cover sheet says the same.
 
-### RESTORE.sh: `missing required tool`
+### RESTORE.sh: `missing required tool(s)`
 
 ```text
-FATAL: missing required tool: tail
+FATAL: missing required tool(s): mt (package mt-st), tail
 ```
 
 RESTORE.sh checks for its tools when a mode starts, before it reads the tape, and
-names the first one it does not find. Install it (the name is a command; `tail`
+names every one it does not find (`mt` as `mt (package mt-st)`; a missing
+`age` adds where to get 1.3 or later). Install them (each name is a command; `tail`
 and `head` are in coreutils, `mt` is the package `mt-st`) and run again.
 The script checks only the tools the mode you ran uses, so a host can read and
 hash a tape with fewer tools than it needs to restore one:
@@ -3121,7 +3123,7 @@ hash a tape with fewer tools than it needs to restore one:
 |---|---|
 | `--info`, `--verify` | `dd`, `sha256sum`, `head` |
 | `--find-envelope`, `--list`, `--where`, `--find`, `--restore` (whole units) | those, and `age`, `tar` |
-| `--restore --path`, `--restore --paths-from` | the whole-unit set, and `tail` |
+| `--restore --path`, `--restore --paths-from`, and a whole-unit restore that continues an earlier run (checked when it continues) | the whole-unit set, and `tail` |
 
 A unit stored compressed also needs the tool for its algorithm: `gzip`, `xz` or
 `zstd`, checked when the unit is chosen. A bare `RESTORE.sh`, `--help` and a mistyped
@@ -3145,11 +3147,18 @@ and says so, when its work directory could not hold the largest remaining envelo
 (`Not looking at the other envelopes: the work directory has … free`); set `TMPDIR`
 to a larger disk to see it. `--no-space-check` does not override that skip.
 
-### RESTORE.sh: `this tape requires feature(s) …`
+### RESTORE.sh: `requires feature(s) this RESTORE.sh does not know`
 
 ```text
-FATAL: this tape requires feature(s) <name>, which this script does not know
+FATAL: File 0 requires feature(s) this RESTORE.sh does not know: <names>.
+       Use a newer tapectl, the tapectl that wrote this tape, or the RESTORE.sh in this tape's own File 2.
 ```
+
+The seal marker is checked the same way (`FATAL: the seal marker requires
+feature(s) …`). When only File 0 names an unknown feature and the seal is a plain
+Layout 3, the second line says File 0 may be damaged and gives File 1's steps by
+hand. A cartridge swap prints the NOTE form instead: `NOTE: this cartridge requires
+feature(s) <names>, which this RESTORE.sh does not know, so nothing is taken from it.`
 
 A tape written by a newer tapectl says in File 0 (and its seal marker) what a
 reader must understand, as `requires = [...]`. A RESTORE.sh or tapectl that
@@ -3510,15 +3519,6 @@ on a different home. The first lines of every run print the `home:` and
   Nothing was changed. The way is a fresh start, `first-run.sh` without
   `--upgrade` ([install.md §10](install.md#10-upgrading-in-place)).
 
-- **Step 0, the config uses renamed keys.** A home initialised by an older
-  version carries `min_copies_for_tape_only` and `min_locations_for_tape_only`
-  in `[defaults]`, and every tapectl command refuses that config
-  ([above](#config-a-key-an-older-version-wrote)). Step 0 notices and offers
-  to rename them in place (`Rename them in place now (the old file is kept
-  beside it)?`), keeping the old file as `config.toml.pre-rename-<timestamp>`.
-  If you decline, it says `left as is — every tapectl command will refuse this
-  config until the two keys are renamed`, and a later step stops on that
-  refusal. Re-run and accept, or rename the two lines by hand.
 - **Step 13, `staging failed (see <file>)`.** Step 13 stages every unit still
   to stage with one `stage create`, `[staging] jobs` at a time. The file it
   names holds that command's output; the error at its end names the unit that
