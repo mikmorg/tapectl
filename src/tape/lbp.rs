@@ -1582,6 +1582,30 @@ mod tests {
         }
     }
 
+    /// Review round 9 T3: a restore that fails after the arming select took
+    /// is checked: a page still armed is said so and never called cleared.
+    #[test]
+    fn a_failed_restore_of_the_page_is_sensed_and_not_called_cleared() {
+        let busy = |_: usize| Err(io::Error::from_raw_os_error(nix::libc::EBUSY));
+        let left = [0x4a, 0xf0, 0x00, 0x04, 0x01, 0x04, 0xc0, 0x00];
+        for (page, leftover) in [(&HP_PAGE[..], false), (&left[..], true)] {
+            let fake = FakePage::new(page);
+            fake.fail_selects_after(1, PageError::Other("select refused".into()));
+            let e = arm(&fake, LBP_W | LBP_R, 524_288, &mut ok_block, &mut { busy }).unwrap_err();
+            assert!(
+                e.reason.contains("still armed"),
+                "leftover={leftover}: {}",
+                e.reason
+            );
+            assert!(!e.leftover, "never reported as cleared: leftover={leftover}");
+        }
+        // Positive control: a restore that takes says nothing of the kind.
+        let fake = FakePage::new(&left);
+        let e = arm(&fake, LBP_W | LBP_R, 524_288, &mut ok_block, &mut { busy }).unwrap_err();
+        assert!(!e.reason.contains("still armed"), "{}", e.reason);
+        assert!(e.leftover);
+    }
+
     /// The probe's other answers all mean the request was issued: data, a
     /// filemark (0), a blank check or a block LBP_R cannot return (EIO),
     /// end of medium (ENOSPC).
@@ -1778,6 +1802,9 @@ pub(crate) mod fake {
         /// A select that "succeeds" and changes only the method and length:
         /// HP applies parameters up to the first error.
         ignore_flags: bool,
+        /// Every select after this many succeeded ones fails with
+        /// `select_fails_later`.
+        select_fails_after: Option<(usize, PageError)>,
         selects: usize,
         /// READ POSITION's answer: `None` until a test sets one, and then a
         /// refusal, so a position is never invented.
@@ -1822,6 +1849,11 @@ pub(crate) mod fake {
             self.state.lock().unwrap().select_fails = Some(e);
         }
 
+        /// Selects after the first `n` successful ones fail with `e`.
+        pub(crate) fn fail_selects_after(&self, n: usize, e: PageError) {
+            self.state.lock().unwrap().select_fails_after = Some((n, e));
+        }
+
         pub(crate) fn ignore_selects_of_flags(&self) {
             self.state.lock().unwrap().ignore_flags = true;
         }
@@ -1863,6 +1895,11 @@ pub(crate) mod fake {
             self.record(&mut s, format!("select {}", page.contents_arg()));
             if let Some(e) = s.select_fails.clone() {
                 return Err(e);
+            }
+            if let Some((n, e)) = s.select_fails_after.clone() {
+                if s.selects >= n {
+                    return Err(e);
+                }
             }
             s.selects += 1;
             if s.ignore_flags {
