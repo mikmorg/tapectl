@@ -2490,6 +2490,39 @@ mod tests {
         );
     }
 
+    /// Review round 9 T2: a comment after the table header does not let an
+    /// edit under the unknown table through.
+    #[test]
+    fn an_edit_under_an_unknown_table_with_a_header_comment_is_refused() {
+        let err = plan(
+            "[nonsense] # old\na = 1\n",
+            &p(),
+            &Edit::Set {
+                key: "nonsense.evil".into(),
+                value: "2".into(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown key: nonsense"), "{err}");
+    }
+
+    /// Review round 9 T1: an unknown key with a multi-line value does not
+    /// make every other edit refused.
+    #[test]
+    fn a_set_beside_an_unknown_multi_line_key_is_accepted() {
+        let original = "[defaults]\nbogus = [\n  \"a\",\n  \"b\",\n]\n";
+        let planned = plan(
+            original,
+            &p(),
+            &Edit::Set {
+                key: "defaults.slice_size".into(),
+                value: "1G".into(),
+            },
+        );
+        assert!(planned.is_ok(), "{:?}", planned.err());
+    }
+
     // ---- ADR-0012 item 214: the schema, key resolution, plain errors ----
 
     fn doc(text: &str) -> DocumentMut {

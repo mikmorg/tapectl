@@ -154,3 +154,68 @@ fn install_md_agrees_with_tapectl_op_on_volume_init() {
 
 // The tape lock's own rules (#543's symlink, #603's directory) are run for real
 // in tests/script_tape_lock.rs, against scripts/lib/tape-lock.sh.
+
+/// The text of first-run.sh's (non-upgrade) step `n`: from `hdr n ` to the next `hdr `.
+fn first_run_step(script: &str, n: u32) -> String {
+    let start = script
+        .find(&format!("\nhdr {n} "))
+        .unwrap_or_else(|| panic!("no step {n}"));
+    let rest = &script[start + 1..];
+    let end = rest[5..].find("\nhdr ").map_or(rest.len(), |e| e + 5);
+    rest[..end].to_string()
+}
+
+/// Round 9 U1 (ADR-0012 item 359): upgrade step 6 re-runs step 14 and says the wrappers
+/// are installed, so a declined prompt or a failed installer there must stop the run.
+#[test]
+fn upgrade_step_6_fails_when_step_14_installed_nothing() {
+    let s = read("scripts/first-run.sh");
+    let child = &s[s.find("\nupgrade_child() {").unwrap()..];
+    let child = &child[..child.find("\n}\n").unwrap()];
+    assert!(
+        child.contains("FIRST_RUN_UPGRADE_CHILD=1"),
+        "upgrade_child does not tell its child it is an upgrade: {child}"
+    );
+    let step14 = first_run_step(&s, 14);
+    let dies = step14
+        .lines()
+        .filter(|l| l.contains("FIRST_RUN_UPGRADE_CHILD") && l.contains("die "))
+        .count();
+    assert_eq!(
+        dies, 2,
+        "step 14 must die under an upgrade on a decline and on a failed install: {step14}"
+    );
+}
+
+/// Round 9 U3: a kit without the installed binary is stale; under --upgrade step 9
+/// regenerates it instead of asking, and step 10's refusal names the answer.
+#[test]
+fn upgrade_step_9_regenerates_a_kit_without_the_installed_binary() {
+    let s = read("scripts/first-run.sh");
+    let step9 = first_run_step(&s, 9);
+    assert!(
+        step9.contains("FIRST_RUN_UPGRADE_CHILD") && step9.contains("tapectl-$_kitv"),
+        "step 9 does not look for the installed binary's copy in an existing kit: {step9}"
+    );
+    assert!(
+        upgrade_step(&s, 10).contains("answer y"),
+        "step 10's refusal does not name the answer"
+    );
+}
+
+/// Round 9 U9: the tidy lists a directory as a Heir Kit only when it holds more than
+/// COVER.txt, and the mhvtl fixture's old kit then needs a catalog.db.age.
+#[test]
+fn upgrade_tidy_takes_a_cover_txt_folder_for_a_kit_only_with_the_catalog() {
+    let s = read("scripts/first-run.sh");
+    let tidy = upgrade_step(&s, 12);
+    assert!(
+        tidy.contains("catalog.db.age") && tidy.contains("escrow-kit.html"),
+        "the tidy lists any COVER.txt folder as a kit: {tidy}"
+    );
+    let m = read("scripts/upgrade-mhvtl.sh");
+    assert!(
+        m.contains("old-kit/catalog.db.age"),
+        "the mhvtl fixture's old kit has no catalog.db.age"
+    );
+}

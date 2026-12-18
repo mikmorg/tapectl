@@ -207,11 +207,7 @@ fn strip_offending_key(text: &mut String, err: &toml::de::Error) -> Option<Strin
         // Delete the WHOLE block (header through the line before the next
         // header, or EOF) so none of its now-orphaned members get
         // reinterpreted as belonging to whatever table came before it.
-        let dotted = trimmed
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim()
-            .to_string();
+        let dotted = header_name(trimmed);
         let block_end = find_next_header_or_eof(text, line_end);
         text.replace_range(line_start..block_end, "");
         Some(dotted)
@@ -222,9 +218,38 @@ fn strip_offending_key(text: &mut String, err: &toml::de::Error) -> Option<Strin
             Some(table) => format!("{table}.{field_name}"),
             None => field_name.to_string(),
         };
-        text.replace_range(line_start..line_end, "");
+        // A multi-line value (an array, a `"""` string) continues past this
+        // line: delete lines until what is left is TOML again (the span is
+        // the key's, not the value's; review round 9 T1).
+        let mut end = line_end;
+        let mut whole = None;
+        while end <= text.len() {
+            let mut without = text.clone();
+            without.replace_range(line_start..end, "");
+            if toml::from_str::<toml::Table>(&without).is_ok() {
+                whole = Some(without);
+                break;
+            }
+            if end == text.len() {
+                break;
+            }
+            end = text[end..].find('\n').map_or(text.len(), |i| end + i + 1);
+        }
+        match whole {
+            Some(without) => *text = without,
+            // No extent leaves TOML: the one line, as before.
+            None => text.replace_range(line_start..line_end, ""),
+        }
         Some(dotted)
     }
+}
+
+/// The dotted name a table header line (`[a.b]`, `[[a]]`, with an optional
+/// trailing comment) names: what is between the opening brackets and the
+/// first `]` after them.
+fn header_name(line: &str) -> String {
+    let inner = line.trim_start_matches('[');
+    inner.split(']').next().unwrap_or(inner).trim().to_string()
 }
 
 /// Scan forward from byte offset `from` for the start of the next table
@@ -260,20 +285,12 @@ fn enclosing_table_path(text: &str, before: usize) -> Option<String> {
     for line in text[..before].lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("[[") {
-            let name = trimmed
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim()
-                .to_string();
+            let name = header_name(trimmed);
             let idx = *counts.get(&name).unwrap_or(&0);
             *counts.entry(name.clone()).or_insert(0) += 1;
             path = Some(format!("{name}[{idx}]"));
         } else if trimmed.starts_with('[') {
-            let name = trimmed
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim()
-                .to_string();
+            let name = header_name(trimmed);
             path = Some(name);
         }
     }
@@ -290,6 +307,58 @@ mod tests {
         let path = tmp.path().join("config.toml");
         std::fs::write(&path, text).unwrap();
         (tmp, path)
+    }
+
+    // ---- Review round 9 T1/T2 (ADR-0012 item 359) ----
+
+    /// An unknown key with a multi-line value is stripped whole, so a later
+    /// problem in the same file is still reported.
+    #[test]
+    fn an_unknown_key_with_a_multi_line_value_is_stripped_whole() {
+        for value in [
+            "[\n  \"a\",\n  \"b\",\n]",
+            "\"\"\"\nline one\nline two\n\"\"\"",
+        ] {
+            let content = format!(
+                "[defaults]\nbogus = {value}\nslice_size = \"not a size\"\n\n[tar]\nalso = 1\n"
+            );
+            let (_tmp, path) = write_config(&content);
+            let report = check(&content, &path);
+            assert!(!report.valid);
+            let unknown: Vec<&str> = report
+                .problems
+                .iter()
+                .map(String::as_str)
+                .filter(|p| p.starts_with("unknown key: "))
+                .collect();
+            assert_eq!(
+                unknown,
+                ["unknown key: defaults.bogus", "unknown key: tar.also"],
+                "{value}: {:?}",
+                report.problems
+            );
+            assert!(report.best_effort.is_some(), "{value}");
+        }
+    }
+
+    /// A comment after a table header does not garble the key it names.
+    #[test]
+    fn a_comment_after_a_table_header_leaves_the_key_clean() {
+        let content = "[nonsense] # old\na = 1\n\n[defaults] # d\ntypo = 1\n";
+        let (_tmp, path) = write_config(content);
+        let report = check(content, &path);
+        let unknown: Vec<&str> = report
+            .problems
+            .iter()
+            .map(String::as_str)
+            .filter(|p| p.starts_with("unknown key: "))
+            .collect();
+        assert_eq!(
+            unknown,
+            ["unknown key: nonsense", "unknown key: defaults.typo"],
+            "{:?}",
+            report.problems
+        );
     }
 
     // ---- The drift invariant every fixture below must satisfy ----

@@ -985,6 +985,11 @@ pub fn run(
 
             // Q70: the serial's refusals and consent come BEFORE the
             // generation commits, so a refused prompt leaves nothing applied.
+            // A bad --generation is refused before the serial's consent is asked
+            // (round 9 U6); `cartridge_edit` parses it again, unchanged.
+            if let Some(g) = generation.as_deref() {
+                crate::media::parse_generation_or_error(g)?;
+            }
             let serial_plan = serial
                 .as_deref()
                 .map(|s| plan_serial_edit(conn, barcode, s, globals))
@@ -3439,6 +3444,30 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(before, after, "dry-run logs no event");
+    }
+
+    /// Round 9 U6: a bad `--generation` is refused before the serial's consent
+    /// is asked (without `--yes` the serial's prompt would be the error here).
+    #[test]
+    fn edit_refuses_a_bad_generation_before_the_serial_consent() {
+        let conn = crate::db::open_memory().unwrap();
+        register(&conn, "B001", "LTO-6", None, None).unwrap();
+        let err = run(
+            &conn,
+            &crate::config::Config::default(),
+            &CartridgeCommands::Edit {
+                barcode: "B001".to_string(),
+                generation: Some("LTO-99".to_string()),
+                serial: Some("S-NEW".to_string()),
+            },
+            Globals::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("LTO-99"),
+            "the generation is named first: {err}"
+        );
     }
 
     #[test]

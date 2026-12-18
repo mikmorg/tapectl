@@ -1421,6 +1421,31 @@ fn mark_ineligible_volumes(vols: &str, not_eligible: &str) -> String {
         .join(",")
 }
 
+/// What `report copies` says when no unit has a copy to report: a report that
+/// prints nothing cannot be told from one that did not run (round 9 U4).
+fn copies_empty_text(unit_filter: Option<&str>) -> String {
+    match unit_filter {
+        Some(name) => {
+            format!("{name}: no copy on any volume (only units with a recorded copy are listed)")
+        }
+        None => "no unit has a copy on any volume".to_string(),
+    }
+}
+
+/// What `report dirty` says when no row came out. With `--unit` the unit
+/// exists (`require_known_unit`), so it is not active (round 9 U4).
+fn dirty_empty_text(conn: &Connection, unit_filter: Option<&str>) -> Result<String> {
+    if let Some(name) = unit_filter {
+        if let Some(u) = queries::get_unit_by_name(conn, name)? {
+            return Ok(format!(
+                "{name}: not scanned, the unit is {} (the dirty scan covers active units only)",
+                u.status
+            ));
+        }
+    }
+    Ok("no active units".to_string())
+}
+
 fn report_copies(conn: &Connection, unit_filter: Option<&str>, json_output: bool) -> Result<()> {
     require_known_unit(conn, unit_filter)?;
     let rows = copies_rows(conn, unit_filter)?;
@@ -1448,6 +1473,9 @@ fn report_copies(conn: &Connection, unit_filter: Option<&str>, json_output: bool
             .collect();
         crate::render::print_json(&serde_json::Value::Array(json));
     } else {
+        if rows.is_empty() {
+            println!("{}", copies_empty_text(unit_filter));
+        }
         for (name, copies, locs, vols, deposits, not_eligible) in &rows {
             // The COUNT and the LIST answer different questions, and since
             // issue #153 they can legitimately disagree: `copies` is how
@@ -1696,6 +1724,12 @@ pub(crate) fn dirty_rows(
                 ("unstaged", fingerprint::FingerprintDiff::default(), None)
             }
             Ok(Some(p)) => ("dirty", p.changes, None),
+            // A catalog error is the catalog's, not the unit's (review round 9
+            // U2, ADR-0012 item 359): busy is exit 75, not "unreadable".
+            Err(
+                e @ (crate::error::TapectlError::Database(_)
+                | crate::error::TapectlError::CatalogBusy(_)),
+            ) => return Err(e),
             Err(e) => (
                 "unreadable",
                 fingerprint::FingerprintDiff::default(),
@@ -1749,7 +1783,7 @@ fn report_dirty(
     if json_output {
         crate::render::print_json(&dirty_json(&rows));
     } else if rows.is_empty() {
-        println!("no active units");
+        println!("{}", dirty_empty_text(conn, unit_filter)?);
     } else {
         let dirty_count = rows.iter().filter(|r| r.state == "dirty").count();
         println!(
@@ -2837,7 +2871,7 @@ pub(crate) fn render_feed_ratio_lines(rows: &[FeedRatioRow], written: bool) -> S
             r.verdict_text(),
             repositions_clause(r.repositions_per_100mb),
             corrections_clause(r.corrections, r.corrections_per_gib),
-            r.at
+            crate::render::table_time(&r.at)
         ));
     }
     out
@@ -4792,6 +4826,23 @@ mod tests {
         conn
     }
 
+    /// Review round 9 U2: a catalog error in the scan is the command's
+    /// error, not an "unreadable" unit.
+    #[test]
+    fn dirty_rows_lets_a_catalog_error_through() {
+        let root = TempDir::new().unwrap();
+        let conn = setup_two_units(&root);
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE file_versions;")
+            .unwrap();
+        let Err(err) = dirty_rows(&conn, None, &[]) else {
+            panic!("a catalog error is not an unreadable row");
+        };
+        assert!(
+            matches!(err, crate::error::TapectlError::Database(_)),
+            "{err:?}"
+        );
+    }
+
     #[test]
     fn dirty_rows_reports_clean_and_dirty_units_separately() {
         let root = TempDir::new().unwrap();
@@ -4831,6 +4882,27 @@ mod tests {
     /// every report that takes one, never an empty report (`report copies
     /// --unit nope` printed nothing and exited 0). A unit that exists but
     /// matches nothing (here: not tape-only) is still an empty report.
+    /// Round 9 U4: an empty report says so, and `dirty --unit` of a unit that is
+    /// not active names its status instead of "no active units".
+    #[test]
+    fn empty_reports_say_so_and_name_a_non_active_unit() {
+        let root = TempDir::new().unwrap();
+        let conn = setup_two_units(&root);
+        conn.execute(
+            "UPDATE units SET status = 'missing' WHERE name = 'clean_unit'",
+            [],
+        )
+        .unwrap();
+        let text = dirty_empty_text(&conn, Some("clean_unit")).unwrap();
+        assert!(
+            text.contains("clean_unit") && text.contains("missing"),
+            "{text}"
+        );
+        assert_eq!(dirty_empty_text(&conn, None).unwrap(), "no active units");
+        assert!(copies_empty_text(Some("x")).contains("x: no copy"));
+        assert!(!copies_empty_text(None).is_empty());
+    }
+
     #[test]
     fn every_report_refuses_a_unit_that_does_not_exist() {
         let root = TempDir::new().unwrap();
@@ -7075,11 +7147,14 @@ Read error counter page  [0x3]
                 text.starts_with("  Feed ratio:  1.5050 (above 1.05, no cause named"),
                 "{text}"
             );
-            assert!(text.ends_with(", recorded 2026-10-14 10:00:00\n"), "{text}");
+            assert!(
+                text.ends_with(", recorded 2026-10-14 10:00 UTC\n"),
+                "{text}"
+            );
             let ok = feed_ratio_rows(&conn, Some("V-OK")).unwrap();
             assert_eq!(
                 render_feed_ratio_lines(&ok, true),
-                "  Feed ratio:  1.0040 (streamed, within 1.05), recorded 2026-10-14 09:00:00\n"
+                "  Feed ratio:  1.0040 (streamed, within 1.05), recorded 2026-10-14 09:00 UTC\n"
             );
 
             // A second write continues under the label.
@@ -7192,7 +7267,7 @@ Read error counter page  [0x3]
                     "  Feed ratio:  1.5050 ({}), repositions per 100 MB: 0, page 0x02 \
                      corrections: 99027 (106329.4 per GiB), recorded {}\n",
                     drive.verdict_text(),
-                    drive.at
+                    crate::render::table_time(&drive.at)
                 )
             );
             let quiet = by("V-QUIET");

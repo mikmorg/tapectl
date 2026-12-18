@@ -100,7 +100,7 @@ fn volume_info_shows_the_write_feed_ratio_or_says_there_is_none() {
     let ok = stdout(h, &["volume", "info", "L6-OK"]);
     assert!(
         ok.contains(
-            "  Feed ratio:  1.0050 (streamed, within 1.05), recorded 2026-10-14 09:00:00\n"
+            "  Feed ratio:  1.0050 (streamed, within 1.05), recorded 2026-10-14 09:00 UTC\n"
         ),
         "{ok}"
     );

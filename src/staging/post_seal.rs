@@ -282,7 +282,10 @@ fn move_after_write(conn: &Connection, label: &str, move_to: Option<&str>) -> Mo
                 label,
                 "moving the volume",
                 &e,
-                Some(&format!("tapectl volume move {label} --to {to}")),
+                Some(&format!(
+                    "tapectl volume move {label} --to {}",
+                    crate::unit::shell_word(to.trim())
+                )),
             ),
         },
     }
@@ -451,16 +454,16 @@ mod tests {
             &config,
             NEW,
             AfterSeal {
-                move_to: Some(" nowhere "),
+                move_to: Some(" no where "),
                 keep: StagingKeep::UntilEveryLocation,
             },
         );
         let MoveAfterWrite::Failed { to, warning } = &followed.moved else {
             panic!("no such location: {:?}", followed.moved);
         };
-        assert_eq!(to, " nowhere ");
+        assert_eq!(to, " no where ");
         assert!(
-            warning.ends_with("To finish it: tapectl volume move V-NEW --to  nowhere "),
+            warning.ends_with("To finish it: tapectl volume move V-NEW --to 'no where'"),
             "{warning}"
         );
         assert_eq!(

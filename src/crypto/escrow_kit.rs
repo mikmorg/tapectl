@@ -2854,9 +2854,6 @@ mod tests {
         names
     }
 
-    /// #486: the ELF reader tells a static program (no PT_INTERP) from a
-    /// dynamic one, and a script from either. The positive control is a real
-    /// ELF: this test binary, dynamically linked on a gnu target.
     /// T3-5: a table that does not fit the file is refused before it is
     /// sized into an allocation.
     #[test]
@@ -2868,6 +2865,9 @@ mod tests {
         assert_eq!(program_table_len(u64::MAX, 56, 1, u64::MAX), None);
     }
 
+    /// #486: the ELF reader tells a static program (no PT_INTERP) from a
+    /// dynamic one, and a script from either. The positive control is a real
+    /// ELF: this test binary, dynamically linked on a gnu target.
     #[test]
     fn elf_facts_tell_static_from_dynamic_and_a_script_from_both() {
         let st = elf_facts(elf_stand_in(false, X86_64).path()).unwrap();

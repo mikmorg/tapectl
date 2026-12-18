@@ -204,7 +204,7 @@ fn report_health_and_volume_info_show_it_too() {
     );
     let info = stdout(home.path(), &["volume", "info", "L6-NEW"]);
     assert!(
-        info.contains("), repositions per 100 MB: 9, recorded 2026-10-14 10:00:00\n"),
+        info.contains("), repositions per 100 MB: 9, recorded 2026-10-14 10:00 UTC\n"),
         "{info}"
     );
     let ibm = stdout(home.path(), &["volume", "info", "L6-IBM"]);
