@@ -3788,6 +3788,7 @@ continue_unit() { # <destination>
 # The wanted members, in stream order: what to cut from which slices.
 M_START=() M_END=() M_SLICE=() M_LAST=() M_PATH=()
 NM=0
+ABSENT_LEFT=0 # the members left out because a slice is not on the cartridge
 
 # Is slice $1 on this tape whole: planned here and at or before the seal's
 # ended_after (a range holds some of a unit's slices, a short tape fewer)?
@@ -3906,6 +3907,7 @@ feed_members() { # <member number>
     for ((k = a; k <= b; k++)); do
       if ! need_slice "$k" "$j"; then
         mark_left "$j"
+        if grep -x "$k" "$WORK/absent.slices" >/dev/null 2>&1; then ABSENT_LEFT=$((ABSENT_LEFT + 1)); fi
         if [ "$k" -gt "$a" ]; then
           feed_end "resume $((j + 1)) $j"
           return 0
@@ -4122,6 +4124,7 @@ restore_paths() { # <destination> <how>
   fi
   : >"$WORK/bad.slices"
   : >"$WORK/left.out"
+  ABSENT_LEFT=0
   rm -f "$WORK/fatal.flag"
   INFLIGHT_DEST=$dest
   # Only the rows asked for (and the first names they bring): a file of the
@@ -4161,8 +4164,9 @@ restore_paths() { # <destination> <how>
     esac
     [ -z "$DEST_FULL" ] || break
   done
-  if [ -s "$WORK/absent.slices" ] && [ ! -s "$WORK/absent.paths" ]; then
-    note "$(wc -l <"$WORK/left.out" | tr -d ' ') of the paths lie in slices this tape does not hold whole (a unit across cartridges, or a tape that ended early): they were not read and stay on the list."
+  # Counted: a path left out for a slice that failed its check is not one.
+  if [ -s "$WORK/absent.slices" ] && [ ! -s "$WORK/absent.paths" ] && [ "$ABSENT_LEFT" -gt 0 ]; then
+    note "$ABSENT_LEFT of the paths lie in slices this tape does not hold whole (a unit across cartridges, or a tape that ended early): they were not read and stay on the list."
   fi
   local nbad
   nbad=$(wc -l <"$WORK/bad.slices" | tr -d ' ')
