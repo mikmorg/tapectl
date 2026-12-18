@@ -113,11 +113,6 @@ pub enum CartridgeCommands {
     /// worth confirming even when no unit loses coverage by it.
     /// `--force`/`--yes` supplies that consent.
     ///
-    /// This said consent was "required when a unit is left below its policy"
-    /// until 2026-09-17, which read as "not required otherwise"
-    /// — so a script retiring a fully-covered cartridge without `--yes` was
-    /// refused by a non-interactive session for a reason the help denied.
-    ///
     /// Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy.
     Retire {
         /// The cartridge: its barcode, or the serial its chip reports
@@ -552,6 +547,24 @@ fn named(conn: &Connection, arg: &str) -> Result<String> {
     })
 }
 
+/// What `cartridge list` prints when it has no rows (item 358 Q90): a filter
+/// that matches nothing says so, and only an unfiltered list says that no
+/// cartridge is registered.
+fn no_cartridges_text(status: Option<&str>, location: Option<&str>) -> String {
+    let mut given = Vec::new();
+    if let Some(s) = status {
+        given.push(format!("status {s}"));
+    }
+    if let Some(l) = location {
+        given.push(format!("location {l}"));
+    }
+    if given.is_empty() {
+        "no cartridges registered".to_string()
+    } else {
+        format!("no cartridges match ({})", given.join(", "))
+    }
+}
+
 pub fn run(
     conn: &Connection,
     config: &crate::config::Config,
@@ -708,7 +721,7 @@ pub fn run(
                     serde_json::to_string_pretty(&cartridge_rows_to_json(&rows)).unwrap()
                 );
             } else if rows.is_empty() {
-                println!("no cartridges registered");
+                println!("{}", no_cartridges_text(status.as_deref(), location));
             } else {
                 println!(
                     "{}",
@@ -2751,6 +2764,21 @@ mod tests {
         let rows = cartridge_rows(&conn, Some("available"), None).unwrap();
         assert_eq!(rows.len(), 2, "only the two available cartridges");
         assert!(rows.iter().all(|r| r.status == "available"));
+    }
+
+    /// Item 358 Q90: a filtered list that matches nothing does not claim
+    /// that no cartridge is registered.
+    #[test]
+    fn an_empty_filtered_list_says_none_matched() {
+        assert_eq!(no_cartridges_text(None, None), "no cartridges registered");
+        assert_eq!(
+            no_cartridges_text(Some("pending_erase"), None),
+            "no cartridges match (status pending_erase)"
+        );
+        assert_eq!(
+            no_cartridges_text(Some("available"), Some("vault")),
+            "no cartridges match (status available, location vault)"
+        );
     }
 
     /// A typo, or `offsite` (ADR-0011: a place, not a status), is a plain usage

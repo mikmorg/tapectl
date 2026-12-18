@@ -145,19 +145,20 @@ pub enum ReportCommands {
 }
 
 /// The exit status every report states (ADR-0012 item 212).
-const EXIT_REPORT: &str = "Exit status: 0 = shown (an empty report included); 2 = an error.";
+const EXIT_REPORT: &str =
+    "Exit status: 0 = shown (an empty report included); 2 = an error; 75 = the catalog was busy.";
 /// [`EXIT_REPORT`] for a report that takes `--unit`.
 const EXIT_REPORT_UNIT: &str =
     "Exit status: 0 = shown (an empty report included); 2 = an error, a --unit that names no \
-     unit included.";
+     unit included; 75 = the catalog was busy.";
 /// [`EXIT_REPORT`] for a report that takes `--volume`.
 const EXIT_REPORT_VOLUME: &str =
     "Exit status: 0 = shown (an empty report included); 2 = an error, a --volume that names no \
-     volume included.";
+     volume included; 75 = the catalog was busy.";
 /// [`EXIT_REPORT`] for `report needs`.
 const EXIT_REPORT_LOCATION: &str =
     "Exit status: 0 = shown (an empty report included); 2 = an error, a --location that names \
-     no location included.";
+     no location included; 75 = the catalog was busy.";
 
 pub fn run(
     conn: &Connection,

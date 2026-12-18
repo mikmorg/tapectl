@@ -56,4 +56,4 @@ The home is the first of: \-\-home; TAPECTL_HOME; the directory of \-\-config; t
 
 As root the home pointer is never read, and on a host that has one tapectl refuses unless \-\-home or TAPECTL_HOME names the home: the service user\*(Aqs commands run through `tapectl\-op`.
 .SH EXTRA
-Exit status: 0 = shown (an empty report included); 2 = an error.
+Exit status: 0 = shown (an empty report included); 2 = an error; 75 = the catalog was busy.

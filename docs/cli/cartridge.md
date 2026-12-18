@@ -107,8 +107,6 @@ ADR-0011: for wear, read errors, or any judgement that the medium is no longer f
 
 ADR-0008 Tier 2: the coverage impact is displayed first, and consent is asked EVERY time — retiring a medium permanently is a declaration worth confirming even when no unit loses coverage by it. `--force`/`--yes` supplies that consent.
 
-This said consent was "required when a unit is left below its policy" until 2026-09-17, which read as "not required otherwise" — so a script retiring a fully-covered cartridge without `--yes` was refused by a non-interactive session for a reason the help denied.
-
 Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy.
 
 ```text
