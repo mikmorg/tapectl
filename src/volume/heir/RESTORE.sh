@@ -3694,7 +3694,7 @@ others_missing() { # <table> <destination> <out> [named: the rows are the named 
   local esc
   if [ "${4:-}" = named ]; then
     write_held "$WORK/other.rows" "the list of the folders, links and special files named" \
-      awk -F'\t' '$1 ~ /^[dls]$/ { print $7 }' "$1"
+      awk -F'\t' '$1 !~ /^[fh]$/ { print $7 }' "$1"
   else
     write_held "$WORK/other.rows" "the list of the unit's folders, links and special files" \
       awk -F'\t' '!/^#/ && $1 != "f" && $1 != "h" { print $7 }' "$1"
