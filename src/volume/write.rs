@@ -4851,7 +4851,13 @@ fn finish_confirm(
             // Logical Block Protection armed in this session, a tape file
             // the readback could not read in full may be one the refusal
             // left torn, which no resume mends.
-            let torn = if events::lbp_refusal_seen(conn, volume_id)? {
+            let seen = events::lbp_refusal_seen(conn, volume_id).map_err(|e| {
+                TapectlError::ConfirmInconclusive(format!(
+                    "volume \"{label}\": confirm could not complete — {detail} (reading the \
+                     catalog failed: {e}); {resume_hint}."
+                ))
+            })?;
+            let torn = if seen {
                 inc.evidence
                     .mismatches
                     .iter()
@@ -15014,12 +15020,12 @@ mod tests {
             store: &mut dyn Store,
             prewrite_hash: bool,
             full_confirm: bool,
-            prepare: impl FnOnce(&Connection),
+            prepare: impl FnOnce(&mut Connection),
         ) -> (Result<()>, i32) {
             let tmp = tempfile::TempDir::new().unwrap();
-            let (conn, mut config, _volume_id) = swept_write_fixture(label, tmp.path());
+            let (mut conn, mut config, _volume_id) = swept_write_fixture(label, tmp.path());
             config.backends.lto[0].capacity_override = Some("2400G".into());
-            prepare(&conn);
+            prepare(&mut conn);
             let paths = TapectlPaths::new(tmp.path().join("home"));
             let r = volume_write(
                 &conn,
@@ -15716,7 +15722,7 @@ mod tests {
         #[test]
         fn the_resume_a_stopped_confirm_names_matches_the_tier_it_was_stopped_at() {
             use crate::cli::remedy_commands::assert_names_parsing_commands;
-            fn events_refuse_inconclusive(conn: &Connection) {
+            fn events_refuse_inconclusive(conn: &mut Connection) {
                 conn.execute_batch(
                     "CREATE TRIGGER refuse_inconclusive_event BEFORE INSERT ON events
                      WHEN NEW.action = 'write_confirm_inconclusive'
@@ -15724,10 +15730,45 @@ mod tests {
                 )
                 .unwrap();
             }
+            /// Item 358 Q86: the LBP-refusal read fails (an authorizer refuses
+            /// it, as a busy catalog would at that statement).
+            fn events_unreadable_after_the_event(conn: &mut Connection) {
+                use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+                use std::sync::atomic::{AtomicBool, Ordering};
+                use std::sync::Arc;
+                // A marker row is written only when the inconclusive event
+                // is; from that moment a top-level read of `events.action`
+                // (the LBP-refusal SELECT) is refused.
+                conn.execute_batch(
+                    "CREATE TABLE q86_marker (x INTEGER);
+                     CREATE TRIGGER q86_mark AFTER INSERT ON events
+                     WHEN NEW.action = 'write_confirm_inconclusive'
+                     BEGIN INSERT INTO q86_marker VALUES (1); END;",
+                )
+                .unwrap();
+                let written = Arc::new(AtomicBool::new(false));
+                let set = Arc::clone(&written);
+                conn.update_hook(Some(move |_, _: &str, table: &str, _| {
+                    if table == "q86_marker" {
+                        set.store(true, Ordering::SeqCst);
+                    }
+                }))
+                .unwrap();
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+                    AuthAction::Read {
+                        table_name: "events",
+                        column_name: "action",
+                    } if ctx.accessor.is_none() && written.load(Ordering::SeqCst) => {
+                        Authorization::Deny
+                    }
+                    _ => Authorization::Allow,
+                }))
+                .unwrap();
+            }
             // (what stops the confirm, the fault, expected exit code,
             // prepares the catalog, a phrase proving WHICH site spoke)
-            type Prepare = Option<fn(&Connection)>;
-            let cases: [(&str, Fault, i32, Prepare, &str); 3] = [
+            type Prepare = Option<fn(&mut Connection)>;
+            let cases: [(&str, Fault, i32, Prepare, &str); 4] = [
                 (
                     "a signal after the seal",
                     Fault::SignalAfterSeal,
@@ -15748,6 +15789,13 @@ mod tests {
                     3,
                     Some(events_refuse_inconclusive),
                     "recording the event failed",
+                ),
+                (
+                    "an inconclusive readback whose LBP-refusal read fails",
+                    Fault::ReadContentShort,
+                    3,
+                    Some(events_unreadable_after_the_event),
+                    "reading the catalog failed",
                 ),
             ];
             for (n, (what, fault, code, prepare, site)) in cases.into_iter().enumerate() {

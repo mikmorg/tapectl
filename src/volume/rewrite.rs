@@ -2325,6 +2325,9 @@ fn finish_from(
     let source = pending.source.clone();
     let destination = pending.destination.clone();
     let note = resume_note(&destination, true);
+    // Item 358 Q86: past the retirement every stop carries the resume note
+    // and exits 4, a catalog error in the bookkeeping included.
+    let stop = |e: TapectlError| stopped(e, true, &note);
     let scope: Vec<i64> = pending.stage_set_ids.clone();
     // The session log's view of the window: from here (the erase, or for a
     // resume the next step of it) to the passing full readback.
@@ -2358,11 +2361,13 @@ fn finish_from(
         }
         // The erase stands; the catalog must say so, or `volume init` will
         // not take the cartridge.
-        let now: String = conn.query_row(
-            "SELECT status FROM volumes WHERE id = ?1",
-            params![pending.source_id],
-            |r| r.get(0),
-        )?;
+        let now: String = conn
+            .query_row(
+                "SELECT status FROM volumes WHERE id = ?1",
+                params![pending.source_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| stop(e.into()))?;
         if now != "erased" {
             return Err(stopped(
                 TapectlError::Other(format!(
@@ -2374,18 +2379,19 @@ fn finish_from(
                 &note,
             ));
         }
-        set_state(conn, pending.id, State::Erased)?;
+        set_state(conn, pending.id, State::Erased).map_err(stop)?;
         record_step(
             conn,
             pending.source_id,
             &source,
             "rewrite_erased",
             serde_json::json!({"destination": destination, "window": window}),
-        )?;
+        )
+        .map_err(stop)?;
     }
 
     // ── init ──
-    let dest = destination_facts(conn, &destination, &scope)?;
+    let dest = destination_facts(conn, &destination, &scope).map_err(stop)?;
     let dest = match dest {
         Some(d) => d,
         None => {
@@ -2394,23 +2400,26 @@ fn finish_from(
                 .init(&destination)
                 .map_err(|e| stopped(e, true, &note))?;
             info!(volume = %destination, id = init.volume_id, "volume rewrite: destination initialised");
-            set_state(conn, pending.id, State::Initialized)?;
+            set_state(conn, pending.id, State::Initialized).map_err(stop)?;
             record_step(
                 conn,
                 pending.source_id,
                 &source,
                 "rewrite_initialized",
                 serde_json::json!({"destination": destination, "volume_id": init.volume_id}),
-            )?;
-            destination_facts(conn, &destination, &scope)?.ok_or_else(|| {
-                stopped(
-                    TapectlError::Other(format!(
-                        "volume \"{destination}\" vanished after its init"
-                    )),
-                    true,
-                    &note,
-                )
-            })?
+            )
+            .map_err(stop)?;
+            destination_facts(conn, &destination, &scope)
+                .map_err(stop)?
+                .ok_or_else(|| {
+                    stopped(
+                        TapectlError::Other(format!(
+                            "volume \"{destination}\" vanished after its init"
+                        )),
+                        true,
+                        &note,
+                    )
+                })?
         }
     };
     if let (Some(mounted), Some(serial)) =
@@ -2422,7 +2431,8 @@ fn finish_from(
                 params![mounted],
                 |r| r.get(0),
             )
-            .optional()?
+            .optional()
+            .map_err(|e| stop(e.into()))?
             .flatten();
         if serial_of_mount.as_deref().is_some_and(|s| s != serial) {
             warn!(
@@ -2484,7 +2494,7 @@ fn finish_from(
             return Err(stopped(e, true, &note));
         }
     }
-    let after = destination_facts(conn, &destination, &scope)?;
+    let after = destination_facts(conn, &destination, &scope).map_err(stop)?;
     if let Some(after) = after.as_ref().filter(|d| !d.rest_pending.is_empty()) {
         let _ = record_step(
             conn,
@@ -2514,18 +2524,19 @@ fn finish_from(
             &note,
         ));
     }
-    set_state(conn, pending.id, State::Written)?;
+    set_state(conn, pending.id, State::Written).map_err(stop)?;
     record_step(
         conn,
         pending.source_id,
         &source,
         "rewrite_written",
         serde_json::json!({"destination": destination}),
-    )?;
+    )
+    .map_err(stop)?;
 
     // ── close the window, then release ──
     window_phase.done();
-    close(conn, pending.id, "completed")?;
+    close(conn, pending.id, "completed").map_err(stop)?;
     record_step(
         conn,
         pending.source_id,
@@ -2535,7 +2546,8 @@ fn finish_from(
             "destination": destination,
             "note": "the new volume is sealed and fully read back; the staged slices are no longer the only copy",
         }),
-    )?;
+    )
+    .map_err(stop)?;
     report.release = Some(
         crate::staging::post_seal::follow(
             conn,
@@ -2901,6 +2913,10 @@ mod tests {
         /// (A-2, #613): the hours-long read is when an operator retires a
         /// copy elsewhere in another terminal.
         during_read: RefCell<Option<CatalogChange<'a>>>,
+        /// A catalog fault that strikes right after the erase returns (item
+        /// 358 Q86): the window where the cartridge is erased and only the
+        /// staged slices remain.
+        after_erase: RefCell<Option<CatalogChange<'a>>>,
         /// A-1: the staged slices' paths, and what was synced when the erase ran.
         durable: RefCell<(Vec<PathBuf>, Vec<crate::staging::durability::Event>)>,
         /// The drive's no-medium probe answers "empty" (review round 2 W1).
@@ -2929,6 +2945,7 @@ mod tests {
                 capacity: Cell::new(None),
                 capacity_refusal: Cell::new(None),
                 during_read: RefCell::new(None),
+                after_erase: RefCell::new(None),
                 durable: RefCell::default(),
                 empty_drive: Cell::new(false),
             }
@@ -3085,6 +3102,9 @@ mod tests {
                 None,
             )?;
             tx.commit().unwrap();
+            if let Some(change) = self.after_erase.borrow_mut().take() {
+                change(&self.w.conn);
+            }
             Ok(erase_report(SERIAL))
         }
 
@@ -4442,6 +4462,35 @@ mod tests {
         assert_eq!(calls.iter().filter(|c| c.starts_with("erase")).count(), 2);
         assert_eq!(volume_status(&s.w.conn, "NEW"), "sealed");
         assert!(holds(&s.w.conn).unwrap().is_empty());
+    }
+
+    /// Item 358 Q86 (review round 8 W3): a catalog error right after the
+    /// erase carries the resume note and exits 4, as its neighbours do; the
+    /// bare error told the operator to retry the refused source.
+    #[test]
+    fn a_catalog_error_after_the_erase_carries_the_resume_note() {
+        let s = scene(1);
+        let fake = Fake::new(&s);
+        *fake.after_erase.borrow_mut() = Some(Box::new(|c: &Connection| {
+            c.execute_batch(
+                "CREATE TRIGGER q86 BEFORE UPDATE ON pending_rewrites \
+                 BEGIN SELECT RAISE(ABORT, 'catalog fault q86'); END;",
+            )
+            .unwrap();
+        }));
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        let err = rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+        assert!(
+            matches!(&err, TapectlError::WriteInterrupted(_)),
+            "exit 4: {err}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("catalog fault q86"), "{text}");
+        assert!(text.contains("--resume NEW"), "{text}");
+        s.w.conn.execute_batch("DROP TRIGGER q86").unwrap();
+        let report = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap();
+        assert!(report.resumed);
     }
 
     /// Review round 2 W1 (#355, `media_detect::ensure_medium_loaded`'s
