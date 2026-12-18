@@ -717,13 +717,24 @@ impl<'a> Dest<'a> {
         }
     }
 
+    /// The destination as one shell word: a real location's name quoted when
+    /// it holds a space or another shell character (review round 9 W3), a
+    /// `<PLACEHOLDER>` as it is.
+    fn place(&self) -> String {
+        match self.location {
+            None => "<location>".to_string(),
+            Some(l) if l.starts_with('<') && l.ends_with('>') => l.to_string(),
+            Some(l) => crate::unit::shell_word(l),
+        }
+    }
+
     /// The one copy loop (ADR-0012 item 218) onto a second cartridge for a
     /// unit that has a copy already: init, write, full readback and the
     /// move to the named place in one command, then the note.
     fn write_other(&self) -> String {
         format!(
             "tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to {}{}",
-            self.location.unwrap_or("<location>"),
+            self.place(),
             self.note
         )
     }
@@ -735,7 +746,7 @@ impl<'a> Dest<'a> {
     fn write_new(&self) -> String {
         format!(
             "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to {}{}",
-            self.location.unwrap_or("<location>"),
+            self.place(),
             self.note
         )
     }
@@ -1141,11 +1152,9 @@ fn check_verify_age(
         // copy since retired kept the clock fresh while the only live copy
         // went unread — the same gate `evidence::tape_rows(only_eligible:
         // true)` applies. Per slice from 1.7.0: [`verify_age_sql`].
-        let last_verify: Option<String> = ctx
-            .conn
-            .query_row(&verify_age_sql(), params![unit.id], |row| row.get(0))
-            .ok()
-            .flatten();
+        let last_verify: Option<String> =
+            ctx.conn
+                .query_row(&verify_age_sql(), params![unit.id], |row| row.get(0))?;
 
         let overdue = if let Some(ref last) = last_verify {
             if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(last, "%Y-%m-%d %H:%M:%S") {
@@ -1609,11 +1618,29 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
                     "dirty scan could not run ({})",
                     row.error.as_deref().unwrap_or("unknown error")
                 ),
-                action: crate::error::PolicyLayer::Dotfile.remedy(unit.current_path.as_deref()),
+                action: unreadable_scan_remedy(
+                    row.error.as_deref().unwrap_or(""),
+                    unit.current_path.as_deref(),
+                ),
             });
         }
     }
     Ok(f)
+}
+
+/// The fix line for a dirty scan that could not run. A walk error's text
+/// starts "unreadable: " and is a file or folder in the source, not the
+/// dotfile (review round 9 U2, ADR-0012 item 359); `name/` in the dotfile's
+/// excludes prunes a folder, so that is the second way out.
+fn unreadable_scan_remedy(error: &str, unit_path: Option<&str>) -> String {
+    if error.starts_with("unreadable: ") {
+        format!(
+            "make the unreadable file or folder readable, or exclude its folder in {}/.tapectl-unit.toml",
+            unit_path.unwrap_or("<unit path>")
+        )
+    } else {
+        crate::error::PolicyLayer::Dotfile.remedy(unit_path)
+    }
 }
 
 // Check encryption compliance (design §2.20). Fires when policy requires
@@ -2959,6 +2986,65 @@ mod tests {
     //! change; these tests cover both the extracted per-unit helpers and
     //! one full `run()` pass proving the violation actually surfaces.
     use super::*;
+
+    /// Review round 9 U7 (ADR-0012 item 359): a catalog error in the verify
+    /// age query is the command's error (exit 75 when busy), not "never
+    /// verified".
+    #[test]
+    fn verify_age_lets_a_catalog_error_through() {
+        let (conn, _) = setup_unit_with_two_volumes("age", "sealed");
+        let config = crate::config::Config::default();
+        let unit = crate::db::queries::get_unit_by_name(&conn, "age")
+            .unwrap()
+            .unwrap();
+        let resolved = crate::policy::resolve(&conn, &config, &unit).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE verification_sessions;")
+            .unwrap();
+        let (tenants, written_sets) = (Default::default(), Default::default());
+        let ctx = Ctx {
+            conn: &conn,
+            config: &config,
+            escrow: None,
+            dirty_rows: &[],
+            tenants: &tenants,
+            written_sets: &written_sets,
+            unit_filter: None,
+            resolved: Some(&resolved),
+        };
+        let Err(err) = check_verify_age(&ctx, &unit, Some(&resolved)) else {
+            panic!("a catalog error must not read as never verified");
+        };
+        assert!(
+            matches!(err, crate::error::TapectlError::Database(_)),
+            "{err:?}"
+        );
+    }
+
+    /// Review round 9 U2: a walk error does not blame the dotfile.
+    #[test]
+    fn an_unreadable_scan_names_the_folder_and_a_bad_dotfile_keeps_its_remedy() {
+        let walk = unreadable_scan_remedy("unreadable: /u/sub: denied", Some("/u"));
+        assert!(walk.contains("unreadable file or folder"), "{walk}");
+        assert!(walk.contains("/u/.tapectl-unit.toml"), "{walk}");
+        assert_eq!(
+            unreadable_scan_remedy("bad toml", Some("/u")),
+            "fix /u/.tapectl-unit.toml"
+        );
+    }
+
+    /// Review round 9 W3 (ADR-0012 item 359): a copy recipe's destination is
+    /// one shell word; a placeholder stays as it is.
+    #[test]
+    fn a_copy_recipe_quotes_a_location_name_with_spaces() {
+        assert_eq!(
+            Dest::at("safe at home").write_new(),
+            "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to 'safe at home'"
+        );
+        assert_eq!(
+            Dest::at("<OTHER-LOCATION>").write_other(),
+            "tapectl volume write <OTHER-LABEL> --init --full-confirm --move-to <OTHER-LOCATION>"
+        );
+    }
 
     /// tenant + unit (no `current_path` — `audit::run` never touches disk
     /// for this check) + one 'current' snapshot + one 'staged' stage_set

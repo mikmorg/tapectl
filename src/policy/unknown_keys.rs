@@ -202,16 +202,30 @@ min_copies = 5
         );
     }
 
-    /// The names a fully-populated `DefaultsConfig` serialises under (every
-    /// optional key `Some`, `copies_at` non-empty), so the list below is
-    /// checked against the real struct and not against itself.
+    /// The names `DefaultsConfig` declares, as its own `deny_unknown_fields`
+    /// error lists them (`unknown field `x`, expected one of `a`, `b``).
+    /// Read from the deserializer and not from a serialised value: TOML
+    /// omits a `None`, so a serialised value never shows an Option field a
+    /// hand-filled helper forgot to set (review round 9 A3).
     fn serialized_defaults_keys() -> std::collections::BTreeSet<String> {
-        let mut cfg = crate::config::Config::default();
-        cfg.defaults.compression_level = Some(3);
-        cfg.defaults.drill_interval_days = Some(30);
-        cfg.defaults.copies_at.insert("home".into(), 1);
-        let value = toml::Value::try_from(&cfg.defaults).unwrap();
-        value.as_table().unwrap().keys().cloned().collect()
+        let err = toml::from_str::<crate::config::DefaultsConfig>("zz_not_a_key = 1")
+            .expect_err("an unknown key is refused");
+        let message = err.message();
+        let listed = message
+            .split_once("expected ")
+            .expect("the error lists the known fields")
+            .1;
+        let names: std::collections::BTreeSet<String> = listed
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect();
+        assert!(
+            names.contains("slice_size") && names.len() > 2,
+            "positive control: the list was read: {message}"
+        );
+        names
     }
 
     /// DEFAULTS_FIELDS is exactly the struct's fields. Positive control: the

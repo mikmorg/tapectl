@@ -2139,7 +2139,10 @@ pub(crate) fn next_copy_command(next: &crate::policy::coverage::NextCopy) -> Opt
         crate::policy::coverage::NextCopy::Covered => None,
         crate::policy::coverage::NextCopy::Owed { location } => Some(format!(
             "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to {}",
-            location.as_deref().unwrap_or("<location>")
+            location
+                .as_deref()
+                .map(crate::unit::shell_word)
+                .unwrap_or_else(|| "<location>".to_string())
         )),
     }
 }
@@ -6361,6 +6364,20 @@ mod tests {
             assert_eq!(
                 next_copy_line(&next),
                 "next: nothing to do; every unit written has its policy's copies"
+            );
+        }
+
+        /// Review round 9 W3 (ADR-0012 item 359): a location name with a
+        /// space is one shell word in the printed command.
+        #[test]
+        fn the_next_copy_command_quotes_a_location_name_with_spaces() {
+            use crate::policy::coverage::NextCopy;
+            assert_eq!(
+                next_copy_command(&NextCopy::Owed {
+                    location: Some("safe at home".into())
+                })
+                .unwrap(),
+                "tapectl volume write <NEW-LABEL> --init --full-confirm --move-to 'safe at home'"
             );
         }
 

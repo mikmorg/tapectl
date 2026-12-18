@@ -710,11 +710,19 @@ impl WriteIntent {
         }
         match (&self.for_location, &self.move_to) {
             (Some(x), Some(to)) if to.trim() != x.trim() => {
-                flags.push(format!("--for-location {}", x.trim()));
-                flags.push(format!("--move-to {}", to.trim()));
+                flags.push(format!(
+                    "--for-location {}",
+                    crate::unit::shell_word(x.trim())
+                ));
+                flags.push(format!("--move-to {}", crate::unit::shell_word(to.trim())));
             }
-            (Some(x), _) => flags.push(format!("--for-location {}", x.trim())),
-            (None, Some(to)) => flags.push(format!("--move-to {}", to.trim())),
+            (Some(x), _) => flags.push(format!(
+                "--for-location {}",
+                crate::unit::shell_word(x.trim())
+            )),
+            (None, Some(to)) => {
+                flags.push(format!("--move-to {}", crate::unit::shell_word(to.trim())))
+            }
             (None, None) => {}
         }
         if self.keep_staging {
@@ -3522,7 +3530,7 @@ impl ReadyToSeal {
             {
                 demote_positions_from(conn, &self.write_ids, again as usize)?;
             }
-            return Err(first);
+            return Err(TapectlError::LbpRefusal(second_refusal(seal_at, &first)));
         }
         let from = retry_from_refusal(
             conn,
@@ -3540,7 +3548,7 @@ impl ReadyToSeal {
                 as_sentence(&first)
             ))
         })?;
-        if let Some((_, refused)) = resend_entries(
+        if let Some((at, refused)) = resend_entries(
             conn,
             store,
             &self.built.layout,
@@ -3550,7 +3558,7 @@ impl ReadyToSeal {
             seal_at,
             false,
         )? {
-            return Err(refused);
+            return Err(TapectlError::LbpRefusal(second_refusal(at, &refused)));
         }
         match execute_seal(store, &marker) {
             Ok(()) => Ok(self.sealed(&*store)),
@@ -6029,6 +6037,24 @@ mod tests {
     use super::*;
     use crate::db;
     use crate::store::MemStore;
+
+    /// Review round 9 W3 (ADR-0012 item 359): the flags a resume names quote
+    /// a location with a space.
+    #[test]
+    fn a_write_intents_flags_quote_a_location_name_with_spaces() {
+        let intent = WriteIntent {
+            move_to: Some(" safe at home ".into()),
+            ..WriteIntent::default()
+        };
+        assert_eq!(intent.flags(), ["--move-to 'safe at home'"]);
+        let intent = WriteIntent {
+            for_location: Some("safe at home".into()),
+            move_to: Some("safe at home".into()),
+            ..WriteIntent::default()
+        };
+        assert_eq!(intent.flags(), ["--for-location 'safe at home'"]);
+    }
+
     use crate::volume::build::{self, BuildInputs, BuildSlice, TenantInfo};
     use rusqlite::params;
     use sha2::{Digest, Sha256};
@@ -15013,6 +15039,31 @@ mod tests {
             }
         }
 
+        #[test]
+        fn a_seal_refusal_after_the_resumes_retry_names_the_path() {
+            let (s, store, k, _, e) = refused_after_the_warning(true);
+            let mut store = store
+                .with_lbp_refusal(LbpRefusalAt::deferred(e, 0, e + 1))
+                .with_lbp_refusal(LbpRefusalAt::deferred(k + 1, 0, k + 1));
+            let interrupted = InterruptedSession::rehydrate(&s.conn, s.volume_id)
+                .unwrap()
+                .unwrap();
+            let ResumeOutcome::Ready(ready) = interrupted
+                .resume_checking(&s.conn, &s.keys, SliceCheck::Size, &mut store, || false)
+                .unwrap()
+            else {
+                panic!("one refusal in the re-send is retried");
+            };
+            let err = match ready.seal_with_retry(&s.conn, &mut store) {
+                Err(e) => e,
+                Ok(_) => panic!("the seal's refusal after the retry must not seal"),
+            };
+            assert!(matches!(err, TapectlError::LbpRefusal(_)), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("second write the drive refused"), "{msg}");
+            assert!(msg.contains("host-to-drive path"), "{msg}");
+        }
+
         /// #531, item 174's applied reading: the resumed run has its own one
         /// retry. A refusal in its re-send is retried from the file the
         /// drive's position is in, and the tape seals; a second leaves the
@@ -16213,6 +16264,26 @@ mod tests {
                 0,
                 "no seal on the tape"
             );
+        }
+
+        /// Review round 9 W1 (ADR-0012 item 359): the seal's second refusal
+        /// carries item 174's text on both exits, the re-send's and the
+        /// seal's own after a resume's retry.
+        #[test]
+        fn a_second_refusal_in_the_seals_resend_names_the_path() {
+            let f = make_fixture();
+            let mut store = lbp_store()
+                .with_lbp_refusal(LbpRefusalAt::deferred(SLICE_2, 0, SEAL))
+                .with_lbp_refusal(LbpRefusalAt::deferred(SLICE_2, 0, SLICE_2));
+            let (outcome, f) = execute(f, &mut store);
+            let err = match ready(outcome).seal_with_retry(&f.conn, &mut store) {
+                Err(e) => e,
+                Ok(_) => panic!("a second refusal must not seal"),
+            };
+            assert!(matches!(err, TapectlError::LbpRefusal(_)), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("second write the drive refused"), "{msg}");
+            assert!(msg.contains("host-to-drive path"), "{msg}");
         }
 
         // ── ADR-0012 item 186: a session that saw an LBP refusal confirms
