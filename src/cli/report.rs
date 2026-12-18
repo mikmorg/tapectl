@@ -1696,6 +1696,10 @@ pub(crate) fn dirty_rows(
                 ("unstaged", fingerprint::FingerprintDiff::default(), None)
             }
             Ok(Some(p)) => ("dirty", p.changes, None),
+            // A catalog error is the catalog's, not the unit's (review round 9
+            // U2, ADR-0012 item 359): busy is exit 75, not "unreadable".
+            Err(e @ (crate::error::TapectlError::Database(_)
+            | crate::error::TapectlError::CatalogBusy(_))) => return Err(e),
             Err(e) => (
                 "unreadable",
                 fingerprint::FingerprintDiff::default(),
@@ -4790,6 +4794,23 @@ mod tests {
         std::fs::write(dirty_dir.join("g.txt"), b"new file").unwrap();
 
         conn
+    }
+
+    /// Review round 9 U2: a catalog error in the scan is the command's
+    /// error, not an "unreadable" unit.
+    #[test]
+    fn dirty_rows_lets_a_catalog_error_through() {
+        let root = TempDir::new().unwrap();
+        let conn = setup_two_units(&root);
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE file_versions;")
+            .unwrap();
+        let Err(err) = dirty_rows(&conn, None, &[]) else {
+            panic!("a catalog error is not an unreadable row");
+        };
+        assert!(
+            matches!(err, crate::error::TapectlError::Database(_)),
+            "{err:?}"
+        );
     }
 
     #[test]

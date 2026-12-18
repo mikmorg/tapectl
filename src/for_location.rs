@@ -981,12 +981,21 @@ fn judge_unit(
 
     let source = match source_of(conn, config, unit) {
         Ok(source) => source,
-        // The fingerprint walk fails only on the unit's own dotfile (issue
-        // #285): that unit is refused, never the run.
+        // The fingerprint walk fails on the unit's own dotfile (issue #285)
+        // or on an unreadable folder or entry (its text starts "unreadable:",
+        // Q88): that unit is refused, never the run. A catalog error is the
+        // catalog's, and stops the command (exit 75 when busy; review round
+        // 9 A1b, ADR-0012 item 359).
+        Err(e @ (TapectlError::Database(_) | TapectlError::CatalogBusy(_))) => return Err(e),
         Err(e) => {
+            let why = e.to_string();
             out.skipped = Some(Skipped {
                 unit: unit.name.clone(),
-                reason: format!("its dotfile cannot be read: {e}"),
+                reason: if why.starts_with("unreadable: ") {
+                    why
+                } else {
+                    format!("its dotfile cannot be read: {why}")
+                },
             });
             return Ok(out);
         }
@@ -1474,8 +1483,9 @@ pub fn text_lines(plan: &ForLocationPlan, staged: Option<&[Staged]>) -> (Vec<Str
     }
     if !plan.planned.is_empty() {
         out.push(format!(
-            "then write them: tapectl volume write {} --for-location {x}",
-            plan.volume
+            "then write them: tapectl volume write {} --for-location {}",
+            plan.volume,
+            crate::unit::shell_word(x)
         ));
     }
     if !plan.waiting.is_empty() {
@@ -1507,11 +1517,12 @@ pub fn text_lines(plan: &ForLocationPlan, staged: Option<&[Staged]>) -> (Vec<Str
     if !plan.staged_overflow.is_empty() {
         err.push(format!(
             "warning: what is already staged for {x} does not all fit volume \"{}\" ({}): \
-             nothing more was planned, and `tapectl volume write {} --for-location {x}` leaves \
+             nothing more was planned, and `tapectl volume write {} --for-location {}` leaves \
              what does not fit staged for the next tape, or refuses",
             plan.volume,
             plan.staged_overflow.join(", "),
-            plan.volume
+            plan.volume,
+            crate::unit::shell_word(x)
         ));
     }
     err.extend(plan.warnings.iter().cloned());
@@ -1575,7 +1586,9 @@ pub fn to_json(plan: &ForLocationPlan, staged: Option<&[Staged]>) -> serde_json:
             .collect::<Vec<_>>(),
         "read_slices": plan.read_slices().iter().map(|r| r.command()).collect::<Vec<_>>(),
         "next": (!plan.planned.is_empty()).then(|| format!(
-            "tapectl volume write {} --for-location {}", plan.volume, plan.location
+            "tapectl volume write {} --for-location {}",
+            plan.volume,
+            crate::unit::shell_word(&plan.location)
         )),
         "waiting": plan.waiting.iter().map(|c| candidate_json(c, None)).collect::<Vec<_>>(),
         "spans_waiting": plan.spans_waiting.iter().map(|s| serde_json::json!({
@@ -2091,6 +2104,44 @@ mod tests {
             }],
             "a unit whose source is unavailable is named and skipped"
         );
+    }
+
+    /// Review round 9 A1 (ADR-0012 item 359): an unreadable folder in a
+    /// unit's source is "unreadable", not "its dotfile cannot be read".
+    #[test]
+    fn an_unreadable_folder_is_named_unreadable_not_a_dotfile_fault() {
+        use std::os::unix::fs::PermissionsExt;
+        let c = Cat::new();
+        c.unit("locked", "active", Some(&[("a", 10)]));
+        let sub = c.tmp.path().join("src").join("locked").join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("f"), b"x").unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let enforced = std::fs::read_dir(&sub).is_err();
+        let plan = c.plan("offsite");
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !enforced {
+            return; // root: mode 0o000 is not enforced
+        }
+        let plan = plan.unwrap();
+        assert_eq!(plan.skipped.len(), 1, "{:?}", plan.skipped);
+        let reason = &plan.skipped[0].reason;
+        assert!(reason.starts_with("unreadable: "), "{reason}");
+        assert!(!reason.contains("dotfile"), "{reason}");
+    }
+
+    /// Review round 9 A1b: a catalog error in the classify is the command's
+    /// error, never a skipped unit.
+    #[test]
+    fn a_catalog_error_while_classifying_a_unit_stops_the_plan() {
+        let c = Cat::new();
+        let unit = c.unit("u", "active", Some(&[("a", 10)]));
+        c.version(unit, 1, "created");
+        c.conn
+            .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE file_versions;")
+            .unwrap();
+        let err = c.plan("offsite").expect_err("a catalog error must not skip the unit");
+        assert!(matches!(err, TapectlError::Database(_)), "{err:?}");
     }
 
     /// Item 153, `--dry-run`: a new unit and a changed one are planned as new
