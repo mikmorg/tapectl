@@ -2493,14 +2493,18 @@ and run `tapectl volume compact-write --to <DEST>`, then `tapectl volume compact
 ```
 
 If you decline step 3's question, the destination is already written and
-sealed, and nothing needs redoing. Just before the usual `error: …: aborted,
-not confirmed` line, tapectl prints the one command that finishes the job:
+sealed, and nothing needs redoing. The command warns on stderr, names the one
+command that finishes the job, and exits 0 (`--json`: `"status":
+"source_not_retired"`):
 
 ```text
-Nothing was lost: destination "L6-0010" is written and sealed, and source "L6-0001" is simply not retired yet.
-To complete step 3 without re-reading or re-writing anything:
-    tapectl volume compact-finish L6-0001 --force
+warning: volume "L6-0010" is sealed and confirmed and counts as a copy, but step 3, retiring the source "L6-0001", did not finish: retire volume "L6-0001" (compact-finish): aborted, not confirmed. The tape needs nothing. To finish it: tapectl volume compact-finish L6-0001 --force
+
+compaction written: L6-0001 → L6-0010; "L6-0001" is not retired
 ```
+
+The first line goes to stderr and the last to stdout. Off a terminal with no
+`--yes`, the embedded refusal is the non-interactive-session text instead.
 
 ---
 
