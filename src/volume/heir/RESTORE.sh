@@ -3420,7 +3420,7 @@ print_damaged() { # <file of paths> <count> <list path>
   else
     say "DAMAGED: $2 path(s) were left out or failed the check. They are listed in $3:"
   fi
-  awk "$AWK_INDEX_COMMON"' NR <= 41 { print "  " vis($0) }' "$1"
+  awk "$AWK_INDEX_COMMON"' NR <= 40 { print "  " vis($0) }' "$1"
   if [ "$2" -gt 40 ]; then say "  ... and $(($2 - 40)) more, in the list."; fi
 }
 
@@ -4220,8 +4220,9 @@ restore_paths() { # <destination> <how>
     if [ "$merged" = 0 ]; then
       print_damaged "$WORK/damaged.paths" "$ndam" "$dest/.tapectl-damaged-files.txt"
     else
+      # No list of this unit is written: every path is printed, the only record.
       say "DAMAGED: $ndam path(s) were left out or failed the check:"
-      awk "$AWK_INDEX_COMMON"' NR <= 41 { print "  " vis($0) }' "$WORK/damaged.paths"
+      awk "$AWK_INDEX_COMMON"' { print "  " vis($0) }' "$WORK/damaged.paths"
     fi
     ABSENT_HOW=$how ABSENT_DEST=$dest
     report_absent "$WORK/damaged.paths"
