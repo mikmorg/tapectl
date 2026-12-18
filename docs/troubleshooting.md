@@ -532,45 +532,33 @@ is no `backend edit` command. See [configuration.md](configuration.md).
 
 ### Config: a key an older version wrote
 
-Several keys have been removed, moved or renamed. For these, tapectl replaces
-the generic "unknown field" error with a specific explanation. Delete the
-line, or rename it where the message says so:
+Several keys have been removed, moved or renamed. Since 2.0 (ADR-0012 item
+258(d)) each is refused like a typo, as an unknown key, with no message of its
+own. Delete the line, or rename it as this table says:
 
-| Key in your config | What the message tells you |
+| Key in your config | What to do |
 |---|---|
-| `[defaults]` `min_copies_for_tape_only`, `min_locations_for_tape_only` | renamed: the keys are now `min_copies` and `min_locations`, with the same meaning and values. Rename the lines. `first-run.sh` offers to do it at step 0 |
+| `[defaults]` `min_copies_for_tape_only`, `min_locations_for_tape_only` | renamed: the keys are now `min_copies` and `min_locations`, with the same meaning and values. Rename the lines |
 | `[[backends.lto]]` `media_type`, `nominal_capacity` | moved: declare the **drive's** generation as `generation = "LTO-6"`; capacity now follows the cartridge's detected generation ([ADR-0010](adr/0010-media-generation-is-a-cartridge-property.md)); `capacity_override` is for virtual drives only |
-| `[[backends.lto]]` `usable_capacity_factor` | renamed: the key is now `fill_ceiling`, with the same meaning (the fraction of a cartridge's capacity a write may fill). Rename the line to keep your value, or delete it to take the new default, 0.97. `first-run.sh` offers the rename at step 0 |
+| `[[backends.lto]]` `usable_capacity_factor` | renamed: the key is now `fill_ceiling`, with the same meaning (the fraction of a cartridge's capacity a write may fill). Rename the line to keep your value, or delete it to take the new default, 0.97 |
 | `[[backends.lto]]` `block_size` | removed: the block size is a format constant (512 KiB) |
 | `[[backends.lto]]` `hardware_compression` | removed: drive compression is always switched off |
 | `[packing]` (`min_free_for_append`, `strategy`, `fill_threshold`) | removed: there is no append, and the batch selector is not configurable |
 | `[labels]` `format` | removed: volume labels are always given by you |
 | `[defaults]` `hash` | removed: every checksum is sha256; `checksum_mode` is the real knob |
 
-A config written by an older `init` carries both renamed keys, and every
-command refuses it until they are renamed:
+A config that still carries one of these keys is refused, and `config check`
+shows it like this (the elisions stand for the parser's `expected one of` list
+and caret lines):
 
 ```text
-error: failed to load config: configuration error: <path>/config.toml: defaults.min_copies_for_tape_only and
-defaults.min_locations_for_tape_only were renamed: the keys are now defaults.min_copies and
-defaults.min_locations, with the same meaning — the copy requirement every unit starts from (an
-[[archive_sets]] entry's min_copies overrides it) and the number of distinct locations a tape-only unit's copies
-must span. Rename the lines; the values carry over unchanged.
-```
+config: INVALID
+  - configuration error: <home>/config.toml: TOML parse error at line <n>, column 1
+   …
+unknown field `min_copies_for_tape_only`, expected one of …
 
-`config check` names each one on a line of its own:
-
-```text
-[defaults].min_copies_for_tape_only was renamed to [defaults].min_copies — the config will not load while the
-old name is present. Rename the key; its meaning and value are unchanged.
-```
-
-Another example, from a config written before generations were detected:
-
-```text
-error: failed to load config: configuration error: <path>/config.toml: backends.lto["a"]: "media_type" and
-"nominal_capacity" moved — declare the DRIVE's generation as generation = "LTO-6"; capacity now follows the
-cartridge's generation (ADR-0010); capacity_override is for virtual drives only
+  - unknown key: defaults.min_copies_for_tape_only
+[defaults].min_copies_for_tape_only is not a recognised setting — the config will not load while it is present; check the spelling, or remove it.
 ```
 
 ### An archive set names a location that is not registered
@@ -3510,15 +3498,6 @@ on a different home. The first lines of every run print the `home:` and
   Nothing was changed. The way is a fresh start, `first-run.sh` without
   `--upgrade` ([install.md §10](install.md#10-upgrading-in-place)).
 
-- **Step 0, the config uses renamed keys.** A home initialised by an older
-  version carries `min_copies_for_tape_only` and `min_locations_for_tape_only`
-  in `[defaults]`, and every tapectl command refuses that config
-  ([above](#config-a-key-an-older-version-wrote)). Step 0 notices and offers
-  to rename them in place (`Rename them in place now (the old file is kept
-  beside it)?`), keeping the old file as `config.toml.pre-rename-<timestamp>`.
-  If you decline, it says `left as is — every tapectl command will refuse this
-  config until the two keys are renamed`, and a later step stops on that
-  refusal. Re-run and accept, or rename the two lines by hand.
 - **Step 13, `staging failed (see <file>)`.** Step 13 stages every unit still
   to stage with one `stage create`, `[staging] jobs` at a time. The file it
   names holds that command's output; the error at its end names the unit that

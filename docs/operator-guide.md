@@ -269,12 +269,11 @@ min_locations = 2           # distinct locations those copies must be in
 watch_roots = ["/media/tv", "/media/movies"]
 ```
 
-Unknown keys are errors, everywhere. That includes the two `[defaults]` keys
-that were renamed on 2026-09-29: a config written earlier carries
-`min_copies_for_tape_only` and `min_locations_for_tape_only`, and it will not
-load until you rename them to `min_copies` and `min_locations` — the meaning
-and the values are unchanged, and the refusal says exactly that. (On an install
-made with `first-run.sh`, re-running it offers the rename at step 0.)
+Unknown keys are errors, everywhere. That includes keys an older version wrote,
+such as the 1.x `[defaults]` `min_copies_for_tape_only` and
+`min_locations_for_tape_only` (now `min_copies` and `min_locations`, with the
+same meaning and values). Since 2.0 such a key is refused as an unknown key, like
+a typo (ADR-0012 item 258(d)); rename or delete the line.
 
 Validate with:
 
