@@ -43,8 +43,8 @@ use crate::volume::layout_model::{
 
 /// One pending unit as the selector sees it: a name (the sort key) and a
 /// size in bytes. Sourcing the size is the caller's concern — see
-/// `collection::sizing` for the real (on-disk, plaintext-walk estimate) source;
-/// tests drive this struct with synthetic sizes directly, per the plan's
+/// the pending scan (`collection::fingerprint`) for the real (on-disk,
+/// plaintext-walk estimate) source; tests drive this struct with synthetic sizes directly, per the plan's
 /// instruction not to stage hundreds of real fixtures just to drill the
 /// selector's arithmetic.
 #[derive(Debug, Clone, PartialEq, Eq)]

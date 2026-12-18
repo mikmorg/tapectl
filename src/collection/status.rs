@@ -27,8 +27,9 @@ pub struct CollectionStatus {
     /// policy requires.
     pub under_copied: usize,
     /// Units refused during pending/dirty detection because their own
-    /// dotfile could not be parsed (ADR-0012's 2026-09-22 amendment, issue
-    /// #285) — never counted in `never_archived`/`dirty`, and never archived.
+    /// dotfile could not be parsed, or the walk of their directory could not
+    /// read something (ADR-0012's 2026-09-22 amendment, issue #285; item
+    /// 358, Q88) — never counted in `never_archived`/`dirty`, and never archived.
     /// `cli::collection::cmd_status` must report these and exit non-zero
     /// when non-empty.
     pub refused: Vec<RefusedUnit>,

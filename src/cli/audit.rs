@@ -1762,8 +1762,9 @@ fn check_encryption(
 /// the current escrow key and every public key `encryption_keys` knows —
 /// tenant and operator keys are recipients too, and are not candidates. If
 /// exactly one key survives it is almost certainly the former escrow
-/// recipient; if several survive (tenant keys not re-registered either) they
-/// are all named, since the operator can tell which is which. Fires on
+/// recipient; if several survive (tenant keys not re-registered either) none is
+/// named as the original: they are not told apart here, and the kit's cover
+/// sheet says which is the escrow identity. Fires on
 /// **one or more** such stage sets, not "all": the realistic case has the
 /// operator already writing new tapes under the new identity.
 ///
