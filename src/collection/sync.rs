@@ -243,7 +243,14 @@ pub fn sync_collection_with_config(
         let Some(path) = unit.current_path.as_deref() else {
             continue;
         };
-        if !Path::new(path).is_dir() {
+        // `try_exists`, not `is_dir`: a look that fails (EACCES, EIO, ESTALE)
+        // is an unreadable unit, never a vanished one (item 105's rule). It
+        // stays `active`, and step 3 refuses it as unreadable.
+        let gone = match Path::new(path).try_exists() {
+            Ok(there) => !(there && Path::new(path).is_dir()),
+            Err(_) => false,
+        };
+        if gone {
             report.missing += 1;
             report
                 .missing_units
@@ -955,6 +962,75 @@ mod tests {
             .expect("unit row must survive — sync never deletes");
         assert_eq!(unit_after.status, "missing");
         assert_eq!(unit_after.id, unit_before.id, "same unit, not a new row");
+    }
+
+    /// Review round 10 A3 (item 105's rule, item 358 Q89): a unit directory
+    /// whose look fails (EACCES here) is unreadable, never vanished: the
+    /// unit stays `active`, no `collection_sync_vanished` is logged, and
+    /// step 3 refuses it as unreadable, in a dry run and a real one alike.
+    #[test]
+    fn an_unreachable_unit_directory_is_refused_not_marked_missing() {
+        let root = tempfile::tempdir().unwrap();
+        if !modes_bind(root.path()) {
+            eprintln!("SKIPPED: a mode-000 directory does not stop this user (root?)");
+            return;
+        }
+        let vanished = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE action = 'collection_sync_vanished'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        for dry_run in [true, false] {
+            let conn = db::open_memory().unwrap();
+            seed_tenant(&conn, "media");
+            let case = tempfile::tempdir_in(root.path()).unwrap();
+            std::fs::create_dir_all(case.path().join("alpha")).unwrap();
+            let lib = test_lib(case.path(), "media");
+            sync_collection(&conn, &lib, false, &[]).unwrap();
+            // The unit's directory now sits where its parent cannot be looked
+            // through (the dotfile travels with it, so step 1 finds no copy).
+            let hidden = case.path().join("hidden");
+            std::fs::create_dir_all(&hidden).unwrap();
+            std::fs::rename(case.path().join("alpha"), hidden.join("alpha")).unwrap();
+            conn.execute(
+                "UPDATE units SET current_path = ?1 WHERE name = 'testlib/alpha'",
+                params![hidden.join("alpha").display().to_string()],
+            )
+            .unwrap();
+            chmod(&hidden, 0o000);
+            let result = sync_collection(&conn, &lib, dry_run, &[]);
+            chmod(&hidden, 0o700);
+            let (report, _errors) = result.unwrap();
+            let unit = queries::get_unit_by_name(&conn, "testlib/alpha")
+                .unwrap()
+                .unwrap();
+            assert_eq!(unit.status, "active", "dry_run={dry_run}");
+            assert_eq!(report.missing, 0, "dry_run={dry_run}");
+            assert_eq!(vanished(&conn), 0, "dry_run={dry_run}");
+            assert!(
+                report
+                    .refused
+                    .iter()
+                    .any(|r| r.reason.contains("unreadable")),
+                "dry_run={dry_run}: {:?}",
+                report.refused
+            );
+        }
+        // Positive control: the same unit with its directory really gone is
+        // marked missing and logged, so the assertions above can fail.
+        let conn = db::open_memory().unwrap();
+        seed_tenant(&conn, "media");
+        let case = tempfile::tempdir_in(root.path()).unwrap();
+        std::fs::create_dir_all(case.path().join("alpha")).unwrap();
+        let lib = test_lib(case.path(), "media");
+        sync_collection(&conn, &lib, false, &[]).unwrap();
+        std::fs::remove_dir_all(case.path().join("alpha")).unwrap();
+        let (report, _) = sync_collection(&conn, &lib, false, &[]).unwrap();
+        assert_eq!(report.missing, 1);
+        assert_eq!(vanished(&conn), 1);
     }
 
     #[test]
