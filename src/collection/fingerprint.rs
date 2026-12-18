@@ -197,6 +197,19 @@ fn walk_fingerprint(unit_path: &Path, global_excludes: &[String]) -> Result<Vec<
     Ok(out)
 }
 
+/// Whether the unit's directory is there. `try_exists`, not `is_dir`: EACCES,
+/// EIO or ESTALE on the look is an unreadable unit, never a vanished or clean
+/// one (item 105's rule, as item 358 Q89 applied it to the dotfile).
+fn unit_dir_present(unit_path: &Path) -> Result<bool> {
+    match unit_path.try_exists() {
+        Ok(there) => Ok(there && unit_path.is_dir()),
+        Err(e) => Err(TapectlError::Other(format!(
+            "unreadable: cannot look for the unit directory {} ({e})",
+            unit_path.display()
+        ))),
+    }
+}
+
 /// Classify one unit: `None` if it has a snapshot whose recorded content
 /// matches the current directory (not pending); `Some` otherwise, naming
 /// why, estimating its current size from the same walk (one filesystem
@@ -219,7 +232,7 @@ pub fn classify(
         return Ok(None);
     };
     let unit_path = Path::new(path);
-    if !unit_path.is_dir() {
+    if !unit_dir_present(unit_path)? {
         // Vanished — sync's job to mark `missing`, not this scan's.
         return Ok(None);
     }
@@ -368,9 +381,18 @@ pub fn pending_units_with_overlay(
             continue;
         };
         let unit_path = Path::new(path);
-        if !unit_path.is_dir() {
+        match unit_dir_present(unit_path) {
+            Ok(true) => {}
             // Vanished — sync's job to mark `missing`, not this scan's.
-            continue;
+            Ok(false) => continue,
+            Err(e) => {
+                scan.refused.push(RefusedUnit {
+                    unit_name: unit.name.clone(),
+                    path: unit_path.join(".tapectl-unit.toml").display().to_string(),
+                    reason: e.to_string(),
+                });
+                continue;
+            }
         }
 
         let fresh = match walk_fingerprint(unit_path, global_excludes) {
@@ -574,6 +596,40 @@ mod tests {
                 "{mode}: a change to a name that is not UTF-8 is seen"
             );
         }
+    }
+
+    /// Round 9 side note: a unit directory behind an unsearchable parent is an
+    /// error, never "clean". Skips loudly as root (root reads everything).
+    #[test]
+    fn an_unreachable_unit_directory_is_unreadable_not_clean() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("SKIPPED: running as root, mode 000 does not stop it");
+            return;
+        }
+        let conn = db::open_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("locked");
+        let unit_dir = parent.join("unit");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        let unit_id = seed_unit(&conn, &unit_dir);
+        let unit_uuid: String = conn
+            .query_row(
+                "SELECT uuid FROM units WHERE id = ?1",
+                params![unit_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let unit = crate::db::queries::get_unit_by_uuid(&conn, &unit_uuid)
+            .unwrap()
+            .unwrap();
+        // Positive control: reachable and empty reads as a result, not an error.
+        assert!(classify(&conn, &unit, &[]).is_ok());
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let got = classify(&conn, &unit, &[]);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = got.expect_err("an unreachable unit directory must be an error, not clean");
+        assert!(err.to_string().starts_with("unreadable:"), "{err}");
     }
 
     #[test]
