@@ -2993,7 +2993,7 @@ mod tests {
     #[test]
     fn verify_age_lets_a_catalog_error_through() {
         let (conn, _) = setup_unit_with_two_volumes("age", "sealed");
-        let config = config_without_min_copies();
+        let config = crate::config::Config::default();
         let unit = crate::db::queries::get_unit_by_name(&conn, "age")
             .unwrap()
             .unwrap();
