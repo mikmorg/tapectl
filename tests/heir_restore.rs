@@ -13277,3 +13277,570 @@ fn an_awk_that_fails_on_one_envelope_of_several_ends_the_run() {
         bad.join("\n")
     );
 }
+
+// ---- review round 9's RESTORE.sh fixes (ADR-0012 item 359) ----
+
+/// A whole restore of `unit` into `dest`, which must end 0.
+fn restore_unit_into(h: &Heir, key_file: &str, unit: &str, dest: &Path) {
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        key_file,
+        "--to",
+        dest_str(dest),
+        "--unit",
+        unit,
+    ]);
+    assert_eq!(o.code, 0, "the first restore: {}", o.all());
+}
+
+/// Wait (at most 30 s) until `path` exists: tar has begun it.
+fn wait_until_begun(r: &mut heir::Running, path: &Path) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < until && r.try_wait().is_none(),
+            "tar began nothing: {}",
+            r.text()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The regular files of `rows` that begin in slice `k`, by plain names (no
+/// escape in them) and not empty, in table order.
+fn plain_files_in(rows: &[Row], k: usize) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.0 == "f" && r.1 == k && r.2 > 0 && !r.3.contains('\\'))
+        .map(|r| r.3.clone())
+        .collect()
+}
+
+/// Q93 (R1): an interrupted `--path` run removes a partial file of the paths
+/// it was asked for, and no other. The run is asked for a file of slice k and
+/// one of slice k+1; the read of slice k+1 is held and SIGINT comes there,
+/// while a lagging tar still holds the last block of the named file of slice
+/// k (#596 C-1). Another file of slice k, which the run was not asked for
+/// and the heir has edited since the first restore, keeps its bytes. The
+/// positive control: the named file tar had begun, cut short, is removed.
+#[test]
+fn an_interrupted_path_restore_removes_no_file_it_was_not_asked_for() {
+    let t = two();
+    let python = heir::host_tool("python3").expect("python3 is needed (first-run.sh needs it too)");
+    let real = heir::host_tool("tar").unwrap();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let rows = list_rows(&h, &kb, UNIT_B);
+    let n = unit_slices(t, UNIT_B);
+    // tar reads a pipe a whole record (20 blocks) at a time: the named file
+    // of slice k is larger than one, so tar has begun it when the read of
+    // k+1 holds.
+    let big = |k: usize| {
+        rows.iter()
+            .filter(|r| r.0 == "f" && r.1 == k && r.2 >= 12_000 && !r.3.contains('\\'))
+            .max_by_key(|r| r.2)
+            .map(|r| r.3.clone())
+    };
+    let k = (1..n)
+        .find(|&k| {
+            big(k).is_some()
+                && plain_files_in(&rows, k).len() >= 2
+                && !plain_files_in(&rows, k + 1).is_empty()
+        })
+        .unwrap_or_else(|| {
+            panic!("no slice with a large file and another before one with a file: {rows:?}")
+        });
+    let named = big(k).unwrap();
+    let other = plain_files_in(&rows, k)
+        .into_iter()
+        .find(|p| *p != named)
+        .unwrap();
+    let next = plain_files_in(&rows, k + 1)[0].clone();
+    let dest = h.dest("out");
+    restore_unit_into(&h, &kb, UNIT_B, &dest);
+    std::fs::remove_file(dest.join(&named)).unwrap();
+    std::fs::remove_file(dest.join(&next)).unwrap();
+    let edited = b"edited by the heir since the first restore".to_vec();
+    std::fs::write(dest.join(&other), &edited).unwrap();
+    h.put_tool("tar", &heir::lagging_tar(&real, &python, &dest));
+    let held = faults::held_read(slice_pos(t, UNIT_B, k + 1));
+    let args = [
+        "--restore",
+        "--key",
+        &kb,
+        "--to",
+        dest_str(&dest),
+        "--unit",
+        UNIT_B,
+        "--path",
+        &named,
+        "--path",
+        &next,
+    ];
+    let mut r = h.spawn(&args, &held.env());
+    held.wait(&h, &mut r);
+    // Positive control: tar has begun the named file of slice k.
+    wait_until_begun(&mut r, &dest.join(&named));
+    r.send("INT", false);
+    held.release(&h);
+    let o = r.finish();
+    let what = format!("slice {k}: named {named}, other {other}: {}", o.all());
+    assert_eq!(o.code, 130, "{what}");
+    assert!(no_work_dir_in(&dest), "{what}");
+    assert!(
+        !dest.join(&named).exists(),
+        "the named file cut short is removed: {what}"
+    );
+    assert_eq!(
+        std::fs::read(dest.join(&other)).ok(),
+        Some(edited),
+        "the file not asked for keeps the heir's bytes: {what}"
+    );
+}
+
+/// Q93 (R1, the whole unit): an interrupted `--overwrite` restore removes
+/// only what it wrote. The unit is restored across three cartridges; the heir
+/// edits a file that begins in the first slice of the third cartridge and
+/// one of the second's, and restores the unit again over them with
+/// `--overwrite`. Ctrl-C comes at the prompt for the third cartridge, before
+/// tar has had a byte of its first slice: the file of that slice keeps the
+/// heir's bytes. The control: the file of the second cartridge, which this
+/// run gave tar, has its archived bytes again.
+#[test]
+fn an_interrupted_overwrite_restore_removes_no_file_it_had_not_written() {
+    let t = span3();
+    let h = Heir::of_series(&[&t[0], &t[1], &t[2]]);
+    let dest = h.dest("out");
+    let ka = key(&h, Who::TenantA);
+    let o = h.run_prompted(&restore_all(&ka, &dest), |k, _| {
+        h.load(["HEIR02", "HEIR03"][k - 1]);
+        Some(String::new())
+    });
+    assert_eq!(o.code, 0, "the first restore: {}", o.all());
+    h.load("HEIR01");
+    let rows = list_rows(&h, &ka, UNIT_A);
+    // HEIR02 holds slices 4-5, HEIR03 6-8.
+    let in_6 = plain_files_in(&rows, 6)
+        .first()
+        .cloned()
+        .unwrap_or_else(|| panic!("no file begins in slice 6: {rows:?}"));
+    let in_5 = plain_files_in(&rows, 5)
+        .first()
+        .cloned()
+        .unwrap_or_else(|| panic!("no file begins in slice 5: {rows:?}"));
+    let edited = b"edited by the heir since the first restore".to_vec();
+    std::fs::write(dest.join(&in_6), &edited).unwrap();
+    std::fs::write(dest.join(&in_5), &edited).unwrap();
+    let mut args = restore_all(&ka, &dest);
+    args.push("--overwrite");
+    let mut r = h.spawn(&args, &[]);
+    r.wait_for(heir::PROMPT, 1, 60);
+    h.load("HEIR02");
+    r.type_line("");
+    r.wait_for(heir::PROMPT, 2, 60);
+    r.send("INT", false);
+    let o = r.finish();
+    assert_eq!(o.code, 130, "{}", o.all());
+    assert!(no_work_dir_in(&dest), "{}", o.all());
+    assert_eq!(
+        std::fs::read(dest.join(&in_5)).unwrap(),
+        truth(&t[0], &in_5),
+        "control: the run wrote slice 5: {}",
+        o.all()
+    );
+    assert_eq!(
+        std::fs::read(dest.join(&in_6)).ok(),
+        Some(edited),
+        "{in_6} was not written by the run and keeps the heir's bytes: {}",
+        o.all()
+    );
+}
+
+/// Q94 (R2): `others_missing` over the named rows (a path restore, the repair,
+/// a continuation) lists every folder, link and special file that is not
+/// there: a FIFO, a character and a block device too, as it does over a whole
+/// table. A regular file and a hard-linked name are the per-file check's, and
+/// are never listed.
+#[test]
+fn others_missing_over_named_rows_lists_fifos_and_devices_too() {
+    let parts = script_parts(&[
+        "AWK_UNESC",
+        "unesc",
+        "fresh_list",
+        "write_held",
+        "others_missing",
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    let dest = dir.path().join("dest");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(dest.join("dir-here")).unwrap();
+    std::fs::write(dest.join("file-here"), "x").unwrap();
+    let zero = "0".repeat(64);
+    let rows: Vec<String> = [
+        ("f", "file-here", ""),
+        ("f", "file-gone", ""),
+        ("d", "dir-here", ""),
+        ("d", "dir-gone", ""),
+        ("l", "link-gone", "file-here"),
+        ("p", "fifo-gone", ""),
+        ("c", "char-gone", ""),
+        ("b", "block-gone", ""),
+        ("h", "hard-gone", "file-here"),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (k, p, tgt))| {
+        format!(
+            "{k}\t1\t{}\t{}\t1\t{zero}\t{p}\t{tgt}",
+            i * 512,
+            i * 512 + 512
+        )
+    })
+    .collect();
+    std::fs::write(work.join("rows"), rows.join("\n") + "\n").unwrap();
+    std::fs::write(
+        work.join("table"),
+        format!("#tapectl-file-table 1\n{}\n", rows.join("\n")),
+    )
+    .unwrap();
+    let script = format!(
+        "set -euo pipefail\nexport LC_ALL=C\n{parts}\n\
+         die_io() {{ echo \"die_io: $*\" >&2; exit 3; }}\n\
+         WORK={w}\n\
+         others_missing \"$WORK/rows\" {d} \"$WORK/named.out\" named\n\
+         others_missing \"$WORK/table\" {d} \"$WORK/whole.out\"\n",
+        w = work.display(),
+        d = dest.display()
+    );
+    let o = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let want = "dir-gone\nlink-gone\nfifo-gone\nchar-gone\nblock-gone\n";
+    assert_eq!(
+        std::fs::read_to_string(work.join("whole.out")).unwrap(),
+        want,
+        "control: the whole table's branch"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("named.out")).unwrap(),
+        want,
+        "the named rows' branch"
+    );
+}
+
+/// Q95 (R3): `--path` of a hard-linked name brings its first name, which is
+/// restored first. Without `--overwrite`, a first name that is in the
+/// destination and is not the file the table holds is refused, naming it,
+/// before a slice is read, and it keeps the heir's bytes; with `--overwrite`
+/// it is replaced. The control: a first name that passes is no refusal.
+#[test]
+fn a_path_restore_refuses_to_replace_a_hard_links_first_name_that_differs() {
+    use std::os::unix::fs::MetadataExt;
+    let t = two();
+    let h = Heir::of(t);
+    let ka = key(&h, Who::TenantA);
+    let dest = h.dest("out");
+    restore_unit_into(&h, &ka, UNIT_A, &dest);
+    // The table's sort puts `hardlink.txt` first: `small.txt` is the link.
+    let first_name = format!("{UNIT_A}-hardlink.txt");
+    let link = format!("{UNIT_A}-small.txt");
+    let args = [
+        "--restore",
+        "--key",
+        &ka,
+        "--to",
+        dest_str(&dest),
+        "--unit",
+        UNIT_A,
+        "--path",
+        &link,
+    ];
+    // Control: the first name passes.
+    std::fs::remove_file(dest.join(&link)).unwrap();
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert_eq!(std::fs::read(dest.join(&link)).unwrap(), truth(t, &link));
+    // The heir edits the first name (both names: one file) and removes the link.
+    let edited = b"edited by the heir since the first restore".to_vec();
+    std::fs::write(dest.join(&first_name), &edited).unwrap();
+    std::fs::remove_file(dest.join(&link)).unwrap();
+    h.reset_ops();
+    let o = h.run(&args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains(&first_name) && o.stderr.contains("--overwrite"),
+        "the refusal names the first name and --overwrite: {}",
+        o.stderr
+    );
+    assert!(!o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+    assert!(
+        data_reads(t, &h).is_empty(),
+        "no slice is read: {:?}",
+        h.ops()
+    );
+    assert_eq!(std::fs::read(dest.join(&first_name)).unwrap(), edited);
+    assert!(!dest.join(&link).exists());
+    // With --overwrite it is replaced, and the two names are one file again.
+    let mut with = args.to_vec();
+    with.push("--overwrite");
+    let o = h.run(&with);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_eq!(
+        std::fs::read(dest.join(&first_name)).unwrap(),
+        truth(t, &first_name)
+    );
+    let a = std::fs::metadata(dest.join(&first_name)).unwrap();
+    let b = std::fs::metadata(dest.join(&link)).unwrap();
+    assert_eq!(
+        (a.ino(), a.dev()),
+        (b.ino(), b.dev()),
+        "one file, two names"
+    );
+}
+
+/// Q96 (R4): `print_damaged` prints 40 paths and then says how many more
+/// there are: 41 paths are 40 printed and "1 more", never 41 printed and "1
+/// more"; 40 paths are all printed and no "more".
+#[test]
+fn the_damaged_listing_prints_forty_paths_and_counts_the_rest() {
+    let parts = script_parts(&["AWK_INDEX_COMMON", "print_damaged"]);
+    for n in [40usize, 41, 45] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = dir.path().join("paths");
+        let body: String = (1..=n).map(|i| format!("p{i:03}\n")).collect();
+        std::fs::write(&paths, body).unwrap();
+        let script = format!(
+            "set -euo pipefail\nexport LC_ALL=C\n{parts}\n\
+             say() {{ printf '%s\\n' \"$*\"; }}\n\
+             DEST_FULL=\"\" NOT_MADE_N=0\n\
+             print_damaged {p} {n} LIST\n",
+            p = paths.display()
+        );
+        let o = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(
+            o.status.success(),
+            "{n}: {out}{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let printed = out.lines().filter(|l| l.starts_with("  p")).count();
+        assert_eq!(printed, n.min(40), "{n}: {out}");
+        if n > 40 {
+            assert!(
+                out.contains(&format!("  ... and {} more, in the list.", n - 40)),
+                "{n}: {out}"
+            );
+        } else {
+            assert!(!out.contains("more"), "{n}: {out}");
+        }
+    }
+}
+
+/// Q96 (R4): a path restore into a directory that holds another unit's
+/// damaged-file list writes no list of its own, so its damaged paths are
+/// printed, every one of them: they are the only record (41 of them were).
+#[test]
+fn damaged_paths_beside_another_units_list_are_all_printed() {
+    let t = many_links();
+    let h = Heir::of(t);
+    let ka = key(&h, Who::TenantA);
+    let dest = h.dest("out");
+    let other = "#tapectl-damaged-files\t1\tunit=zulu-unit\tuuid=0\tversion=1\nsome/path\n";
+    std::fs::write(dest.join(".tapectl-damaged-files.txt"), other).unwrap();
+    let names: Vec<String> = (0..45)
+        .map(|i| format!("zz-links/link-{i:04}-{}", "l".repeat(200)))
+        .collect();
+    let mut args = vec![
+        "--restore",
+        "--key",
+        &ka,
+        "--to",
+        dest_str(&dest),
+        "--unit",
+        "links-unit",
+    ];
+    for n in &names {
+        args.push("--path");
+        args.push(n);
+    }
+    let o = h.run(&args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let head = "path(s) were left out or failed the check:";
+    let at = o
+        .stdout
+        .lines()
+        .position(|l| l.starts_with("DAMAGED: ") && l.ends_with(head))
+        .unwrap_or_else(|| panic!("no DAMAGED head: {}", o.all()));
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    let n: usize = lines[at]
+        .strip_prefix("DAMAGED: ")
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(n > 41, "more than 41 damaged paths: {n}");
+    // The n lines after the head are the n paths, every one of them.
+    let block: Vec<&str> = lines[at + 1..].iter().take(n).copied().collect();
+    assert_eq!(block.len(), n, "{}", o.stdout);
+    assert!(
+        block.iter().all(|l| l.starts_with("  zz-links/")),
+        "every damaged path is printed: {}",
+        o.stdout
+    );
+    for name in &names {
+        assert!(
+            block.contains(&format!("  {name}").as_str()),
+            "{name}: {}",
+            o.stdout
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(dest.join(".tapectl-damaged-files.txt")).unwrap(),
+        other,
+        "the other unit's list is left alone"
+    );
+}
+
+/// Q96 (R5): the count of the paths that "lie in slices this tape does not
+/// hold whole" counts those, and never a path of a slice that is on the tape
+/// and failed its check. Two named paths: one in a slice whose bytes are
+/// flipped, one in a slice past the tape's early end.
+#[test]
+fn the_count_of_paths_in_slices_not_held_leaves_out_damaged_slices() {
+    let t = short();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let rows = list_rows(&h, &kb, UNIT_B);
+    let large = format!("{UNIT_B}-large.bin");
+    let in_1 = rows
+        .iter()
+        .find(|r| r.0 == "f" && r.1 == 1 && r.3 != large && r.2 > 0 && !r.3.contains('\\'))
+        .unwrap_or_else(|| panic!("no file in slice 1: {rows:?}"))
+        .3
+        .clone();
+    let past = rows
+        .iter()
+        .find(|r| r.0 == "f" && r.1 >= 2 && r.3 != large && r.2 > 0 && !r.3.contains('\\'))
+        .unwrap_or_else(|| panic!("no file past slice 2: {rows:?}"))
+        .3
+        .clone();
+    h.flip(slice_pos(t, UNIT_B, 1), 300);
+    let dest = h.dest("out");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &kb,
+        "--to",
+        dest_str(&dest),
+        "--unit",
+        UNIT_B,
+        "--path",
+        &in_1,
+        "--path",
+        &past,
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let mut listed = damaged_list(&dest);
+    listed.sort();
+    let mut want = vec![in_1.clone(), past.clone()];
+    want.sort();
+    assert_eq!(listed, want, "control: both are listed: {}", o.all());
+    assert!(
+        o.stderr
+            .contains("NOTE: 1 of the paths lie in slices this tape does not hold whole"),
+        "{}",
+        o.all()
+    );
+}
+
+/// Q94 (R6), item 108: with the escrow key, `--all` restores the units of
+/// every tenant envelope that opens. A tenant whose envelope and its backup
+/// are both damaged is named, by its units the operator envelope lists, and
+/// the run is incomplete: it said RESTORE COMPLETE for the other tenant's
+/// units alone. The control: the other tenant's unit is restored.
+#[test]
+fn all_with_the_escrow_key_names_the_units_of_a_tenant_envelope_that_did_not_open() {
+    let t = two();
+    let probe = Heir::of(t);
+    let kb = key(&probe, Who::TenantB);
+    let o = probe.run(&["--find-envelope", "--key", &kb]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let primary = t
+        .positions_of("tenant_envelope")
+        .into_iter()
+        .find(|p| o.stdout.contains(&format!("envelope at file {p} ")))
+        .unwrap_or_else(|| panic!("tenant B's envelope: {}", o.stdout));
+    let backup = t
+        .positions_of("tenant_envelope_backup")
+        .into_iter()
+        .find(|b| t.files[*b] == t.files[primary])
+        .expect("its backup");
+    let h = Heir::of(t);
+    h.flip(primary, 300);
+    h.flip(backup, 300);
+    let dest = h.dest("out");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::Escrow),
+        "--to",
+        dest_str(&dest),
+        "--all",
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(!o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+    let verdict = o
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("RESTORE INCOMPLETE") && l.contains(UNIT_B))
+        .unwrap_or_else(|| panic!("no verdict names {UNIT_B}: {}", o.all()));
+    assert!(!verdict.contains(UNIT_A), "{verdict}");
+    assert_restored(t, UNIT_A, &dest.join(UNIT_A));
+    assert!(!dest.join(UNIT_B).exists(), "{}", o.all());
+}
+
+/// Q96 (R7): a continuation cuts members with `tail`, as a path restore does,
+/// so it checks for it before it reads a slice. A whole restore whose slice
+/// is damaged leaves its list; the same command again, with no `tail`, is
+/// refused naming it, reads no slice, and keeps the list.
+#[test]
+fn a_continuation_checks_for_tail_before_it_reads_a_slice() {
+    let t = two();
+    let h = Heir::of(t);
+    let ka = key(&h, Who::TenantA);
+    let dest = h.dest("out");
+    h.flip(slice_pos(t, UNIT_A, 1), 300);
+    let args = ["--restore", "--key", &ka, "--to", dest_str(&dest)];
+    let o = h.run(&args);
+    assert_eq!(o.code, 1, "control: the slice is damaged: {}", o.all());
+    let list = std::fs::read_to_string(dest.join(".tapectl-damaged-files.txt")).unwrap();
+    h.remove_tool("tail");
+    h.reset_ops();
+    let o = h.run(&args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains("missing required tool(s): tail"),
+        "{}",
+        o.all()
+    );
+    assert!(
+        data_reads(t, &h).is_empty(),
+        "no slice is read: {:?}",
+        h.ops()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dest.join(".tapectl-damaged-files.txt")).unwrap(),
+        list,
+        "the list is kept"
+    );
+}
