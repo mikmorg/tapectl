@@ -2140,7 +2140,9 @@ mod tests {
         c.conn
             .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE file_versions;")
             .unwrap();
-        let err = c.plan("offsite").expect_err("a catalog error must not skip the unit");
+        let err = c
+            .plan("offsite")
+            .expect_err("a catalog error must not skip the unit");
         assert!(matches!(err, TapectlError::Database(_)), "{err:?}");
     }
 

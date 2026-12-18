@@ -315,7 +315,10 @@ mod tests {
     /// problem in the same file is still reported.
     #[test]
     fn an_unknown_key_with_a_multi_line_value_is_stripped_whole() {
-        for value in ["[\n  \"a\",\n  \"b\",\n]", "\"\"\"\nline one\nline two\n\"\"\""] {
+        for value in [
+            "[\n  \"a\",\n  \"b\",\n]",
+            "\"\"\"\nline one\nline two\n\"\"\"",
+        ] {
             let content = format!(
                 "[defaults]\nbogus = {value}\nslice_size = \"not a size\"\n\n[tar]\nalso = 1\n"
             );

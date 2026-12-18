@@ -1698,8 +1698,10 @@ pub(crate) fn dirty_rows(
             Ok(Some(p)) => ("dirty", p.changes, None),
             // A catalog error is the catalog's, not the unit's (review round 9
             // U2, ADR-0012 item 359): busy is exit 75, not "unreadable".
-            Err(e @ (crate::error::TapectlError::Database(_)
-            | crate::error::TapectlError::CatalogBusy(_))) => return Err(e),
+            Err(
+                e @ (crate::error::TapectlError::Database(_)
+                | crate::error::TapectlError::CatalogBusy(_)),
+            ) => return Err(e),
             Err(e) => (
                 "unreadable",
                 fingerprint::FingerprintDiff::default(),

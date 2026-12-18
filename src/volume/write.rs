@@ -4677,7 +4677,10 @@ impl PostSeal {
         }
         if let Some(to) = &self.move_to {
             if rec.move_to.as_deref().map(str::trim) != Some(to.trim()) {
-                cmd.push_str(&format!(" --move-to {}", crate::unit::shell_word(to.trim())));
+                cmd.push_str(&format!(
+                    " --move-to {}",
+                    crate::unit::shell_word(to.trim())
+                ));
             }
         }
         if self.keep_staging && !rec.keep_staging {

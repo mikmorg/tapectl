@@ -1152,9 +1152,9 @@ fn check_verify_age(
         // copy since retired kept the clock fresh while the only live copy
         // went unread — the same gate `evidence::tape_rows(only_eligible:
         // true)` applies. Per slice from 1.7.0: [`verify_age_sql`].
-        let last_verify: Option<String> = ctx
-            .conn
-            .query_row(&verify_age_sql(), params![unit.id], |row| row.get(0))?;
+        let last_verify: Option<String> =
+            ctx.conn
+                .query_row(&verify_age_sql(), params![unit.id], |row| row.get(0))?;
 
         let overdue = if let Some(ref last) = last_verify {
             if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(last, "%Y-%m-%d %H:%M:%S") {
