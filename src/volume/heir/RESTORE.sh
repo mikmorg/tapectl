@@ -98,6 +98,8 @@ TOOLS_LIST=(dd head sha256sum age tar)
 TOOLS_RESTORE=(dd head sha256sum age tar)
 TOOLS_INDEX=(dd head sha256sum age tar)
 # What a path restore or the repair adds: members are cut from a slice with it.
+# A continuation (a restore into a directory holding its unit's list) cuts
+# them too, and checks for it itself, once it knows it is one.
 TOOLS_PATHS=(tail)
 # What a unit that states `compression` needs, and only such a unit:
 # algorithm=tool, one per line.
@@ -3779,6 +3781,9 @@ continue_unit() { # <destination>
     UNITS_DONE=$((UNITS_DONE + 1))
     return 0
   fi
+  # Members are cut from a slice with tail, as a path restore cuts them:
+  # checked before a slice is read (item 359, Q96).
+  command -v tail >/dev/null 2>&1 || die "missing required tool(s): tail"
   say_run_limits
   restore_paths "$dest" continue
 }
