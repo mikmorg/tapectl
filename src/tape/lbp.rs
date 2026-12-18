@@ -1657,7 +1657,10 @@ mod tests {
                 "leftover={leftover}: {}",
                 e.reason
             );
-            assert!(!e.leftover, "never reported as cleared: leftover={leftover}");
+            assert!(
+                !e.leftover,
+                "never reported as cleared: leftover={leftover}"
+            );
         }
     }
 

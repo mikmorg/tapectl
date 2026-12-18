@@ -1851,11 +1851,7 @@ fn escrow_identity_findings(conn: &Connection, escrow: Option<&str>) -> Result<V
             } else {
                 "all name"
             },
-            if several {
-                "recipients"
-            } else {
-                "a recipient"
-            },
+            if several { "recipients" } else { "a recipient" },
             candidates.join(", "),
             if several {
                 "one of them is probably"
