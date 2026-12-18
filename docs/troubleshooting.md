@@ -3075,6 +3075,19 @@ against the file table) fails the run as `INCOMPLETE` and names any file that is
 wrong. The repair, `--paths-from LIST`, refuses a directory whose damaged-file list is
 not that unit's and version's.
 
+### RESTORE.sh: `--path`: `… is already in <dest>`
+
+```text
+FATAL: docs/a.txt is already in /restore. Give --overwrite to replace the named files (nothing has been read from a slice).
+FATAL: docs/a.txt is already in /restore and is not the file the table holds: it is the first name of a hard-linked path named, which is restored first and would replace it. Give --overwrite to replace it (nothing has been read from a slice).
+```
+
+A `--path` restore may go into a directory that already holds files, but it does not
+replace one without `--overwrite`. The second form is for a hard link: the path you
+named shares its file with an earlier name in the unit, and tar restores that first
+name first. If that name is in `--to` with other content, it would be replaced. Give
+`--overwrite`, or restore into another `--to`. Nothing has been read from tape.
+
 ### RESTORE.sh: every read fails with an I/O error
 
 If every read of a tape fails at once with `Input/output error` (RESTORE.sh,
