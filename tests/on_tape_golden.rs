@@ -6111,7 +6111,7 @@ fn layout3_recovery_md_operator_catalog_db_section() {
 /// by its hash, not its text (it is long, and the file in the tree is the text): a change to
 /// it is a change to every tape's heir path, a CTO decision, and proved in the `tapectl-u26`
 /// container as uid 1000 and by the gate's heir legs before this moves.
-const RESTORE_SH_SHA256: &str = "12e73169d0033c999f1db901518fb5f3541a639a534f679d0333f2a0920a691b";
+const RESTORE_SH_SHA256: &str = "4502c4b284ef78f39ef0c461abe1848544402582a937b9f6eda76113bb6d2616";
 
 #[test]
 fn layout3_restore_sh_sha256() {

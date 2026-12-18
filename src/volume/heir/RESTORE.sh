@@ -98,6 +98,8 @@ TOOLS_LIST=(dd head sha256sum age tar)
 TOOLS_RESTORE=(dd head sha256sum age tar)
 TOOLS_INDEX=(dd head sha256sum age tar)
 # What a path restore or the repair adds: members are cut from a slice with it.
+# A continuation (a restore into a directory holding its unit's list) cuts
+# them too, and checks for it itself, once it knows it is one.
 TOOLS_PATHS=(tail)
 # What a unit that states `compression` needs, and only such a unit:
 # algorithm=tool, one per line.
@@ -154,6 +156,7 @@ ABSENT_DEST=""
 RUN_UNITS=1      # how many units this run restores
 TAR_OPEN=0       # 1 while tar's input (fd 4) is open
 FEEDING=0        # the slice being prepared or fed
+SENT_K=()        # the slices of the unit open whose bytes this run began to give tar
 INFLIGHT_DEST="" # where, and from which table, a signal's cleanup looks for a partial member
 INFLIGHT_TABLE=""
 # The read ahead (one slice, on the cartridge in the drive): the slice and tape
@@ -2741,8 +2744,9 @@ prepare_slice() { # <slice number>
 
 # Give slice $1's plain cut to tar (our standard output). Returns 1 when tar
 # stopped reading.
-send_slice() {
+send_slice() { # <slice number>
   local rc=0
+  SENT_K[$1]=1
   cat "$WORK/slice.plain" >&4 || rc=$?
   rm -f "$WORK/slice.plain"
   return "$rc"
@@ -3220,27 +3224,34 @@ tar_close() { # [tenths of a second to wait for tar]
 }
 
 # A signal, or a failure, while a unit is being fed: the member tar was
-# extracting may be partial. Every regular member whose slices include the
+# extracting may be partial. Every regular member of the rows being fed (the
+# unit's table, or a path restore's wanted rows) whose slices include the
 # slice being prepared or fed, or the one before it, is looked at, and one that
 # is not whole (its length or its sha256 differs from the table) is removed; a
 # file that is whole stays, so a file an earlier run restored and checked is
 # never lost. The one before it too: slice k's cat has returned when slice k+1
 # is being prepared, but tar may still hold the last 64 KiB (1 MiB under
 # uutils) of k in its pipe, and a signal kills it inside a member of k.
+# Only a member this run wrote is looked at: one whose first slice it began to
+# give tar (SENT_K). A file in the destination the run never gave tar (not
+# asked for, or in a slice not yet reached: Ctrl-C at a cartridge prompt) is
+# never removed, whatever its bytes (ADR-0012 item 359, Q93).
 # The rows come through a pipe, never a here-document: bash writes one of more
 # than 64 KiB (any, for an older bash) to a file in TMPDIR, the work directory,
 # which may be the full disk that ended the run (#611). The loop is the pipe's
 # last command, a subshell: it sets nothing the cleanup reads after it.
 scrub_inflight() {
   [ -n "$INFLIGHT_TABLE" ] && [ -f "$INFLIGHT_TABLE" ] && [ -n "$WORK" ] && [ -f "$WORK/slices.off" ] || return 0
-  [ "$FEEDING" -gt 0 ] || return 0
-  local sz sha esc f
-  awk -F'\t' -v at="$FEEDING" '
+  [ "$FEEDING" -gt 0 ] && [ ${#SENT_K[@]} -gt 0 ] || return 0
+  # The slice numbers joined by spaces whatever IFS holds where the run ended.
+  local sz sha esc f IFS=' '
+  awk -F'\t' -v at="$FEEDING" -v sent="${!SENT_K[*]}" '
+    BEGIN { ns = split(sent, s, " "); for (i = 1; i <= ns; i++) given[s[i] + 0] = 1 }
     FILENAME == ARGV[1] { n++; off[$1 + 0] = $2 + 0; sz[$1 + 0] = $3 + 0; next }
     /^#/ { next }
     $1 == "f" {
       b = $2 + 0
-      if (b > at) next
+      if (b > at || !(b in given)) next
       last = b
       while (last < n && off[last] + sz[last] < $4 + 0) last++
       if (last >= (at > 1 ? at - 1 : at)) print $5 "\t" $6 "\t" $7
@@ -3387,6 +3398,7 @@ unit_open() { # <chosen row>
   : >"$WORK/outdrive.slices"
   : >"$WORK/outstart.slices"
   FEEDING=0
+  SENT_K=()
   GAVE_UP=0
   DRIVE_HOLDS=""
   locate_here
@@ -3410,7 +3422,7 @@ print_damaged() { # <file of paths> <count> <list path>
   else
     say "DAMAGED: $2 path(s) were left out or failed the check. They are listed in $3:"
   fi
-  awk "$AWK_INDEX_COMMON"' NR <= 41 { print "  " vis($0) }' "$1"
+  awk "$AWK_INDEX_COMMON"' NR <= 40 { print "  " vis($0) }' "$1"
   if [ "$2" -gt 40 ]; then say "  ... and $(($2 - 40)) more, in the list."; fi
 }
 
@@ -3684,7 +3696,7 @@ others_missing() { # <table> <destination> <out> [named: the rows are the named 
   local esc
   if [ "${4:-}" = named ]; then
     write_held "$WORK/other.rows" "the list of the folders, links and special files named" \
-      awk -F'\t' '$1 ~ /^[dls]$/ { print $7 }' "$1"
+      awk -F'\t' '$1 !~ /^[fh]$/ { print $7 }' "$1"
   else
     write_held "$WORK/other.rows" "the list of the unit's folders, links and special files" \
       awk -F'\t' '!/^#/ && $1 != "f" && $1 != "h" { print $7 }' "$1"
@@ -3769,6 +3781,9 @@ continue_unit() { # <destination>
     UNITS_DONE=$((UNITS_DONE + 1))
     return 0
   fi
+  # Members are cut from a slice with tail, as a path restore cuts them:
+  # checked before a slice is read (item 359, Q96).
+  command -v tail >/dev/null 2>&1 || die "missing required tool(s): tail"
   say_run_limits
   restore_paths "$dest" continue
 }
@@ -3778,6 +3793,7 @@ continue_unit() { # <destination>
 # The wanted members, in stream order: what to cut from which slices.
 M_START=() M_END=() M_SLICE=() M_LAST=() M_PATH=()
 NM=0
+ABSENT_LEFT=0 # the members left out because a slice is not on the cartridge
 
 # Is slice $1 on this tape whole: planned here and at or before the seal's
 # ended_after (a range holds some of a unit's slices, a short tape fewer)?
@@ -3869,6 +3885,7 @@ emit_part() { # <member> <slice>
   to=${M_END[$j]}
   [ "$from" -ge "$off" ] || from=$off
   [ "$to" -le $((off + SL_SIZE[k])) ] || to=$((off + SL_SIZE[k]))
+  SENT_K[$k]=1
   { tail -c +$((from - off + 1)) "$WORK/slice.plain" || true; } | head -c $((to - from)) >&4 || rc=$?
   return "$rc"
 }
@@ -3895,6 +3912,7 @@ feed_members() { # <member number>
     for ((k = a; k <= b; k++)); do
       if ! need_slice "$k" "$j"; then
         mark_left "$j"
+        if grep -x "$k" "$WORK/absent.slices" >/dev/null 2>&1; then ABSENT_LEFT=$((ABSENT_LEFT + 1)); fi
         if [ "$k" -gt "$a" ]; then
           feed_end "resume $((j + 1)) $j"
           return 0
@@ -4059,6 +4077,25 @@ restore_paths() { # <destination> <how>
       fi
     done <"$WORK/want.sorted"
   fi
+  # A hard-linked name brings the first name of its file, which is restored
+  # first and replaces what is there. Without --overwrite a first name that is
+  # here and is not the file the table holds is refused (item 359, Q95). It is
+  # hashed here, with the file check or without it.
+  if [ "$how" = path ] && [ "$OVERWRITE" = 0 ] && [ -s "$WORK/brought.paths" ]; then
+    local bk bsz bsha
+    fresh_list "$WORK/brought.rows"
+    write_held "$WORK/brought.rows" "the list of the first names brought" \
+      awk -F'\t' 'FILENAME == ARGV[1] { b[$0 ""] = 1; next } (($7 "") in b) { print $1 "\t" $5 "\t" $6 "\t" $7 }' "$WORK/brought.paths" "$WORK/wanted.rows"
+    while IFS=$'\t' read -r bk bsz bsha p; do
+      unesc "$p"
+      [ -e "$dest/$REPLY" ] || [ -L "$dest/$REPLY" ] || continue
+      if [ "$bk" != f ] || [ -L "$dest/$REPLY" ] || [ ! -f "$dest/$REPLY" ] ||
+        [ "$(wc -c <"$dest/$REPLY" | tr -d ' ')" != "$bsz" ] ||
+        [ "$(sha_of_file "$dest/$REPLY" 2>/dev/null || true)" != "$bsha" ]; then
+        die "$(visible_text "$p") is already in $(safe_str "$dest") and is not the file the table holds: it is the first name of a hard-linked path named, which is restored first and would replace it. Give --overwrite to replace it (nothing has been read from a slice)."
+      fi
+    done <"$WORK/brought.rows"
+  fi
   # A folder names its own entry only: its mode, owner and times, nothing under it.
   nm=$(awk -F'\t' 'FILENAME == ARGV[1] { want[$0 ""] = 1; next } /^#/ { next } $1 == "d" && (($7 "") in want) { n++ } END { print n + 0 }' "$WORK/want.sorted" "$U_TABLE")
   if [ "$nm" -gt 0 ]; then
@@ -4092,9 +4129,12 @@ restore_paths() { # <destination> <how>
   fi
   : >"$WORK/bad.slices"
   : >"$WORK/left.out"
+  ABSENT_LEFT=0
   rm -f "$WORK/fatal.flag"
   INFLIGHT_DEST=$dest
-  INFLIGHT_TABLE=$U_TABLE
+  # Only the rows asked for (and the first names they bring): a file of the
+  # unit the run was not asked for is never the scrub's (item 359, Q93).
+  INFLIGHT_TABLE="$WORK/wanted.rows"
   local resume=1 state="" tarrc
   while [ "$resume" -le "$NM" ]; do
     rm -f "$WORK/feed.state" "$WORK/tar.rc" "$WORK/feed.cur"
@@ -4129,8 +4169,9 @@ restore_paths() { # <destination> <how>
     esac
     [ -z "$DEST_FULL" ] || break
   done
-  if [ -s "$WORK/absent.slices" ] && [ ! -s "$WORK/absent.paths" ]; then
-    note "$(wc -l <"$WORK/left.out" | tr -d ' ') of the paths lie in slices this tape does not hold whole (a unit across cartridges, or a tape that ended early): they were not read and stay on the list."
+  # Counted: a path left out for a slice that failed its check is not one.
+  if [ -s "$WORK/absent.slices" ] && [ ! -s "$WORK/absent.paths" ] && [ "$ABSENT_LEFT" -gt 0 ]; then
+    note "$ABSENT_LEFT of the paths lie in slices this tape does not hold whole (a unit across cartridges, or a tape that ended early): they were not read and stay on the list."
   fi
   local nbad
   nbad=$(wc -l <"$WORK/bad.slices" | tr -d ' ')
@@ -4188,8 +4229,9 @@ restore_paths() { # <destination> <how>
     if [ "$merged" = 0 ]; then
       print_damaged "$WORK/damaged.paths" "$ndam" "$dest/.tapectl-damaged-files.txt"
     else
+      # No list of this unit is written: every path is printed, the only record.
       say "DAMAGED: $ndam path(s) were left out or failed the check:"
-      awk "$AWK_INDEX_COMMON"' NR <= 41 { print "  " vis($0) }' "$WORK/damaged.paths"
+      awk "$AWK_INDEX_COMMON"' { print "  " vis($0) }' "$WORK/damaged.paths"
     fi
     ABSENT_HOW=$how ABSENT_DEST=$dest
     report_absent "$WORK/damaged.paths"
@@ -4331,6 +4373,34 @@ unit_name_refused() { # <name>
   [ -n "$REPLY" ]
 }
 
+# The units the envelopes list (the operator envelope lists every one) that
+# no envelope the key opened gives a file table for: a tenant envelope and its
+# backup that did not open (both DAMAGED). Nothing of them can be restored from
+# this tape; they are named, and the run is incomplete (item 108; item 359,
+# Q94). The same --unit and --version as choose_units.
+LOST_UNITS=""
+lost_units() {
+  local u
+  LOST_UNITS=""
+  fresh_list "$WORK/lost.units"
+  write_held "$WORK/lost.units" "the list of the units no envelope opened gives a file table for" awk -F'|' -v ver="$VERSION" -v nw="${#UNITS[@]}" '
+    FILENAME == ARGV[1] { want[$0 ""] = 1; next }
+    { name = $3 "" }
+    nw > 0 && !(name in want) { next }
+    ver != "" && $4 + 0 != ver + 0 { next }
+    $9 != "" { has[name] = 1; next }
+    { listed[name] = 1 }
+    END { for (u in listed) if (!(u in has)) print u }
+  ' "$WORK/want.txt" "$WORK/units.txt"
+  while IFS= read -r u; do
+    LOST_UNITS="${LOST_UNITS:+$LOST_UNITS, }$(safe_str "$u")"
+  done < <(sort "$WORK/lost.units")
+  [ -n "$LOST_UNITS" ] || return 0
+  local damaged=""
+  if [ "$DAMAGED_ENVELOPES" -gt 0 ]; then damaged=" ($DAMAGED_ENVELOPES envelope(s) on this tape are DAMAGED: see the WARNING and NOTE lines above)"; fi
+  warn "unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table$damaged: nothing of them can be restored from this tape. Restore them from another copy of this tape."
+}
+
 do_restore() {
   tar_init
   check_dest_fs
@@ -4355,6 +4425,7 @@ do_restore() {
     do_paths
   else
     choose_units
+    lost_units
     n=$(wc -l <"$WORK/chosen.txt" | tr -d ' ')
     RUN_UNITS=$n
     # A unit directory that is not empty and holds no list is refused before
@@ -4403,6 +4474,9 @@ do_restore() {
   if [ -n "$AWK_REFUSED" ]; then
     say "RESTORE INCOMPLETE: awk could not check the paths of the file table of unit(s) $AWK_REFUSED, so nothing of them was restored (see the WARNING): put another awk first on PATH and restore each again, --unit NAME --to DIR."
   fi
+  if [ -n "$LOST_UNITS" ]; then
+    say "RESTORE INCOMPLETE: unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table, so nothing of them was restored (see the WARNING): restore them from another copy of this tape."
+  fi
   if [ -n "$NAME_REFUSED" ]; then
     say "RESTORE INCOMPLETE: unit(s) $NAME_REFUSED have a name that is not one tapectl gives a unit, so nothing of them was restored under --to (see the WARNING): restore each alone, --unit NAME --to DIR."
   fi
@@ -4424,7 +4498,7 @@ do_restore() {
     say "RESTORE INCOMPLETE: tar ended with a status other than 0, and --no-file-check runs no check to say what it restored. Run again without --no-file-check to learn which files are whole."
     return 1
   fi
-  [ -z "$TABLE_REFUSED" ] && [ -z "$NAME_REFUSED" ] && [ -z "$AWK_REFUSED" ] || return 1
+  [ -z "$TABLE_REFUSED" ] && [ -z "$NAME_REFUSED" ] && [ -z "$AWK_REFUSED" ] && [ -z "$LOST_UNITS" ] || return 1
   if [ ${#PATHS[@]} -gt 0 ] || [ -n "$PATHS_FROM" ]; then
     say "RESTORE COMPLETE: the named path(s) of unit $(safe_str "$U_NAME") are restored into $TO."
   else
