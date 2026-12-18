@@ -5549,3 +5549,25 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        the Rust-side owner of the holds-slices pair, held by a second scan; the ELF program table is
        bounded before it is allocated; `save_adopted_keypair` removes only what it wrote;
        `recover_orphaned_sessions` counts changed rows only.
+
+359. **Review round 9's behaviour changes.** (2026-12-18; the CTO ratified Q93-Q97, and ruled earlier
+     that low-downside questions with a clear recommendation proceed without a confirmation.)
+     - **Restore never deletes what it did not write (Q93).** An interrupted `--path` or repair
+       run scrubs only the rows it was asked for (`INFLIGHT_TABLE=wanted.rows`), and a whole-unit
+       `--overwrite` run scrubs only what it wrote. (RESTORE.sh; the pin moves in its own commit.)
+     - **No false COMPLETE (Q94).** A second run keeps an unmade device or FIFO (p, c, b) on the
+       damaged list, and `--all` with the escrow or operator key reports a tenant whose envelope
+       pair is unreadable, as item 108 already requires.
+     - **`--path` refuses to overwrite a hard link's first name without `--overwrite` (Q95).** A new
+       refusal.
+     - **Three RESTORE.sh nits ride along (Q96):** the "and N more" count, the not-read count's
+       label, and the checked `tail` on a continuation.
+     - **The next release is 2.5.0, not 2.4.1 (Q97).** Item 201: generated on-tape bytes changed
+       with item 357's RESTORE.sh text (Q78) and change again here.
+     - **Built without a ruling (item 14's class):** the second LBP refusal in `seal_with_retry`
+       carries item 174's text; `volume abort` stops saying a `retired` volume cannot be written
+       again; printed commands quote a location name with spaces; a multi-line value or a comment
+       after a table header no longer garbles an unknown config key; a failed LBP arm senses the
+       page before saying it is cleared; `first-run.sh --upgrade` step 6 fails when step 14
+       installed nothing; an unreadable folder is "unreadable", and a catalog error is the catalog's
+       error (exit 75), in `audit` and `stage for-location`.
