@@ -3581,6 +3581,11 @@ fn apply_abort(conn: &Connection, volume_id: i64, label: &str, write_ids: &[i64]
 pub enum AbortSeal {
     /// No seal recorded: the session aborted before `seal()`.
     Unsealed,
+    /// No seal recorded, but the catalog does not hold the volume as a write
+    /// target, so `volume write` would refuse it (review round 9 W2,
+    /// ADR-0012 item 359). `held_as` is `retired`, `erased` or `quarantined`;
+    /// only `erased` is final.
+    UnsealedNotWritable { held_as: String },
     /// The seal is recorded and `volume resume` would re-confirm the session
     /// after a clean full verify (ADR-0012, 2026-09-23).
     SealedReconfirmable,
@@ -3591,19 +3596,32 @@ pub enum AbortSeal {
 
 impl AbortSeal {
     pub fn seal_recorded(&self) -> bool {
-        !matches!(self, AbortSeal::Unsealed)
+        !matches!(
+            self,
+            AbortSeal::Unsealed | AbortSeal::UnsealedNotWritable { .. }
+        )
     }
 }
 
 /// Classify `volume_id` for `volume abort`, asked of the post-abort state.
 fn abort_seal(conn: &Connection, volume_id: i64) -> Result<AbortSeal> {
-    let (sealed, status): (bool, String) = conn.query_row(
-        "SELECT sealed_at IS NOT NULL, status FROM volumes WHERE id = ?1",
+    let (sealed, status, condition): (bool, String, String) = conn.query_row(
+        "SELECT sealed_at IS NOT NULL, status, observed_condition FROM volumes WHERE id = ?1",
         params![volume_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     Ok(if !sealed {
-        AbortSeal::Unsealed
+        if coverage::is_write_target(&status, &condition) {
+            AbortSeal::Unsealed
+        } else {
+            AbortSeal::UnsealedNotWritable {
+                held_as: if status == "initialized" {
+                    condition
+                } else {
+                    status
+                },
+            }
+        }
     } else if session::aborted_session_reconfirmable_after_verify(conn, volume_id)? {
         AbortSeal::SealedReconfirmable
     } else {
@@ -3637,11 +3655,35 @@ pub fn abort_done_message(label: &str, seal: &AbortSeal) -> String {
              volume resume` cannot re-confirm it. The staged slices stay pinned until `tapectl \
              stage clean --force`; releasing them forfeits nothing."
         ),
+        AbortSeal::UnsealedNotWritable { held_as } => format!(
+            "volume \"{label}\" write session aborted — the session can no longer be \
+             resumed. The cartridge is unsealed and unharmed, but the catalog holds this \
+             volume as `{held_as}`, so `tapectl volume write {label}` refuses it. {} The \
+             staged slices stay pinned until `tapectl stage clean --force`.",
+            not_writable_way_on(label, held_as)
+        ),
         AbortSeal::Unsealed => format!(
             "volume \"{label}\" write session aborted — the session can no longer be \
              resumed. The cartridge is unsealed and unharmed: `tapectl volume write {label}` \
              writes this volume again from the beginning, replacing the aborted attempt. The \
              staged slices stay pinned until that write or `tapectl stage clean --force`."
+        ),
+    }
+}
+
+/// What can be done next with an unsealed volume the catalog does not hold as
+/// a write target: only `erased` is final (review round 9 W2, item 359).
+fn not_writable_way_on(label: &str, held_as: &str) -> String {
+    match held_as {
+        "erased" => "An `erased` volume is final: it is never written again.".to_string(),
+        "retired" => format!(
+            "`tapectl volume unretire {label}` returns it to `initialized` first (a volume \
+             retired with `cartridge retire` goes back through `cartridge unretire`); a write \
+             is not possible before that."
+        ),
+        _ => format!(
+            "A quarantined cartridge is written again only by `tapectl volume init <new-label>` \
+             on it (ADR-0010); `tapectl volume verify {label}` shows what the medium is."
         ),
     }
 }
@@ -3666,6 +3708,12 @@ pub(crate) fn abort_consent_facts(
         AbortSeal::SealedNotReconfirmable { status } => format!(
             "The cartridge is NOT touched by this command. Its seal was recorded, so this \
              volume is never written again (ADR-0003); the catalog holds it as `{status}`."
+        ),
+        AbortSeal::UnsealedNotWritable { held_as } => format!(
+            "The cartridge is NOT touched: it is left unsealed and physically unharmed, but \
+             the catalog holds this volume as `{held_as}`, so `tapectl volume write {label}` \
+             refuses it. {}",
+            not_writable_way_on(label, held_as)
         ),
         AbortSeal::Unsealed => format!(
             "The cartridge is NOT touched: it is left unsealed and physically unharmed. \
@@ -3692,7 +3740,9 @@ pub(crate) fn abort_consent_facts(
         // `completed` row but leaves this ABORTED one, which still blocks a
         // plain clean (`staging::clean`'s default guard) — so it is not a
         // way to release them, and must not read like one.
-        AbortSeal::SealedNotReconfirmable { .. } => STAGING_PINNED_BY_THE_ABORT.to_string(),
+        AbortSeal::SealedNotReconfirmable { .. } | AbortSeal::UnsealedNotWritable { .. } => {
+            STAGING_PINNED_BY_THE_ABORT.to_string()
+        }
         // #401: writing THIS volume again deletes the aborted rows, so that
         // write lifts the pin; writing them elsewhere does not.
         AbortSeal::Unsealed => format!(
@@ -4569,8 +4619,8 @@ impl PostSeal {
         let move_to = match (asked.move_to.as_deref().map(str::trim), recorded_move) {
             (Some(given), Some(was)) if given != was => {
                 let was_flag = match rec.for_location.as_deref() {
-                    Some(x) => format!("--for-location {}", x.trim()),
-                    None => format!("--move-to {was}"),
+                    Some(x) => format!("--for-location {}", crate::unit::shell_word(x.trim())),
+                    None => format!("--move-to {}", crate::unit::shell_word(was)),
                 };
                 return Err(TapectlError::Other(format!(
                     "volume \"{label}\": --move-to \"{given}\" contradicts the interrupted \
@@ -4627,7 +4677,7 @@ impl PostSeal {
         }
         if let Some(to) = &self.move_to {
             if rec.move_to.as_deref().map(str::trim) != Some(to.trim()) {
-                cmd.push_str(&format!(" --move-to {to}"));
+                cmd.push_str(&format!(" --move-to {}", crate::unit::shell_word(to.trim())));
             }
         }
         if self.keep_staging && !rec.keep_staging {
@@ -20737,6 +20787,34 @@ mod tests {
         }
     }
 
+    /// Review round 9 W2 (ADR-0012 item 359): an unsealed volume the catalog
+    /// does not hold as a write target is not promised a write; only `erased`
+    /// is final, `retired` says unretire, and a quarantine is its own case.
+    #[test]
+    fn abort_texts_for_an_unsealed_volume_that_is_not_a_write_target_promise_no_write() {
+        for (held_as, way) in [
+            ("retired", "tapectl volume unretire L6-0001"),
+            ("erased", "never written again"),
+            ("quarantined", "tapectl volume init <new-label>"),
+        ] {
+            let seal = AbortSeal::UnsealedNotWritable {
+                held_as: held_as.into(),
+            };
+            assert!(!seal.seal_recorded());
+            let facts = abort_consent_facts("L6-0001", &["interrupted"], 3, &seal).join("\n");
+            let done = abort_done_message("L6-0001", &seal);
+            for text in [&facts, &done] {
+                assert!(
+                    !text.contains("writes this volume again"),
+                    "{held_as}: {text}"
+                );
+                assert!(text.contains(&format!("`{held_as}`")), "{held_as}: {text}");
+                assert!(text.contains(way), "{held_as}: {text}");
+                assert!(text.contains("refuses it") || held_as == "erased", "{text}");
+            }
+        }
+    }
+
     #[test]
     fn abort_done_message_for_a_sealed_session_names_resume_and_never_says_unsealed() {
         let msg = abort_done_message("L6-0001", &AbortSeal::SealedReconfirmable);
@@ -21030,6 +21108,20 @@ mod tests {
                 },
             ),
             ("initialized", false, AbortSeal::Unsealed),
+            (
+                "retired",
+                false,
+                AbortSeal::UnsealedNotWritable {
+                    held_as: "retired".into(),
+                },
+            ),
+            (
+                "erased",
+                false,
+                AbortSeal::UnsealedNotWritable {
+                    held_as: "erased".into(),
+                },
+            ),
         ];
         for (status, sealed, want) in cases {
             let conn = abortable_fixture(status, sealed);
