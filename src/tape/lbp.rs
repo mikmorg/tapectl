@@ -764,9 +764,24 @@ fn not_armed(
     payload: Option<usize>,
     set_block_size: &mut dyn FnMut(usize) -> Result<(), String>,
 ) -> NotArmed {
-    let _ = control.select(&armed.restore_page());
+    let put_back = control.select(&armed.restore_page());
     if let Some(payload) = payload {
         let _ = set_block_size(payload);
+    }
+    // Review round 9 T3 (ADR-0012 item 359): the restore may have failed too.
+    // Sense the page: only a page still armed is said so, and then it is not
+    // "cleared" (the next open's clear_leftover clears it; nothing is kept
+    // for Drop, which would make `writes_checked()` true for an open that
+    // writes unprotected).
+    let still_armed = put_back.is_err() && control.sense().is_ok_and(|now| now.is_armed());
+    if still_armed {
+        return NotArmed {
+            reason: format!(
+                "{reason}; the page could not be put back and is still armed (the next open \
+                 of this drive clears it)"
+            ),
+            leftover: false,
+        };
     }
     NotArmed {
         reason,
