@@ -1421,15 +1421,11 @@ fn mark_ineligible_volumes(vols: &str, not_eligible: &str) -> String {
         .join(",")
 }
 
-/// What `report copies` says when no unit has a copy to report: a report that
-/// prints nothing cannot be told from one that did not run (round 9 U4).
-fn copies_empty_text(unit_filter: Option<&str>) -> String {
-    match unit_filter {
-        Some(name) => {
-            format!("{name}: no copy on any volume (only units with a recorded copy are listed)")
-        }
-        None => "no unit has a copy on any volume".to_string(),
-    }
+/// What `report copies` says when no row came out. Every unit gets a row
+/// (copies 0 included) and `--unit` is checked by `require_known_unit`, so
+/// only a catalog with no units reaches it (round 9 U4; round 10 A5).
+fn copies_empty_text() -> String {
+    "no units".to_string()
 }
 
 /// What `report dirty` says when no row came out. With `--unit` the unit
@@ -1474,7 +1470,7 @@ fn report_copies(conn: &Connection, unit_filter: Option<&str>, json_output: bool
         crate::render::print_json(&serde_json::Value::Array(json));
     } else {
         if rows.is_empty() {
-            println!("{}", copies_empty_text(unit_filter));
+            println!("{}", copies_empty_text());
         }
         for (name, copies, locs, vols, deposits, not_eligible) in &rows {
             // The COUNT and the LIST answer different questions, and since
@@ -4878,10 +4874,6 @@ mod tests {
         assert_eq!(rows[0].state, "clean");
     }
 
-    /// ADR-0012 items 212 and 220: a `--unit` naming no unit is an error in
-    /// every report that takes one, never an empty report (`report copies
-    /// --unit nope` printed nothing and exited 0). A unit that exists but
-    /// matches nothing (here: not tape-only) is still an empty report.
     /// Round 9 U4: an empty report says so, and `dirty --unit` of a unit that is
     /// not active names its status instead of "no active units".
     #[test]
@@ -4899,10 +4891,13 @@ mod tests {
             "{text}"
         );
         assert_eq!(dirty_empty_text(&conn, None).unwrap(), "no active units");
-        assert!(copies_empty_text(Some("x")).contains("x: no copy"));
-        assert!(!copies_empty_text(None).is_empty());
+        assert_eq!(copies_empty_text(), "no units");
     }
 
+    /// ADR-0012 items 212 and 220: a `--unit` naming no unit is an error in
+    /// every report that takes one, never an empty report (`report copies
+    /// --unit nope` printed nothing and exited 0). A unit that exists but
+    /// matches nothing (here: not tape-only) is still an empty report.
     #[test]
     fn every_report_refuses_a_unit_that_does_not_exist() {
         let root = TempDir::new().unwrap();
