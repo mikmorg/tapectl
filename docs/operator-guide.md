@@ -4517,7 +4517,7 @@ tapectl drive add --name lto8 --device-tape /dev/tape/by-id/scsi-XYZZY_A1-nst \
 ```
 
 ```text
-backend "lto8" added to ~/.tapectl/config.toml (LTO-8, tape=/dev/tape/by-id/scsi-XYZZY_A1-nst, sg=/dev/sg5 (derived from device_tape))
+drive "lto8" added to ~/.tapectl/config.toml (LTO-8, tape=/dev/tape/by-id/scsi-XYZZY_A1-nst, sg=/dev/sg5 (derived from device_tape))
 verify it with: tapectl config check
 ```
 
