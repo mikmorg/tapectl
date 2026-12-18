@@ -4424,8 +4424,14 @@ mod tests {
         assert!(add_cleaning_cartridge(&conn, "CLNU01", 50, false).is_err());
         // Round 9 U5: a dry run refuses what the real run refuses.
         for dry in [true, false] {
-            assert!(add_cleaning_cartridge(&conn, "  ", 50, dry).is_err(), "empty serial, dry={dry}");
-            assert!(add_cleaning_cartridge(&conn, "CLNU02", 0, dry).is_err(), "rated 0, dry={dry}");
+            assert!(
+                add_cleaning_cartridge(&conn, "  ", 50, dry).is_err(),
+                "empty serial, dry={dry}"
+            );
+            assert!(
+                add_cleaning_cartridge(&conn, "CLNU02", 0, dry).is_err(),
+                "rated 0, dry={dry}"
+            );
         }
         assert!(
             add_cleaning_cartridge(&conn, "CLNU01", 50, true).is_err(),

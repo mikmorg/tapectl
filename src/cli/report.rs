@@ -1425,7 +1425,9 @@ fn mark_ineligible_volumes(vols: &str, not_eligible: &str) -> String {
 /// prints nothing cannot be told from one that did not run (round 9 U4).
 fn copies_empty_text(unit_filter: Option<&str>) -> String {
     match unit_filter {
-        Some(name) => format!("{name}: no copy on any volume (only units with a recorded copy are listed)"),
+        Some(name) => {
+            format!("{name}: no copy on any volume (only units with a recorded copy are listed)")
+        }
         None => "no unit has a copy on any volume".to_string(),
     }
 }
@@ -4863,10 +4865,16 @@ mod tests {
     fn empty_reports_say_so_and_name_a_non_active_unit() {
         let root = TempDir::new().unwrap();
         let conn = setup_two_units(&root);
-        conn.execute("UPDATE units SET status = 'missing' WHERE name = 'clean_unit'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE units SET status = 'missing' WHERE name = 'clean_unit'",
+            [],
+        )
+        .unwrap();
         let text = dirty_empty_text(&conn, Some("clean_unit")).unwrap();
-        assert!(text.contains("clean_unit") && text.contains("missing"), "{text}");
+        assert!(
+            text.contains("clean_unit") && text.contains("missing"),
+            "{text}"
+        );
         assert_eq!(dirty_empty_text(&conn, None).unwrap(), "no active units");
         assert!(copies_empty_text(Some("x")).contains("x: no copy"));
         assert!(!copies_empty_text(None).is_empty());
@@ -7116,7 +7124,10 @@ Read error counter page  [0x3]
                 text.starts_with("  Feed ratio:  1.5050 (above 1.05, no cause named"),
                 "{text}"
             );
-            assert!(text.ends_with(", recorded 2026-10-14 10:00 UTC\n"), "{text}");
+            assert!(
+                text.ends_with(", recorded 2026-10-14 10:00 UTC\n"),
+                "{text}"
+            );
             let ok = feed_ratio_rows(&conn, Some("V-OK")).unwrap();
             assert_eq!(
                 render_feed_ratio_lines(&ok, true),

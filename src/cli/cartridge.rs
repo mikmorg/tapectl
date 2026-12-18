@@ -3464,7 +3464,10 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("LTO-99"), "the generation is named first: {err}");
+        assert!(
+            err.contains("LTO-99"),
+            "the generation is named first: {err}"
+        );
     }
 
     #[test]
