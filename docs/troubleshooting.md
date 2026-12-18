@@ -2834,12 +2834,8 @@ and restore again.
 
 ### Restoring as a non-root user
 
-When the restore runs as anyone but root, tapectl prints one line on stderr,
-once, before the restore:
-
-```text
-note: restoring as a non-root user, so the restored files are owned by you, not by the owners the archive recorded
-```
+As anyone but root, `tar` cannot set the owners the stream recorded, so the
+restored files are yours. tapectl prints no note about it.
 
 The contents are exact, and the files come back by the numeric ids the stream
 recorded; `restore` prints the unit's id map (each id with the name the writing host
