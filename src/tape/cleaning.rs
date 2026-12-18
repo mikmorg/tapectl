@@ -163,11 +163,10 @@ pub struct DriveCleaning {
     pub last_cleaned: Option<String>,
 }
 
-/// Register the cleaning cartridge `serial` with `rated_uses` rated cleanings.
-/// Refuses a serial already registered (its rated life is not rewritten
-/// under the uses already counted against it) and an empty serial or a rated
-/// life under 1.
-pub fn register(conn: &Connection, serial: &str, rated_uses: i64) -> Result<CleaningCartridge> {
+/// The refusals of [`register`] that need no catalog: an empty serial, a rated
+/// life under 1. A dry run asks the same function, so it cannot say "would
+/// register" for what the real run refuses (round 9 U5). Returns the trimmed serial.
+pub fn check_new(serial: &str, rated_uses: i64) -> Result<&str> {
     let serial = serial.trim();
     if serial.is_empty() {
         return Err(TapectlError::Other(
@@ -182,6 +181,15 @@ pub fn register(conn: &Connection, serial: &str, rated_uses: i64) -> Result<Clea
              rated for {DEFAULT_RATED_USES}"
         )));
     }
+    Ok(serial)
+}
+
+/// Register the cleaning cartridge `serial` with `rated_uses` rated cleanings.
+/// Refuses a serial already registered (its rated life is not rewritten
+/// under the uses already counted against it) and an empty serial or a rated
+/// life under 1.
+pub fn register(conn: &Connection, serial: &str, rated_uses: i64) -> Result<CleaningCartridge> {
+    let serial = check_new(serial, rated_uses)?;
     if let Some(existing) = find(conn, serial)? {
         return Err(TapectlError::Other(format!(
             "cleaning cartridge {serial} is already registered (rated for {} uses, since {})",

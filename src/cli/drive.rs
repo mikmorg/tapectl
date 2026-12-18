@@ -2124,7 +2124,7 @@ pub fn add_cleaning_cartridge(
     rated_uses: i64,
     dry_run: bool,
 ) -> Result<AddedCleaningCartridge> {
-    let serial = serial.trim();
+    let serial = crate::tape::cleaning::check_new(serial, rated_uses)?;
     if dry_run {
         if let Some(existing) = crate::tape::cleaning::find(conn, serial)? {
             return Err(TapectlError::Other(format!(
@@ -4422,6 +4422,11 @@ mod tests {
         let added = add_cleaning_cartridge(&conn, "CLNU01", 50, false).unwrap();
         assert!(added.registered);
         assert!(add_cleaning_cartridge(&conn, "CLNU01", 50, false).is_err());
+        // Round 9 U5: a dry run refuses what the real run refuses.
+        for dry in [true, false] {
+            assert!(add_cleaning_cartridge(&conn, "  ", 50, dry).is_err(), "empty serial, dry={dry}");
+            assert!(add_cleaning_cartridge(&conn, "CLNU02", 0, dry).is_err(), "rated 0, dry={dry}");
+        }
         assert!(
             add_cleaning_cartridge(&conn, "CLNU01", 50, true).is_err(),
             "a dry run refuses what the real run refuses"
