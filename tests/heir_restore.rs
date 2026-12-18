@@ -13805,7 +13805,8 @@ fn all_with_the_escrow_key_names_the_units_of_a_tenant_envelope_that_did_not_ope
         .find(|l| l.starts_with("RESTORE INCOMPLETE") && l.contains(UNIT_B))
         .unwrap_or_else(|| panic!("no verdict names {UNIT_B}: {}", o.all()));
     assert!(!verdict.contains(UNIT_A), "{verdict}");
-    assert_restored(t, UNIT_A, &dest.join(UNIT_A));
+    // The one unit chosen is restored into --to itself, as one unit is.
+    assert_restored(t, UNIT_A, &dest);
     assert!(!dest.join(UNIT_B).exists(), "{}", o.all());
 }
 

@@ -4368,6 +4368,34 @@ unit_name_refused() { # <name>
   [ -n "$REPLY" ]
 }
 
+# The units the envelopes list (the operator envelope lists every one) that
+# no envelope the key opened gives a file table for: a tenant envelope and its
+# backup that did not open (both DAMAGED). Nothing of them can be restored from
+# this tape; they are named, and the run is incomplete (item 108; item 359,
+# Q94). The same --unit and --version as choose_units.
+LOST_UNITS=""
+lost_units() {
+  local u
+  LOST_UNITS=""
+  fresh_list "$WORK/lost.units"
+  write_held "$WORK/lost.units" "the list of the units no envelope opened gives a file table for" awk -F'|' -v ver="$VERSION" -v nw="${#UNITS[@]}" '
+    FILENAME == ARGV[1] { want[$0 ""] = 1; next }
+    { name = $3 "" }
+    nw > 0 && !(name in want) { next }
+    ver != "" && $4 + 0 != ver + 0 { next }
+    $9 != "" { has[name] = 1; next }
+    { listed[name] = 1 }
+    END { for (u in listed) if (!(u in has)) print u }
+  ' "$WORK/want.txt" "$WORK/units.txt"
+  while IFS= read -r u; do
+    LOST_UNITS="${LOST_UNITS:+$LOST_UNITS, }$(safe_str "$u")"
+  done < <(sort "$WORK/lost.units")
+  [ -n "$LOST_UNITS" ] || return 0
+  local damaged=""
+  if [ "$DAMAGED_ENVELOPES" -gt 0 ]; then damaged=" ($DAMAGED_ENVELOPES envelope(s) on this tape are DAMAGED: see the WARNING and NOTE lines above)"; fi
+  warn "unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table$damaged: nothing of them can be restored from this tape. Restore them from another copy of this tape."
+}
+
 do_restore() {
   tar_init
   check_dest_fs
@@ -4392,6 +4420,7 @@ do_restore() {
     do_paths
   else
     choose_units
+    lost_units
     n=$(wc -l <"$WORK/chosen.txt" | tr -d ' ')
     RUN_UNITS=$n
     # A unit directory that is not empty and holds no list is refused before
@@ -4440,6 +4469,9 @@ do_restore() {
   if [ -n "$AWK_REFUSED" ]; then
     say "RESTORE INCOMPLETE: awk could not check the paths of the file table of unit(s) $AWK_REFUSED, so nothing of them was restored (see the WARNING): put another awk first on PATH and restore each again, --unit NAME --to DIR."
   fi
+  if [ -n "$LOST_UNITS" ]; then
+    say "RESTORE INCOMPLETE: unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table, so nothing of them was restored (see the WARNING): restore them from another copy of this tape."
+  fi
   if [ -n "$NAME_REFUSED" ]; then
     say "RESTORE INCOMPLETE: unit(s) $NAME_REFUSED have a name that is not one tapectl gives a unit, so nothing of them was restored under --to (see the WARNING): restore each alone, --unit NAME --to DIR."
   fi
@@ -4461,7 +4493,7 @@ do_restore() {
     say "RESTORE INCOMPLETE: tar ended with a status other than 0, and --no-file-check runs no check to say what it restored. Run again without --no-file-check to learn which files are whole."
     return 1
   fi
-  [ -z "$TABLE_REFUSED" ] && [ -z "$NAME_REFUSED" ] && [ -z "$AWK_REFUSED" ] || return 1
+  [ -z "$TABLE_REFUSED" ] && [ -z "$NAME_REFUSED" ] && [ -z "$AWK_REFUSED" ] && [ -z "$LOST_UNITS" ] || return 1
   if [ ${#PATHS[@]} -gt 0 ] || [ -n "$PATHS_FROM" ]; then
     say "RESTORE COMPLETE: the named path(s) of unit $(safe_str "$U_NAME") are restored into $TO."
   else
