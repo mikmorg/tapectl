@@ -61,20 +61,22 @@ fn move_together(
     let location_name = location_name.trim();
     // Only "no row" is "not found" (T8): any other error is the catalog's,
     // busy included (busy rule 4), and goes up as itself.
-    let (loc_id, loc_kind): (i64, String) = conn
+    let found: Option<(i64, String)> = conn
         .query_row(
             "SELECT id, kind FROM locations WHERE name = ?1",
             params![location_name],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?
-        .ok_or_else(|| {
-            // Kept as it was: a failing list reads as "none defined" here
-            // (A3: whether a busy catalog should go up as 75 is the CTO's call).
-            let known = known_location_names(conn).unwrap_or_default();
-            let list = crate::location::known_locations_hint(&known);
-            TapectlError::Other(format!("location \"{location_name}\" not found ({list})"))
-        })?;
+        .optional()?;
+    // Item 358 Q91 (item 356 Q76): a failing list is the catalog's error,
+    // busy included, never "none defined yet".
+    let Some((loc_id, loc_kind)) = found else {
+        let known = known_location_names(conn)?;
+        let list = known_locations_hint(&known);
+        return Err(TapectlError::Other(format!(
+            "location \"{location_name}\" not found ({list})"
+        )));
+    };
 
     // Issue #100 (fallout from #73). `volumes.location_id` answers exactly one
     // question — "where do I go to fetch this cartridge" — and the answer can
@@ -409,4 +411,43 @@ pub fn move_cartridge(
         location_name,
         dry_run,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Item 358 Q91 (item 356 Q76): a destination that is not found lists the
+    /// known locations; when that list cannot be read the catalog's error
+    /// goes up as itself (a busy catalog exits 75), never "none defined yet".
+    /// The fault is an authorizer that lets the lookup read `locations.name`
+    /// and refuses the list's read of it, as a catalog going busy between
+    /// the two statements would.
+    #[test]
+    fn a_failing_known_locations_list_is_the_catalogs_error_not_none_defined() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut conn = crate::db::open_memory().unwrap();
+        // Positive control: with the list readable the refusal names it.
+        let err = move_together(&conn, None, &[], "nowhere", true).unwrap_err();
+        assert!(
+            err.to_string().contains("no locations are defined yet"),
+            "{err}"
+        );
+        let reads = AtomicUsize::new(0);
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name: "locations",
+                column_name: "name",
+            } if reads.fetch_add(1, Ordering::SeqCst) >= 1 => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+        let err = move_together(&conn, None, &[], "nowhere", true).unwrap_err();
+        assert!(
+            !err.to_string().contains("no locations are defined yet"),
+            "a failing list must not read as none defined: {err}"
+        );
+        assert!(err.to_string().contains("prohibited"), "{err}");
+    }
 }
