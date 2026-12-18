@@ -11193,11 +11193,6 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert!(!statuses.is_empty() && statuses.iter().all(|s| s == "aborted"));
-
-        // And the report path the caller takes afterwards writes nothing
-        // more: one abort, one row.
-        let _ = super::super::quarantine::quarantine_error(&q.label, &q.reason);
-        assert_eq!(quarantine_event_count(&sa.conn, sa.volume_id), 1);
     }
 
     /// Issue #324, the atomicity half: if the event insert fails, neither

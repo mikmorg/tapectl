@@ -3681,9 +3681,13 @@ fn not_writable_way_on(label: &str, held_as: &str) -> String {
              retired with `cartridge retire` goes back through `cartridge unretire`); a write \
              is not possible before that."
         ),
-        _ => format!(
+        "quarantined" => format!(
             "A quarantined cartridge is written again only by `tapectl volume init <new-label>` \
              on it (ADR-0010); `tapectl volume verify {label}` shows what the medium is."
+        ),
+        other => format!(
+            "The catalog holds it as `{other}`; `tapectl volume verify {label}` shows what the \
+             medium is."
         ),
     }
 }
@@ -21184,6 +21188,29 @@ mod tests {
                 "the real abort is applied exactly once (the dry run rolled back): {status}"
             );
         }
+    }
+
+    /// Review round 10 T4: an unsealed `initialized` volume held as
+    /// `quarantined` is `UnsealedNotWritable { held_as: "quarantined" }`, and
+    /// its way on is the quarantine one (never the retired or erased text).
+    #[test]
+    fn volume_abort_classifies_an_unsealed_quarantined_volume() {
+        let conn = abortable_fixture("initialized", false);
+        conn.execute(
+            "UPDATE volumes SET observed_condition = 'quarantined' WHERE label = 'L6-ABORT'",
+            [],
+        )
+        .unwrap();
+        let got = volume_abort(&conn, "L6-ABORT", true).unwrap();
+        assert_eq!(
+            got,
+            AbortSeal::UnsealedNotWritable {
+                held_as: "quarantined".into()
+            }
+        );
+        let done = abort_done_message("L6-ABORT", &got);
+        assert!(done.contains("volume init <new-label>"), "{done}");
+        assert!(!done.contains("unretire"), "{done}");
     }
 
     /// Issue #331: a sealed volume resume would refuse is never promised a
