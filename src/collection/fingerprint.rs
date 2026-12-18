@@ -107,7 +107,8 @@ pub struct RefusedUnit {
 
 /// The result of scanning one collection for archival work (issue #285):
 /// units ready to archive, and units refused because their own dotfile
-/// could not be read. Every caller of `pending_units_for_collection`
+/// could not be parsed or the walk of their directory could not read
+/// something (item 358, Q88). Every caller of `pending_units_for_collection`
 /// (`collection sync|status|plan|run`) must report `refused` and exit
 /// non-zero when it is non-empty — silently proceeding as though the
 /// collection were fully healthy is exactly the failure this type exists to
@@ -144,7 +145,10 @@ pub struct PendingScan {
 /// It fails on a dotfile that cannot be parsed and on a directory or entry
 /// the walk cannot read (item 358, Q88); never by dropping what it could not
 /// see.
-fn walk_fingerprint(unit_path: &Path, global_excludes: &[String]) -> Result<Vec<FileStamp>> {
+pub(super) fn walk_fingerprint(
+    unit_path: &Path,
+    global_excludes: &[String],
+) -> Result<Vec<FileStamp>> {
     let exclude_compiled = crate::staging::exclude::effective_compiled(unit_path, global_excludes)?;
     let mut out = Vec::new();
     // The same pruning as `walk_directory`: nothing inside a pruned subtree
@@ -200,7 +204,7 @@ fn walk_fingerprint(unit_path: &Path, global_excludes: &[String]) -> Result<Vec<
 /// Whether the unit's directory is there. `try_exists`, not `is_dir`: EACCES,
 /// EIO or ESTALE on the look is an unreadable unit, never a vanished or clean
 /// one (item 105's rule, as item 358 Q89 applied it to the dotfile).
-fn unit_dir_present(unit_path: &Path) -> Result<bool> {
+pub(super) fn unit_dir_present(unit_path: &Path) -> Result<bool> {
     match unit_path.try_exists() {
         Ok(there) => Ok(there && unit_path.is_dir()),
         Err(e) => Err(TapectlError::Other(format!(
@@ -348,6 +352,10 @@ pub struct PathOverlay {
     pub moved: HashMap<i64, String>,
     /// Units `missing` in the catalog whose folder is back.
     pub reactivated: HashSet<i64>,
+    /// Folders a dry run would register: the real run walks each once
+    /// registered, so the scan walks them too and refuses what it cannot
+    /// read, as the real run does. Each is `(unit name, absolute path)`.
+    pub created: Vec<(String, String)>,
 }
 
 /// [`pending_units_for_collection`], over the catalog with `overlay`'s moves
@@ -413,6 +421,21 @@ pub fn pending_units_with_overlay(
         };
         if let Some(p) = classify_from_walk(conn, &unit, unit_path, fresh)? {
             scan.pending.push(p);
+        }
+    }
+    // A folder a dry run would register is walked as the real run walks it
+    // once registered (item 220). It has no snapshot, so it would be `New`:
+    // the caller counts it; what the walk cannot read is refused here.
+    for (name, abs) in &overlay.created {
+        if let Err(e) = walk_fingerprint(Path::new(abs), global_excludes) {
+            scan.refused.push(RefusedUnit {
+                unit_name: name.clone(),
+                path: Path::new(abs)
+                    .join(".tapectl-unit.toml")
+                    .display()
+                    .to_string(),
+                reason: e.to_string(),
+            });
         }
     }
     Ok(scan)

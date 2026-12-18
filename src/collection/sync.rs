@@ -61,8 +61,10 @@ pub struct SyncReport {
     /// Pending in its second form: a snapshot exists but is stale.
     pub dirty: usize,
     /// Units refused during step 3's pending/dirty detection because their
-    /// own dotfile could not be parsed (ADR-0012's 2026-09-22 amendment,
-    /// issue #285) — distinct from `problems` (step 1's per-directory
+    /// own dotfile could not be parsed, or the walk of their directory could
+    /// not read something (ADR-0012's 2026-09-22 amendment, issue #285; item
+    /// 358, Q88); a dry run walks the folders it would create too, as the
+    /// real run does. Distinct from `problems` (step 1's per-directory
     /// registration failures): never counted in `never_archived`/`dirty`,
     /// and never archived. `cli::collection::cmd_sync` must report these
     /// and exit non-zero when non-empty.
@@ -243,13 +245,13 @@ pub fn sync_collection_with_config(
         let Some(path) = unit.current_path.as_deref() else {
             continue;
         };
-        // `try_exists`, not `is_dir`: a look that fails (EACCES, EIO, ESTALE)
-        // is an unreadable unit, never a vanished one (item 105's rule). It
-        // stays `active`, and step 3 refuses it as unreadable.
-        let gone = match Path::new(path).try_exists() {
-            Ok(there) => !(there && Path::new(path).is_dir()),
-            Err(_) => false,
-        };
+        // A look that fails (EACCES, EIO, ESTALE) is an unreadable unit,
+        // never a vanished one (item 105's rule): `unit_dir_present` errs,
+        // the unit stays `active`, and step 3 refuses it as unreadable.
+        let gone = matches!(
+            super::fingerprint::unit_dir_present(Path::new(path)),
+            Ok(false)
+        );
         if gone {
             report.missing += 1;
             report
@@ -292,7 +294,17 @@ pub fn sync_collection_with_config(
         }
     }
     if dry_run {
-        report.never_archived += report.created;
+        // Each folder it would create is pending as never archived unless
+        // the walk above refused it, as the real run counts it.
+        let refused_new = overlay
+            .created
+            .iter()
+            .filter(|(_, abs)| {
+                let dotfile = Path::new(abs).join(dotfile::UNIT_DOTFILE);
+                scan.refused.iter().any(|r| Path::new(&r.path) == dotfile)
+            })
+            .count();
+        report.never_archived += report.created.saturating_sub(refused_new);
     }
     report.refused = scan.refused;
 
@@ -476,7 +488,9 @@ impl DirSync<'_> {
                     let new =
                         plan_path_keyed_unit(self.conn, self.config, self.lib, &name, &abs_str)
                             .map_err(fail)?;
-                    if !self.dry_run {
+                    if self.dry_run {
+                        self.overlay.created.push((name.clone(), abs_str.clone()));
+                    } else {
                         write_path_keyed_unit(self.conn, &new).map_err(fail)?;
                     }
                     self.report.created += 1;
@@ -503,7 +517,11 @@ impl DirSync<'_> {
                     // branch) rather than minting a second uuid.
                     let adoption = plan_adoption(self.conn, self.config, &df, &abs_str)
                         .map_err(|(severity, why)| folder_problem(dir, severity, why))?;
-                    if !self.dry_run {
+                    if self.dry_run {
+                        self.overlay
+                            .created
+                            .push((df.name.clone(), abs_str.clone()));
+                    } else {
                         write_adoption(self.conn, &df, &abs_str, &adoption).map_err(fail)?;
                     }
                     self.report.created += 1;
@@ -541,6 +559,7 @@ impl DirSync<'_> {
         .map_err(fail)?;
         if self.dry_run {
             self.writable(dir, &abs_str)?;
+            self.overlay.created.push((name.clone(), abs_str.clone()));
         } else {
             match crate::unit::write_new_unit(self.conn, &new) {
                 Ok(_) => {}
@@ -1688,6 +1707,43 @@ mod tests {
         assert_eq!(counts(&real), counts(&dry));
         assert_eq!(real_errors, dry_errors);
         assert_eq!(unit_count(&conn), 1);
+    }
+
+    /// A folder the sync would create is walked in the dry run as the real
+    /// run walks it once registered (ADR-0012 item 220): a new folder with an
+    /// unreadable subfolder is refused in both, with the same exit. The
+    /// readable `alpha` is the positive control. Skips loudly as root.
+    #[test]
+    fn the_dry_run_and_the_real_run_agree_on_a_new_folder_with_an_unreadable_subfolder() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("SKIPPED: running as root, mode 000 does not stop it");
+            return;
+        }
+        let conn = db::open_memory().unwrap();
+        seed_tenant(&conn, "media");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("alpha")).unwrap();
+        let locked = root.path().join("beta").join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let lib = test_lib(root.path(), "media");
+        let counts = |r: &SyncReport| {
+            (
+                r.created,
+                r.refused_folders(),
+                r.never_archived,
+                r.refused.len(),
+                r.severities(),
+            )
+        };
+
+        let (dry, _) = sync_collection(&conn, &lib, true, &[]).unwrap();
+        let (real, _) = sync_collection(&conn, &lib, false, &[]).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(real.refused.len(), 1, "the real run refuses beta");
+        assert_eq!(real.never_archived, 1, "alpha alone is pending");
+        assert_eq!(counts(&dry), counts(&real));
     }
 
     /// A dry run reads its own moves and reactivations: a renamed unit is
