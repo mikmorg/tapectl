@@ -755,8 +755,9 @@ pub fn arm(
 
 /// [`arm`]'s way out: the page put back (HP may have applied part of a
 /// refused select), the block size set back to `payload` when it was
-/// changed, and the reason. Errors putting things back are not reported:
-/// the reason already says LBP is off, and the close clears a page left armed.
+/// changed, and the reason. A restore that fails is sensed (item 359): a page
+/// found armed, or one whose state cannot be read, is said so in the reason.
+/// Nothing is kept for Drop to clear: the next open's `clear_leftover` does.
 fn not_armed(
     control: &dyn PageControl,
     armed: &Armed,
@@ -773,15 +774,31 @@ fn not_armed(
     // "cleared" (the next open's clear_leftover clears it; nothing is kept
     // for Drop, which would make `writes_checked()` true for an open that
     // writes unprotected).
-    let still_armed = put_back.is_err() && control.sense().is_ok_and(|now| now.is_armed());
-    if still_armed {
-        return NotArmed {
-            reason: format!(
-                "{reason}; the page could not be put back and is still armed (the next open \
-                 of this drive clears it)"
-            ),
-            leftover: false,
-        };
+    if put_back.is_err() {
+        match control.sense() {
+            Ok(now) if now.is_armed() => {
+                return NotArmed {
+                    reason: format!(
+                        "{reason}; the page could not be put back and is still armed (the \
+                         next open of this drive clears it)"
+                    ),
+                    leftover: false,
+                };
+            }
+            Ok(_) => {}
+            // Neither the restore nor the look took: nothing confirms the page
+            // is clear, so "tapectl has cleared it" must not be said.
+            Err(_) => {
+                return NotArmed {
+                    reason: format!(
+                        "{reason}; the page could not be put back and its state could not \
+                         be read, so it may still be armed (the next open of this drive \
+                         clears it)"
+                    ),
+                    leftover: false,
+                };
+            }
+        }
     }
     NotArmed {
         reason,
@@ -1624,6 +1641,29 @@ mod tests {
         assert!(e.leftover);
     }
 
+    /// Review round 10 T2/A4: a restore that fails AND a sense that fails
+    /// leave the page's state unknown: never reported as cleared.
+    #[test]
+    fn a_restore_and_a_sense_that_both_fail_is_not_called_cleared() {
+        let busy = |_: usize| Err(io::Error::from_raw_os_error(nix::libc::EBUSY));
+        let left = [0x4a, 0xf0, 0x00, 0x04, 0x01, 0x04, 0xc0, 0x00];
+        for (page, leftover) in [(&HP_PAGE[..], false), (&left[..], true)] {
+            let fake = FakePage::new(page);
+            fake.fail_selects_after(1, PageError::Other("select refused".into()));
+            fake.fail_senses_after(2, PageError::Other("node gone".into()));
+            let e = arm(&fake, LBP_W | LBP_R, 524_288, &mut ok_block, &mut { busy }).unwrap_err();
+            assert!(
+                e.reason.contains("could not be read"),
+                "leftover={leftover}: {}",
+                e.reason
+            );
+            assert!(
+                !e.leftover,
+                "never reported as cleared: leftover={leftover}"
+            );
+        }
+    }
+
     /// The probe's other answers all mean the request was issued: data, a
     /// filemark (0), a blank check or a block LBP_R cannot return (EIO),
     /// end of medium (ENOSPC).
@@ -1820,10 +1860,14 @@ pub(crate) mod fake {
         /// A select that "succeeds" and changes only the method and length:
         /// HP applies parameters up to the first error.
         ignore_flags: bool,
-        /// Every select after this many succeeded ones fails with
-        /// `select_fails_later`.
+        /// Every select after this many succeeded ones fails with the
+        /// error given (`fail_selects_after`).
         select_fails_after: Option<(usize, PageError)>,
         selects: usize,
+        /// Every sense after this many answered ones fails
+        /// (`fail_senses_after`).
+        sense_fails_after: Option<(usize, PageError)>,
+        senses: usize,
         /// READ POSITION's answer: `None` until a test sets one, and then a
         /// refusal, so a position is never invented.
         position: Option<Result<u64, PageError>>,
@@ -1872,6 +1916,11 @@ pub(crate) mod fake {
             self.state.lock().unwrap().select_fails_after = Some((n, e));
         }
 
+        /// Senses after the first `n` answered ones fail with `e`.
+        pub(crate) fn fail_senses_after(&self, n: usize, e: PageError) {
+            self.state.lock().unwrap().sense_fails_after = Some((n, e));
+        }
+
         pub(crate) fn ignore_selects_of_flags(&self) {
             self.state.lock().unwrap().ignore_flags = true;
         }
@@ -1905,6 +1954,12 @@ pub(crate) mod fake {
             if let Some(e) = s.sense_fails.clone() {
                 return Err(e);
             }
+            if let Some((n, e)) = s.sense_fails_after.clone() {
+                if s.senses >= n {
+                    return Err(e);
+                }
+            }
+            s.senses += 1;
             ProtectionPage::from_page_bytes(&s.page).map_err(PageError::Other)
         }
 

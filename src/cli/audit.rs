@@ -1821,13 +1821,29 @@ fn escrow_identity_findings(conn: &Connection, escrow: Option<&str>) -> Result<V
         .iter()
         .map(|k| crate::crypto::recipient::shorten(k))
         .collect();
+    // One survivor is almost certainly the former escrow key and is named in
+    // the action. Several are not told apart here (a plain `init` and a
+    // rebuild with the old escrow secret leave the old operator key beside the
+    // old escrow key): none is named as "the original"; the kit's cover sheet
+    // says which (review round 10 C1).
+    let several = candidates.len() > 1;
+    let which = if several {
+        "the ORIGINAL escrow identity (the kit's cover sheet gives its FINGERPRINT; the \
+         unrecognised keys above are not told apart here)"
+            .to_string()
+    } else {
+        format!(
+            "the ORIGINAL escrow identity ({}, shortened here)",
+            candidates[0]
+        )
+    };
     Ok(vec![AuditFinding {
         unit: "archive".into(),
         check: "escrow_identity_mismatch".into(),
         message: format!(
-            "{} the current escrow key cannot open {} a recipient \
+            "{} the current escrow key cannot open {} {} \
              this catalog does not recognise: {} — if this machine was rebuilt after \
-             a disaster, that is probably the original escrow key, and the current \
+             a disaster, {} the original escrow key, and the current \
              identity is a replacement `init` created",
             crate::render::plural(uncovered.len() as i64, "stage set", "stage sets"),
             if uncovered.len() == 1 {
@@ -1835,18 +1851,23 @@ fn escrow_identity_findings(conn: &Connection, escrow: Option<&str>) -> Result<V
             } else {
                 "all name"
             },
+            if several { "recipients" } else { "a recipient" },
             candidates.join(", "),
+            if several {
+                "one of them is probably"
+            } else {
+                "that is probably"
+            },
         ),
         action: format!(
             "no command replaces a registered escrow identity (ADR-0005) — re-initialise a \
-             fresh tapectl home with the ORIGINAL escrow identity ({}, shortened here), \
+             fresh tapectl home with {which}, \
              a public key that is derived, never typed: with the secret from the heir \
              kit's paper in a file escrow.key, `age-keygen -y escrow.key > escrow.pub` \
              (age 1.3 or newer), then \
              `tapectl init --escrow-public-key escrow.pub`; its sha256 (`sha256sum \
              escrow.pub`) is the FINGERPRINT on the kit's cover sheet. Then re-run \
-             `tapectl catalog rebuild`",
-            candidates[0]
+             `tapectl catalog rebuild`"
         ),
     }])
 }
@@ -5499,6 +5520,21 @@ mod tests {
             let f = findings(&conn, "age1new");
             assert_eq!(f.len(), 1);
             assert!(f[0].message.contains("age1alice") && f[0].message.contains("age1old"));
+            // Review round 10 C1: with two survivors the action names neither
+            // as "the original" and points to the cover sheet's FINGERPRINT;
+            // the message speaks of recipients, plural.
+            assert!(f[0].message.contains("recipients"), "{}", f[0].message);
+            assert!(
+                !f[0].action.contains("age1alice") && !f[0].action.contains("age1old"),
+                "{}",
+                f[0].action
+            );
+            assert!(f[0].action.contains("FINGERPRINT"), "{}", f[0].action);
+            // Positive control: a single survivor is still named in the action.
+            let conn = setup("age1new", &[r#"["age1old"]"#], &[]);
+            let f = findings(&conn, "age1new");
+            assert!(f[0].action.contains("age1old"), "{}", f[0].action);
+            assert!(f[0].message.contains("a recipient"), "{}", f[0].message);
         }
 
         /// The wiring: the diagnosis must reach `collect_findings`, or the

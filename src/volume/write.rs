@@ -3681,9 +3681,13 @@ fn not_writable_way_on(label: &str, held_as: &str) -> String {
              retired with `cartridge retire` goes back through `cartridge unretire`); a write \
              is not possible before that."
         ),
-        _ => format!(
+        "quarantined" => format!(
             "A quarantined cartridge is written again only by `tapectl volume init <new-label>` \
              on it (ADR-0010); `tapectl volume verify {label}` shows what the medium is."
+        ),
+        other => format!(
+            "The catalog holds it as `{other}`; `tapectl volume verify {label}` shows what the \
+             medium is."
         ),
     }
 }
@@ -4627,7 +4631,8 @@ impl PostSeal {
                      write's {was_flag}, recorded with its session: a resume finishes what the \
                      write asked for. Run `tapectl volume resume {label}` to move it to \"{was}\" \
                      once it is sealed and confirmed, then `tapectl volume move {label} --to \
-                     {given}` if it belongs there. Nothing was changed."
+                     {}` if it belongs there. Nothing was changed.",
+                    crate::unit::shell_word(given)
                 )));
             }
             (Some(given), _) => Some(given.to_string()),
@@ -15898,6 +15903,39 @@ mod tests {
             }
         }
 
+        /// Review round 10 T3/A6 (item 359): a contradiction's printed
+        /// `volume move` quotes a location name with spaces, as the
+        /// `--move-to` of a resume does.
+        #[test]
+        fn a_contradicted_resume_quotes_a_spaced_location_name() {
+            use crate::volume::session::WriteIntent;
+            let recorded = WriteIntent {
+                move_to: Some("vault".into()),
+                ..WriteIntent::default()
+            };
+            let asked = ResumeAsk {
+                move_to: Some("cold store".into()),
+                ..ResumeAsk::default()
+            };
+            let err = PostSeal::for_resume("L1", Some(recorded), &asked)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("`tapectl volume move L1 --to 'cold store'`"),
+                "{err}"
+            );
+            let spaced = ResumeAsk {
+                move_to: Some("cold store".into()),
+                ..ResumeAsk::default()
+            };
+            let post = PostSeal::for_resume("L1", None, &spaced).unwrap();
+            assert!(
+                post.resume_command("L1").contains("--move-to 'cold store'"),
+                "{}",
+                post.resume_command("L1")
+            );
+        }
+
         /// The hint's command names the flags the session's record does not
         /// keep, and only those: a session written before tapectl 1.9.0
         /// records nothing, so a resume of it told `--full-confirm` or
@@ -21150,6 +21188,29 @@ mod tests {
                 "the real abort is applied exactly once (the dry run rolled back): {status}"
             );
         }
+    }
+
+    /// Review round 10 T4: an unsealed `initialized` volume held as
+    /// `quarantined` is `UnsealedNotWritable { held_as: "quarantined" }`, and
+    /// its way on is the quarantine one (never the retired or erased text).
+    #[test]
+    fn volume_abort_classifies_an_unsealed_quarantined_volume() {
+        let conn = abortable_fixture("initialized", false);
+        conn.execute(
+            "UPDATE volumes SET observed_condition = 'quarantined' WHERE label = 'L6-ABORT'",
+            [],
+        )
+        .unwrap();
+        let got = volume_abort(&conn, "L6-ABORT", true).unwrap();
+        assert_eq!(
+            got,
+            AbortSeal::UnsealedNotWritable {
+                held_as: "quarantined".into()
+            }
+        );
+        let done = abort_done_message("L6-ABORT", &got);
+        assert!(done.contains("volume init <new-label>"), "{done}");
+        assert!(!done.contains("unretire"), "{done}");
     }
 
     /// Issue #331: a sealed volume resume would refuse is never promised a
