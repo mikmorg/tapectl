@@ -661,11 +661,22 @@ fn refused_json(refused: &[RefusedUnit]) -> Vec<serde_json::Value> {
 /// repeated here.
 fn print_refused_plain(refused: &[RefusedUnit]) {
     for r in refused {
-        println!(
-            "  REFUSED (not archived): unit \"{}\" — its dotfile was refused: {}",
-            r.unit_name, r.reason
-        );
+        println!("{}", refused_line(r));
     }
+}
+
+/// One refused unit's line. A walk error's reason starts "unreadable: " and is
+/// not the dotfile's (item 358, Q88).
+fn refused_line(r: &RefusedUnit) -> String {
+    let why = if r.reason.starts_with("unreadable: ") {
+        ""
+    } else {
+        "its dotfile was refused: "
+    };
+    format!(
+        "  REFUSED (not archived): unit \"{}\" — {why}{}",
+        r.unit_name, r.reason
+    )
 }
 
 /// `outside` (issue #382), shaped for `--json`.
@@ -2306,6 +2317,19 @@ fn run_batch(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_walk_error_is_not_blamed_on_the_dotfile() {
+        let line = |reason: &str| {
+            super::refused_line(&super::RefusedUnit {
+                unit_name: "u".into(),
+                path: "/x/.tapectl-unit.toml".into(),
+                reason: reason.into(),
+            })
+        };
+        assert!(!line("unreadable: /x/d: Permission denied").contains("dotfile"));
+        assert!(line("unknown key `x`").contains("its dotfile was refused: "));
+    }
+
     use super::*;
     use crate::config::{CollectionConfig, TapectlPaths};
     use crate::db;
