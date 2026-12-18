@@ -3093,14 +3093,15 @@ opens a tape in the drive clears it too (`tapectl volume identify`), and
 `tapectl drive status` shows whether it is on (`LBP page:  ARMED`) without
 changing it. The Heir Kit's cover sheet says the same.
 
-### RESTORE.sh: `missing required tool`
+### RESTORE.sh: `missing required tool(s)`
 
 ```text
-FATAL: missing required tool: tail
+FATAL: missing required tool(s): mt (package mt-st), tail
 ```
 
 RESTORE.sh checks for its tools when a mode starts, before it reads the tape, and
-names the first one it does not find. Install it (the name is a command; `tail`
+names every one it does not find (`mt` as `mt (package mt-st)`; a missing
+`age` adds where to get 1.3 or later). Install them (each name is a command; `tail`
 and `head` are in coreutils, `mt` is the package `mt-st`) and run again.
 The script checks only the tools the mode you ran uses, so a host can read and
 hash a tape with fewer tools than it needs to restore one:
@@ -3109,7 +3110,7 @@ hash a tape with fewer tools than it needs to restore one:
 |---|---|
 | `--info`, `--verify` | `dd`, `sha256sum`, `head` |
 | `--find-envelope`, `--list`, `--where`, `--find`, `--restore` (whole units) | those, and `age`, `tar` |
-| `--restore --path`, `--restore --paths-from` | the whole-unit set, and `tail` |
+| `--restore --path`, `--restore --paths-from`, and a whole-unit restore that continues an earlier run (checked when it continues) | the whole-unit set, and `tail` |
 
 A unit stored compressed also needs the tool for its algorithm: `gzip`, `xz` or
 `zstd`, checked when the unit is chosen. A bare `RESTORE.sh`, `--help` and a mistyped
@@ -3133,11 +3134,18 @@ and says so, when its work directory could not hold the largest remaining envelo
 (`Not looking at the other envelopes: the work directory has … free`); set `TMPDIR`
 to a larger disk to see it. `--no-space-check` does not override that skip.
 
-### RESTORE.sh: `this tape requires feature(s) …`
+### RESTORE.sh: `requires feature(s) this RESTORE.sh does not know`
 
 ```text
-FATAL: this tape requires feature(s) <name>, which this script does not know
+FATAL: File 0 requires feature(s) this RESTORE.sh does not know: <names>.
+       Use a newer tapectl, the tapectl that wrote this tape, or the RESTORE.sh in this tape's own File 2.
 ```
+
+The seal marker is checked the same way (`FATAL: the seal marker requires
+feature(s) …`). When only File 0 names an unknown feature and the seal is a plain
+Layout 3, the second line says File 0 may be damaged and gives File 1's steps by
+hand. A cartridge swap prints the NOTE form instead: `NOTE: this cartridge requires
+feature(s) <names>, which this RESTORE.sh does not know, so nothing is taken from it.`
 
 A tape written by a newer tapectl says in File 0 (and its seal marker) what a
 reader must understand, as `requires = [...]`. A RESTORE.sh or tapectl that
