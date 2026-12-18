@@ -1056,14 +1056,14 @@ So a short staging directory is never refused outright:
 
 ```text
 staging directory <directory> may be too small for unit "<unit>": 1.0 MiB free, and staging it needs up to 5.7
-MiB, its encrypted slices at the snapshot's full size (less if tar stores a
-hard-linked file once); if it runs out, the stage stops there and its partial slices are removed.
+MiB, its encrypted slices at the snapshot's full size and tar's headers (less if a hard-linked file is stored
+once); if it runs out, the stage stops there and its partial slices are removed.
 `tapectl stage list` shows what staging holds; a bare `tapectl stage clean` frees what failed
 stages left and what is already on tape
 ```
 
-With compression on, the bracket reads `(less if its data may compress
-(compression = "<algorithm>"))`. When other stages are running at the same time
+With compression on, the bracket reads `(less if a hard-linked file is stored once,
+or its data may compress (compression = "<algorithm>"))`. When other stages are running at the same time
 (`stage create --jobs`, `collection run --jobs`, or another `stage create`),
 what they may still write is not free for this unit, and the free figure says so:
 `… 40.0 GiB free (12.5 GiB of it may still be written by 2 other stages running
