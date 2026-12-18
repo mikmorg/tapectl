@@ -4070,6 +4070,25 @@ restore_paths() { # <destination> <how>
       fi
     done <"$WORK/want.sorted"
   fi
+  # A hard-linked name brings the first name of its file, which is restored
+  # first and replaces what is there. Without --overwrite a first name that is
+  # here and is not the file the table holds is refused (item 359, Q95). It is
+  # hashed here, with the file check or without it.
+  if [ "$how" = path ] && [ "$OVERWRITE" = 0 ] && [ -s "$WORK/brought.paths" ]; then
+    local bk bsz bsha
+    fresh_list "$WORK/brought.rows"
+    write_held "$WORK/brought.rows" "the list of the first names brought" \
+      awk -F'\t' 'FILENAME == ARGV[1] { b[$0 ""] = 1; next } (($7 "") in b) { print $1 "\t" $5 "\t" $6 "\t" $7 }' "$WORK/brought.paths" "$WORK/wanted.rows"
+    while IFS=$'\t' read -r bk bsz bsha p; do
+      unesc "$p"
+      [ -e "$dest/$REPLY" ] || [ -L "$dest/$REPLY" ] || continue
+      if [ "$bk" != f ] || [ -L "$dest/$REPLY" ] || [ ! -f "$dest/$REPLY" ] ||
+        [ "$(wc -c <"$dest/$REPLY" | tr -d ' ')" != "$bsz" ] ||
+        [ "$(sha_of_file "$dest/$REPLY" 2>/dev/null || true)" != "$bsha" ]; then
+        die "$(visible_text "$p") is already in $(safe_str "$dest") and is not the file the table holds: it is the first name of a hard-linked path named, which is restored first and would replace it. Give --overwrite to replace it (nothing has been read from a slice)."
+      fi
+    done <"$WORK/brought.rows"
+  fi
   # A folder names its own entry only: its mode, owner and times, nothing under it.
   nm=$(awk -F'\t' 'FILENAME == ARGV[1] { want[$0 ""] = 1; next } /^#/ { next } $1 == "d" && (($7 "") in want) { n++ } END { print n + 0 }' "$WORK/want.sorted" "$U_TABLE")
   if [ "$nm" -gt 0 ]; then
