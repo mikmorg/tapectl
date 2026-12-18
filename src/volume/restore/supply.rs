@@ -330,21 +330,41 @@ impl Bay for DeviceBay<'_> {
         let _wait = progress::wait(|| format!("for the operator to load {}", want.label));
         eprint!("> ");
         let _ = std::io::stderr().flush();
-        let mut input = String::new();
-        match std::io::stdin().read_line(&mut input) {
-            Ok(0) | Err(_) => Answer::Stop,
-            Ok(_) => parse_answer(&input),
+        loop {
+            let mut input = String::new();
+            match std::io::stdin().read_line(&mut input) {
+                Ok(0) | Err(_) => return Answer::Stop,
+                Ok(_) => match parse_answer(&input) {
+                    Some(answer) => return answer,
+                    None => {
+                        progress::stderr_println(&format!(
+                            "Not understood: press Enter when the cartridge is loaded, or type \
+                             {}\"stop\" to give up.",
+                            if want.skip_means.is_some() {
+                                "\"skip\", or "
+                            } else {
+                                ""
+                            }
+                        ));
+                        eprint!("> ");
+                        let _ = std::io::stderr().flush();
+                    }
+                },
+            }
         }
     }
 }
 
 /// An operator's line, as an [`Answer`]: Enter (or "loaded", "y") is the
-/// cartridge; "skip" goes on without it; anything else stops.
-pub(crate) fn parse_answer(line: &str) -> Answer {
+/// cartridge; "skip" goes on without it; "stop" (or "quit", "q") gives up.
+/// Anything else is `None`: the prompt asks again, so a typo never abandons a
+/// restore that may have run for hours (ADR-0012 item 358, Q85).
+pub(crate) fn parse_answer(line: &str) -> Option<Answer> {
     match line.trim().to_ascii_lowercase().as_str() {
-        "" | "y" | "yes" | "ok" | "loaded" | "done" => Answer::Loaded,
-        "s" | "skip" => Answer::Skip,
-        _ => Answer::Stop,
+        "" | "y" | "yes" | "ok" | "loaded" | "done" => Some(Answer::Loaded),
+        "s" | "skip" => Some(Answer::Skip),
+        "stop" | "quit" | "q" => Some(Answer::Stop),
+        _ => None,
     }
 }
 
@@ -2083,6 +2103,23 @@ fn decrypt_chunks(
 mod tests {
     use super::*;
     use crate::tape::contact::Medium;
+
+    /// Q85: an unrecognised answer asks again; the recognised ones keep their meaning.
+    #[test]
+    fn an_unrecognised_cartridge_answer_asks_again() {
+        let said = |line: &str| format!("{:?}", parse_answer(line));
+        for typo in ["skpi", "loaded.", "n", "x", "no way"] {
+            assert_eq!(said(typo), "None", "{typo:?}");
+        }
+        for loaded in ["", "\n", " y ", "YES", "ok", "loaded", "done"] {
+            assert_eq!(said(loaded), "Some(Loaded)", "{loaded:?}");
+        }
+        assert_eq!(said("skip"), "Some(Skip)");
+        assert_eq!(said("S"), "Some(Skip)");
+        for stop in ["stop", "Stop\n", "quit", "q"] {
+            assert_eq!(said(stop), "Some(Stop)", "{stop:?}");
+        }
+    }
 
     fn digest(bytes: &[u8]) -> [u8; 32] {
         sha2::Sha256::digest(bytes).into()

@@ -63,8 +63,18 @@ pub fn scan_unreadable(conn: &Connection) -> Vec<UnreadableDotfile> {
     };
     for (unit_name, current_path) in rows.flatten() {
         let dotfile_path = std::path::Path::new(&current_path).join(".tapectl-unit.toml");
-        if !dotfile_path.exists() {
-            continue;
+        match dotfile_path.try_exists() {
+            Ok(true) => {}
+            Ok(false) => continue,
+            // Not "no dotfile" (item 358, Q89): report it as unreadable.
+            Err(e) => {
+                out.push(UnreadableDotfile {
+                    unit_name,
+                    dotfile_path,
+                    reason: format!("cannot look for it ({e})"),
+                });
+                continue;
+            }
         }
         if let Err(e) = dotfile::read_dotfile(&dotfile_path) {
             out.push(UnreadableDotfile {
@@ -101,7 +111,8 @@ pub fn scan(conn: &Connection) -> Vec<ShadowingDotfile> {
     for row in rows.flatten() {
         let (unit_name, current_path) = row;
         let dotfile_path = std::path::Path::new(&current_path).join(".tapectl-unit.toml");
-        if !dotfile_path.exists() {
+        // An error looking is reported by `scan_unreadable`; nothing to read here.
+        if !dotfile_path.try_exists().unwrap_or(false) {
             continue;
         }
         let Ok(df) = dotfile::read_dotfile(&dotfile_path) else {

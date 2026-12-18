@@ -81,7 +81,8 @@ pub struct StageOutcome {
     pub unit_name: String,
     pub snapshot_id: i64,
     /// The stage set made, or why not; `None` when the unit was never
-    /// started because another had already failed.
+    /// started: another had already failed, a signal came, or no staging
+    /// thread could be started.
     pub result: Option<Result<i64>>,
 }
 
@@ -421,17 +422,27 @@ pub fn first_failure(outcomes: Vec<StageOutcome>) -> Result<Vec<(String, i64)>> 
     for (name, e) in failed.iter().skip(1) {
         lines.push(format!("also failed: {name}: {e}"));
     }
+    // With no failure, the units were left unstarted by a signal (the workers
+    // leave their loop on one) or because no staging thread could be started
+    // (item 358, Q87); "an earlier unit failed" is true only beside a failure.
+    let interrupted = failed.is_empty() && crate::signal::is_interrupted();
     if !not_started.is_empty() {
-        lines.push(format!(
-            "not started (an earlier unit failed): {}",
-            not_started.join(", ")
-        ));
+        let why = if !failed.is_empty() {
+            "an earlier unit failed"
+        } else if interrupted {
+            "stopped by a signal"
+        } else {
+            "no staging thread could be started"
+        };
+        lines.push(format!("not started ({why}): {}", not_started.join(", ")));
     }
     let Some((name, first)) = failed.into_iter().next() else {
-        return Err(TapectlError::Other(format!(
-            "stopped before every unit was staged\n{}",
-            lines.join("\n")
-        )));
+        let text = format!("stopped before every unit was staged\n{}", lines.join("\n"));
+        return Err(if interrupted {
+            TapectlError::Interrupted(text)
+        } else {
+            TapectlError::Other(text)
+        });
     };
     if let TapectlError::Interrupted(at) = first {
         return Err(TapectlError::Interrupted(format!(
@@ -751,6 +762,44 @@ mod tests {
             err.starts_with("ghost: ") && err.contains("not started"),
             "{err}"
         );
+    }
+
+    /// Q87: no unit failed, so the report must not say one did.
+    #[test]
+    fn first_failure_names_a_signal_or_a_thread_that_never_started() {
+        let outcomes = || {
+            vec![
+                StageOutcome {
+                    unit_name: "a".into(),
+                    snapshot_id: 1,
+                    result: Some(Ok(10)),
+                },
+                StageOutcome {
+                    unit_name: "b".into(),
+                    snapshot_id: 2,
+                    result: None,
+                },
+            ]
+        };
+        let err = first_failure(outcomes()).unwrap_err();
+        let text = err.to_string();
+        assert!(!text.contains("an earlier unit failed"), "{text}");
+        assert!(
+            text.contains("no staging thread could be started"),
+            "{text}"
+        );
+        assert!(!matches!(err, TapectlError::Interrupted(_)), "{text}");
+
+        crate::signal::interrupt_this_thread(true);
+        let err = first_failure(outcomes()).unwrap_err();
+        crate::signal::interrupt_this_thread(false);
+        let text = err.to_string();
+        assert!(matches!(err, TapectlError::Interrupted(_)), "{text}");
+        assert!(
+            text.contains("stopped by a signal") && text.contains("staged: a"),
+            "{text}"
+        );
+        assert!(!text.contains("an earlier unit failed"), "{text}");
     }
 
     #[test]
