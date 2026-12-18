@@ -130,7 +130,8 @@ fn warehouse_refusal(conn: &Connection, config: &Config, name: &str) -> Result<S
         "location \"{name}\" is a warehouse: a copy there is a recorded deposit of a sealed \
          tape, not a tape written for it (ADR-0012 item 157), so nothing is staged or written \
          for it. Once a tape's bytes are at the warehouse, record the deposit with `tapectl \
-         volume deposit add <LABEL> --to {name}`."
+         volume deposit add <LABEL> --to {}`.",
+        crate::unit::shell_word(name)
     );
     if tapes.is_empty() && short_with_no_tape.is_empty() {
         text.push_str(&format!(
@@ -1789,6 +1790,24 @@ mod tests {
 
     fn names(cs: &[Candidate]) -> Vec<String> {
         cs.iter().map(Candidate::name).collect()
+    }
+
+    /// Review round 10 A6 (item 359): the deposit command a warehouse refusal
+    /// prints quotes a name with spaces, as its siblings in this file do.
+    #[test]
+    fn a_warehouse_refusal_quotes_a_spaced_name() {
+        let c = Cat::new();
+        c.conn
+            .execute(
+                "INSERT INTO locations (name, kind) VALUES ('cold store', 'warehouse')",
+                [],
+            )
+            .unwrap();
+        let err = c.plan("cold store").unwrap_err().to_string();
+        assert!(
+            err.contains("tapectl volume deposit add <LABEL> --to 'cold store'`"),
+            "{err}"
+        );
     }
 
     /// Item 157: a warehouse is refused, by `stage for-location` and by
