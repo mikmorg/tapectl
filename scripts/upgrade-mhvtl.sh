@@ -717,10 +717,12 @@ sudo rm -f /run/systemd/system/tapectl-backup.service /run/systemd/system/tapect
 FAKEHOME="$RUN/fakehome"
 step_u3() {
     local rc p
-    mkdir -p "$FAKEHOME/tapectl-1.7.0-0123abcd" "$FAKEHOME/tapectl-99.0.0-89abcdef" "$FAKEHOME/old-kit" \
+    mkdir -p "$FAKEHOME/tapectl-1.7.0-0123abcd" "$FAKEHOME/tapectl-99.0.0-89abcdef" "$FAKEHOME/old-kit" "$FAKEHOME/not-a-kit" \
         "$RUN/work/tapectl-lifecycle/run-20200101-000000" || return 1
     echo x >"$FAKEHOME/tapectl-1.7.0-0123abcd/tapectl"
     echo x >"$FAKEHOME/old-kit/COVER.txt"
+    echo x >"$FAKEHOME/old-kit/catalog.db.age"   # a real kit holds the encrypted catalog too (U9)
+    echo x >"$FAKEHOME/not-a-kit/COVER.txt"      # a COVER.txt alone is not a kit: never listed
     cp "$RUN/builds/prev/tapectl" "$RUN/install/tapectl-1.6.0" || return 1
     sudo -u "$SVC_USER" -H touch "$RUN/old-backups/tapectl-20261001T000000Z.db" || return 1
     HOME="$FAKEHOME" upgrade --from 12 </dev/null >"$RUN/U3.out" 2>&1; rc=$?
@@ -732,7 +734,7 @@ step_u3() {
     done
     has "$RUN/U3.out" "--auto lists only: nothing removed" || return 1
     for p in "$FAKEHOME/tapectl-99.0.0-89abcdef" "$KEPT" "$TAPECTL_INSTALL_BIN" "$RUN/kit" "$RUN/backups" \
-             "$RUN/home" "$FAKEHOME" "$CAND" \
+             "$RUN/home" "$FAKEHOME" "$CAND" "$FAKEHOME/not-a-kit" \
              "$(find "$RUN/work/tapectl-lifecycle" -mindepth 1 -maxdepth 1 -name 'run-*' | sort | tail -n 1)"; do
         ! listed "$RUN/U3.out" "$p" || { echo "listed, and must not be: $p"; return 1; }
     done

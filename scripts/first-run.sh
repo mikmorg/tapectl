@@ -1106,7 +1106,9 @@ upgrade_child() {
   local cmd=(bash "$REPO/scripts/first-run.sh" ${pa[@]+"${pa[@]}"} ${FWD_ARGS[@]+"${FWD_ARGS[@]}"}
     --tapectl "$INSTALL_BIN" --skip-build --skip-tests --from "$n" --to "$n" "$@")
   printf '   %s$ %s%s\n' "$B" "${cmd[*]}" "$R"; log "\$ ${cmd[*]}"
-  "${cmd[@]}" || rc=$?
+  # FIRST_RUN_UPGRADE_CHILD tells step 14 that a declined or failed install is
+  # not a pass here: step 6 claims the wrappers and timers are in place.
+  FIRST_RUN_UPGRADE_CHILD=1 "${cmd[@]}" || rc=$?
   [ "$rc" = 0 ] || die "first-run.sh's step $n stopped (exit $rc, above); once that is dealt with, run --upgrade again (it resumes at upgrade step $U_STEP)"
 }
 # look CMD…: a tapectl command whose exit status is shown, never acted on.
@@ -1378,7 +1380,7 @@ need_new
 KIT_OUT="${KIT_OUT:-$HOME/heir-kit}"
 upgrade_child 9 --kit-out "$KIT_OUT"
 _kb="$KIT_OUT/tapectl-$NEW_VER"
-[ -f "$_kb" ] || die "no $_kb: the kit in $KIT_OUT was not made by $NEW_VER (above). If step 9 was given another directory, check the kit there"
+[ -f "$_kb" ] || die "no $_kb: the kit in $KIT_OUT was not made by $NEW_VER (above; answer y to step 9's \"regenerate?\"). If step 9 was given another directory, check the kit there"
 _a="$(sha256sum "$_kb" | cut -d' ' -f1)"; _b="$(sha256sum "$INSTALL_BIN" | cut -d' ' -f1)"
 [ "$_a" = "$_b" ] || die "the kit's tapectl-$NEW_VER ($_a) is not the installed binary ($_b)"
 grep -F "$_a" "$KIT_OUT/COVER.txt" >/dev/null || die "$KIT_OUT/COVER.txt does not name tapectl-$NEW_VER's sha256 $_a"
@@ -1486,6 +1488,8 @@ _t=()
 while IFS= read -r _p; do
   [ -n "$_p" ] || continue
   _p="$(dirname "$_p")"
+  # A COVER.txt alone is not a kit: key escrow-kit also writes these two.
+  [ -e "$_p/catalog.db.age" ] || [ -e "$_p/escrow-kit.html" ] || continue
   tidy_kept "$_p" || _t+=("$_p")
 done < <(find "$HOME" -mindepth 2 -maxdepth 2 -name COVER.txt 2>/dev/null | sort)
 tidy_group "other Heir Kit directories (print and seal the one in ${KIT_OUT:-the kit directory} first)" me ${_t[@]+"${_t[@]}"}
@@ -2102,7 +2106,17 @@ explain <<'EOF'
 `key escrow-kit` writes eight files: COVER.txt (the escrow public key printed whole with its sha256 fingerprint, a box for the secret, plus instructions — the decades-scale artifact, readable with cat), escrow-kit.html (the same with a QR, for printing from a browser), catalog.db.age (the whole catalog encrypted to the escrow key), from 2.1.0 RESTORE.sh (the restore script this release writes to every tape; it reads every older Layout 3 tape too, so it stands in when a tape's own script does not read), from 1.5.0 tapectl-<version> (a copy of the installed binary, whose size and sha256 COVER.txt prints), and from 2.2.0 age, age-keygen and age-LICENSE: the pinned static age v1.3.2 the tapes need (only age 1.3 or later reads their post-quantum keys; ADR-0012 item 336), with its licence. The kit copies that pair only when each one's sha256 is the pin, as `command -v` finds them on the PATH tapectl runs with (as the service user, the secure_path sudo gives it), and refuses otherwise; step 2 installs v1.3.2 into /usr/local/bin. Yours to do afterwards: PRINT COVER.txt, put the handwritten escrow SECRET from step 7 in the same envelope (the kit prints only the public key; without the secret it opens nothing), seal it tamper-evident, and keep copies in at least two independent failure domains. Generate it now, before any data — `audit` will remind you (escrow_kit_stale, a warning) after every write, which is the cue to regenerate with the real catalog.
 EOF
 ask KIT_OUT "kit output directory" "${KIT_OUT:-$HOME/heir-kit}"
-if [ -f "$KIT_OUT/COVER.txt" ] && ! confirm "A kit already exists in $KIT_OUT — regenerate?"; then ok "keeping the existing kit"; else
+# Under --upgrade a kit without the tapectl being installed is stale (step 10
+# would die for want of tapectl-<version>): regenerate it without asking.
+_kit_stale=0
+if [ -n "${FIRST_RUN_UPGRADE_CHILD:-}" ] && [ -f "$KIT_OUT/COVER.txt" ]; then
+  _kitv="$("$TAPECTL" --version 2>/dev/null | awk '{ print $2; exit }')"
+  if [ -n "$_kitv" ] && [ ! -f "$KIT_OUT/tapectl-$_kitv" ]; then
+    _kit_stale=1
+    note "the kit in $KIT_OUT has no tapectl-$_kitv (it was made by an older release): regenerating it"
+  fi
+fi
+if [ "$_kit_stale" = 0 ] && [ -f "$KIT_OUT/COVER.txt" ] && ! confirm "A kit already exists in $KIT_OUT — regenerate?"; then ok "keeping the existing kit"; else
   kit_prepare "$KIT_OUT"
   # kit_finish runs whatever the kit command did, so a failure never leaves
   # the kit directory owned by the service user (#469).
@@ -2973,8 +2987,14 @@ elif confirm "Install the audit and backup timers and /usr/local/bin/tapectl-op 
   if run bash "$REPO/scripts/install-systemd.sh" "${INSTALL_ARGS[@]}"; then
     [ -x /usr/local/bin/tapectl-op ] && WRAPPER_INSTALLED=1
     ok "timers installed — systemctl list-timers 'tapectl-*' shows them"
-  else note "install-systemd.sh failed — fix what it printed and re-run it by hand: scripts/install-systemd.sh $(printf '%q ' "${INSTALL_ARGS[@]}")"; fi
-else note "skipped — later: scripts/install-systemd.sh $(printf '%q ' "${INSTALL_ARGS[@]}")"; fi
+  else
+    [ -z "${FIRST_RUN_UPGRADE_CHILD:-}" ] || die "install-systemd.sh failed (above), so --upgrade's step 6 installed nothing: fix what it printed, then run --upgrade again (it resumes at step 6): scripts/install-systemd.sh $(printf '%q ' "${INSTALL_ARGS[@]}")"
+    note "install-systemd.sh failed — fix what it printed and re-run it by hand: scripts/install-systemd.sh $(printf '%q ' "${INSTALL_ARGS[@]}")"
+  fi
+else
+  [ -z "${FIRST_RUN_UPGRADE_CHILD:-}" ] || die "the timers and wrapper were not installed (the prompt was declined), so --upgrade's step 6 installed nothing: run --upgrade again and answer y, or pass --auto"
+  note "skipped — later: scripts/install-systemd.sh $(printf '%q ' "${INSTALL_ARGS[@]}")"
+fi
 [ "$WRAPPER_INSTALLED" = 1 ] && OP_CMD="tapectl-op"
 # What the CTO does next (ADR-0012 items 213, 218, 219): the first tape when
 # the catalog holds none (after --upgrade's step 6, say, which runs this step),
