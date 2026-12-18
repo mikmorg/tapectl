@@ -9233,7 +9233,7 @@ fn the_scrub_of_a_partial_member_needs_no_room_in_the_work_directory() {
         let cut = |n: usize| dest.join(format!("photos/IMG_{n:06}.jpg"));
         let script = format!(
             "set -euo pipefail\nexport LC_ALL=C\n{parts}\n\
-             WORK={w}; export TMPDIR=$WORK; INFLIGHT_DEST={d}; INFLIGHT_TABLE=$WORK/table.tsv; FEEDING=1\n\
+             WORK={w}; export TMPDIR=$WORK; INFLIGHT_DEST={d}; INFLIGHT_TABLE=$WORK/table.tsv; FEEDING=1; SENT_K=([1]=1)\n\
              cut() {{ echo 'cut short' >{d}/photos/IMG_000007.jpg; echo 'cut short' >{d}/photos/IMG_000008.jpg; }}\n\
              cut\n\
              ( trap '' XFSZ; ulimit -f 1; scrub_inflight || echo 'scrub failed' )\n\

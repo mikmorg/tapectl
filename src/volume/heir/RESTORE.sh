@@ -154,6 +154,7 @@ ABSENT_DEST=""
 RUN_UNITS=1      # how many units this run restores
 TAR_OPEN=0       # 1 while tar's input (fd 4) is open
 FEEDING=0        # the slice being prepared or fed
+SENT_K=()        # the slices of the unit open whose bytes this run began to give tar
 INFLIGHT_DEST="" # where, and from which table, a signal's cleanup looks for a partial member
 INFLIGHT_TABLE=""
 # The read ahead (one slice, on the cartridge in the drive): the slice and tape
@@ -2741,8 +2742,9 @@ prepare_slice() { # <slice number>
 
 # Give slice $1's plain cut to tar (our standard output). Returns 1 when tar
 # stopped reading.
-send_slice() {
+send_slice() { # <slice number>
   local rc=0
+  SENT_K[$1]=1
   cat "$WORK/slice.plain" >&4 || rc=$?
   rm -f "$WORK/slice.plain"
   return "$rc"
@@ -3220,27 +3222,34 @@ tar_close() { # [tenths of a second to wait for tar]
 }
 
 # A signal, or a failure, while a unit is being fed: the member tar was
-# extracting may be partial. Every regular member whose slices include the
+# extracting may be partial. Every regular member of the rows being fed (the
+# unit's table, or a path restore's wanted rows) whose slices include the
 # slice being prepared or fed, or the one before it, is looked at, and one that
 # is not whole (its length or its sha256 differs from the table) is removed; a
 # file that is whole stays, so a file an earlier run restored and checked is
 # never lost. The one before it too: slice k's cat has returned when slice k+1
 # is being prepared, but tar may still hold the last 64 KiB (1 MiB under
 # uutils) of k in its pipe, and a signal kills it inside a member of k.
+# Only a member this run wrote is looked at: one whose first slice it began to
+# give tar (SENT_K). A file in the destination the run never gave tar (not
+# asked for, or in a slice not yet reached: Ctrl-C at a cartridge prompt) is
+# never removed, whatever its bytes (ADR-0012 item 359, Q93).
 # The rows come through a pipe, never a here-document: bash writes one of more
 # than 64 KiB (any, for an older bash) to a file in TMPDIR, the work directory,
 # which may be the full disk that ended the run (#611). The loop is the pipe's
 # last command, a subshell: it sets nothing the cleanup reads after it.
 scrub_inflight() {
   [ -n "$INFLIGHT_TABLE" ] && [ -f "$INFLIGHT_TABLE" ] && [ -n "$WORK" ] && [ -f "$WORK/slices.off" ] || return 0
-  [ "$FEEDING" -gt 0 ] || return 0
-  local sz sha esc f
-  awk -F'\t' -v at="$FEEDING" '
+  [ "$FEEDING" -gt 0 ] && [ ${#SENT_K[@]} -gt 0 ] || return 0
+  # The slice numbers joined by spaces whatever IFS holds where the run ended.
+  local sz sha esc f IFS=' '
+  awk -F'\t' -v at="$FEEDING" -v sent="${!SENT_K[*]}" '
+    BEGIN { ns = split(sent, s, " "); for (i = 1; i <= ns; i++) given[s[i] + 0] = 1 }
     FILENAME == ARGV[1] { n++; off[$1 + 0] = $2 + 0; sz[$1 + 0] = $3 + 0; next }
     /^#/ { next }
     $1 == "f" {
       b = $2 + 0
-      if (b > at) next
+      if (b > at || !(b in given)) next
       last = b
       while (last < n && off[last] + sz[last] < $4 + 0) last++
       if (last >= (at > 1 ? at - 1 : at)) print $5 "\t" $6 "\t" $7
@@ -3387,6 +3396,7 @@ unit_open() { # <chosen row>
   : >"$WORK/outdrive.slices"
   : >"$WORK/outstart.slices"
   FEEDING=0
+  SENT_K=()
   GAVE_UP=0
   DRIVE_HOLDS=""
   locate_here
@@ -3869,6 +3879,7 @@ emit_part() { # <member> <slice>
   to=${M_END[$j]}
   [ "$from" -ge "$off" ] || from=$off
   [ "$to" -le $((off + SL_SIZE[k])) ] || to=$((off + SL_SIZE[k]))
+  SENT_K[$k]=1
   { tail -c +$((from - off + 1)) "$WORK/slice.plain" || true; } | head -c $((to - from)) >&4 || rc=$?
   return "$rc"
 }
@@ -4094,7 +4105,9 @@ restore_paths() { # <destination> <how>
   : >"$WORK/left.out"
   rm -f "$WORK/fatal.flag"
   INFLIGHT_DEST=$dest
-  INFLIGHT_TABLE=$U_TABLE
+  # Only the rows asked for (and the first names they bring): a file of the
+  # unit the run was not asked for is never the scrub's (item 359, Q93).
+  INFLIGHT_TABLE="$WORK/wanted.rows"
   local resume=1 state="" tarrc
   while [ "$resume" -le "$NM" ]; do
     rm -f "$WORK/feed.state" "$WORK/tar.rc" "$WORK/feed.cur"
