@@ -45,9 +45,9 @@ else, opens no catalog of tapectl 1.x, and has no upgrade from it ([release
 notes](docs/releases/2.0.0.md)). 2.4.0 is the current release ([its
 notes](docs/releases/2.4.0.md)): it carries the fixes of the review of 2.3.0, as 2.3.0
 ([notes](docs/releases/2.3.0.md)) carried those of the review of 2.2.0. It is tagged and
-installed nowhere: home2's first 2.x install takes the next release, 2.4.1, which adds the
-deepenings of ADR-0012 item 343, #636's fix and the review loop's fixes (items 346 and 347),
-and is 2.5.0 instead only if a fix changes the bytes a write generates (item 346). Since 2.2.0
+installed nowhere: home2's first 2.x install takes the next release, 2.5.0, which adds the
+deepenings of ADR-0012 item 343, #636's fix and the review loop's fixes (items 346, 347 and
+355-360). It is a minor release because RESTORE.sh's text changed (item 359 Q97). Since 2.2.0
 ([notes](docs/releases/2.2.0.md)) everything tapectl writes is
 post-quantum (age's `mlkem768x25519` keys, which an heir reads with age 1.3 or later), and
 2.2.0 was a fresh start again: a home of 2.0 or 2.1 is read, never written from, and has no
@@ -56,7 +56,7 @@ upgrade to it. 2.1.1
 fast; 2.1.0 ([notes](docs/releases/2.1.0.md)) brought the heir's new RESTORE.sh. It is young:
 its predecessors were in real use since 1.0.0
 (2026-10-01), proven on one drive model, an HP LTO-6, and other drives have been exercised
-only in a virtual tape library (mhvtl). The cartridges of the first 2.x install (2.4.1) count as
+only in a virtual tape library (mhvtl). The cartridges of the first 2.x install (2.5.0) count as
 production when the acceptance run's restore drill passes on the real drive
 ([docs/handoff.md](docs/handoff.md)); until then they are test articles.
 
