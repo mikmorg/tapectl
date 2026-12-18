@@ -1151,6 +1151,10 @@ rm_step_raw_volume() {
         return 0
     fi
     TCTL restore raw-volume --to "$to" --device "$TAPE_DEV" --json >"$RM_WORK/raw.json" 2>"$RM_WORK/raw.json.err"
+    local rc=$?
+    # A failed dump still prints a JSON document (all_verified true over what
+    # it read), so the exit status is part of the verdict.
+    [ "$rc" -eq 0 ] || { echo "restore raw-volume exited $rc"; cat "$RM_WORK/raw.json" "$RM_WORK/raw.json.err"; return 1; }
     python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -2789,10 +2793,15 @@ dl_scenario_b_raw_and_import() {
 
     local rawto="$sd/dl.b.raw" rawlog="$sd/dl.b.raw.json"
     NEWHOME_TCTL "$newhome" restore raw-volume --to "$rawto" --device "$TAPE_DEV" --json >"$rawlog" 2>"$rawlog.err"
+    local rawrc=$?
+    [ "$rawrc" -eq 0 ] || { echo "raw-volume exited $rawrc:"; cat "$rawlog" "$rawlog.err"; return 1; }
     python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d.get("mismatched_count", 1) == 0 and d.get("all_verified", False), d
+# all_verified over zero files proves nothing (#471), nor does one that left a file unread.
+assert d.get("verified_count", 0) > 0, "raw-volume verified no file: %s" % d
+assert not d.get("unreadable"), "raw-volume left files unreadable: %s" % d
 ' "$rawlog" || { echo "raw-volume did not verify cleanly:"; cat "$rawlog"; return 1; }
 
     NEWHOME_TCTL "$newhome" volume import VOL-A --generation LTO-6 >"$sd/dl.b.import.txt" 2>&1 \
