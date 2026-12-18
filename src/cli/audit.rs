@@ -1154,9 +1154,7 @@ fn check_verify_age(
         // true)` applies. Per slice from 1.7.0: [`verify_age_sql`].
         let last_verify: Option<String> = ctx
             .conn
-            .query_row(&verify_age_sql(), params![unit.id], |row| row.get(0))
-            .ok()
-            .flatten();
+            .query_row(&verify_age_sql(), params![unit.id], |row| row.get(0))?;
 
         let overdue = if let Some(ref last) = last_verify {
             if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(last, "%Y-%m-%d %H:%M:%S") {
@@ -2988,6 +2986,39 @@ mod tests {
     //! change; these tests cover both the extracted per-unit helpers and
     //! one full `run()` pass proving the violation actually surfaces.
     use super::*;
+
+    /// Review round 9 U7 (ADR-0012 item 359): a catalog error in the verify
+    /// age query is the command's error (exit 75 when busy), not "never
+    /// verified".
+    #[test]
+    fn verify_age_lets_a_catalog_error_through() {
+        let (conn, _) = setup_unit_with_two_volumes("age", "sealed");
+        let config = config_without_min_copies();
+        let unit = crate::db::queries::get_unit_by_name(&conn, "age")
+            .unwrap()
+            .unwrap();
+        let resolved = crate::policy::resolve(&conn, &config, &unit).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE verification_sessions;")
+            .unwrap();
+        let (tenants, written_sets) = (Default::default(), Default::default());
+        let ctx = Ctx {
+            conn: &conn,
+            config: &config,
+            escrow: None,
+            dirty_rows: &[],
+            tenants: &tenants,
+            written_sets: &written_sets,
+            unit_filter: None,
+            resolved: Some(&resolved),
+        };
+        let Err(err) = check_verify_age(&ctx, &unit, Some(&resolved)) else {
+            panic!("a catalog error must not read as never verified");
+        };
+        assert!(
+            matches!(err, crate::error::TapectlError::Database(_)),
+            "{err:?}"
+        );
+    }
 
     /// Review round 9 U2: a walk error does not blame the dotfile.
     #[test]
