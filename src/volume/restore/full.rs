@@ -16,10 +16,7 @@ use std::path::Path;
 /// system|wrote only N of M bytes`. tar's "Cannot change mode" or "Cannot
 /// create symlink" ("Operation not permitted") is no full disk.
 pub(super) fn dest_full_line(tar_said: &[String]) -> Option<&str> {
-    tar_said
-        .iter()
-        .find(|l| says_full(l))
-        .map(String::as_str)
+    tar_said.iter().find(|l| says_full(l)).map(String::as_str)
 }
 
 fn says_full(line: &str) -> bool {

@@ -1099,7 +1099,9 @@ pub(crate) fn units_report_lines(report: &volume::restore::UnitsReport) -> Vec<S
             (None, true, false) => format!("restored {what}"),
             (Some(e), _, false) => format!("FAILED {what}: {e}"),
             (None, false, false) => match filled_at {
-                Some(at) => format!("not attempted {what} (the destination filled at unit \"{at}\")"),
+                Some(at) => {
+                    format!("not attempted {what} (the destination filled at unit \"{at}\")")
+                }
                 None => format!("not attempted {what} (--fail-fast)"),
             },
         });

@@ -367,7 +367,10 @@ fn a_destination_that_fills_stops_the_set_and_names_the_way_on() {
         &mut bay,
     )
     .unwrap();
-    assert!(bay.asked_labels().is_empty(), "no cartridge asked: {report:?}");
+    assert!(
+        bay.asked_labels().is_empty(),
+        "no cartridge asked: {report:?}"
+    );
     assert!(report.units[0].error.is_none(), "{report:?}");
     let ub = report.units[1].error.as_deref().unwrap_or_default();
     assert!(ub.contains("is full"), "{ub}");
@@ -430,7 +433,10 @@ fn a_failed_unit_of_a_set_is_given_the_command_that_restores_it_alone() {
         .unwrap_or_else(|| panic!("{lines:#?}"));
     assert_eq!(lines[failed + 1], alone, "{lines:#?}");
     assert_eq!(
-        lines.iter().filter(|l| l.contains("restore it alone")).count(),
+        lines
+            .iter()
+            .filter(|l| l.contains("restore it alone"))
+            .count(),
         1,
         "{lines:#?}"
     );

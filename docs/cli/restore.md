@@ -76,7 +76,7 @@ tapectl restore unit --unit photos --device /dev/tape/by-id/YOUR-DRIVE-nst --to 
 
 Restore several units from one volume in one pass over the tape
 
-The disaster-recovery path: the drive is opened and rewound once and the units are read in the order they lie on the tape, each into its own directory, `DIR/<unit name>`. Each unit's newest version on the volume is restored (use `restore unit --version` for an older one). One unit's failure does not stop the others (unless --fail-fast); the command fails if any unit was not restored
+The disaster-recovery path: the drive is opened and rewound once and the units are read in the order they lie on the tape, each into its own directory, `DIR/<unit name>`. Each unit's newest version on the volume is restored (use `restore unit --version` for an older one). One unit's failure does not stop the others (unless --fail-fast, or the destination fills: the set stops at that unit); the command fails if any unit was not restored
 
 Exit status: 0 = every unit restored; 2 = a unit not restored, an error or a refusal; 75 = the catalog was busy.
 
@@ -115,7 +115,7 @@ tapectl restore volume [OPTIONS] --to <DIR> [LABEL]
     See `restore unit --no-file-check`
 - `--fail-fast` — Stop at the first unit that fails; the units after it are not attempted.
   
-    Without it every unit is tried
+    Without it every unit is tried, except after a unit whose destination filled: the set stops there
 - `--key <FILE>` — An age identity file (a secret key) to decrypt with, in this command only.
   
     An age identity file (the SECRET, `AGE-SECRET-KEY-PQ-1…`) to decrypt with in this command only; repeat for several. It is added to the home's own keys and nothing more: never copied into the home, registered as any key, or logged. Lets an heir who holds only the escrow key restore through tapectl after `catalog rebuild --from-volume --key`. A file that is not an identity is refused, naming it, before the drive is opened

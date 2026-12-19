@@ -2749,6 +2749,9 @@ pub(crate) mod tests {
         assert!(bay.asked_labels().is_empty(), "no cartridge asked: {err}");
         assert!(err.contains("is full"), "{err}");
         assert!(!err.contains("Nothing on the tape is wrong"), "{err}");
-        assert!(err.contains(&format!("slice 3 on {A}")), "the damage: {err}");
+        assert!(
+            err.contains(&format!("slice 3 on {A}")),
+            "the damage: {err}"
+        );
     }
 }
