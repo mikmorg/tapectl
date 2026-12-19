@@ -1831,3 +1831,113 @@ fn step_14s_next_step_keeps_profile_none() {
         );
     }
 }
+
+/// [`service_sudo_stub_path`] plus an `id` and a `getent` that say the
+/// service account `fr-svc` exists with `home` as its home directory, and ask
+/// the real tools about anything else.
+fn existing_account_path(rig: &Rig, home: &Path) -> String {
+    let path = service_sudo_stub_path(rig);
+    stub(
+        &rig.p("bin"),
+        "id",
+        "if [ \"$1\" = fr-svc ]; then echo 'uid=64999(fr-svc) gid=64999(fr-svc) groups=64999(fr-svc)'; exit 0; fi\nexec /usr/bin/id \"$@\"",
+    );
+    stub(
+        &rig.p("bin"),
+        "getent",
+        &format!(
+            "if [ \"$1\" = passwd ] && [ \"$2\" = fr-svc ]; then echo 'fr-svc:x:64999:64999::{}:/usr/sbin/nologin'; exit 0; fi\nexec /usr/bin/getent \"$@\"",
+            home.display()
+        ),
+    );
+    path
+}
+
+/// Step 5 alone, in the service-user mode, for the existing account of
+/// [`existing_account_path`] whose home is `home`, with `profile`'s body.
+fn step5_existing(rig: &Rig, home: &Path, profile: &str) -> (Output, String) {
+    let path = existing_account_path(rig, home);
+    let p = rig.profile("p.profile", profile);
+    let o = service_command(
+        rig,
+        &[
+            "--profile",
+            p.to_str().unwrap(),
+            "--auto",
+            "--from",
+            "5",
+            "--to",
+            "5",
+            "--tapectl",
+            env!("CARGO_BIN_EXE_tapectl"),
+        ],
+    )
+    .env("PATH", &path)
+    .output()
+    .expect("spawn first-run.sh");
+    let calls = std::fs::read_to_string(rig.p("calls")).unwrap_or_default();
+    (o, calls)
+}
+
+/// Review14 F4, Q112: an existing service account whose home directory is
+/// missing is most likely a home on a filesystem that is not mounted. Step 5
+/// made it with `mkdir -p`, on the filesystem below, and the steps after it
+/// built a second tapectl home there (a new operator key, a kit of an empty
+/// catalog). Now it refuses, naming the remedy, and makes nothing.
+#[test]
+fn step_5_refuses_an_existing_accounts_missing_home() {
+    let rig = Rig::new();
+    let home = rig.p("mnt/svc-home");
+    let (o, calls) = step5_existing(&rig, &home, "\n");
+    let (out, err) = text(&o);
+    assert!(!o.status.success(), "{out}\n{err}");
+    assert!(err.contains("mounted"), "{err}");
+    assert!(
+        err.contains(&rig.p("mnt").display().to_string()),
+        "names the first missing directory: {err}"
+    );
+    assert!(!calls.contains("mkdir"), "nothing made: {calls}");
+    assert!(!home.exists());
+}
+
+/// Review14 F4, Q112: the tapectl home (`TAPECTL_HOME_DIR`) is made with a
+/// plain `mkdir`, and only when its parent exists; a missing parent is
+/// refused by name ("mounted?") and nothing is made, as staging_ready does
+/// for staging (ADR-0012 item 199). The positive control: with the parent
+/// there, the home alone is made, never with `-p`.
+#[test]
+fn step_5_makes_the_tapectl_home_only_under_an_existing_parent() {
+    let rig = Rig::new();
+    let home = rig.p("svc-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let thome = rig.p("mnt/tapectl/home");
+    let (o, calls) = step5_existing(
+        &rig,
+        &home,
+        &format!("TAPECTL_HOME_DIR={}\n", sh_quote(&thome.display().to_string())),
+    );
+    let (out, err) = text(&o);
+    assert!(!o.status.success(), "{out}\n{err}");
+    assert!(err.contains("mounted"), "{err}");
+    assert!(
+        err.contains(&rig.p("mnt").display().to_string()),
+        "names the first missing directory: {err}"
+    );
+    assert!(!calls.contains("mkdir"), "nothing made: {calls}");
+
+    let rig = Rig::new();
+    let home = rig.p("svc-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let thome = rig.p("svc-home/thome");
+    let (o, calls) = step5_existing(
+        &rig,
+        &home,
+        &format!("TAPECTL_HOME_DIR={}\n", sh_quote(&thome.display().to_string())),
+    );
+    ok(&o);
+    assert!(
+        calls.contains(&format!("sudo mkdir -- {}", thome.display())),
+        "{calls}"
+    );
+    assert!(!calls.contains("mkdir -p"), "{calls}");
+}

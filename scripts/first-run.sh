@@ -827,6 +827,15 @@ EOF
   run sudo find "$root" -mindepth "$depth" -maxdepth "$depth" -type d -exec setfacl -m "u:$SVC_USER:rwX" {} + || return 1
   svc_test -r "$root" && svc_test -x "$root"
 }
+# root_missing PATH: the first component of PATH, from /, that does not exist,
+# as root sees it (a home's parent may keep you out); nothing when PATH exists.
+root_missing() {
+  local p="$1" m=""
+  while [ -n "$p" ] && [ "$p" != / ] && [ "$p" != . ] && ! sudo test -e "$p" 2>/dev/null; do
+    m="$p"; p="$(dirname "$p")"
+  done
+  printf '%s' "$m"
+}
 # svc_name: the account tapectl runs as (the service user; you, with --no-service-user).
 svc_name() { if [ "$SVC_MODE" = 1 ]; then printf '%s' "$SVC_USER"; else printf '%s' "$USER"; fi; }
 # svc_reach PATH (#511, ADR-0012 item 199): walk PATH from / down AS the account
@@ -1702,7 +1711,8 @@ WHY A SERVICE USER. The tapectl home holds the operator private key, every tenan
 
 Its needs are exactly three, and each is granted where it arises: membership of the group that owns the drive nodes (step 6), read on the trees it archives (per unit, by ACL, step 11), and ownership of the staging directory (step 7). Restore needs no root — tar extracts as the account that runs it, and the restored files are that account's — but a restore destination must be writable by $SVC_USER.
 EOF
-if id "$SVC_USER" >/dev/null 2>&1; then ok "user $SVC_USER exists: $(id "$SVC_USER")"
+SVC_EXISTED=0
+if id "$SVC_USER" >/dev/null 2>&1; then SVC_EXISTED=1; ok "user $SVC_USER exists: $(id "$SVC_USER")"
   if [ -n "$SVC_HOME_WANT" ] && [ "$(svc_home)" != "$SVC_HOME_WANT" ]; then
     die "$SVC_USER's home is $(svc_home) but the profile wants $SVC_HOME_WANT — move it first (on home2: contrib/hosts/home2-prep.sh), then re-run with --from 5"
   fi
@@ -1712,12 +1722,31 @@ else
   run sudo useradd --system --create-home --home-dir "$SVC_HOME_NEW" --shell /usr/sbin/nologin --comment "tapectl archival service" "$SVC_USER"
 fi
 SVC_HOME="$(svc_home)"; [ -n "$SVC_HOME" ] || die "no home directory for $SVC_USER"
-[ -d "$SVC_HOME" ] || { run sudo mkdir -p "$SVC_HOME"; run sudo chown "$SVC_USER" "$SVC_HOME"; }
+# Q112 (review14 F4), as staging_ready does for staging (ADR-0012 item 199): an
+# account that exists without its home is most likely a home on a filesystem
+# that is not mounted. Making it here would put an empty home on the filesystem
+# below, and step 7 would build a second tapectl home in it (a new operator
+# key; a kit of an empty catalog). Only the account useradd just made gets its
+# home made here.
+_miss="$(root_missing "$SVC_HOME")"
+if [ -n "$_miss" ]; then
+  [ "$SVC_EXISTED" = 0 ] || die "$SVC_USER exists, but its home directory $SVC_HOME does not: $_miss is missing. Is its filesystem mounted? Nothing was created: making it here would put an empty home on the filesystem below it, and the steps after this one would build a second tapectl home there. Mount it, then re-run with --from 5. If the account's home really belongs on this filesystem, create it yourself first:  sudo mkdir -p $SVC_HOME && sudo chown $SVC_USER $SVC_HOME"
+  run sudo mkdir -p "$SVC_HOME"; run sudo chown "$SVC_USER" "$SVC_HOME"
+fi
 as_svc id >/dev/null || die "sudo -u $SVC_USER failed — sudo is required for the service-user mode"
 svc_test -x "$TAPECTL" || die "$TAPECTL is not executable by $SVC_USER — install it system-wide (step 3 → /usr/local/bin) or pass --tapectl"
 _hd="${HOME_DIR:-$TAPECTL_HOME_DIR}"
-if [ -n "$_hd" ]; then run sudo mkdir -p "$_hd"; run sudo chown "$SVC_USER" "$_hd"; fi
-unset _hd
+if [ -n "$_hd" ]; then
+  # Only the home itself is made, never a missing parent (Q112, the same rule).
+  _miss="$(root_missing "$_hd")"
+  if [ -n "$_miss" ]; then
+    [ "$_miss" = "$_hd" ] || die "the tapectl home $_hd cannot be made: $_miss does not exist. Is its filesystem mounted? Nothing was created: making the whole path would put the home, and the keys and catalog step 7 makes in it, on the filesystem below it. Mount it, then re-run with --from 5. If the home really belongs on this filesystem, create its parent yourself first:  sudo mkdir -p $(dirname "$_hd")"
+    # mkdir without -p: a parent that went away since the check fails it.
+    run sudo mkdir -- "$_hd" || die "could not create the tapectl home $_hd (above)"
+  fi
+  run sudo chown "$SVC_USER" "$_hd"
+fi
+unset _hd _miss
 compute_home
 run as_svc "$TAPECTL" --version
 ok "$SVC_USER ready — home $SVC_HOME, tapectl home $EFFECTIVE_HOME"
