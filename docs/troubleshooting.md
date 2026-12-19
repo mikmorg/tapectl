@@ -2992,7 +2992,7 @@ second Ctrl-C stops it, the same way the first would have: exit 130, the member 
 removed, and the work directory goes. Nothing is left half-restored either way. A SIGTERM or a
 SIGHUP (a shutdown, a dropped ssh session) is not affected.
 
-### RESTORE.sh: not enough disk space, or OUT OF DISK SPACE
+### RESTORE.sh: `… bytes free and this needs about …`, `the destination … is full`, `… cannot take it: it is full, or not writable`
 
 ```text
 FATAL: unit <unit> needs its files, and the work directory one slice twice: /restore has 8589934592 bytes
@@ -3013,10 +3013,43 @@ this after it has picked the version and before it reads any slice. Free space, 
 choose a larger disk with `--to` or `--work`. `--no-space-check` skips the check, for a
 compressed or thin-provisioned filesystem that holds more than `df` reports.
 
-If the disk fills anyway, the message says the work directory "cannot take it: it is
-full, or not writable" and that nothing on the tape is wrong. That is not a tape or
-key problem: free space (or give `--work DIR` on a larger disk) and run the same
-command again with `--overwrite`, since `--to` now holds part of the unit.
+If the disk fills anyway, the script says so in one of three ways, and each says
+that nothing on the tape is wrong. A failed write of the work directory ends the run
+with `FATAL: …` and `The work directory <dir> cannot take it: it is full, or not
+writable.` (with `It is on the destination's disk` when that directory is inside
+`--to`); a failed write of the restored files or the damaged-file list ends it with
+`The destination <dir> cannot take it: it is full, or not writable.`; and when `tar`
+itself finds the destination full, the restore finishes as
+`RESTORE INCOMPLETE: the destination <dir> is full: <text>. Nothing on the tape is
+wrong: the files not restored are not damaged on the tape, they found no room.` It
+then says `Free space there: a unit of many small files takes more room than its
+bytes (allow at least 4 KiB more for each file). Then:` and prints what to run.
+These are not tape or key problems: free space (or give `--work DIR` on a larger
+disk) and run the same command again, as it says. **Do not add `--overwrite` unless
+the script says to.** The run that stopped left the damaged-file list in the unit's
+directory, and the same command, run again without `--overwrite`, continues from that
+list and restores only what it names. `--to` has to be empty or new only for a fresh
+run. Only when that run says the directory holds no damaged-file list (the
+refusals below), or the verdict itself says so, is `--overwrite` the way, and it
+restores the unit again over what is there. With several units in one run,
+`--overwrite` would restore the units that are finished a second time as well, so
+follow the command the verdict prints for the units that did not come out whole.
+
+### RESTORE.sh: `… is not empty and holds no damaged-file list`, `… the damaged-file list in it is not this unit's and version's`
+
+```text
+FATAL: <dir> is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. <units that do hold one, if any>Restore into an empty or new directory, or give --overwrite to replace files that are there.
+FATAL: <dir> is not empty, and the damaged-file list in it is not this unit's and version's. Restore into an empty or new directory, or give --overwrite to replace files that are there.
+```
+
+The script continues an earlier run only from the `.tapectl-damaged-files.txt` that run
+left in the unit's directory. A directory with files but no such list (a restore that
+finished, one made by hand, or another unit's directory) is refused for the unit,
+and the first message names the units under `--to` that do hold a list, which are the
+ones a rerun can continue. A directory whose list names another unit or another
+version is refused the same way. Restore into an empty or new directory, or give
+`--overwrite` if you mean to replace what is there; run the command again for a unit
+that stopped short without `--overwrite`.
 
 **The work directory also holds the envelopes.** Everything else the script decrypts
 goes there too: the operator's `catalog.db` and each unit's file table, which grow
@@ -3242,7 +3275,7 @@ naming the envelope and its copies' positions, and records every unit (`--json`:
 `unreadable_tenant_envelopes`). In every case RESTORE.sh (tape file 2) with the
 owner's key or the escrow key restores what still opens.
 
-### RESTORE.sh: `this tape is layout_version N`
+### RESTORE.sh: `this is a tapectl volume of Layout N`
 
 ```text
 FATAL: this is a tapectl volume of Layout 2 (magic ...), label <label>. This RESTORE.sh reads Layout 3 only.
@@ -3420,10 +3453,10 @@ below) run only for a whole-archive audit, not with `--unit`. The `short_seal` f
 | `location_count` | violation | `has copies in <n> locations, needs <m> ([defaults] min_locations)` | A tape-only unit's current Version sits in fewer distinct places than `[defaults] min_locations` (the fewest across its current Versions; a recorded warehouse deposit is a place; the multiplier never raises it, so there is no `(tape-only Nx)` note). Fix: write another copy, or move one to a place that holds none, as the `fix:` line spells out; it ends `&& tapectl volume move <OTHER-LABEL> --to <OTHER-LOCATION>`. |
 | `warehouse_copies` | violation | `has <n> warehouse deposits, needs <m>` | The policy asks for cold-cloud deposits (`warehouse_copies > 0`). Fix: the deposit procedure in the [operator guide](operator-guide.md#warehouse-copies-cold-cloud), then `volume deposit add`. |
 | `encryption` | violation | `<n> unencrypted stage sets on tape, policy requires encryption` | Something on tape was written unencrypted (only possible with data from very old versions). Fix: re-stage and rewrite, as the `fix:` line spells out. |
-| `policy_unresolvable` | violation | `policy could not be resolved (<why>); copy_count/location_presence/verify_age/encryption checks were SKIPPED for this unit` | The unit's policy chain (dotfile > archive set > `[defaults]`) is broken, so **no** check ran for it. The `fix:` line names the layer at fault: the unit's `.tapectl-unit.toml`, its archive set, or `[defaults]`. |
+| `policy_unresolvable` | violation | `policy could not be resolved (<why>); …` and then that checks were skipped for this unit | The unit's policy chain (dotfile > archive set > `[defaults]`) is broken, so the audit skips **every** per-unit check for this unit, not only the four the message names (`copy_count`, `location_presence`, `verify_age`, `encryption`): this finding is all it reports for the unit, and `no_archive` never runs for it either. The `fix:` line names the layer at fault: the unit's `.tapectl-unit.toml`, its archive set, or `[defaults]`. |
 | `dirty` | warning | `source has drifted since last archive (<a> added, <r> removed, <m> modified)` | The source moved on after its last snapshot. This is routine. Fix: `snapshot create`, `stage create`, `volume init`, then `volume write`, as the `fix:` line spells out. |
 | `dirty` | violation | `dirty scan could not run (<error>)` | tapectl could not even read the source to compare it (permissions, a missing path). Fix the access or the unit's dotfile. |
-| `no_archive` | warning | `never archived`, or `never written to tape (…)` as `copy_count` words it | A unit no tape holds, reported here only where `copy_count` cannot judge it: a copy floor of 0, or a unit whose policy could not be resolved (`policy_unresolvable`). Any other unit never written is `copy_count`'s, at 0 copies, so it is reported once (1.9.0). Fix: as the `fix:` line spells out, the one copy loop after a snapshot and a stage where nothing is staged. |
+| `no_archive` | warning | `never archived`, or `never written to tape (…)` as `copy_count` words it | A unit no tape holds, reported here only where `copy_count` does not report it: a copy floor of 0. (A unit whose policy could not be resolved gets only `policy_unresolvable`: every per-unit check is skipped for it, `no_archive` included.) Any other unit never written is `copy_count`'s, at 0 copies, so it is reported once (1.9.0). Fix: as the `fix:` line spells out, the one copy loop after a snapshot and a stage where nothing is staged. |
 | `verify_age` | warning | `not verified within <d> days (last: <date or never>)` | Always: 365 days unless the unit's archive set or `[defaults] verify_interval_days` says otherwise (1.2.0; `tapectl config check` prints the value in force). A unit with a copy and no full readback at all shows `(last: never)`, and so does every unit just written with a quick confirm: that is expected, and it clears when a full `volume verify` passes (or the write used `--full-confirm`). Only a full readback counts, dated by when it started (a continued one by its oldest checkpoint). Fix: `volume verify <LABEL>` on a volume holding it. Only a readback of a volume that still counts as a copy (sealed, condition ok, with a completed write of the unit, or from 1.7.0 a range) refreshes the clock (#454). From 1.7.0, for a Version held across cartridges, each slice is dated by the newest full readback among the volumes holding it and the Version by its oldest slice, so a range read yesterday says nothing about the slices on another tape: verify every tape of the span. |
 | `escrow_coverage` | warning | `volume <label> (stage set <id>): <reason> — the current escrow key cannot recover it` | That copy cannot be opened by the escrow key. `coverage unknown …` means a catalog rebuilt from a tape with no recipient list; `catalog rebuild --key <escrow key>` attests it. Otherwise re-stage and rewrite, or accept that only the original recipients can open it. |
 | `tenancy` | warning | `the catalog says tenant "<t>" owns this unit, but <dir>/.tapectl-unit.toml names tenant "<other>"` | The unit's dotfile names another owner than the catalog. The catalog is the authority: set `tenant` under `[unit]` in the dotfile to the catalog's tenant. The dotfile is not content, so the edit creates no new version. |
@@ -3542,6 +3575,17 @@ on a different home. The first lines of every run print the `home:` and
   Nothing was changed. The way is a fresh start, `first-run.sh` without
   `--upgrade` ([install.md §10](install.md#10-upgrading-in-place)).
 
+- **Step 14 (or `install-systemd.sh` run alone), `path '<path>' contains ...`.**
+  The installer refuses a home, tapectl home, backup directory or binary path it
+  cannot carry into the systemd units, before it renders or installs anything. The
+  classes: whitespace (systemd would split it in `Environment=` and
+  `ReadWritePaths=`); a single or double quote or `%` (systemd strips quotes and
+  expands `%` as a specifier); `|`, `&` or a backslash (the rendering substitutes
+  with `sed`); and, for the service user and `--tapectl` binary, also `$` and
+  backticks. The `✗` line names the path and the class. Use a path without those
+  characters (`--home`, `--tapectl-home`, `--backup-dir`, `--tapectl`), and re-run
+  with every option of your first run plus `--from 14`. See
+  [install.md §7](install.md#7-the-timers-and-the-operator-wrapper).
 - **Step 13, `staging failed (see <file>)`.** Step 13 stages every unit still
   to stage with one `stage create`, `[staging] jobs` at a time. The file it
   names holds that command's output; the error at its end names the unit that
