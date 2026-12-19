@@ -1962,8 +1962,10 @@ do_find_envelope() {
 
 # ---- choosing units ----
 
-# $WORK/chosen.txt: one units.txt row for each unit to restore or list.
-choose_units() { # [listing]: with it, several units are not refused
+# $WORK/chosen.txt: one units.txt row for each unit to restore or list. With
+# "listing", several units are not refused; with "whole" (a restore of whole
+# units), a named unit that is lost is left to lost_units, which names it.
+choose_units() { # [listing|whole]
   local u
   : >"$WORK/want.txt"
   for u in ${UNITS[@]+"${UNITS[@]}"}; do printf '%s\n' "$u" >>"$WORK/want.txt"; done
@@ -1979,17 +1981,25 @@ choose_units() { # [listing]: with it, several units are not refused
     }
     END { for (n in row) print row[n] }
   ' "$WORK/want.txt" "$WORK/units.txt" | sort -t'|' -k3,3 >"$WORK/chosen.txt"
+  # A unit the envelopes list that no envelope the key opened gives a file
+  # table for is lost, never "not in" them: the operator envelope lists it
+  # (item 360, Q103).
+  find_lost_units
   for u in ${UNITS[@]+"${UNITS[@]}"}; do
     if ! WANT_UNIT="$u" awk -F'|' '($3 "") == (ENVIRON["WANT_UNIT"] "") { f = 1 } END { exit f ? 0 : 1 }' "$WORK/chosen.txt"; then
+      if WANT_UNIT="$u" awk '($0 "") == (ENVIRON["WANT_UNIT"] "") { f = 1 } END { exit f ? 0 : 1 }' "$WORK/lost.units"; then continue; fi
       echo "FATAL: unit '$(safe_str "$u")'${VERSION:+ version $VERSION} is not in the envelope(s) your key opened. Units there:" >&2
       awk -F'|' '$9 != "" { printf "         %s  version %s\n", $3, $4 }' "$WORK/units.txt" >&2
       exit 1
     fi
   done
+  if [ -n "$LOST_UNITS" ] && { [ ! -s "$WORK/chosen.txt" ] || { [ ${#UNITS[@]} -gt 0 ] && [ "${1:-}" != whole ]; }; }; then
+    die "$(lost_words)"
+  fi
   if [ ! -s "$WORK/chosen.txt" ]; then
     die "the envelope(s) your key opened hold no unit${VERSION:+ of version $VERSION}."
   fi
-  if [ -z "${1:-}" ] && [ "$ALL" = 0 ] && [ ${#UNITS[@]} -eq 0 ] && [ "$(wc -l <"$WORK/chosen.txt")" -gt 1 ]; then
+  if [ "${1:-}" != listing ] && [ "$ALL" = 0 ] && [ ${#UNITS[@]} -eq 0 ] && [ "$(wc -l <"$WORK/chosen.txt")" -gt 1 ]; then
     echo "FATAL: multiple units found; specify one with --unit NAME, or --all. Units:" >&2
     awk -F'|' '{ printf "         %s  version %s\n", $3, $4 }' "$WORK/chosen.txt" >&2
     exit 1
@@ -4361,9 +4371,9 @@ unit_name_refused() { # <name>
 # no envelope the key opened gives a file table for: a tenant envelope and its
 # backup that did not open (both DAMAGED). Nothing of them can be restored from
 # this tape; they are named, and the run is incomplete (item 108; item 359,
-# Q94). The same --unit and --version as choose_units.
+# Q94; item 360, Q103). The same --unit and --version as choose_units.
 LOST_UNITS=""
-lost_units() {
+find_lost_units() {
   local u
   LOST_UNITS=""
   fresh_list "$WORK/lost.units"
@@ -4379,10 +4389,21 @@ lost_units() {
   while IFS= read -r u; do
     LOST_UNITS="${LOST_UNITS:+$LOST_UNITS, }$(safe_str "$u")"
   done < <(sort "$WORK/lost.units")
-  [ -n "$LOST_UNITS" ] || return 0
+}
+
+# What is said of the units in LOST_UNITS. The remedy names a directory of
+# their own: --to itself holds what a run restored, and is refused (item 360,
+# Q103).
+lost_words() {
   local damaged=""
   if [ "$DAMAGED_ENVELOPES" -gt 0 ]; then damaged=" ($DAMAGED_ENVELOPES envelope(s) on this tape are DAMAGED: see the WARNING and NOTE lines above)"; fi
-  warn "unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table$damaged: nothing of them can be restored from this tape. Restore them from another copy of this tape."
+  printf '%s' "unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table$damaged: nothing of them can be restored from this tape. Restore each from another copy of this tape into a new or empty directory: --unit NAME --to DIR/NAME."
+}
+
+lost_units() {
+  find_lost_units
+  [ -n "$LOST_UNITS" ] || return 0
+  warn "$(lost_words)"
 }
 
 do_restore() {
@@ -4408,7 +4429,7 @@ do_restore() {
     [ "$(wc -l <"$WORK/chosen.txt" | tr -d ' ')" -eq 1 ] || die "--path names files of one unit: more than one unit matched"
     do_paths
   else
-    choose_units
+    choose_units whole
     lost_units
     n=$(wc -l <"$WORK/chosen.txt" | tr -d ' ')
     RUN_UNITS=$n
@@ -4459,7 +4480,7 @@ do_restore() {
     say "RESTORE INCOMPLETE: awk could not check the paths of the file table of unit(s) $AWK_REFUSED, so nothing of them was restored (see the WARNING): put another awk first on PATH and restore each again, --unit NAME --to DIR."
   fi
   if [ -n "$LOST_UNITS" ]; then
-    say "RESTORE INCOMPLETE: unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table, so nothing of them was restored (see the WARNING): restore them from another copy of this tape."
+    say "RESTORE INCOMPLETE: unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table, so nothing of them was restored (see the WARNING): restore each from another copy of this tape into a new or empty directory, --unit NAME --to DIR/NAME."
   fi
   if [ -n "$NAME_REFUSED" ]; then
     say "RESTORE INCOMPLETE: unit(s) $NAME_REFUSED have a name that is not one tapectl gives a unit, so nothing of them was restored under --to (see the WARNING): restore each alone, --unit NAME --to DIR."

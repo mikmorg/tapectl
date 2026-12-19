@@ -13910,3 +13910,190 @@ fn a_path_restore_leaves_a_hard_links_first_name_that_passes_alone() {
         truth(t, &first_name)
     );
 }
+
+/// The words RESTORE.sh gives a unit the envelopes list whose file table no
+/// envelope the key opened holds (item 359 Q94; item 360 Q103).
+const LOST_WORDS: &str =
+    "are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table";
+
+/// `t` with the tenant envelope at `primary` and its backup both damaged.
+fn with_envelope_pair_flipped(t: &'static Tape, primary: usize) -> Heir {
+    let backup = t
+        .positions_of("tenant_envelope_backup")
+        .into_iter()
+        .find(|b| t.files[*b] == t.files[primary])
+        .expect("its backup");
+    let h = Heir::of(t);
+    h.flip(primary, 300);
+    h.flip(backup, 300);
+    h
+}
+
+/// The tenant envelope of `two()` that tenant B's key opens.
+fn tenant_b_envelope(t: &'static Tape) -> usize {
+    let probe = Heir::of(t);
+    let kb = key(&probe, Who::TenantB);
+    let o = probe.run(&["--find-envelope", "--key", &kb]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    t.positions_of("tenant_envelope")
+        .into_iter()
+        .find(|p| o.stdout.contains(&format!("envelope at file {p} ")))
+        .unwrap_or_else(|| panic!("tenant B's envelope: {}", o.stdout))
+}
+
+/// Q103 (R2): with the escrow key, a unit the operator envelope lists whose
+/// tenant envelope and its backup are both damaged is named as lost, from
+/// another copy, for `--unit` alone and for `--unit` with `--path`: never "not
+/// in the envelope(s) your key opened", which the operator envelope belies.
+/// The control: a name no envelope lists keeps those words (File 1's
+/// RECOVERY.md quotes them).
+#[test]
+fn a_named_unit_whose_envelope_pair_did_not_open_is_named_as_lost() {
+    let t = two();
+    let h = with_envelope_pair_flipped(t, tenant_b_envelope(t));
+    let ke = key(&h, Who::Escrow);
+    let probe = Heir::of(t);
+    let in_b = list_rows(&probe, &key(&probe, Who::TenantB), UNIT_B)
+        .into_iter()
+        .find(|r| r.0 == "f" && !r.3.contains('\\'))
+        .expect("a file of unit B")
+        .3;
+    for (what, extra) in [
+        ("--unit", vec![]),
+        ("--unit --path", vec!["--path", in_b.as_str()]),
+    ] {
+        let dest = h.dest(&format!("out-{}", extra.len()));
+        let mut args = vec![
+            "--restore",
+            "--key",
+            &ke,
+            "--to",
+            dest_str(&dest),
+            "--unit",
+            UNIT_B,
+        ];
+        args.extend(extra.iter().copied());
+        let o = h.run(&args);
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        assert!(
+            o.stderr.contains(LOST_WORDS) && o.stderr.contains(UNIT_B),
+            "{what}: the unit is named as lost: {}",
+            o.all()
+        );
+        assert!(
+            !o.stderr
+                .contains("is not in the envelope(s) your key opened"),
+            "{what}: {}",
+            o.all()
+        );
+        assert!(
+            !o.stdout.contains("RESTORE COMPLETE"),
+            "{what}: {}",
+            o.all()
+        );
+    }
+    // Control: a name no envelope lists.
+    let dest = h.dest("out-unknown");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ke,
+        "--to",
+        dest_str(&dest),
+        "--unit",
+        "nothing-by-this-name",
+    ]);
+    assert_eq!(o.code, 1, "control: {}", o.all());
+    assert!(
+        o.stderr.contains(
+            "FATAL: unit 'nothing-by-this-name' is not in the envelope(s) your key opened. Units there:"
+        ),
+        "control: {}",
+        o.all()
+    );
+    assert!(!o.stderr.contains(LOST_WORDS), "control: {}", o.all());
+}
+
+/// Q103 (R2), the one-tenant tape: both of its tenant's envelopes damaged,
+/// `--all` with the escrow key names the units as lost, from another copy,
+/// never "hold no unit" (Q94's ruled case, finished).
+#[test]
+fn all_on_a_one_tenant_tape_whose_envelope_pair_did_not_open_names_its_units_as_lost() {
+    let t = numeric();
+    let primary = t.positions_of("tenant_envelope");
+    assert_eq!(primary.len(), 1, "one tenant envelope");
+    let h = with_envelope_pair_flipped(t, primary[0]);
+    let dest = h.dest("out");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::Escrow),
+        "--to",
+        dest_str(&dest),
+        "--all",
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(!o.stderr.contains("hold no unit"), "{}", o.all());
+    let lost = o
+        .stderr
+        .lines()
+        .find(|l| l.contains(LOST_WORDS))
+        .unwrap_or_else(|| panic!("no unit named as lost: {}", o.all()));
+    assert!(lost.contains("unit(s) 007, 7 "), "both units: {lost}");
+    assert!(!o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+}
+
+/// Q103 (R3): after `--all` names a lost unit, the command its words give is
+/// one that runs: `--unit NAME --to DIR/NAME` on another copy restores the
+/// unit, where `--unit NAME --to DIR` is refused (the unit restored is in DIR
+/// itself). The other copy here is the same tape undamaged.
+#[test]
+fn the_command_a_lost_unit_is_given_restores_it_from_another_copy() {
+    let t = two();
+    let h = with_envelope_pair_flipped(t, tenant_b_envelope(t));
+    let ke = key(&h, Who::Escrow);
+    let dest = h.dest("out");
+    let o = h.run(&["--restore", "--key", &ke, "--to", dest_str(&dest), "--all"]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let remedy = "--unit NAME --to DIR/NAME";
+    assert!(
+        o.stderr
+            .lines()
+            .any(|l| l.contains(LOST_WORDS) && l.contains(remedy)),
+        "the warning gives the command: {}",
+        o.all()
+    );
+    assert!(
+        o.stdout.lines().any(|l| l.starts_with("RESTORE INCOMPLETE")
+            && l.contains(UNIT_B)
+            && l.contains(remedy)),
+        "the verdict gives the command: {}",
+        o.all()
+    );
+    let copy = Heir::of(t);
+    let ke2 = key(&copy, Who::Escrow);
+    // Control: the same DIR is refused.
+    let o = copy.run(&[
+        "--restore",
+        "--key",
+        &ke2,
+        "--to",
+        dest_str(&dest),
+        "--unit",
+        UNIT_B,
+    ]);
+    assert_eq!(o.code, 1, "control: {}", o.all());
+    assert!(o.stderr.contains("is not empty"), "control: {}", o.all());
+    let into = dest.join(UNIT_B);
+    let o = copy.run(&[
+        "--restore",
+        "--key",
+        &ke2,
+        "--to",
+        dest_str(&into),
+        "--unit",
+        UNIT_B,
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_B, &into);
+}
