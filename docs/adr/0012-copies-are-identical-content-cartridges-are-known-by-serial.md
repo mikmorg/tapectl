@@ -5649,3 +5649,21 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
      - **2.5.0 tag checklist:** Cargo.toml to 2.5.0 and `docs/releases/2.5.0.md`, naming the RESTORE.sh
        text changes, `volume abort --json`'s `writable`, the `drive status` heading, the collection
        add/sync fixes and the installer refusals (`first-run.sh --upgrade` refuses a tag without notes).
+
+362. **Q105-Q107 built (merged #733, #734).** (2026-12-19)
+     - **Q105:** `install-systemd.sh` refuses `'`, `"` and `%` in `--home`, `--tapectl-home` and
+       `--backup-dir`, and `%` in the binary path, naming the path and the character before anything is
+       rendered. A dry run or `--render-dir` refuses too. An existing install whose path holds one of
+       them is refused on its next re-run.
+     - **Q106:** `config check --json` carries `unreadable_dotfiles`, an array of
+       `{unit, dotfile_path, reason}` objects (`[]` when none), named in `docs/configuration.md`.
+     - **Q107:** RESTORE.sh puts each unit in `DIR/UNIT` whenever more than one `--unit` was named, a
+       lost one included; the lost-unit remedy is worded by the mode it stops (a whole-unit run that goes
+       on keeps "from another copy into a new or empty directory: --unit NAME --to DIR/NAME"; a
+       continuation, `--path` and `--list` say to run the same command on another copy). Pin moved
+       e7f2b6a3 to 964b1aea (242,388 bytes), in its own commit. `--all` is unchanged.
+     - **Held, Q108:** `--all` with one surviving unit still lands in `--to` itself.
+     - **Filed, not built:** `--unit A --unit A` counts as two named units (`UNITS` is not deduplicated at
+       parse), so it goes to `DIR/A`; plain `--list` with some units lost lists the survivors and says
+       nothing about the lost ones; the Q106 test checks the JSON helper, not the printed
+       `config check --json` end to end.
