@@ -184,17 +184,6 @@ pub(crate) fn live_recovery_slices(
     Ok(slices)
 }
 
-/// A slice file a recovery read wrote into staging, and what
-/// `stage_slices.staging_path` and `released_at` said before the read
-/// recorded this one.
-struct StagedFile {
-    slice_id: i64,
-    stage_set_id: i64,
-    path: PathBuf,
-    prior: Option<String>,
-    prior_released_at: Option<String>,
-}
-
 /// What a recovery read has put into staging so far (issue #474), so that a
 /// read which does not finish — a checksum mismatch, a tape error, a signal,
 /// a catalog error — can put staging back as it found it. A slice file with
@@ -203,7 +192,7 @@ struct StagedFile {
 /// list`, so it would be ciphertext on the staging device nothing names.
 #[derive(Default)]
 struct StagedRun {
-    files: Vec<StagedFile>,
+    files: Vec<StagedSlice>,
 }
 
 impl StagedRun {
@@ -226,7 +215,7 @@ impl StagedRun {
             params![slice_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        self.files.push(StagedFile {
+        self.files.push(StagedSlice {
             slice_id,
             stage_set_id,
             path: path.to_path_buf(),
@@ -247,34 +236,48 @@ impl StagedRun {
     /// runs on an error path, and the error that got it here is the one the
     /// operator needs to read.
     fn undo(&mut self, conn: &Connection, sets: Option<&HashSet<i64>>) {
-        let (undo, keep): (Vec<StagedFile>, Vec<StagedFile>) = std::mem::take(&mut self.files)
+        let (undo, keep): (Vec<StagedSlice>, Vec<StagedSlice>) = std::mem::take(&mut self.files)
             .into_iter()
             .partition(|f| sets.is_none_or(|s| s.contains(&f.stage_set_id)));
         self.files = keep;
-        for f in undo {
-            match fs::remove_file(&f.path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => warn!(target: LOG_TARGET,
-                    path = %f.path.display(),
-                    error = %e,
-                    "could not remove a staged slice a failed read had written; \
-                     `tapectl stage clean` removes it once it is old enough"
-                ),
-            }
-            // A prior path equal to this run's own is the file just removed
-            // (an earlier read into the same directory), so it goes too.
-            let restored = f.prior.filter(|p| Path::new(p) != f.path);
-            if let Err(e) = conn.execute(
-                "UPDATE stage_slices SET staging_path = ?1, released_at = ?3 WHERE id = ?2",
-                params![restored, f.slice_id, f.prior_released_at],
-            ) {
-                warn!(target: LOG_TARGET,
-                    slice_id = f.slice_id,
-                    error = %e,
-                    "could not restore a slice's staging_path after a failed read"
-                );
-            }
+        unstage(conn, &undo);
+    }
+}
+
+/// Unlink each slice file a staging read wrote and put each slice's
+/// `staging_path` and `released_at` back to what they were before the read
+/// recorded it: `NULL` and the release for a slice the per-slice release had
+/// released, which is the case that matters. The one undo of a staging
+/// read's rows, for a read that fails ([`StagedRun::undo`]) and for a
+/// `volume rewrite` that refuses after its read (review 14 W1: an undo that
+/// put back the path alone left a released slice with neither, and its set
+/// read as one with a staged file missing). Best-effort and silent about
+/// what it cannot do beyond a warning: it runs on an error path, and the
+/// error that got it here is the one the operator needs to read.
+pub(crate) fn unstage(conn: &Connection, staged: &[StagedSlice]) {
+    for f in staged {
+        match fs::remove_file(&f.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(target: LOG_TARGET,
+                path = %f.path.display(),
+                error = %e,
+                "could not remove a staged slice a failed read had written; \
+                 `tapectl stage clean` removes it once it is old enough"
+            ),
+        }
+        // A prior path equal to this run's own is the file just removed
+        // (an earlier read into the same directory), so it goes too.
+        let restored = f.prior.as_deref().filter(|p| Path::new(p) != f.path);
+        if let Err(e) = conn.execute(
+            "UPDATE stage_slices SET staging_path = ?1, released_at = ?3 WHERE id = ?2",
+            params![restored, f.slice_id, f.prior_released_at],
+        ) {
+            warn!(target: LOG_TARGET,
+                slice_id = f.slice_id,
+                error = %e,
+                "could not restore a slice's staging_path after a failed read"
+            );
         }
     }
 }
@@ -745,7 +748,9 @@ pub struct CompactReadReport {
     pub staged: Vec<StagedSlice>,
 }
 
-/// One slice file a `compact-read` wrote into staging.
+/// One slice file a staging read (`compact-read`, `read-slices`) wrote
+/// into staging, and what its `stage_slices` row said before the read
+/// recorded it: what [`unstage`] puts back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedSlice {
     pub slice_id: i64,
@@ -753,6 +758,8 @@ pub struct StagedSlice {
     pub path: PathBuf,
     /// `stage_slices.staging_path` before this read recorded `path`.
     pub prior: Option<String>,
+    /// `stage_slices.released_at` before this read cleared it (#478).
+    pub prior_released_at: Option<String>,
 }
 
 /// Compact-read: read live encrypted slices from a volume to staging.
@@ -934,16 +941,7 @@ fn compact_read_contacted(
         bytes_read: tally.bytes_read,
         slices_skipped: tally.slices_skipped,
         staged_sets,
-        staged: run
-            .files
-            .iter()
-            .map(|f| StagedSlice {
-                slice_id: f.slice_id,
-                stage_set_id: f.stage_set_id,
-                path: f.path.clone(),
-                prior: f.prior.clone(),
-            })
-            .collect(),
+        staged: run.files,
     })
 }
 
