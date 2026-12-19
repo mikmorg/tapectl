@@ -2118,7 +2118,9 @@ pub fn toml_text_of(value: &serde_json::Value) -> String {
             format!(
                 "{{ {} }}",
                 map.iter()
-                    .map(|(k, v)| format!("{k} = {}", toml_text_of(v)))
+                    .map(|(k, v)| {
+                        format!("{} = {}", toml_edit::Key::new(k.as_str()), toml_text_of(v))
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -2965,6 +2967,16 @@ mod tests {
         ] {
             assert_eq!(toml_text_of(&v), want);
         }
+    }
+
+    #[test]
+    fn object_keys_that_need_quoting_print_quoted() {
+        // A location name may hold a space or a dot: bare, the line is not
+        // TOML (a space) or reads as a nested table (a dot).
+        assert_eq!(
+            toml_text_of(&serde_json::json!({"home rack": 1, "site.b": 2, "plain-1": 3})),
+            "{ \"home rack\" = 1, plain-1 = 3, \"site.b\" = 2 }"
+        );
     }
 
     #[test]
