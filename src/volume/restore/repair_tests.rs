@@ -2621,8 +2621,9 @@ pub(crate) mod tests {
     /// of the destination and says what tar says when a disk fills (`said`,
     /// none for a short file with no word from tar), exiting 2: a full
     /// destination, as tapectl's reader sees one. A repair's own extract
-    /// (in its hidden directory) is left whole.
-    fn filling_tar(h: &mut Home, dir: &Path, gone: &str, said: Option<&str>) {
+    /// (in its hidden directory) is left whole. `real` is GNU tar: never the
+    /// configured binary once a stand-in replaced it, which would call itself.
+    fn filling_tar(h: &mut Home, real: &str, dir: &Path, gone: &str, said: Option<&str>) {
         let say = said
             .map(|l| format!("echo '{l}' >&2\nexit 2"))
             .unwrap_or_else(|| "exit 0".to_string());
@@ -2630,8 +2631,7 @@ pub(crate) mod tests {
             dir,
             "filling-tar",
             &format!(
-                "{} \"$@\" || exit $?\nfor a in \"$@\"; do case $a in --directory=*) d=${{a#--directory=}};; esac; done\ncase $d in *.tapectl-repair-tmp*) exit 0;; esac\nrm -f \"$d/{gone}\"\n{say}",
-                h.config.tar.binary
+                "{real} \"$@\" || exit $?\nfor a in \"$@\"; do case $a in --directory=*) d=${{a#--directory=}};; esac; done\ncase $d in *.tapectl-repair-tmp*) exit 0;; esac\nrm -f \"$d/{gone}\"\n{say}"
             ),
         );
         h.config.tar.binary = tar.to_string_lossy().into_owned();
@@ -2646,9 +2646,10 @@ pub(crate) mod tests {
     #[test]
     fn a_destination_that_fills_is_named_and_no_other_copy_is_asked_for() {
         let (mut h, _one, _two) = two_stagings();
+        let real = h.config.tar.binary.clone();
         let dir = TempDir::new().unwrap();
         // The control first: a short file and no word of a full disk.
-        filling_tar(&mut h, dir.path(), "alpha-01.bin", None);
+        filling_tar(&mut h, &real, dir.path(), "alpha-01.bin", None);
         let mut bay = h.bay(A, &[Reply::Load(B)]);
         let (r, _dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
         r.unwrap_or_else(|e| panic!("the copy on B fills it: {e}"));
@@ -2659,7 +2660,7 @@ pub(crate) mod tests {
             "tar: alpha-01.bin: Wrote only 4096 of 10240 bytes",
             "tar: alpha-01.bin: Cannot open: Disk quota exceeded",
         ] {
-            filling_tar(&mut h, dir.path(), "alpha-01.bin", Some(said));
+            filling_tar(&mut h, &real, dir.path(), "alpha-01.bin", Some(said));
             let mut bay = h.bay(A, &[Reply::Load(B)]);
             let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
             let err = r.expect_err("the destination filled").to_string();
@@ -2682,6 +2683,7 @@ pub(crate) mod tests {
         // `restore file`: the same, and its remedy is the same command again.
         filling_tar(
             &mut h,
+            &real,
             dir.path(),
             "alpha-01.bin",
             Some("tar: alpha-01.bin: Cannot write: No space left on device"),
@@ -2715,6 +2717,7 @@ pub(crate) mod tests {
         // line with every file whole on disk is a whole restore.
         filling_tar(
             &mut h,
+            &real,
             dir.path(),
             "no-such-file",
             Some("tar: x: Cannot write: No space left on device"),
@@ -2731,9 +2734,11 @@ pub(crate) mod tests {
     fn a_full_destination_with_tape_damage_names_both() {
         let (mut h, one, _two) = two_stagings();
         damage_in(&mut h, A, one, 3, 1);
+        let real = h.config.tar.binary.clone();
         let dir = TempDir::new().unwrap();
         filling_tar(
             &mut h,
+            &real,
             dir.path(),
             "alpha-01.bin",
             Some("tar: alpha-01.bin: Cannot write: No space left on device"),
