@@ -690,8 +690,11 @@ layer. See [configuration](configuration.md) for every key.
 > [!NOTE]
 > Configs written before 2026-09-29 spell these two keys
 > `min_copies_for_tape_only` and `min_locations_for_tape_only`. A config that
-> still uses either old name does not load, and the error names the new keys.
-> Rename the lines; the values carry over unchanged.
+> still uses either old name does not load: since 2.0 the old name is refused as
+> an unknown key, like a typo (ADR-0012 item 258(d)), and no message says it was
+> renamed. `config check` says `[defaults].min_copies_for_tape_only is not a
+> recognised setting`. Rename the lines to `min_copies` and `min_locations`
+> (the values carry over unchanged), or delete them.
 
 ### Audit is advisory
 
