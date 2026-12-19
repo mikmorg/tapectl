@@ -1977,3 +1977,43 @@ fn step_5_makes_the_tapectl_home_only_under_an_existing_parent() {
     );
     assert!(!calls.contains("mkdir -p"), "{calls}");
 }
+
+/// Q112's other half: nothing changes on a fresh host. For an account step 5
+/// creates (`id` says there is none; the `sudo` stub's `useradd` makes
+/// nothing), the new account's home is still made, as before.
+#[test]
+fn step_5_still_makes_a_new_accounts_home() {
+    let rig = Rig::new();
+    let home = rig.p("var-lib/fr-svc");
+    let path = existing_account_path(&rig, &home);
+    stub(
+        &rig.p("bin"),
+        "id",
+        "if [ \"$1\" = fr-svc ]; then exit 1; fi\nexec /usr/bin/id \"$@\"",
+    );
+    let p = rig.profile("p.profile", "\n");
+    let o = service_command(
+        &rig,
+        &[
+            "--profile",
+            p.to_str().unwrap(),
+            "--auto",
+            "--from",
+            "5",
+            "--to",
+            "5",
+            "--tapectl",
+            env!("CARGO_BIN_EXE_tapectl"),
+        ],
+    )
+    .env("PATH", &path)
+    .output()
+    .expect("spawn first-run.sh");
+    ok(&o);
+    let calls = std::fs::read_to_string(rig.p("calls")).unwrap_or_default();
+    assert!(calls.contains("sudo useradd --system"), "{calls}");
+    assert!(
+        calls.contains(&format!("sudo mkdir -p {}", home.display())),
+        "{calls}"
+    );
+}

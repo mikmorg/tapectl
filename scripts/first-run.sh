@@ -827,11 +827,12 @@ EOF
   run sudo find "$root" -mindepth "$depth" -maxdepth "$depth" -type d -exec setfacl -m "u:$SVC_USER:rwX" {} + || return 1
   svc_test -r "$root" && svc_test -x "$root"
 }
-# root_missing PATH: the first component of PATH, from /, that does not exist,
-# as root sees it (a home's parent may keep you out); nothing when PATH exists.
+# root_missing PATH: the first component of PATH, from /, that does not exist;
+# nothing when PATH exists. What you cannot see is asked as root (a home's
+# parent may keep you out), as install-systemd.sh's svc_has does.
 root_missing() {
   local p="$1" m=""
-  while [ -n "$p" ] && [ "$p" != / ] && [ "$p" != . ] && ! sudo test -e "$p" 2>/dev/null; do
+  while [ -n "$p" ] && [ "$p" != / ] && [ "$p" != . ] && ! { [ -e "$p" ] || sudo test -e "$p" 2>/dev/null; }; do
     m="$p"; p="$(dirname "$p")"
   done
   printf '%s' "$m"
