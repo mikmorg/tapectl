@@ -671,9 +671,8 @@ tapectl restore volume L8-0002 --to /tmp/restore --unit family/letters --unit fa
 `--version N` picks an older version. The default is the newest one on that
 volume (`restore volume` always restores the newest). The unit can also be given as
 `--unit family/letters`, and the file as `--file PATH`, the spelling File 1 on every
-tape prints. Restoring as a non-root user prints one line on stderr, `note: restoring
-as a non-root user, so the restored files are owned by you, not by the owners the
-archive recorded`. tapectl tries every key file in
+tape prints. Restoring as a non-root user makes the restored files yours, not
+the owners the archive recorded; tapectl prints no line about it. tapectl tries every key file in
 `keys/` that belongs to the unit's tenant or to the operator, deactivated ones
 included (see [Tenant keys](#tenant-keys) for how a file's owner is decided), so
 a rotation in between needs nothing from you. Full reference:
@@ -686,10 +685,12 @@ This is the Heir Path. It needs `mt` (package `mt-st`), `dd`, `head`, `tail`, `t
 was stored compressed (its `MANIFEST.toml` and `--list` name the algorithm). Any tar reads
 a tape: GNU tar 1.35's floor binds the host that *writes*, not the heir. It does not need
 tapectl. RESTORE.sh checks, when a mode starts and before it reads the tape, only the
-tools that mode runs, and stops with `FATAL: missing required tool: <name>`: `--info` and
+tools that mode runs, and stops with `FATAL: missing required tool(s): mt (package mt-st), tail`,
+which names every tool it did not find: `--info` and
 `--verify` need only `mt`, `dd`, `sha256sum` and `head`; `--find-envelope`, `--list`,
-`--where`, `--find` and a whole-unit `--restore` add `age` and `tar`; `--restore --path` and
-`--paths-from` add `tail`.
+`--where`, `--find` and a whole-unit `--restore` add `age` and `tar`; `--restore --path`,
+`--paths-from` and a whole-unit `--restore` that continues an earlier run (checked when it
+continues) add `tail`.
 
 **`age` must be 1.3 or later** for a tape 2.2.0 wrote: its files are sealed to
 post-quantum keys. On such a tape (File 0 says `requires = ["mlkem768x25519"]`),
@@ -776,12 +777,11 @@ next one at a prompt (see step 5).
        --unit family/letters --to ~/restored
    ```
    Without `--version N` the newest version on the tape is restored. Without
-   `--unit` the script restores the unit if the envelope it opened holds only
-   one. It then says, before RESTORE COMPLETE, how many other
-   envelopes your key opened and how many other units they list, and names `--list`
-   and `--all`: an escrow or operator key opens every tenant's envelope, so look
-   before you assume the tape held one unit. With several, it lists them and stops with `FATAL: multiple units found —
-   specify one with --unit NAME` (exit 1). Run it again with `--unit`.
+   `--unit` or `--all` the script restores the unit only if the envelopes your key
+   opened list exactly one. An escrow or operator key opens every tenant's envelope,
+   so look first (`--list`) before you assume the tape held one unit. With several, it
+   lists them and stops with `FATAL: multiple units found; specify one with --unit NAME,
+   or --all. Units:` (exit 1). Run it again with `--unit`, or with `--all`.
    Each slice is checked against the front index's hash before it is decrypted.
 
    **Disk space.** `--to` needs the sum of the sizes of the units restored (`--find-envelope`
