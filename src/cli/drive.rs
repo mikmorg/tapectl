@@ -1416,8 +1416,25 @@ pub fn status_text(report: &StatusReport) -> String {
             let _ = writeln!(out, "  tapectl:   free — no tapectl command has this drive");
         }
     }
-    for h in &report.holders {
+    // A volume's session lock is not tied to this drive (`Holder::kind`):
+    // while this drive's lock is free, such a session is listed under its
+    // own heading, not as if it held this drive (review10 C2, item 360 Q100).
+    let free = report.drive_lock != "held" && report.drive_lock != "unknown";
+    let (elsewhere, here): (Vec<&Holder>, Vec<&Holder>) = report
+        .holders
+        .iter()
+        .partition(|h| free && h.kind == "volume");
+    for h in here {
         let _ = writeln!(out, "             {}", holder_line(h));
+    }
+    if !elsewhere.is_empty() {
+        let _ = writeln!(
+            out,
+            "  other volume sessions (on other drives; a volume lock does not say which drive):"
+        );
+        for h in elsewhere {
+            let _ = writeln!(out, "             {}", holder_line(h));
+        }
     }
     // The tape node.
     let n = &report.tape_node;
@@ -2751,6 +2768,76 @@ mod tests {
         let clean = look(&conn, node(GMT_BOT | GMT_ONLINE), Some(mam_read(None)));
         assert_eq!(clean.tape_node.write_protected, Some(false));
         assert_eq!(clean.tape_node.cleaning_requested, Some(false));
+    }
+
+    /// review10 C2 (item 360 Q100): a live volume session found while this
+    /// drive's lock is free is listed under its own heading, not directly
+    /// under "free -- no tapectl command has this drive". Positive control: a
+    /// held drive's own holder stays under the tapectl line.
+    #[test]
+    fn a_volume_session_beside_a_free_drive_lock_has_its_own_heading() {
+        let conn = crate::db::open_memory().unwrap();
+        let home = tempfile::TempDir::new().unwrap();
+        let paths = TapectlPaths::new(home.path().to_path_buf());
+        let volume = Holder {
+            kind: "volume".into(),
+            name: "L6-0009".into(),
+            pid: Some(777),
+            command: Some("volume write L6-0009".into()),
+            phase: None,
+            cartridge: Some("A0009".into()),
+        };
+        let probe = |lock, holders| StatusProbe {
+            drive_lock: Some(lock),
+            node: None,
+            mam: Some(mam_read(Some(mam::tests_support::LTO6_SAMPLE))),
+            identity: Some(hp_drive()),
+            holders: Some(holders),
+            lbp_page: None,
+        };
+        let free = status(
+            &conn,
+            &paths,
+            DEVICE,
+            Some(&lto6_backend()),
+            probe(DriveLockState::Free, vec![volume.clone()]),
+        );
+        let text = status_text(&free);
+        let lines: Vec<&str> = text.lines().collect();
+        let free_at = lines
+            .iter()
+            .position(|l| l.contains("free — no tapectl command has this drive"))
+            .expect(&text);
+        let heading_at = lines
+            .iter()
+            .position(|l| l.contains("other volume sessions"))
+            .unwrap_or_else(|| panic!("no heading: {text}"));
+        let holder_at = lines
+            .iter()
+            .position(|l| l.contains("volume L6-0009"))
+            .expect(&text);
+        assert!(
+            free_at < heading_at && heading_at < holder_at && holder_at == heading_at + 1,
+            "{text}"
+        );
+        assert_ne!(free_at + 1, holder_at, "{text}");
+
+        let drive_holder = Holder {
+            kind: "drive".into(),
+            name: DEVICE.into(),
+            pid: Some(4242),
+            command: None,
+            phase: None,
+            cartridge: None,
+        };
+        let held = status(
+            &conn,
+            &paths,
+            DEVICE,
+            Some(&lto6_backend()),
+            probe(DriveLockState::Held, vec![drive_holder]),
+        );
+        assert!(!status_text(&held).contains("other volume sessions"));
     }
 
     /// A drive a tapectl command holds is not opened and is sent nothing:
