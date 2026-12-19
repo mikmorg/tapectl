@@ -3151,15 +3151,24 @@ WARNING: unit(s) family/photos are listed in the envelope(s) your key opened, bu
 RESTORE INCOMPLETE: unit(s) family/photos are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table, so nothing of them was restored (see the WARNING): restore each from another copy of this tape into a new or empty directory, --unit NAME --to DIR/NAME.
 ```
 
-A run that asked for such a unit by `--unit`, or for nothing else, stops with the same
-words as `FATAL: unit(s) … nothing of them can be restored from this tape. …`. The
-envelopes your key opened list the unit but none of them holds its file table, so
+The envelopes your key opened list the unit but none of them holds its file table, so
 nothing of it can be restored from this copy of the tape. When an envelope on the tape
 is DAMAGED, the text says how many, and the WARNING and NOTE lines above it say which.
-The other units of the run are restored. For each lost unit, load another copy of the
-tape and restore it alone into a new or empty directory of its own:
+
+The WARNING and the verdict come from a whole-unit restore (`--all`, or several
+`--unit`) that goes on with the other units: they are restored, and with several
+`--unit` each goes to `DIR/NAME`, which leaves the lost one's free. For each lost unit, load
+another copy of the tape and restore it alone into a new or empty directory of its own:
 `./RESTORE.sh --restore --key … --unit NAME --to DIR/NAME`. Do not use the `--to` of the
 run that restored the rest: it already holds files and is refused.
+
+A run with nothing else to do (one `--unit`, or every unit the key opened is lost), a
+`--path` and a `--list` stop before they restore or list anything, with
+`FATAL: unit(s) … Run the same command on another copy of this tape …`: for `--path`
+none of their files can be restored from this tape, and for `--list` their files
+cannot be listed from it (name only the other units to list those). Do what it says:
+the same command on another copy restores them, and a whole-unit run that stopped
+short there before continues from its damaged-file list.
 
 ### RESTORE.sh: `requires feature(s) this RESTORE.sh does not know`
 
