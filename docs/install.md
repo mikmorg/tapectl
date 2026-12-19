@@ -194,7 +194,7 @@ can set the flags' own values: `DEVICE` (`--device`), `SG` (`--sg`), `DGEN`
 | `ADOPT_KEYS_FROM` (`--adopt-keys-from`) | 7, 11 | a directory of `<name>.key` post-quantum age identity files (`AGE-SECRET-KEY-PQ-1…`; an X25519 one is refused by name): `init` adopts `<operator>.key` (`--operator-key`) and each `TENANTS` entry still to be created adopts `<tenant>.key` (`tenant add --adopt-key`) instead of minting keys, each previewed with `--dry-run` first. A missing or unreadable file stops the step before anything is created. The copy-out is in [keys-and-recovery.md](keys-and-recovery.md#f-keeping-existing-keys-on-a-fresh-home) |
 | `COLLECTIONS=("name\|root\|tenant\|depth" …)` | 11 | each root granted by ACL, then added with `tapectl collection add` (it refuses a missing, relative or overlapping root, an unknown tenant, and access the service user lacks, then writes the `[[collections]]` table), then `collection sync`. A collection `config.toml` already has is left as it is. A host needs none here: `tapectl collection add NAME ROOT --tenant TENANT` adds one at any time (ADR-0012 items 204, 206) |
 | `CONTENDER_UNITS=(…)` | 13 | the systemd units `host check` treats as contenders; unset means the dev VM's homorg timers |
-| `TAPE_NICE` (`--tape-nice`), `TAPE_IONICE` (`--tape-ionice`) | 13, 14 | the priority the tape commands run at: default `-10` and `-c2 -n0` (best-effort, level 0) (#432, ADR-0012 2026-10-15 item 58). Step 13 raises `first-run.sh`'s own shell once with `sudo renice` and `sudo ionice`, and the write, resume and verify it starts inherit that; step 14 hands the same values to `install-systemd.sh` for [`tapectl-op` and the drive-poll unit](#7-the-timers-and-the-operator-wrapper). An empty `TAPE_NICE` never raises |
+| `TAPE_NICE` (`--tape-nice`), `TAPE_IONICE` (`--tape-ionice`) | 13, 14 | the priority the tape commands run at: default `-10` and `-c2 -n0` (best-effort, level 0) (#432, ADR-0012 2026-10-15 item 58). Step 13 raises `first-run.sh`'s own shell once with `sudo renice` and `sudo ionice`, and the write, resume and verify it starts inherit that; step 14 hands the same values to `install-systemd.sh` for [`tapectl-op` and the drive-poll unit](#7-the-timers-and-the-operator-wrapper). An empty `TAPE_NICE` never raises. A shape `install-systemd.sh` refuses (`-c2` with no `-n`, `-c3 -n7`, `-c0`) is refused before step 1 (§7) |
 | `ERASE_LABEL` | — | **never read from a profile**: it is consent to erase a sealed tape, so only `--erase-label` sets it (#469), and a profile's value is reported and ignored. `--mint-escrow` is a flag only for the same reason |
 
 **A host that needs preparing first** gets a one-time prep script beside its
@@ -250,7 +250,7 @@ binary (`TAPECTL_BIN`), so what it proves is what step 13 uses.
 | 2 runtime tools | apt packages `mt-st sg3-utils acl python3 lsscsi` (and `tar` where the distribution's is at the floor); `/usr/local/bin/age` and `age-keygen` v1.3.2 when the ones found are absent or older than 1.3.0. Nothing builds tar: below the floor the step stops and names it | root, 0755 | `tar --version` against the floor, `age --version` and `age-keygen --version` against 1.3.0; `command -v` for `mt`, `sg_read_attr`, `sg_logs`, `sg_modes`, `sg_wr_mode`, `setfacl`, `python3`, `lsscsi` |
 | 3 build | `target/release/tapectl` in the repo, then **`/usr/local/bin/tapectl`** — the binary's home; the service user cannot execute anything under your home | root, 0755 | `tapectl --version` |
 | 4 tests | nothing on the host (`cargo test`, ~2–3 min, needs only the tar at the floor) | — | the script stops if red |
-| 5 service user | system account **`tapectl`**, home `/var/lib/tapectl`, shell `/usr/sbin/nologin`, comment "tapectl archival service" | — | `id tapectl` |
+| 5 service user | system account **`tapectl`**, home `/var/lib/tapectl`, shell `/usr/sbin/nologin`, comment "tapectl archival service"; the profile's `TAPECTL_HOME_DIR`, made with a plain `mkdir` and given to the account. An account that already exists without its home directory is refused ("Is its filesystem mounted?") and nothing is made, and so is a `TAPECTL_HOME_DIR` whose parent does not exist (Q112, the rule step 7 keeps for staging): making the whole path would put a second, empty home on the filesystem below an unmounted one | — | `id tapectl` |
 | 6 the drive | `tapectl` added to the group owning `/dev/nst*` and `/dev/sg*` (usually `tape`) via `usermod -aG` | — | `sudo -u tapectl -H mt -f <by-id> status` |
 | 7 the home | **`/var/lib/tapectl/.tapectl/`** (§4), the escrow identity (secret printed once), the operator tenant and its keys (`init --operator <name>`: run as a system account such as the service user, `init` refuses to guess the operator name from the account); the staging directory (asked; the proposal is `--staging`/`STAGING_DIR` when set, else the directory `config.toml` names if the service user can write it — `<home>/staging` after a fresh `init` — else `/scratch/tapectl-staging` when `/scratch` exists), written into `[staging] directory`. Step 7 then walks that path as the service user (ADR-0012 item 199): a directory above it that the service user cannot traverse is named, with the one line that grants traverse only (`sudo setfacl -m u:tapectl:x <parent>`), and the step stops; a parent that does not exist is refused ("Is its filesystem mounted?"), because making the whole path would put staging on the filesystem below it; a staging directory missing under a parent that exists is created (`sudo mkdir -m 0700`) and given to the service user; one that exists but the service user cannot write is refused with the `setfacl -m u:tapectl:rwx` line. Nothing that exists is chowned. With `OPS_GROUP` in the profile: that group (`groupadd --system`), the service user and you added to it, and `[ops] group` in `config.toml` (issue #393: members run `tapectl status` without sudo; step 7 writes the pointer `/etc/tapectl/home`, root 0644, naming the home, issue #437) | home 0700 `tapectl` (0710, group `OPS_GROUP`, with an ops group; `logs/` 2750); staging `tapectl`, 0700 when step 7 creates it | `sudo -u tapectl -H tapectl config check`, `db fsck` |
 | 8 drive | a `[[backends.lto]]` table appended to `config.toml` by `drive add`: `device_tape` (by-id), `generation` (from the drive's INQUIRY product id, never from the loaded cartridge — ADR-0010); then `post_warning_bytes` from the profile's `POST_WARNING_BYTES` (ADR-0012 item 200) | in `config.toml` | `tapectl config show`, `tapectl config get post_warning_bytes` |
@@ -276,7 +276,7 @@ archive"). For the service user that is **`/var/lib/tapectl/.tapectl`**, mode
 **A home that is not hidden.** A host may put its installed home elsewhere: the profile's
 `TAPECTL_HOME_DIR` (or `first-run.sh --tapectl-home DIR`) names it, such as home2's
 `/srv/archive_meta/tapectl/home` (ADR-0012 item 197). `first-run.sh` then passes it to every
-command as `--home`, step 5 creates it, step 14 installs the units with
+command as `--home`, step 5 creates it (the directory itself only: its parent must exist), step 14 installs the units with
 `install-systemd.sh --tapectl-home` (they set `TAPECTL_HOME=`, and `tapectl-op` runs tapectl
 under `env TAPECTL_HOME=...`), and the pointer `/etc/tapectl/home` names it. Unlike `--home`,
 which names a throwaway home and installs no timers, it is the host's own. A `.tapectl` in the
@@ -513,16 +513,37 @@ commands' priority; below), `--no-wrapper`, `--no-start`, and `--render-dir DIR`
 (render the units and the wrapper into `DIR` and stop: nothing is installed and
 no sudo is needed).
 
-The installer refuses, by name and before it renders anything, a path it cannot
-carry into the units: `--home`, `--tapectl-home` and `--backup-dir` may not
-contain whitespace (systemd would split them in `Environment=` and
-`ReadWritePaths=`), a single or double quote, or `%` (systemd reads quotes and
-expands `%` specifiers in those lines), nor `|`, `&` or a backslash (the
-rendering substitutes with `sed`). `--tapectl` and the service user may not contain
-quotes, backslashes, `$`, backticks, `|`, `&` or `%`, and `--tapectl-home` may not
-contain a single quote (the wrapper holds it inside single quotes). Pick paths
-without those characters; the refusal names the offending path and the
-character class.
+The installer refuses, by name and before it renders anything, a value it cannot
+carry into the units:
+- `--tapectl-home` and `--backup-dir` must be absolute paths (the units run from
+  `/`, and systemd ignores a relative path in `ReadWritePaths=`), and the backup
+  directory may not be inside the tapectl home (a backup on the disk that holds
+  the original is not a backup);
+- `--home`, `--tapectl-home` and `--backup-dir` may not contain whitespace
+  (systemd would split them in `Environment=` and `ReadWritePaths=`), a single or
+  double quote, or `%` (systemd reads quotes and expands `%` specifiers in those
+  lines, and the wrapper holds paths inside single quotes), nor `|`, `&` or a
+  backslash (the rendering substitutes with `sed`);
+- `--tapectl` and the service user may not contain whitespace, quotes, `%`,
+  backslashes, `$`, backticks, `|` or `&` (they are baked into the wrapper as
+  shell text);
+- `--tape-nice` must be an integer from -20 to 19, or empty; `--tape-ionice`
+  takes only `-c CLASS` and `-n LEVEL`, with class 1 (realtime) or 2
+  (best-effort) and a level 0-7, or class 3 (idle) and no level.
+
+The refusal names the value and the reason. Pick values without those
+characters. A tapectl home or backup directory that already exists under a
+refused name has to be moved to a clean path first, since no unit can name it;
+then name the new path (`TAPECTL_HOME_DIR`, `BACKUP_DIR`) and re-run.
+
+`scripts/first-run.sh` asks the same question, by the same definition
+(`scripts/lib/install-values.sh`), before its step 1: of the tapectl home it
+will use (the profile's `TAPECTL_HOME_DIR` even under a `--home` rehearsal,
+which installs no timers itself), the service user and its home, `BACKUP_DIR`,
+the `--tapectl` binary when one is named, and `TAPE_NICE`/`TAPE_IONICE`. A value
+step 14 would refuse stops the run there with exit 2, before a home, a key, a
+kit or a tape is made with it, and before `--upgrade` touches the installed
+binary or the catalog. A `--from N` re-entry asks it again.
 
 It renders `contrib/systemd/` for the host — `User=`, `HOME=`, `TAPECTL_BIN=`,
 `TAPECTL_BACKUP_DIR=`, `TAPECTL_BACKUP_KEEP=`, `ReadWritePaths=` — installs
