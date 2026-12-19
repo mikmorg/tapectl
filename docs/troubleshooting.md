@@ -3542,6 +3542,17 @@ on a different home. The first lines of every run print the `home:` and
   Nothing was changed. The way is a fresh start, `first-run.sh` without
   `--upgrade` ([install.md §10](install.md#10-upgrading-in-place)).
 
+- **Step 14 (or `install-systemd.sh` run alone), `path '<path>' contains ...`.**
+  The installer refuses a home, tapectl home, backup directory or binary path it
+  cannot carry into the systemd units, before it renders or installs anything. The
+  classes: whitespace (systemd would split it in `Environment=` and
+  `ReadWritePaths=`); a single or double quote or `%` (systemd strips quotes and
+  expands `%` as a specifier); `|`, `&` or a backslash (the rendering substitutes
+  with `sed`); and, for the service user and `--tapectl` binary, also `$` and
+  backticks. The `✗` line names the path and the class. Use a path without those
+  characters (`--home`, `--tapectl-home`, `--backup-dir`, `--tapectl`), and re-run
+  with every option of your first run plus `--from 14`. See
+  [install.md §7](install.md#7-the-timers-and-the-operator-wrapper).
 - **Step 13, `staging failed (see <file>)`.** Step 13 stages every unit still
   to stage with one `stage create`, `[staging] jobs` at a time. The file it
   names holds that command's output; the error at its end names the unit that

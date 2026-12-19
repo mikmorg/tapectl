@@ -513,6 +513,17 @@ commands' priority; below), `--no-wrapper`, `--no-start`, and `--render-dir DIR`
 (render the units and the wrapper into `DIR` and stop: nothing is installed and
 no sudo is needed).
 
+The installer refuses, by name and before it renders anything, a path it cannot
+carry into the units: `--home`, `--tapectl-home` and `--backup-dir` may not
+contain whitespace (systemd would split them in `Environment=` and
+`ReadWritePaths=`), a single or double quote, or `%` (systemd reads quotes and
+expands `%` specifiers in those lines), nor `|`, `&` or a backslash (the
+rendering substitutes with `sed`). `--tapectl` and the service user may not contain
+quotes, backslashes, `$`, backticks, `|`, `&` or `%`, and `--tapectl-home` may not
+contain a single quote (the wrapper holds it inside single quotes). Pick paths
+without those characters; the refusal names the offending path and the
+character class.
+
 It renders `contrib/systemd/` for the host — `User=`, `HOME=`, `TAPECTL_BIN=`,
 `TAPECTL_BACKUP_DIR=`, `TAPECTL_BACKUP_KEEP=`, `ReadWritePaths=` — installs
 only the files whose bytes differ, creates the backup directory (0700, owned by
