@@ -4433,10 +4433,15 @@ do_restore() {
     lost_units
     n=$(wc -l <"$WORK/chosen.txt" | tr -d ' ')
     RUN_UNITS=$n
+    # Each unit goes to DIR/UNIT when more than one is restored, or more than
+    # one was named: a named unit that is lost does not move the others into
+    # --to itself (item 361).
+    local each_own=0
+    if [ "$n" -gt 1 ] || [ ${#UNITS[@]} -gt 1 ]; then each_own=1; fi
     # A unit directory that is not empty and holds no list is refused before
     # any unit is touched, while the lists of its siblings are still there to
     # be named (a unit continued first would have removed its own).
-    if [ "$n" -gt 1 ] && [ "$OVERWRITE" = 0 ]; then
+    if [ "$each_own" = 1 ] && [ "$OVERWRITE" = 0 ]; then
       while IFS= read -r row; do
         IFS='|' read -r _ _ name _ <<<"$row"
         ! unit_name_refused "$name" || continue
@@ -4453,7 +4458,7 @@ do_restore() {
       [ "$QUIT" = 0 ] || break
       [ -z "$DEST_FULL" ] || break
       begun=$((begun + 1))
-      if [ "$n" -eq 1 ]; then
+      if [ "$each_own" = 0 ]; then
         dest=$TO
       elif unit_name_refused "$name"; then
         warn "unit $(safe_str "$name") is not restored: a restore of several units makes each one's directory under --to of its name, and this name is not one tapectl gives a unit ($REPLY), so its directory might not be under --to. The envelope is damaged, or was not made by tapectl. Nothing of this unit was written; to restore it alone, into a directory of its own: --unit NAME --to DIR."

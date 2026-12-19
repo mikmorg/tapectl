@@ -14097,3 +14097,65 @@ fn the_command_a_lost_unit_is_given_restores_it_from_another_copy() {
     assert_eq!(o.code, 0, "{}", o.all());
     assert_restored(t, UNIT_B, &into);
 }
+
+// ---- review round 12's RESTORE.sh fixes (ADR-0012 item 361) ----
+
+/// Item 361 (R1): a run that names more than one `--unit` puts each unit in
+/// `DIR/UNIT`, as the usage says, even when one of them is lost on this copy:
+/// the one that survives is not restored into `--to` itself. The control:
+/// `--unit UNIT_A` alone still goes into `--to`.
+#[test]
+fn two_named_units_with_one_lost_put_the_other_in_its_own_directory() {
+    let t = two();
+    let h = with_envelope_pair_flipped(t, tenant_b_envelope(t));
+    let ke = key(&h, Who::Escrow);
+    let dest = h.dest("out");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ke,
+        "--to",
+        dest_str(&dest),
+        "--unit",
+        UNIT_A,
+        "--unit",
+        UNIT_B,
+    ]);
+    assert_eq!(o.code, 1, "{UNIT_B} is lost: {}", o.all());
+    assert!(
+        o.stdout
+            .lines()
+            .any(|l| l.starts_with("RESTORE INCOMPLETE") && l.contains(UNIT_B)),
+        "{}",
+        o.all()
+    );
+    assert!(
+        dest.join(UNIT_A).is_dir(),
+        "{UNIT_A} is restored into DIR/{UNIT_A}: {}",
+        o.all()
+    );
+    assert_restored(t, UNIT_A, &dest.join(UNIT_A));
+    let top: Vec<String> = std::fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        top,
+        vec![UNIT_A.to_string()],
+        "nothing of {UNIT_A} in DIR itself"
+    );
+    // Control: one unit named goes into --to itself.
+    let one = h.dest("one");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ke,
+        "--to",
+        dest_str(&one),
+        "--unit",
+        UNIT_A,
+    ]);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert_restored(t, UNIT_A, &one);
+    assert!(!one.join(UNIT_A).exists(), "control: {}", o.all());
+}
