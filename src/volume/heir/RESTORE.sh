@@ -154,6 +154,12 @@ STOP_UNITS=()    # the unit a restore of several stopped in, and those not begun
 EACH_OWN=0       # 1 when each unit of the restore goes to DIR/NAME (a restore of several)
 BEGUN=0          # how many units of chosen.txt a restore of whole units has begun
 CUR_UNIT=""      # the name of the one it began last
+# What the units a restore of several finished left on their lists, said
+# again at its end when a later unit stopped it (item 363, Q2).
+DONE_DAMAGED=0        # paths damaged or left out
+DONE_NOT_MADE=0       # of them, read whole and not made in the destination
+DONE_DAMAGED_UNITS="" # the units that left them
+DONE_TAR_FAILED=""    # the units tar ended non-zero for under --no-file-check
 DRIVE_HOLDS=""   # the slice the last "done" probe found the cartridge in the drive does hold
 ABSENT_HOW=fresh # which restore says what to do about slices not in the drive: fresh, continue, path or repair
 ABSENT_DEST=""
@@ -4521,7 +4527,19 @@ do_restore() {
       else
         dest="$TO/$name"
       fi
+      local d0=$DAMAGED_TOTAL m0=$NOT_MADE_TOTAL t0=$TAR_FAILED
       restore_one "$row" "$dest"
+      # A unit this run finished (not the one a full destination or a quit
+      # stopped it in): what it left on its list is said again at the end, so
+      # that a later unit's stop does not hide it (item 363, Q2).
+      if [ -z "$DEST_FULL" ] && [ "$QUIT" = 0 ]; then
+        if [ "$DAMAGED_TOTAL" -gt "$d0" ]; then
+          DONE_DAMAGED=$((DONE_DAMAGED + DAMAGED_TOTAL - d0))
+          DONE_NOT_MADE=$((DONE_NOT_MADE + NOT_MADE_TOTAL - m0))
+          DONE_DAMAGED_UNITS="${DONE_DAMAGED_UNITS:+$DONE_DAMAGED_UNITS, }$(safe_str "$name")"
+        fi
+        if [ "$TAR_FAILED" != "$t0" ]; then DONE_TAR_FAILED=$(safe_str "$name"); fi
+      fi
     done 3<"$WORK/chosen.txt"
   fi
   say "The tar used: ${TAR_NAME:-unknown}. What it does not restore: $TAR_LOSES."
@@ -4543,6 +4561,7 @@ do_restore() {
   fi
   if [ -n "$DEST_FULL" ]; then
     say_dest_full
+    done_damage verdict
     return 1
   fi
   if [ "$DAMAGED_TOTAL" -gt 0 ] && [ "$NOT_MADE_TOTAL" -ge "$DAMAGED_TOTAL" ]; then
@@ -4579,7 +4598,11 @@ say_dest_full() {
   # writes every file it did not restore on it: under --no-file-check, or
   # with no list, the unit is restored again over what is there.
   if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$DEST_FULL/.tapectl-damaged-files.txt" ]; then listed=1; fi
-  say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong: the files not restored are not damaged on the tape, they found no room."
+  if [ "$EACH_OWN" = 1 ]; then
+    say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong for unit $(safe_str "$CUR_UNIT"): its files not restored are not damaged on the tape, they found no room."
+  else
+    say "RESTORE INCOMPLETE: the destination $(safe_str "$DEST_FULL") is full: $(safe_str "$DEST_FULL_TEXT"). Nothing on the tape is wrong: the files not restored are not damaged on the tape, they found no room."
+  fi
   say "Free space there: a unit of many small files takes more room than its bytes (allow at least 4 KiB more for each file). Then:"
   if [ ${#PATHS[@]} -gt 0 ]; then
     say "  run the same command again with --overwrite: the named paths are restored again."
@@ -4592,6 +4615,31 @@ say_dest_full() {
   else
     continue_lines "  "
   fi
+}
+
+# What the units a restore of several finished left on their lists, when a
+# later unit stopped it (a full destination, a quit, a FATAL): the verdicts
+# the run would have said for them (item 363, Q2), as RESTORE INCOMPLETE
+# lines (verdict) or, after a FATAL, as lines of it (fatal). Nothing is
+# written: a full disk calls this.
+done_damage() { # verdict|fatal
+  local b bodies=() made_too=""
+  if [ "$DONE_DAMAGED" -gt 0 ] && [ "$DONE_NOT_MADE" -ge "$DONE_DAMAGED" ]; then
+    bodies+=("$DONE_DAMAGED path(s) of unit(s) $DONE_DAMAGED_UNITS, which this run finished before it stopped, were read whole from the tape but could not be made in the destination (NOT MADE, above). Nothing on the tape is wrong, and another copy will not help: restore to a Linux file system (ext4 or xfs), as root for a device file; the damaged-file list in each unit's directory names them.")
+  elif [ "$DONE_DAMAGED" -gt 0 ]; then
+    if [ "$DONE_NOT_MADE" -gt 0 ]; then made_too=" $DONE_NOT_MADE of them were read whole but could not be made in the destination (NOT MADE, above): another copy will not help those."; fi
+    bodies+=("$DONE_DAMAGED path(s) of unit(s) $DONE_DAMAGED_UNITS, which this run finished before it stopped, are damaged or left out; restore them from another copy (the list in each unit's directory is the one repair: give it to --paths-from on a tape that holds the same version).$made_too")
+  fi
+  if [ -n "$DONE_TAR_FAILED" ]; then
+    bodies+=("tar ended with a status other than 0 for unit $DONE_TAR_FAILED, which this run finished before it stopped, and --no-file-check runs no check to say what it restored. Run it again without --no-file-check to learn which files are whole.")
+  fi
+  for b in ${bodies[@]+"${bodies[@]}"}; do
+    if [ "$1" = verdict ]; then
+      say "RESTORE INCOMPLETE: $b"
+    else
+      echo "       Also: $b" >&2
+    fi
+  done
 }
 
 # The units of a restore of several from the one it stopped in (CUR_UNIT,
