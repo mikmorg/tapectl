@@ -14159,3 +14159,108 @@ fn two_named_units_with_one_lost_put_the_other_in_its_own_directory() {
     assert_restored(t, UNIT_A, &one);
     assert!(!one.join(UNIT_A).exists(), "control: {}", o.all());
 }
+
+/// `--all` with the escrow key on a copy of `two()` whose first slice of each
+/// unit is damaged: each unit's directory under `dest` holds its list.
+fn all_with_a_slice_of_each_unit_damaged(t: &'static Tape, dest: &Path) {
+    let h = Heir::of(t);
+    h.flip(slice_pos(t, UNIT_A, 1), 300);
+    h.flip(slice_pos(t, UNIT_B, 1), 300);
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::Escrow),
+        "--to",
+        dest_str(dest),
+        "--all",
+    ]);
+    assert_eq!(o.code, 1, "copy 1: a slice of each is damaged: {}", o.all());
+    for u in [UNIT_A, UNIT_B] {
+        assert!(
+            dest.join(u).join(".tapectl-damaged-files.txt").is_file(),
+            "copy 1: {u} has its list: {}",
+            o.all()
+        );
+    }
+}
+
+/// Item 361 (R2's scenario, resolved by R1): `--all` on a second copy where
+/// one unit is lost is refused at `--to`, which holds both units' lists, and
+/// the refusal names `--unit A --unit B --to DIR`. That command now runs: it
+/// continues A in `DIR/A` and names B as lost (exit 1, B is not on this copy).
+/// Before item 361 it reached the same `--to` and the same refusal. And
+/// `--unit A --to DIR/A` alone, on a fresh run of the same shape, ends 0.
+#[test]
+fn the_command_a_refused_continuation_names_runs_when_a_unit_is_lost() {
+    let t = two();
+    let copy1 = Heir::of(t);
+    let dest = copy1.dest("r");
+    all_with_a_slice_of_each_unit_damaged(t, &dest);
+    let b_list = std::fs::read(dest.join(UNIT_B).join(".tapectl-damaged-files.txt")).unwrap();
+    let copy2 = with_envelope_pair_flipped(t, tenant_b_envelope(t));
+    let ke = key(&copy2, Who::Escrow);
+    let o = copy2.run(&["--restore", "--key", &ke, "--to", dest_str(&dest), "--all"]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let named = format!("--unit {UNIT_A} --unit {UNIT_B} --to {}", dest.display());
+    assert!(
+        o.stderr.contains(&named),
+        "the refusal names {named}: {}",
+        o.all()
+    );
+    let o = copy2.run(&[
+        "--restore",
+        "--key",
+        &ke,
+        "--unit",
+        UNIT_A,
+        "--unit",
+        UNIT_B,
+        "--to",
+        dest_str(&dest),
+    ]);
+    assert_eq!(o.code, 1, "{UNIT_B} is lost on this copy: {}", o.all());
+    assert!(
+        !o.stderr.contains("is not empty"),
+        "not refused: {}",
+        o.all()
+    );
+    assert!(
+        o.stderr.contains(LOST_WORDS) && o.stderr.contains(UNIT_B),
+        "{UNIT_B} is named as lost: {}",
+        o.all()
+    );
+    assert_restored(t, UNIT_A, &dest.join(UNIT_A));
+    assert!(
+        !dest
+            .join(UNIT_A)
+            .join(".tapectl-damaged-files.txt")
+            .exists(),
+        "{UNIT_A} was continued to the end: {}",
+        o.all()
+    );
+    assert_eq!(
+        std::fs::read(dest.join(UNIT_B).join(".tapectl-damaged-files.txt")).unwrap(),
+        b_list,
+        "{UNIT_B}'s list is kept"
+    );
+    assert!(
+        !dest.join(".tapectl-damaged-files.txt").exists(),
+        "{}",
+        o.all()
+    );
+    // The one-unit command, on a fresh run of the same shape, ends 0.
+    let fresh = copy1.dest("r2");
+    all_with_a_slice_of_each_unit_damaged(t, &fresh);
+    let into = fresh.join(UNIT_A);
+    let o = copy2.run(&[
+        "--restore",
+        "--key",
+        &ke,
+        "--unit",
+        UNIT_A,
+        "--to",
+        dest_str(&into),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_A, &into);
+}
