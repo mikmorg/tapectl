@@ -1031,6 +1031,130 @@ fn a_relative_tapectl_home_dir_is_refused() {
     assert!(err.contains("must be an absolute path"), "{err}");
 }
 
+/// `value` as a single-quoted shell word, for a profile line.
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// Q109 (review13 A1, review14 F1/F2): every value step 14 hands
+/// install-systemd.sh is checked before step 1, by the installer's own
+/// definition (`scripts/lib/install-values.sh`). Before, a home, backup
+/// directory or ionice shape the installer refuses was used to build the
+/// home, keys, kit and two tapes, and only step 14 refused it. Each case is
+/// refused with exit 2 and its reason (not the character: every message
+/// quotes the value), before anything is made or recorded.
+#[test]
+fn a_value_the_installer_refuses_is_refused_before_step_1() {
+    // Never made: every case is refused before step 1.
+    let srv = |rest: &str| format!("/nonexistent-q109/{rest}");
+    let home_ok = srv("home");
+    let cases: Vec<(String, &str)> = vec![
+        (format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("o'neill"))), "systemd reads"),
+        (format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("\"q\""))), "systemd reads"),
+        (format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("%h"))), "systemd reads"),
+        (format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("a b"))), "contains whitespace"),
+        (format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("a|b"))), "contains | & or"),
+        (format!("BACKUP_DIR={}", sh_quote(&srv("o'neill"))), "systemd reads"),
+        (format!("BACKUP_DIR={}", sh_quote(&srv("%h"))), "systemd reads"),
+        (format!("BACKUP_DIR={}", sh_quote(&srv("a b"))), "contains whitespace"),
+        (format!("BACKUP_DIR={}", sh_quote(&srv("a&b"))), "contains | & or"),
+        ("BACKUP_DIR=backups".to_string(), "must be an absolute path"),
+        (
+            format!(
+                "TAPECTL_HOME_DIR={}\nBACKUP_DIR={}",
+                sh_quote(&home_ok),
+                sh_quote(&format!("{home_ok}/backups"))
+            ),
+            "is inside the tapectl home",
+        ),
+        ("TAPE_IONICE='-c2'".to_string(), "needs -n LEVEL"),
+        ("TAPE_IONICE='-c3 -n7'".to_string(), "takes no -n level"),
+        ("TAPE_IONICE='-c0'".to_string(), "needs -c 1 (realtime)"),
+        ("TAPE_NICE=20".to_string(), "must be an integer from -20 to 19"),
+        ("TAPECTL='/opt/$x/tapectl'".to_string(), "may not contain"),
+    ];
+    for (body, why) in &cases {
+        let rig = Rig::new();
+        let p = rig.profile("p.profile", &format!("{body}\n"));
+        let o = rig.run(&["--profile", p.to_str().unwrap(), "--to", "0"]);
+        let (out, err) = text(&o);
+        assert_eq!(o.status.code(), Some(2), "{body}:\n{out}\n{err}");
+        assert!(err.contains(why), "{body}: the reason {why:?}:\n{err}");
+        assert!(!out.contains("== Step"), "{body}: no step ran:\n{out}");
+        assert!(!rig.record().exists(), "{body}: no profile recorded");
+    }
+    // The positive control: clean values pass the same check.
+    let rig = Rig::new();
+    let home = rig.p("srv/home");
+    let p = rig.profile(
+        "p.profile",
+        &format!(
+            "TAPECTL_HOME_DIR={}\nBACKUP_DIR={}\nTAPE_IONICE='-c3'\n",
+            sh_quote(&home.display().to_string()),
+            sh_quote(&rig.p("backups").display().to_string())
+        ),
+    );
+    ok(&rig.run(&["--profile", p.to_str().unwrap(), "--to", "0"]));
+}
+
+/// Q109: a `--home` rehearsal driven by a production profile checks the
+/// profile's `TAPECTL_HOME_DIR`, which the `--home` replaces for this run:
+/// the rehearsal is where a bad one should be caught.
+#[test]
+fn a_home_rehearsal_checks_the_profiles_tapectl_home_dir() {
+    let rig = Rig::new();
+    let bad = rig.profile(
+        "p.profile",
+        &format!(
+            "TAPECTL_HOME_DIR={}\n",
+            sh_quote(&rig.p("srv/it's-home").display().to_string())
+        ),
+    );
+    let rehearsal = rig.p("rehearsal-home");
+    let o = rig.run(&[
+        "--profile",
+        bad.to_str().unwrap(),
+        "--home",
+        rehearsal.to_str().unwrap(),
+        "--to",
+        "0",
+    ]);
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}\n{err}");
+    assert!(err.contains("systemd reads"), "{err}");
+    let rel = rig.profile("rel.profile", "TAPECTL_HOME_DIR=srv/home\n");
+    let o = rig.run(&[
+        "--profile",
+        rel.to_str().unwrap(),
+        "--home",
+        rehearsal.to_str().unwrap(),
+        "--to",
+        "0",
+    ]);
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}\n{err}");
+    assert!(err.contains("must be an absolute path"), "{err}");
+}
+
+/// Q109: `--upgrade` meets the same check before its step 1, so a value step 6
+/// (step 14 again) would refuse never gets as far as the backup, the binary
+/// swap and the migrations.
+#[test]
+fn an_upgrade_is_refused_before_its_step_1() {
+    let rig = Rig::new();
+    let p = rig.profile("p.profile", "BACKUP_DIR=backups\n");
+    let o = rig
+        .command(&["--profile", p.to_str().unwrap(), "--upgrade", "--auto"])
+        .env("TAPECTL_INSTALL_BIN", rig.p("bin/tapectl"))
+        .output()
+        .expect("spawn first-run.sh");
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}\n{err}");
+    assert!(err.contains("must be an absolute path"), "{err}");
+    assert!(!out.contains("Upgrade step 1"), "{out}");
+    assert!(!out.contains("Preflight"), "{out}");
+}
+
 /// Item 197: step 14 installs the timers for a `TAPECTL_HOME_DIR` with
 /// `--tapectl-home` (the units, tapectl-op and the pointer name it), and a
 /// `--home` stays a throwaway home whose install is only planned. The stubs
@@ -1660,3 +1784,4 @@ fn step_11_adopts_a_registered_directory_on_a_config_with_no_watch_roots_line() 
         serde_json::json!([data.display().to_string()])
     );
 }
+

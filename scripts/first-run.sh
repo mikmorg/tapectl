@@ -335,13 +335,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$TAPE_NICE" in
-  '' | [0-9] | 1[0-9] | -[0-9] | -1[0-9] | -20) ;;
-  *) echo "TAPE_NICE / --tape-nice must be an integer from -20 to 19, or empty to never raise; got '$TAPE_NICE'" >&2; exit 2 ;;
-esac
-case "$TAPE_IONICE" in
-  *[!-0-9\ cn]*) echo "TAPE_IONICE / --tape-ionice takes only ionice's -c CLASS and -n LEVEL (e.g. '-c2 -n0'); got '$TAPE_IONICE'" >&2; exit 2 ;;
-esac
 # The steps are 0-14 (#506), and --upgrade's are 1-13 (its step 1 always runs,
 # so FROM's default, 0, is its 1). TO's own default, 99, means "to the end".
 for _flag in from to; do
@@ -363,12 +356,11 @@ done
 [ "$UPGRADE" = 0 ] || [ "$FROM" != 0 ] || FROM=1
 # ADR-0012 item 197: the installed home may live outside ~/.tapectl. A --home
 # names a throwaway home and wins (a rehearsal driven by the host's profile), so
-# from here on TAPECTL_HOME_DIR is set only when it IS the home in play.
+# from here on TAPECTL_HOME_DIR is set only when it IS the home in play. The
+# value given is kept for the installer's check below: a rehearsal driven by a
+# production profile is where a bad one should be caught.
+TAPECTL_HOME_DIR_GIVEN="$TAPECTL_HOME_DIR"
 [ -z "$HOME_DIR" ] || TAPECTL_HOME_DIR=""
-case "$TAPECTL_HOME_DIR" in
-  '' | /*) ;;
-  *) echo "TAPECTL_HOME_DIR / --tapectl-home must be an absolute path, got '$TAPECTL_HOME_DIR'" >&2; exit 2 ;;
-esac
 [ "$FROM" -le "$TO" ] || { echo "--from $FROM comes after --to $TO: no step would run" >&2; exit 2; }
 
 # Item 187: the profile this host was installed with, recorded beside
@@ -433,6 +425,25 @@ home_pointer() {
   else printf '%s' "${TAPECTL_HOME_POINTER:-/etc/tapectl/home}"; fi
 }
 compute_home
+# Q109 (review13 A1, review14 F1/F2): every value step 14 hands install-systemd.sh,
+# checked now by the installer's own definition, before any step makes the
+# home, the keys, the kit or a tape with it (and before --upgrade swaps the
+# binary). A --home is a throwaway home and is not checked; the home in play
+# then is the one the profile or --tapectl-home names.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/install-values.sh"
+_iv=(--tape-priority "$TAPE_NICE" "$TAPE_IONICE" --bin "$TAPECTL" --backup-dir "$BACKUP_DIR" --home "$TAPECTL_HOME_DIR_GIVEN")
+[ -n "$HOME_DIR" ] || _iv+=(--home "$EFFECTIVE_HOME")
+if [ "$SVC_MODE" = 1 ]; then
+  _sh="$(svc_home)"
+  _iv+=(--user "$SVC_USER" --svc-home "${_sh:-${SVC_HOME_WANT:-/var/lib/$SVC_USER}}")
+else
+  _iv+=(--user "${USER:-}" --svc-home "$HOME")
+fi
+install_values_check "${_iv[@]}" || {
+  echo "$IV_WHY (step 14's scripts/install-systemd.sh would refuse it, so this run stops before step 1)" >&2
+  exit 2
+}
+unset _iv _sh
 # Item 197: before step 14 installs tapectl-op, which carries it, a printed remedy
 # names the home itself: the pointer may not exist yet (it is step 7's only with
 # an ops group), and without it tapectl would look in ~/.tapectl.
