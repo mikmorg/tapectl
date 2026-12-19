@@ -149,7 +149,11 @@ NOT_MADE_TOTAL=0 # folders, links and special files read whole and not in the de
 FULL_SAID=0      # 1 once a full (or unwritable) work directory or destination has been named
 VERDICT_SAID=0   # 1 once the run said its RESTORE ... verdict
 WORK_ON_DEST=0   # 1 when the work directory is on the destination's disk (always, without --work): a full work directory is a full destination (HEIR-9)
-NOT_BEGUN=""     # the units of a restore of several not begun after DEST_FULL
+NOT_BEGUN=""     # the units of a restore of several not begun after the one it stopped in, for showing
+STOP_UNITS=()    # the unit a restore of several stopped in, and those not begun after it
+EACH_OWN=0       # 1 when each unit of the restore goes to DIR/NAME (a restore of several)
+BEGUN=0          # how many units of chosen.txt a restore of whole units has begun
+CUR_UNIT=""      # the name of the one it began last
 DRIVE_HOLDS=""   # the slice the last "done" probe found the cartridge in the drive does hold
 ABSENT_HOW=fresh # which restore says what to do about slices not in the drive: fresh, continue, path or repair
 ABSENT_DEST=""
@@ -304,6 +308,24 @@ tape_uint() { # <text>
 
 # Text that came off a tape, made safe to show.
 safe_str() { printf '%s' "${1:0:120}" | tr -c 'A-Za-z0-9 ._/:=,+-' '?'; }
+
+# A word of a command this script prints, in REPLY, as a shell reads it back
+# (item 363, Q4): the word itself when every byte of it is one no shell reads
+# as anything else, otherwise in single quotes (a quote in it written '\''),
+# never cut. safe_str is for showing text, and a command it passed through
+# did not run (a space in --to split it, a ? globbed). A word that holds a
+# control byte, which no terminal shows as it is typed, is not printed:
+# REPLY is empty, and it returns 1.
+qword() { # <word>
+  REPLY=""
+  case $1 in *[[:cntrl:]]*) return 1 ;; esac
+  case $1 in
+  '' | =* | *[!A-Za-z0-9._/:=,+-]*) REPLY="'${1//\'/\'\\\'\'}'" ;;
+  *) REPLY=$1 ;;
+  esac
+}
+# The script, as the commands it prints name it.
+if qword "$0"; then SELF=$REPLY; else SELF=RESTORE.sh; fi
 
 # ---- arguments ----
 
@@ -1954,9 +1976,9 @@ do_find_envelope() {
   done 3<"$WORK/units.txt"
   nunits=$(awk -F'|' '$9 != "" { n[$3 ""] = 1 } END { c = 0; for (k in n) c++; print c }' "$WORK/units.txt")
   if [ "${nunits:-0}" -gt 1 ]; then
-    say "To restore one, run: $0 --restore --key KEY --to DIR --unit NAME   (or --all for every unit, each in DIR/NAME)"
+    say "To restore one, run: $SELF --restore --key KEY --to DIR --unit NAME   (or --all for every unit, each in DIR/NAME)"
   else
-    say "To restore, run: $0 --restore --key KEY --to DIR --all"
+    say "To restore, run: $SELF --restore --key KEY --to DIR --all"
   fi
 }
 
@@ -2132,9 +2154,9 @@ ask_cartridge() { # <slice>
       print_holders ">>>"
     elif [ -f "$f" ]; then
       echo ">>> No tape the index in this tape's envelope names holds slice $k (an index never names a tape"
-      echo ">>> written after its own tape): $0 --where $(safe_str "$U_NAME") --key KEY on the newest tape you hold names them."
+      echo ">>> written after its own tape): $SELF --where $(safe_str "$U_NAME") --key KEY on the newest tape you hold names them."
     else
-      echo ">>> This tape's envelope carries no index, so no tape is named: $0 --where $(safe_str "$U_NAME") --key KEY"
+      echo ">>> This tape's envelope carries no index, so no tape is named: $SELF --where $(safe_str "$U_NAME") --key KEY"
       echo ">>> on the newest tape you hold may name them."
     fi
     eject_first
@@ -3486,14 +3508,16 @@ ranges_of() { # <file of slice numbers>: 1-3, 5
 # repair have a continuation (the same command), and a restore of several units
 # refuses the directory of one that came out whole (it holds no list).
 absent_remedy() {
-  local d
-  d=$(safe_str "$ABSENT_DEST")
+  local l d
+  if qword "$ABSENT_DEST/.tapectl-damaged-files.txt"; then l=$REPLY; else l="LIST (the .tapectl-damaged-files.txt in the directory you gave)"; fi
+  if qword "$ABSENT_DEST"; then d=$REPLY; else d="DIR (the directory you gave)"; fi
   case $ABSENT_HOW in
-  path) printf 'give the damaged-file list to --paths-from (--restore --paths-from %s/.tapectl-damaged-files.txt --to %s): --path has no continuation, and the same command is refused, its files are already there. The files of those slices are on the damaged-file list.' "$d" "$d" ;;
+  path) printf 'give the damaged-file list to --paths-from (--restore --paths-from %s --to %s): --path has no continuation, and the same command is refused, its files are already there. The files of those slices are on the damaged-file list.' "$l" "$d" ;;
   repair) printf 'run the same command again: the paths of those slices are still on the damaged-file list, and the repair restores them.' ;;
   *)
     if [ "$RUN_UNITS" -gt 1 ]; then
-      printf 'run the command again for only the units that did not come out whole, each as --unit NAME --to %s/NAME (the same command is refused for a unit that did: its directory holds no damaged-file list). The files of those slices are on the damaged-file list, and the continuation restores them.' "$(safe_str "$TO")"
+      if qword "$TO"; then d=$REPLY; else d="DIR (the directory you gave)"; fi
+      printf 'run the command again for only the units that did not come out whole, each as --unit NAME --to %s/NAME (the same command is refused for a unit that did: its directory holds no damaged-file list). The files of those slices are on the damaged-file list, and the continuation restores them.' "$d"
     else
       printf 'run the same command again: the files of those slices are on the damaged-file list, and the continuation restores them.'
     fi
@@ -3527,12 +3551,12 @@ report_absent() { # <damaged paths file>
         BEGIN { while ((getline l < ENVIRON["U_H"]) > 0) { split(l, f, "\t"); for (i = f[2] + 0; i <= f[3] + 0; i++) held[i] = 1 } }
         { if (!(($1 + 0) in held)) printf "%s%s", (c++ ? ", " : ""), $1 }')
       if [ -n "$none" ]; then
-        say "No tape the index names holds slice(s) $none (an index never names a tape written after its own tape): $0 --where $(safe_str "$U_NAME") --key KEY on the newest tape you hold names them."
+        say "No tape the index names holds slice(s) $none (an index never names a tape written after its own tape): $SELF --where $(safe_str "$U_NAME") --key KEY on the newest tape you hold names them."
       fi
     elif [ -f "$WORK/env.$U_POS/index/units.tsv" ]; then
-      say "No tape the index in this tape's envelope names holds the slices (an index never names a tape written after its own tape): $0 --where $(safe_str "$U_NAME") --key KEY on the newest tape you hold names them."
+      say "No tape the index in this tape's envelope names holds the slices (an index never names a tape written after its own tape): $SELF --where $(safe_str "$U_NAME") --key KEY on the newest tape you hold names them."
     else
-      say "This tape's envelope carries no index, so no tape is named: $0 --where $(safe_str "$U_NAME") --key KEY on the newest tape you hold may name them."
+      say "This tape's envelope carries no index, so no tape is named: $SELF --where $(safe_str "$U_NAME") --key KEY on the newest tape you hold may name them."
     fi
   fi
   # Hard-linked names whose first name lies in a slice not read: the first 20
@@ -4465,12 +4489,12 @@ do_restore() {
     # units lost on this copy count, item 363, Q108), or more than one was
     # named: a unit that is lost does not move the others into --to itself
     # (item 361), and --all puts a unit where a good copy's --all does.
-    local each_own=0
-    if [ "$(units_listed)" -gt 1 ] || [ ${#UNITS[@]} -gt 1 ]; then each_own=1; fi
+    EACH_OWN=0
+    if [ "$(units_listed)" -gt 1 ] || [ ${#UNITS[@]} -gt 1 ]; then EACH_OWN=1; fi
     # A unit directory that is not empty and holds no list is refused before
     # any unit is touched, while the lists of its siblings are still there to
     # be named (a unit continued first would have removed its own).
-    if [ "$each_own" = 1 ] && [ "$OVERWRITE" = 0 ]; then
+    if [ "$EACH_OWN" = 1 ] && [ "$OVERWRITE" = 0 ]; then
       while IFS= read -r row; do
         IFS='|' read -r _ _ name _ <<<"$row"
         ! unit_name_refused "$name" || continue
@@ -4481,13 +4505,14 @@ do_restore() {
       done <"$WORK/chosen.txt"
     fi
     # fd 3, so that nothing a unit's restore runs can read the list from stdin.
-    local begun=0
+    BEGUN=0
     while IFS= read -r row <&3; do
       IFS='|' read -r _ _ name _ <<<"$row"
       [ "$QUIT" = 0 ] || break
       [ -z "$DEST_FULL" ] || break
-      begun=$((begun + 1))
-      if [ "$each_own" = 0 ]; then
+      BEGUN=$((BEGUN + 1))
+      CUR_UNIT=$name
+      if [ "$EACH_OWN" = 0 ]; then
         dest=$TO
       elif unit_name_refused "$name"; then
         warn "unit $(safe_str "$name") is not restored: a restore of several units makes each one's directory under --to of its name, and this name is not one tapectl gives a unit ($REPLY), so its directory might not be under --to. The envelope is damaged, or was not made by tapectl. Nothing of this unit was written; to restore it alone, into a directory of its own: --unit NAME --to DIR."
@@ -4498,9 +4523,6 @@ do_restore() {
       fi
       restore_one "$row" "$dest"
     done 3<"$WORK/chosen.txt"
-    if [ -n "$DEST_FULL" ]; then
-      NOT_BEGUN=$(awk -F'|' -v n="$begun" 'NR > n { print $3 }' "$WORK/chosen.txt")
-    fi
   fi
   say "The tar used: ${TAR_NAME:-unknown}. What it does not restore: $TAR_LOSES."
   if [ "$QUIT" = 1 ]; then
@@ -4549,9 +4571,9 @@ do_restore() {
 # wrong, and the way on is the command that continues from the damaged-file
 # list this run left: the same command for one unit or a repair, the named
 # paths again with --overwrite, and for several units the one that filled with
-# the units not begun after it.
+# the units not begun after it (continue_lines).
 say_dest_full() {
-  local unit units="" n listed=0
+  local listed=0
   FULL_SAID=1
   # A continuation goes by the list, and only a run with the file check
   # writes every file it did not restore on it: under --no-file-check, or
@@ -4563,31 +4585,95 @@ say_dest_full() {
     say "  run the same command again with --overwrite: the named paths are restored again."
   elif [ -n "$PATHS_FROM" ]; then
     say "  run the same command again: the repair restores again what the list names."
-  elif [ "$RUN_UNITS" -le 1 ] && [ "$listed" = 1 ]; then
+  elif [ "$EACH_OWN" = 0 ] && [ "$listed" = 1 ]; then
     say "  run the same command again: it continues from the damaged-file list in $(safe_str "$DEST_FULL"), and restores only what that list names."
-  elif [ "$RUN_UNITS" -le 1 ]; then
+  elif [ "$EACH_OWN" = 0 ]; then
     say "  run the same command again with --overwrite: the unit is restored again over what is there (no damaged-file list names every file not restored)."
   else
-    unit=${DEST_FULL#"$TO"/}
-    units="--unit $(safe_str "$unit")"
-    while IFS= read -r n; do
-      [ -n "$n" ] || continue
-      units="$units --unit $(safe_str "$n")"
-    done <<<"$NOT_BEGUN"
-    if [ "$listed" = 0 ]; then
-      say "  $0 --restore --key KEY $units --to $(safe_str "$TO") --overwrite"
-      say "  It restores unit $(safe_str "$unit") again over what is there (no damaged-file list names every file not restored)${NOT_BEGUN:+, and the unit(s) after it, which this run did not begin}."
-    else
-      say "  $0 --restore --key KEY $units --to $(safe_str "$TO")"
-    fi
-    if [ "$listed" = 0 ]; then
-      :
-    elif [ -n "$NOT_BEGUN" ]; then
-      say "  It continues unit $(safe_str "$unit") from the damaged-file list in its directory, and restores the unit(s) after it, which this run did not begin."
-    else
-      say "  It continues unit $(safe_str "$unit") from the damaged-file list in its directory."
-    fi
+    continue_lines "  "
   fi
+}
+
+# The units of a restore of several from the one it stopped in (CUR_UNIT,
+# row BEGUN of chosen.txt): that unit and the units after it, which it did
+# not begin, in STOP_UNITS, and those after it, for showing, in NOT_BEGUN. A
+# name unit_name_refused refuses is left out (no restore of several restores
+# it). Nothing is written: a full disk calls this.
+stop_units() {
+  local row name i=0
+  STOP_UNITS=("$CUR_UNIT")
+  NOT_BEGUN=""
+  [ -f "$WORK/chosen.txt" ] || return 0
+  while IFS= read -r row; do
+    i=$((i + 1))
+    [ "$i" -gt "$BEGUN" ] || continue
+    name=${row#*|}
+    name=${name#*|}
+    name=${name%%|*}
+    ! unit_name_refused "$name" || continue
+    STOP_UNITS+=("$name")
+    NOT_BEGUN="${NOT_BEGUN:+$NOT_BEGUN, }$(safe_str "$name")"
+  done <"$WORK/chosen.txt"
+}
+
+# The command that goes on with a restore of several units (each in
+# DIR/NAME) from the unit it stopped in, and what it does, each line after
+# $1 (item 363, Q110; R1): --unit NAME --to DIR/NAME when no unit is left
+# after that one, --unit A --unit B ... --to DIR for more. The first unit's
+# directory decides --overwrite: with this unit's damaged-file list in it (and
+# the file check on) the command continues from it, with none it restores the
+# unit again over what is there.
+continue_lines() { # <indent>
+  local ind=$1 listed=0 unit=$CUR_UNIT
+  stop_units
+  if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$TO/$unit/.tapectl-damaged-files.txt" ]; then listed=1; fi
+  continue_command "$listed" "${STOP_UNITS[@]}" || true
+  printf '%s%s\n' "$ind" "$REPLY"
+  if [ "$listed" = 1 ]; then
+    printf '%sIt continues unit %s from the damaged-file list in its directory%s.\n' "$ind" "$(safe_str "$unit")" "${NOT_BEGUN:+, and restores the unit(s) after it, which this run did not begin}"
+  else
+    printf '%sIt restores unit %s again over what is there (no damaged-file list names every file not restored)%s.\n' "$ind" "$(safe_str "$unit")" "${NOT_BEGUN:+, and the unit(s) after it, which this run did not begin}"
+  fi
+}
+
+# The command that restores units $2... of a restore of several, each in
+# DIR/NAME, in REPLY: --unit NAME --to DIR/NAME for one, --unit A --unit B
+# --to DIR for more (item 363, Q110). It carries every option of this run
+# that shapes the next (--version, --work, --no-space-check,
+# --any-filesystem, --no-file-check), and --overwrite when $1 is 0 (the first
+# unit's directory holds no damaged-file list of it: it is restored again over
+# what is there) or this run was given it. Each word is quoted as a shell reads
+# it back (Q4). A word that holds a control byte is not printed: REPLY says
+# so instead, and it returns 1. It writes nothing: a full disk calls it.
+continue_command() { # <listed 0|1> <unit>...
+  local listed=$1 cmd u
+  shift
+  qword "$0" || { continue_unprintable "$@"; return 1; }
+  cmd="$REPLY --restore --key KEY"
+  for u; do
+    qword "$u" || { continue_unprintable "$@"; return 1; }
+    cmd="$cmd --unit $REPLY"
+  done
+  if [ $# -eq 1 ]; then u=$TO/$1; else u=$TO; fi
+  qword "$u" || { continue_unprintable "$@"; return 1; }
+  cmd="$cmd --to $REPLY"
+  if [ -n "$VERSION" ]; then cmd="$cmd --version $VERSION"; fi
+  if [ -n "$WORK_ARG" ]; then
+    qword "$WORK_ARG" || { continue_unprintable "$@"; return 1; }
+    cmd="$cmd --work $REPLY"
+  fi
+  if [ "$NO_SPACE_CHECK" = 1 ]; then cmd="$cmd --no-space-check"; fi
+  if [ "$ANY_FS" = 1 ]; then cmd="$cmd --any-filesystem"; fi
+  if [ "$NO_FILE_CHECK" = 1 ]; then cmd="$cmd --no-file-check"; fi
+  if [ "$listed" = 0 ] || [ "$OVERWRITE" = 1 ]; then cmd="$cmd --overwrite"; fi
+  REPLY=$cmd
+}
+
+continue_unprintable() { # <unit>...
+  local u them="" to="--to as you gave it"
+  for u; do them="${them:+$them, }$(safe_str "$u")"; done
+  if [ $# -eq 1 ]; then to="--to as you gave it, followed by /$(safe_str "$1")"; fi
+  REPLY="(no command is printed: the path of this script, --to, --work or a unit's name holds a control byte, which a terminal does not show as it was typed. Run this script with --restore --key KEY, --unit for each of $them, $to, and the other options of this run.)"
 }
 
 make_work_for_restore() {
@@ -5060,8 +5146,8 @@ die_no_index() {
   say ""
   say "This tape carries no index, and nothing on this tape says where a unit's other versions"
   say "or copies are. What this tape can tell you about itself:"
-  say "  $0 --find-envelope --key KEY     the units, versions and slices it holds"
-  say "  $0 --list --key KEY              the files of a unit (add --unit NAME)"
+  say "  $SELF --find-envelope --key KEY     the units, versions and slices it holds"
+  say "  $SELF --list --key KEY              the files of a unit (add --unit NAME)"
   say "For another tape, load it and run its own RESTORE.sh the same way; a tape written later"
   say "can answer for all the tapes written before it."
   exit 1
@@ -5179,7 +5265,7 @@ do_where() {
     say "No unit named '$(safe_str "$WHERE_UNIT")' is in this index."
     if [ -s "$WORK/where.known" ]; then
       say "It names these units (all of them; each one's newest version and holders:"
-      say "  $0 --where --all --key KEY):"
+      say "  $SELF --where --all --key KEY):"
       sort -u "$WORK/where.known" | sed 's/^/    /'
     fi
     if [ -z "$WHERE_OPERATOR" ]; then
@@ -5284,7 +5370,7 @@ do_find() {
   fi
   note_range_holders
   say "To restore one of these from the tape that holds it:"
-  say "  $0 --restore --key KEY --unit UNIT --path PATH --to /your/destination"
+  say "  $SELF --restore --key KEY --unit UNIT --path PATH --to /your/destination"
 }
 
 # ---- main ----
