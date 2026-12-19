@@ -1049,15 +1049,42 @@ fn a_value_the_installer_refuses_is_refused_before_step_1() {
     let srv = |rest: &str| format!("/nonexistent-q109/{rest}");
     let home_ok = srv("home");
     let cases: Vec<(String, &str)> = vec![
-        (format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("o'neill"))), "systemd reads"),
-        (format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("\"q\""))), "systemd reads"),
-        (format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("%h"))), "systemd reads"),
-        (format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("a b"))), "contains whitespace"),
-        (format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("a|b"))), "contains | & or"),
-        (format!("BACKUP_DIR={}", sh_quote(&srv("o'neill"))), "systemd reads"),
-        (format!("BACKUP_DIR={}", sh_quote(&srv("%h"))), "systemd reads"),
-        (format!("BACKUP_DIR={}", sh_quote(&srv("a b"))), "contains whitespace"),
-        (format!("BACKUP_DIR={}", sh_quote(&srv("a&b"))), "contains | & or"),
+        (
+            format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("o'neill"))),
+            "systemd reads",
+        ),
+        (
+            format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("\"q\""))),
+            "systemd reads",
+        ),
+        (
+            format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("%h"))),
+            "systemd reads",
+        ),
+        (
+            format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("a b"))),
+            "contains whitespace",
+        ),
+        (
+            format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("a|b"))),
+            "contains | & or",
+        ),
+        (
+            format!("BACKUP_DIR={}", sh_quote(&srv("o'neill"))),
+            "systemd reads",
+        ),
+        (
+            format!("BACKUP_DIR={}", sh_quote(&srv("%h"))),
+            "systemd reads",
+        ),
+        (
+            format!("BACKUP_DIR={}", sh_quote(&srv("a b"))),
+            "contains whitespace",
+        ),
+        (
+            format!("BACKUP_DIR={}", sh_quote(&srv("a&b"))),
+            "contains | & or",
+        ),
         ("BACKUP_DIR=backups".to_string(), "must be an absolute path"),
         (
             format!(
@@ -1070,7 +1097,10 @@ fn a_value_the_installer_refuses_is_refused_before_step_1() {
         ("TAPE_IONICE='-c2'".to_string(), "needs -n LEVEL"),
         ("TAPE_IONICE='-c3 -n7'".to_string(), "takes no -n level"),
         ("TAPE_IONICE='-c0'".to_string(), "needs -c 1 (realtime)"),
-        ("TAPE_NICE=20".to_string(), "must be an integer from -20 to 19"),
+        (
+            "TAPE_NICE=20".to_string(),
+            "must be an integer from -20 to 19",
+        ),
         ("TAPECTL='/opt/$x/tapectl'".to_string(), "may not contain"),
     ];
     for (body, why) in &cases {
@@ -1914,7 +1944,10 @@ fn step_5_makes_the_tapectl_home_only_under_an_existing_parent() {
     let (o, calls) = step5_existing(
         &rig,
         &home,
-        &format!("TAPECTL_HOME_DIR={}\n", sh_quote(&thome.display().to_string())),
+        &format!(
+            "TAPECTL_HOME_DIR={}\n",
+            sh_quote(&thome.display().to_string())
+        ),
     );
     let (out, err) = text(&o);
     assert!(!o.status.success(), "{out}\n{err}");
@@ -1932,7 +1965,10 @@ fn step_5_makes_the_tapectl_home_only_under_an_existing_parent() {
     let (o, calls) = step5_existing(
         &rig,
         &home,
-        &format!("TAPECTL_HOME_DIR={}\n", sh_quote(&thome.display().to_string())),
+        &format!(
+            "TAPECTL_HOME_DIR={}\n",
+            sh_quote(&thome.display().to_string())
+        ),
     );
     ok(&o);
     assert!(
