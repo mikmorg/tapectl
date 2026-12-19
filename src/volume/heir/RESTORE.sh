@@ -3795,21 +3795,13 @@ M_START=() M_END=() M_SLICE=() M_LAST=() M_PATH=()
 NM=0
 ABSENT_LEFT=0 # the members left out because a slice is not on the cartridge
 
-# Is slice $1 on this tape whole: planned here and at or before the seal's
-# ended_after (a range holds some of a unit's slices, a short tape fewer)?
-slice_here() { # <slice number>
-  [ -n "${SL_HERE[$1]:-}" ]
-}
-
 # Load the rows of $1 (table rows, stream order) as the members to feed, each
 # with the slice it begins in and the slice its last byte is in. A member whose
-# slices are not all on this tape is not fed: its path goes to
-# $WORK/absent.paths and it stays damaged.
+# slices are not all on this tape is fed too: the cartridge is asked for.
 load_members() { # <rows file>
-  local slice start end path k last here
+  local slice start end path last
   M_START=() M_END=() M_SLICE=() M_LAST=() M_PATH=()
   NM=0
-  : >"$WORK/absent.paths"
   while IFS=$'\t' read -r _ slice start end _ _ path _; do
     is_uint "$slice" && is_uint "$start" && is_uint "$end" || die "the file table of unit $(safe_str "$U_NAME") has a row with a number that is not one (path $(safe_str "$path"))"
     slice=$((10#$slice)) start=$((10#$start)) end=$((10#$end))
@@ -3822,16 +3814,6 @@ load_members() { # <rows file>
       [ "$last" -lt "$NSL" ] || die "the file table of unit $(safe_str "$U_NAME") puts $(safe_str "$path") past the last slice. The envelope is damaged; try another copy of this tape."
       last=$((last + 1))
     done
-    # With no cartridge to ask for, a member whose slices are not all here is
-    # listed now; otherwise it is fed, and the cartridge is asked for.
-    here=1
-    if [ "$GAVE_UP" = 1 ]; then
-      for ((k = slice; k <= last; k++)); do slice_here "$k" || here=0; done
-    fi
-    if [ "$here" = 0 ]; then
-      printf '%s\n' "$path" >>"$WORK/absent.paths"
-      continue
-    fi
     NM=$((NM + 1))
     M_START[$NM]=$start
     M_END[$NM]=$end
@@ -4129,9 +4111,6 @@ restore_paths() { # <destination> <how>
   if [ -s "$WORK/brought.paths" ]; then
     note "$(wc -l <"$WORK/brought.paths" | tr -d ' ') hard link(s) among them are made from the first name of the file, which is restored first and is checked too."
   fi
-  if [ -s "$WORK/absent.paths" ]; then
-    note "$(wc -l <"$WORK/absent.paths" | tr -d ' ') of the paths lie in slices this tape does not hold whole (a unit across cartridges, or a tape that ended early): they are not read here and stay on the list."
-  fi
   : >"$WORK/bad.slices"
   : >"$WORK/left.out"
   ABSENT_LEFT=0
@@ -4175,7 +4154,7 @@ restore_paths() { # <destination> <how>
     [ -z "$DEST_FULL" ] || break
   done
   # Counted: a path left out for a slice that failed its check is not one.
-  if [ -s "$WORK/absent.slices" ] && [ ! -s "$WORK/absent.paths" ] && [ "$ABSENT_LEFT" -gt 0 ]; then
+  if [ -s "$WORK/absent.slices" ] && [ "$ABSENT_LEFT" -gt 0 ]; then
     note "$ABSENT_LEFT of the paths lie in slices this tape does not hold whole (a unit across cartridges, or a tape that ended early): they were not read and stay on the list."
   fi
   local nbad
@@ -4196,7 +4175,7 @@ restore_paths() { # <destination> <how>
     else
       say "File check: $CHECK_FAILED of $CHECK_ROWS regular file(s) named are missing or differ from the file table."
     fi
-    sort -u "$WORK/left.out" "$WORK/absent.paths" >"$WORK/notread.early"
+    sort -u "$WORK/left.out" >"$WORK/notread.early"
     others_missing "$WORK/wanted.rows" "$dest" "$WORK/other.missing" named
     not_made "$WORK/other.missing" "$WORK/notread.early" "$WORK/failed.paths" "$dest"
   else
@@ -4213,7 +4192,7 @@ restore_paths() { # <destination> <how>
   INFLIGHT_TABLE=""
   # A name made from its first name is whole if the check passed it (a name it
   # failed is in failed.paths and stays).
-  sort -u "$WORK/left.out" "$WORK/absent.paths" >"$WORK/notread.paths"
+  sort -u "$WORK/left.out" >"$WORK/notread.paths"
   if [ -s "$WORK/linked.paths" ]; then
     write_held "$WORK/notread.new" "the list of the paths not read" \
       awk 'FILENAME == ARGV[1] { made[$0] = 1; next } !(($0 "") in made)' "$WORK/linked.paths" "$WORK/notread.paths"
