@@ -79,10 +79,20 @@ pub fn check(root: &Path, lib: &CollectionConfig) -> Access {
         .into_iter()
         // A unit folder the collection excludes is never a unit, so it is
         // never read.
+        //
+        // Above the unit depth a folder is pruned only when a DIRECTORY
+        // pattern names it (`lost+found/`): that pattern excludes its whole
+        // subtree, as sync's walk does. A plain pattern matches an
+        // intermediate folder's name alone, so units below it would still be
+        // looked for, and the folder stays checked (review11 A2, item 360).
         .filter_entry(|e| {
-            !(e.depth() == unit_depth
-                && e.file_type().is_dir()
-                && excludes.excludes_unit_dir(e.path()))
+            if !e.file_type().is_dir() {
+                return true;
+            }
+            if e.depth() == unit_depth {
+                return !excludes.excludes_unit_dir(e.path());
+            }
+            !(e.depth() < unit_depth && excludes.dir_self_pattern(e.path()).is_some())
         });
     for entry in walk {
         if access.unreadable.len() >= SHOWN {
@@ -312,6 +322,45 @@ mod tests {
         for d in ["a", "b", "skipped"] {
             chmod(&root.join(d), 0o755);
         }
+    }
+
+    /// review11 A2 (item 360): above `unit_depth`, an unreadable folder named
+    /// by a DIRECTORY exclude (`lost+found/`) is skipped, as sync's walk skips
+    /// it; a plain pattern (`*.partial`) does not exclude what lies below, so
+    /// the same unreadable folder stays refused.
+    #[test]
+    fn an_excluded_unreadable_folder_above_the_unit_depth_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        if !modes_bind(&root) {
+            eprintln!("SKIPPED: directory modes do not bind this user (root?)");
+            return;
+        }
+        std::fs::create_dir_all(root.join("show/ep1")).unwrap();
+        std::fs::create_dir_all(root.join("lost+found")).unwrap();
+        std::fs::create_dir_all(root.join("x.partial")).unwrap();
+        chmod(&root.join("lost+found"), 0o000);
+        chmod(&root.join("x.partial"), 0o000);
+        let with = |exclude: &[&str]| {
+            let mut c = lib(&root, false);
+            c.unit_depth = 2;
+            c.exclude = exclude.iter().map(|s| s.to_string()).collect();
+            check(&root, &c).grant()
+        };
+        let dir_pattern = with(&["lost+found/", "x.partial/"]);
+        let nothing = with(&[]);
+        let plain = with(&["lost+found/", "*.partial"]);
+        for d in ["lost+found", "x.partial"] {
+            chmod(&root.join(d), 0o755);
+        }
+        assert!(dir_pattern.is_none(), "{dir_pattern:?}");
+        // Positive controls: no exclude refuses both; a plain pattern still
+        // refuses the folder it names.
+        let nothing = nothing.expect("both unreadable");
+        assert!(nothing.contains("lost+found"), "{nothing}");
+        let plain = plain.expect("x.partial is only excluded by name");
+        assert!(plain.contains("x.partial"), "{plain}");
+        assert!(!plain.contains("lost+found"), "{plain}");
     }
 
     #[test]
