@@ -268,7 +268,7 @@ if [ -n "$TAPE_NICE" ] && [ -n "$TAPE_IONICE" ]; then
 fi
 # What the wrapper bakes in: the validated, normalised form ('-c2 -n0'), or nothing.
 IONICE_ARGS=""; [ -z "$IO_CLASS" ] || IONICE_ARGS="-c$IO_CLASS${IO_PRIO:+ -n$IO_PRIO}"
-case "$SVC_USER$BIN" in *\'* | *\"* | *\\* | *\$* | *\`* | *\|* | *\&*) die "the service user and the binary path may not contain quotes, backslashes, \$, backticks, | or & (they are baked into $WRAPPER_PATH)" ;; esac
+case "$SVC_USER$BIN" in *\'* | *\"* | *\\* | *\$* | *\`* | *\|* | *\&* | *%*) die "the service user and the binary path may not contain quotes, backslashes, \$, backticks, |, & or % (they are baked into $WRAPPER_PATH)" ;; esac
 # The wrapper bakes the home inside single quotes (TAPECTL_HOME_DIR='...'): a quote ends them.
 case "${TAPECTL_HOME_DIR:-}" in *\'*) die "the tapectl home '$TAPECTL_HOME_DIR' contains a single quote, which the wrapper $WRAPPER_PATH (it bakes the path inside single quotes) cannot carry" ;; esac
 
@@ -288,6 +288,12 @@ THOME="${TAPECTL_HOME_DIR:-$SVC_HOME/.tapectl}"
 # The pointer holds this path, and tapectl refuses a relative one.
 case "$THOME" in /*) ;; *) die "the tapectl home '$THOME' is not an absolute path — pass absolute --home / --tapectl-home" ;; esac
 for p in "$SVC_HOME" "$THOME" "$BACKUP_DIR" "$BIN"; do case "$p" in *[[:space:]]*) die "path '$p' contains whitespace, which systemd's Environment= and ReadWritePaths= would split" ;; esac; done
+# systemd reads quotes and % specifiers in Environment= and ReadWritePaths=: a quote
+# drops the line (a warning at daemon-reload only) or is stripped silently, and a
+# % expands (review12 A1, ADR-0012 item 361). Refuse them by name, before any render.
+for p in "$SVC_HOME" "$THOME" "$BACKUP_DIR"; do
+  case "$p" in *\'* | *\"* | *%*) die "path '$p' contains a quote or %, which systemd reads in Environment= and ReadWritePaths= (quotes are stripped or drop the line, % expands as a specifier)" ;; esac
+done
 # These are substituted into the units with sed (`s|...|$p|`), where | & and \
 # are special: refuse them by name, as the user and binary are refused above (#470).
 for p in "$SVC_HOME" "$THOME" "$BACKUP_DIR" "$LIBDIR" "${TAPECTL_HOME_DIR:-}"; do
