@@ -2701,12 +2701,7 @@ pub fn run(
             }
             let seal = write::volume_abort(conn, label, yes)?;
             if json_output {
-                crate::render::print_json(&serde_json::json!({
-                    "label": label,
-                    "status": "aborted",
-                    "seal_recorded": seal.seal_recorded(),
-                    "reconfirmable": seal == write::AbortSeal::SealedReconfirmable,
-                }));
+                crate::render::print_json(&abort_json(label, &seal));
             } else {
                 println!("{}", write::abort_done_message(label, &seal));
             }
@@ -5789,9 +5784,56 @@ fn staged_plan_rows(
     Ok(rows)
 }
 
+/// `volume abort --json`: one object. An unsealed volume the catalog no
+/// longer holds as a write target (retired, quarantined, erased) also says
+/// `writable: false`, since `seal_recorded: false` alone reads as "write it
+/// again" (review10 A8, ADR-0012 item 360 Q99); no other outcome carries it.
+fn abort_json(label: &str, seal: &write::AbortSeal) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "label": label,
+        "status": "aborted",
+        "seal_recorded": seal.seal_recorded(),
+        "reconfirmable": *seal == write::AbortSeal::SealedReconfirmable,
+    });
+    if matches!(seal, write::AbortSeal::UnsealedNotWritable { .. }) {
+        v["writable"] = serde_json::Value::Bool(false);
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// review10 A8 (item 360 Q99): `writable: false` only on the one outcome
+    /// whose volume cannot be written again; the others keep their four keys.
+    #[test]
+    fn abort_json_says_writable_false_only_for_an_unwritable_unsealed_volume() {
+        use crate::volume::write::AbortSeal;
+        for held_as in ["retired", "quarantined", "erased"] {
+            let v = abort_json(
+                "L6-0001",
+                &AbortSeal::UnsealedNotWritable {
+                    held_as: held_as.into(),
+                },
+            );
+            assert_eq!(v["writable"], false, "{held_as}: {v}");
+            assert_eq!(v["seal_recorded"], false, "{v}");
+            assert_eq!(v["reconfirmable"], false, "{v}");
+        }
+        // Positive control: every other outcome has no such key.
+        for seal in [
+            AbortSeal::Unsealed,
+            AbortSeal::SealedReconfirmable,
+            AbortSeal::SealedNotReconfirmable {
+                status: "sealed".into(),
+            },
+        ] {
+            let v = abort_json("L6-0001", &seal);
+            assert!(v.get("writable").is_none(), "{seal:?}: {v}");
+            assert_eq!(v["status"], "aborted", "{v}");
+        }
+    }
 
     /// ADR-0012 item 220: `volume identify --json` is one object carrying
     /// File 0's identity, the catalog's status, the cartridge's serial and
