@@ -791,11 +791,17 @@ next one at a prompt (see step 5).
    under `$TMPDIR` for the modes that only read; `--work DIR` puts it on another disk. It
    holds the decrypted envelopes too, the unit's file table among them: a unit of millions
    of files has a table of hundreds of MiB. The script measures this before it reads any
-   slice and stops with `not enough disk space` if it will not fit (`--no-space-check` skips
-   the check). Do not restore into `/tmp`, which is RAM on many systems.
+   slice and stops with `FATAL: … <dir> has N bytes free and this needs about M. Nothing has
+   been read from a slice yet.` if it will not fit (`--no-space-check` skips the check). Do not restore into `/tmp`, which is RAM on many systems.
 
-   **`--to` must be empty or new.** The script refuses a directory with anything in it. To
-   finish a restore that stopped part way, run the same command again with `--overwrite`.
+   **`--to` must be empty or new, for a fresh run.** The script refuses a directory with
+   anything in it, except one that holds the damaged-file list an earlier run of the same
+   unit left. To finish a restore that stopped part way (a full destination, for one), free
+   the space and run the same command again, without `--overwrite`: it continues from that
+   list and restores only what it names. If the full destination left no list, the script
+   says so and `--overwrite` restores the unit again over what is there; with several units
+   in one run, `--overwrite` would restore the finished ones again too, so follow the
+   command the script prints.
 
    **Several units, or one file.** `--all` restores every unit of the envelope, and
    `--unit` may repeat; each goes to `--to/UNIT`, in one pass along the tape. `--list --key

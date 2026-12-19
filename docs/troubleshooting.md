@@ -2992,7 +2992,7 @@ second Ctrl-C stops it, the same way the first would have: exit 130, the member 
 removed, and the work directory goes. Nothing is left half-restored either way. A SIGTERM or a
 SIGHUP (a shutdown, a dropped ssh session) is not affected.
 
-### RESTORE.sh: not enough disk space, or OUT OF DISK SPACE
+### RESTORE.sh: `… bytes free and this needs about …`, `the destination … is full`, `… cannot take it: it is full, or not writable`
 
 ```text
 FATAL: unit <unit> needs its files, and the work directory one slice twice: /restore has 8589934592 bytes
@@ -3013,10 +3013,43 @@ this after it has picked the version and before it reads any slice. Free space, 
 choose a larger disk with `--to` or `--work`. `--no-space-check` skips the check, for a
 compressed or thin-provisioned filesystem that holds more than `df` reports.
 
-If the disk fills anyway, the message says the work directory "cannot take it: it is
-full, or not writable" and that nothing on the tape is wrong. That is not a tape or
-key problem: free space (or give `--work DIR` on a larger disk) and run the same
-command again with `--overwrite`, since `--to` now holds part of the unit.
+If the disk fills anyway, the script says so in one of three ways, and each says
+that nothing on the tape is wrong. A failed write of the work directory ends the run
+with `FATAL: …` and `The work directory <dir> cannot take it: it is full, or not
+writable.` (with `It is on the destination's disk` when that directory is inside
+`--to`); a failed write of the restored files or the damaged-file list ends it with
+`The destination <dir> cannot take it: it is full, or not writable.`; and when `tar`
+itself finds the destination full, the restore finishes as
+`RESTORE INCOMPLETE: the destination <dir> is full: <text>. Nothing on the tape is
+wrong: the files not restored are not damaged on the tape, they found no room.` It
+then says `Free space there: a unit of many small files takes more room than its
+bytes (allow at least 4 KiB more for each file). Then:` and prints what to run.
+These are not tape or key problems: free space (or give `--work DIR` on a larger
+disk) and run the same command again, as it says. **Do not add `--overwrite` unless
+the script says to.** The run that stopped left the damaged-file list in the unit's
+directory, and the same command, run again without `--overwrite`, continues from that
+list and restores only what it names. `--to` has to be empty or new only for a fresh
+run. Only when that run says the directory holds no damaged-file list (the
+refusals below), or the verdict itself says so, is `--overwrite` the way, and it
+restores the unit again over what is there. With several units in one run,
+`--overwrite` would restore the units that are finished a second time as well, so
+follow the command the verdict prints for the units that did not come out whole.
+
+### RESTORE.sh: `… is not empty and holds no damaged-file list`, `… the damaged-file list in it is not this unit's and version's`
+
+```text
+FATAL: <dir> is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. <units that do hold one, if any>Restore into an empty or new directory, or give --overwrite to replace files that are there.
+FATAL: <dir> is not empty, and the damaged-file list in it is not this unit's and version's. Restore into an empty or new directory, or give --overwrite to replace files that are there.
+```
+
+The script continues an earlier run only from the `.tapectl-damaged-files.txt` that run
+left in the unit's directory. A directory with files but no such list (a restore that
+finished, one made by hand, or another unit's directory) is refused for the unit,
+and the first message names the units under `--to` that do hold a list, which are the
+ones a rerun can continue. A directory whose list names another unit or another
+version is refused the same way. Restore into an empty or new directory, or give
+`--overwrite` if you mean to replace what is there; run the command again for a unit
+that stopped short without `--overwrite`.
 
 **The work directory also holds the envelopes.** Everything else the script decrypts
 goes there too: the operator's `catalog.db` and each unit's file table, which grow
@@ -3242,7 +3275,7 @@ naming the envelope and its copies' positions, and records every unit (`--json`:
 `unreadable_tenant_envelopes`). In every case RESTORE.sh (tape file 2) with the
 owner's key or the escrow key restores what still opens.
 
-### RESTORE.sh: `this tape is layout_version N`
+### RESTORE.sh: `this is a tapectl volume of Layout N`
 
 ```text
 FATAL: this is a tapectl volume of Layout 2 (magic ...), label <label>. This RESTORE.sh reads Layout 3 only.
