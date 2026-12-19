@@ -1964,8 +1964,9 @@ do_find_envelope() {
 
 # $WORK/chosen.txt: one units.txt row for each unit to restore or list. With
 # "listing", several units are not refused; with "whole" (a restore of whole
-# units), a named unit that is lost is left to lost_units, which names it.
-choose_units() { # [listing|whole]
+# units), a named unit that is lost is left to lost_units, which names it;
+# "path" is a restore of named paths.
+choose_units() { # listing|whole|path
   local u
   : >"$WORK/want.txt"
   for u in ${UNITS[@]+"${UNITS[@]}"}; do printf '%s\n' "$u" >>"$WORK/want.txt"; done
@@ -1994,7 +1995,7 @@ choose_units() { # [listing|whole]
     fi
   done
   if [ -n "$LOST_UNITS" ] && { [ ! -s "$WORK/chosen.txt" ] || { [ ${#UNITS[@]} -gt 0 ] && [ "${1:-}" != whole ]; }; }; then
-    die "$(lost_words)"
+    die "$(lost_words "$1")"
   fi
   if [ ! -s "$WORK/chosen.txt" ]; then
     die "the envelope(s) your key opened hold no unit${VERSION:+ of version $VERSION}."
@@ -4391,19 +4392,32 @@ find_lost_units() {
   done < <(sort "$WORK/lost.units")
 }
 
-# What is said of the units in LOST_UNITS. The remedy names a directory of
-# their own: --to itself holds what a run restored, and is refused (item 360,
-# Q103).
-lost_words() {
+# What is said of the units in LOST_UNITS, by the mode that meets them. A
+# whole-unit run that goes on with the others names a directory of their own:
+# --to holds what it restored, and is refused (item 360, Q103). A run they
+# stop before anything is done is the same command on another copy: a fresh
+# run or a continuation, of whole units or of named paths; a listing can also
+# name only the other units (item 361).
+lost_words() { # going|whole|path|listing
   local damaged=""
   if [ "$DAMAGED_ENVELOPES" -gt 0 ]; then damaged=" ($DAMAGED_ENVELOPES envelope(s) on this tape are DAMAGED: see the WARNING and NOTE lines above)"; fi
-  printf '%s' "unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table$damaged: nothing of them can be restored from this tape. Restore each from another copy of this tape into a new or empty directory: --unit NAME --to DIR/NAME."
+  printf '%s' "unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table$damaged: "
+  case $1 in
+  going) printf '%s' "nothing of them can be restored from this tape. Restore each from another copy of this tape into a new or empty directory: --unit NAME --to DIR/NAME." ;;
+  path) printf '%s' "none of their files can be restored from this tape, and nothing was restored. Run the same command on another copy of this tape: it restores the named path(s)." ;;
+  listing)
+    printf '%s' "their files cannot be listed from this tape, and nothing was listed. Run the same command on another copy of this tape"
+    if [ -s "$WORK/chosen.txt" ]; then printf '%s' ", or name only the other unit(s) here."; else printf '%s' "."; fi
+    ;;
+  *) printf '%s' "nothing of them can be restored from this tape, and nothing was restored. Run the same command on another copy of this tape: it restores them, or continues from the damaged-file list of a run of them that stopped short." ;;
+  esac
 }
 
+# The WARNING of a whole-unit run that goes on with the units that are here
+# (choose_units found LOST_UNITS just before).
 lost_units() {
-  find_lost_units
   [ -n "$LOST_UNITS" ] || return 0
-  warn "$(lost_words)"
+  warn "$(lost_words going)"
 }
 
 do_restore() {
@@ -4425,7 +4439,7 @@ do_restore() {
   if [ -n "$PATHS_FROM" ]; then
     do_repair
   elif [ ${#PATHS[@]} -gt 0 ]; then
-    choose_units
+    choose_units path
     [ "$(wc -l <"$WORK/chosen.txt" | tr -d ' ')" -eq 1 ] || die "--path names files of one unit: more than one unit matched"
     do_paths
   else

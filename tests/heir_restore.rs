@@ -14264,3 +14264,144 @@ fn the_command_a_refused_continuation_names_runs_when_a_unit_is_lost() {
     assert_eq!(o.code, 0, "{}", o.all());
     assert_restored(t, UNIT_A, &into);
 }
+
+/// The remedy a lost unit's whole-run WARNING and verdict give.
+const LOST_INTO_DIR: &str = "--unit NAME --to DIR/NAME";
+
+/// Item 361 (R3): a run stopped by a lost unit before anything is restored is
+/// told to run the same command on another copy, never to restore the unit
+/// into `DIR/NAME`: here the continuation of a unit whose first run stopped
+/// short. The same command on a good copy then continues it.
+#[test]
+fn a_continuation_of_a_lost_unit_is_told_to_run_the_same_command_on_another_copy() {
+    let t = two();
+    let copy1 = Heir::of(t);
+    copy1.flip(slice_pos(t, UNIT_B, 1), 300);
+    let ke1 = key(&copy1, Who::Escrow);
+    let into = copy1.dest("r").join(UNIT_B);
+    let args = |k: &str| {
+        vec![
+            "--restore".to_string(),
+            "--key".into(),
+            k.into(),
+            "--to".into(),
+            dest_str(&into).into(),
+            "--unit".into(),
+            UNIT_B.into(),
+        ]
+    };
+    let run = |h: &Heir, k: &str| {
+        let a = args(k);
+        h.run(&a.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let o = run(&copy1, &ke1);
+    assert_eq!(o.code, 1, "copy 1: a slice is damaged: {}", o.all());
+    assert!(
+        into.join(".tapectl-damaged-files.txt").is_file(),
+        "{}",
+        o.all()
+    );
+    let copy2 = with_envelope_pair_flipped(t, tenant_b_envelope(t));
+    let o = run(&copy2, &key(&copy2, Who::Escrow));
+    assert_eq!(o.code, 1, "{}", o.all());
+    let fatal = o
+        .stderr
+        .lines()
+        .find(|l| l.starts_with("FATAL:") && l.contains(LOST_WORDS))
+        .unwrap_or_else(|| panic!("no FATAL names {UNIT_B} as lost: {}", o.all()));
+    assert!(fatal.contains(UNIT_B), "{fatal}");
+    assert!(
+        fatal.contains("Run the same command on another copy of this tape"),
+        "{fatal}"
+    );
+    assert!(!fatal.contains(LOST_INTO_DIR), "{fatal}");
+    assert!(
+        into.join(".tapectl-damaged-files.txt").is_file(),
+        "the list is kept"
+    );
+    // The same command on a good copy continues it.
+    let copy3 = Heir::of(t);
+    let o = run(&copy3, &key(&copy3, Who::Escrow));
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_B, &into);
+}
+
+/// Item 361 (R3): `--path` of a lost unit is told that none of its files can
+/// be restored from this copy, and to run the same command on another, never
+/// to restore the whole unit into `DIR/NAME`.
+#[test]
+fn a_path_of_a_lost_unit_is_told_to_run_the_same_command_on_another_copy() {
+    let t = two();
+    let probe = Heir::of(t);
+    let in_b = list_rows(&probe, &key(&probe, Who::TenantB), UNIT_B)
+        .into_iter()
+        .find(|r| r.0 == "f" && !r.3.contains('\\'))
+        .expect("a file of unit B")
+        .3;
+    let h = with_envelope_pair_flipped(t, tenant_b_envelope(t));
+    let dest = h.dest("out");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::Escrow),
+        "--to",
+        dest_str(&dest),
+        "--unit",
+        UNIT_B,
+        "--path",
+        &in_b,
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let fatal = o
+        .stderr
+        .lines()
+        .find(|l| l.starts_with("FATAL:") && l.contains(LOST_WORDS))
+        .unwrap_or_else(|| panic!("no FATAL names {UNIT_B} as lost: {}", o.all()));
+    assert!(
+        fatal.contains("none of their files can be restored from this tape"),
+        "{fatal}"
+    );
+    assert!(
+        fatal.contains("Run the same command on another copy of this tape"),
+        "{fatal}"
+    );
+    assert!(!fatal.contains(LOST_INTO_DIR), "{fatal}");
+}
+
+/// Item 361 (R3): `--list` that names a lost unit stops, as before, but says
+/// their files cannot be listed from this copy and gives the listing's own
+/// way on (the same command on another copy, or the other units alone), never
+/// a restore into `DIR/NAME`. The control: `--list --unit UNIT_A` alone lists.
+#[test]
+fn a_list_that_names_a_lost_unit_says_it_cannot_be_listed_here() {
+    let t = two();
+    let h = with_envelope_pair_flipped(t, tenant_b_envelope(t));
+    let ke = key(&h, Who::Escrow);
+    let o = h.run(&["--list", "--key", &ke, "--unit", UNIT_A, "--unit", UNIT_B]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let fatal = o
+        .stderr
+        .lines()
+        .find(|l| l.starts_with("FATAL:") && l.contains(LOST_WORDS))
+        .unwrap_or_else(|| panic!("no FATAL names {UNIT_B} as lost: {}", o.all()));
+    assert!(
+        fatal.contains("their files cannot be listed from this tape"),
+        "{fatal}"
+    );
+    assert!(
+        fatal.contains(
+            "Run the same command on another copy of this tape, or name only the other unit(s)"
+        ),
+        "{fatal}"
+    );
+    assert!(!fatal.contains(LOST_INTO_DIR), "{fatal}");
+    assert!(!fatal.contains("restored"), "{fatal}");
+    // Control: the unit that is here is listed alone.
+    let o = h.run(&["--list", "--key", &ke, "--unit", UNIT_A]);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert!(
+        o.stdout.contains(&format!("Unit {UNIT_A} ")),
+        "control: {}",
+        o.all()
+    );
+}
