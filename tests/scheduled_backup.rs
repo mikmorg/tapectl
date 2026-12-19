@@ -276,7 +276,7 @@ fn render_with(option: &str, value: &str) -> (Option<i32>, String, TempDir) {
             thome = "/srv/clean-home".into();
         }
         "--tapectl-home" => thome = value.to_string(),
-        "--backup-dir" => backup = value.to_string(),
+        "--backup-dir" => backup = value.replace("{t}", &thome),
         "--tapectl" => bin = value.to_string(),
         _ => unreachable!(),
     }
@@ -326,6 +326,82 @@ fn a_path_systemd_would_reread_is_refused_by_name() {
             !dir.path().join("r").join("tapectl-backup.service").exists(),
             "{opt} {val}: nothing rendered: {text}"
         );
+    }
+}
+
+/// Review14 F1: a relative `--backup-dir` cannot work. systemd ignores a
+/// relative `ReadWritePaths=` entry, and the backup unit runs from `/` on a
+/// read-only root, so every nightly run would fail while the install said
+/// it succeeded. It is refused by its reason, before anything is rendered,
+/// and so is a backup directory inside the tapectl home.
+#[test]
+fn a_relative_or_inside_the_home_backup_dir_is_refused() {
+    for val in ["backups", "srv/local_backup/tapectl", "./backups"] {
+        let (code, text, dir) = render_with("--backup-dir", val);
+        assert_ne!(code, Some(0), "{val}: {text}");
+        assert!(
+            text.contains("must be an absolute path"),
+            "{val} gives the reason: {text}"
+        );
+        assert!(
+            !dir.path().join("r").join("tapectl-backup.service").exists(),
+            "{val}: nothing rendered: {text}"
+        );
+    }
+    let (code, text, dir) = render_with("--backup-dir", "{t}/backups");
+    assert_ne!(code, Some(0), "{text}");
+    assert!(
+        text.contains("is inside the tapectl home"),
+        "gives the reason: {text}"
+    );
+    assert!(!dir.path().join("r").join("tapectl-backup.service").exists());
+}
+
+/// Review14 F2: the tape-priority knobs are checked in the shapes nice(1),
+/// ionice(1) and systemd all accept, by the definition first-run.sh shares
+/// (`scripts/lib/install-values.sh`), so the two scripts refuse the same set.
+#[test]
+fn the_tape_priority_shapes_are_refused_by_reason() {
+    let run = |nice: &str, ionice: &str| {
+        let dir = TempDir::new().unwrap();
+        let out = Command::new("bash")
+            .arg("scripts/install-systemd.sh")
+            .arg("--render-dir")
+            .arg(dir.path().join("r"))
+            .args(["--user", "tapectl-render-test-nobody", "--home"])
+            .arg(dir.path().join("svc"))
+            .args(["--backup-dir", "/srv/backups-render-test"])
+            .args(["--tapectl", "/usr/local/bin/tapectl"])
+            .args(["--tape-nice", nice, "--tape-ionice", ionice])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("bash must be available");
+        (
+            out.status.code(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+    let cases = [
+        ("-21", "-c2 -n0", "must be an integer from -20 to 19"),
+        ("-10", "-c2", "needs -n LEVEL"),
+        ("-10", "-c3 -n7", "takes no -n level"),
+        ("-10", "-c0", "needs -c 1 (realtime)"),
+        ("-10", "-n4", "needs -c 1 (realtime)"),
+        ("-10", "-c2 -n9", "-n must be 0-7"),
+        ("-10", "-x", "takes only -c CLASS and -n LEVEL"),
+    ];
+    for (nice, ionice, why) in cases {
+        let (code, text) = run(nice, ionice);
+        assert_ne!(code, Some(0), "{nice} {ionice}: {text}");
+        assert!(text.contains(why), "{nice} {ionice}: {why}: {text}");
+    }
+    for (nice, ionice) in [("-10", "-c2 -n0"), ("-10", "-c3"), ("", "-c9"), ("0", "")] {
+        let (code, text) = run(nice, ionice);
+        assert_eq!(code, Some(0), "{nice:?} {ionice:?} renders: {text}");
     }
 }
 
