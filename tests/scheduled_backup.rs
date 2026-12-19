@@ -256,6 +256,80 @@ fn a_tapectl_home_with_a_single_quote_is_refused() {
     assert!(!dir.path().join("r").join("tapectl-backup.service").exists());
 }
 
+/// The installer's `--render-dir` run with one path option set to `value`
+/// (the others clean): the exit code, the text, and the render directory.
+fn render_with(option: &str, value: &str) -> (Option<i32>, String, TempDir) {
+    let dir = TempDir::new().unwrap();
+    let svc = dir.path().join("svc");
+    let mut cmd = Command::new("bash");
+    cmd.arg("scripts/install-systemd.sh")
+        .arg("--render-dir")
+        .arg(dir.path().join("r"))
+        .args(["--user", "tapectl-render-test-nobody"]);
+    let mut home = svc.to_string_lossy().into_owned();
+    let mut thome = format!("{home}/.tapectl-h");
+    let mut backup = "/srv/backups-render-test".to_string();
+    let mut bin = "/usr/local/bin/tapectl".to_string();
+    match option {
+        "--home" => {
+            home = value.replace("{d}", &home);
+            thome = "/srv/clean-home".into();
+        }
+        "--tapectl-home" => thome = value.to_string(),
+        "--backup-dir" => backup = value.to_string(),
+        "--tapectl" => bin = value.to_string(),
+        _ => unreachable!(),
+    }
+    let out = cmd
+        .args(["--home", &home, "--tapectl-home", &thome])
+        .args(["--backup-dir", &backup, "--tapectl", &bin])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("bash must be available");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code(), text, dir)
+}
+
+/// systemd reads quotes and `%` specifiers in `Environment=` and
+/// `ReadWritePaths=`: a path carrying one loses the line or changes silently,
+/// while the install says it succeeded. Refused by name before anything is
+/// rendered (review12 A1, ADR-0012 item 361).
+#[test]
+fn a_path_systemd_would_reread_is_refused_by_name() {
+    let cases = [
+        ("--backup-dir", "/srv/o'neill-backups", "'"),
+        ("--backup-dir", "/srv/\"q\"-backups", "\""),
+        ("--backup-dir", "/srv/%h/backups", "%"),
+        ("--tapectl-home", "/srv/\"q\"-home", "\""),
+        ("--tapectl-home", "/srv/%h-home", "%"),
+        ("--home", "{d}/o'neill", "'"),
+        ("--home", "{d}/\"q\"", "\""),
+        ("--home", "{d}/%h", "%"),
+        ("--tapectl", "/usr/local/%h/tapectl", "%"),
+    ];
+    for (opt, val, ch) in cases {
+        let (code, text, dir) = render_with(opt, val);
+        assert_ne!(code, Some(0), "{opt} {val}: {text}");
+        assert!(text.contains(ch), "{opt} {val} names the character: {text}");
+        assert!(
+            !dir.path().join("r").join("tapectl-backup.service").exists(),
+            "{opt} {val}: nothing rendered: {text}"
+        );
+    }
+}
+
+/// Positive control for the refusals above: clean paths still render.
+#[test]
+fn clean_paths_still_render() {
+    let (code, text, dir) = render_with("--backup-dir", "/srv/backups-render-test");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(dir.path().join("r").join("tapectl-backup.service").exists());
+}
+
 /// The installer run for real or dry (`--dry-run` in `args`) against a
 /// scratch "installed" unit directory (`TAPECTL_UNIT_DIR`) whose
 /// `tapectl-backup.service` names `installed` (none when `None`), with stubs
