@@ -310,11 +310,18 @@ fn a_path_systemd_would_reread_is_refused_by_name() {
         ("--home", "{d}/\"q\"", "\""),
         ("--home", "{d}/%h", "%"),
         ("--tapectl", "/usr/local/%h/tapectl", "%"),
+        ("--tapectl-home", "/srv/it's-home", "'"),
     ];
     for (opt, val, ch) in cases {
         let (code, text, dir) = render_with(opt, val);
         assert_ne!(code, Some(0), "{opt} {val}: {text}");
         assert!(text.contains(ch), "{opt} {val} names the character: {text}");
+        // Every message quotes the path, so the reason is what tells them apart:
+        // one systemd cause gets one explanation, whichever option carried it.
+        assert!(
+            text.contains("systemd reads"),
+            "{opt} {val} gives the systemd reason: {text}"
+        );
         assert!(
             !dir.path().join("r").join("tapectl-backup.service").exists(),
             "{opt} {val}: nothing rendered: {text}"
