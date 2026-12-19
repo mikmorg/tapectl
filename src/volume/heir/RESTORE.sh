@@ -1962,8 +1962,10 @@ do_find_envelope() {
 
 # ---- choosing units ----
 
-# $WORK/chosen.txt: one units.txt row for each unit to restore or list.
-choose_units() { # [listing]: with it, several units are not refused
+# $WORK/chosen.txt: one units.txt row for each unit to restore or list. With
+# "listing", several units are not refused; with "whole" (a restore of whole
+# units), a named unit that is lost is left to lost_units, which names it.
+choose_units() { # [listing|whole]
   local u
   : >"$WORK/want.txt"
   for u in ${UNITS[@]+"${UNITS[@]}"}; do printf '%s\n' "$u" >>"$WORK/want.txt"; done
@@ -1979,17 +1981,25 @@ choose_units() { # [listing]: with it, several units are not refused
     }
     END { for (n in row) print row[n] }
   ' "$WORK/want.txt" "$WORK/units.txt" | sort -t'|' -k3,3 >"$WORK/chosen.txt"
+  # A unit the envelopes list that no envelope the key opened gives a file
+  # table for is lost, never "not in" them: the operator envelope lists it
+  # (item 360, Q103).
+  find_lost_units
   for u in ${UNITS[@]+"${UNITS[@]}"}; do
     if ! WANT_UNIT="$u" awk -F'|' '($3 "") == (ENVIRON["WANT_UNIT"] "") { f = 1 } END { exit f ? 0 : 1 }' "$WORK/chosen.txt"; then
+      if WANT_UNIT="$u" awk '($0 "") == (ENVIRON["WANT_UNIT"] "") { f = 1 } END { exit f ? 0 : 1 }' "$WORK/lost.units"; then continue; fi
       echo "FATAL: unit '$(safe_str "$u")'${VERSION:+ version $VERSION} is not in the envelope(s) your key opened. Units there:" >&2
       awk -F'|' '$9 != "" { printf "         %s  version %s\n", $3, $4 }' "$WORK/units.txt" >&2
       exit 1
     fi
   done
+  if [ -n "$LOST_UNITS" ] && { [ ! -s "$WORK/chosen.txt" ] || { [ ${#UNITS[@]} -gt 0 ] && [ "${1:-}" != whole ]; }; }; then
+    die "$(lost_words)"
+  fi
   if [ ! -s "$WORK/chosen.txt" ]; then
     die "the envelope(s) your key opened hold no unit${VERSION:+ of version $VERSION}."
   fi
-  if [ -z "${1:-}" ] && [ "$ALL" = 0 ] && [ ${#UNITS[@]} -eq 0 ] && [ "$(wc -l <"$WORK/chosen.txt")" -gt 1 ]; then
+  if [ "${1:-}" != listing ] && [ "$ALL" = 0 ] && [ ${#UNITS[@]} -eq 0 ] && [ "$(wc -l <"$WORK/chosen.txt")" -gt 1 ]; then
     echo "FATAL: multiple units found; specify one with --unit NAME, or --all. Units:" >&2
     awk -F'|' '{ printf "         %s  version %s\n", $3, $4 }' "$WORK/chosen.txt" >&2
     exit 1
@@ -3795,21 +3805,13 @@ M_START=() M_END=() M_SLICE=() M_LAST=() M_PATH=()
 NM=0
 ABSENT_LEFT=0 # the members left out because a slice is not on the cartridge
 
-# Is slice $1 on this tape whole: planned here and at or before the seal's
-# ended_after (a range holds some of a unit's slices, a short tape fewer)?
-slice_here() { # <slice number>
-  [ -n "${SL_HERE[$1]:-}" ]
-}
-
 # Load the rows of $1 (table rows, stream order) as the members to feed, each
 # with the slice it begins in and the slice its last byte is in. A member whose
-# slices are not all on this tape is not fed: its path goes to
-# $WORK/absent.paths and it stays damaged.
+# slices are not all on this tape is fed too: the cartridge is asked for.
 load_members() { # <rows file>
-  local slice start end path k last here
+  local slice start end path last
   M_START=() M_END=() M_SLICE=() M_LAST=() M_PATH=()
   NM=0
-  : >"$WORK/absent.paths"
   while IFS=$'\t' read -r _ slice start end _ _ path _; do
     is_uint "$slice" && is_uint "$start" && is_uint "$end" || die "the file table of unit $(safe_str "$U_NAME") has a row with a number that is not one (path $(safe_str "$path"))"
     slice=$((10#$slice)) start=$((10#$start)) end=$((10#$end))
@@ -3822,16 +3824,6 @@ load_members() { # <rows file>
       [ "$last" -lt "$NSL" ] || die "the file table of unit $(safe_str "$U_NAME") puts $(safe_str "$path") past the last slice. The envelope is damaged; try another copy of this tape."
       last=$((last + 1))
     done
-    # With no cartridge to ask for, a member whose slices are not all here is
-    # listed now; otherwise it is fed, and the cartridge is asked for.
-    here=1
-    if [ "$GAVE_UP" = 1 ]; then
-      for ((k = slice; k <= last; k++)); do slice_here "$k" || here=0; done
-    fi
-    if [ "$here" = 0 ]; then
-      printf '%s\n' "$path" >>"$WORK/absent.paths"
-      continue
-    fi
     NM=$((NM + 1))
     M_START[$NM]=$start
     M_END[$NM]=$end
@@ -4080,7 +4072,10 @@ restore_paths() { # <destination> <how>
   # A hard-linked name brings the first name of its file, which is restored
   # first and replaces what is there. Without --overwrite a first name that is
   # here and is not the file the table holds is refused (item 359, Q95). It is
-  # hashed here, with the file check or without it.
+  # hashed here, with the file check or without it. One that is the file is
+  # not fed again (item 360, Q102): tar would unlink it to write it anew, and
+  # a later slice of it that failed its hash would leave it removed.
+  : >"$WORK/skip.paths"
   if [ "$how" = path ] && [ "$OVERWRITE" = 0 ] && [ -s "$WORK/brought.paths" ]; then
     local bk bsz bsha
     fresh_list "$WORK/brought.rows"
@@ -4094,6 +4089,7 @@ restore_paths() { # <destination> <how>
         [ "$(sha_of_file "$dest/$REPLY" 2>/dev/null || true)" != "$bsha" ]; then
         die "$(visible_text "$p") is already in $(safe_str "$dest") and is not the file the table holds: it is the first name of a hard-linked path named, which is restored first and would replace it. Give --overwrite to replace it (nothing has been read from a slice)."
       fi
+      printf '%s\n' "$p" >>"$WORK/skip.paths"
     done <"$WORK/brought.rows"
   fi
   # A folder names its own entry only: its mode, owner and times, nothing under it.
@@ -4103,11 +4099,12 @@ restore_paths() { # <destination> <how>
   fi
   if [ "$how" = continue ] && [ -s "$WORK/brought.paths" ]; then
     # A first name that is already here and passes is not fed again.
-    : >"$WORK/skip.paths"
     while IFS= read -r p; do
       unesc "$p"
       if [ -f "$dest/$REPLY" ]; then printf '%s\n' "$p" >>"$WORK/skip.paths"; fi
     done <"$WORK/brought.paths"
+  fi
+  if [ -s "$WORK/skip.paths" ]; then
     write_held "$WORK/wanted.rows.new" "the list of the rows to feed" \
       awk -F'\t' 'FILENAME == ARGV[1] { skip[$0] = 1; next } !(($7 "") in skip)' "$WORK/skip.paths" "$WORK/wanted.rows"
     mv "$WORK/wanted.rows.new" "$WORK/wanted.rows"
@@ -4123,9 +4120,6 @@ restore_paths() { # <destination> <how>
   say ">>> Unit $(safe_str "$U_NAME") version $U_VER: $npaths path(s) by the file table, into $dest"
   if [ -s "$WORK/brought.paths" ]; then
     note "$(wc -l <"$WORK/brought.paths" | tr -d ' ') hard link(s) among them are made from the first name of the file, which is restored first and is checked too."
-  fi
-  if [ -s "$WORK/absent.paths" ]; then
-    note "$(wc -l <"$WORK/absent.paths" | tr -d ' ') of the paths lie in slices this tape does not hold whole (a unit across cartridges, or a tape that ended early): they are not read here and stay on the list."
   fi
   : >"$WORK/bad.slices"
   : >"$WORK/left.out"
@@ -4170,7 +4164,7 @@ restore_paths() { # <destination> <how>
     [ -z "$DEST_FULL" ] || break
   done
   # Counted: a path left out for a slice that failed its check is not one.
-  if [ -s "$WORK/absent.slices" ] && [ ! -s "$WORK/absent.paths" ] && [ "$ABSENT_LEFT" -gt 0 ]; then
+  if [ -s "$WORK/absent.slices" ] && [ "$ABSENT_LEFT" -gt 0 ]; then
     note "$ABSENT_LEFT of the paths lie in slices this tape does not hold whole (a unit across cartridges, or a tape that ended early): they were not read and stay on the list."
   fi
   local nbad
@@ -4191,7 +4185,7 @@ restore_paths() { # <destination> <how>
     else
       say "File check: $CHECK_FAILED of $CHECK_ROWS regular file(s) named are missing or differ from the file table."
     fi
-    sort -u "$WORK/left.out" "$WORK/absent.paths" >"$WORK/notread.early"
+    sort -u "$WORK/left.out" >"$WORK/notread.early"
     others_missing "$WORK/wanted.rows" "$dest" "$WORK/other.missing" named
     not_made "$WORK/other.missing" "$WORK/notread.early" "$WORK/failed.paths" "$dest"
   else
@@ -4208,7 +4202,7 @@ restore_paths() { # <destination> <how>
   INFLIGHT_TABLE=""
   # A name made from its first name is whole if the check passed it (a name it
   # failed is in failed.paths and stays).
-  sort -u "$WORK/left.out" "$WORK/absent.paths" >"$WORK/notread.paths"
+  sort -u "$WORK/left.out" >"$WORK/notread.paths"
   if [ -s "$WORK/linked.paths" ]; then
     write_held "$WORK/notread.new" "the list of the paths not read" \
       awk 'FILENAME == ARGV[1] { made[$0] = 1; next } !(($0 "") in made)' "$WORK/linked.paths" "$WORK/notread.paths"
@@ -4377,9 +4371,9 @@ unit_name_refused() { # <name>
 # no envelope the key opened gives a file table for: a tenant envelope and its
 # backup that did not open (both DAMAGED). Nothing of them can be restored from
 # this tape; they are named, and the run is incomplete (item 108; item 359,
-# Q94). The same --unit and --version as choose_units.
+# Q94; item 360, Q103). The same --unit and --version as choose_units.
 LOST_UNITS=""
-lost_units() {
+find_lost_units() {
   local u
   LOST_UNITS=""
   fresh_list "$WORK/lost.units"
@@ -4395,10 +4389,21 @@ lost_units() {
   while IFS= read -r u; do
     LOST_UNITS="${LOST_UNITS:+$LOST_UNITS, }$(safe_str "$u")"
   done < <(sort "$WORK/lost.units")
-  [ -n "$LOST_UNITS" ] || return 0
+}
+
+# What is said of the units in LOST_UNITS. The remedy names a directory of
+# their own: --to itself holds what a run restored, and is refused (item 360,
+# Q103).
+lost_words() {
   local damaged=""
   if [ "$DAMAGED_ENVELOPES" -gt 0 ]; then damaged=" ($DAMAGED_ENVELOPES envelope(s) on this tape are DAMAGED: see the WARNING and NOTE lines above)"; fi
-  warn "unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table$damaged: nothing of them can be restored from this tape. Restore them from another copy of this tape."
+  printf '%s' "unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table$damaged: nothing of them can be restored from this tape. Restore each from another copy of this tape into a new or empty directory: --unit NAME --to DIR/NAME."
+}
+
+lost_units() {
+  find_lost_units
+  [ -n "$LOST_UNITS" ] || return 0
+  warn "$(lost_words)"
 }
 
 do_restore() {
@@ -4424,7 +4429,7 @@ do_restore() {
     [ "$(wc -l <"$WORK/chosen.txt" | tr -d ' ')" -eq 1 ] || die "--path names files of one unit: more than one unit matched"
     do_paths
   else
-    choose_units
+    choose_units whole
     lost_units
     n=$(wc -l <"$WORK/chosen.txt" | tr -d ' ')
     RUN_UNITS=$n
@@ -4475,7 +4480,7 @@ do_restore() {
     say "RESTORE INCOMPLETE: awk could not check the paths of the file table of unit(s) $AWK_REFUSED, so nothing of them was restored (see the WARNING): put another awk first on PATH and restore each again, --unit NAME --to DIR."
   fi
   if [ -n "$LOST_UNITS" ]; then
-    say "RESTORE INCOMPLETE: unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table, so nothing of them was restored (see the WARNING): restore them from another copy of this tape."
+    say "RESTORE INCOMPLETE: unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table, so nothing of them was restored (see the WARNING): restore each from another copy of this tape into a new or empty directory, --unit NAME --to DIR/NAME."
   fi
   if [ -n "$NAME_REFUSED" ]; then
     say "RESTORE INCOMPLETE: unit(s) $NAME_REFUSED have a name that is not one tapectl gives a unit, so nothing of them was restored under --to (see the WARNING): restore each alone, --unit NAME --to DIR."
