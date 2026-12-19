@@ -3129,23 +3129,37 @@ A unit stored compressed also needs the tool for its algorithm: `gzip`, `xz` or
 `zstd`, checked when the unit is chosen. A bare `RESTORE.sh`, `--help` and a mistyped
 mode check nothing.
 
-### RESTORE.sh: `NOTE: only '<unit>' was restored`
+### RESTORE.sh: `multiple units found`
 
 ```text
->>> NOTE: only 'family/letters' was restored: no --unit or --all said what to restore, so the
->>>       first envelope this key opened decided. This key opened 2 other envelope(s)
->>>       on this tape, which list 5 other unit(s) besides it.
+FATAL: multiple units found; specify one with --unit NAME, or --all. Units:
 ```
 
-You gave `--restore` no `--unit` and no `--all`, and the first envelope your key
-opened lists one unit, so the script restored that one. It then reads the remaining envelopes forward (before any slice is read) and
-says here what else your key opened. An operator or escrow key opens every tenant's
-envelope. Look first (`./RESTORE.sh --list --key …`), then restore everything into
-a new, empty directory (`./RESTORE.sh --restore --key … --all --to /another/destination`).
-The note is silent when the other envelopes add no units. The script skips the look,
-and says so, when its work directory could not hold the largest remaining envelope
-(`Not looking at the other envelopes: the work directory has … free`); set `TMPDIR`
-to a larger disk to see it. `--no-space-check` does not override that skip.
+You gave `--restore` no `--unit` and no `--all`, and the envelopes your key opened
+list more than one unit. The script lists them (name and version) and stops with
+exit 1 before it reads a slice. An operator or escrow key opens every tenant's
+envelope, so this is the usual result of one. Look first
+(`./RESTORE.sh --list --key …`), then restore one unit
+(`./RESTORE.sh --restore --key … --unit NAME --to /destination`) or everything into a
+new, empty directory (`./RESTORE.sh --restore --key … --all --to /another/destination`).
+When the envelopes list exactly one unit, no flag is needed.
+
+### RESTORE.sh: a unit is listed but nothing holds its file table
+
+```text
+WARNING: unit(s) family/photos are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table: nothing of them can be restored from this tape. Restore each from another copy of this tape into a new or empty directory: --unit NAME --to DIR/NAME.
+RESTORE INCOMPLETE: unit(s) family/photos are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table, so nothing of them was restored (see the WARNING): restore each from another copy of this tape into a new or empty directory, --unit NAME --to DIR/NAME.
+```
+
+A run that asked for such a unit by `--unit`, or for nothing else, stops with the same
+words as `FATAL: unit(s) … nothing of them can be restored from this tape. …`. The
+envelopes your key opened list the unit but none of them holds its file table, so
+nothing of it can be restored from this copy of the tape. When an envelope on the tape
+is DAMAGED, the text says how many, and the WARNING and NOTE lines above it say which.
+The other units of the run are restored. For each lost unit, load another copy of the
+tape and restore it alone into a new or empty directory of its own:
+`./RESTORE.sh --restore --key … --unit NAME --to DIR/NAME`. Do not use the `--to` of the
+run that restored the rest: it already holds files and is refused.
 
 ### RESTORE.sh: `requires feature(s) this RESTORE.sh does not know`
 
