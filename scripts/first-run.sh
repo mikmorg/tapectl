@@ -3023,7 +3023,10 @@ NV14="$( { tc catalog stats --json 2>/dev/null || true; } | python3 -c 'import j
 try: print(json.load(sys.stdin).get("volumes",0))
 except Exception: print(0)')"
 FIRST_PLACE="${LOCATION:-${LOCATIONS[0]:-}}"; FIRST_PLACE="${FIRST_PLACE%%|*}"; FIRST_PLACE="${FIRST_PLACE:-<the shelf>}"
-FR_CMD="scripts/first-run.sh${PROFILE:+ --profile $PROFILE}"
+# The profile as upgrade_child passes it: --profile none stays none, or the
+# printed command is refused by item 187 on a host with a recorded profile.
+FR_CMD="scripts/first-run.sh"
+[ "$PROFILE_GIVEN" = 0 ] || FR_CMD+=" --profile $(printf %q "${PROFILE:-none}")"
 if [ "$NV14" = 0 ]; then
   NEXT_LABEL="${LABEL:-L6-0001}"
   NEXT_STEP="   • The first tape: load a blank cartridge and run step 13, which stages every unit, writes the tape, reads

@@ -1785,3 +1785,49 @@ fn step_11_adopts_a_registered_directory_on_a_config_with_no_watch_roots_line() 
     );
 }
 
+// ---------------------------------------------------------------- step 14's next step, step 5's homes
+
+/// Review14 F3: after a `--profile none` run on a host with a recorded
+/// profile, step 14's printed next step must carry `--profile none` too, as
+/// `upgrade_child` and the rollback text do: without it, the command it
+/// prints is refused by item 187 when run.
+#[test]
+fn step_14s_next_step_keeps_profile_none() {
+    let rig = Rig::new();
+    let recorded = rig.profile("p.profile", "LOCATION=shelf\n");
+    ok(&rig.run(&["--profile", recorded.to_str().unwrap(), "--to", "0"]));
+    assert!(rig.record().exists());
+    let path = sudo_stub_path(&rig);
+    stub(&rig.p("bin"), "systemctl", "exit 0");
+    let rehearsal = rig.p("rehearsal-home");
+    let o = rig
+        .command(&[
+            "--profile",
+            "none",
+            "--auto",
+            "--from",
+            "14",
+            "--to",
+            "14",
+            "--tapectl",
+            env!("CARGO_BIN_EXE_tapectl"),
+            "--home",
+            rehearsal.to_str().unwrap(),
+        ])
+        .env("PATH", &path)
+        .env("TAPECTL_UNIT_DIR", rig.p("units"))
+        .output()
+        .expect("spawn first-run.sh");
+    let out = ok(&o);
+    let next: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("first-run.sh") && l.contains("--from 13"))
+        .collect();
+    assert!(!next.is_empty(), "no next-step command:\n{out}");
+    for l in next {
+        assert!(
+            l.contains("scripts/first-run.sh --profile none --from 13"),
+            "{l}"
+        );
+    }
+}
