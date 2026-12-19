@@ -2000,11 +2000,25 @@ choose_units() { # listing|whole|path
   if [ ! -s "$WORK/chosen.txt" ]; then
     die "the envelope(s) your key opened hold no unit${VERSION:+ of version $VERSION}."
   fi
-  if [ "${1:-}" != listing ] && [ "$ALL" = 0 ] && [ ${#UNITS[@]} -eq 0 ] && [ "$(wc -l <"$WORK/chosen.txt")" -gt 1 ]; then
+  # A copy where a unit is lost is refused as a copy where it opens is: the
+  # lost units count (item 363, Q108).
+  if [ "${1:-}" != listing ] && [ "$ALL" = 0 ] && [ ${#UNITS[@]} -eq 0 ] && [ "$(units_listed)" -gt 1 ]; then
     echo "FATAL: multiple units found; specify one with --unit NAME, or --all. Units:" >&2
     awk -F'|' '{ printf "         %s  version %s\n", $3, $4 }' "$WORK/chosen.txt" >&2
+    while IFS= read -r u; do
+      echo "         $(safe_str "$u")  (no file table on this tape)" >&2
+    done < <(sort "$WORK/lost.units")
     exit 1
   fi
+}
+
+# How many units the envelopes the key opened list: the distinct names chosen
+# (each with a file table) and lost (with none), never their rows (an
+# operator or escrow key opens a unit's tenant envelope and the operator
+# envelope, which both list it, and versions repeat a name). A damaged copy
+# counts what a good copy counts (item 363, Q108).
+units_listed() {
+  echo $(($(wc -l <"$WORK/chosen.txt") + $(wc -l <"$WORK/lost.units")))
 }
 
 # ---- --list ----
@@ -4447,11 +4461,12 @@ do_restore() {
     lost_units
     n=$(wc -l <"$WORK/chosen.txt" | tr -d ' ')
     RUN_UNITS=$n
-    # Each unit goes to DIR/UNIT when more than one is restored, or more than
-    # one was named: a named unit that is lost does not move the others into
-    # --to itself (item 361).
+    # Each unit goes to DIR/UNIT when the envelopes list more than one (the
+    # units lost on this copy count, item 363, Q108), or more than one was
+    # named: a unit that is lost does not move the others into --to itself
+    # (item 361), and --all puts a unit where a good copy's --all does.
     local each_own=0
-    if [ "$n" -gt 1 ] || [ ${#UNITS[@]} -gt 1 ]; then each_own=1; fi
+    if [ "$(units_listed)" -gt 1 ] || [ ${#UNITS[@]} -gt 1 ]; then each_own=1; fi
     # A unit directory that is not empty and holds no list is refused before
     # any unit is touched, while the lists of its siblings are still there to
     # be named (a unit continued first would have removed its own).
