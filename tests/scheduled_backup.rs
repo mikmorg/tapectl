@@ -223,6 +223,39 @@ fn a_backup_dir_with_an_ampersand_is_refused() {
     assert!(!dir.path().join("r").join("tapectl-backup.service").exists());
 }
 
+/// A `'` in `--tapectl-home` would end the single quotes the wrapper bakes it
+/// into (`TAPECTL_HOME_DIR='...'`), so every tapectl-op run would be a syntax
+/// error while the install said it succeeded: refused by name, before anything
+/// is rendered (review10 T6, ADR-0012 item 360 Q98).
+#[test]
+fn a_tapectl_home_with_a_single_quote_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let out = Command::new("bash")
+        .arg("scripts/install-systemd.sh")
+        .arg("--render-dir")
+        .arg(dir.path().join("r"))
+        .args(["--user", "tapectl-render-test-nobody", "--home"])
+        .arg(dir.path().join("svc"))
+        .args(["--tapectl-home", "/srv/it's-home"])
+        .args(["--backup-dir", "/srv/backups-render-test"])
+        .args(["--tapectl", "/usr/local/bin/tapectl"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("bash must be available");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_ne!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("/srv/it's-home"), "names the path: {text}");
+    assert!(
+        !dir.path().join("r").join("tapectl-op").exists(),
+        "nothing rendered: {text}"
+    );
+    assert!(!dir.path().join("r").join("tapectl-backup.service").exists());
+}
+
 /// The installer run for real or dry (`--dry-run` in `args`) against a
 /// scratch "installed" unit directory (`TAPECTL_UNIT_DIR`) whose
 /// `tapectl-backup.service` names `installed` (none when `None`), with stubs
