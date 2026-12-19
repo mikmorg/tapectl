@@ -4080,7 +4080,10 @@ restore_paths() { # <destination> <how>
   # A hard-linked name brings the first name of its file, which is restored
   # first and replaces what is there. Without --overwrite a first name that is
   # here and is not the file the table holds is refused (item 359, Q95). It is
-  # hashed here, with the file check or without it.
+  # hashed here, with the file check or without it. One that is the file is
+  # not fed again (item 360, Q102): tar would unlink it to write it anew, and
+  # a later slice of it that failed its hash would leave it removed.
+  : >"$WORK/skip.paths"
   if [ "$how" = path ] && [ "$OVERWRITE" = 0 ] && [ -s "$WORK/brought.paths" ]; then
     local bk bsz bsha
     fresh_list "$WORK/brought.rows"
@@ -4094,6 +4097,7 @@ restore_paths() { # <destination> <how>
         [ "$(sha_of_file "$dest/$REPLY" 2>/dev/null || true)" != "$bsha" ]; then
         die "$(visible_text "$p") is already in $(safe_str "$dest") and is not the file the table holds: it is the first name of a hard-linked path named, which is restored first and would replace it. Give --overwrite to replace it (nothing has been read from a slice)."
       fi
+      printf '%s\n' "$p" >>"$WORK/skip.paths"
     done <"$WORK/brought.rows"
   fi
   # A folder names its own entry only: its mode, owner and times, nothing under it.
@@ -4103,11 +4107,12 @@ restore_paths() { # <destination> <how>
   fi
   if [ "$how" = continue ] && [ -s "$WORK/brought.paths" ]; then
     # A first name that is already here and passes is not fed again.
-    : >"$WORK/skip.paths"
     while IFS= read -r p; do
       unesc "$p"
       if [ -f "$dest/$REPLY" ]; then printf '%s\n' "$p" >>"$WORK/skip.paths"; fi
     done <"$WORK/brought.paths"
+  fi
+  if [ -s "$WORK/skip.paths" ]; then
     write_held "$WORK/wanted.rows.new" "the list of the rows to feed" \
       awk -F'\t' 'FILENAME == ARGV[1] { skip[$0] = 1; next } !(($7 "") in skip)' "$WORK/skip.paths" "$WORK/wanted.rows"
     mv "$WORK/wanted.rows.new" "$WORK/wanted.rows"

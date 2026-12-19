@@ -13845,3 +13845,68 @@ fn a_continuation_checks_for_tail_before_it_reads_a_slice() {
         "the list is kept"
     );
 }
+
+// ---- review round 11's RESTORE.sh fixes (ADR-0012 item 360, Q102 and Q103) ----
+
+/// Q102 (R1): `--path` of a hard-linked name, without `--overwrite`, does not
+/// feed its first name again when the first name is here and passes the
+/// table's sha256 (Q95's check). Fed again, tar unlinks the heir's whole file
+/// and writes it anew, and a later slice of it that fails its hash then leaves
+/// the file removed: the only good copy of a file nobody named. A third name
+/// the heir made to the first name before the run is still the same file
+/// after it (two names that exist at once: a reused inode number cannot pass
+/// it). The control: the link is made, with its bytes, and is one file with
+/// the first name.
+#[test]
+fn a_path_restore_leaves_a_hard_links_first_name_that_passes_alone() {
+    use std::os::unix::fs::MetadataExt;
+    let t = two();
+    let h = Heir::of(t);
+    let ka = key(&h, Who::TenantA);
+    let dest = h.dest("out");
+    restore_unit_into(&h, &ka, UNIT_A, &dest);
+    // The table's sort puts `hardlink.txt` first: `small.txt` is the link.
+    let first_name = format!("{UNIT_A}-hardlink.txt");
+    let link = format!("{UNIT_A}-small.txt");
+    std::fs::remove_file(dest.join(&link)).unwrap();
+    let third = dest.join("third-name-the-heir-made");
+    std::fs::hard_link(dest.join(&first_name), &third).unwrap();
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ka,
+        "--to",
+        dest_str(&dest),
+        "--unit",
+        UNIT_A,
+        "--path",
+        &link,
+    ]);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert_eq!(
+        std::fs::read(dest.join(&link)).unwrap(),
+        truth(t, &link),
+        "control: {}",
+        o.all()
+    );
+    let id = |p: &Path| {
+        let m = std::fs::metadata(p).unwrap();
+        (m.ino(), m.dev())
+    };
+    assert_eq!(
+        id(&dest.join(&link)),
+        id(&dest.join(&first_name)),
+        "control: one file, two names: {}",
+        o.all()
+    );
+    assert_eq!(
+        id(&third),
+        id(&dest.join(&first_name)),
+        "the first name was not written again: the heir's third name is still the same file: {}",
+        o.all()
+    );
+    assert_eq!(
+        std::fs::read(dest.join(&first_name)).unwrap(),
+        truth(t, &first_name)
+    );
+}
