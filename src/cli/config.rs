@@ -379,6 +379,7 @@ fn run_check(
         print_json(
             &report,
             &shadowing_hits,
+            &unreadable_dotfiles,
             &decorative_hits,
             &unknown_key_hits,
             tar_check.as_ref(),
@@ -454,10 +455,27 @@ fn derived_sg_nodes(toml_str: &str, cfg: &crate::config::Config) -> Vec<(String,
         .collect()
 }
 
+/// `config check --json`'s `unreadable_dotfiles`: the rows the human report
+/// prints as warnings (review12 A2, ADR-0012 item 361).
+fn unreadable_dotfiles_json(
+    hits: &[crate::policy::shadowing::UnreadableDotfile],
+) -> Vec<serde_json::Value> {
+    hits.iter()
+        .map(|h| {
+            serde_json::json!({
+                "unit": h.unit_name,
+                "dotfile_path": h.dotfile_path.display().to_string(),
+                "reason": h.reason,
+            })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn print_json(
     report: &crate::policy::lenient_config::LenientReport,
     shadowing_hits: &[crate::policy::shadowing::ShadowingDotfile],
+    unreadable_dotfiles: &[crate::policy::shadowing::UnreadableDotfile],
     decorative_hits: &[crate::policy::decorative::DecorativeHit],
     unknown_key_hits: &[crate::policy::unknown_keys::UnknownKeyHit],
     tar_check: Option<&crate::policy::depth_check::TarToolCheck>,
@@ -591,6 +609,7 @@ fn print_json(
         "problems": report.problems,
         "slice_cap_problems": report.slice_cap_problems,
         "shadowing_dotfiles": shadowing_json,
+        "unreadable_dotfiles": unreadable_dotfiles_json(unreadable_dotfiles),
         "decorative_keys": decorative_json,
         "unknown_keys": unknown_key_json,
         "tar": tar_json,
@@ -991,6 +1010,51 @@ pub(crate) fn describe_host_check(present: bool, hc: &crate::config::HostCheckCo
 mod tests {
     use super::*;
     use crate::config::HostCheckConfig;
+
+    /// review12 A2: the JSON report carries the unreadable-dotfile warnings the
+    /// human report prints: one row per unreadable dotfile, `[]` when none.
+    #[cfg(unix)]
+    #[test]
+    fn config_check_json_carries_the_unreadable_dotfiles() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::TempDir::new().unwrap();
+        let good = root.path().join("good");
+        let bad = root.path().join("bad");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::create_dir_all(&bad).unwrap();
+        let bad_file = bad.join(".tapectl-unit.toml");
+        std::fs::write(&bad_file, "[policy]\n").unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE units (name TEXT, current_path TEXT);")
+            .unwrap();
+        let add = |name: &str, p: &std::path::Path| {
+            conn.execute(
+                "INSERT INTO units (name, current_path) VALUES (?1, ?2)",
+                rusqlite::params![name, p.to_str().unwrap()],
+            )
+            .unwrap();
+        };
+        add("good", &good);
+
+        // Positive control: nothing unreadable gives an empty array.
+        let none = unreadable_dotfiles_json(&crate::policy::shadowing::scan_unreadable(&conn));
+        assert!(none.is_empty(), "{none:?}");
+
+        std::fs::set_permissions(&bad_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&bad_file).is_ok() {
+            return; // root reads anything: nothing to prove here
+        }
+        add("bad", &bad);
+        let rows = unreadable_dotfiles_json(&crate::policy::shadowing::scan_unreadable(&conn));
+        std::fs::set_permissions(&bad_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["unit"], "bad");
+        assert_eq!(
+            rows[0]["dotfile_path"],
+            bad_file.display().to_string().as_str()
+        );
+        assert!(!rows[0]["reason"].as_str().unwrap().is_empty());
+    }
 
     /// #571: the restore-memory warning takes the largest figure among
     /// `[defaults]` and the archive sets (a set's own `slice_size` and

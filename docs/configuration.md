@@ -1172,7 +1172,8 @@ never changes the exit code, and
 `config check` never edits your files or touches a tape. `--json` gives the same
 report as one object, with fields such as `valid`, `problems`, `home`,
 `home_source`, `notes`, `tar`, `staging`, `staging_space`, `tape_devices` (each
-row names its drive as `drive`), `shadowing_dotfiles`, `unknown_keys`,
+row names its drive as `drive`), `shadowing_dotfiles`, `unreadable_dotfiles` (one row per unit dotfile that cannot be
+read, with `unit`, `dotfile_path` and `reason`; `[]` when none), `unknown_keys`,
 `decorative_keys` (keys that do nothing, such as `dirty_on_metadata_change = true`),
 `host_check` (with `warnings`
 for contender names longer than 15 characters), `ops`, `defaults` (its
