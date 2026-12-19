@@ -269,6 +269,8 @@ fi
 # What the wrapper bakes in: the validated, normalised form ('-c2 -n0'), or nothing.
 IONICE_ARGS=""; [ -z "$IO_CLASS" ] || IONICE_ARGS="-c$IO_CLASS${IO_PRIO:+ -n$IO_PRIO}"
 case "$SVC_USER$BIN" in *\'* | *\"* | *\\* | *\$* | *\`* | *\|* | *\&*) die "the service user and the binary path may not contain quotes, backslashes, \$, backticks, | or & (they are baked into $WRAPPER_PATH)" ;; esac
+# The wrapper bakes the home inside single quotes (TAPECTL_HOME_DIR='...'): a quote ends them.
+case "${TAPECTL_HOME_DIR:-}" in *\'*) die "the tapectl home '$TAPECTL_HOME_DIR' contains a single quote, which the wrapper $WRAPPER_PATH (it bakes the path inside single quotes) cannot carry" ;; esac
 
 # The service user is step 5's job, not this script's: creating an account
 # is a decision about the host, and the units are useless without the home
