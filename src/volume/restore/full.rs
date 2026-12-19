@@ -55,6 +55,9 @@ pub(super) struct DestFull {
     pub lost: Vec<(String, String)>,
     /// `--no-file-check`: no check ran to say which files are short.
     pub unchecked: bool,
+    /// A slice of the unit was not read (its cartridge was not given, or no
+    /// live volume holds it): some files are short for that, not for room.
+    pub left_out: bool,
     /// The tape damage this unit's restore met, one line each: when there is
     /// any, the verdict names both, and never says nothing on the tape is
     /// wrong.
@@ -67,22 +70,27 @@ impl DestFull {
     pub fn text(&self, unit: &str, version: i64, destination: &str, then: &str) -> String {
         const SHOWN: usize = 40;
         let mut lines = Vec::new();
-        if self.damage.is_empty() {
-            lines.push(format!(
-                "restore of unit \"{unit}\" v{version} into {destination} is INCOMPLETE: {} is \
-                 full (tar: {}). Nothing on the tape is wrong: the files not restored are not \
-                 damaged on the tape, they found no room.",
-                self.at, self.line
-            ));
-        } else {
-            lines.push(format!(
-                "restore of unit \"{unit}\" v{version} into {destination} is INCOMPLETE: {} is \
-                 full (tar: {}), and this unit met damage on the tape as well:",
-                self.at, self.line
-            ));
+        let head = format!(
+            "restore of unit \"{unit}\" v{version} into {destination} is INCOMPLETE: {} is full: \
+             {}.",
+            self.at, self.line
+        );
+        if !self.damage.is_empty() {
+            lines.push(format!("{head} This unit met damage on the tape as well:"));
             for d in &self.damage {
                 lines.push(format!("  {d}"));
             }
+        } else if self.left_out {
+            lines.push(format!(
+                "{head} Some of the files not restored are short for another reason as well: a \
+                 slice of the unit was not read (its cartridge was not given, or no live volume \
+                 holds it)."
+            ));
+        } else {
+            lines.push(format!(
+                "{head} Nothing on the tape is wrong: the files not restored are not damaged on \
+                 the tape, they found no room."
+            ));
         }
         if self.unchecked {
             lines.push(
@@ -178,6 +186,45 @@ mod tests {
             Some("tar: y: Cannot write: No space left on device")
         );
         assert_eq!(dest_full_line(&said[..1]), None);
+    }
+
+    /// The verdict says nothing on the tape is wrong only when nothing else
+    /// left a file out: not with tape damage, not with a slice that was not
+    /// read. tar's line is given as tar said it, once.
+    #[test]
+    fn nothing_on_the_tape_is_wrong_only_when_nothing_else_left_a_file_out() {
+        let full = DestFull {
+            at: "the destination /d".into(),
+            line: "tar: a.bin: Cannot write: No space left on device".into(),
+            lost: vec![("a.bin".into(), "not restored".into())],
+            unchecked: false,
+            left_out: false,
+            damage: Vec::new(),
+        };
+        let text = full.text("u", 1, "/d", "run it again");
+        assert!(
+            text.starts_with(
+                "restore of unit \"u\" v1 into /d is INCOMPLETE: the destination /d is full: \
+                 tar: a.bin: Cannot write: No space left on device. Nothing on the tape is wrong"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("    a.bin (not restored)"), "{text}");
+        assert!(text.contains("Then run it again."), "{text}");
+        for other in [
+            DestFull {
+                left_out: true,
+                ..full.clone()
+            },
+            DestFull {
+                damage: vec!["slice 3 on A: 1 hole(s)".into()],
+                ..full.clone()
+            },
+        ] {
+            let text = other.text("u", 1, "/d", "run it again");
+            assert!(text.contains("is full: tar: a.bin"), "{text}");
+            assert!(!text.contains("Nothing on the tape is wrong"), "{text}");
+        }
     }
 
     /// A set's root from a unit's destination, a unit name with `/` included.

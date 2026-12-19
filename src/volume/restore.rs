@@ -1776,6 +1776,7 @@ fn restore_planned(
                 line: line.to_string(),
                 lost: outcome.lost.into_iter().collect(),
                 unchecked: options.no_file_check,
+                left_out: outcome.skipped,
                 damage: supply.damage[damage_before..]
                     .iter()
                     .map(supply::Damage::describe)

@@ -2835,8 +2835,8 @@ the heir's path, asks for the units' size plus about two slices in its work dire
 ### The restore is INCOMPLETE: the destination is full
 
 ```text
-error: restore of unit "<unit>" v<v> into <dest> is INCOMPLETE: the destination <dest> is full (tar: <unit>/<file>: Cannot
-write: No space left on device). Nothing on the tape is wrong: the files not restored are not damaged on the tape, they
+error: restore of unit "<unit>" v<v> into <dest> is INCOMPLETE: the destination <dest> is full: tar: <file>: Cannot
+write: No space left on device. Nothing on the tape is wrong: the files not restored are not damaged on the tape, they
 found no room.
   <n> file(s) not restored:
     <path> (<why>)
@@ -2861,7 +2861,10 @@ and its way on is the same command again.
 When the unit also met damage on the tape, the first line says so instead of
 "Nothing on the tape is wrong", and lists the damaged slices as "The restore
 is INCOMPLETE: holes and damaged files" does; once there is room, the same
-command reads them again and fills what they lose from another copy.
+command reads them again and fills what they lose from another copy. When a
+slice of the unit was not read at all (its cartridge was not given, or no live
+volume holds it), the first line says that some files are short for that
+reason as well.
 
 In `restore volume` the pass stops at the unit that filled, as RESTORE.sh's
 run of several units does: the units after it are `not attempted`, and the

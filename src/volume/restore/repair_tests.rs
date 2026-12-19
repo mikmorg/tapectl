@@ -2668,7 +2668,7 @@ pub(crate) mod tests {
             assert!(err.contains("INCOMPLETE"), "{err}");
             assert!(
                 err.contains(&format!(
-                    "the destination {} is full (tar: {said})",
+                    "the destination {} is full: {said}.",
                     dest.path().display()
                 )),
                 "{err}"

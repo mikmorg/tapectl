@@ -114,6 +114,11 @@ pub(super) struct Outcome {
     /// [`apply_root`] gives them to the destination once everything else,
     /// a repair included, is in (ADR-0012 item 303).
     pub root: Option<Vec<u8>>,
+    /// A slice of the unit was not read: its cartridge was not given, or no
+    /// live volume holds it. What it held is in `lost` for that, not for
+    /// room, so a full destination's verdict never says nothing on the tape
+    /// is missing (review 14 C1).
+    pub skipped: bool,
 }
 
 /// The members left of a read, as it goes.
@@ -781,6 +786,7 @@ pub(super) fn run(
         tar_said,
         tar_failed_uncut,
         root,
+        skipped: !reading.unavailable.is_empty() || !job.unheld.is_empty(),
     })
 }
 
