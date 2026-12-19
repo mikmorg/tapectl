@@ -5571,3 +5571,48 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        page before saying it is cleared; `first-run.sh --upgrade` step 6 fails when step 14
        installed nothing; an unreadable folder is "unreadable", and a catalog error is the catalog's
        error (exit 75), in `audit` and `stage for-location`.
+
+360. **Review rounds 10 and 11's behaviour changes.** (2026-12-19; the CTO's standing rule for
+     low-downside questions, and Q98-Q104, ruled "proceed with your recommendations" after the
+     recommendation on Q101 was changed to no.)
+     - **Built without a ruling (item 14's class):** a failed page restore whose sense also fails
+       is never called "cleared" (item 359's rule, finished); the two printed commands that still
+       showed a location name unquoted (`volume move ... --to`, `volume deposit add ... --to`) quote
+       it; `collection sync` reads an unreachable unit directory with `try_exists` and refuses it
+       (the rule of item 105), and its dry run walks the folders it would create so it agrees with
+       the real run (item 220); the escrow-identity audit finding names no single key when several
+       are unrecognised and points to the cover sheet's fingerprint; `lifecycle-suite.sh`'s
+       `restore raw-volume` checks read the exit status; `scripts/upgrade-mhvtl.sh` is executable
+       again; the operator docs name 2.5.0 and match the binary's messages.
+     - **`install-systemd.sh` refuses a `'` in `--tapectl-home` (Q98).** Such a path rendered a
+       `tapectl-op` that was a shell syntax error, and the install still said it succeeded.
+     - **`volume abort --json` says `writable: false` (Q99)** for an unsealed volume that cannot be
+       written again (retired, quarantined, erased), and not otherwise.
+     - **`drive status` lists volume sessions on other drives under their own heading (Q100),**
+       not under this drive's "free" line.
+     - **RESTORE.sh (Q102, Q103; one re-pin).** `--path` no longer feeds tar a hard link's first
+       name that is already present and passed its hash check (unless `--overwrite`): a later slice
+       failing its hash deleted the good copy (reproduced). The lost-unit message is also given when
+       `--unit` or `--path` names a unit whose tenant envelopes did not open, and when only one tenant
+       exists; the "restore them from another copy" verdict names `--unit NAME --to DIR/NAME`; the
+       dead `GAVE_UP` branch and its `absent.paths` terms are removed. A tape carries the script it
+       was written with: tapes written before 2.5.0 keep the old one.
+     - **`collection add --exclude` skips an unreadable folder above `unit_depth` (Q104),** only when
+       the exclusion matches a directory pattern, as sync's walk does.
+     - **Not built (Q101):** RESTORE.sh does not pass `--keep-old-files`. It would change what a
+       continue or repair run may replace, and the data-loss case it was meant for is fixed by Q102.
+     - **Erratum to item 303:** its last sentence ("RESTORE.sh, which runs tar with the same flags,
+       does the same") does not hold. RESTORE.sh passes neither `--keep-old-files` nor `--overwrite`
+       (GNU tar's default replaces an existing file); it guards with its own refusals (a non-empty
+       destination, item 359's hard-link refusal). It can therefore apply the `./` member's metadata
+       in a non-empty `--overwrite` destination, which tapectl's reader never does. Filed.
+     - **Erratum to item 359:** the `volume abort` bullet read backwards. Before the fix, the text
+       for an unsealed volume that is retired, quarantined or erased promised that `volume write`
+       would write it again; after it, the text says what the status allows (a retired volume can be
+       unretired, a quarantined one is replaced by `volume init`, an erased one is final).
+     - **Filed, not built:** `drive cartridge_facts`/`standing` swallow catalog errors (U8); the
+       early-warning event's `bytes_at` counts files re-sent after an LBP retry twice (C3); the repair
+       path (`--paths-from`) still replaces a differing unnamed first name; the scrub is
+       slice-granular; the operator guide's size figure for RESTORE.sh is stale; the unquoted
+       location in `location.rs` and `setup.rs`; `docs/troubleshooting.md` shows the single-candidate
+       wording of the escrow-identity finding only.
