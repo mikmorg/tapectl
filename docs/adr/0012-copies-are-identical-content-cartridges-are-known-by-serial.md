@@ -5616,3 +5616,36 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        slice-granular; the operator guide's size figure for RESTORE.sh is stale; the unquoted
        location in `location.rs` and `setup.rs`; `docs/troubleshooting.md` shows the single-candidate
        wording of the escrow-identity finding only.
+
+361. **Review round 12.** (2026-12-19; the CTO accepted Q105-Q107 as having no downside beyond
+     the stated minor costs; Q108 is held for an explicit answer.)
+     - **Built without a ruling (docs, merged #731):** `concepts.md` no longer says an old
+       `min_copies_for_tape_only` key's error names the new keys (item 258(d): it is an unknown key);
+       `keys-and-recovery.md` quotes RESTORE.sh's real `missing required tool(s): ...` text, its real
+       list of modes that need `tail`, and drops a non-root `note:` line nothing prints; the 1.x
+       `NOTE: only '<unit>' was restored` entry is replaced by the real `multiple units found` FATAL and
+       a new entry for the lost-unit WARNING, FATAL and INCOMPLETE texts.
+     - **Q105: `install-systemd.sh` refuses `'`, `"` and `%` in `--home`, `--tapectl-home` and
+       `--backup-dir`, and `%` in the binary path.** Q98 covered only the `tapectl-op` wrapper; the same
+       paths go into systemd `Environment=` and `ReadWritePaths=` lines, where an unbalanced quote or a
+       bad specifier drops the line with a warning, a balanced pair is silently stripped and `%h`
+       silently expands, so the 03:00 backup lost its directory while the install reported success
+       (verified with `systemd-analyze verify`, systemd 259.9).
+     - **Q106: `config check --json` gains `unreadable_dotfiles`,** an array of what the human report
+       prints for unreadable `.tapectl-unit.toml` files, named in `docs/configuration.md`.
+     - **Q107: RESTORE.sh puts a named unit in `--to` itself only when at most one `--unit` was named**
+       (Q103 chose by the survivors: `--unit A --unit B` with B lost wrote A into `--to`, not `DIR/A`,
+       against the usage text, and the printed remedy then put B inside A's files; continuing such a run
+       was refused with the same command again). The lost-unit remedy's wording is given per mode:
+       continuing one unit, `--path` and `--list` with several units do not get "restore each from another
+       copy" where it misleads. One re-pin, one u26 proof; tapes already written keep the old script.
+     - **Held, Q108:** whether `--all` with one surviving unit also goes to `DIR/NAME` (it has the same
+       orphaning hazard; its present shape is pinned by `tests/heir_restore.rs`, not by a ruling).
+     - **Filed, not built:** `--paths-from` repair does not skip a passing hard-link first name;
+       `choose_repair_unit` still says "not in the envelope(s) your key opened" for a lost unit; the
+       NAME_REFUSED and AWK_REFUSED verdicts still say `--to DIR`; the NOTE "hard link(s) ... first name
+       ... checked too" is untrue for a skipped first name; Q100 leaves volume holders in place for a held
+       or unknown lock; the Q102 test is a third-link check, not end-to-end (no fixture).
+     - **2.5.0 tag checklist:** Cargo.toml to 2.5.0 and `docs/releases/2.5.0.md`, naming the RESTORE.sh
+       text changes, `volume abort --json`'s `writable`, the `drive status` heading, the collection
+       add/sync fixes and the installer refusals (`first-run.sh --upgrade` refuses a tag without notes).
