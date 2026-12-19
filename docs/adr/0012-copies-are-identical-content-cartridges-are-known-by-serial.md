@@ -5667,3 +5667,42 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        parse), so it goes to `DIR/A`; plain `--list` with some units lost lists the survivors and says
        nothing about the lost ones; the Q106 test checks the JSON helper, not the printed
        `config check --json` end to end.
+
+363. **Review rounds 13 and 14; Q108-Q113.** (2026-12-19; the CTO asked whether any recommendation
+     had a real downside, was told only Q110's size and Q108's one extra flag on a damaged copy, and
+     ratified all recommendations.)
+     - **Built without a ruling:** round 13's docs (CLAUDE.md's `operations.rs` line, the installer's path
+       refusals in install.md and troubleshooting, the Layout N heading, RESTORE.sh's disk-full and
+       continue text, two per-unit refusals, audit's `policy_unresolvable` rows; #736); one systemd
+       reason for Q105's refusals with the test asserting on the reason (A3); `policy_unresolvable` says
+       every per-unit check was skipped (A4); `config get` quotes `copies_at` keys that need it (A5); a
+       `volume rewrite` refused after its read restores `released_at` with `staging_path`, so a partly
+       released spanning set is no longer demoted to `cleaned` with an owed slice orphaned (W1); a
+       relative `--backup-dir` is refused (F1); step 14's printed command under `--profile none` matches
+       `upgrade_child` (F3).
+     - **Q108:** RESTORE.sh counts distinct unit names, chosen and lost, for both the destination rule
+       (more than one: each to `DIR/NAME`, `--all` with one survivor included) and the no-flag "multiple
+       units found" refusal, so a damaged copy behaves as a good one. A tenant key that sees one unit
+       still restores into `--to`. Supersedes item 362's "`--all` is unchanged".
+     - **Q109:** one shared `scripts/lib/install-values.sh`, sourced by `first-run.sh` and
+       `install-systemd.sh`, holds every path and value refusal (with F2's full `TAPE_IONICE` rule and
+       F1); `first-run.sh` runs it right after the home is computed, before any side effect, so
+       `--upgrade` and `--from` re-entry are covered.
+     - **Q110:** one RESTORE.sh continue-command builder (shell-quoted, carrying `--version` and the
+       other flags given) serves the full-destination verdict (R1: the last unit gets `--to DIR/NAME`),
+       the quit verdict (R2: names the units not begun), the three disk-full FATALs (Q1) and the rerun
+       refusal (names chosen units never begun); a continuation's lost-unit wording allows the directory
+       where the earlier run stopped (R3); a later full disk no longer hides an earlier unit's tape damage
+       (Q2); printed commands are quoted, never `?`-substituted or cut (Q4). One re-pin.
+     - **Q111:** File 1 no longer tells the heir to finish a stopped `--all` with `--overwrite` (Q3); its
+       pin moves in a commit of its own.
+     - **Q112:** `first-run.sh` step 5 refuses when the service account's home is missing, and makes the
+       tapectl home only when its parent exists (item 199's rule), so an unmounted disk never gets a
+       second home on `/`.
+     - **Q113:** tapectl's own restore names a full destination: tar's "No space left" stops the copy
+       search, the verdict says the disk is full, and `restore volume` stops there with the per-unit
+       command to continue (C1, C2).
+     - **Filed, not built:** the #502 refusal still suggests a `--backup-dir` Q105 refuses, reachable only
+       by an install broken before Q105 (A2); `restore volume --fail-fast` opens the drive when a planning
+       refusal already settles the run (C3); one invalid catalog unit name refuses the whole set with no
+       `--unit` (C4).
