@@ -335,13 +335,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$TAPE_NICE" in
-  '' | [0-9] | 1[0-9] | -[0-9] | -1[0-9] | -20) ;;
-  *) echo "TAPE_NICE / --tape-nice must be an integer from -20 to 19, or empty to never raise; got '$TAPE_NICE'" >&2; exit 2 ;;
-esac
-case "$TAPE_IONICE" in
-  *[!-0-9\ cn]*) echo "TAPE_IONICE / --tape-ionice takes only ionice's -c CLASS and -n LEVEL (e.g. '-c2 -n0'); got '$TAPE_IONICE'" >&2; exit 2 ;;
-esac
 # The steps are 0-14 (#506), and --upgrade's are 1-13 (its step 1 always runs,
 # so FROM's default, 0, is its 1). TO's own default, 99, means "to the end".
 for _flag in from to; do
@@ -363,12 +356,11 @@ done
 [ "$UPGRADE" = 0 ] || [ "$FROM" != 0 ] || FROM=1
 # ADR-0012 item 197: the installed home may live outside ~/.tapectl. A --home
 # names a throwaway home and wins (a rehearsal driven by the host's profile), so
-# from here on TAPECTL_HOME_DIR is set only when it IS the home in play.
+# from here on TAPECTL_HOME_DIR is set only when it IS the home in play. The
+# value given is kept for the installer's check below: a rehearsal driven by a
+# production profile is where a bad one should be caught.
+TAPECTL_HOME_DIR_GIVEN="$TAPECTL_HOME_DIR"
 [ -z "$HOME_DIR" ] || TAPECTL_HOME_DIR=""
-case "$TAPECTL_HOME_DIR" in
-  '' | /*) ;;
-  *) echo "TAPECTL_HOME_DIR / --tapectl-home must be an absolute path, got '$TAPECTL_HOME_DIR'" >&2; exit 2 ;;
-esac
 [ "$FROM" -le "$TO" ] || { echo "--from $FROM comes after --to $TO: no step would run" >&2; exit 2; }
 
 # Item 187: the profile this host was installed with, recorded beside
@@ -433,6 +425,25 @@ home_pointer() {
   else printf '%s' "${TAPECTL_HOME_POINTER:-/etc/tapectl/home}"; fi
 }
 compute_home
+# Q109 (review13 A1, review14 F1/F2): every value step 14 hands install-systemd.sh,
+# checked now by the installer's own definition, before any step makes the
+# home, the keys, the kit or a tape with it (and before --upgrade swaps the
+# binary). A --home is a throwaway home and is not checked; the home in play
+# then is the one the profile or --tapectl-home names.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/install-values.sh"
+_iv=(--tape-priority "$TAPE_NICE" "$TAPE_IONICE" --bin "$TAPECTL" --backup-dir "$BACKUP_DIR" --home "$TAPECTL_HOME_DIR_GIVEN")
+[ -n "$HOME_DIR" ] || _iv+=(--home "$EFFECTIVE_HOME")
+if [ "$SVC_MODE" = 1 ]; then
+  _sh="$(svc_home)"
+  _iv+=(--user "$SVC_USER" --svc-home "${_sh:-${SVC_HOME_WANT:-/var/lib/$SVC_USER}}")
+else
+  _iv+=(--user "${USER:-}" --svc-home "$HOME")
+fi
+install_values_check "${_iv[@]}" || {
+  echo "$IV_WHY (step 14's scripts/install-systemd.sh would refuse it, so this run stops before step 1)" >&2
+  exit 2
+}
+unset _iv _sh
 # Item 197: before step 14 installs tapectl-op, which carries it, a printed remedy
 # names the home itself: the pointer may not exist yet (it is step 7's only with
 # an ops group), and without it tapectl would look in ~/.tapectl.
@@ -815,6 +826,16 @@ EOF
   run sudo setfacl -R -d -m "u:$SVC_USER:rX" "$root" || return 1
   run sudo find "$root" -mindepth "$depth" -maxdepth "$depth" -type d -exec setfacl -m "u:$SVC_USER:rwX" {} + || return 1
   svc_test -r "$root" && svc_test -x "$root"
+}
+# root_missing PATH: the first component of PATH, from /, that does not exist;
+# nothing when PATH exists. What you cannot see is asked as root (a home's
+# parent may keep you out), as install-systemd.sh's svc_has does.
+root_missing() {
+  local p="$1" m=""
+  while [ -n "$p" ] && [ "$p" != / ] && [ "$p" != . ] && ! { [ -e "$p" ] || sudo test -e "$p" 2>/dev/null; }; do
+    m="$p"; p="$(dirname "$p")"
+  done
+  printf '%s' "$m"
 }
 # svc_name: the account tapectl runs as (the service user; you, with --no-service-user).
 svc_name() { if [ "$SVC_MODE" = 1 ]; then printf '%s' "$SVC_USER"; else printf '%s' "$USER"; fi; }
@@ -1691,7 +1712,8 @@ WHY A SERVICE USER. The tapectl home holds the operator private key, every tenan
 
 Its needs are exactly three, and each is granted where it arises: membership of the group that owns the drive nodes (step 6), read on the trees it archives (per unit, by ACL, step 11), and ownership of the staging directory (step 7). Restore needs no root — tar extracts as the account that runs it, and the restored files are that account's — but a restore destination must be writable by $SVC_USER.
 EOF
-if id "$SVC_USER" >/dev/null 2>&1; then ok "user $SVC_USER exists: $(id "$SVC_USER")"
+SVC_EXISTED=0
+if id "$SVC_USER" >/dev/null 2>&1; then SVC_EXISTED=1; ok "user $SVC_USER exists: $(id "$SVC_USER")"
   if [ -n "$SVC_HOME_WANT" ] && [ "$(svc_home)" != "$SVC_HOME_WANT" ]; then
     die "$SVC_USER's home is $(svc_home) but the profile wants $SVC_HOME_WANT — move it first (on home2: contrib/hosts/home2-prep.sh), then re-run with --from 5"
   fi
@@ -1701,12 +1723,31 @@ else
   run sudo useradd --system --create-home --home-dir "$SVC_HOME_NEW" --shell /usr/sbin/nologin --comment "tapectl archival service" "$SVC_USER"
 fi
 SVC_HOME="$(svc_home)"; [ -n "$SVC_HOME" ] || die "no home directory for $SVC_USER"
-[ -d "$SVC_HOME" ] || { run sudo mkdir -p "$SVC_HOME"; run sudo chown "$SVC_USER" "$SVC_HOME"; }
+# Q112 (review14 F4), as staging_ready does for staging (ADR-0012 item 199): an
+# account that exists without its home is most likely a home on a filesystem
+# that is not mounted. Making it here would put an empty home on the filesystem
+# below, and step 7 would build a second tapectl home in it (a new operator
+# key; a kit of an empty catalog). Only the account useradd just made gets its
+# home made here.
+_miss="$(root_missing "$SVC_HOME")"
+if [ -n "$_miss" ]; then
+  [ "$SVC_EXISTED" = 0 ] || die "$SVC_USER exists, but its home directory $SVC_HOME does not: $_miss is missing. Is its filesystem mounted? Nothing was created: making it here would put an empty home on the filesystem below it, and the steps after this one would build a second tapectl home there. Mount it, then re-run with --from 5. If the account's home really belongs on this filesystem, create it yourself first:  sudo mkdir -p $SVC_HOME && sudo chown $SVC_USER $SVC_HOME"
+  run sudo mkdir -p "$SVC_HOME"; run sudo chown "$SVC_USER" "$SVC_HOME"
+fi
 as_svc id >/dev/null || die "sudo -u $SVC_USER failed — sudo is required for the service-user mode"
 svc_test -x "$TAPECTL" || die "$TAPECTL is not executable by $SVC_USER — install it system-wide (step 3 → /usr/local/bin) or pass --tapectl"
 _hd="${HOME_DIR:-$TAPECTL_HOME_DIR}"
-if [ -n "$_hd" ]; then run sudo mkdir -p "$_hd"; run sudo chown "$SVC_USER" "$_hd"; fi
-unset _hd
+if [ -n "$_hd" ]; then
+  # Only the home itself is made, never a missing parent (Q112, the same rule).
+  _miss="$(root_missing "$_hd")"
+  if [ -n "$_miss" ]; then
+    [ "$_miss" = "$_hd" ] || die "the tapectl home $_hd cannot be made: $_miss does not exist. Is its filesystem mounted? Nothing was created: making the whole path would put the home, and the keys and catalog step 7 makes in it, on the filesystem below it. Mount it, then re-run with --from 5. If the home really belongs on this filesystem, create its parent yourself first:  sudo mkdir -p $(dirname "$_hd")"
+    # mkdir without -p: a parent that went away since the check fails it.
+    run sudo mkdir -- "$_hd" || die "could not create the tapectl home $_hd (above)"
+  fi
+  run sudo chown "$SVC_USER" "$_hd"
+fi
+unset _hd _miss
 compute_home
 run as_svc "$TAPECTL" --version
 ok "$SVC_USER ready — home $SVC_HOME, tapectl home $EFFECTIVE_HOME"
@@ -3012,7 +3053,10 @@ NV14="$( { tc catalog stats --json 2>/dev/null || true; } | python3 -c 'import j
 try: print(json.load(sys.stdin).get("volumes",0))
 except Exception: print(0)')"
 FIRST_PLACE="${LOCATION:-${LOCATIONS[0]:-}}"; FIRST_PLACE="${FIRST_PLACE%%|*}"; FIRST_PLACE="${FIRST_PLACE:-<the shelf>}"
-FR_CMD="scripts/first-run.sh${PROFILE:+ --profile $PROFILE}"
+# The profile as upgrade_child passes it: --profile none stays none, or the
+# printed command is refused by item 187 on a host with a recorded profile.
+FR_CMD="scripts/first-run.sh"
+[ "$PROFILE_GIVEN" = 0 ] || FR_CMD+=" --profile $(printf %q "${PROFILE:-none}")"
 if [ "$NV14" = 0 ]; then
   NEXT_LABEL="${LABEL:-L6-0001}"
   NEXT_STEP="   • The first tape: load a blank cartridge and run step 13, which stages every unit, writes the tape, reads

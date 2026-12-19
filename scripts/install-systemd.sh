@@ -171,6 +171,10 @@ done
 # ---------------------------------------------------------------- plumbing
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$REPO/contrib/systemd"
+# The values this script refuses are defined once, with scripts/first-run.sh,
+# which asks the same question before its step 1 (Q109).
+# shellcheck source=lib/install-values.sh
+. "$REPO/scripts/lib/install-values.sh"
 if [ -t 1 ]; then B=$'\e[1m'; R=$'\e[0m'; Y=$'\e[33m'; G=$'\e[32m'; RD=$'\e[31m'; else B=""; R=""; Y=""; G=""; RD=""; fi
 SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo"
 note() { printf '   %s%s%s\n' "$Y" "$*" "$R"; }
@@ -238,39 +242,11 @@ case "$KEEP" in '' | *[!0-9]* | 0) die "--keep must be an integer >= 1, got '$KE
 
 # --- the tape-command priority knobs (issue #432). Both are baked into the
 # rendered wrapper and units, so they are checked here, once, in the shapes
-# nice(1), ionice(1) and systemd accept; the wrapper then never has to.
-case "$TAPE_NICE" in
-  '' | [0-9] | 1[0-9] | -[0-9] | -1[0-9] | -20) ;;
-  *) die "--tape-nice must be an integer from -20 to 19 (or empty to turn the raise off), got '$TAPE_NICE'" ;;
-esac
-IO_CLASS=""; IO_PRIO=""   # ionice's numbers; systemd's names are derived below
-if [ -n "$TAPE_NICE" ] && [ -n "$TAPE_IONICE" ]; then
-  set -f; set -- $TAPE_IONICE; set +f   # word-split on purpose: it is a list of ionice arguments
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      -c) [ $# -ge 2 ] || die "--tape-ionice: -c needs a class"; IO_CLASS="$2"; shift 2 ;;
-      -c[0-9]) IO_CLASS="${1#-c}"; shift ;;
-      -n) [ $# -ge 2 ] || die "--tape-ionice: -n needs a level"; IO_PRIO="$2"; shift 2 ;;
-      -n[0-9]) IO_PRIO="${1#-n}"; shift ;;
-      *) die "--tape-ionice takes only -c CLASS and -n LEVEL (e.g. '-c2 -n0'), got '$1' in '$TAPE_IONICE'" ;;
-    esac
-  done
-  case "$IO_CLASS" in
-    1 | 2 | 3) ;;
-    *) die "--tape-ionice needs -c 1 (realtime), 2 (best-effort) or 3 (idle), got '${IO_CLASS:-none}' in '$TAPE_IONICE'" ;;
-  esac
-  case "$IO_PRIO" in
-    '') [ "$IO_CLASS" = 3 ] || die "--tape-ionice class $IO_CLASS needs -n LEVEL (0-7)" ;;
-    [0-7]) [ "$IO_CLASS" != 3 ] || die "--tape-ionice: class 3 (idle) takes no -n level" ;;
-    *) die "--tape-ionice -n must be 0-7, got '$IO_PRIO'" ;;
-  esac
-  case "$IO_CLASS" in 1) IO_CLASS_NAME=realtime ;; 2) IO_CLASS_NAME=best-effort ;; 3) IO_CLASS_NAME=idle ;; esac
-fi
-# What the wrapper bakes in: the validated, normalised form ('-c2 -n0'), or nothing.
-IONICE_ARGS=""; [ -z "$IO_CLASS" ] || IONICE_ARGS="-c$IO_CLASS${IO_PRIO:+ -n$IO_PRIO}"
-case "$SVC_USER$BIN" in *\'* | *\"* | *\\* | *\$* | *\`* | *\|* | *\&* | *%*) die "the service user and the binary path may not contain quotes, backslashes, \$, backticks, |, & or % (they are baked into $WRAPPER_PATH)" ;; esac
-# The wrapper bakes the home inside single quotes (TAPECTL_HOME_DIR='...'): a quote ends them.
-case "${TAPECTL_HOME_DIR:-}" in *\'*) die "the tapectl home '$TAPECTL_HOME_DIR' contains a single quote, which the wrapper $WRAPPER_PATH (it bakes the path inside single quotes) cannot carry" ;; esac
+# nice(1), ionice(1) and systemd accept; the wrapper then never has to. The
+# check (scripts/lib/install-values.sh) sets IO_CLASS, IO_PRIO, IO_CLASS_NAME
+# and IONICE_ARGS, the validated, normalised form ('-c2 -n0') or nothing. The
+# service user and the binary are baked into the wrapper too.
+install_values_check --tape-priority "$TAPE_NICE" "$TAPE_IONICE" --user "$SVC_USER" --bin "$BIN" || die "$IV_WHY"
 
 # The service user is step 5's job, not this script's: creating an account
 # is a decision about the host, and the units are useless without the home
@@ -285,20 +261,15 @@ else
 fi
 [ -n "$SVC_HOME" ] || die "no home directory for $SVC_USER — pass --home"
 THOME="${TAPECTL_HOME_DIR:-$SVC_HOME/.tapectl}"
-# The pointer holds this path, and tapectl refuses a relative one.
-case "$THOME" in /*) ;; *) die "the tapectl home '$THOME' is not an absolute path — pass absolute --home / --tapectl-home" ;; esac
-for p in "$SVC_HOME" "$THOME" "$BACKUP_DIR" "$BIN"; do case "$p" in *[[:space:]]*) die "path '$p' contains whitespace, which systemd's Environment= and ReadWritePaths= would split" ;; esac; done
-# systemd reads quotes and % specifiers in Environment= and ReadWritePaths=: a quote
-# drops the line (a warning at daemon-reload only) or is stripped silently, and a
-# % expands (review12 A1, ADR-0012 item 361). Refuse them by name, before any render.
-for p in "$SVC_HOME" "$THOME" "$BACKUP_DIR"; do
-  case "$p" in *\'* | *\"* | *%*) die "path '$p' contains a quote or %, which systemd reads in Environment= and ReadWritePaths= (quotes are stripped or drop the line, % expands as a specifier)" ;; esac
-done
-# These are substituted into the units with sed (`s|...|$p|`), where | & and \
-# are special: refuse them by name, as the user and binary are refused above (#470).
-for p in "$SVC_HOME" "$THOME" "$BACKUP_DIR" "$LIBDIR" "${TAPECTL_HOME_DIR:-}"; do
-  case "$p" in *\|* | *\&* | *\\*) die "path '$p' contains | & or \\, which the unit rendering cannot carry" ;; esac
-done
+# The paths, by the shared definition (scripts/lib/install-values.sh): the
+# homes and the backup directory absolute (the pointer holds the home, and
+# tapectl refuses a relative one; systemd ignores a relative ReadWritePaths=),
+# and none with whitespace (systemd's Environment= and ReadWritePaths= split
+# it), a quote or % (systemd reads them there: review12 A1, ADR-0012 item 361;
+# the wrapper bakes the home inside single quotes), or | & \ (the rendering
+# substitutes with sed, #470); the backup directory outside the home.
+install_values_check --svc-home "$SVC_HOME" --home "$THOME" --backup-dir "$BACKUP_DIR" || die "$IV_WHY"
+case "$LIBDIR" in *\|* | *\&* | *\\*) die "path '$LIBDIR' contains | & or \\, which the unit rendering cannot carry" ;; esac
 # ADR-0012 item 197: with the home elsewhere, a ~/.tapectl left in the account's
 # home would win over the pointer for every plain `sudo -u USER -H tapectl`.
 # The account's home is often closed to the caller: ask through sudo then,
@@ -319,10 +290,7 @@ else
   printf '   tape commands: priority NOT raised (--tape-nice is empty)\n'
 fi
 
-# --- the backup directory: outside the home, on a second disk
-case "$BACKUP_DIR" in
-  "$THOME"|"$THOME"/*) die "--backup-dir $BACKUP_DIR is inside the tapectl home — a backup on the disk that holds the original is not a backup" ;;
-esac
+# --- the backup directory: on a second disk (outside the home: checked above)
 # Issue #502: a re-run without --backup-dir rendered the default over the
 # directory the installed unit named, and the daily copies moved without a
 # word. Moving them is a decision: without --backup-dir, refuse; with it, say so.

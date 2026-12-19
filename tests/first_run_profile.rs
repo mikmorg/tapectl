@@ -1031,6 +1031,160 @@ fn a_relative_tapectl_home_dir_is_refused() {
     assert!(err.contains("must be an absolute path"), "{err}");
 }
 
+/// `value` as a single-quoted shell word, for a profile line.
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// Q109 (review13 A1, review14 F1/F2): every value step 14 hands
+/// install-systemd.sh is checked before step 1, by the installer's own
+/// definition (`scripts/lib/install-values.sh`). Before, a home, backup
+/// directory or ionice shape the installer refuses was used to build the
+/// home, keys, kit and two tapes, and only step 14 refused it. Each case is
+/// refused with exit 2 and its reason (not the character: every message
+/// quotes the value), before anything is made or recorded.
+#[test]
+fn a_value_the_installer_refuses_is_refused_before_step_1() {
+    // Never made: every case is refused before step 1.
+    let srv = |rest: &str| format!("/nonexistent-q109/{rest}");
+    let home_ok = srv("home");
+    let cases: Vec<(String, &str)> = vec![
+        (
+            format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("o'neill"))),
+            "systemd reads",
+        ),
+        (
+            format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("\"q\""))),
+            "systemd reads",
+        ),
+        (
+            format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("%h"))),
+            "systemd reads",
+        ),
+        (
+            format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("a b"))),
+            "contains whitespace",
+        ),
+        (
+            format!("TAPECTL_HOME_DIR={}", sh_quote(&srv("a|b"))),
+            "contains | & or",
+        ),
+        (
+            format!("BACKUP_DIR={}", sh_quote(&srv("o'neill"))),
+            "systemd reads",
+        ),
+        (
+            format!("BACKUP_DIR={}", sh_quote(&srv("%h"))),
+            "systemd reads",
+        ),
+        (
+            format!("BACKUP_DIR={}", sh_quote(&srv("a b"))),
+            "contains whitespace",
+        ),
+        (
+            format!("BACKUP_DIR={}", sh_quote(&srv("a&b"))),
+            "contains | & or",
+        ),
+        ("BACKUP_DIR=backups".to_string(), "must be an absolute path"),
+        (
+            format!(
+                "TAPECTL_HOME_DIR={}\nBACKUP_DIR={}",
+                sh_quote(&home_ok),
+                sh_quote(&format!("{home_ok}/backups"))
+            ),
+            "is inside the tapectl home",
+        ),
+        ("TAPE_IONICE='-c2'".to_string(), "needs -n LEVEL"),
+        ("TAPE_IONICE='-c3 -n7'".to_string(), "takes no -n level"),
+        ("TAPE_IONICE='-c0'".to_string(), "needs -c 1 (realtime)"),
+        (
+            "TAPE_NICE=20".to_string(),
+            "must be an integer from -20 to 19",
+        ),
+        ("TAPECTL='/opt/$x/tapectl'".to_string(), "may not contain"),
+    ];
+    for (body, why) in &cases {
+        let rig = Rig::new();
+        let p = rig.profile("p.profile", &format!("{body}\n"));
+        let o = rig.run(&["--profile", p.to_str().unwrap(), "--to", "0"]);
+        let (out, err) = text(&o);
+        assert_eq!(o.status.code(), Some(2), "{body}:\n{out}\n{err}");
+        assert!(err.contains(why), "{body}: the reason {why:?}:\n{err}");
+        assert!(!out.contains("== Step"), "{body}: no step ran:\n{out}");
+        assert!(!rig.record().exists(), "{body}: no profile recorded");
+    }
+    // The positive control: clean values pass the same check.
+    let rig = Rig::new();
+    let home = rig.p("srv/home");
+    let p = rig.profile(
+        "p.profile",
+        &format!(
+            "TAPECTL_HOME_DIR={}\nBACKUP_DIR={}\nTAPE_IONICE='-c3'\n",
+            sh_quote(&home.display().to_string()),
+            sh_quote(&rig.p("backups").display().to_string())
+        ),
+    );
+    ok(&rig.run(&["--profile", p.to_str().unwrap(), "--to", "0"]));
+}
+
+/// Q109: a `--home` rehearsal driven by a production profile checks the
+/// profile's `TAPECTL_HOME_DIR`, which the `--home` replaces for this run:
+/// the rehearsal is where a bad one should be caught.
+#[test]
+fn a_home_rehearsal_checks_the_profiles_tapectl_home_dir() {
+    let rig = Rig::new();
+    let bad = rig.profile(
+        "p.profile",
+        &format!(
+            "TAPECTL_HOME_DIR={}\n",
+            sh_quote(&rig.p("srv/it's-home").display().to_string())
+        ),
+    );
+    let rehearsal = rig.p("rehearsal-home");
+    let o = rig.run(&[
+        "--profile",
+        bad.to_str().unwrap(),
+        "--home",
+        rehearsal.to_str().unwrap(),
+        "--to",
+        "0",
+    ]);
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}\n{err}");
+    assert!(err.contains("systemd reads"), "{err}");
+    let rel = rig.profile("rel.profile", "TAPECTL_HOME_DIR=srv/home\n");
+    let o = rig.run(&[
+        "--profile",
+        rel.to_str().unwrap(),
+        "--home",
+        rehearsal.to_str().unwrap(),
+        "--to",
+        "0",
+    ]);
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}\n{err}");
+    assert!(err.contains("must be an absolute path"), "{err}");
+}
+
+/// Q109: `--upgrade` meets the same check before its step 1, so a value step 6
+/// (step 14 again) would refuse never gets as far as the backup, the binary
+/// swap and the migrations.
+#[test]
+fn an_upgrade_is_refused_before_its_step_1() {
+    let rig = Rig::new();
+    let p = rig.profile("p.profile", "BACKUP_DIR=backups\n");
+    let o = rig
+        .command(&["--profile", p.to_str().unwrap(), "--upgrade", "--auto"])
+        .env("TAPECTL_INSTALL_BIN", rig.p("bin/tapectl"))
+        .output()
+        .expect("spawn first-run.sh");
+    let (out, err) = text(&o);
+    assert_eq!(o.status.code(), Some(2), "{out}\n{err}");
+    assert!(err.contains("must be an absolute path"), "{err}");
+    assert!(!out.contains("Upgrade step 1"), "{out}");
+    assert!(!out.contains("Preflight"), "{out}");
+}
+
 /// Item 197: step 14 installs the timers for a `TAPECTL_HOME_DIR` with
 /// `--tapectl-home` (the units, tapectl-op and the pointer name it), and a
 /// `--home` stays a throwaway home whose install is only planned. The stubs
@@ -1658,5 +1812,208 @@ fn step_11_adopts_a_registered_directory_on_a_config_with_no_watch_roots_line() 
     assert_eq!(
         config_value(&rig, &home, "discovery.watch_roots"),
         serde_json::json!([data.display().to_string()])
+    );
+}
+
+// ---------------------------------------------------------------- step 14's next step, step 5's homes
+
+/// Review14 F3: after a `--profile none` run on a host with a recorded
+/// profile, step 14's printed next step must carry `--profile none` too, as
+/// `upgrade_child` and the rollback text do: without it, the command it
+/// prints is refused by item 187 when run.
+#[test]
+fn step_14s_next_step_keeps_profile_none() {
+    let rig = Rig::new();
+    let recorded = rig.profile("p.profile", "LOCATION=shelf\n");
+    ok(&rig.run(&["--profile", recorded.to_str().unwrap(), "--to", "0"]));
+    assert!(rig.record().exists());
+    let path = sudo_stub_path(&rig);
+    stub(&rig.p("bin"), "systemctl", "exit 0");
+    let rehearsal = rig.p("rehearsal-home");
+    let o = rig
+        .command(&[
+            "--profile",
+            "none",
+            "--auto",
+            "--from",
+            "14",
+            "--to",
+            "14",
+            "--tapectl",
+            env!("CARGO_BIN_EXE_tapectl"),
+            "--home",
+            rehearsal.to_str().unwrap(),
+        ])
+        .env("PATH", &path)
+        .env("TAPECTL_UNIT_DIR", rig.p("units"))
+        .output()
+        .expect("spawn first-run.sh");
+    let out = ok(&o);
+    let next: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("first-run.sh") && l.contains("--from 13"))
+        .collect();
+    assert!(!next.is_empty(), "no next-step command:\n{out}");
+    for l in next {
+        assert!(
+            l.contains("scripts/first-run.sh --profile none --from 13"),
+            "{l}"
+        );
+    }
+}
+
+/// [`service_sudo_stub_path`] plus an `id` and a `getent` that say the
+/// service account `fr-svc` exists with `home` as its home directory, and ask
+/// the real tools about anything else.
+fn existing_account_path(rig: &Rig, home: &Path) -> String {
+    let path = service_sudo_stub_path(rig);
+    stub(
+        &rig.p("bin"),
+        "id",
+        "if [ \"$1\" = fr-svc ]; then echo 'uid=64999(fr-svc) gid=64999(fr-svc) groups=64999(fr-svc)'; exit 0; fi\nexec /usr/bin/id \"$@\"",
+    );
+    stub(
+        &rig.p("bin"),
+        "getent",
+        &format!(
+            "if [ \"$1\" = passwd ] && [ \"$2\" = fr-svc ]; then echo 'fr-svc:x:64999:64999::{}:/usr/sbin/nologin'; exit 0; fi\nexec /usr/bin/getent \"$@\"",
+            home.display()
+        ),
+    );
+    path
+}
+
+/// Step 5 alone, in the service-user mode, for the existing account of
+/// [`existing_account_path`] whose home is `home`, with `profile`'s body.
+fn step5_existing(rig: &Rig, home: &Path, profile: &str) -> (Output, String) {
+    let path = existing_account_path(rig, home);
+    let p = rig.profile("p.profile", profile);
+    let o = service_command(
+        rig,
+        &[
+            "--profile",
+            p.to_str().unwrap(),
+            "--auto",
+            "--from",
+            "5",
+            "--to",
+            "5",
+            "--tapectl",
+            env!("CARGO_BIN_EXE_tapectl"),
+        ],
+    )
+    .env("PATH", &path)
+    .output()
+    .expect("spawn first-run.sh");
+    let calls = std::fs::read_to_string(rig.p("calls")).unwrap_or_default();
+    (o, calls)
+}
+
+/// Review14 F4, Q112: an existing service account whose home directory is
+/// missing is most likely a home on a filesystem that is not mounted. Step 5
+/// made it with `mkdir -p`, on the filesystem below, and the steps after it
+/// built a second tapectl home there (a new operator key, a kit of an empty
+/// catalog). Now it refuses, naming the remedy, and makes nothing.
+#[test]
+fn step_5_refuses_an_existing_accounts_missing_home() {
+    let rig = Rig::new();
+    let home = rig.p("mnt/svc-home");
+    let (o, calls) = step5_existing(&rig, &home, "\n");
+    let (out, err) = text(&o);
+    assert!(!o.status.success(), "{out}\n{err}");
+    assert!(err.contains("mounted"), "{err}");
+    assert!(
+        err.contains(&rig.p("mnt").display().to_string()),
+        "names the first missing directory: {err}"
+    );
+    assert!(!calls.contains("mkdir"), "nothing made: {calls}");
+    assert!(!home.exists());
+}
+
+/// Review14 F4, Q112: the tapectl home (`TAPECTL_HOME_DIR`) is made with a
+/// plain `mkdir`, and only when its parent exists; a missing parent is
+/// refused by name ("mounted?") and nothing is made, as staging_ready does
+/// for staging (ADR-0012 item 199). The positive control: with the parent
+/// there, the home alone is made, never with `-p`.
+#[test]
+fn step_5_makes_the_tapectl_home_only_under_an_existing_parent() {
+    let rig = Rig::new();
+    let home = rig.p("svc-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let thome = rig.p("mnt/tapectl/home");
+    let (o, calls) = step5_existing(
+        &rig,
+        &home,
+        &format!(
+            "TAPECTL_HOME_DIR={}\n",
+            sh_quote(&thome.display().to_string())
+        ),
+    );
+    let (out, err) = text(&o);
+    assert!(!o.status.success(), "{out}\n{err}");
+    assert!(err.contains("mounted"), "{err}");
+    assert!(
+        err.contains(&rig.p("mnt").display().to_string()),
+        "names the first missing directory: {err}"
+    );
+    assert!(!calls.contains("mkdir"), "nothing made: {calls}");
+
+    let rig = Rig::new();
+    let home = rig.p("svc-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let thome = rig.p("svc-home/thome");
+    let (o, calls) = step5_existing(
+        &rig,
+        &home,
+        &format!(
+            "TAPECTL_HOME_DIR={}\n",
+            sh_quote(&thome.display().to_string())
+        ),
+    );
+    ok(&o);
+    assert!(
+        calls.contains(&format!("sudo mkdir -- {}", thome.display())),
+        "{calls}"
+    );
+    assert!(!calls.contains("mkdir -p"), "{calls}");
+}
+
+/// Q112's other half: nothing changes on a fresh host. For an account step 5
+/// creates (`id` says there is none; the `sudo` stub's `useradd` makes
+/// nothing), the new account's home is still made, as before.
+#[test]
+fn step_5_still_makes_a_new_accounts_home() {
+    let rig = Rig::new();
+    let home = rig.p("var-lib/fr-svc");
+    let path = existing_account_path(&rig, &home);
+    stub(
+        &rig.p("bin"),
+        "id",
+        "if [ \"$1\" = fr-svc ]; then exit 1; fi\nexec /usr/bin/id \"$@\"",
+    );
+    let p = rig.profile("p.profile", "\n");
+    let o = service_command(
+        &rig,
+        &[
+            "--profile",
+            p.to_str().unwrap(),
+            "--auto",
+            "--from",
+            "5",
+            "--to",
+            "5",
+            "--tapectl",
+            env!("CARGO_BIN_EXE_tapectl"),
+        ],
+    )
+    .env("PATH", &path)
+    .output()
+    .expect("spawn first-run.sh");
+    ok(&o);
+    let calls = std::fs::read_to_string(rig.p("calls")).unwrap_or_default();
+    assert!(calls.contains("sudo useradd --system"), "{calls}");
+    assert!(
+        calls.contains(&format!("sudo mkdir -p {}", home.display())),
+        "{calls}"
     );
 }

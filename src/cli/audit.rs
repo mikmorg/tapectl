@@ -560,8 +560,7 @@ fn collect_findings(
                     unit: unit.name.clone(),
                     check: "policy_unresolvable".into(),
                     message: format!(
-                        "policy could not be resolved ({e}); copy_count/location_presence/\
-                         verify_age/encryption checks were SKIPPED for this unit"
+                        "policy could not be resolved ({e}); no per-unit check ran for this unit"
                     ),
                     // Issue #114: the action is derived from WHICH layer
                     // failed, not assumed to be the dotfile. It used to say
@@ -4233,8 +4232,10 @@ mod tests {
             );
             assert_eq!(violations[0].unit, "bad_policy_unit");
             assert!(
-                violations[0].message.to_lowercase().contains("skipped"),
-                "finding must state policy checks were skipped: {}",
+                violations[0]
+                    .message
+                    .contains("no per-unit check ran for this unit"),
+                "finding must state that no per-unit check ran: {}",
                 violations[0].message
             );
 
