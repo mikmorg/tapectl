@@ -4543,10 +4543,6 @@ do_restore() {
     done 3<"$WORK/chosen.txt"
   fi
   say "The tar used: ${TAR_NAME:-unknown}. What it does not restore: $TAR_LOSES."
-  if [ "$QUIT" = 1 ]; then
-    say "RESTORE STOPPED at your request: the files restored and checked so far stay, a file tar had begun was removed, and what was left out is on the damaged-file list."
-    return 1
-  fi
   if [ -n "$TABLE_REFUSED" ]; then
     say "RESTORE INCOMPLETE: the file table of unit(s) $TABLE_REFUSED holds a path that would leave the destination or is not written as a path is written, so nothing of it was restored: restore it from another copy of this tape."
   fi
@@ -4558,6 +4554,19 @@ do_restore() {
   fi
   if [ -n "$NAME_REFUSED" ]; then
     say "RESTORE INCOMPLETE: unit(s) $NAME_REFUSED have a name that is not one tapectl gives a unit, so nothing of them was restored under --to (see the WARNING): restore each alone, --unit NAME --to DIR."
+  fi
+  # A quit is said after the units refused above, and names the units it
+  # did not begin and the command that goes on (item 363, Q110 R2).
+  if [ "$QUIT" = 1 ]; then
+    if [ "$EACH_OWN" = 1 ] && [ "$BEGUN" -gt 0 ]; then
+      stop_units
+      say "RESTORE STOPPED at your request: the files restored and checked so far stay, a file tar had begun was removed, and what was left out is on the damaged-file list. It stopped in unit $(safe_str "$CUR_UNIT")${NOT_BEGUN:+, and did not begin unit(s) $NOT_BEGUN}. To go on:"
+      continue_lines "  "
+    else
+      say "RESTORE STOPPED at your request: the files restored and checked so far stay, a file tar had begun was removed, and what was left out is on the damaged-file list."
+    fi
+    done_damage verdict
+    return 1
   fi
   if [ -n "$DEST_FULL" ]; then
     say_dest_full
