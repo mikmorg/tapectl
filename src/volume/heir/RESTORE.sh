@@ -212,12 +212,30 @@ full_at_exit() { # <exit status>
   echo "FATAL: the run ended at a write that failed (status $rc), and $dir has $free KiB free." >&2
   if work_on_dest; then
     echo "       The work directory $WORK is on the destination's disk: the destination $(safe_str "$TO") is full." >&2
-    echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, and run the same command again;" >&2
-    echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+    if stopped_in_several; then
+      echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, then go on with:" >&2
+      continue_lines "       " >&2
+    else
+      echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, and run the same command again;" >&2
+      echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+    fi
+  elif stopped_in_several; then
+    echo "       The work directory $WORK is full. Nothing on the tape is wrong. Free space there, or give --work DIR" >&2
+    echo "       on a larger disk, then go on with:" >&2
+    continue_lines "       " >&2
   else
     echo "       The work directory $WORK is full. Nothing on the tape is wrong. Free space there, or give --work DIR" >&2
     echo "       on a larger disk, and run the same command again." >&2
   fi
+  if stopped_in_several; then done_damage fatal; fi
+}
+
+# A restore of several units (each in DIR/NAME) that has begun one: a FATAL
+# that ends it names the command that goes on from that unit (item 363, Q1),
+# never "the same command", which is refused at the units it finished, or
+# --overwrite with it, which restores them again.
+stopped_in_several() {
+  [ "$MODE" = restore ] && [ "$EACH_OWN" = 1 ] && [ "$BEGUN" -gt 0 ] && [ -n "$CUR_UNIT" ]
 }
 
 cleanup() {
@@ -529,12 +547,22 @@ die_io() { # <what failed> <text the tool printed> <directory written to>
     # --work puts it elsewhere): what it cannot take, the destination cannot
     # take either, and the heir is told so (HEIR-9).
     echo "       It is on the destination's disk: the destination $(safe_str "$TO") is full, or not writable." >&2
-    echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, and run the same command again;" >&2
-    echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+    if stopped_in_several; then
+      echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, then go on with:" >&2
+      continue_lines "       " >&2
+    else
+      echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on another disk, and run the same command again;" >&2
+      echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+    fi
+  elif stopped_in_several; then
+    echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on a larger disk" >&2
+    echo "       (a directory on a file system that holds files and directories), then go on with:" >&2
+    continue_lines "       " >&2
   else
     echo "       Nothing on the tape is wrong. Free space there, or give --work DIR on a larger disk" >&2
     echo "       (a directory on a file system that holds files and directories), and run the same command again." >&2
   fi
+  if stopped_in_several; then done_damage fatal; fi
   : >"$WORK/fatal.flag" 2>/dev/null || true
   exit 1
 }
@@ -545,8 +573,14 @@ die_dest_io() { # <what failed> <text the tool printed> <destination>
   FULL_SAID=1
   echo "FATAL: $1: $(printf '%s' "${2:-}" | head -n 1)" >&2
   echo "       The destination $(safe_str "$3") cannot take it: it is full, or not writable." >&2
-  echo "       Nothing on the tape is wrong. Free space there (or make it writable) and run the same command again;" >&2
-  echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+  if stopped_in_several; then
+    echo "       Nothing on the tape is wrong. Free space there (or make it writable), then go on with:" >&2
+    continue_lines "       " >&2
+    done_damage fatal
+  else
+    echo "       Nothing on the tape is wrong. Free space there (or make it writable) and run the same command again;" >&2
+    echo "       if that run says the directory holds no damaged-file list of this unit, give --overwrite as well." >&2
+  fi
   : >"$WORK/fatal.flag" 2>/dev/null || true
   exit 1
 }
@@ -2752,8 +2786,14 @@ prepare_slice() { # <slice number>
   fi
   if is_full_text "$text"; then
     FULL_SAID=1
-    if work_on_dest; then
+    if work_on_dest && stopped_in_several; then
+      feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. It is on the destination's disk: the destination $(safe_str "$TO") is full, or not writable. Nothing on the tape is wrong: free space there, or give --work DIR on another disk, then go on with:
+$(continue_lines "       ")$(also=$(done_damage fatal 2>&1); [ -z "$also" ] || printf '\n%s' "$also")"
+    elif work_on_dest; then
       feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. It is on the destination's disk: the destination $(safe_str "$TO") is full, or not writable. Nothing on the tape is wrong: free space there, or give --work DIR on another disk, and run the same command again; if that run says the directory holds no damaged-file list of this unit, give --overwrite as well."
+    elif stopped_in_several; then
+      feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. Nothing on the tape is wrong: free space there or give --work DIR on a larger disk, then go on with:
+$(continue_lines "       ")$(also=$(done_damage fatal 2>&1); [ -z "$also" ] || printf '\n%s' "$also")"
     fi
     feeder_fatal "writing slice $k into the work directory failed: $(printf '%s' "$text" | head -n 1). The work directory $WORK is full or not writable. Nothing on the tape is wrong: free space there or give --work DIR on a larger disk."
   fi
