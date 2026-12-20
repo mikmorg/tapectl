@@ -1439,36 +1439,27 @@ pub fn verify_staged(conn: &Connection, staged: &[StagedSlice]) -> Result<()> {
 
 /// Put staging back as `volume rewrite` found it, for a rewrite that
 /// refuses before it destroys anything: each slice file it read is removed,
-/// each `staging_path` is restored to what it was, and each stage set it
-/// promoted goes back to the status it had.
+/// each `staging_path` and `released_at` is restored to what it was (the
+/// read's own undo, [`recovery::unstage`]), and each stage set it promoted
+/// goes back to the status it had.
 fn restore_staging(
     conn: &Connection,
     staged: &[StagedSlice],
     prior_status: &HashMap<i64, String>,
     compact_dir: &Path,
 ) {
-    for s in staged {
-        let restored = s.prior.clone().filter(|p| Path::new(p) != s.path.as_path());
-        if let Err(e) = std::fs::remove_file(&s.path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                warn!(path = %s.path.display(), error = %e, "could not remove a staged slice");
-            }
-        }
-        if let Err(e) = conn.execute(
-            "UPDATE stage_slices SET staging_path = ?1 WHERE id = ?2",
-            params![restored, s.slice_id],
-        ) {
-            warn!(slice_id = s.slice_id, error = %e, "could not restore a slice's staging_path");
-        }
-    }
+    // The slices first: the statuses below judge the rows as restored.
+    recovery::unstage(conn, staged);
     for (set, status) in prior_status {
         // Issue #537's concern: a set read as `staged` before this run may
         // have been staged only by an earlier run of this rewrite that was
         // killed after its read promoted it, into this same directory. Its
         // slices' prior path is then the file just removed, so it is not
         // staged: it is what it was before that run, released, its copy the
-        // untouched source. A set whose slices are all still on disk keeps
-        // the status it had.
+        // untouched source. (That run's read cleared their `released_at`,
+        // so each is judged below, and its path is gone.) A set whose
+        // slices not released are all still on disk keeps the status it
+        // had, a spanning set partly released included (review 14 W1).
         let status = if status == "staged" && !every_slice_on_disk(conn, *set) {
             "cleaned"
         } else {
@@ -1487,11 +1478,18 @@ fn restore_staging(
     let _ = std::fs::remove_dir(compact_dir);
 }
 
-/// Every slice of stage set `set` has a staging path that names a file on
-/// disk. A catalog that cannot answer answers no.
+/// Every slice of stage set `set` still meant to be staged (not released by
+/// the per-slice release) has a staging path that names a file on disk. A
+/// released slice is not missing: a spanning set the per-slice release left
+/// `staged` has some (review 14 W1). A set with every slice released is
+/// `cleaned` already, so it never reaches this as `staged`. A catalog that
+/// cannot answer answers no.
 fn every_slice_on_disk(conn: &Connection, set: i64) -> bool {
     let paths: rusqlite::Result<Vec<Option<String>>> = conn
-        .prepare("SELECT staging_path FROM stage_slices WHERE stage_set_id = ?1")
+        .prepare(
+            "SELECT staging_path FROM stage_slices
+             WHERE stage_set_id = ?1 AND released_at IS NULL",
+        )
         .and_then(|mut stmt| {
             stmt.query_map(params![set], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -3531,6 +3529,7 @@ mod tests {
             stage_set_id: s.keepsake.stage_set_id,
             path: files[i].clone(),
             prior: None,
+            prior_released_at: None,
         };
         let both = [staged(0), staged(1)];
         verify_staged(&s.w.conn, &both).expect("positive control: untouched files verify");

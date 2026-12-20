@@ -41,6 +41,9 @@ struct MemSteps<'a> {
     /// The erase step fails once, touching nothing (the source retired, its
     /// cartridge not yet erased).
     fail_erase: Cell<bool>,
+    /// The rehearsal refuses once, as `write_preflight` refuses: after the
+    /// read, before anything destructive.
+    fail_preflight: Cell<bool>,
     /// When the early warning comes on the destination's write.
     dest_warn: Cell<Warn>,
     /// `(step, slices planned)` at the rehearsal and at the write: what
@@ -80,6 +83,7 @@ impl<'a> MemSteps<'a> {
             log: RefCell::new(Vec::new()),
             fail_write: Cell::new(false),
             fail_erase: Cell::new(false),
+            fail_preflight: Cell::new(false),
             dest_warn: Cell::new(Warn::Never),
             planned: RefCell::new(Vec::new()),
             allow_missing_escrow: Cell::new(false),
@@ -106,6 +110,11 @@ impl RewriteSteps for MemSteps<'_> {
         only_stage_sets: Option<&[i64]>,
     ) -> Result<Option<CapacityNumbers>> {
         self.log.borrow_mut().push("write_preflight".into());
+        if self.fail_preflight.replace(false) {
+            return Err(crate::error::TapectlError::Other(
+                "the rehearsal refused".into(),
+            ));
+        }
         self.planned
             .borrow_mut()
             .push(("rehearsal".into(), planned_now(self.h)));
@@ -796,6 +805,144 @@ fn a_quarantined_other_holder_is_refused_before_the_erase() {
     assert!(err.contains("Nothing destructive was done"), "{err}");
     assert_eq!(ran.log, ["read", "write_preflight"], "no erase");
     assert_eq!(volume_status(&h.conn, R1[0]), "sealed");
+}
+
+/// `volume rewrite SOURCE --label DESTINATION` of `h`, refused by the
+/// rehearsal (`write_preflight`): after the read, before anything
+/// destructive.
+fn rewrite_refused_at_the_rehearsal(h: &mut Home, source: &str, destination: &str) -> Ran {
+    let steps = MemSteps::new(h, source);
+    steps.fail_preflight.set(true);
+    let result = rewrite::rewrite(
+        &steps.h.conn,
+        &steps.h.config,
+        &steps,
+        &options(source, destination),
+    );
+    let ran = Ran {
+        result,
+        log: steps.log.borrow().clone(),
+        planned: steps.planned.borrow().clone(),
+    };
+    h.tapes = steps.tapes.into_inner();
+    ran
+}
+
+/// Each slice of `unit`'s stage set, `(slice number, staging_path,
+/// released_at)`, in slice order.
+fn staging_rows(conn: &Connection, unit: &str) -> Vec<(i64, Option<String>, Option<String>)> {
+    conn.prepare(
+        "SELECT slice_number, staging_path, released_at
+           FROM stage_slices WHERE stage_set_id = ?1 ORDER BY slice_number",
+    )
+    .unwrap()
+    .query_map(params![stage_set_of(conn, unit)], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
+/// Review 14 W1: a rewrite refused after its read puts staging back as it
+/// found it, a spanning set the per-slice release left `staged` included.
+/// Floor 1: tape 1 holds slices 1-2 of 3 and the post-seal release released
+/// them; slice 3 is owed and still staged. The rewrite of tape 1 reads 1-2
+/// into staging (clearing their `released_at`) and is refused at the
+/// rehearsal: slices 1-2 are released again, slice 3 keeps its file, the set
+/// stays `staged`, and the next `volume write` takes slice 3. Before the fix
+/// the set went to `cleaned` and slice 3 left the write queue.
+#[test]
+fn a_rewrite_refused_after_its_read_keeps_a_partly_released_set_staged() {
+    let mut h = Home::new(None, 1, "64K");
+    h.unit(
+        TENANT_ONE,
+        B1,
+        files("bravo-reel", &[50_000, 50_000, 50_000], 2),
+    );
+    h.stage(B1);
+    for label in R1 {
+        h.volume(label);
+    }
+    write_full(&mut h, R1[0], Warn::InSlice(B1, 2));
+    // The fixture is what the finding names: partly released, still staged.
+    assert_eq!(stage_set_status(&h.conn, B1), "staged");
+    assert_eq!(released_slices(&h.conn, B1), [1, 2]);
+    let before = staging_rows(&h.conn, B1);
+    let slice3 = before[2].1.clone().expect("slice 3 is staged");
+    assert!(Path::new(&slice3).is_file());
+
+    let ran = rewrite_refused_at_the_rehearsal(&mut h, R1[0], "RNG-T1R");
+    let err = ran.result.expect_err("the rehearsal refused").to_string();
+    assert!(err.contains("the rehearsal refused"), "{err}");
+    assert_eq!(
+        ran.log,
+        ["read", "write_preflight"],
+        "refused after the read, before the erase"
+    );
+    assert_eq!(volume_status(&h.conn, R1[0]), "sealed");
+
+    assert_eq!(
+        stage_set_status(&h.conn, B1),
+        "staged",
+        "the set goes back to the status it had"
+    );
+    assert_eq!(
+        released_slices(&h.conn, B1),
+        [1, 2],
+        "slices 1-2 are released again, their path and release together"
+    );
+    assert_eq!(
+        staging_rows(&h.conn, B1),
+        before,
+        "every slice's row is what it was"
+    );
+    assert!(Path::new(&slice3).is_file(), "slice 3's file stays");
+    let owed: Vec<(String, i64)> = write::staged_build_units(&h.conn, &h.config)
+        .unwrap()
+        .iter()
+        .flat_map(|u| {
+            u.slices
+                .iter()
+                .map(|s| (u.unit_name.clone(), s.slice_number))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(owed, [(B1.to_string(), 3)], "slice 3 is still owed");
+
+    // The next write takes slice 3, and the version is current.
+    write_full(&mut h, R1[1], Warn::Never);
+    assert_eq!(
+        recorded::recorded_ranges(&h.conn, R1[1]).unwrap(),
+        [range(B1, 3, 3)]
+    );
+    assert_eq!(snapshot_status(&h.conn, B1), "current");
+}
+
+/// [`a_rewrite_refused_after_its_read_keeps_a_partly_released_set_staged`]'s
+/// positive control: the same refusal over a whole set nothing released
+/// leaves every slice's path as it was and the set `staged`.
+#[test]
+fn a_rewrite_refused_after_its_read_leaves_an_unreleased_set_as_it_was() {
+    let mut h = Home::new(None, 1, "64K");
+    h.unit(
+        TENANT_ONE,
+        B1,
+        files("bravo-reel", &[50_000, 50_000, 50_000], 2),
+    );
+    h.stage(B1);
+    h.volume("WHL-T1");
+    try_write_full(&mut h, "WHL-T1", Warn::Never).expect("the write");
+    assert_eq!(stage_set_status(&h.conn, B1), "staged");
+    assert!(released_slices(&h.conn, B1).is_empty(), "nothing released");
+    let before = staging_rows(&h.conn, B1);
+
+    let ran = rewrite_refused_at_the_rehearsal(&mut h, "WHL-T1", "WHL-T1R");
+    ran.result.expect_err("the rehearsal refused");
+    assert_eq!(ran.log, ["read", "write_preflight"]);
+    assert_eq!(stage_set_status(&h.conn, B1), "staged");
+    assert_eq!(staging_rows(&h.conn, B1), before);
+    assert!(released_slices(&h.conn, B1).is_empty());
 }
 
 /// `volume rewrite --resume` after the erase finishes a range-only source:
