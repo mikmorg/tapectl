@@ -2562,7 +2562,7 @@ check_destination() {
       TO_HELD_LIST=1
       return 0
     fi
-    die "--to $(safe_str "$TO") is not empty. Restore into an empty or new directory, or give --overwrite to replace files that are there (to finish a restore that stopped)."
+    die "--to $(safe_str "$TO") is not empty, and no damaged-file list is in it. Restore into an empty or new directory, or give --overwrite to replace files that are there. To finish a restore that stopped: of one unit, run the same command with --overwrite; of several, run the command its last lines printed (the same command with --overwrite restores again the units it finished)."
   fi
 }
 
@@ -3638,12 +3638,19 @@ report_absent() { # <damaged paths file>
   say_run_limits
 }
 
-# The units whose directories under --to hold a damaged-file list, and the
-# command that continues them: --unit NAME --to TO/NAME for one (its directory
-# is --to for a single unit), --unit A --unit B --to TO for several.
-units_with_lists() {
-  local names n first
-  names=$(
+# The units a run into --to can go on with, and the command that does (item
+# 363, Q110 and C's gap), after a newline, or nothing: the units whose
+# directories under --to hold a damaged-file list (a unit that stopped short)
+# and, with "absent" (a restore of several, refused at a unit it finished),
+# the units this run chose whose directory does not exist yet (the units a
+# run that stopped did not begin). --unit NAME --to TO/NAME for one,
+# --unit A --unit B --to TO for several.
+units_left() { # [absent]
+  local n row names=() shown=""
+  while IFS= read -r n; do
+    names+=("$n")
+    shown="${shown:+$shown, }$(safe_str "$n") (its directory holds a damaged-file list)"
+  done < <(
     shopt -s globstar nullglob
     for f in "$TO"/**/.tapectl-damaged-files.txt; do
       n=${f#"$TO"/}
@@ -3652,13 +3659,20 @@ units_with_lists() {
       printf '%s\n' "$n"
     done
   )
-  [ -n "$names" ] || return 0
-  first=${names%%$'\n'*}
-  if [ "$(printf '%s\n' "$names" | wc -l | tr -d ' ')" -eq 1 ]; then
-    printf 'The unit whose directory holds a list is %s: continue it with --unit %s --to %s/%s. ' "$(safe_str "$first")" "$(safe_str "$first")" "$(safe_str "$TO")" "$(safe_str "$first")"
-  else
-    printf 'The units whose directories hold a list: %s. Continue them with %s--to %s. ' "$(printf '%s\n' "$names" | while IFS= read -r n; do printf '%s, ' "$(safe_str "$n")"; done | sed 's/, $//')" "$(printf '%s\n' "$names" | while IFS= read -r n; do printf -- '--unit %s ' "$(safe_str "$n")"; done)" "$(safe_str "$TO")"
+  if [ "${1:-}" = absent ]; then
+    while IFS= read -r row; do
+      n=${row#*|}
+      n=${n#*|}
+      n=${n%%|*}
+      ! unit_name_refused "$n" || continue
+      [ ! -e "$TO/$n" ] && [ ! -L "$TO/$n" ] || continue
+      names+=("$n")
+      shown="${shown:+$shown, }$(safe_str "$n") (not begun)"
+    done <"$WORK/chosen.txt"
   fi
+  [ ${#names[@]} -gt 0 ] || return 0
+  continue_command 1 "${names[@]}" || true
+  printf '\n       The unit(s) left to restore here: %s. To go on with them:\n       %s' "$shown" "$REPLY"
 }
 
 restore_one() { # <chosen row> <destination>
@@ -3684,7 +3698,7 @@ restore_one() { # <chosen row> <destination>
     if [ -f "$earlier" ]; then
       die "$(safe_str "$dest") is not empty, and the damaged-file list in it is not this unit's and version's. Restore into an empty or new directory, or give --overwrite to replace files that are there."
     fi
-    die "$(safe_str "$dest") is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. $(units_with_lists)Restore into an empty or new directory, or give --overwrite to replace files that are there."
+    die "$(safe_str "$dest") is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. Restore into an empty or new directory, or give --overwrite to replace files that are there.$(units_left)"
   fi
   # Space: the unit's files, and one slice twice (the cut, and its plain form).
   local files_bytes biggest=0 k
@@ -4546,7 +4560,7 @@ do_restore() {
         ! unit_name_refused "$name" || continue
         dest="$TO/$name"
         if [ ! -f "$dest/.tapectl-damaged-files.txt" ] && [ -n "$(ls -A -- "$dest" 2>/dev/null)" ]; then
-          die "$(safe_str "$dest") is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. $(units_with_lists)Restore into an empty or new directory, or give --overwrite to replace files that are there."
+          die "$(safe_str "$dest") is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. Restore into an empty or new directory, or give --overwrite to replace files that are there.$(units_left absent)"
         fi
       done <"$WORK/chosen.txt"
     fi
