@@ -4501,7 +4501,7 @@ lost_words() { # going|whole|path|listing
   if [ "$DAMAGED_ENVELOPES" -gt 0 ]; then damaged=" ($DAMAGED_ENVELOPES envelope(s) on this tape are DAMAGED: see the WARNING and NOTE lines above)"; fi
   printf '%s' "unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table$damaged: "
   case $1 in
-  going) printf '%s' "nothing of them can be restored from this tape. Restore each from another copy of this tape into a new or empty directory: --unit NAME --to DIR/NAME." ;;
+  going) printf '%s' "nothing of them can be restored from this tape. Restore each from another copy of this tape into a new or empty directory, or the one where an earlier run of it stopped short (it continues from the damaged-file list there): --unit NAME --to DIR/NAME." ;;
   path) printf '%s' "none of their files can be restored from this tape, and nothing was restored. Run the same command on another copy of this tape: it restores the named path(s)." ;;
   listing)
     printf '%s' "their files cannot be listed from this tape, and nothing was listed. Run the same command on another copy of this tape"
@@ -4604,7 +4604,7 @@ do_restore() {
     say "RESTORE INCOMPLETE: awk could not check the paths of the file table of unit(s) $AWK_REFUSED, so nothing of them was restored (see the WARNING): put another awk first on PATH and restore each again, --unit NAME --to DIR."
   fi
   if [ -n "$LOST_UNITS" ]; then
-    say "RESTORE INCOMPLETE: unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table, so nothing of them was restored (see the WARNING): restore each from another copy of this tape into a new or empty directory, --unit NAME --to DIR/NAME."
+    say "RESTORE INCOMPLETE: unit(s) $LOST_UNITS are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table, so nothing of them was restored (see the WARNING): restore each from another copy of this tape into a new or empty directory, or the one where an earlier run of it stopped short (it continues from the damaged-file list there), --unit NAME --to DIR/NAME."
   fi
   if [ -n "$NAME_REFUSED" ]; then
     say "RESTORE INCOMPLETE: unit(s) $NAME_REFUSED have a name that is not one tapectl gives a unit, so nothing of them was restored under --to (see the WARNING): restore each alone, --unit NAME --to DIR."
