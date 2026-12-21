@@ -5840,3 +5840,21 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        in three runs; `scheduled_backup`'s ETXTBSY under load.
      - **Waiting on the CTO:** quick-archive's removal (Q23 (c), recorded in item 365, asked again
        because it is used in the lifecycle suite and six operator docs).
+
+367. **Review round 15's delta fixes; Q-PIN2 and Q-QA.** (2026-12-21; the CTO said yes to both.)
+     - **Q-PIN2:** RESTORE.sh's pin moves a second time for the fixes the review of item 365's build
+       found (#755, its own commit 6a0ec3b8): 25076859 (265,093 bytes) to a67110ca (273,801 bytes).
+       File 0, File 1 and the recorded tapes do not move. Proven in u26 as uid 1000 with the pinned age
+       and in the PR's CI.
+     - **Q-QA:** quick-archive is removed (item 365's Q23 (c) stands); the mhvtl gate's erase leg writes
+       its volume with the ordinary commands instead.
+     - **Built without a ruling (#754, #755, #756):** the review of item 365's build (six finders,
+       verified adversarially; 28 findings, 27 standing) was fixed except quick-archive and one refuted
+       finding. Exit codes moved to match rulings: a `catalog rebuild` disagreement alone exits 1 (Q12
+       as ruled); the retire family's dry run refuses at the Tier-3 floor as its real run does (0 to 2
+       there); `config check` again exits 2 for a row over the slice cap under a table within it (Q-364).
+     - **Filed, not built:** a second restore into a `--to` whose unit root is recorded read-only cannot
+       make its work directory; the tape-group hint's `sudo env ... $0` lacks `bash` when the script was
+       started as `bash RESTORE.sh`; a live run on another host sharing `--to` is judged dead by its
+       pid; a stopped run's finished units keep the single damage wording; File 1's GNU tar summary does
+       not yet say only `user.*` attributes come back (for the next ruled File 1 move).
