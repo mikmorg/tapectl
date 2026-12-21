@@ -4370,3 +4370,51 @@ fn a_decompressor_verdict_counts_only_its_own_paths() {
         "{verdicts:#?}"
     );
 }
+
+/// The UX4-3 text: the user's access, never the tape.
+fn assert_tape_group_text(o: &heir::Out) {
+    assert!(
+        o.stderr.contains("group")
+            && o.stderr.contains("usermod -aG tape")
+            && o.stderr.contains("sudo env PATH="),
+        "{}",
+        o.stderr
+    );
+    assert!(
+        !o.stderr.contains("both ends of the tape are damaged")
+            && !o.stderr.contains("the device is the problem"),
+        "{}",
+        o.stderr
+    );
+}
+
+/// r24-delta heir-sh-2: with GNU cpio's mt (which refuses setblk before it
+/// opens the device), a device this user may not read is still named as the
+/// user's access, before any mt call.
+#[test]
+fn a_device_this_user_cannot_read_names_the_tape_group_whatever_mt_is() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        eprintln!("SKIPPED: root reads any device; this needs a user who is not root");
+        return;
+    }
+    let t = two();
+    let h = Heir::of(t);
+    let device = h.root.path().join("nst-noaccess");
+    std::fs::write(&device, b"").unwrap();
+    std::fs::set_permissions(&device, std::fs::Permissions::from_mode(0o000)).unwrap();
+    h.put_tool(
+        "mt",
+        "#!/bin/sh\ncase \"$*\" in *--version*) echo 'mt (GNU cpio) 2.15'; exit 0 ;; esac\n\
+         case \"$*\" in *setblk*) echo \"mt: invalid argument 'setblk' for 'operation'\" >&2; exit 2 ;; esac\n\
+         echo \"mt: $2: Permission denied\" >&2\nexit 2\n",
+    );
+    let o = h.run_with(&["--info"], &[("TAPE_DEVICE", dstr(&device))]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_tape_group_text(&o);
+    assert!(
+        o.stderr.contains("cannot open") || o.stderr.contains("cannot read"),
+        "{}",
+        o.stderr
+    );
+}
