@@ -3175,9 +3175,9 @@ each volume by its newest line:
 
 ```text
 $ tapectl report verify-status
-  L8-0001: full passed, started 2026-11-22 01:45 UTC, completed 2026-11-22 01:45 UTC (15/15/0 checked/passed/failed); write check: no LBP (…)
-  L8-0001: full passed, started 2026-11-22 01:46 UTC, completed 2026-11-22 01:46 UTC (15/15/0 checked/passed/failed); write check: no LBP (…)
-  L8-0001: full passed, started 2026-11-22 01:48 UTC, completed 2026-11-22 01:48 UTC (15/15/0 checked/passed/failed); write check: no LBP (…)
+  L8-0001: full passed, started 2026-11-22 01:45 UTC, completed 2026-11-22 01:45 UTC (15/15/0 tape files checked/passed/failed); write check: no LBP (…)
+  L8-0001: full passed, started 2026-11-22 01:46 UTC, completed 2026-11-22 01:46 UTC (15/15/0 tape files checked/passed/failed); write check: no LBP (…)
+  L8-0001: full passed, started 2026-11-22 01:48 UTC, completed 2026-11-22 01:48 UTC (15/15/0 tape files checked/passed/failed); write check: no LBP (…)
 ```
 
 (The first is the write's own full confirm, and each later line a `volume verify`. On a drive that took Logical

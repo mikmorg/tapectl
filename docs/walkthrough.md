@@ -476,7 +476,7 @@ Writes:
     family/letters v1: completed (2026-11-22 01:45 UTC)
 
 Verification history:
-    [full] passed: started 2026-11-22 01:45 UTC, completed 2026-11-22 01:45 UTC (15/15 slices passed)
+    [full] passed: started 2026-11-22 01:45 UTC, completed 2026-11-22 01:45 UTC (15/15 tape files passed)
 
 Warehouse deposits: none
 
