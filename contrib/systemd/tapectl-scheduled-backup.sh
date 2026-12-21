@@ -15,9 +15,13 @@
 #     is consistent even while another tapectl command holds the database.
 #   - NOT the private keys. `db backup --include-keys` exists but is opt-in
 #     (issue #40): a key copy turns the backup destination into a key-escrow
-#     point, and a catalog without keys is useless to a thief. The keys' backup
-#     is the heir kit (`key escrow-kit`) and a copy of the home you make on
-#     purpose — docs/install.md, "Moving to a new host".
+#     point, and a catalog without keys is useless to a thief. The escrow
+#     key's backup is the Heir Kit (`key escrow-kit`) with its hand-written
+#     secret; the kit holds no private key. The operator's and the tenants'
+#     private keys are backed up only by a copy of the home you make on
+#     purpose: `tapectl db backup DIR --include-keys` to media as secret as
+#     the home, or a copy of the home itself (docs/keys-and-recovery.md,
+#     "What your backups contain"; docs/install.md, "Moving to a new host").
 #     TAPECTL_BACKUP_INCLUDE_KEYS=1 turns it on if you have decided that the
 #     destination is as secret as the home itself.
 #   - NOT config.toml. It is small and hand-editable; keep it in the same
@@ -28,6 +32,9 @@
 # the LIVE database afterwards so a corrupt catalog is reported the same day
 # it is backed up — a backup of a corrupt database is still worth having,
 # but the failure must be visible in `systemctl status`.
+#
+# Retention is skipped when that fsck failed (any exit but 0 and 75): the
+# older copies may be the only ones from before the damage.
 #
 # Retention prunes ONLY files this script named (tapectl-<UTC stamp>.db),
 # newest first by name, which sorts by time because the stamp is ISO-8601
@@ -77,9 +84,11 @@ esac
 ping_hc /start
 
 # The unit's ProtectSystem=strict makes the directory read-only unless it is
-# in ReadWritePaths, and the installer creates it before the first run; the
-# mkdir is for a hand-run outside systemd.
-mkdir -p "$DIR" || fail "cannot create $DIR"
+# in ReadWritePaths, and the installer creates it before the first run. A
+# directory that is not there is refused, never made, as `db backup` refuses
+# it: a backup disk that is not mounted would otherwise quietly grow the
+# directory on the filesystem below, where nobody looks for the copies.
+[ -d "$DIR" ] || fail "the backup directory $DIR does not exist. Is its filesystem mounted? Nothing was created: making it would put the copies on the filesystem below the mount. Mount it (or create the directory yourself, if it belongs there), then run this again"
 [ -w "$DIR" ] || fail "$DIR is not writable by $(id -un)"
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -117,6 +126,14 @@ echo "== tapectl db fsck (live database) =="
 fsck_rc=$?
 
 echo
+if [ "$fsck_rc" -ne 0 ] && [ "$fsck_rc" -ne 75 ]; then
+	# The live catalog failed its check: every older copy is kept, since
+	# those from before the damage may be the only good ones left.
+	echo "retention: skipped — the live catalog failed db fsck (exit $fsck_rc); older copies kept"
+	echo "backup: written, but db fsck reported problems (exit $fsck_rc) — the LIVE catalog needs attention" >&2
+	ping_hc /fail
+	exit "$fsck_rc"
+fi
 echo "== retention: keep newest $KEEP in $DIR =="
 # Newest first by name (the stamp sorts chronologically); everything after
 # the first $KEEP is pruned. `-maxdepth 1` and the exact glob mean nothing

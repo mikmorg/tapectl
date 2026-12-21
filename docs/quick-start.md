@@ -147,11 +147,28 @@ verify it with: tapectl config check
   a config file, not in any file on this machine. Close this terminal without
   transcribing it and it is gone forever -- the escrow recipient becomes
   useless for every future encryption it was meant to protect.
-  …
-  SECRET -- transcribe this line:
 
-    AGE-SECRET-KEY-PQ-1…
-  …
+  Per ADR-0005: copy the secret below onto paper NOW. Store that paper in at
+  least two independent physical locations. Verify the transcription
+  character-by-character before doing anything else.
+
+  SECRET -- transcribe it, one character a cell, as the Heir Kit's box has it:
+
+    AGE-SECRET-KEY-PQ-1 X X X X X X X X X X X X X X X X X X X X
+                        X X X X X X X X X X X X X X X X X X X X
+                        X X X X X X X X X X X X X X X X X X
+
+  FINGERPRINT of its public key (the Heir Kit prints the same):
+
+    <64 hexadecimal digits>
+
+  Check the paper copy without putting it in a file: run (age 1.3 or later)
+
+    age-keygen -y | sha256sum
+
+  type the secret from the paper, without the spaces, press Enter, then
+  Ctrl-D. It must print this FINGERPRINT.
+
 ================================================================================
 
   escrow:   age1pq1r6mm0yx9…
@@ -238,6 +255,9 @@ secret **once**, in the box above (on the terminal's error stream, under `--yes 
 too), and stores it nowhere, not in the catalog and not in any file. Copy it onto
 paper before you go on, check the copy character by character, and keep the paper in
 two places, as [Keys and recovery](keys-and-recovery.md#the-escrow-recipient) says.
+Do not run setup under `script` or `tee`, which would write the secret into a file,
+and clear a `tmux` or `screen` scrollback once the paper is checked
+([the escrow recipient](keys-and-recovery.md#the-escrow-recipient) says how).
 If the box scrolled away before you copied it, nothing can show it again. No tape
 has been written yet, so start over: remove the new home (`~/.tapectl`), delete the
 `.tapectl-unit.toml` file setup's sync wrote in each unit folder of your collection
@@ -253,6 +273,16 @@ and `age-keygen` first on PATH, or pass `--age-dir DIR` (or `--without-age`):
 tapectl key escrow-kit ~/heir-kit
 ```
 
+Neither the kit nor the daily backup timer holds your own private keys. Copy them
+off this machine once now, and again after each `key rotate` or `tenant add`, to a
+medium you keep as safe as the escrow paper:
+
+```bash
+tapectl db backup /media/usb/tapectl.db --include-keys
+```
+
+Without that copy, losing this machine leaves only the escrow secret, and every
+tenant's key must be rotated.
 [Keys and recovery](keys-and-recovery.md#the-escrow-recipient) explains every key
 and what losing each one costs.
 
@@ -311,6 +341,65 @@ repository measures your drive and gives its profile. It erases that cartridge a
 takes about 4.5 hours on LTO-6. Without it, each copy's full readback
 (`--full-confirm`) is the proof that the tape is good, and planning stays at the fill
 ceiling. See [LTO profiling](lto-profiling.md).
+
+## Upgrading
+
+What setup installed is one binary, `~/.local/bin/tapectl`, and two user timers that
+run it by that path. An upgrade replaces the binary in place, so the timers run the
+new one; the home, the keys, the catalog and the tapes stay. (`scripts/first-run.sh
+--upgrade` is for a host `first-run.sh` installed, and refuses this one.) The new
+binary moves the catalog forward at its first open, and an older binary then refuses
+the catalog, so the backup comes first and is made by the old binary.
+
+1. **Read the notes** of every release after yours, up to the new one
+   (`docs/releases/<version>.md`, or the release page): the "Upgrading" part of each
+   says what only that release asks, a config key or a tool. There is no upgrade from
+   2.0 or 2.1 to 2.2.0 or later; their notes say what to do instead.
+2. **Stop the timers and back up the catalog, with the old binary,** into the backup
+   directory setup's step 7 named, and keep the old binary beside the new one:
+   ```bash
+   systemctl --user stop tapectl-backup.timer tapectl-audit.timer
+   tapectl db backup ~/tapectl-backups
+   cp -p ~/.local/bin/tapectl ~/.local/bin/tapectl-old
+   ```
+   `db backup` names the file it wrote (`tapectl-<UTC stamp>.db`); note it for the
+   way back.
+3. **Replace the binary in place,** checked as in step 1 of the install:
+   ```bash
+   sha256sum -c SHA256SUMS
+   install -m 0755 tapectl-*-x86_64-linux-musl ~/.local/bin/tapectl
+   ```
+4. **Check it, then start the timers again.** `config check` is the new binary's first
+   open of the catalog, where it applies its migrations:
+   ```bash
+   tapectl --version
+   tapectl config check
+   tapectl db fsck
+   systemctl --user start tapectl-backup.timer tapectl-audit.timer
+   ```
+5. **Regenerate the Heir Kit,** so the kit carries the new tapectl, then print the new
+   `COVER.txt` and put the new files in each envelope in place of the old (an older
+   kit's tapectl may refuse the tapes the new one writes):
+   ```bash
+   tapectl key escrow-kit ~/heir-kit
+   ```
+
+**The way back,** before anything new is written: with the timers stopped, import the
+backup of step 2 while the NEW binary is still installed (its `db import` takes the
+catalog in any state; the old binary would refuse the migrated one), then put the old
+binary back and check the catalog with it:
+
+```bash
+systemctl --user stop tapectl-backup.timer tapectl-audit.timer
+tapectl db import ~/tapectl-backups/tapectl-20261221T090000Z.db
+cp -p ~/.local/bin/tapectl-old ~/.local/bin/tapectl
+tapectl db fsck
+systemctl --user start tapectl-backup.timer tapectl-audit.timer
+```
+
+Whatever the catalog recorded after the backup is lost, and the old binary may refuse a
+tape the new one wrote. [Installing tapectl, "Upgrading in place"](install.md#10-upgrading-in-place)
+says the same for a host run by a service user.
 
 ## Where next
 

@@ -485,15 +485,17 @@ the factory, and no drive can use it again.
 - **Interrupted is not sealed.** A write that stops partway leaves the volume
   **unsealed**: it is not a copy and not self-describing. What comes next
   depends on how it stopped:
-  - **Stopped from outside** (a crash, a power loss, Ctrl-C): the session is
+  - **Stopped from outside or by an error** (a crash, a power loss, Ctrl-C, a
+    drive error, a staged file that cannot be read): the session is
     `interrupted`. [`volume resume`](cli/volume.md#tapectl-volume-resume)
     continues it on the same cartridge, and
     [`volume abort`](cli/volume.md#tapectl-volume-abort) abandons it.
-  - **Failed** (the real end of tape, a drive error, a staged file that no
-    longer matches its checksum): the session aborts itself. A session
-    aborted before its seal is never resumed. The volume stays `initialized`,
-    and `volume write` starts a new session on it from the beginning of the
-    tape.
+  - **Failed** (the real end of tape, or a staged slice that no longer matches
+    its checksum): the session aborts itself. A session aborted before its seal
+    is never resumed. The volume stays `initialized`, and `volume write` starts
+    a new session on it from the beginning of the tape; after an abort at the
+    end of the medium that meets the same end, so the units go on another
+    cartridge instead.
 
 ### Location
 
@@ -676,10 +678,13 @@ flowchart LR
     B -->|not set| C["3 · defaults<br/>[defaults] in config.toml"]
 ```
 
-Not every key exists at every layer. A dotfile's `[policy]` can set only
-`checksum_mode`, `compression`, `slice_size` and `warehouse_copies`. The copy
-requirement is the archive set's `min_copies`, or else `[defaults] min_copies`
-(default 2). Named required locations come only from an archive set.
+Not every key exists at every layer. A dotfile's `[policy]` can set only six:
+`checksum_mode`, `compression`, `compression_level`, `slice_size`,
+`warehouse_copies` and `copies_at`. The copy requirement is the archive set's
+`min_copies`, or else `[defaults] min_copies` (default 2). A unit's own copy
+targets per location can be set in its dotfile's `[policy.copies_at]`, which
+replaces the archive set's map whole, its `required_locations` included
+([configuration](configuration.md)).
 `[defaults] min_locations` (default 2) is a floor on the number of distinct
 locations of a tape-only unit. It has no per-set layer. `unit mark-tape-only` reads
 it, and afterwards `audit` (`location_count`), `snapshot mark-reclaimable` and
@@ -875,7 +880,7 @@ stateDiagram-v2
 | `staged` | A stage set exists for it. |
 | `current` | On at least one sealed volume. Counts as live coverage. Several versions of one unit can be current. |
 | `reclaimable` | You released it. Compaction may drop its slices, and it no longer counts toward coverage. |
-| `purged` | Released and its per-file catalog rows deleted. The row remains as a record. |
+| `purged` | Released, and the version's file list deleted from the catalog. The row remains as a record, and so do its stagings' file tables, which the tape needs (ADR-0012 item 265), and the unit's paths. |
 
 A newer version never demotes an older one on its own: `reclaimable` is the only
 way out of `current`, and only you set it.

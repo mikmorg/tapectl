@@ -219,3 +219,227 @@ fn upgrade_tidy_takes_a_cover_txt_folder_for_a_kit_only_with_the_catalog() {
         "the mhvtl fixture's old kit has no catalog.db.age"
     );
 }
+
+/// A scratch directory for the real runs below, with stubs first on `PATH`
+/// (`sudo` records and does nothing, no tapectl is running, no unit is
+/// active) and a `tapectl` stub that logs its calls, answers `--version` with
+/// 2.4.0, `status` with `{"interrupted": $STUB_INTERRUPTED}` and makes a kit.
+struct Real {
+    tmp: tempfile::TempDir,
+}
+
+impl Real {
+    fn new() -> Real {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        for d in ["bin", "h", "state", "work", "home", "backup"] {
+            std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+        }
+        let real = Real { tmp };
+        let calls = real.p("calls");
+        let calls = calls.display();
+        for (name, body) in [
+            ("sudo", format!("echo \"sudo $*\" >> {calls}\nexit 0")),
+            ("pgrep", "exit 1".to_string()),
+            ("systemctl", "echo inactive\nexit 3".to_string()),
+            (
+                "tapectl",
+                format!(
+                    r#"echo "tapectl $*" >> {calls}
+[ "$1" = --home ] && shift 2
+for a; do
+  case "$a" in
+    --version) echo "tapectl 2.4.0 (v2.4.0, 0123abcd)"; exit 0 ;;
+    status) echo "{{\"interrupted\": ${{STUB_INTERRUPTED:-[]}}}}"; exit 0 ;;
+  esac
+done
+case "$1 $2" in
+  "key escrow-kit") mkdir -p "$3" && echo cover > "$3/COVER.txt" ;;
+esac
+exit 0"#
+                ),
+            ),
+        ] {
+            let path = real.p(&format!("bin/{name}"));
+            std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        real
+    }
+    fn p(&self, rel: &str) -> std::path::PathBuf {
+        self.tmp.path().join(rel)
+    }
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.p("calls")).unwrap_or_default()
+    }
+    /// `bash <script> --no-service-user --auto --work-dir W ARGS`.
+    fn run(&self, script: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+        let path = format!(
+            "{}:{}",
+            self.p("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut c = std::process::Command::new("bash");
+        c.arg(script)
+            .args(["--no-service-user", "--auto", "--work-dir"])
+            .arg(self.p("work"))
+            .args(args)
+            .env("PATH", path)
+            .env("HOME", self.p("h"))
+            .env("USER", "fr-tester")
+            .env("XDG_STATE_HOME", self.p("state"))
+            .env("TAPECTL_HOME_POINTER", self.p("home-pointer"))
+            .env_remove("TAPECTL_HOME")
+            .env_remove("TAPECTL_LOCAL_PROFILE")
+            .env_remove("TAPECTL_UNIT_DIR")
+            .env_remove("SSH_CONNECTION")
+            .stdin(std::process::Stdio::null());
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.output().expect("spawn first-run.sh")
+    }
+}
+
+fn out_err(o: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+/// Review 15 #35 (B9-4): step 9 hands the kit directory's whole tree to the
+/// service user and back by a root `chown -R`, so it refuses your home (or a
+/// directory above it) and a directory that is not empty and holds no kit,
+/// before the kit command runs. Positive control: a new directory is the
+/// kit's.
+#[test]
+fn step_9_refuses_a_kit_directory_it_must_not_chown() {
+    let real = Real::new();
+    std::fs::create_dir_all(real.p("h/notes")).unwrap();
+    std::fs::write(real.p("h/notes/a.txt"), "mine").unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/first-run.sh");
+    let step9 = |kit: &Path| {
+        let tapectl = real.p("bin/tapectl");
+        let home = real.p("home");
+        real.run(
+            &script,
+            &[
+                "--from",
+                "9",
+                "--to",
+                "9",
+                "--home",
+                home.to_str().unwrap(),
+                "--tapectl",
+                tapectl.to_str().unwrap(),
+                "--kit-out",
+                kit.to_str().unwrap(),
+            ],
+            &[],
+        )
+    };
+    for (kit, why) in [
+        (real.p("h"), "is your home or a directory above it"),
+        (
+            real.tmp.path().to_path_buf(),
+            "is your home or a directory above it",
+        ),
+        (real.p("h/notes"), "is not empty and holds no Heir Kit"),
+    ] {
+        let o = step9(&kit);
+        let text = out_err(&o);
+        assert_eq!(o.status.code(), Some(1), "{kit:?}: {text}");
+        assert!(text.contains(why), "{kit:?}: {text}");
+        assert!(
+            !real.calls().contains("escrow-kit"),
+            "{kit:?}: {}",
+            real.calls()
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(real.p("h/notes/a.txt")).unwrap(),
+        "mine"
+    );
+    let o = step9(&real.p("h/heir-kit"));
+    assert_eq!(o.status.code(), Some(0), "{}", out_err(&o));
+    assert!(real.calls().contains("key escrow-kit"), "{}", real.calls());
+}
+
+/// Review 15 #35 (B9-6): `--upgrade`'s preflight asks the installed binary
+/// for `status --json` and refuses while a write session is interrupted,
+/// naming the volume and `volume resume`, before step 2 backs anything up.
+/// Positive control: with none interrupted it goes on to step 2. Run from a
+/// scratch checkout of this tree's scripts at an annotated release tag, as
+/// the preflight requires.
+#[test]
+fn upgrade_preflight_refuses_an_interrupted_write_session() {
+    let real = Real::new();
+    let repo = real.p("repo");
+    std::fs::create_dir_all(repo.join("docs/releases")).unwrap();
+    let copy = std::process::Command::new("cp")
+        .arg("-r")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts"))
+        .arg(repo.join("scripts"))
+        .status()
+        .unwrap();
+    assert!(copy.success(), "cp -r scripts");
+    std::fs::create_dir_all(repo.join("src/db/migrations")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"tapectl\"\nversion = \"9.9.9\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("docs/releases/9.9.9.md"), "notes\n").unwrap();
+    std::fs::write(repo.join("src/db/migrations/001_baseline.sql"), "-- x\n").unwrap();
+    let git = |args: &[&str]| {
+        let s = std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(s.status.success(), "git {args:?}: {}", out_err(&s));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "scratch"]);
+    git(&["tag", "-a", "v9.9.9", "-m", "v9.9.9"]);
+    std::fs::write(real.p("home/tapectl.db"), "").unwrap();
+    let tapectl = real.p("bin/tapectl");
+    let home = real.p("home");
+    let backup = real.p("backup");
+    let upgrade = |interrupted: &str| {
+        let _ = std::fs::remove_dir_all(real.p("state"));
+        real.run(
+            &repo.join("scripts/first-run.sh"),
+            &[
+                "--upgrade",
+                "--home",
+                home.to_str().unwrap(),
+                "--backup-dir",
+                backup.to_str().unwrap(),
+            ],
+            &[
+                ("TAPECTL_INSTALL_BIN", tapectl.to_str().unwrap()),
+                ("STUB_INTERRUPTED", interrupted),
+            ],
+        )
+    };
+    let o = upgrade("[\"L6-0003\"]");
+    let text = out_err(&o);
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("a write session is interrupted on L6-0003"),
+        "{text}"
+    );
+    assert!(text.contains("volume resume <label>"), "{text}");
+    assert!(!text.contains("Upgrade step 2"), "{text}");
+    assert!(!real.calls().contains("db backup"), "{}", real.calls());
+
+    let o = upgrade("[]");
+    let text = out_err(&o);
+    assert!(!text.contains("is interrupted"), "{text}");
+    assert!(text.contains("Upgrade step 2"), "{text}");
+}

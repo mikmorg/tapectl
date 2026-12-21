@@ -172,7 +172,7 @@ fn the_heir_kits_cover_sheet_commands_parse_and_are_live() {
     for named in [
         "tapectl catalog rebuild --from-volume --device /dev/nst0 --key escrow.key",
         "tapectl restore volume --device /dev/nst0 --to ./out --key escrow.key",
-        "tapectl restore raw-volume --device /dev/nst0 --to ./out",
+        "tapectl restore raw-volume --device /dev/nst0 --to ./out --only restore_sh",
         "tapectl volume identify --device /dev/nst0",
     ] {
         assert!(

@@ -1257,9 +1257,13 @@ take the same flag.
 default (`fill_ceiling` in the drive's `[[backends.lto]]` block; ADR-0012,
 2026-10-06). A real end of tape is a clean abort that costs the whole session,
 and usable capacity is not fixed: a worn cartridge loses some to the drive's
-rewrites, an uneven feed loses more. A batch above the ceiling is refused before
-the tape moves, with the overage named. `--fill-ceiling 0.99` (or `99%`) lifts it
-for one write; `volume plan`, `collection plan` and `collection run` take the
+rewrites, an uneven feed loses more. A write plans up to the ceiling and stops
+there: what does not fit stays staged for the next cartridge, and nothing is
+refused for it (ADR-0012 item 289; on a drive that declares
+`post_warning_bytes`, up to the warning instead). Only a layout whose fixed files
+or owed run do not fit is refused before the tape moves, with the overage named
+([Over-full plan](troubleshooting.md#over-full-plan-the-pre-flight-capacity-gate)). `--fill-ceiling 0.99` (or
+`99%`) raises the ceiling for one write; `volume plan`, `collection plan` and `collection run` take the
 same flag. Each completed write records how much of the capacity it used, as a
 `write_capacity_used` event (`tapectl report events`): the data and the native
 tape the drive used (page 0x0c), each as a share of the capacity. Those figures
@@ -2135,6 +2139,59 @@ tapectl volume retire L6-0001
 See [Before moving a tape](#before-moving-a-tape) for what the impact analysis
 shows.
 
+### A tape failed or is lost
+
+A tape that failed (`volume verify` or a write's confirm quarantined it, exit 2
+or 6) no longer counts as a copy. A tape that is lost or destroyed (the box
+burned, the courier lost it) still does until you say so. Either way the copy it
+held is rebuilt on a new cartridge from what survives: the units' sources, or
+another tape of the same units. Here the failed or lost tape is `L6-0003`, its
+place `offsite`, and the new cartridge `L6-0009`.
+
+1. **A lost tape only: say the copy is gone.** `volume retire` shows which units
+   lose a copy and asks; it refuses outright if `L6-0003` holds the last copy of
+   any version (then that data is gone with the tape, and nothing here brings it
+   back). A quarantined tape skips this step until step 5: it is no longer a copy,
+   and what still reads off it may be needed.
+   ```bash
+   tapectl volume retire L6-0003
+   ```
+2. **See what is short.** `audit` names every unit below its copy floor or its
+   place's target, and the commands that fix it:
+   ```bash
+   tapectl audit --action-plan
+   ```
+3. **Stage the copy for the place the old tape was.** Initialise the new
+   cartridge, then let `stage for-location` work out what that place needs and
+   stage it: a unit whose source is on disk is staged from it, and a unit whose
+   source is gone is read back from a surviving tape. For those it prints the
+   `volume read-slices <UNIT> --from <LABEL>` lines, grouped by tape: load each
+   tape it names (never the failed one) and run them before the write.
+   ```bash
+   tapectl volume init L6-0009
+   tapectl stage for-location offsite --volume L6-0009 --dry-run
+   tapectl stage for-location offsite --volume L6-0009
+   ```
+4. **Write it.** `--for-location` writes only what that place still needs, and
+   records the tape there once it is sealed and confirmed:
+   ```bash
+   tapectl volume write L6-0009 --for-location offsite --full-confirm
+   ```
+5. **Retire the old tape and its cartridge.** A failed tape's volume is retired
+   now, once the new copy is confirmed (a lost one was in step 1). Then the
+   cartridge, so nothing writes to it again; it asks every time:
+   ```bash
+   tapectl volume retire L6-0003
+   tapectl cartridge retire L6-0003 --reason "failed verify 2026-12-21"
+   ```
+   For a lost cartridge, give the reason that says so (`--reason "lost in
+   transit"`). A failed cartridge goes to the bin, or is kept for the forensics
+   of [Troubleshooting](troubleshooting.md).
+
+Then `tapectl audit` again: it should be clean of the units the old tape held.
+[Copies by location](#copies-by-location) says how `stage for-location` chooses
+and packs the units, and why it stages from the source rather than from a tape.
+
 ## Policy and Compliance
 
 ### Archive Sets
@@ -2351,13 +2408,15 @@ The write family goes past 3 (ADR-0012, 2026-10-07; the full table is in
 | 2 | untouched: refused before anything was written, or a usage error | fix the error, run it again |
 | 3 | sealed; the confirm reached no verdict | `volume resume <label>` |
 | 4 | interrupted part-way (a signal, a drive or disk error) | `volume resume <label>` |
-| 5 | aborted: cannot resume (end of tape, a slice changed) | `volume write <label>` again |
+| 5 | aborted: cannot resume. The medium's end, or a staged slice that changed | a slice that changed: once it is right, `volume write <label>` again. The medium's end: that cartridge cannot take this write (written again it meets the same end), so `volume write <NEW-LABEL> --init` on another cartridge |
 | 6 | the medium proven bad, quarantined | another cartridge |
 | 75 | the catalog was busy, nothing written | run it again |
 
 `collection run` exits with the worst outcome among its copies, in the order
 6, 5, 4, 3, 2, 0. A wrapper that retries can therefore act on the code alone:
-resume on 3 or 4, write again on 5, page someone on 6. Older builds exited 2
+resume on 3 or 4, page someone on 6. On 5 it cannot act on the code
+alone: the message says which cause, and an end of the medium wants another
+cartridge, never the same label again. Older builds exited 2
 for all of these. `volume rewrite` resumes with its own command: once the
 source is retired or its cartridge erased, a stop exits 4 and `tapectl volume
 rewrite --resume <NEW>` finishes it
@@ -3253,7 +3312,7 @@ The exit status says which of three things happened, so a script needs no
 | exit | meaning | what to do |
 |---|---|---|
 | 0 | every checked file matched | nothing |
-| 2 | the verify **proved the medium bad**: the volume is quarantined and no longer counts as a copy | write its content to another cartridge |
+| 2 | the verify **proved the medium bad**: the volume is quarantined and no longer counts as a copy | write its content to another cartridge: [A tape failed or is lost](#a-tape-failed-or-is-lost) |
 | 3 | **inconclusive**: a drive or transport failure, or an error before any verdict (no cartridge loaded, the wrong tape, an unknown label, a File 0 saying this tapectl cannot read the tape, a mistyped command line); the volume is untouched | check the drive, then verify again |
 
 An empty drive is refused at once with `no cartridge loaded in <device>`, by
@@ -3381,16 +3440,37 @@ The drill that matters is not "can tapectl restore this" — it is **can someone
 who is not you, without this database and without this binary, get the data
 back**. Run it from real media once a year.
 
-The procedure already exists in
-[`docs/lto6-validation-checklist.md`](lto6-validation-checklist.md) — see its
-*Disaster recovery from the real tape* section (the "heir script alone (no
-tapectl)" item). Follow it there rather than a second copy here;
-two drifting checklists are a failure waiting to happen. The drill's
-essentials: load a real tape, pull `RESTORE.sh` off the plaintext front zone
-with `mt` + `dd`, and run it using **only** the tools the tape's own guide
-lists — `mt`, `dd`, `age`, `tar`, `sha256sum`, `head` and `tail`, and `gzip`,
-`xz` or `zstd` for a unit stored compressed — plus the shell tools any Linux system has, and no `tapectl`, against
-nothing but the printed key material.
+The drill, on a machine that has no tapectl and no catalog, with the Heir Kit's
+envelope as the heir would open it:
+
+1. Put the kit's `age` first on PATH, as its cover sheet says, and keep the line
+   `age --version` prints for the record: RESTORE.sh refuses an age older than 1.3
+   on a tape 2.2.0 or later wrote, by name.
+2. Type the escrow secret from the sheet into `escrow.key` and check it against the
+   sheet's FINGERPRINT (the cover sheet's HOW TO CHECK THE PAIR).
+3. Load a sealed tape, set `TAPE` to its drive by id, and pull `RESTORE.sh` off the
+   plaintext front of the tape with `mt` and `dd`
+   ([Disaster Recovery](#if-you-hold-a-tenant-key-restore-directly-no-catalog-needed),
+   steps 1 and 2).
+4. Run each of its modes, with only the tools the tape's own guide lists (`mt`, `dd`,
+   `age`, `tar`, `sha256sum`, `head` and `tail`, and `gzip`, `xz` or `zstd` for a unit
+   stored compressed) and the shell tools any Linux system has:
+   ```bash
+   export TAPE_DEVICE="$TAPE"
+   ./RESTORE.sh --info
+   ./RESTORE.sh --verify
+   ./RESTORE.sh --find-envelope --key escrow.key
+   ./RESTORE.sh --list --key escrow.key --unit UNIT
+   ./RESTORE.sh --restore --all --key escrow.key --to /scratch/drill
+   ```
+   The last restores every unit of the tape into an empty scratch destination; compare
+   a few of its files with the originals, then remove it, and `shred -u escrow.key`.
+5. If anything fails, read the output before the next step writes the same cartridge.
+
+`docs/handoff.md` and
+[`docs/lto6-validation-checklist.md`](lto6-validation-checklist.md) hold the same
+drill as it was run on the production host and on the first real drive; this list is
+the one to follow.
 
 Nothing automated performs a drill; schedule it yourself, on real hardware. Then
 record it, so the clock is kept:
@@ -3432,7 +3512,7 @@ It writes eight files (five with `--without-age`), and one more with
 | `escrow-kit.html` | Same content with the identity as a QR (byte mode, version 37, printed 110 mm wide), captioned as the identity. Open it and use the browser's print dialog. Self-contained: it renders with no network. |
 | `catalog.db.age` | The whole catalog, encrypted to the escrow recipient. Put it on the media that travels with the paper. |
 | `RESTORE.sh` | From 2.1.0: the heir's restore script, the same bytes this tapectl writes as File 2 of every tape (mode 0755). The cover sheet names it with its size and sha256. It reads every Layout 3 tape written by this release or an earlier one, so when a tape's own RESTORE.sh does not read that tape, the heir runs the kit's in its place. Put it on the same media as `catalog.db.age`. |
-| `tapectl-<version>` | A copy of the tapectl binary that ran the command (mode 0755), from 1.5.0. The cover sheet names it with its size and sha256 and says it is for Linux on one machine type; File 1 on every tape sends an heir there first. Put it on the same media as `catalog.db.age`. Run the installed production binary to make the kit, since the copy is whatever binary ran; after an upgrade, delete the older `tapectl-<oldversion>` the new kit leaves beside it. |
+| `tapectl-<version>` | A copy of the tapectl binary that ran the command (mode 0755), from 1.5.0. The cover sheet names it with its size and sha256 and says it is for Linux on one machine type; File 1 on every tape sends an heir there first. Put it on the same media as `catalog.db.age`. Run the installed production binary to make the kit, since the copy is whatever binary ran; after an upgrade, a regeneration removes the older `tapectl-<oldversion>` and says so. |
 | `age`, `age-keygen`, `age-LICENSE` | From 2.2.0: the pinned static age v1.3.2 and its licence. Every tape 2.2.0 writes is sealed to post-quantum keys, which only age 1.3 or later reads; Ubuntu 26.04's and Debian 13's age (1.2.1) cannot. The kit copies the pair from `--age-dir DIR` (the unpacked release tarball's `age` directory) or as `command -v` finds them on the PATH tapectl runs with, and only when each one's sha256 is the pinned one: any other build is refused before anything is written. The cover sheet names each with its size and sha256. `--without-age` leaves them out (the sheet then names the release tarball by URL and sha256) and removes an earlier kit's three age files from the folder. Put them on the same media. |
 | `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version, which runs on any Linux on x86_64 machines (the copy above runs only where its C library does). The release builds up to 2.2.0 die on a CPU without AVX, at the first command that opens a catalog (ADR-0012 item 339). The kit refuses a file that is not a static x86_64 program, whose `--version` is not the running tapectl's, or that does not open a catalog on this machine (it runs `--home <a new temporary folder> init --operator probe --no-escrow` with it). A later regeneration without `--static-binary` keeps the one already in the folder when it passes the same check, and removes it, saying why, when it does not. The cover sheet names it first, with its size and sha256. Put it on the same media. |
 
@@ -4126,10 +4206,13 @@ checkpoint, so it can fall before the window although it was written today.
 
 Every tape is self-describing, so the database being gone costs you convenience,
 not data. There are two ways back, and which one you take depends on what you
-hold — not on how bad the loss is. This section is the procedure;
-[keys-and-recovery.md](keys-and-recovery.md) explains which key opens what,
-and [install.md §8](install.md#8-getting-the-catalog-back) covers the cheapest
-case, restoring a catalog from a `db backup` copy.
+hold — not on how bad the loss is. The procedure, in full, is
+[Keys and recovery](keys-and-recovery.md#recovery-runbooks): runbook B for a
+tenant key and a tape, runbook C when the catalog is gone and you hold the
+operator or escrow key, runbook D for a `db backup` copy. Where this section and
+those runbooks differ, the runbooks hold. This section is their short form, and
+[install.md §8](install.md#8-getting-the-catalog-back) is the same for a host run
+by a service user.
 
 What a power cut costs at each point of a write, why a write host wants a UPS
 and a catalog backup after every write session, and what the on-tape hashes
@@ -4216,18 +4299,18 @@ There are two sources — the heir kit's catalog bundle, and the tapes themselve
 `db import` replaces the *entire* live database, so importing the bundle after
 rebuilding tapes would silently discard everything you just rebuilt.
 
-Run these five steps in sequence on the rebuilt machine. (On a fresh
+Run these six steps in sequence on the rebuilt machine. (On a fresh
 production host, `scripts/first-run.sh` step 7 asks for the original escrow
 public key and does step 1 for you.)
 
 **1. Register the original escrow identity.** Make the key file first: the
 escrow *secret* (`AGE-SECRET-KEY-PQ-1…`, 77 characters, CAPITALS) typed alone on
-one line of `escrow.age.key`, from the hand-filled box on the kit's cover sheet
+one line of `escrow.key`, from the hand-filled box on the kit's cover sheet
 (the kit prints only the public half). Derive its public key with an `age-keygen`
 of 1.3 or later (the kit carries one) and check it against the sheet:
 
 ```bash
-age-keygen -y escrow.age.key > escrow.pub
+age-keygen -y escrow.key > escrow.pub
 sha256sum escrow.pub          # the 64 digits must be the sheet's FINGERPRINT
 tapectl init --operator mike --escrow-public-key escrow.pub   # the ORIGINAL identity
 ```
@@ -4294,12 +4377,12 @@ with the tenants' own keys (the escrow secret still opens every tape).
 as `catalog.db.age`, encrypted to the escrow key. Decrypt it, then import:
 
 ```bash
-age -d -i escrow.age.key -o catalog.db catalog.db.age
+age -d -i escrow.key -o catalog.db catalog.db.age
 tapectl db import catalog.db
 tapectl db fsck
 ```
 
-`escrow.age.key` is the file made in step 1, checked against the sheet's
+`escrow.key` is the file made in step 1, checked against the sheet's
 FINGERPRINT. The same file is the `--key` for `catalog rebuild` and for
 `RESTORE.sh`. `age` must be 1.3 or later (the kit's): an older one refuses the
 file as `unknown identity type`.
@@ -4320,7 +4403,7 @@ rebuild does to rows it finds is below the example).
 ```bash
 tapectl catalog rebuild --from-volume \
     --device "$TAPE" \
-    --key escrow.age.key \
+    --key escrow.key \
     --label L8-0002            # optional wrong-tape guard
 ```
 
@@ -4452,6 +4535,16 @@ step 3 (no kit), rotate the operator even though its key files came back: `init`
 gave it fresh rows, and step 2 put different private files under those names.
 Rebuilt tenants have no key rows until you rotate or `key import` them. The full
 check is [Keys and recovery](keys-and-recovery.md), runbook C, step 9.
+
+**6. Destroy the typed secret,** and the catalog step 3 decrypted, once the
+rebuilds are done:
+
+```bash
+shred -u escrow.key catalog.db
+```
+
+The escrow secret must not stay on a machine, and `catalog.db` is the whole
+catalog in the clear. Keep `escrow.pub`, the public half. Runbook C, step 10.
 
 ## Multi-Tenant Setup
 

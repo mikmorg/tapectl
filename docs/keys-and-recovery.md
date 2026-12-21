@@ -222,6 +222,14 @@ $ tapectl init --operator alice
 > password managers, cloud notes and photos. It belongs in a sealed envelope, in
 > two places, and nowhere else.
 
+> [!WARNING]
+> **The screen is not the only place the secret can stay.** Do not run `init` or
+> `tapectl setup` (or `scripts/first-run.sh`'s step 7) under `script`, `tee` or
+> anything else that records the terminal: the secret would be written into that
+> file. A terminal multiplexer keeps it in its scrollback: after copying it, clear
+> that (`tmux clear-history`, or close the window in `screen`), and close any
+> terminal tab or window whose history keeps it.
+
 The public half is kept as `<home>/keys/<operator>-escrow.age.pub` and in the
 catalog. `key list --tenant mike` (the operator) lists it as `mike-escrow`, with
 Type `escrow` and `ESCROW (ADR-0005)` in the Escrow column.
@@ -331,8 +339,17 @@ nothing, when:
 
 **Somewhere off this machine there must be a copy that includes the keys.** Either
 `db backup --include-keys` or a tarball of the home, on media you treat as being as
-secret as the escrow paper. Otherwise the escrow secret is the only way back into
-your tapes, and tapectl's own `restore` cannot use it (see the loss table below).
+secret as the escrow paper. Otherwise the escrow secret is the only way back:
+it still opens every tape, through RESTORE.sh or tapectl's own `restore --key`,
+but the operator's and every tenant's own key files are gone, and every tenant's
+key must be rotated (see the loss table below). Make that copy now, and again
+after each `key rotate` or `tenant add`:
+
+```bash
+tapectl db backup /media/usb/tapectl.db --include-keys
+```
+
+The daily backup timer does not make it: it leaves the keys out.
 
 ---
 
@@ -1109,8 +1126,14 @@ is the same procedure for a service-user host.
    tapectl key rotate --tenant mike
    ```
 
-10. **Destroy the typed secret**: `shred -u escrow.key`. The escrow secret must not
-    stay on a machine.
+10. **Destroy the typed secret**, and the decrypted catalog of step 6 if it is
+    still there:
+    ```bash
+    shred -u escrow.key
+    shred -u catalog.db
+    ```
+    The escrow secret must not stay on a machine, and `catalog.db` is the whole
+    catalog in the clear. Keep `escrow.pub`: it is the public half.
 
 What a catalog rebuilt from tapes alone (step 7 without step 6) **does not have**:
 
@@ -1128,10 +1151,6 @@ What a catalog rebuilt from tapes alone (step 7 without step 6) **does not have*
   tapectl key import --tenant family --alias rotated-primary-2 <home>/keys/family-rotated-primary-2.age.pub
   tapectl key import --tenant family --alias rotated-backup-2 --key-type backup <home>/keys/family-rotated-backup-2.age.pub
   ```
-  Registering only some of them can make a later `key rotate --tenant family`
-  refuse. It does when the count of rows lands on an N whose
-  `family-rotated-primary-<N>` file is already in `<home>/keys/` (with the four
-  files above, registering just the first two does it; step 9 says why).
   Every imported key is active, including ones the old catalog had
   deactivated, so all of them become recipients of everything staged from then
   on. If any should not be (a key rotated out because it leaked, or a

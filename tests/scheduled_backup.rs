@@ -136,6 +136,103 @@ fn retention_keeps_the_newest_including_the_new_copy() {
     assert!(!r.output.contains("named later"), "{}", r.output);
 }
 
+/// The wrapper run with a `tapectl` whose `db backup` writes a copy and whose
+/// `db fsck` exits `fsck_rc`, into `TAPECTL_BACKUP_DIR` = `backups` under a
+/// fresh directory, made with `existing` in it only when `make_dir`.
+fn run_fsck(fsck_rc: i32, keep: u32, existing: &[&str], make_dir: bool) -> (Run, TempDir) {
+    let dir = TempDir::new().unwrap();
+    let bin = dir.path().join("bin");
+    let backups = dir.path().join("mnt").join("backups");
+    std::fs::create_dir(&bin).unwrap();
+    stub(
+        &bin,
+        "tapectl",
+        &format!(
+            r#"if [ "$1 $2" = "db backup" ]; then
+  printf 'SQLite format 3\000 stub' > "$3"; exit 0
+fi
+if [ "$1 $2" = "db fsck" ]; then exit {fsck_rc}; fi
+exit 0"#
+        ),
+    );
+    if make_dir {
+        std::fs::create_dir_all(&backups).unwrap();
+        for name in existing {
+            std::fs::write(backups.join(name), b"SQLite format 3\0older").unwrap();
+        }
+    }
+    let out = Command::new("bash")
+        .arg("contrib/systemd/tapectl-scheduled-backup.sh")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("TAPECTL_BIN", bin.join("tapectl"))
+        .env("TAPECTL_BACKUP_DIR", &backups)
+        .env("TAPECTL_BACKUP_KEEP", keep.to_string())
+        .env_remove("TAPECTL_HEALTHCHECK_URL")
+        .output()
+        .expect("bash must be available");
+    let mut left: Vec<String> = std::fs::read_dir(&backups)
+        .map(|d| {
+            d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("tapectl-") && n.ends_with(".db"))
+                .collect()
+        })
+        .unwrap_or_default();
+    left.sort();
+    (
+        Run {
+            code: out.status.code().unwrap_or(-1),
+            output: format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            left,
+        },
+        dir,
+    )
+}
+
+/// Review 15 #35 (B9-5): when the live catalog fails `db fsck`, the copy is
+/// written and the run fails, but nothing is pruned: the older copies may
+/// be the only ones from before the damage. Positive control: a busy fsck
+/// (75) prunes as ever.
+#[test]
+fn a_failed_fsck_prunes_nothing() {
+    let past = [
+        "tapectl-20200101T000000Z.db",
+        "tapectl-20200102T000000Z.db",
+        "tapectl-20200103T000000Z.db",
+    ];
+    let (r, _dir) = run_fsck(1, 2, &past, true);
+    assert_eq!(r.code, 1, "{}", r.output);
+    assert_eq!(r.left.len(), 4, "every older copy kept: {:?}", r.left);
+    assert!(
+        r.output
+            .contains("retention: skipped — the live catalog failed db fsck (exit 1)"),
+        "{}",
+        r.output
+    );
+    let (busy, _dir) = run_fsck(75, 2, &past, true);
+    assert_eq!(busy.code, 0, "{}", busy.output);
+    assert_eq!(busy.left.len(), 2, "{:?}\n{}", busy.left, busy.output);
+}
+
+/// Review 15 #35 (B9-2): a backup directory that is not there is refused,
+/// as `db backup` refuses it, and nothing is made: an unmounted backup disk
+/// must not grow the directory on the filesystem below.
+#[test]
+fn a_missing_backup_dir_is_refused_not_made() {
+    let (r, dir) = run_fsck(0, 2, &[], false);
+    assert_eq!(r.code, 1, "{}", r.output);
+    assert!(
+        r.output
+            .contains("does not exist. Is its filesystem mounted?"),
+        "{}",
+        r.output
+    );
+    assert!(!dir.path().join("mnt").exists(), "nothing was made");
+}
+
 /// A busy catalog is 75, with no file left behind and nothing pruned.
 #[test]
 fn a_busy_catalog_exits_75_and_prunes_nothing() {
@@ -521,6 +618,98 @@ fn a_rerun_without_backup_dir_refuses_to_move_the_installed_one() {
     let (code, out, _dir) = install(&["--dry-run"], Some("/srv/old-backups"), "sdb");
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("the real run refuses: the installed"), "{out}");
+}
+
+/// Review 15 #35 (B9-2): a backup directory whose parent is missing (a
+/// second disk not mounted) is refused, before any root command, and only
+/// its last part is ever made: `install -d` would make every parent on the
+/// filesystem below. Positive control: under a parent that exists, the
+/// directory is made.
+#[test]
+fn a_backup_dir_under_a_missing_parent_is_refused() {
+    let uid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+    if uid.trim() == "0" {
+        eprintln!("skipped: running as root");
+        return;
+    }
+    let disk = TempDir::new().unwrap();
+    let unmounted = disk.path().join("unmounted").join("tapectl");
+    let unmounted = unmounted.to_str().unwrap();
+    let (code, out, dir) = install(&["--backup-dir", unmounted], None, "sdb");
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains(&format!(
+            "{} does not exist. Is its filesystem mounted?",
+            disk.path().join("unmounted").display()
+        )),
+        "{out}"
+    );
+    assert!(!calls(&dir).contains("sudo"), "{}", calls(&dir));
+    assert!(!disk.path().join("unmounted").exists(), "nothing was made");
+
+    let (code, out, _dir) = install(&["--dry-run", "--backup-dir", unmounted], None, "sdb");
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("the real run refuses: the backup directory"),
+        "{out}"
+    );
+    assert!(
+        !out.lines()
+            .any(|l| l.contains("install -d") && l.contains(unmounted)),
+        "{out}"
+    );
+
+    std::fs::create_dir(disk.path().join("mounted")).unwrap();
+    let present = disk.path().join("mounted").join("tapectl");
+    let (code, out, _dir) = install(
+        &["--dry-run", "--backup-dir", present.to_str().unwrap()],
+        None,
+        "sdb",
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.contains("would: sudo install -d -m 0700")
+                && l.contains(present.to_str().unwrap())),
+        "{out}"
+    );
+    assert!(!out.contains("refuses"), "{out}");
+}
+
+/// Review 15 #35 (B9-3): an existing backup directory that is not already
+/// the service user's at 0700 (the top of a shared disk) is refused, never
+/// chowned and chmodded in silence; the dry run says the real run refuses.
+/// Positive control: the service user's own at 0700 is taken as it is.
+#[test]
+fn an_existing_backup_dir_not_the_service_users_0700_is_refused() {
+    let uid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+    if uid.trim() == "0" {
+        eprintln!("skipped: running as root");
+        return;
+    }
+    let disk = TempDir::new().unwrap();
+    let shared = disk.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shared_s = shared.to_str().unwrap();
+    let (code, out, dir) = install(&["--backup-dir", shared_s], None, "sdb");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("exists, owned by"), "{out}");
+    assert!(out.contains("with mode 755"), "{out}");
+    assert!(!calls(&dir).contains("sudo"), "{}", calls(&dir));
+    let (code, out, _dir) = install(&["--dry-run", "--backup-dir", shared_s], None, "sdb");
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("the real run refuses: the backup directory"),
+        "{out}"
+    );
+    assert!(!out.contains("would: sudo chown"), "{out}");
+
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (code, out, _dir) = install(&["--dry-run", "--backup-dir", shared_s], None, "sdb");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("exists ("), "{out}");
+    assert!(!out.contains("refuses"), "{out}");
 }
 
 /// With `--backup-dir` named, a move is the operator's decision: it goes

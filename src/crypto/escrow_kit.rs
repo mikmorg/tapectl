@@ -1586,24 +1586,60 @@ the box is empty, look for the secret on another piece of paper
 in the same envelope. Without the secret the tapes cannot be
 decrypted by anyone -- including the people who made them.
 
-THE ESCROW IDENTITY (public half -- says WHICH secret is needed)
-----------------------------------------------------------------
-This is the PUBLIC half of the escrow key pair. It is safe to
-show to anyone and it cannot decrypt anything. It is printed so
-that a secret you find can be checked against it (see HOW TO
-CHECK THE PAIR) and so that this paper says whom the tapes were
-encrypted for. It is a post-quantum age key of 1,959
-characters, printed whole on the lines below:
+WHAT TO DO FIRST
+----------------
+1. Do NOT bulk-erase, degauss, or reformat the cartridges.
+   They are readable for decades if left alone.
 
-{key_lines}
+2. You need an LTO tape drive that can READ these cartridges.
+{generations}
+   The drive connects by SAS (some models by Fibre Channel), so
+   the computer needs a matching host adapter (HBA) card; there
+   is no USB or SATA tape drive. If you do not have a drive, a
+   data-recovery firm does. The tapes are standard hardware;
+   nothing about them is proprietary.
 
-    FINGERPRINT (its sha256, see HOW TO CHECK THE PAIR)
-{fingerprint}
+   Do NOT give a firm this sheet, or this envelope: the secret
+   written on it opens every tape for every person whose files
+   are on them. Ask the firm for a raw copy of each tape file
+   and decrypt the copies yourself (the guide on each tape,
+   its File 1, says how).
 
-Nobody is expected to type it. A secret is checked against the
-fingerprint (HOW TO CHECK THE PAIR), and a rebuilt machine
-derives the key from the secret (step 5 of WHAT TO DO FIRST).
-(The HTML version of this sheet also carries it as a QR code.)
+3. Every cartridge is SELF-DESCRIBING. Near the start of each
+   tape there is a plain-text guide and a script named
+   RESTORE.sh that can recover the contents using only common
+   tools. You do not need the tapectl program, and you do not
+   need this catalog file, to get the data back. Both exist to
+   make it easier, not to make it possible.
+
+   RESTORE.sh checks for its tools before it reads the tape and
+   names any that is missing. It needs:
+     mt     package mt-st (it can set the tape's block size)
+     dd, head, tail, tar, sha256sum
+            standard on Linux (coreutils, tar). Any tar reads
+            the tape; it need not be GNU tar.
+     age    age-encryption.org, version 1.3 or newer. The files
+            are in the age v1 format, encrypted to post-quantum
+            keys, which an older age cannot read.
+{age_tool_note}     gzip, xz, zstd
+            only for a unit that was stored compressed (its
+            guide and RECOVERY.md say which one): the one it
+            names, packages gzip, xz-utils and zstd.
+
+   If every read of a tape fails with an I/O error, and tapectl
+   crashed or was killed on that machine just before, switch the
+   tape drive off and on, then try again. tapectl can leave the
+   drive's block-protection check on; a power cycle clears it.
+   Nothing on the tape is harmed.
+
+4. Reading File 0 of a tape needs a block size set first, or
+   `dd` answers \"Cannot allocate memory\":
+
+       mt -f /dev/nst0 setblk 524288
+       dd if=/dev/nst0 bs=512k | tr -d '\\0'
+
+   /dev/nst0 is only an example: `ls -l /dev/tape/by-id/` lists
+   the drives you have.
 
 THE ESCROW SECRET -- WRITE IT HERE
 ----------------------------------
@@ -1633,15 +1669,18 @@ encrypted to it, and so is catalog.db.age in this envelope.
 ---------------------
 {pair_check}
 The first writes the public key that belongs to the secret to
-escrow.pub, the line the identity above was printed from. The
-second prints 64 hexadecimal digits and the file's name: the
-digits must be the FINGERPRINT printed above, in the same order
-(the sheet groups them in fours). If they are not, either a
-character was miscopied or this is the secret of a different
-archive. age-keygen refuses a miscopied character: a B, I or O
-(an 8, 1 or 0 misread) with \"invalid character data part\",
-any other with \"invalid checksum\". The same escrow.key is
-what every recovery tool takes
+escrow.pub, the line THE ESCROW IDENTITY (near the end of this
+sheet) was printed from. The second prints 64 hexadecimal digits
+and the file's name: the digits must be the FINGERPRINT printed
+there, in the same order (the sheet groups them in fours). If
+they are not, either a character was miscopied or this is the
+secret of a different archive. age-keygen refuses a miscopied
+character: a B, I or O (an 8, 1 or 0 misread) with \"invalid
+character data part\", any other with \"invalid checksum\".
+
+RESTORING THE TAPES
+-------------------
+The same escrow.key is what every recovery tool takes
 {recovery_lines}
     tapectl catalog rebuild --from-volume --device /dev/nst0 \\
         --key escrow.key
@@ -1697,9 +1736,34 @@ tar's exit status.
 IF YOU HAVE tapectl: THE SAME RECOVERY WITHOUT THE SCRIPT
 ---------------------------------------------------------
 tapectl reads a tape of Layout 3 without RESTORE.sh, and reads
-around a damaged chunk of a slice, which the script cannot. Give
-it a home first, as step 5 of WHAT TO DO FIRST says (an init
-that adopts the identity above), then:
+around a damaged chunk of a slice, which the script cannot.
+
+1. Give tapectl a home of its own FIRST, with this archive's
+   escrow identity. Every command but `init` stops without one,
+   and a plain `tapectl init` would make a NEW escrow identity
+   that no tape knows, with a new secret: never run it here
+   without --escrow-public-key. Derive the identity from the
+   secret (escrow.key, as in HOW TO CHECK THE PAIR) and give
+   init that file:
+
+       export TAPECTL_HOME=\"$HOME/tapectl-recovery\"
+       age-keygen -y escrow.key > escrow.pub
+       tapectl init --operator ANY_NAME \\
+           --escrow-public-key escrow.pub
+
+2. Then these two commands need no key and no catalog that knows
+   the tape. The first prints File 0 of the loaded tape, the
+   second copies a file off the tape as it is, here RESTORE.sh:
+
+       tapectl volume identify --device /dev/nst0
+       tapectl restore raw-volume --device /dev/nst0 \\
+           --to ./out --only restore_sh
+
+   Without --only it copies every file on the tape: on a full
+   cartridge that is terabytes, more than most disks hold.
+{program_hint}
+With that home, rebuild the catalog from the tape and restore
+it:
 
     tapectl catalog rebuild --from-volume --device /dev/nst0 \\
         --key escrow.key
@@ -1719,75 +1783,25 @@ WHAT ELSE IS IN THIS ENVELOPE
                    SECRET from the box above (see HOW TO CHECK
                    THE PAIR for the command).
 {restore_entry}{age_entry}{program_entry}
-WHAT TO DO FIRST
-----------------
-1. Do NOT bulk-erase, degauss, or reformat the cartridges.
-   They are readable for decades if left alone.
+THE ESCROW IDENTITY (public half -- says WHICH secret is needed)
+----------------------------------------------------------------
+This is the PUBLIC half of the escrow key pair. It is safe to
+show to anyone and it cannot decrypt anything. It is printed so
+that a secret you find can be checked against it (see HOW TO
+CHECK THE PAIR) and so that this paper says whom the tapes were
+encrypted for. It is a post-quantum age key of 1,959
+characters, printed whole on the lines below:
 
-2. You need an LTO tape drive that can READ these cartridges.
-{generations}
-   The drive connects by SAS (some models by Fibre Channel), so
-   the computer needs a matching host adapter (HBA) card; there
-   is no USB or SATA tape drive. If you do not have a drive, a
-   data-recovery firm does. The tapes are standard hardware;
-   nothing about them is proprietary.
+{key_lines}
 
-3. Every cartridge is SELF-DESCRIBING. Near the start of each
-   tape there is a plain-text guide and a script named
-   RESTORE.sh that can recover the contents using only common
-   tools. You do not need the tapectl program, and you do not
-   need this catalog file, to get the data back. Both exist to
-   make it easier, not to make it possible.
+    FINGERPRINT (its sha256, see HOW TO CHECK THE PAIR)
+{fingerprint}
 
-   RESTORE.sh checks for its tools before it reads the tape and
-   names any that is missing. It needs:
-     mt     package mt-st (it can set the tape's block size)
-     dd, head, tail, tar, sha256sum
-            standard on Linux (coreutils, tar). Any tar reads
-            the tape; it need not be GNU tar.
-     age    age-encryption.org, version 1.3 or newer. The files
-            are in the age v1 format, encrypted to post-quantum
-            keys, which an older age cannot read.
-{age_tool_note}     gzip, xz, zstd
-            only for a unit that was stored compressed (its
-            guide and RECOVERY.md say which one): the one it
-            names, packages gzip, xz-utils and zstd.
+Nobody is expected to type it. A secret is checked against the
+fingerprint (HOW TO CHECK THE PAIR), and a rebuilt machine
+derives the key from the secret (IF YOU HAVE tapectl, above).
+(The HTML version of this sheet also carries it as a QR code.)
 
-   If every read of a tape fails with an I/O error, and tapectl
-   crashed or was killed on that machine just before, switch the
-   tape drive off and on, then try again. tapectl can leave the
-   drive's block-protection check on; a power cycle clears it.
-   Nothing on the tape is harmed.
-
-4. Reading File 0 of a tape needs a block size set first, or
-   `dd` answers \"Cannot allocate memory\":
-
-       mt -f /dev/nst0 setblk 524288
-       dd if=/dev/nst0 bs=512k | tr -d '\\0'
-
-   /dev/nst0 is only an example: `ls -l /dev/tape/by-id/` lists
-   the drives you have.
-
-5. If you do have tapectl, give it a home of its own FIRST, with
-   this archive's escrow identity. Every command but `init`
-   stops without one, and a plain `tapectl init` would make a
-   NEW escrow identity that no tape knows, with a new secret:
-   never run it here without --escrow-public-key. Derive the
-   identity from the secret (escrow.key, as in HOW TO CHECK THE
-   PAIR) and give init that file:
-
-       export TAPECTL_HOME=/recovery/home
-       age-keygen -y escrow.key > escrow.pub
-       tapectl init --operator ANY_NAME \\
-           --escrow-public-key escrow.pub
-
-   Then these two commands need no key and no catalog that knows
-   the tape. The first prints File 0 of the loaded tape, the
-   second copies every file off the tape as it is:
-
-       tapectl volume identify --device /dev/nst0
-       tapectl restore raw-volume --device /dev/nst0 --to ./out
-{program_hint}
 {warehouse}CUSTODY -- FOR WHOEVER MAINTAINS THIS
 -------------------------------------
   * Store in a tamper-evident envelope.
@@ -1884,7 +1898,9 @@ same options.
 /// With age in the kit, the heir first puts the kit's folder first on PATH
 /// by its real path, from a working folder of their own: the secret is
 /// typed there, never onto the kit's medium (often a USB stick, which
-/// travels with the kit). Otherwise any age 1.3 or newer.
+/// travels with the kit). A kit without age (UX4-9) has the heir unpack
+/// the release's tarball in ~/kit and put its `age` folder first on PATH,
+/// with the same `command -v` check. Otherwise any age 1.3 or newer.
 fn pair_check(age: Option<&AgeFact>) -> String {
     match age {
         Some(AgeFact::InKit { version, .. }) => format!(
@@ -1909,7 +1925,33 @@ commands:
     sha256sum escrow.pub
 "
         ),
-        _ => "\
+        Some(AgeFact::AtRelease {
+            version,
+            tarball_name,
+            ..
+        }) => format!(
+            "\
+This kit holds no age, and the machine's own may be older than
+1.3, which cannot read this kind of secret. Download age
+{version} into ~/kit, where the commands above left you, and
+check it, as WHAT ELSE IS IN THIS ENVELOPE says. Then unpack it
+there and put its folder first on PATH:
+
+    tar -xzf {tarball_name}
+    export PATH=\"$HOME/kit/age:$PATH\"
+    command -v age-keygen
+
+The last command must print the kit's folder followed by
+/age/age-keygen (in a new shell, set PATH again). Then type the
+secret, alone, on one line of a file (say escrow.key) and run
+these two commands, with age 1.3 or newer (the one just put on
+PATH):
+
+    age-keygen -y escrow.key > escrow.pub
+    sha256sum escrow.pub
+"
+        ),
+        None => "\
 Type the secret, alone, on one line of a file (say escrow.key)
 and run these two commands, with age 1.3 or newer (an older
 age-keygen cannot read this kind of secret; `age --version`
@@ -2033,7 +2075,8 @@ fn age_entry(age: Option<&AgeFact>) -> String {
 
                    and check it against this sheet before
                    unpacking it with tar -xzf, which makes a
-                   folder age that holds age and age-keygen:
+                   folder age that holds age and age-keygen
+                   (HOW TO CHECK THE PAIR puts it on PATH):
 
     sha256sum {tarball_name}
 
@@ -2246,7 +2289,7 @@ fn program_entry(p: Option<&ProgramFact>, s: Option<&StaticFact>) -> String {
     out
 }
 
-/// What step 5 of WHAT TO DO FIRST adds when the kit carries tapectl.
+/// What step 2 of IF YOU HAVE tapectl adds when the kit carries tapectl.
 ///
 /// HEIR-11 (ADR-0012 item 341): the kit's tapectl is named as it runs from
 /// where the sheet puts the heir. With age in the kit, that is a folder of
@@ -2269,19 +2312,19 @@ fn program_hint(p: Option<&ProgramFact>, s: Option<&StaticFact>, age: Option<&Ag
         Some(StaticFact::InKit(st)) => (
             st.file_name.as_str(),
             format!(
-                "try {}; if neither does, the source link above builds it",
+                "try {}; if neither does, the source link below builds it",
                 run(&p.file_name)
             ),
         ),
         Some(StaticFact::AtRelease { .. }) => (
             p.file_name.as_str(),
-            "download the static build named above; failing that, the source link above \
+            "download the static build named below; failing that, the source link below \
              builds it"
                 .to_string(),
         ),
         _ => (
             p.file_name.as_str(),
-            "the source link above builds it".to_string(),
+            "the source link below builds it".to_string(),
         ),
     };
     let tail = format!(
@@ -3063,7 +3106,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            flat.contains("download the static build named above"),
+            flat.contains("download the static build named below"),
             "{text}"
         );
         // The third is the pinned age release's tarball, which this kit
@@ -3687,9 +3730,15 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let at = txt
-            .find("FINGERPRINT")
-            .expect("the sheet prints a fingerprint");
+        // The block under THE ESCROW IDENTITY; HOW TO CHECK THE PAIR, above
+        // it, names the FINGERPRINT in its prose.
+        let identity = txt
+            .find("THE ESCROW IDENTITY (public half")
+            .expect("the identity section");
+        let at = identity
+            + txt[identity..]
+                .find("FINGERPRINT")
+                .expect("the sheet prints a fingerprint");
         let groups: Vec<&str> = txt[at..]
             .lines()
             .skip(1)
@@ -4099,10 +4148,12 @@ mod tests {
             .expect("the first tapectl command is init with the identity, from escrow.pub");
         let raw = txt.find("restore raw-volume").unwrap();
         assert!(init < raw, "init comes before every other tapectl command");
-        let step5 = txt.find("5. If you do have tapectl").expect("step 5");
+        let step5 = txt
+            .find("1. Give tapectl a home of its own FIRST")
+            .expect("the tapectl section's step 1");
         let derive = txt[step5..]
             .find("age-keygen -y escrow.key > escrow.pub\n")
-            .expect("step 5 derives escrow.pub from the secret")
+            .expect("the tapectl section's step 1 derives escrow.pub from the secret")
             + step5;
         assert!(derive < init, "escrow.pub is made before init reads it");
         for required in [
@@ -4110,6 +4161,136 @@ mod tests {
             "never run it here without --escrow-public-key",
         ] {
             assert!(prose.contains(required), "missing {required:?}");
+        }
+    }
+
+    /// Review 15 #19 (UX4-2): the preconditions come first. WHAT TO DO
+    /// FIRST follows WHAT THIS IS, before the secret box, the copy of the
+    /// kit and any command that reads a tape; the printed identity is near
+    /// the end, under the restore commands and the file list; the tapectl
+    /// home is the tapectl section's step 1, so nothing points forward to
+    /// a "step 5".
+    #[test]
+    fn the_cover_sheet_puts_what_to_do_first_before_any_command() {
+        let txt = render_cover_text(&facts_for(&[], &[]));
+        let at = |heading: &str| {
+            txt.find(&format!("{heading}\n---"))
+                .unwrap_or_else(|| panic!("no section {heading:?}:\n{txt}"))
+        };
+        let order = [
+            "WHAT THIS IS",
+            "WHAT TO DO FIRST",
+            "THE ESCROW SECRET -- WRITE IT HERE",
+            "HOW TO CHECK THE PAIR",
+            "RESTORING THE TAPES",
+            "IF RESTORE.sh LISTS FILES IT LEFT OUT",
+            "IF YOU HAVE tapectl: THE SAME RECOVERY WITHOUT THE SCRIPT",
+            "WHAT ELSE IS IN THIS ENVELOPE",
+            "THE ESCROW IDENTITY (public half -- says WHICH secret is needed)",
+            "CUSTODY -- FOR WHOEVER MAINTAINS THIS",
+        ];
+        for pair in order.windows(2) {
+            assert!(
+                at(pair[0]) < at(pair[1]),
+                "{:?} comes before {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let first = at("WHAT TO DO FIRST");
+        for command in ["RESTORE.sh --", "tapectl ", "age-keygen -y"] {
+            let used = txt.find(command).unwrap();
+            assert!(first < used, "WHAT TO DO FIRST precedes {command:?}");
+        }
+        let prose = flat(&txt);
+        assert!(!prose.contains("step 5"), "no pointer to a step 5: {prose}");
+        assert!(
+            !prose.contains("5. If you do have tapectl"),
+            "the tapectl home moved out of WHAT TO DO FIRST"
+        );
+    }
+
+    /// Review 15 #19 (UX4-6): the sheet that holds the escrow secret warns,
+    /// where it names a data-recovery firm, not to give the firm the sheet,
+    /// and says what to ask the firm for instead, as File 1 does.
+    #[test]
+    fn the_cover_sheet_warns_not_to_give_a_firm_the_sheet() {
+        let txt = render_cover_text(&facts_for(&[], &[]));
+        let prose = flat(&txt);
+        let firm = prose.find("a data-recovery firm does").expect("the firm");
+        let warning = prose
+            .find("Do NOT give a firm this sheet, or this envelope")
+            .expect("the warning");
+        assert!(firm < warning, "{prose}");
+        for required in [
+            "opens every tape for every person whose files are on them",
+            "Ask the firm for a raw copy of each tape file and decrypt the copies yourself",
+        ] {
+            assert!(prose.contains(required), "missing {required:?}");
+        }
+    }
+
+    /// Review 15 #19 (UX4-8): the example home is one an heir without root
+    /// can make, and the raw copy is RESTORE.sh alone, with the size of a
+    /// copy of every file said beside it.
+    #[test]
+    fn the_cover_sheets_home_needs_no_root_and_its_raw_copy_is_one_file() {
+        let txt = render_cover_text(&facts_for(&[], &[]));
+        assert!(
+            txt.contains("       export TAPECTL_HOME=\"$HOME/tapectl-recovery\"\n"),
+            "{txt}"
+        );
+        assert!(!txt.contains("/recovery/home"), "{txt}");
+        assert!(
+            txt.contains(
+                "       tapectl restore raw-volume --device /dev/nst0 \\\n           \
+                 --to ./out --only restore_sh\n"
+            ),
+            "{txt}"
+        );
+        assert!(
+            flat(&txt).contains(
+                "Without --only it copies every file on the tape: on a full cartridge that \
+                 is terabytes"
+            ),
+            "{txt}"
+        );
+    }
+
+    /// Review 15 #19 (UX4-9): a kit made `--without-age` has the heir unpack
+    /// the release in ~/kit and put its `age` folder first on PATH, checked
+    /// with `command -v`, before the pair check runs `age-keygen`.
+    #[test]
+    fn a_kit_without_age_puts_the_downloaded_age_on_path_before_the_check() {
+        let mut f = facts_for(&[], &[]);
+        f.age = Some(AgeFact::AtRelease {
+            version: "1.3.2".into(),
+            url: HEIR_AGE.tarball_url.into(),
+            tarball_name: heir_age::tarball_name(&HEIR_AGE),
+            sha256: HEIR_AGE.tarball_sha256.into(),
+        });
+        let txt = render_cover_text(&f);
+        let check = txt.find("HOW TO CHECK THE PAIR\n---").unwrap();
+        let check = &txt[check..];
+        let unpack = check
+            .find(&format!(
+                "    tar -xzf {}\n",
+                heir_age::tarball_name(&HEIR_AGE)
+            ))
+            .expect("the unpack");
+        let path = check
+            .find("    export PATH=\"$HOME/kit/age:$PATH\"\n")
+            .expect("the PATH line");
+        let which = check
+            .find("    command -v age-keygen\n")
+            .expect("the check of which age-keygen runs");
+        let keygen = check
+            .find("    age-keygen -y escrow.key > escrow.pub\n")
+            .unwrap();
+        assert!(unpack < path && path < which && which < keygen, "{check}");
+        assert!(flat(check).contains("/age/age-keygen"), "{check}");
+        for line in check[..keygen].lines() {
+            assert!(line.chars().count() <= 64, "wider than the sheet: {line:?}");
         }
     }
 
@@ -4927,7 +5108,13 @@ mod tests {
                 assert!(flat.contains(needle), "{what} lacks {needle:?}:\n{text}");
             }
             assert!(!text.contains("./age-keygen"), "{what}");
-            assert!(!text.contains("export PATH"), "{what}");
+            // Review 15 #19 (UX4-9): the downloaded age's folder, not the
+            // kit's, goes first on PATH.
+            assert!(
+                text.contains("export PATH=\"$HOME/kit/age:$PATH\""),
+                "{what}"
+            );
+            assert!(!text.contains("export PATH=\"$KIT"), "{what}");
             assert!(!text.contains("sha256sum age\n"), "{what}");
         }
     }
@@ -5070,8 +5257,9 @@ mod tests {
                 &txt[section..next]
             );
             assert!(!txt.contains("./age-keygen"), "{what}");
-            // Step 5 derives escrow.pub with the same command.
-            let step5 = txt.find("5. If you do have tapectl").unwrap();
+            // The tapectl section's step 1 derives escrow.pub with the
+            // same command.
+            let step5 = txt.find("1. Give tapectl a home of its own FIRST").unwrap();
             assert!(
                 txt[step5..].contains("       age-keygen -y escrow.key > escrow.pub\n"),
                 "{what}"
@@ -5146,7 +5334,11 @@ mod tests {
             let at = txt.find(chmod).unwrap_or_else(|| panic!("{chmod:?}:\n{txt}"));
             let pair = txt.find("HOW TO CHECK THE PAIR\n---").unwrap();
             assert!(first < copy && copy < at && at < pair, "{txt}");
-            // Before every other command on the sheet.
+            // Before every other command on the sheet that runs a file of the
+            // kit. WHAT TO DO FIRST, at the top (review 15, UX4-2), shows the
+            // File 0 read, which reads the tape and nothing of the kit: the
+            // tape commands are held from the end of that section on.
+            let after_first = txt.find("THE ESCROW SECRET -- WRITE IT HERE").unwrap();
             for later in [
                 "    age-keygen -y",
                 "RESTORE.sh --list",
@@ -5155,10 +5347,17 @@ mod tests {
                 "    mt -f",
                 "    KIT=",
             ] {
-                if let Some(n) = txt.find(later) {
+                if let Some(n) = txt[after_first..].find(later) {
+                    let n = after_first + n;
                     assert!(copy < n, "{later:?} comes after the copy:\n{txt}");
                 }
             }
+            assert!(
+                !txt[..after_first].contains("    age-keygen -y")
+                    && !txt[..after_first].contains("RESTORE.sh --list")
+                    && !txt[..after_first].contains("    KIT="),
+                "WHAT TO DO FIRST runs no file of the kit:\n{txt}"
+            );
             let flat = flat(&txt);
             assert!(flat.contains("FAT or exFAT"), "{txt}");
             assert!(flat.contains("\"Permission denied\""), "{txt}");

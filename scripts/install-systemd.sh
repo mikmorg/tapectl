@@ -17,7 +17,12 @@
 #   /usr/local/lib/tapectl/tapectl-scheduled-backup.sh      the units run
 #   /usr/local/lib/tapectl/tapectl-scheduled-drive-poll.sh
 #   <backup dir>                                 created, owned by the service
-#                                                user, mode 0700
+#                                                user, mode 0700: its last part
+#                                                only, under a parent that exists
+#                                                (a missing parent is refused, as
+#                                                is an existing directory that is
+#                                                not already the service user's at
+#                                                0700)
 #   /usr/local/bin/tapectl-op                    runs <tapectl> as <user> through sudo; a
 #                                                tape command (volume write, ...) runs at
 #                                                raised CPU/IO priority (see below)
@@ -322,9 +327,34 @@ if [ -z "$RENDER_DIR" ]; then
     fi
   fi
 fi
+# Review 15 #35. B9-2: only the directory's last part is made, under a parent
+# that exists; a missing parent is refused as `db backup` and first-run.sh's
+# step 5 refuse one (Q112): an unmounted backup disk would otherwise grow the
+# directory on the filesystem below. B9-3: an existing directory is taken
+# only when it is already the service user's at 0700; another (the top of a
+# shared disk, /var/backups) is refused, never chowned and chmodded in silence.
 if [ -n "$RENDER_DIR" ]; then :   # rendering only: no directory is touched, not even in the plan
-elif [ -d "$BACKUP_DIR" ]; then ok "backup dir $BACKUP_DIR exists"; else as_root install -d -m 0700 -o "$SVC_USER" "$BACKUP_DIR"; fi
-[ "$DRY" = 1 ] || { as_root chown "$SVC_USER" "$BACKUP_DIR"; as_root chmod 0700 "$BACKUP_DIR"; }
+elif [ -d "$BACKUP_DIR" ]; then
+  BD_OWNER="$(stat -c %U "$BACKUP_DIR" 2>/dev/null || echo '?')"
+  BD_MODE="$(stat -c %a "$BACKUP_DIR" 2>/dev/null || echo '?')"
+  if [ "$BD_OWNER" = "$SVC_USER" ] && [ "$BD_MODE" = 700 ]; then
+    ok "backup dir $BACKUP_DIR exists ($SVC_USER's, 0700)"
+  else
+    why="the backup directory $BACKUP_DIR exists, owned by $BD_OWNER with mode $BD_MODE. The backups need a directory of their own, the service user's at 0700, and this script does not take over one that may be other users' or jobs': name a directory of its own (--backup-dir $BACKUP_DIR/tapectl, which is made), or make this one $SVC_USER's at 0700 yourself (sudo chown $SVC_USER $BACKUP_DIR && sudo chmod 0700 $BACKUP_DIR) and run this again"
+    [ "$DRY" = 1 ] || die "$why"
+    note "the real run refuses: $why"
+  fi
+else
+  BD_MISS="$BACKUP_DIR"
+  while [ ! -e "$(dirname "$BD_MISS")" ] && [ "$(dirname "$BD_MISS")" != / ]; do BD_MISS="$(dirname "$BD_MISS")"; done
+  if [ "$BD_MISS" = "$BACKUP_DIR" ] && [ -d "$(dirname "$BACKUP_DIR")" ]; then
+    as_root install -d -m 0700 -o "$SVC_USER" "$BACKUP_DIR"
+  else
+    why="the backup directory $BACKUP_DIR cannot be made: $BD_MISS does not exist. Is its filesystem mounted? Nothing was created: making the whole path would put the catalog's copies on the filesystem below it. Mount it (or, if the backups belong there, create $BD_MISS yourself), then run this again"
+    [ "$DRY" = 1 ] || die "$why"
+    note "the real run refuses: $why"
+  fi
+fi
 
 # --- render the units for this host
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT

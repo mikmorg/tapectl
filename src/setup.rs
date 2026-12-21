@@ -28,7 +28,7 @@ use crate::cli::setup::SetupArgs;
 use crate::cli::ConfigCommands;
 use crate::config::{Config, TapectlPaths};
 use crate::error::{Result, TapectlError};
-use crate::startup::Startup;
+use crate::startup::{HomeSource, Startup};
 
 /// The unit files setup writes, in the user unit directory.
 pub const UNIT_FILES: [&str; 4] = [
@@ -199,14 +199,22 @@ pub fn existing_config(paths: &TapectlPaths) -> Result<Option<Config>> {
     Config::load_tolerating_backend_ambiguity(&paths.config_file)
         .map(Some)
         .map_err(|e| {
+            let file = paths.config_file.display();
+            // Review 15 #22 (G5-3): a new default config.toml is written only
+            // where there is no catalog yet (`make_home`). On a home that has
+            // one, moving the file aside leaves setup's step 2 with no file
+            // at all; and a file this account cannot read is not one to move.
+            let fix = if matches!(e, TapectlError::Io(_)) {
+                "fix it so this account can read it and it loads".to_string()
+            } else if paths.is_initialized() {
+                "fix it so it loads (`tapectl config check` names each problem)".to_string()
+            } else {
+                format!("fix it so it loads, or move it aside (`mv {file} {file}.bad`) for a new default one")
+            };
             TapectlError::Other(format!(
-                "{} is there already and does not load: {e}. It is kept, never replaced \
+                "{file} is there already and does not load: {e}. It is kept, never replaced \
                  (it may be the only copy of this host's drives, collections and archive \
-                 sets): fix it so it loads, or move it aside (`mv {} {}.bad`) for a new \
-                 default one, and run this again",
-                paths.config_file.display(),
-                paths.config_file.display(),
-                paths.config_file.display()
+                 sets): {fix}, and run this again"
             ))
         })
 }
@@ -307,6 +315,19 @@ pub fn run(
                 .to_string(),
         ));
     }
+    // Review 15 #22 (G5-6): a home the system pointer chose is the service
+    // user's, which scripts/first-run.sh sets up and upgrades (ADR-0012
+    // items 228, 229); setup is for an account's own home.
+    if let HomeSource::Pointer(pointer) = &startup.source {
+        return Err(TapectlError::Other(format!(
+            "`tapectl setup` refuses this home, {}: it was named by the home pointer {}, so it \
+             is this host's service home, set up and upgraded by scripts/first-run.sh and \
+             used through `tapectl-op <command>`. For a home of your own, name it: `tapectl \
+             --home DIR setup`",
+            startup.paths.home.display(),
+            pointer.display()
+        )));
+    }
     if mode == Mode::Ask && !facts.stdin_is_terminal {
         return Err(TapectlError::Other(
             "`tapectl setup` asks questions, and stdin is not a terminal: run it in a \
@@ -349,6 +370,7 @@ pub fn run(
         check_failed: false,
         sync_failed: false,
         timers_written: false,
+        not_done: Vec::new(),
     };
     if mode == Mode::DryRun {
         println!("tapectl setup (DRY RUN — no changes made)");
@@ -520,6 +542,9 @@ struct Setup<'a> {
     /// Step 6's `collection sync` exited 2 (SETUP-1, ADR-0012 item 341).
     sync_failed: bool,
     timers_written: bool,
+    /// Steps that ended "not done" or "skipped" (review 15 #22, G5-2):
+    /// step 10 names them rather than say every step was done.
+    not_done: Vec<&'static str>,
 }
 
 fn header(n: usize, title: &str) {
@@ -1271,11 +1296,10 @@ impl Setup<'_> {
                      the generation it writes."
                 );
                 Ok(self
-                    .ask
-                    .text(
+                    .drive_answer(
                         "The drive's path, e.g. /dev/tape/by-id/<DRIVE>-nst",
-                        None,
                         "--device PATH (and --generation GEN)",
+                        &[],
                     )?
                     .unwrap_or_else(|| "<--device>".to_string()))
             }
@@ -1286,8 +1310,7 @@ impl Setup<'_> {
                     Ok(path)
                 } else {
                     Ok(self
-                        .ask
-                        .text("The drive's path", None, "--device PATH")?
+                        .drive_answer("The drive's path", "--device PATH", &[])?
                         .unwrap_or(path))
                 }
             }
@@ -1296,21 +1319,50 @@ impl Setup<'_> {
                 for (i, d) in several.iter().enumerate() {
                     println!("    {}) {}", i + 1, d.describe());
                 }
-                let answer = self.ask.text(
-                    "Which drive (its number or its path)",
-                    None,
-                    "--device PATH",
-                )?;
-                let Some(answer) = answer else {
-                    return Ok("<--device>".to_string());
-                };
-                Ok(match answer.parse::<usize>() {
-                    Ok(n) if (1..=several.len()).contains(&n) => {
-                        several[n - 1].by_id.display().to_string()
-                    }
-                    _ => answer,
-                })
+                Ok(self
+                    .drive_answer(
+                        "Which drive (its number or its path)",
+                        "--device PATH",
+                        several,
+                    )?
+                    .unwrap_or_else(|| "<--device>".to_string()))
             }
+        }
+    }
+
+    /// A drive typed at a prompt (review 15 #22, G5-5): a number picks one
+    /// of `listed` (1 to N); anything else is a path, which must be
+    /// absolute. A number out of range or a relative path is asked again,
+    /// never written as the drive's path. An absolute path that does not
+    /// exist is taken: a drive may be added before it is attached (the
+    /// `[]` branch says so, and `drive add` only warns).
+    fn drive_answer(
+        &mut self,
+        question: &str,
+        flag: &str,
+        listed: &[FoundDrive],
+    ) -> Result<Option<String>> {
+        loop {
+            let Some(answer) = self.ask.text(question, None, flag)? else {
+                return Ok(None);
+            };
+            if let Ok(n) = answer.parse::<usize>() {
+                match listed.get(n.wrapping_sub(1)) {
+                    Some(d) if n >= 1 => return Ok(Some(d.by_id.display().to_string())),
+                    _ if !listed.is_empty() => {
+                        println!(
+                            "  (there is no drive {n}: give 1 to {}, or a path from /)",
+                            listed.len()
+                        );
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if Path::new(&answer).is_absolute() || self.mode != Mode::Ask {
+                return Ok(Some(answer));
+            }
+            println!("  (\"{answer}\" is not an absolute path: give the whole path, from /)");
         }
     }
 
@@ -1547,11 +1599,22 @@ impl Setup<'_> {
                 return Ok(());
             };
             let mut unregistered = 0;
+            // Review 15 #22 (G5-1): a folder the sync refuses is never
+            // counted in `created`, and a collection whose root or tenant is
+            // refused counts nothing at all: a preview with an error, or one
+            // that failed, is synced again, so its refusals are printed and
+            // the run fails as the first one did (SETUP-1), never "already
+            // done" with the units unregistered.
+            let mut refused = false;
             for lib in &cfg.collections {
-                if let Ok(preview) =
-                    crate::collection::sync::sync_collection_with_config(conn, cfg, lib, true)
-                {
-                    unregistered += preview.created;
+                match crate::collection::sync::sync_collection_with_config(conn, cfg, lib, true) {
+                    Ok(preview) => {
+                        unregistered += preview.created;
+                        refused |= preview
+                            .severities()
+                            .contains(&crate::collection::Severity::Error);
+                    }
+                    Err(_) => refused = true,
                 }
             }
             println!("  already done: collection {}", names.join(", "));
@@ -1564,6 +1627,14 @@ impl Setup<'_> {
                         "unit folders are"
                     )
                 );
+            }
+            if refused {
+                println!(
+                    "  the last sync refused some of its folders: `tapectl collection sync` \
+                     says which, and why"
+                );
+            }
+            if unregistered > 0 || refused {
                 self.register_units()?;
             }
             return Ok(());
@@ -1692,6 +1763,7 @@ impl Setup<'_> {
         }
         if !self.ask.confirm("Register these units now?", true)? {
             println!("  not registered: `tapectl collection sync` registers them");
+            self.not_done.push("units not registered (step 6)");
             return Ok(());
         }
         let cfg = self.config()?.expect("the home exists");
@@ -1736,6 +1808,7 @@ impl Setup<'_> {
                 "  skipped (--no-timers): back the catalog up yourself after each write \
                  session, `tapectl db backup DIR`, and run `tapectl audit` now and then"
             );
+            self.not_done.push("timers skipped by --no-timers (step 7)");
             return Ok(());
         }
         let default_home = self.facts.user_home.join(".tapectl");
@@ -1757,6 +1830,8 @@ impl Setup<'_> {
                  --home {} db backup DIR`, or move those four files away and run setup again",
                 self.paths.home.display()
             );
+            self.not_done
+                .push("timers, which serve another home (step 7)");
             return Ok(());
         }
         if UNIT_FILES.iter().all(|f| dir.join(f).exists()) {
@@ -1928,7 +2003,19 @@ impl Setup<'_> {
     fn next(&mut self) -> Result<()> {
         header(10, "Next: the first two copies");
         if !self.changed && !self.dry() {
-            println!("  setup: every step was already done; nothing changed");
+            if self.not_done.is_empty() {
+                println!("  setup: every step was already done; nothing changed");
+            } else {
+                println!(
+                    "  setup: nothing changed; not done: {} (each is said above)",
+                    self.not_done.join("; ")
+                );
+            }
+        } else if !self.not_done.is_empty() && !self.dry() {
+            println!(
+                "  setup: not done: {} (each is said above)",
+                self.not_done.join("; ")
+            );
         }
         let cfg = self.config()?;
         let generation = cfg
@@ -2307,6 +2394,83 @@ mod tests {
         assert!(elsewhere[0]
             .1
             .contains("ExecStart=\"/opt/my tools/tapectl\" db backup"));
+    }
+
+    /// Review 15 #22 (G5-5): at the drive prompt a number out of range, a
+    /// zero and a relative path are asked again, never written as the
+    /// drive's path; a number in range picks that drive, and an absolute
+    /// path that does not exist is taken (a drive may be added before it
+    /// is attached).
+    #[test]
+    fn a_drive_answer_out_of_range_or_relative_is_asked_again() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let startup =
+            crate::startup::resolve_from(Some(home.to_str().unwrap()), None, None, None, None)
+                .unwrap();
+        let args = SetupArgs::default();
+        let facts = Facts {
+            user: "friend".into(),
+            euid: 1000,
+            user_home: tmp.path().to_path_buf(),
+            groups: vec!["friend".into()],
+            path_var: std::ffi::OsString::new(),
+            unit_dir: tmp.path().join("units"),
+            by_id_dir: tmp.path().join("by-id"),
+            tapectl_exe: PathBuf::from("/usr/local/bin/tapectl"),
+            stdin_is_terminal: true,
+            linger: false,
+        };
+        let drive = |name: &str| FoundDrive {
+            by_id: PathBuf::from(format!("/dev/tape/by-id/{name}-nst")),
+            node: None,
+            model: None,
+            generation: None,
+        };
+        let two = [drive("a"), drive("b")];
+        let choose = |answers: &str, drives: &[FoundDrive]| -> String {
+            let mut input = std::io::Cursor::new(answers.as_bytes().to_vec());
+            let mut setup = Setup {
+                escrow_key: None,
+                startup: &startup,
+                paths: &startup.paths,
+                args: &args,
+                mode: Mode::Ask,
+                facts: &facts,
+                ask: Ask {
+                    mode: Mode::Ask,
+                    input: &mut input,
+                },
+                conn: None,
+                changed: false,
+                check_failed: false,
+                sync_failed: false,
+                timers_written: false,
+                not_done: Vec::new(),
+            };
+            setup.choose_drive(drives).unwrap()
+        };
+        assert_eq!(
+            choose("3\n0\nnst0\n2\n", &two),
+            "/dev/tape/by-id/b-nst",
+            "3 of two, 0 and a relative path are asked again"
+        );
+        assert_eq!(choose("1\n", &two), "/dev/tape/by-id/a-nst");
+        assert_eq!(
+            choose("/dev/tape/by-id/not-yet-nst\n", &two),
+            "/dev/tape/by-id/not-yet-nst",
+            "an absolute path is taken, attached or not"
+        );
+        assert_eq!(
+            choose("nst0\n/dev/tape/by-id/c-nst\n", &[]),
+            "/dev/tape/by-id/c-nst",
+            "no drive listed: a relative path is asked again"
+        );
+        assert_eq!(
+            choose("n\n3\n/dev/tape/by-id/d-nst\n", &two[..1]),
+            "/dev/tape/by-id/d-nst",
+            "one drive declined: a relative answer is asked again"
+        );
     }
 
     #[test]

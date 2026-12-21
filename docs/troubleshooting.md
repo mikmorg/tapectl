@@ -138,7 +138,7 @@ are left as, so a script knows what to do next without parsing the message:
 | 3 | **confirm inconclusive**: the seal is on the tape and recorded, and the readback after it reached no verdict (a read or transport failure, as `volume verify`'s 3) | check the drive, reload the same cartridge, `tapectl volume resume <label>` re-enters the confirm. The message names a different next step in three cases (#531, #544): after a write the drive refused under Logical Block Protection, a tape file that could not be read back may be torn, and if it fails again the tape is retired and its units written to another cartridge; a session aborted under the confirm names `volume verify` then `volume resume`; a volume retired under it names no resume |
 | 4 | **interrupted**: a signal, or a drive, staging-disk or catalog error, stopped the session part-way (writing, sealing, or a full confirm stopped by a signal). The tape is left as the session left it | fix the cause, reload the same cartridge, `tapectl volume resume <label>`: from 1.9.0 it keeps what the write asked for (`--full-confirm`, `--move-to`, `--keep-staging`, …) and says so |
 | 5 | **aborted**: the session cannot resume — the medium ran out (end of tape) or a staged slice changed while it was written. The tape is left unsealed | a staged slice that changed: once it is right again, write the label again with the write's own flags (`tapectl volume write <label> --full-confirm --move-to <location>`). The medium's end: that cartridge cannot take this write (written again it plans the same files and meets the same end); the units are still staged, so load another cartridge and write them as a new copy (`tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <location>`) |
-| 6 | **the medium proven bad**: the confirm, or a resume's contact check, found the tape is not what was written; the volume is quarantined and no longer counts as a copy | write the data to another cartridge |
+| 6 | **the medium proven bad**: the confirm, or a resume's contact check, found the tape is not what was written; the volume is quarantined and no longer counts as a copy | write the data to another cartridge ([A tape failed or is lost](operator-guide.md#a-tape-failed-or-is-lost)) |
 | 75 | the catalog was busy before anything was written ([above](#75-catalog-busy)) | run the command again once the other one has finished |
 
 `volume rewrite` uses the same table: a refusal in its preflight, the staged-slice re-read, the
@@ -207,7 +207,7 @@ exit code:
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | every checked file matched | nothing |
-| 2 | the verify **proved the medium bad**: the volume is quarantined (or, verified again, still is) and no longer counts as a copy | salvage what still reads and write it to another cartridge ([Verifying a volume](#verifying-a-volume)) |
+| 2 | the verify **proved the medium bad**: the volume is quarantined (or, verified again, still is) and no longer counts as a copy | write its content to another cartridge, from the surviving copies ([A tape failed or is lost](operator-guide.md#a-tape-failed-or-is-lost)) |
 | 3 | **inconclusive**: a read or transport failure, or an error before any verdict: no cartridge loaded, the wrong tape, an unknown label, a drive that cannot read this generation, a File 0 saying this tapectl cannot read the tape (a `requires` it does not know, #476), `--dry-run` (which `verify` refuses), a database or config error, a command line that does not parse after `verify`. The volume is untouched | check the drive, the cartridge in it or the command line, then verify again |
 
 Once its command line has reached `verify`, `volume verify` exits 2 only
@@ -1965,10 +1965,12 @@ again.
   session is not left open ends ``has no write session left open, so there is
   nothing to resume: run `tapectl volume write <label>` again`` instead of
   naming `volume resume` (1.9.0).
-- ``has an `in_progress` write session … ANOTHER PROCESS IS WRITING THIS TAPE
-  RIGHT NOW``: tapectl turns crashed sessions into `interrupted` whenever it
-  opens the database, so a row still `in_progress` means a writer is live.
-  Find it and do not start a second one.
+- ``has a write session still recorded `in_progress`, but no process holds its
+  lock: the session ended after this command opened the catalog``: a writer
+  ended between this command's opening of the catalog and its look at the
+  session. Run the same command again: opening the catalog marks the session
+  `interrupted`. A writer that is still running is refused another way, by its
+  session lock (`has a live session (held by pid N: ...)`, exit 75, above).
 - `has no write sessions at all` / `its write sessions are all resolved`: use
   `volume write`.
 
@@ -2547,8 +2549,12 @@ The volume's **condition** becomes `quarantined` (its **status** stays
 `sealed`), and it stops counting as a copy. `audit` will now report the
 missing copies. A volume that was already quarantined and fails again prints
 `volume "<label>" was ALREADY quarantined; this verify confirms it — <n> of
-<m> failures prove the medium is bad.` and exits 2 as well. Salvage what
-still reads, write it to a new cartridge, then retire the volume:
+<m> failures prove the medium is bad.` and exits 2 as well. The whole
+procedure, which stages each unit from its source or a surviving tape before it
+reads anything off this one, is the operator guide's [A tape failed or is
+lost](operator-guide.md#a-tape-failed-or-is-lost). When this tape holds the only
+copy of a unit whose source is gone, salvage what still reads, write it to a new
+cartridge, then retire the volume:
 
 ```bash
 tapectl volume read-slices family/letters --from L6-0001
