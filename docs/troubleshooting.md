@@ -3078,12 +3078,26 @@ writable.` (with `It is on the destination's disk` when that directory is inside
 `The destination <dir> cannot take it: it is full, or not writable.`; and when `tar`
 itself finds the destination full, the restore finishes as
 `RESTORE INCOMPLETE: the destination <dir> is full: <text>. Nothing on the tape is
-wrong: the files not restored are not damaged on the tape, they found no room.` It
+wrong: the files not restored are not damaged on the tape, they found no room.` (in a
+restore of several units, `Nothing on the tape is wrong for unit <unit>: its files not
+restored are not damaged on the tape, they found no room.`). It
 then says `Free space there: a unit of many small files takes more room than its
 bytes (allow at least 4 KiB more for each file). Then:` and prints what to run.
 These are not tape or key problems: free space (or give `--work DIR` on a larger
 disk) and run the same command again, as it says. **Do not add `--overwrite` unless
-the script says to.** The run that stopped left the damaged-file list in the unit's
+the script says to.**
+
+In a restore of several units (`--all`, or several `--unit`, each into `DIR/NAME`), each
+of the three ends, and `quit` at a cartridge prompt, print instead the command that goes
+on: the unit the run stopped in and the units after it, which it did not begin, as
+`--unit NAME --unit NEXT … --to DIR` (`--unit NAME --to DIR/NAME` when no unit is left
+after it), with the options of the run (`--version`, `--work`, `--no-space-check`,
+`--any-filesystem`, `--no-file-check`) and with `--overwrite` only when the unit's
+directory holds no damaged-file list. It is quoted for the shell, so a `--to` with a space
+pastes as it is; a path that holds a control byte is not printed, and the script says so.
+Run it as printed, with your key for `KEY`. A unit the run finished whose files were
+damaged on the tape is named again after it, with `--paths-from`, so a later full disk
+does not hide it. The run that stopped left the damaged-file list in the unit's
 directory, and the same command, run again without `--overwrite`, continues from that
 list and restores only what it names. `--to` has to be empty or new only for a fresh
 run. Only when that run says the directory holds no damaged-file list (the
@@ -3095,15 +3109,20 @@ follow the command the verdict prints for the units that did not come out whole.
 ### RESTORE.sh: `… is not empty and holds no damaged-file list`, `… the damaged-file list in it is not this unit's and version's`
 
 ```text
-FATAL: <dir> is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. <units that do hold one, if any>Restore into an empty or new directory, or give --overwrite to replace files that are there.
+FATAL: <dir> is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. Restore into an empty or new directory, or give --overwrite to replace files that are there.
+       The unit(s) left to restore here: <unit> (its directory holds a damaged-file list), <unit> (not begun). To go on with them:
+       ./RESTORE.sh --restore --key KEY --unit <unit> --unit <unit> --to <dir>
 FATAL: <dir> is not empty, and the damaged-file list in it is not this unit's and version's. Restore into an empty or new directory, or give --overwrite to replace files that are there.
 ```
 
 The script continues an earlier run only from the `.tapectl-damaged-files.txt` that run
 left in the unit's directory. A directory with files but no such list (a restore that
 finished, one made by hand, or another unit's directory) is refused for the unit,
-and the first message names the units under `--to` that do hold a list, which are the
-ones a rerun can continue. A directory whose list names another unit or another
+and the first message names the units a rerun goes on with, and the command that does:
+those whose directory under `--to` holds a list, and, in a restore of several units,
+those whose directory is not there yet (units a run that stopped did not begin). A unit
+a run stopped in with no list yet (a `FATAL` part way through it) looks like a finished
+one here: run the command that `FATAL` printed, which gives it `--overwrite`. A directory whose list names another unit or another
 version is refused the same way. Restore into an empty or new directory, or give
 `--overwrite` if you mean to replace what is there; run the command again for a unit
 that stopped short without `--overwrite`.
@@ -3154,13 +3173,14 @@ tape's own script), or with tapectl 1.9.2, the last release that reads it.
 ### RESTORE.sh: `--to … is not empty`
 
 ```text
-FATAL: --to /restore is not empty. Restore into an empty or new directory, or give --overwrite to replace files that are there (to finish a restore that stopped).
+FATAL: --to /restore is not empty, and no damaged-file list is in it. Restore into an empty or new directory, or give --overwrite to replace files that are there. To finish a restore that stopped: of one unit, run the same command with --overwrite; of several, run the command its last lines printed (the same command with --overwrite restores again the units it finished).
 ```
 
 A restore over an earlier one that stopped part way would leave its truncated files
 beside the new ones, so the script refuses a directory with anything in it. Restore
-into an empty or new directory; to finish an earlier restore of the same unit, run the
-same command with `--overwrite`. The check after the restore (every file hashed on disk
+into an empty or new directory; to finish an earlier restore of one unit, run the
+same command with `--overwrite`; of several units, run the command the stopped run
+printed last. The check after the restore (every file hashed on disk
 against the file table) fails the run as `INCOMPLETE` and names any file that is still
 wrong. The repair, `--paths-from LIST`, refuses a directory whose damaged-file list is
 not that unit's and version's.
@@ -3226,7 +3246,9 @@ FATAL: multiple units found; specify one with --unit NAME, or --all. Units:
 ```
 
 You gave `--restore` no `--unit` and no `--all`, and the envelopes your key opened
-list more than one unit. The script lists them (name and version) and stops with
+list more than one unit. A unit they list whose file table did not open on this copy
+counts too, and is listed as `<unit>  (no file table on this tape)`, so a damaged copy
+stops here as a good copy does. The script lists them (name and version) and stops with
 exit 1 before it reads a slice. An operator or escrow key opens every tenant's
 envelope, so this is the usual result of one. Look first
 (`./RESTORE.sh --list --key …`), then restore one unit
@@ -3237,8 +3259,8 @@ When the envelopes list exactly one unit, no flag is needed.
 ### RESTORE.sh: a unit is listed but nothing holds its file table
 
 ```text
-WARNING: unit(s) family/photos are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table: nothing of them can be restored from this tape. Restore each from another copy of this tape into a new or empty directory: --unit NAME --to DIR/NAME.
-RESTORE INCOMPLETE: unit(s) family/photos are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table, so nothing of them was restored (see the WARNING): restore each from another copy of this tape into a new or empty directory, --unit NAME --to DIR/NAME.
+WARNING: unit(s) family/photos are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table: nothing of them can be restored from this tape. Restore each from another copy of this tape into a new or empty directory, or the one where an earlier run of it stopped short (it continues from the damaged-file list there): --unit NAME --to DIR/NAME.
+RESTORE INCOMPLETE: unit(s) family/photos are listed in the envelope(s) your key opened, but no envelope your key opened holds their file table, so nothing of them was restored (see the WARNING): restore each from another copy of this tape into a new or empty directory, or the one where an earlier run of it stopped short (it continues from the damaged-file list there), --unit NAME --to DIR/NAME.
 ```
 
 The envelopes your key opened list the unit but none of them holds its file table, so
@@ -3246,9 +3268,12 @@ nothing of it can be restored from this copy of the tape. When an envelope on th
 is DAMAGED, the text says how many, and the WARNING and NOTE lines above it say which.
 
 The WARNING and the verdict come from a whole-unit restore (`--all`, or several
-`--unit`) that goes on with the other units: they are restored, and with several
-`--unit` each goes to `DIR/NAME`, which leaves the lost one's free. For each lost unit, load
-another copy of the tape and restore it alone into a new or empty directory of its own:
+`--unit`) that goes on with the other units: they are restored, and with `--all`, or
+several `--unit`, each goes to `DIR/NAME` (the lost unit counts: a damaged copy lays the
+units out as a good copy does), which leaves the lost one's free. For each lost unit, load
+another copy of the tape and restore it alone into a new or empty directory of its own,
+or into the one where an earlier run of it stopped short, which it continues from the
+damaged-file list there:
 `./RESTORE.sh --restore --key … --unit NAME --to DIR/NAME`. Do not use the `--to` of the
 run that restored the rest: it already holds files and is refused.
 
