@@ -186,7 +186,8 @@ escrow identity, its secret prints there once.
      the pinned `age` and `age-keygen` v1.3.2 (and `age-LICENSE`), which it finds on the
      service user's PATH in `/usr/local/bin`. If it refuses the age it finds, its message says
      why: install the pinned one there, or run the kit by hand with `--age-dir`;
-   - **step 10** creates the profile's locations, `home2-rack` and `offsite`; **step 11** mints
+   - **step 10** creates the profile's locations, `home2-rack` and `offsite`, and writes them to
+     `[defaults] copies_at`, one copy at each, as `tapectl setup` does; **step 11** mints
      new keys for `parents` and `family`;
    - **step 12** is the rehearsal on the test cartridge EW7VWMVKF6, with the installed binary:
      type its serial. It is required before the first write.
