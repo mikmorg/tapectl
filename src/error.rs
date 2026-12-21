@@ -161,7 +161,8 @@ pub const EXIT_CODE_TABLE: &[ExitCodeRow] = &[
          unit, a folder refused, a unit marked missing or refused); `drive poll` (a TapeAlert or \
          an unrecovered error); `drive cleaned` (the cleaning cartridge at or past its rated \
          life); `unit check-integrity` (a damaged or missing file); `restore raw-volume` (a \
-         damaged tape, every file named dumped and checked)",
+         damaged tape, every file named dumped and checked); `catalog rebuild` (a unit's \
+         name or owner disagrees with the catalog's, left as it is)",
     ),
     exit_row(
         EXIT_ERROR,

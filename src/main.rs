@@ -666,7 +666,10 @@ fn run(
             exit_if_nonzero(exit_code);
         }
         Commands::Catalog { ref command } => {
-            cli::catalog::run_with_paths(&conn, &paths, &cfg, command, globals)?;
+            // Review 15 Q12 (ADR-0012 item 365): `catalog rebuild` exits 1
+            // when a unit's name or owner disagrees and none was refused.
+            let exit_code = cli::catalog::run_in_home(&conn, &paths, &cfg, command, globals)?;
+            exit_if_nonzero(exit_code);
         }
         Commands::Location { ref command } => {
             cli::location::run(&conn, command, globals)?;
