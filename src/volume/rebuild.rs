@@ -1228,7 +1228,9 @@ fn rebuild_contacted(
     // writes the event's full text once attestation and the to-do lists are
     // known. A run that recorded no row logs `catalog_rebuild_unchanged`
     // instead (B4b-5): it attached nothing, so it does not move the
-    // adoption's verify anchor.
+    // adoption's verify anchor. The second transaction sets the action
+    // again once attestation is known: a run that only attests changed the
+    // catalog, and is a `catalog_rebuild` (r24-delta staging-audit-2).
     let event_id = record_event(&tx, &report, volume_id, device_label)?;
     tx.commit()?;
 
@@ -1293,9 +1295,15 @@ fn rebuild_contacted(
         params![volume_id],
         |r| r.get(0),
     )?;
+    // The action too (r24-delta staging-audit-2): a run whose only change
+    // is attesting receipts is a `catalog_rebuild`, as its report says.
     tx.execute(
-        "UPDATE events SET details = ?1 WHERE id = ?2",
-        params![event_detail(&report, device_label), event_id],
+        "UPDATE events SET details = ?1, action = ?3 WHERE id = ?2",
+        params![
+            event_detail(&report, device_label),
+            event_id,
+            rebuild_action(&report)
+        ],
     )?;
     tx.commit()?;
 
@@ -3432,23 +3440,29 @@ fn record_event(
     volume_id: i64,
     device: &str,
 ) -> Result<i64> {
-    let action = if report.is_noop() {
-        REBUILD_UNCHANGED_EVENT
-    } else {
-        "catalog_rebuild"
-    };
     crate::db::events::log_event(
         tx,
         "volume",
         volume_id,
         Some(&report.label),
-        action,
+        rebuild_action(report),
         None,
         None,
         None,
         Some(&event_detail(report, device)),
         None,
     )
+}
+
+/// The rebuild event's action for what `report` says the run did so far:
+/// `catalog_rebuild`, or [`REBUILD_UNCHANGED_EVENT`] when it did nothing.
+/// Asked when the event is written and again once attestation has run.
+fn rebuild_action(report: &RebuildReport) -> &'static str {
+    if report.is_noop() {
+        REBUILD_UNCHANGED_EVENT
+    } else {
+        "catalog_rebuild"
+    }
 }
 
 /// The `catalog_rebuild` event's text.
