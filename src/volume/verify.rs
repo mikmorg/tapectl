@@ -87,11 +87,19 @@ pub(crate) fn record_verification_results(
     // `write_positions.position` is TEXT (001_initial.sql), holding the
     // decimal position — matched as a string, the way every writer of
     // that column stores it (`position.to_string()`).
+    //
+    // Review 15 #3 (B1-1): only a position the tape held something at
+    // (`written`, or `failed` by a streamed slice's hash). A `pending` row is
+    // a slice planned and never written; on a short seal at K+1 it is a set
+    // the seal withdrew, whose positions the passing re-confirm deletes,
+    // which a result pointing at one would forbid (`verification_results`'
+    // foreign key), so the seal could never commit. A seal is no slice: its
+    // failure stays in `verification_sessions` and the log.
     let mut cursor = conn.prepare(
         "SELECT wp.id, wp.stage_slice_id
          FROM write_positions wp
          JOIN writes w ON w.id = wp.write_id
-         WHERE w.volume_id = ?1 AND wp.position = ?2
+         WHERE w.volume_id = ?1 AND wp.position = ?2 AND wp.status <> 'pending'
          LIMIT 1",
     )?;
     let mut insert = conn.prepare(
@@ -1674,6 +1682,99 @@ mod tests {
             })
             .unwrap();
         assert_eq!(failed, 1);
+    }
+
+    /// Review 15 #3 (B1-1): a mismatch at a position the tape never held is
+    /// not recorded against the planned slice whose `pending` row sits
+    /// there. On a short seal at K+1 that row is a set the seal withdrew; a
+    /// `SealUnreadable` there must not become that slice's `failed_read`,
+    /// or the passing re-confirm's DELETE of the withdrawn set's positions
+    /// breaks `verification_results`' foreign key and the seal can never
+    /// commit. A mismatch at a `written` position is still recorded.
+    #[test]
+    fn a_mismatch_at_a_pending_position_is_not_recorded_and_the_set_can_be_withdrawn() {
+        let conn = crate::db::open_memory().unwrap();
+        let good = b"slice bytes written before the warning. ".repeat(4);
+        seed_one_slice_fixture(&conn, "VR-SHORT", "vs-unit", 4, &good, "interrupted", "staged");
+        let volume_id: i64 = conn
+            .query_row("SELECT id FROM volumes WHERE label = 'VR-SHORT'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        // A second set, planned at K+1 = 5 and never written: `pending`.
+        let unit_id: i64 = conn
+            .query_row("SELECT id FROM units WHERE name = 'vs-unit'", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO snapshots (unit_id, version, status, source_path, file_count, total_size)
+             VALUES (?1, 2, 'staged', '/tmp', 1, 10)",
+            params![unit_id],
+        )
+        .unwrap();
+        let snap = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO stage_sets (snapshot_id, status, slice_size) VALUES (?1, 'staged', 524288)",
+            params![snap],
+        )
+        .unwrap();
+        let ss = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO stage_slices
+                (stage_set_id, slice_number, size_bytes, encrypted_bytes, sha256_plain, sha256_encrypted)
+             VALUES (?1, 1, 10, 10, 'aa', 'aa')",
+            params![ss],
+        )
+        .unwrap();
+        let slice = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+             VALUES (?1, ?2, ?3, 'interrupted')",
+            params![ss, snap, volume_id],
+        )
+        .unwrap();
+        let withdrawn = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO write_positions (write_id, stage_slice_id, position, status)
+             VALUES (?1, ?2, '5', 'pending')",
+            params![withdrawn, slice],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO verification_sessions (volume_id, verify_type, outcome)
+             VALUES (?1, 'full', 'failed')",
+            params![volume_id],
+        )
+        .unwrap();
+        let session = conn.last_insert_rowid();
+
+        let evidence = crate::store::Evidence {
+            tier: Tier::Integrity,
+            files_checked: 5,
+            mismatches: vec![
+                crate::store::Mismatch {
+                    position: 4,
+                    kind: MismatchKind::ContentHashMismatch,
+                    expected: "aa".into(),
+                    actual: "bb".into(),
+                },
+                crate::store::Mismatch {
+                    position: 5,
+                    kind: MismatchKind::SealUnreadable,
+                    expected: "a seal".into(),
+                    actual: "a read error".into(),
+                },
+            ],
+        };
+        let recorded = record_verification_results(&conn, session, volume_id, &evidence).unwrap();
+        assert_eq!(recorded, 1, "only the written position: {:?}", verification_result_rows(&conn));
+        assert_eq!(verification_result_rows(&conn)[0].0, "4");
+
+        // The passing re-confirm's split withdraws the set: its DELETE holds.
+        conn.execute(
+            "DELETE FROM write_positions WHERE write_id = ?1",
+            params![withdrawn],
+        )
+        .expect("the withdrawn set's positions carry no verification result");
     }
 
     /// Issue #389: a full `volume verify` is two rewinds — the open's, and
