@@ -190,7 +190,7 @@ fn yes_with_the_needed_flags_finishes_a_working_home() {
     let backup = std::fs::read_to_string(w.units().join("tapectl-backup.service")).unwrap();
     assert!(
         backup.contains(&format!(
-            "ExecStart={} db backup {}\n",
+            "ExecStart={} db backup {} --keep 14\n",
             exe.display(),
             w.p("backups").display()
         )),
