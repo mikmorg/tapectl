@@ -957,6 +957,40 @@ const WEEKLY_BACKUP_TIMER: &str = "# Written by `tapectl setup`.\n\
      [Install]\n\
      WantedBy=timers.target\n";
 
+/// How many dated copies the backup service keeps (`db backup DIR --keep
+/// 14`; ADR-0012 item 365, Q14): two weeks of the daily timer.
+const BACKUP_KEEP: &str = " --keep 14";
+
+/// The backup service's text, from its rendered words; `keep` is
+/// [`BACKUP_KEEP`], or empty for the text setup wrote before item 365.
+fn backup_service(env: &str, exe: &str, backup: &str, keep: &str) -> String {
+    format!(
+        "# Written by `tapectl setup`.\n\
+         [Unit]\n\
+         Description=tapectl catalog backup (db backup to {backup}, no tape)\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         {env}\
+         ExecStart={exe} db backup {backup}{keep}\n\
+         # 75: the catalog was busy; the next run backs it up.\n\
+         SuccessExitStatus=75\n"
+    )
+}
+
+/// The service text with `--keep 14`, when `old` is, byte for byte, the
+/// backup service an earlier setup wrote without it (ADR-0012 item 365,
+/// Q14), for the home `env` names; `None` for any other text, which is the
+/// operator's and is left as it is.
+fn backup_service_with_keep(old: &str, env: &str) -> Option<String> {
+    let line = old
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStart="))?;
+    let (exe, backup) = line.split_once(" db backup ")?;
+    (backup_service(env, exe, backup, "") == old)
+        .then(|| backup_service(env, exe, backup, BACKUP_KEEP))
+}
+
 /// The four user unit files: name and text.
 pub fn unit_files(
     exe: &Path,
@@ -969,18 +1003,7 @@ pub fn unit_files(
     vec![
         (
             UNIT_FILES[0],
-            format!(
-                "# Written by `tapectl setup`.\n\
-                 [Unit]\n\
-                 Description=tapectl catalog backup (db backup to {backup}, no tape)\n\
-                 \n\
-                 [Service]\n\
-                 Type=oneshot\n\
-                 {env}\
-                 ExecStart={exe} db backup {backup}\n\
-                 # 75: the catalog was busy; the next run backs it up.\n\
-                 SuccessExitStatus=75\n"
-            ),
+            backup_service(&env, &exe, &backup, BACKUP_KEEP),
         ),
         (UNIT_FILES[1], BACKUP_TIMER.to_string()),
         (
@@ -1836,38 +1859,67 @@ impl Setup<'_> {
         }
         if UNIT_FILES.iter().all(|f| dir.join(f).exists()) {
             self.timers_written = true;
+            // ADR-0012 item 365 (Q14): the backup service an earlier setup
+            // wrote, which kept every copy, keeps the newest 14; and (item
+            // 349, Q41) the weekly backup timer becomes the daily one. Each
+            // is replaced only when it is that setup's text byte for byte;
+            // the audit units are left.
+            let service = dir.join(UNIT_FILES[0]);
+            let env = tapectl_home.map(environment_line).unwrap_or_default();
+            let new_service = std::fs::read_to_string(&service)
+                .ok()
+                .and_then(|old| backup_service_with_keep(&old, &env));
             let timer = dir.join(UNIT_FILES[1]);
-            // ADR-0012 item 349 (Q41): the weekly backup timer an earlier
-            // setup wrote becomes the daily one; the other three are left.
-            if std::fs::read_to_string(&timer).is_ok_and(|t| t == WEEKLY_BACKUP_TIMER) {
-                if self.dry() {
-                    println!(
-                        "  would replace {}: the catalog backup runs weekly and would run daily",
-                        timer.display()
-                    );
-                    return Ok(());
-                }
-                std::fs::write(&timer, BACKUP_TIMER).map_err(|e| {
-                    TapectlError::Other(format!("could not write {}: {e}", timer.display()))
-                })?;
-                self.changed = true;
+            let weekly =
+                std::fs::read_to_string(&timer).is_ok_and(|t| t == WEEKLY_BACKUP_TIMER);
+            let mut replaced = Vec::new();
+            if let Some(text) = &new_service {
+                replaced.push((
+                    service,
+                    text.as_str(),
+                    "the catalog backup kept every copy and now keeps the newest 14",
+                    "the catalog backup keeps every copy and would keep the newest 14",
+                ));
+            }
+            if weekly {
+                replaced.push((
+                    timer,
+                    BACKUP_TIMER,
+                    "the catalog backup ran weekly and now runs daily",
+                    "the catalog backup runs weekly and would run daily",
+                ));
+            }
+            if replaced.is_empty() {
                 println!(
-                    "  replaced {}: the catalog backup ran weekly and now runs daily",
-                    timer.display()
-                );
-                println!("  load it:");
-                println!(
-                    "    systemctl --user daemon-reload && systemctl --user restart \
-                     tapectl-backup.timer"
+                    "  already done: {} and {} in {}",
+                    UNIT_FILES[1],
+                    UNIT_FILES[3],
+                    dir.display()
                 );
                 return Ok(());
             }
-            println!(
-                "  already done: {} and {} in {}",
-                UNIT_FILES[1],
-                UNIT_FILES[3],
-                dir.display()
-            );
+            for (path, text, done, would) in &replaced {
+                if self.dry() {
+                    println!("  would replace {}: {would}", path.display());
+                    continue;
+                }
+                std::fs::write(path, text).map_err(|e| {
+                    TapectlError::Other(format!("could not write {}: {e}", path.display()))
+                })?;
+                self.changed = true;
+                println!("  replaced {}: {done}", path.display());
+            }
+            if !self.dry() {
+                println!("  load it:");
+                if weekly {
+                    println!(
+                        "    systemctl --user daemon-reload && systemctl --user restart \
+                         tapectl-backup.timer"
+                    );
+                } else {
+                    println!("    systemctl --user daemon-reload");
+                }
+            }
             return Ok(());
         }
         println!(
@@ -2372,9 +2424,10 @@ mod tests {
         );
         let names: Vec<&str> = files.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, UNIT_FILES);
+        // ADR-0012 item 365 (Q14): the daily copy keeps the newest 14.
         assert!(files[0]
             .1
-            .contains("ExecStart=/usr/local/bin/tapectl db backup /mnt/b\n"));
+            .contains("ExecStart=/usr/local/bin/tapectl db backup /mnt/b --keep 14\n"));
         assert!(files[2]
             .1
             .contains("ExecStart=/usr/local/bin/tapectl audit\n"));

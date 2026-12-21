@@ -595,7 +595,9 @@ Examples:
   # A dated file in a directory on another disk
   tapectl db backup /mnt/backup/
   # A file of your naming, and the private keys beside it (secret)
-  tapectl db backup /mnt/usb/tapectl.db --include-keys")]
+  tapectl db backup /mnt/usb/tapectl.db --include-keys
+  # A dated file, keeping the newest 14 dated copies in the directory
+  tapectl db backup /mnt/backup/ --keep 14")]
     Backup {
         /// The backup file to write, or a directory for a dated one
         ///
@@ -615,6 +617,16 @@ Examples:
         /// stick, network share, cloud-synced folder, ...).
         #[arg(long)]
         include_keys: bool,
+        /// After the copy, keep only the newest N dated backups in PATH
+        ///
+        /// PATH must be a directory. The copy just written counts first and
+        /// is always kept; the older `tapectl-YYYYmmddTHHMMSSZ.db` copies
+        /// beyond N are removed, each with its `.keys` directory, and named.
+        /// Other files in the directory are never touched. Nothing is removed
+        /// when the new copy fails its integrity check. `tapectl setup`'s
+        /// backup timer runs it with `--keep 14`.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        keep: Option<u32>,
     },
     /// Check database integrity
     ///

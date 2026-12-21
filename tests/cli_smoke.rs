@@ -4168,3 +4168,47 @@ fn init_refuses_a_config_toml_it_finds_that_does_not_load() {
         assert_eq!(std::fs::read(dir.join("config.toml")).unwrap(), bad);
     }
 }
+
+/// ADR-0012 item 365 (Q14, review 15 B9-1): `db backup DIR --keep N`
+/// writes its dated copy and then keeps the newest N dated copies in DIR,
+/// naming what it removed; `--keep` with a file PATH is refused before
+/// anything is written, since only a directory holds dated copies.
+#[test]
+fn db_backup_keep_prunes_the_directory_and_refuses_a_file() {
+    let home = TempDir::new().expect("tempdir");
+    let out = run_tapectl(home.path(), &["init"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let dir = home.path().join("backups");
+    std::fs::create_dir(&dir).unwrap();
+    for st in ["20200101T000000Z", "20200102T000000Z", "20200103T000000Z"] {
+        std::fs::write(dir.join(format!("tapectl-{st}.db")), b"old").unwrap();
+    }
+    let out = run_tapectl(home.path(), &["db", "backup", dir.to_str().unwrap(), "--keep", "2"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert_eq!(left[0], "tapectl-20200103T000000Z.db", "{left:?}");
+    assert!(
+        stdout.contains("--keep 2: removed 2 older backups (tapectl-20200102T000000Z.db, tapectl-20200101T000000Z.db)"),
+        "{stdout}"
+    );
+
+    let file = home.path().join("one.db");
+    let out = run_tapectl(home.path(), &["db", "backup", file.to_str().unwrap(), "--keep", "2"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("db backup refuses: --keep needs a directory"),
+        "{stderr}"
+    );
+    assert!(!file.exists(), "nothing was written");
+
+    // `--keep 0` is a usage error: the copy just written is always kept.
+    let out = run_tapectl(home.path(), &["db", "backup", dir.to_str().unwrap(), "--keep", "0"]);
+    assert_eq!(out.status.code(), Some(2));
+}

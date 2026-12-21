@@ -9,6 +9,8 @@
 //! Process exit stays in `main.rs` where it belongs: this returns the exit
 //! code `db fsck` computed and lets the binary decide to act on it.
 
+use std::path::Path;
+
 use rusqlite::Connection;
 
 use crate::cli::{DbCommands, Globals};
@@ -34,7 +36,18 @@ pub fn run(
         DbCommands::Backup {
             path: to,
             include_keys,
+            keep,
         } => {
+            // ADR-0012 item 365 (Q14, review 15 B9-1): `--keep` prunes the
+            // dated copies of a directory, so a file PATH is refused before
+            // anything is written.
+            if keep.is_some() && !std::path::Path::new(to).is_dir() {
+                return Err(crate::error::TapectlError::Other(format!(
+                    "db backup refuses: --keep needs a directory, where backups get dated \
+                     names and the older ones can be counted; {to} is not one. Nothing was \
+                     written"
+                )));
+            }
             // Issue #247: `db_backup` itself checks `dry_run` FIRST, before
             // either `Connection::open` call — so on the dry path it copies
             // nothing and returns what it would do, printed here as a
@@ -53,6 +66,15 @@ pub fn run(
             // backup gets a dated name, so every line names the file the
             // report says was written, never the argument.
             let backup = crate::db::maintenance::db_backup(paths, to, *include_keys, dry_run)?;
+            if let (crate::db::maintenance::Backup::Previewed { file, .. }, Some(n)) =
+                (&backup, keep)
+            {
+                let would =
+                    crate::db::maintenance::prune_backups(Path::new(to), file, *n as usize, true)?;
+                if !json_output {
+                    print_pruned(*n, &would, true);
+                }
+            }
             if let crate::db::maintenance::Backup::Previewed { file, keys_dir } = &backup {
                 let dest = file.display().to_string();
                 if json_output {
@@ -114,6 +136,19 @@ pub fn run(
                     );
                     exit_code = crate::error::EXIT_ERROR;
                 }
+                // Item 365 (Q14): pruned only after a copy that passes its
+                // check, so a bad copy never costs a good one.
+                let pruned = match keep {
+                    Some(n) if report.check_failure.is_none() => {
+                        crate::db::maintenance::prune_backups(
+                            Path::new(to),
+                            &report.file,
+                            *n as usize,
+                            false,
+                        )?
+                    }
+                    _ => Vec::new(),
+                };
                 let size = crate::util::format_bytes_binary(report.db_bytes as i64);
                 let to = report.file.display();
                 if json_output {
@@ -142,6 +177,13 @@ pub fn run(
                         "database backed up to {to} ({size}); private keys not included — pass \
                          --include-keys to copy them"
                     );
+                }
+                if let (Some(n), false) = (keep, json_output) {
+                    if report.check_failure.is_some() {
+                        println!("--keep {n}: nothing removed, since the new copy fails its check");
+                    } else {
+                        print_pruned(*n, &pruned, false);
+                    }
                 }
             }
         }
@@ -423,6 +465,31 @@ pub fn fsck_exit_code(report: &crate::db::maintenance::FsckReport) -> i32 {
         crate::error::EXIT_WARNING
     } else {
         crate::error::EXIT_SUCCESS
+    }
+}
+
+/// `db backup --keep N`'s line: what it removed, or would, by name.
+fn print_pruned(keep: u32, removed: &[std::path::PathBuf], dry_run: bool) {
+    let names: Vec<String> = removed
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        })
+        .collect();
+    match (names.is_empty(), dry_run) {
+        (true, _) => println!("--keep {keep}: no older backups to remove"),
+        (false, false) => println!(
+            "--keep {keep}: removed {} ({})",
+            crate::render::plural(names.len() as i64, "older backup", "older backups"),
+            names.join(", ")
+        ),
+        (false, true) => println!(
+            "--keep {keep}: would remove {} ({})",
+            crate::render::plural(names.len() as i64, "older backup", "older backups"),
+            names.join(", ")
+        ),
     }
 }
 
