@@ -4842,3 +4842,91 @@ fn a_fatal_after_a_decompressor_unit_keeps_its_verdict_and_way_on() {
         .unwrap_or_else(|| panic!("no Also: line: {}", o.all()));
     assert_finished_decompressor_verdict(&o.stderr[at..], &dest, &o.all());
 }
+
+/// Unit B with a folder of hard links (names about 220 bytes long, so that
+/// some lie in a later slice than their first name), compressed with zstd.
+fn links_zstd() -> &'static Tape {
+    static T: OnceLock<Tape> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut shape = Shape::two();
+        shape.compression = "zstd";
+        shape.links = 60;
+        Tape::build(&shape)
+    })
+}
+
+/// r25-delta heir-sh-2: `--path` of a hard-linked name and its first name,
+/// the first name's slice failing in the decompressor here and the link's
+/// slice whole: tar cannot make the link either, and the path run counts it
+/// as the decompressor's, as a whole-unit run does, never as "restore them
+/// from another copy".
+#[test]
+fn a_hard_link_whose_first_name_the_decompressor_lost_is_counted_as_its() {
+    let t = links_zstd();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let o = h.run(&["--list", "--key", &kb, "--unit", heir::UNIT_B]);
+    let slice_of = |needle: &str| -> Vec<(usize, String)> {
+        o.stdout
+            .lines()
+            .filter(|l| l.contains(needle))
+            .map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                let path = w.iter().find(|x| x.contains(needle)).unwrap().to_string();
+                (w[1].parse().unwrap(), path)
+            })
+            .collect()
+    };
+    let (first_slice, first) = slice_of("zz-links/0-first-")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("{}", o.all()));
+    let (link_slice, link) = slice_of("zz-links/link-")
+        .pop()
+        .unwrap_or_else(|| panic!("{}", o.all()));
+    assert!(
+        link_slice > first_slice,
+        "control: a link lies in a later slice ({link_slice}) than its first name ({first_slice})"
+    );
+    zstd_failing_first(&h, 1);
+    let dest = h.dest("links");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &kb,
+        "--unit",
+        heir::UNIT_B,
+        "--path",
+        &first,
+        "--path",
+        &link,
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let listed = damaged_list(&dest);
+    assert!(
+        listed.contains(&first) && listed.contains(&link),
+        "control: both are on the list: {listed:?}\n{}",
+        o.all()
+    );
+    let verdicts: Vec<&str> = o
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with("RESTORE INCOMPLETE"))
+        .collect();
+    assert!(
+        verdicts.iter().any(|v| v.starts_with(&format!(
+            "RESTORE INCOMPLETE: 2 path(s) of unit(s) {} are left out because the decompressor (zstd)",
+            heir::UNIT_B
+        ))),
+        "{verdicts:#?}\n{}",
+        o.all()
+    );
+    assert!(
+        !verdicts
+            .iter()
+            .any(|v| v.contains("restore them from another copy")),
+        "{verdicts:#?}"
+    );
+}
