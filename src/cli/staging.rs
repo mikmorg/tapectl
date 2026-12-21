@@ -388,9 +388,12 @@ pub fn clean(
     // #478 (ADR-0012 items 85 and 129; ruling X15): the sets that
     // hold a range are released slice by slice, each slice once its
     // copies meet its unit's floor, over the whole scope and
-    // whatever the min_copies split above decided. `--force` has
-    // already released them whole.
-    if !*force {
+    // whatever the min_copies split above decided. `--force --unit`
+    // has already released the named ones whole; an unscoped `--force`
+    // keeps a span in progress whole (Q16), so its slices already at
+    // their floor go here, as a bare `stage clean` releases them
+    // (review 15 r24-delta staging-audit-3).
+    if !*force || unit_scope.is_none() {
         let scope = match unit_scope {
             Some(ids) => release_scope(ids, *version),
             None => clean::CleanScope::Whole,
@@ -1388,6 +1391,42 @@ mod tests {
             "{notice}"
         );
         assert!(slice_release_notice(&clean::CleanReport::default()).is_empty());
+    }
+
+    /// Review 15 Q16 (ADR-0012 item 365; r24-delta staging-audit-3): an
+    /// unscoped `stage clean --force` keeps a span in progress whole, and
+    /// still releases its slices already at their floor, as a bare `stage
+    /// clean` does: the stronger command never frees less. Slice 3, owed,
+    /// stays: the set was not released whole.
+    #[test]
+    fn an_unscoped_force_releases_a_kept_spans_covered_slices() {
+        use crate::staging::release::fixtures::*;
+        let conn = db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_staging_dir_and_min_copies(dir.path(), 1);
+        let paths = TapectlPaths::new(dir.path().to_path_buf());
+        let t = tenant(&conn);
+        let alpha = unit(&conn, t, "testlib/alpha");
+        let (span, files) = staged_span(&conn, alpha, 1, "staged", dir.path(), 3);
+        range_on(&conn, &span, "V-T1", 1..=2);
+
+        clean(
+            &conn,
+            &paths,
+            &config,
+            &CleanArgs {
+                force: true,
+                unit: Vec::new(),
+                version: None,
+            },
+            Globals::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            files.iter().map(|f| f.exists()).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        assert_eq!(stage_set_status(&conn, span.stage_set_id), "staged");
     }
 
     /// `stage clean --unit` narrows the per-slice release too: another
