@@ -3481,8 +3481,6 @@ pub fn run(
             // Interactive: run all 3 steps. Strict resolution (ADR-0010):
             // step 2 writes, so this needs a real backend even though step 1
             // only reads.
-            // Review 15 #39: a typo is refused before the drive is reached.
-            recovery::refuse_before_tape(conn, label, None)?;
             let device = write_device(config, device.as_deref())?;
             // Issue #358: ONE drive serves both steps, so someone must swap
             // cartridges between them. With no terminal nobody can, and the
@@ -3500,6 +3498,9 @@ pub fn run(
             // a SECOND, separate contact through `volume_write` (the
             // read-only store must close first — the st driver refuses a
             // second concurrent open), which is physically what happens.
+            // Review 15 #39: a typo is refused before the drive is reached
+            // (after the no-terminal refusal, which needs no catalog).
+            recovery::refuse_before_tape(conn, label, None)?;
             let check = ReadCheck::check(conn, config, Operation::VolumeCompact, &device)?;
             compact_say(
                 json_output,

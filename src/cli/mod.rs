@@ -1081,7 +1081,12 @@ mod tests {
             Globals::default(),
         )
         .unwrap_err();
-        assert_eq!(err.to_string(), "location \"nowhere\" not found");
+        // Review 15 #39 (X4-6): with the known-locations hint, as every lookup.
+        assert_eq!(
+            err.to_string(),
+            "location \"nowhere\" not found (no locations are defined yet — add one with \
+             `tapectl location add <NAME>`)"
+        );
     }
 
     /// `tapectl completions SHELL`'s script, as `main` generates it.
