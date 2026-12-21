@@ -156,20 +156,19 @@ using and substitute the right one everywhere below:
 
     ls -l /dev/tape/by-id/
 
+Use the entry whose name ends in -nst (it points at a /dev/nstN).
+The one without it (a /dev/stN) rewinds the tape after every
+command, so the reads below would never get past this file.
 A wrong device reads a DIFFERENT tape, or fails outright.
 
-To read the next file (the full recovery guide):
+To read the next file (the full recovery guide), from wherever
+the tape is now:
 
     mt -f /dev/nst0 setblk 524288
+    mt -f /dev/nst0 rewind
     mt -f /dev/nst0 fsf 1
     dd if=/dev/nst0 bs=512k | tr -d '\0' > GUIDE.md
     less GUIDE.md
-
-If you just read this file and the tape is already positioned
-past it, read the next file directly:
-
-    mt -f /dev/nst0 setblk 524288
-    dd if=/dev/nst0 bs=512k | tr -d '\0' > GUIDE.md
 
 The guide explains everything: what tools you need, how to find
 your encryption key, and how to recover your data step by step.
@@ -640,9 +639,11 @@ fn guide_drive_basics() -> String {
          hides your `TAPE_DEVICE` and `TMPDIR` from the script, which then reads \
          `/dev/nst0` and `/tmp` whatever you set, and `--preserve-env` cannot \
          keep `TMPDIR` (the system's dynamic loader removes it from a \
-         set-user-ID program such as sudo before sudo starts: ld.so(8)). Give \
-         both after sudo, with `env`: `sudo env TAPE_DEVICE=/dev/nst0 \
-         TMPDIR=/tmp ./RESTORE.sh --info`. (`sudo \
+         set-user-ID program such as sudo before sudo starts: ld.so(8)). sudo \
+         also replaces your `PATH` with the system's, which drops a newer `age` \
+         you put first on it (the Heir Kit's). Give all three after sudo, with \
+         `env`: `sudo env PATH=\"$PATH\" TAPE_DEVICE=/dev/nst0 TMPDIR=/tmp \
+         ./RESTORE.sh --info`. (`sudo \
          --preserve-env=TAPE_DEVICE` keeps the device alone; sudo 1.8.21 or \
          later has it, and Debian 10 has 1.8.27.) What the script writes is then \
          owned by root.",
@@ -745,8 +746,10 @@ Unit, envelope, index, cover sheet: "Words this guide uses" says what each is.
    The programs it needs, with their package names: "Tools Required".
 3. Load the tape, find the drive's device name ("Which device?") and read
    RESTORE.sh, File 2, off the tape into a file named `RESTORE.sh`: the first
-   commands of "Automated Recovery (recommended)". It is the same file on
-   every tape of the box, so one copy serves them all. Set `TAPE_DEVICE` to
+   commands of "Automated Recovery (recommended)". Each tape holds the
+   RESTORE.sh of the tapectl release that wrote it, and each reads every
+   older Layout 3 tape as well; one that cannot read a newer tape says so
+   by name, and that tape's own copy reads it. Set `TAPE_DEVICE` to
    the same device once, so RESTORE.sh reads the drive your `mt` and `dd`
    commands read.
 4. Run `--info` on EVERY tape you hold. It needs no key and shows each
@@ -1213,9 +1216,11 @@ read `/dev/nst0`, which may be another drive or another tape.
     dd if=/dev/nst0 bs=512k | tr -d '\0' > RESTORE.sh
     chmod +x RESTORE.sh
 
-File 2 is the same file on every tape, so the one copy reads any tape of
-the box. (A volume written by tapectl in another layout has another File 2 and says
-so: read it with the RESTORE.sh in its own File 2.)
+File 2 is the RESTORE.sh of the tapectl release that wrote this tape. It
+reads this tape and every older Layout 3 tape of the box; a tape written by
+a later release may need its own File 2, and the older script then refuses
+that tape by name and says so. (A volume written by tapectl in another layout
+has another File 2 and says so: read it with the RESTORE.sh in its own File 2.)
 
 The first line sets the drive to the tape's 512 KiB blocks. Repeating it
 is harmless, and it is not needed if you have just run File 0's commands
@@ -1431,6 +1436,11 @@ where the tape is restored:
   extended attribute, that the destination file system will not take is
   reported by tar and not restored; BusyBox's tar restores neither the
   owner, the ACL nor any extended attribute, and does not say so.
+- Of the extended attributes, GNU tar restores only those named `user.*`,
+  even as root: `security.*` (a program's file capabilities, an SELinux
+  label) and `trusted.*` are on the tape and are not set, and nothing says
+  so. Set them again by hand where a file needs them (`setcap`,
+  `restorecon`).
 - The ID MAP says who the numbers were: for each unit, the names the
   computer that wrote the tape gave each user and group number its files
   carry (or none). The map always holds the numbers. tapectl's released
@@ -1513,7 +1523,8 @@ your newest tape was written may name tapes this box lacks.
 The whole box, in short:
 
 1. Name every cartridge. Load each in turn and run `./RESTORE.sh --info`
-   (any copy of RESTORE.sh will do: it is the same file on every tape):
+   (its own RESTORE.sh, or one from a tape written later: each reads every
+   older Layout 3 tape, and one too old for a tape refuses it by name):
    its label is "Tape:" (File 0's label is the authority; a sticker on
    the case can have been replaced) and its sealed date is on the "Seal
    marker:" line (a tape with "NOT FOUND" there is unsealed: File 0's
@@ -1636,7 +1647,8 @@ give each restore only its own tenant's key.)
 
 The modes that only read the tape (`--info`, `--verify`, `--find-envelope`,
 `--list`, `--where`, `--find`) describe the tape that is in the drive, with
-any copy of RESTORE.sh: it is the same file on every tape.
+its own RESTORE.sh or one from a tape written later: each reads every older
+Layout 3 tape.
 
 In the index's `state` column, `sealed` is a tape whose write finished and
 was sealed, `quarantined` is a sealed tape whose medium a verify proved bad
@@ -2290,7 +2302,11 @@ physical tape can therefore learn a limited set of *structural* facts
   each written twice);
 - how many data slices there are, and the exact on-tape byte size and
   ciphertext hash of every file (needed so an heir can navigate and
-  trim block padding without a key).
+  trim block padding without a key);
+- how many keys each encrypted file is sealed to: every age file's
+  header lists one plaintext line per recipient, so envelopes and slices
+  sealed to sets of different sizes can be told apart and grouped (which
+  slices go with which envelope, never whose they are).
 
 They CANNOT learn filenames, unit or tenant names, plaintext-content
 checksums, ownership (no user or group name or number is in any plain
@@ -4479,7 +4495,9 @@ verify any entry by hashing the file it describes.
                 &l[from..to]
             })
             .collect();
-        assert_eq!(tr_cmds.len(), 2, "both guide-read commands found: {s}");
+        // One since review 15 UX4-5 (ADR-0012 item 365): the recipe rewinds
+        // first, so it serves wherever the tape is and the second is gone.
+        assert_eq!(tr_cmds.len(), 1, "the guide-read command found: {s}");
         for tr in tr_cmds {
             let out = std::process::Command::new("sh")
                 .arg("-c")
@@ -4564,16 +4582,62 @@ verify any entry by hashing the file it describes.
         // The pin keeps its meaning: undo exactly that correction and the
         // bytes must still be the pre-field output, so nothing else moved.
         let good = "tr -d '\\0' > GUIDE.md";
-        assert_eq!(rendered.matches(good).count(), 2, "{rendered}");
+        // Review 15 UX4-5 (ADR-0012 item 365): the -nst lines, and one
+        // recipe that rewinds first in place of two. Undone first, so the
+        // two guide-read commands are back for the tr undo below.
+        let ux4_5_new = [
+            "    ls -l /dev/tape/by-id/",
+            "",
+            "Use the entry whose name ends in -nst (it points at a /dev/nstN).",
+            "The one without it (a /dev/stN) rewinds the tape after every",
+            "command, so the reads below would never get past this file.",
+            "A wrong device reads a DIFFERENT tape, or fails outright.",
+            "",
+            "To read the next file (the full recovery guide), from wherever",
+            "the tape is now:",
+            "",
+            "    mt -f /dev/nst0 setblk 524288",
+            "    mt -f /dev/nst0 rewind",
+            "    mt -f /dev/nst0 fsf 1",
+            "    dd if=/dev/nst0 bs=512k | tr -d '\\0' > GUIDE.md",
+            "    less GUIDE.md",
+            "",
+            "",
+        ]
+        .join("\n");
+        let ux4_5_old = [
+            "    ls -l /dev/tape/by-id/",
+            "",
+            "A wrong device reads a DIFFERENT tape, or fails outright.",
+            "",
+            "To read the next file (the full recovery guide):",
+            "",
+            "    mt -f /dev/nst0 setblk 524288",
+            "    mt -f /dev/nst0 fsf 1",
+            "    dd if=/dev/nst0 bs=512k | tr -d '\\0' > GUIDE.md",
+            "    less GUIDE.md",
+            "",
+            "If you just read this file and the tape is already positioned",
+            "past it, read the next file directly:",
+            "",
+            "    mt -f /dev/nst0 setblk 524288",
+            "    dd if=/dev/nst0 bs=512k | tr -d '\\0' > GUIDE.md",
+            "",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(rendered.matches(&ux4_5_new).count(), 1, "{rendered}");
+        let undone = rendered.replace(&ux4_5_new, &ux4_5_old);
+        assert_eq!(undone.matches(good).count(), 2, "{undone}");
         // 1.1.0 (ADR-0012 amendment item 15): File 0 states `requires`, one
         // line after layout_version; Layout 3 moves the magic and the layout
         // version (D1), and 2.2.0 states `mlkem768x25519` (item 336). Undo
         // exactly those too.
         let requires = "layout_version = 3\nrequires = [\"mlkem768x25519\"]\n";
-        assert_eq!(rendered.matches(requires).count(), 1, "{rendered}");
+        assert_eq!(undone.matches(requires).count(), 1, "{undone}");
         let magic = "magic = \"tapectl-volume-v3\"\n";
-        assert_eq!(rendered.matches(magic).count(), 1, "{rendered}");
-        let pre_fix = rendered
+        assert_eq!(undone.matches(magic).count(), 1, "{undone}");
+        let pre_fix = undone
             .replace(good, "tr -d '\\\\0' > GUIDE.md")
             .replace(requires, "layout_version = 2\n")
             .replace(magic, "magic = \"tapectl-volume-v2\"\n");
@@ -5384,7 +5448,8 @@ verify any entry by hashing the file it describes.
 
     /// M-sudo: plain sudo drops TAPE_DEVICE and TMPDIR, and `--preserve-env`
     /// cannot keep TMPDIR (the loader removes it from a set-user-ID program),
-    /// so the form shown sets both after sudo, with `env`.
+    /// so the form shown sets both after sudo, with `env`; and PATH too, which
+    /// sudo's secure_path replaces (review 15 UX4-4).
     #[test]
     fn reread3_m_sudo_keeps_the_device_and_the_work_directory() {
         let g = guide17();
@@ -5395,7 +5460,8 @@ verify any entry by hashing the file it describes.
         for needle in [
             "`sudo usermod -aG tape YOUR_USER`, then log in again). Running the commands with `sudo` works too, but sudo hides your `TAPE_DEVICE` and `TMPDIR` from the script, which then reads `/dev/nst0` and `/tmp` whatever you set",
             "`--preserve-env` cannot keep `TMPDIR` (the system's dynamic loader removes it from a set-user-ID program such as sudo before sudo starts: ld.so(8))",
-            "Give both after sudo, with `env`: `sudo env TAPE_DEVICE=/dev/nst0 TMPDIR=/tmp ./RESTORE.sh --info`",
+            "sudo also replaces your `PATH` with the system's, which drops a newer `age` you put first on it (the Heir Kit's)",
+            "Give all three after sudo, with `env`: `sudo env PATH=\"$PATH\" TAPE_DEVICE=/dev/nst0 TMPDIR=/tmp ./RESTORE.sh --info`",
             "(`sudo --preserve-env=TAPE_DEVICE` keeps the device alone; sudo 1.8.21 or later has it, and Debian 10 has 1.8.27.)",
             "What the script writes is then owned by root",
         ] {

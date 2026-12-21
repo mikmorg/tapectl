@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # RESTORE.sh -- the heir's script for a tapectl volume of Layout 3.
-# File 2 of the tape. The same bytes are on every tape: what differs between
-# tapes (the label, the plan, the units) is read from the tape when this runs.
+# File 2 of the tape: the script of the tapectl release that wrote it, which
+# reads this tape and every older Layout 3 tape. What differs between tapes
+# (the label, the plan, the units) is read from the tape when this runs.
 #
 # It restores data from this tape WITHOUT tapectl: it needs the tape drive,
 # mt, dd, age, tar and sha256sum (and gzip, xz or zstd for a unit that was
@@ -82,7 +83,7 @@
 
 set -euo pipefail
 export LC_ALL=C
-unset TAR_OPTIONS POSIXLY_CORRECT || true
+unset TAR_OPTIONS POSIXLY_CORRECT XZ_DEFAULTS XZ_OPT || true
 
 DEVICE="${TAPE_DEVICE:-/dev/nst0}"
 BLOCK=524288 # 512 KiB, the fixed block size of the tape
@@ -178,6 +179,9 @@ AHEAD_PID=""
 AHEAD_SEEK=0
 AHEAD_SHARED=1 # 0 when the work directory is known to be on another file system than the unit's files
 NEXT_WANT="" # the slice the caller asks for after this one, when it is good
+# The caller's umask, for the folders made in the destination and tar's run
+# (review 15 B10-4); the script's own files keep 077.
+CALLER_UMASK=$(umask)
 umask 077 # decrypted plaintext is not world-readable
 
 # ---- messages and the way out ----
@@ -191,6 +195,51 @@ note() { echo "NOTE: $*" >&2; }
 say() {
   case $* in "RESTORE "*) VERDICT_SAID=1 ;; esac
   printf '%s\n' "$*"
+}
+
+# Under sudo, PATH is the system's (sudo's secure_path replaces it), so a newer
+# age put first on PATH (the Heir Kit's) is not the one found (review 15 UX4-4).
+sudo_path_hint() {
+  [ -n "${SUDO_USER:-}" ] || return 0
+  printf ' %s' "Under sudo, PATH is the system's (sudo replaces yours), so an age you put first on PATH is not the one found: give your PATH after sudo, with sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE $0 ..."
+}
+
+# A folder of the destination is made with the caller's umask, never the
+# script's 077 (review 15 B10-4).
+dest_mkdir() { # <directory>
+  (
+    umask "$CALLER_UMASK"
+    mkdir -p -- "$1"
+  )
+}
+
+# Folders under a destination that an earlier tar run gave a recorded mode
+# without owner write and search (review 15 B10-1): as a user who is not root,
+# the next tar run, the repair, a partial file's removal and the damaged-file
+# list cannot write into them. Each is recorded and opened to its owner, and
+# given its recorded mode back (reseal) when the unit is done, or by the
+# cleanup. Root writes anywhere, and nothing is changed for it.
+SEALED=()
+SEALED_MODE=()
+unseal() { # <destination>
+  [ "$EUID" != 0 ] || return 0
+  [ -d "$1" ] || return 0
+  local d m root
+  case $1 in -*) root=./$1 ;; *) root=$1 ;; esac
+  while IFS= read -r -d '' d; do
+    m=$(stat -c %a -- "$d" 2>/dev/null) || continue
+    chmod u+wx -- "$d" 2>/dev/null || continue
+    SEALED+=("$d")
+    SEALED_MODE+=("$m")
+  done < <(find "$root" -type d ! -perm -300 -print0 2>/dev/null || true)
+}
+reseal() {
+  local i
+  for ((i = ${#SEALED[@]} - 1; i >= 0; i--)); do
+    chmod -- "${SEALED_MODE[$i]}" "${SEALED[$i]}" 2>/dev/null || true
+  done
+  SEALED=()
+  SEALED_MODE=()
 }
 
 # A run that ends with a status other than 0 having said no verdict and named
@@ -275,8 +324,12 @@ cleanup() {
       fi
     fi
     if ! rm -rf "$WORK" 2>/dev/null; then
-      # The restored root may have been given a mode that forbids it.
+      # The restored root may have been given a mode that forbids it: opened
+      # for the removal, and given that mode back after it.
+      local made_mode
+      made_mode=$(stat -c %a -- "$WORK_MADE_IN" 2>/dev/null || true)
       chmod u+w "$WORK_MADE_IN" 2>/dev/null || true
+      [ -z "$made_mode" ] || SEALED+=("$WORK_MADE_IN") SEALED_MODE+=("$made_mode")
       if ! rm -rf "$WORK" 2>/dev/null && [ "$held" = 1 ]; then
         # A file held open is not removed on some file systems (an NFS client
         # keeps it as .nfsXXXX in its directory until it is closed): it is let
@@ -297,6 +350,7 @@ cleanup() {
       note "the work directory's removal changed the modification time of $TO, and it is not set back: $lost."
     fi
   fi
+  reseal || true
   exit "$rc"
 }
 trap cleanup EXIT
@@ -503,7 +557,7 @@ require_tools() {
   done
   [ -n "$missing" ] || return 0
   case ", $missing," in
-  *", age,"*) missing="$missing. age must be 1.3 or later (it reads the post-quantum keys of a tape tapectl 2.2.0 or later wrote): the Heir Kit carries one beside its RESTORE.sh; otherwise a release of 1.3.0 or later from https://github.com/FiloSottile/age/releases" ;;
+  *", age,"*) missing="$missing. age must be 1.3 or later (it reads the post-quantum keys of a tape tapectl 2.2.0 or later wrote): the Heir Kit carries one beside its RESTORE.sh; otherwise a release of 1.3.0 or later from https://github.com/FiloSottile/age/releases.$(sudo_path_hint)" ;;
   esac
   die "missing required tool(s): $missing"
 }
@@ -682,10 +736,16 @@ make_work() {
   else
     parent=${TMPDIR:-/tmp}
   fi
-  mkdir -p -- "$parent" 2>/dev/null || die "cannot create the directory $(safe_str "$parent")"
+  if [ "$parent" = "$TO" ]; then
+    dest_mkdir "$parent" 2>/dev/null || die "cannot create the directory $(safe_str "$parent")"
+  else
+    mkdir -p -- "$parent" 2>/dev/null || die "cannot create the directory $(safe_str "$parent")"
+  fi
   WORK_MADE_IN=$parent
   WORK="$(mktemp -d "$parent/.tapectl-work.XXXXXX" 2>/dev/null)" ||
     die_io "cannot make a work directory in $(safe_str "$parent")" "" "$parent"
+  # Whose it is: a later run removes one whose process is gone (review 15 B10-2).
+  { echo "$$" >"$WORK/.pid"; } 2>/dev/null || true
   # Every temporary file of the run goes into the work directory from here
   # on: bash's here-documents (made as files when large, or always by an older
   # bash) and sort's spill files. TMPDIR decides nothing for a restore (#561).
@@ -725,12 +785,32 @@ check_space() { # <what> <dir> <bytes> [<dir2> <bytes2>]
 # mt-st) cannot.
 tape_init() {
   if command -v mt-st >/dev/null 2>&1; then MT=mt-st; fi
-  local ver why
+  local ver why real
+  # A rewinding device (/dev/stN) rewinds at every close: each positioning is
+  # undone and every read starts again at File 0, which looks like a damaged
+  # tape and is not (review 15 UX4-5).
+  real=$(readlink -f -- "$DEVICE" 2>/dev/null || true)
+  [ -n "$real" ] || real=$DEVICE
+  case ${real##*/} in
+  st[0-9]*)
+    die "$DEVICE is a REWINDING tape device${real:+ ($real)}: it rewinds the tape each time a command ends, so every move along the tape is undone and every read starts again at File 0, which looks like a damaged tape and is not. Nothing has been read.
+       Use the non-rewinding device of the same drive: /dev/n${real##*/}, or in ls -l /dev/tape/by-id/ the entry whose name ends -nst."
+    ;;
+  esac
   ver=$("$MT" --version 2>&1 | head -n 1 || true)
   if "$MT" -f "$DEVICE" setblk "$BLOCK" 2>"$WORK/mt.err"; then
     return 0
   fi
   why=$(head -n 1 "$WORK/mt.err" 2>/dev/null || true)
+  case $why in
+  *"Permission denied"*)
+    # The user's access, not the drive (review 15 UX4-3).
+    die "cannot open $DEVICE: $why
+       This user may not use the drive: the tape device belongs to a group, usually tape (ls -l $DEVICE shows it). Nothing is wrong with the tape or the drive.
+       Add yourself to that group, then log out and in again: sudo usermod -aG tape \$USER
+       Or run this under sudo, giving your PATH (sudo replaces it) and the device after it: sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE $0 ..."
+    ;;
+  esac
   case "$ver $why" in
   *mt-st*)
     # mt-st's setblk answers "No medium found" while a cartridge still loads,
@@ -1293,7 +1373,39 @@ check_requires() { # <what> <file>
 # cannot read (a build from source says "(devel)") is warned about and the run
 # goes on: an heir is never stopped by the words a working age prints. A tape
 # that requires nothing (tapectl 2.0 and 2.1 wrote it) is not checked.
+# An age that cannot run on this computer (built for another machine, or for
+# a loader this one lacks) is said to be that, never damage on the tape
+# (review 15 B10-3): asked once, in every mode that runs age, whatever the
+# tape requires. AGE_CANNOT is the FATAL's text.
+AGE_RAN=0
+AGE_CANNOT=""
+age_cannot_run() { # <status> <words>
+  local path machine words
+  path=$(command -v age 2>/dev/null || echo age)
+  machine=$(uname -m 2>/dev/null || echo unknown)
+  words=$(printf '%s' "$2" | head -n 1)
+  AGE_CANNOT="the age at $(safe_str "$path") cannot run on this computer (status $1: $(safe_str "${words:0:160}")); \`uname -m\` says $machine. Nothing on the tape has been called damaged.
+       Use an age built for this computer: a release of 1.3.0 or later for it from https://github.com/FiloSottile/age/releases (the Heir Kit's is built for x86_64 Linux). Put its directory first on PATH (PATH=/that/directory:\$PATH) and run the same command again.$(sudo_path_hint)"
+}
+age_runs() {
+  [ "$AGE_RAN" = 0 ] || return 0
+  case " $(tools_of_mode "$MODE") " in
+  *" age "*) ;;
+  *) return 0 ;;
+  esac
+  AGE_RAN=1
+  local out rc=0
+  out=$(age --version 2>&1 </dev/null) || rc=$?
+  case "$rc $out" in
+  "126 "* | "127 "* | *"Exec format error"* | *"cannot execute"*)
+    age_cannot_run "$rc" "$out"
+    die "$AGE_CANNOT"
+    ;;
+  esac
+}
+
 check_age() {
+  age_runs
   { [ "$PQ_TAPE" = 1 ] && [ "$AGE_CHECKED" = 0 ]; } || return 0
   case " $(tools_of_mode "$MODE") " in
   *" age "*) ;;
@@ -1314,7 +1426,7 @@ check_age() {
   else
     why="the key file '$(safe_str "$PQ_KEYFILE")' holds a post-quantum key (AGE-SECRET-KEY-PQ-1...), which only age 1.3 or later can read"
   fi
-  get="age 1.3 or later: if you have the Heir Kit, the \`age\` in the Heir Kit, beside the Heir Kit's RESTORE.sh; otherwise a release of 1.3.0 or later from https://github.com/FiloSottile/age/releases (its Linux build needs no installation). The age that Ubuntu 26.04 and Debian 13 (trixie) install, 1.2.1, is too old. Put the directory that holds the newer age first on PATH (PATH=/that/directory:\$PATH) and run the same command again."
+  get="age 1.3 or later: if you have the Heir Kit, the \`age\` in the Heir Kit, beside the Heir Kit's RESTORE.sh; otherwise a release of 1.3.0 or later from https://github.com/FiloSottile/age/releases (its Linux build needs no installation). The age that Ubuntu 26.04 and Debian 13 (trixie) install, 1.2.1, is too old. Put the directory that holds the newer age first on PATH (PATH=/that/directory:\$PATH) and run the same command again.$(sudo_path_hint)"
   if [ "$major" = "$word" ] || ! is_uint "$major" || ! is_uint "$minor" || [ "${#major}" -gt 9 ] || [ "${#minor}" -gt 9 ]; then
     warn "the age this script runs ($(safe_str "${path:-age}")) gives a version this script cannot read ('$shown'), and $why. Going on: if this age is older than 1.3 it cannot read the files: it refuses a post-quantum key file as \"unknown identity type\", as any age does a key line not typed as the paper shows it (in capitals, starting AGE-SECRET-KEY-PQ-1), and this script then stops, naming the key file. If it does, check the key line, and use $get"
     return 0
@@ -1863,6 +1975,13 @@ try_envelope_at() { # <position of this copy> <primary position> <true bytes> <h
   if [ -z "$arc" ] || [ -z "$trc" ]; then
     die_io "unpacking the envelope at file $pos into the work directory failed" "the work directory did not keep the status of age or tar${text:+: $text}" "$WORK"
   fi
+  case $arc in
+  126 | 127)
+    age_cannot_run "$arc" "$(cat "$WORK/age.err" 2>/dev/null || true)"
+    rm -rf "$dir"
+    die "$AGE_CANNOT"
+    ;;
+  esac
   if [ "$arc" != 0 ] && key_file_fault "$(cat "$WORK/age.err" 2>/dev/null || true)"; then
     rm -rf "$dir"
     die "$REPLY"
@@ -1927,7 +2046,8 @@ EOF
     if [ "$DAMAGED_ENVELOPES" -gt 0 ]; then
       die "no envelope opened with the key given, and $DAMAGED_ENVELOPES envelope(s) on this tape are DAMAGED (see the WARNING and NOTE lines above). Another copy of this volume, or the operator or escrow key, may still recover the data."
     fi
-    die "no envelope on this tape ($(safe_str "$LABEL")) opens with the key given. Is it the right key, and the right tape?"
+    die "no envelope on this tape ($(safe_str "$LABEL")) opens with the key given. Is it the right key, and the right tape?
+       File 1 of this tape, \"Which file is your key\", says what to try: every other key you hold (--key may be given more than once), and the check of a key against the fingerprint on the cover sheet. With a tenant's key, a tape that holds none of that tenant's units opens nothing, and that is normal."
   fi
 }
 
@@ -2513,7 +2633,7 @@ tar_init() {
   *"GNU tar"*)
     if tar --numeric-owner -p --xattrs --acls --version >/dev/null 2>&1; then
       TAR_FLAGS=(--numeric-owner -p --xattrs --acls)
-      TAR_LOSES="owner and group only when this script runs as root; an ACL or extended attribute the destination file system will not take is reported by tar and not restored"
+      TAR_LOSES="owner and group only when this script runs as root; of the extended attributes only user.* are restored, even as root (security.* and trusted.* are on the tape and not set, silently); an ACL or extended attribute the destination file system will not take is reported by tar and not restored"
     elif tar --numeric-owner -p --version >/dev/null 2>&1; then
       TAR_FLAGS=(--numeric-owner -p)
       TAR_LOSES="this GNU tar has no --xattrs or --acls: no ACL and no extended attribute is restored; owner and group only as root"
@@ -2527,16 +2647,55 @@ tar_init() {
     ;;
   *)
     TAR_NAME="${v:-a tar that does not say its version (BusyBox?)}"
-    TAR_LOSES="CONTENT ONLY: no owner or group, no ACL, no extended attribute and no sub-second time is restored, silently"
+    TAR_LOSES="CONTENT ONLY: no owner or group, no recorded permission (each file and folder gets your umask's), no ACL, no extended attribute and no sub-second time is restored, silently"
     ;;
   esac
+}
+
+# A run killed outright (SIGKILL, the OOM killer, a power cut) could not run
+# its cleanup: its work directory, with the envelopes it decrypted, is still in
+# --to (review 15 B10-2). One whose process is gone is removed, and said; one
+# whose run is still going is left alone.
+sweep_dead_work() {
+  [ -d "$TO" ] || return 0
+  local d pid
+  for d in "$TO"/.tapectl-work.*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    pid=$(head -n 1 "$d/.pid" 2>/dev/null || true)
+    if is_uint "$pid" && [ "${#pid}" -le 9 ] && { kill -0 "$pid" 2>/dev/null || [ -d "/proc/$pid" ]; }; then
+      note "$(safe_str "$d") is the work directory of a run still going (process $pid): left alone."
+      continue
+    fi
+    chmod -R u+rwx -- "$d" 2>/dev/null || true
+    if rm -rf -- "$d" 2>/dev/null; then
+      note "removed $(safe_str "$d"), the work directory of an earlier run that was killed before it could clean up (it held what that run decrypted; it was never part of the restore)."
+    else
+      warn "could not remove $(safe_str "$d"), the work directory of an earlier run that was killed: remove it yourself. It holds what that run decrypted and is never part of the restore."
+    fi
+  done
+}
+
+# Whether directory $1 holds an entry other than a work directory of this
+# script (sweep_dead_work leaves only a live run's).
+dest_has_entries() { # <directory>
+  (
+    shopt -s dotglob nullglob
+    for e in "$1"/*; do
+      case ${e##*/} in
+      .tapectl-work.*) if [ -d "$e" ] && [ ! -L "$e" ]; then continue; fi ;;
+      esac
+      exit 0
+    done
+    exit 1
+  )
 }
 
 # Check the destination before anything is made in it.
 check_destination() {
   if [ -e "$TO" ] && [ ! -d "$TO" ]; then die "--to $(safe_str "$TO") exists and is not a directory"; fi
+  sweep_dead_work
   local root
-  if [ -d "$TO" ] && [ -n "$(ls -A -- "$TO" 2>/dev/null)" ] && [ "$OVERWRITE" = 0 ]; then
+  if [ -d "$TO" ] && dest_has_entries "$TO" && [ "$OVERWRITE" = 0 ]; then
     # A destination that holds the damaged-file list of an earlier run is one a
     # later run from another tape adds to (whether it is the same unit and
     # version is judged when the unit is read).
@@ -2697,9 +2856,9 @@ absent_follows() { # <slice> <slice it follows>
 # has passed, the slice the caller asks for next (NEXT_WANT) is read ahead
 # while this one decrypts.
 prepare_slice() { # <slice number>
-  local k=$1 pos="${SL_HERE[$1]:-}" enc=${SL_ENC[$1]} arc="" got="" text="" why="" want_h rc=0 msg="" sum="" next=${NEXT_WANT:-}
+  local k=$1 pos="${SL_HERE[$1]:-}" enc=${SL_ENC[$1]} arc="" drc="" got="" text="" why="" want_h rc=0 msg="" sum="" next=${NEXT_WANT:-}
   NEXT_WANT=""
-  rm -f "$WORK/slice.enc" "$WORK/slice.plain" "$WORK/age.rc"
+  rm -f "$WORK/slice.enc" "$WORK/slice.plain" "$WORK/age.rc" "$WORK/decomp.rc"
   FEEDING=$k
   # A read ahead of another slice (or of this one where it no longer is) is
   # not wanted: it ends here, before any prompt.
@@ -2769,7 +2928,11 @@ prepare_slice() { # <slice number>
         rc=0
         age -d "${AGE_ARGS[@]}" <"$WORK/slice.enc" 2>"$WORK/age.err" || rc=$?
         echo "$rc" >"$WORK/age.rc"
-      } | "$DECOMP" -dc 2>"$WORK/decomp.err" | tee "$WORK/slice.plain" | sha256sum >"$WORK/stream.sha"
+      } | {
+        rc=0
+        "$DECOMP" -dc 2>"$WORK/decomp.err" || rc=$?
+        echo "$rc" >"$WORK/decomp.rc"
+      } | tee "$WORK/slice.plain" | sha256sum >"$WORK/stream.sha"
     } 2>&1) || true
   fi
   rm -f "$WORK/slice.enc"
@@ -2780,6 +2943,13 @@ prepare_slice() { # <slice number>
   text="$(cat "$WORK/age.err" "$WORK/decomp.err" 2>/dev/null || true)"
   [ -z "$msg" ] || text="${text:+$text
 }$msg"
+  case $arc in
+  126 | 127)
+    age_cannot_run "$arc" "$(cat "$WORK/age.err" 2>/dev/null || true)"
+    rm -f "$WORK/slice.plain"
+    feeder_fatal "$AGE_CANNOT"
+    ;;
+  esac
   if [ "$arc" != 0 ] && key_file_fault "$(cat "$WORK/age.err" 2>/dev/null || true)"; then
     rm -f "$WORK/slice.plain"
     feeder_fatal "$REPLY"
@@ -2802,6 +2972,22 @@ $(continue_lines "       ")$(also=$(done_damage fatal 2>&1); [ -z "$also" ] || p
   # work directory did not take the cut, and the slice is not judged by it. An
   # age that did not end 0 is the slice's verdict, below (bash's own "Killed"
   # for an age the system killed lands in msg too).
+  # The decompressor failed while age gave it authenticated bytes (age 0, or
+  # 141, or age's own words for a write that failed, when the decompressor's
+  # early end broke age's pipe): this computer's decompressor, never the tape
+  # (review 15 B10-5).
+  drc=""
+  [ -z "$COMP" ] || drc=$(cat "$WORK/decomp.rc" 2>/dev/null || true)
+  if [ -n "$drc" ] && [ "$drc" != 0 ] && ! work_full &&
+    case "$arc $(cat "$WORK/age.err" 2>/dev/null || true)" in "0 "* | "141 "* | *[Bb]"roken pipe"* | *"failed to write"*) true ;; *) false ;; esac; then
+    why=$(head -n 1 "$WORK/decomp.err" 2>/dev/null || true)
+    why=${why//|/ }
+    # A file, not a variable: this runs in the feeder's subshell.
+    : >"$WORK/decomp.broke" 2>/dev/null || true
+    mark_bad "$k" "the decompressor ($DECOMP) failed on this computer (status $drc${why:+: ${why:0:120}}); age decrypted and authenticated what it was given, so the tape is not at fault and another copy will not help: use a $DECOMP that works here"
+    rm -f "$WORK/slice.plain"
+    return 1
+  fi
   if [ -n "$msg" ] && [ "$arc" = 0 ]; then
     die_io "writing slice $k into the work directory failed" "$msg" "$WORK"
   fi
@@ -3036,12 +3222,18 @@ members_in_slices() { # <table>
 # Remove the partial file of a long member whose run broke (its row is the
 # one that begins in slice $2). Its rows come through a pipe, as
 # scrub_inflight's do.
+# tar sealed a folder recorded without owner write at its run's end: it is
+# opened first (review 15 B10-1). A file that could not be removed is named in
+# partial.left, and the NOTE says so instead of "removed".
 remove_partial() { # <table> <first slice of the run> <dest>
   local esc
+  rm -f "$WORK/partial.left"
+  unseal "$3"
   awk -F'\t' -v s="$2" '!/^#/ && ($2 + 0) == (s + 0) && $1 == "f" { print $7 }' "$1" |
     while IFS= read -r esc; do
       unesc "$esc"
       rm -f -- "$3/$REPLY" 2>/dev/null || true
+      if [ -e "$3/$REPLY" ] || [ -L "$3/$REPLY" ]; then printf '%s\n' "$esc" >>"$WORK/partial.left"; fi
     done || true
 }
 
@@ -3266,6 +3458,7 @@ END { print "@tar-status " st }
 '
 tar_extract() { # <destination>
   local rc=0 out=""
+  umask "$CALLER_UMASK"
   trap 'echo 143 >"$WORK/tar.rc"; exit 143' TERM HUP INT
   out=$({
     tar -x -f - -C "$1" ${TAR_FLAGS[@]+"${TAR_FLAGS[@]}"} 2>&1 >/dev/null || rc=$?
@@ -3301,6 +3494,7 @@ wait_tar() { # [tenths of a second to wait]
 
 tar_open() { # <destination>
   rm -f "$WORK/tar.rc" "$WORK/tar.err"
+  unseal "$1"
   # 64 KiB kept for tar's words and status, given back when tar ends
   # (tar_extract): bash's own printf, so no tool's failure stops the run. A
   # disk that cannot take it now is no reason to stop: it is left out.
@@ -3688,7 +3882,7 @@ restore_one() { # <chosen row> <destination>
     return 0
   fi
   table=$U_TABLE pos=$U_POS name=$U_NAME ver=$U_VER uuid=$U_UUID idm=$U_IDM ns=$U_NS sb=$U_SB
-  mkdir -p -- "$dest" || die "cannot create $(safe_str "$dest")"
+  dest_mkdir "$dest" || die "cannot create $(safe_str "$dest")"
   local earlier="$dest/.tapectl-damaged-files.txt"
   if [ -f "$earlier" ] && [ "$(head -n 1 "$earlier" 2>/dev/null || true)" = "$(list_header)" ]; then
     continue_unit "$dest"
@@ -3737,7 +3931,11 @@ restore_one() { # <chosen row> <destination>
       partial_first=$3
       remove_partial "$table" "$partial_first" "$dest"
       mark_bad "$partial_first" "a long file's run broke at one of its later slices"
-      note "a long file's run broke at a bad slice; its partial file was removed and the file is listed. Reading on with slice $resume."
+      if [ -s "$WORK/partial.left" ]; then
+        warn "a long file's run broke at a bad slice; its partial file could not be removed ($(visible_text "$(head -n 1 "$WORK/partial.left")")): it is listed, and is not the file. Reading on with slice $resume."
+      else
+        note "a long file's run broke at a bad slice; its partial file was removed and the file is listed. Reading on with slice $resume."
+      fi
       ;;
     gone*)
       # shellcheck disable=SC2086
@@ -3751,6 +3949,9 @@ restore_one() { # <chosen row> <destination>
     esac
     [ -z "$DEST_FULL" ] || break
   done
+  # The last run sealed what it was given: open for the lists, sealed again at
+  # the unit's end (review 15 B10-1).
+  unseal "$dest"
   # What was left out, and why.
   local nbad
   nbad=$(wc -l <"$WORK/bad.slices" | tr -d ' ')
@@ -3793,6 +3994,7 @@ restore_one() { # <chosen row> <destination>
     rm -f -- "$list"
     if [ "$NO_FILE_CHECK" = 0 ]; then DEST_FULL=""; fi
   fi
+  reseal
   print_id_map "$pos" "$idm"
   UNITS_DONE=$((UNITS_DONE + 1))
 }
@@ -3848,6 +4050,8 @@ not_made() { # <others missing> <paths not read> <failed paths> <destination>
 # is never rewritten, and the list follows the merge rule of the repair.
 continue_unit() { # <destination>
   local dest=$1 k
+  # An earlier run's tar sealed what it was given (review 15 B10-1).
+  unseal "$dest"
   if [ "$NO_FILE_CHECK" = 1 ]; then
     note "$(safe_str "$dest") holds the damaged-file list of an earlier run of unit $(safe_str "$U_NAME") version $U_VER: this run adds to it. With --no-file-check nothing says which files are whole, so every file the list names is restored again (the cartridge a file needs is asked for, as the repair asks)."
   else
@@ -3879,6 +4083,7 @@ continue_unit() { # <destination>
   fi
   if [ ! -s "$WORK/want.paths" ] && [ "$NO_FILE_CHECK" = 1 ]; then
     note "--no-file-check: the restored files were not checked against the file table, and the damaged-file list in $dest names no path to restore: it is kept."
+    reseal
     print_id_map "$U_POS" "$U_IDM"
     UNITS_DONE=$((UNITS_DONE + 1))
     return 0
@@ -3886,6 +4091,7 @@ continue_unit() { # <destination>
   if [ ! -s "$WORK/want.paths" ]; then
     rm -f -- "$dest/.tapectl-damaged-files.txt"
     say "File check: every file the unit's table lists is here and passes; the damaged-file list in $dest is removed: nothing is left to restore."
+    reseal
     print_id_map "$U_POS" "$U_IDM"
     UNITS_DONE=$((UNITS_DONE + 1))
     return 0
@@ -4119,7 +4325,7 @@ make_links() { # <destination>
     unesc "$t"
     t=$REPLY
     if [ -e "$dest/$p" ] || [ -L "$dest/$p" ] || [ ! -f "$dest/$t" ]; then continue; fi
-    mkdir -p -- "$(dirname -- "$dest/$p")" 2>/dev/null || continue
+    dest_mkdir "$(dirname -- "$dest/$p")" 2>/dev/null || continue
     if ln -- "$dest/$t" "$dest/$p" 2>/dev/null; then
       note "made the hard-linked name $(visible_text "$pe") from its first name $(visible_text "$te") (its own member was not read)."
       printf '%s\n' "$pe" >>"$WORK/linked.paths"
@@ -4131,7 +4337,7 @@ make_links() { # <destination>
 # $1, by the file table; $2 is "repair" for --paths-from, "path" for --path.
 restore_paths() { # <destination> <how>
   local dest=$1 how=$2 npaths nm k p files_bytes biggest=0 ndam
-  mkdir -p -- "$dest" || die "cannot create $(safe_str "$dest")"
+  dest_mkdir "$dest" || die "cannot create $(safe_str "$dest")"
   # A path holding a raw control byte is printed with it written \xHH
   # (--list, --find): that printed form names the table's own text. Every other
   # path is matched as it is given.
@@ -4249,8 +4455,13 @@ restore_paths() { # <destination> <how>
       set -- $state
       resume=$2
       unesc "${M_PATH[$3]}"
+      unseal "$dest"
       rm -f -- "${dest:?}/${REPLY:?}" 2>/dev/null || true
-      note "a long file's run broke at a bad slice; its partial file was removed and the file is listed. Reading on with the next path."
+      if [ -e "$dest/$REPLY" ] || [ -L "$dest/$REPLY" ]; then
+        warn "a long file's run broke at a bad slice; its partial file could not be removed ($(visible_text "${M_PATH[$3]}")): it is listed, and is not the file. Reading on with the next path."
+      else
+        note "a long file's run broke at a bad slice; its partial file was removed and the file is listed. Reading on with the next path."
+      fi
       ;;
     *)
       # shellcheck disable=SC2086
@@ -4262,6 +4473,9 @@ restore_paths() { # <destination> <how>
     esac
     [ -z "$DEST_FULL" ] || break
   done
+  # The last run sealed what it was given: open for the links and the lists,
+  # sealed again at the end (review 15 B10-1).
+  unseal "$dest"
   # Counted: a path left out for a slice that failed its check is not one.
   if [ -s "$WORK/absent.slices" ] && [ "$ABSENT_LEFT" -gt 0 ]; then
     note "$ABSENT_LEFT of the paths lie in slices this tape does not hold whole (a unit across cartridges, or a tape that ended early): they were not read and stay on the list."
@@ -4344,6 +4558,7 @@ restore_paths() { # <destination> <how>
       say "The damaged-file list in $dest is kept with the $LIST_LEFT path(s) this run did not name."
     fi
   fi
+  reseal
   print_id_map "$U_POS" "$U_IDM"
   UNITS_DONE=$((UNITS_DONE + 1))
 }
@@ -4634,6 +4849,10 @@ do_restore() {
   if [ "$DAMAGED_TOTAL" -gt 0 ]; then
     local made_too=""
     if [ "$NOT_MADE_TOTAL" -gt 0 ]; then made_too=" $NOT_MADE_TOTAL of them were read whole but could not be made in the destination (NOT MADE, above): another copy will not help those."; fi
+    if [ -e "$WORK/decomp.broke" ]; then
+      say "RESTORE INCOMPLETE: $DAMAGED_TOTAL path(s) are left out because the decompressor ($DECOMP) failed on this computer (see the slice reasons above): the tape is not at fault and another copy will not help. Use a $DECOMP that works here and run the same command again into the same --to: it continues from the damaged-file list.$made_too"
+      return 1
+    fi
     say "RESTORE INCOMPLETE: $DAMAGED_TOTAL path(s) are damaged or left out; restore them from another copy (the list is the one repair: give it to --paths-from on a tape that holds the same version).$made_too"
     return 1
   fi
@@ -4788,7 +5007,7 @@ continue_unprintable() { # <unit>...
 }
 
 make_work_for_restore() {
-  mkdir -p -- "$TO" 2>/dev/null || die "cannot create --to $(safe_str "$TO")"
+  dest_mkdir "$TO" 2>/dev/null || die "cannot create --to $(safe_str "$TO")"
   make_work
   local a b
   if [ -z "$WORK_ARG" ]; then
