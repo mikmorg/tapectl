@@ -1116,10 +1116,8 @@ rewritten from another copy (`volume read-slices`), not from staging. When the
 data matters, have every copy read back in full before its release: pass
 `--full-confirm` to the run and to each `volume write` after it. Each full
 readback takes about as long as its write (~2.3 h on a full LTO-6).
-`--full-confirm-first` reads the run's first copy back in full and the others
-quickly; a run writes one copy today, so it reads back the same copy
-`--full-confirm` does, and the two cannot be given together (ADR-0012,
-2026-10-07).
+(`--full-confirm-first`, which read back the same one copy, is removed in
+2.5.0, ADR-0012 item 365: it is now an unknown argument.)
 
 **Taking a collection out.** `collection remove movies` takes its table out of
 `config.toml`. Its units stay registered and untouched, with their versions,

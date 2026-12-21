@@ -666,11 +666,13 @@ If `--device` names a drive config.toml does not list, write paths refuse and
 show the paths they do know:
 
 ```text
-error: configuration error: no [[backends.lto]] entry has device_tape = <device> (configured: <path>, <path>)
+error: configuration error: no [[backends.lto]] entry has device_tape = <device> (configured: <name> = <path>, <name> = <path>)
 ```
 
 Name the drive by one of the listed paths, or add a backend for the one you
-meant. If the list reads `configured: none`, no drive is configured at all
+meant. A drive's name given to `--device` is not taken (2.5.0 says so, and
+names the path to give instead): `. "lto8" is a drive's name; --device takes
+its tape device path: --device <path>`. If the list reads `configured: none`, no drive is configured at all
 ([No drive configured](#no-drive-configured)).
 
 ### `device_sg` is not the drive `device_tape` names

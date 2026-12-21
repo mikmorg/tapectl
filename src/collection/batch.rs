@@ -39,19 +39,15 @@ pub enum RunConfirm {
     Quick,
     /// `--full-confirm`: every copy is read back in full.
     FullEvery,
-    /// `--full-confirm-first`: the run's first copy is read back in full,
-    /// the others confirmed quickly — the one-copy readback item 2
-    /// recommends when the data matters.
-    FullFirst,
 }
 
 impl RunConfirm {
-    /// Whether copy `index` (0 = the run's first) gets the full readback.
-    pub fn full_for_copy(self, index: usize) -> bool {
+    /// Whether copy `index` (0 = the run's first) gets the full readback:
+    /// every copy or none, since item 365 removed `--full-confirm-first`.
+    pub fn full_for_copy(self, _index: usize) -> bool {
         match self {
             RunConfirm::Quick => false,
             RunConfirm::FullEvery => true,
-            RunConfirm::FullFirst => index == 0,
         }
     }
 }
@@ -299,7 +295,7 @@ pub struct Rounds<'a> {
 ///
 /// `prewrite_hash` is `collection run --prewrite-hash`, handed to every
 /// copy's `volume_write` (ADR-0012, 2026-09-30 later amendment), and
-/// `confirm` is `collection run --full-confirm` / `--full-confirm-first`,
+/// `confirm` is `collection run --full-confirm`,
 /// asked per copy ([`RunConfirm::full_for_copy`]; ADR-0012, 2026-10-06 item
 /// 1 and 2026-10-07 item 31).
 #[allow(clippy::too_many_arguments)]
@@ -725,14 +721,13 @@ mod tests {
     }
 
     /// ADR-0012 2026-10-07 item 31: which copies of a run get the full
-    /// readback. `--full-confirm-first` reads the first only, the one-copy
-    /// readback item 2 recommends; `--full-confirm` every one; neither, none.
+    /// readback. `--full-confirm` every one; without it, none (item 365
+    /// removed `--full-confirm-first`).
     #[test]
-    fn full_confirm_first_reads_back_only_the_first_copy() {
+    fn full_confirm_reads_back_every_copy() {
         let full = |c: RunConfirm| (0..3).map(|i| c.full_for_copy(i)).collect::<Vec<_>>();
         assert_eq!(full(RunConfirm::Quick), [false, false, false]);
         assert_eq!(full(RunConfirm::FullEvery), [true, true, true]);
-        assert_eq!(full(RunConfirm::FullFirst), [true, false, false]);
     }
 
     /// The write asks [`RunConfirm::full_for_copy`] for its copy by index

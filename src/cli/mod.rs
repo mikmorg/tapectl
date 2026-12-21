@@ -1375,12 +1375,35 @@ mod tests {
         result.expect("omitting --capacity must still parse");
     }
 
-    /// ADR-0012 2026-10-07 item 31: `collection run --full-confirm-first`
-    /// reads the first copy back in full and the others quickly, and
-    /// `--full-confirm` reads every copy; asking for both is a usage error,
-    /// not a silent pick of one.
+    /// ADR-0012 item 365 (Q23, review 15 UX1-6): `restore raw-volume
+    /// --label` is `--from`, the label the tape must carry, spelled as the
+    /// other commands that name a volume spell it.
     #[test]
-    fn collection_run_full_confirm_first_parses_and_conflicts_with_full_confirm() {
+    fn raw_volume_takes_label_as_from() {
+        for flag in ["--from", "--label"] {
+            let cli = Cli::try_parse_from([
+                "tapectl",
+                "restore",
+                "raw-volume",
+                "--device",
+                "/dev/nst0",
+                "--to",
+                "/tmp/out",
+                flag,
+                "L6-0001",
+            ])
+            .unwrap_or_else(|e| panic!("{flag}: {e}"));
+            let text = format!("{:?}", cli.command);
+            assert!(text.contains("from: Some(\"L6-0001\")"), "{flag}: {text}");
+        }
+    }
+
+    /// ADR-0012 item 365 (Q23, review 15 UX1-6): `collection run
+    /// --full-confirm` reads every copy back in full; `--full-confirm-first`,
+    /// which read back the same one copy, is removed, and a removed spelling
+    /// is an ordinary clap error (item 258(d)), not a named refusal.
+    #[test]
+    fn collection_run_full_confirm_parses_and_full_confirm_first_is_gone() {
         let run = |extra: &[&str]| {
             let mut argv = vec!["tapectl", "collection", "run", "lib", "--label", "L1"];
             argv.extend_from_slice(extra);
@@ -1398,15 +1421,10 @@ mod tests {
             confirm_of(run(&["--full-confirm"]).unwrap()).confirm(),
             RunConfirm::FullEvery
         );
-        assert_eq!(
-            confirm_of(run(&["--full-confirm-first"]).unwrap()).confirm(),
-            RunConfirm::FullFirst
-        );
-        let err =
-            run(&["--full-confirm", "--full-confirm-first"]).expect_err("the two flags conflict");
+        let err = run(&["--full-confirm-first"]).expect_err("the flag is removed");
         assert_eq!(
             err.kind(),
-            clap::error::ErrorKind::ArgumentConflict,
+            clap::error::ErrorKind::UnknownArgument,
             "{err}"
         );
     }

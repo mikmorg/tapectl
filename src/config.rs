@@ -2497,14 +2497,30 @@ fn resolve_lto_backend_unchecked<'a>(
             .iter()
             .find(|b| device_matches(&b.device_tape, dev))
             .ok_or_else(|| {
-                let configured: Vec<&str> = config
+                // ADR-0012 item 365 (Q23, review 15 UX1-2): each drive as
+                // `name = path`, and a drive's name given here said to be
+                // one. Names are not accepted (yet): the path is.
+                let configured: Vec<String> = config
                     .backends
                     .lto
                     .iter()
-                    .map(|b| b.device_tape.as_str())
+                    .map(|b| format!("{} = {}", b.name, b.device_tape))
                     .collect();
+                let named = config
+                    .backends
+                    .lto
+                    .iter()
+                    .find(|b| b.name == dev)
+                    .map(|b| {
+                        format!(
+                            ". \"{dev}\" is a drive's name; --device takes its tape device \
+                             path: --device {}",
+                            b.device_tape
+                        )
+                    })
+                    .unwrap_or_default();
                 TapectlError::Config(format!(
-                    "no [[backends.lto]] entry has device_tape = {dev} (configured: {})",
+                    "no [[backends.lto]] entry has device_tape = {dev} (configured: {}){named}",
                     if configured.is_empty() {
                         "none".to_string()
                     } else {
@@ -4187,6 +4203,41 @@ mod tests {
         // Review 15 UX1-2: each drive's name with the path `--device` takes.
         assert!(msg.contains("a = /dev/null, b = /dev/zero"), "{msg}");
         assert!(msg.contains("takes the drive's tape device path"), "{msg}");
+    }
+
+    /// ADR-0012 item 365 (Q23, review 15 UX1-2): `--device` naming no
+    /// configured drive lists each drive as `name = path`, and a drive's name
+    /// given there is said to be a name, not accepted (names are not taken
+    /// yet).
+    #[test]
+    fn resolve_lto_backend_unknown_device_lists_name_equals_path() {
+        let mut config = Config::default();
+        config.backends.lto.push(backend_with("lto6", "/dev/null"));
+        config.backends.lto.push(backend_with("lto8", "/dev/zero"));
+        let msg = resolve_lto_backend(&config, Some("/dev/nst9"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("no [[backends.lto]] entry has device_tape = /dev/nst9"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("(configured: lto6 = /dev/null, lto8 = /dev/zero)"),
+            "{msg}"
+        );
+        assert!(!msg.contains("is a drive's name"), "{msg}");
+        let by_name = resolve_lto_backend(&config, Some("lto8"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            by_name.contains(
+                "\"lto8\" is a drive's name; --device takes its tape device path: \
+                 --device /dev/zero"
+            ),
+            "{by_name}"
+        );
+        // The control: the path itself resolves.
+        assert_eq!(resolve_lto_backend(&config, Some("/dev/zero")).unwrap().name, "lto8");
     }
 
     /// Issue #272: the #261 leniency invariant was purely positional — a
