@@ -1639,7 +1639,21 @@ WHAT TO DO FIRST
        dd if=/dev/nst0 bs=512k | tr -d '\\0'
 
    /dev/nst0 is only an example: `ls -l /dev/tape/by-id/` lists
-   the drives you have.
+   the drives you have. Use the non-rewinding device of the
+   same drive: /dev/nst0, not /dev/st0, or in
+   `ls -l /dev/tape/by-id/` the entry whose name ends -nst.
+
+   \"Permission denied\" on the device means you are not in the
+   group that owns it, usually tape. Add yourself to that group,
+   then log out and in again:
+
+       sudo usermod -aG tape $USER
+
+   Or run RESTORE.sh under sudo, giving your PATH (sudo replaces
+   it) and the device after it:
+
+       sudo env PATH=\"$PATH\" TAPE_DEVICE=/dev/nst0 \\
+           ./RESTORE.sh ...
 
 THE ESCROW SECRET -- WRITE IT HERE
 ----------------------------------
@@ -1680,6 +1694,12 @@ character data part\", any other with \"invalid checksum\".
 
 RESTORING THE TAPES
 -------------------
+Run each tape's own RESTORE.sh first: File 2 of that tape, which
+reads that tape and every older Layout 3 tape (its guide, File
+1, says how to copy it off). The kit's RESTORE.sh is for a tape
+whose own does not read: run it in its place, with the same
+options.
+
 The same escrow.key is what every recovery tool takes
 {recovery_lines}
     tapectl catalog rebuild --from-volume --device /dev/nst0 \\
@@ -4125,6 +4145,31 @@ mod tests {
                 .any(|w| w.eq_ignore_ascii_case("dar")),
             "dar is not in Layout 3's sheet"
         );
+    }
+
+    /// ADR-0012 item 365 (kit residuals of review 15): step 4 names the
+    /// non-rewinding `-nst` device and the tape group's remedy as RESTORE.sh
+    /// words it, and the sheet runs a tape's own RESTORE.sh (File 2) first,
+    /// the kit's when that one does not read (ADR-0017).
+    #[test]
+    fn the_cover_sheet_names_the_nst_device_the_tape_group_and_the_scripts_order() {
+        let txt = render_cover_text(&facts_for(&[], &[]));
+        let prose = flat(&txt);
+        for required in [
+            "Use the non-rewinding device of the same drive: /dev/nst0, not /dev/st0",
+            "the entry whose name ends -nst",
+            "Add yourself to that group, then log out and in again: sudo usermod -aG tape $USER",
+            "Or run RESTORE.sh under sudo, giving your PATH (sudo replaces it) and the device \
+             after it: sudo env PATH=\"$PATH\" TAPE_DEVICE=/dev/nst0",
+            "Run each tape's own RESTORE.sh first: File 2 of that tape, which reads that tape \
+             and every older Layout 3 tape",
+            "The kit's RESTORE.sh is for a tape whose own does not read",
+        ] {
+            assert!(prose.contains(required), "missing {required:?}\n{prose}");
+        }
+        let own = txt.find("Run each tape's own RESTORE.sh first").unwrap();
+        let kit = txt.find("The kit's RESTORE.sh is for a tape").unwrap();
+        assert!(own < kit, "the tape's own first");
     }
 
     /// #524: step 4 gives File 0's two commands (the block size, then `dd`
