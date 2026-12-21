@@ -334,8 +334,9 @@ setup wrote without it, and leaves one you edited):
 $ tapectl db backup /tmp/tour/backup --keep 2
 database backed up to /tmp/tour/backup/tapectl-20261122T020000Z.db (520.0 KiB); private keys not included — pass --include-keys to copy them
 --keep 2: removed 1 older backup (tapectl-20261121T020000Z.db)
-``` Given a file name, it
-writes that file. Either way it never overwrites: a file that is already there is
+```
+
+Given a file name, it writes that file. Either way it never overwrites: a file that is already there is
 refused, and nothing is written (1.9.0):
 
 ```text
