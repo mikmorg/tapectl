@@ -5746,3 +5746,62 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
      - **Filed, not built:** `scheduled_backup` can fail with ETXTBSY under load (a test flake, seen
        once in wave 2's run); `docs/design/v3-implementation-plan.md` still names
        `tests/man_matches_help.rs` in a finished stage's fence, left as history.
+
+365. **Review round 15's questions, Q1-Q27 and Q-364.** (2026-12-21; the CTO ratified every
+     recommendation of REPORT.md section 3 as written, and item 364's Q-364.) Where a recommendation
+     says no, not now, after the tag or after the drill, that is the ruling: nothing is built for it now.
+     - **Q1 (B2-1):** the default release frees a covered unit pinned only by aborted or failed rows that
+       nothing can re-confirm; a re-confirmable sealed abort keeps its pin.
+     - **Q2 (G1-1, G1-2):** erase refuses when File 0 gave no uuid and a serial-less cartridge row holds
+       a live volume, naming `cartridge edit --serial`.
+     - **Q3 (X2-2):** `stage clean` reclaims `.tar.age` files under released prefixes that no row names;
+       clone directories keep their age rule.
+     - **Q4 (G2-1, G2-2, B4b-5, G2-3):** adoption's condition 3 requires a finished staging; a no-op
+       rebuild logs its own event; the event is written in the first transaction. A rebuilt volume with
+       no rows gets a runbook note to verify it in full before its staging is released, not a gate.
+     - **Q5 (B7-1, B7-2, B7-3, UX3-5):** audit gains four findings: newest version released unwritten,
+       newest full verify failed, source vanished, and setup's two places written to `copies_at`. Audit's
+       exit codes change on archives clean today; B7-2's `catalog_budget` move is a commit of its own.
+     - **Q6 (B7-3):** a missing unit is not held to the tape-only floors now; it is reported first.
+     - **Q7 (X4-3):** the dirty scan and `snapshot create` both compare against the newest live version.
+     - **Q8 (G3-1, G3-3):** a chip serial is learned only after File 0 matches the label and uuid, and
+       after a write's refusals; the parsed capacity bytes are always echoed; `cartridge edit
+       --capacity` is added as a row-only edit (a new flag in 2.5.0).
+     - **Q9 (B5a-1, G3-2):** one `check_write_medium()` serves write and resume, with a chip re-read
+       after the open when the tape reads blank.
+     - **Q10 (B4a-1):** a `restore volume` set ends on "stop" or a signal through an exit path, not a
+       panic, before the tag.
+     - **Q11 and Q27's File 1 line (B4a-2, B10-1, UX4-3, UX4-4, UX4-5, B10-3, B10-5, UX4-1, UX4-7,
+       UX4-10, B10-2, B10-4, B10-6, X1-3):** built as one pin move of RESTORE.sh, File 0 and File 1, in
+       a commit of its own. `--xattrs`: (a), say only `user.*` is restored. Which script to run: (a), say
+       each script reads every older Layout 3 tape (ADR-0017 stands). Q27's File 1 disclosure line rides
+       this move, so File 1's pin moves once.
+     - **Q12 (SC2-1):** rebuilt tapes that disagree on a unit's owner or name are reported (a JSON key
+       and text) and the rebuild exits 1, with no edit; the operator settles it.
+     - **Q13 (UX2-1, B8-3):** `unit init-bulk` and `unit discover` exit 1 when a folder was refused or
+       errored; `collection plan` and `collection run` refuse an oversize unit with exit 1, not 2.
+     - **Q14 (B9-1):** `db backup DIR --keep N` is added and setup renders `--keep 14`; a setup re-run
+       replaces the old unit's exact bytes.
+     - **Q15 (UX1-4):** no `truncated` key; `catalog search --json` stays a bare array.
+     - **Q16 (B2-2, UX1-8):** unscoped `stage clean --force` keeps interrupted-session and owed-span sets
+       unless `--unit` names them.
+     - **Q17 (SC3-1, PR1-5):** `config get` reading archive sets from the catalog and `warehouse_copies`
+       in the table come after the tag; `required_locations` is not folded into `copies_at`.
+     - **Q18 (SC3-4):** a layer that sets compression without a level resets the level to that
+       algorithm's default. Amends item 287.
+     - **Q19 (B6-2):** folder paths enter the content-match stamps; adding or removing a folder makes a
+       new version.
+     - **Q20 (B6-3, B8-2):** `key rotate` and `tenant reassign` list the affected staged sets in JSON;
+       the write does not refuse.
+     - **Q21 (G1-3, G1-4):** `mark-erased`'s consent shows below-policy facts; `would_ask` and
+       `cartridge_freed` JSON keys are added in 2.5.0.
+     - **Q22 (G5-4):** Enter at "mint a new escrow identity" means no, after a paper-ready question.
+     - **Q23 (UX1-1, UX1-2, UX1-5, PR1-12, UX1-6, UX2-4):** `--full-confirm-first` is removed; raw-volume
+       gains a `--label` alias; the `--device` refusal lists name = path without accepting names yet;
+       quick-archive is removed (c); the JSON renames wait for a batched 2.x minor. "Refused by name"
+       for the removed flag is read under item 258(d): a removed spelling is an ordinary clap error.
+     - **Q24 (PR1-1), Q25 (PR1-2):** `volume rewrite`'s removal and LBP's freeze and removal come after
+       the drill.
+     - **Q26 (PR1-7, PR1-8):** the two journals stay; the cartridge-health verdicts merge after the drill.
+     - **Q27 (X1-3):** recipient-stanza counts join v3 §2's accepted disclosures, in the docs now.
+     - **Q-364:** `config check` keeps exit 2 for a catalog archive-set row over the slice cap.
