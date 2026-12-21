@@ -1711,7 +1711,7 @@ if ( cd "$ACLDIR" && : > f && setfacl -m u:1:r,g:2:r f 2>/dev/null && getfacl -p
   esac
 else note "could not make an ACL on a file under ${ACLDIR%/*} (no ACL support on that filesystem?): the ACL check is skipped here; tapectl's own check of the stream is the proof at stage time"; fi
 rm -rf "$ACLDIR"
-ok "tar $TARN ($TAR), mt, sg3-utils, setfacl, python3, lsscsi present; age $AGE_FLOOR or newer"
+ok "tar $TARN ($TAR), mt, sg3-utils, acl, attr, gzip, xz, zstd, python3, lsscsi present; age $AGE_FLOOR or newer"
 }
 
 # ================================================================ step 3

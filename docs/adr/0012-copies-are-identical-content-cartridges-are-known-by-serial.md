@@ -5706,3 +5706,43 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        by an install broken before Q105 (A2); `restore volume --fail-fast` opens the drive when a planning
        refusal already settles the run (C3); one invalid catalog unit name refuses the whole set with no
        `--unit` (C4).
+
+364. **Review round 15: the fixes that needed no ruling (merged #742, #743, #744, #745).** (2026-12-21;
+     the CTO's standing rule of 2026-12-17: a small, high-confidence, low-downside fix is built and
+     recorded, then reported. Round 15's 27 questions, its section 3, wait on the CTO.)
+     - **Built without a ruling, wave 1:** #742 (tape, restore, verify: a pending verification is
+       never recorded, a retired volume is refused before the drive, volume and location not found
+       before the drive, `coverage::status_is_erased`, `Evidence.files_passed` counted in tape files with
+       no JSON key, the `restore file` edges, the sweep pairing check, a second pax `x` header
+       refused); #743 (catalog, collections, units, staging: the scoped `stage clean --unit U --version V
+       --force`, `VolumeSealUnreadable`, one unresolvable dotfile no longer stops `collection status`,
+       `--limit` reports what it cut, the newest purged version refused by `catalog list`, `verify_age`
+       over eligible holders only, `discover` reactivates); #744 (setup, the installer scripts, the Heir
+       Kit and the docs drift).
+     - **Built without a ruling, wave 2 (#745):** a hung-up terminal no longer panics a run and io
+       errors name their path (#29); one JSON emitter, times in RFC 3339 with every key unchanged, exit
+       rows 130 and 101 (#52); a catalog from a newer tapectl refused by name at open, the baseline
+       schema's sha256 pinned (#43); `config check` names dead excludes, inherited algorithm and level,
+       archive-set drift, and runs the slice cap over the catalog's archive-set rows (#42's build parts,
+       #25); stage create judges a change by mtime as `unit check-integrity` does, tar runs as the probe
+       resolved it, an LBP refusal counts only for its session (#48); the man pages held exactly by
+       `tests/man_fresh.rs` in place of CI's man-drift job, CI runs `check-docs.py`, dialoguer,
+       bytesize and indicatif removed (#55); wording (#51); wave 1's residuals.
+     - **One exit code moved, within the entry:** a catalog archive-set row over the slice cap now makes
+       `config check` exit 2, as the same breach in `config.toml` already did (it exited 0). #42 named
+       running the cap over the rows; the CTO may still make it a note.
+     - **Installer:** `first-run.sh` step 2 checks `setfattr` and `getfattr` and installs `attr` (the
+       tests need them); `home2-prep.sh` installs `attr` and `python3`. Proven by `bash -n` and the
+       source-text tests only, never on a host.
+     - **Round 14's residuals accepted as filed:** r22-s's install values do not check `UNIT_BDIR`,
+       accept a relative `--tapectl`, word an `ionice` refusal as "sudo refused", and do not guard
+       `/etc/tapectl/home`; r22-c's per-unit continue command is text only and carries no `--device` or
+       `--key`; r22-r's RESTORE.sh leaves a unit stopped by a FATAL looking finished to a rerun, does not
+       carry `TAPE_DEVICE` into the printed command, and has no test of R2's ordering.
+     - **Harness:** the full-suite script no longer takes the build lock per test binary; the one-heavy-
+       job rule keeps one full run box-wide.
+     - **Not built:** #42's level reset when the algorithm changes (it amends item 287; asked);
+       the 2M-file perf measurement; the parts of each entry REPORT.md section 3 asks about.
+     - **Filed, not built:** `scheduled_backup` can fail with ETXTBSY under load (a test flake, seen
+       once in wave 2's run); `docs/design/v3-implementation-plan.md` still names
+       `tests/man_matches_help.rs` in a finished stage's fence, left as history.
