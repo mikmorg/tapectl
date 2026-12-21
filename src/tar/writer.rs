@@ -81,8 +81,13 @@ pub fn write_list<P: AsRef<Path>>(dir: &Path, entries: &[P]) -> Result<PathBuf> 
 /// What one archive run is given.
 #[derive(Debug, Clone, Copy)]
 pub struct CreateParams<'a> {
-    /// tar, as configured: a bare name is found on `PATH`.
+    /// tar, as configured: what the catalog's `tar_command` records and an
+    /// error names.
     pub binary: &'a str,
+    /// The file run: the path the probe resolved `binary` to (review 15
+    /// G6-1), so the tar run is the tar probed, never a second lookup of a
+    /// bare name on `PATH` nor of a relative one in the unit's root.
+    pub run: &'a Path,
     /// The unit's root: tar runs there (its working directory, so the
     /// argument vector stays §3.1's).
     pub root: &'a Path,
@@ -143,7 +148,7 @@ pub fn create_args(params: &CreateParams<'_>) -> Result<Vec<OsString>> {
 
 /// [`super::command`] with [`create_args`], run in the unit's root.
 pub fn create_command(params: &CreateParams<'_>) -> Result<Command> {
-    let mut cmd = super::command(params.binary);
+    let mut cmd = super::command(params.run);
     cmd.args(create_args(params)?);
     cmd.current_dir(params.root);
     Ok(cmd)
@@ -393,6 +398,7 @@ mod tests {
     fn params<'a>(list: &'a Path, root: &'a Path, xattrs: bool, acls: bool) -> CreateParams<'a> {
         CreateParams {
             binary: "tar",
+            run: Path::new("tar"),
             root,
             list,
             xattrs,
@@ -476,6 +482,22 @@ mod tests {
 
     /// The command: the configured program, the vector, the unit's root as
     /// the working directory, and the environment of `tar::command`.
+    /// Review 15 G6-1 (#591 1-C1): tar runs as the probe resolved it, a
+    /// bare name included, and the catalog records the name configured.
+    #[test]
+    fn create_command_runs_the_resolved_tar_and_records_the_configured_name() {
+        let p = CreateParams {
+            run: Path::new("/usr/bin/tar"),
+            ..params(Path::new("/w/l"), Path::new("/units/u"), false, false)
+        };
+        assert_eq!(create_command(&p).unwrap().get_program(), "/usr/bin/tar");
+        assert!(
+            recorded_command(&p).unwrap().starts_with("\"tar\" "),
+            "{}",
+            recorded_command(&p).unwrap()
+        );
+    }
+
     #[test]
     fn create_command_runs_in_the_root_with_the_vector() {
         let p = params(Path::new("/w/l"), Path::new("/units/u"), true, true);
@@ -585,6 +607,7 @@ mod tests {
         let list = write_list(&t.work, names).unwrap();
         let p = CreateParams {
             binary,
+            run: Path::new(binary),
             root: &t.root,
             list: &list,
             xattrs: true,
@@ -653,6 +676,7 @@ mod tests {
         for (xattrs, want_user_xattr) in [(false, false), (true, true)] {
             let p = CreateParams {
                 binary: "tar",
+                run: Path::new("tar"),
                 root: &t.root,
                 list: &list,
                 xattrs,
@@ -799,6 +823,7 @@ mod tests {
             let bin = bin.to_str().unwrap();
             let p = CreateParams {
                 binary: bin,
+                run: Path::new(bin),
                 root: &t.root,
                 list: &list,
                 xattrs: true,
@@ -828,6 +853,7 @@ mod tests {
         let list = write_list(&t.work, &["f"]).unwrap();
         let p = CreateParams {
             binary: "/nonexistent/tar-for-a-test",
+            run: Path::new("/nonexistent/tar-for-a-test"),
             root: &t.root,
             list: &list,
             xattrs: true,
@@ -848,6 +874,7 @@ mod tests {
         let bin = stand_in(&t.work, "slow", "sleep 5");
         let p = CreateParams {
             binary: bin.to_str().unwrap(),
+            run: Path::new(bin.to_str().unwrap()),
             root: &t.root,
             list: &list,
             xattrs: true,

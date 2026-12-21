@@ -1309,7 +1309,8 @@ fn stage_create_inner(
     let list_dir = home_work_dir(paths, ".tar-list-")?;
     let list = crate::tar::write_list(list_dir.path(), &scan.paths())?;
     let params = crate::tar::CreateParams {
-        binary: &tar_run_binary(&config.tar.binary, &tar_check.path),
+        binary: &config.tar.binary,
+        run: &tar_check.path,
         root: Path::new(&read_root),
         list: &list,
         xattrs: resolved.preserve_xattrs,
@@ -1850,17 +1851,6 @@ fn tar_failed(unit: &str, finish: &crate::tar::TarFinish) -> TapectlError {
                 .code()
                 .map_or_else(|| "by a signal".to_string(), |c| c.to_string()),
         )),
-    }
-}
-
-/// The program name tar is run by. A name with a `/` is run as the probe
-/// resolved it (#591 1-C1): the probe looks where tapectl stands, the writer
-/// runs tar in the unit's root, and a relative name would mean two files. A
-/// bare name is left to `PATH`, as it was probed.
-fn tar_run_binary(configured: &str, resolved: &Path) -> String {
-    match resolved.to_str() {
-        Some(p) if configured.contains('/') => p.to_string(),
-        _ => configured.to_string(),
     }
 }
 
@@ -3907,20 +3897,6 @@ mod tests {
         assert!(!piped.contains("tar exited"), "{piped}");
         let killed = stream_refused("u", refusal(), Some(&died(9))).to_string();
         assert!(killed.contains("tar exited by a signal"), "{killed}");
-    }
-
-    /// #591 1-C1: the writer runs the file the probe checked, not a second
-    /// reading of a relative name in the unit's root.
-    #[test]
-    fn a_slashed_tar_binary_runs_as_the_probe_resolved_it() {
-        let resolved = Path::new("/work/sub/tar");
-        assert_eq!(tar_run_binary("sub/tar", resolved), "/work/sub/tar");
-        assert_eq!(
-            tar_run_binary("/opt/tar", Path::new("/opt/tar")),
-            "/opt/tar"
-        );
-        // A bare name is still looked up on PATH when tar runs.
-        assert_eq!(tar_run_binary("tar", Path::new("/usr/bin/tar")), "tar");
     }
 
     #[test]

@@ -333,6 +333,7 @@ mod tests {
         let list = crate::tar::write_list(list_dir.path(), &names).unwrap();
         let mut again = crate::tar::spawn_archive(&crate::tar::CreateParams {
             binary: "tar",
+            run: Path::new("tar"),
             root: &src,
             list: &list,
             xattrs: true,
