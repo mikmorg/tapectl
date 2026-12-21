@@ -88,6 +88,7 @@ use crate::db::events;
 use crate::error::{Result, TapectlError};
 use crate::policy::coverage;
 use crate::progress;
+use crate::volume::binding;
 use crate::volume::erase::EraseReport;
 use crate::volume::recovery::{self, CompactReadReport, StagedSlice};
 use crate::volume::write::{self, Initialized};
@@ -714,6 +715,14 @@ pub(crate) fn plan(conn: &Connection, config: &Config, opts: &RewriteOptions<'_>
              what it carries. Nothing was changed."
         )));
     };
+    // Review 15 #30 (B3-1): the init after the erase refuses a
+    // `retired_permanent` cartridge (ADR-0011), so the rewrite refuses it
+    // first, before it retires or erases anything.
+    if let Some(row) = binding::select_cartridge(conn, "barcode", &cartridge_barcode)? {
+        binding::refuse_retired(&row).map_err(|e| {
+            TapectlError::Other(format!("volume rewrite refused: {e} Nothing was changed."))
+        })?;
+    }
     let others: Vec<String> = conn
         .prepare(&format!(
             "SELECT v.label FROM cartridge_volumes cv JOIN volumes v ON v.id = cv.volume_id
@@ -2269,6 +2278,30 @@ fn rehearse_at_resume(
     steps: &dyn RewriteSteps,
     pending: &Pending,
 ) -> Result<()> {
+    // Review 15 #30 (B3-1): a cartridge retired for good while the rewrite
+    // was open (`cartridge retire`) is refused before the erase: the init
+    // after it would refuse it (ADR-0011), and the erase would have
+    // destroyed a readable tape for a rewrite that cannot finish.
+    let cartridge = match &pending.cartridge_serial {
+        Some(serial) => binding::select_cartridge(conn, "serial_number", serial)?,
+        // No chip serial was recorded: the source's own mount names it.
+        None => match conn
+            .query_row(
+                "SELECT c.barcode FROM cartridge_volumes cv
+                 JOIN cartridges c ON c.id = cv.cartridge_id
+                 WHERE cv.volume_id = ?1 AND cv.unmounted_at IS NULL",
+                params![pending.source_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(barcode) => binding::select_cartridge(conn, "barcode", &barcode)?,
+            None => None,
+        },
+    };
+    if let Some(row) = cartridge {
+        binding::refuse_retired(&row)?;
+    }
     let (media_type, capacity): (Option<String>, i64) = conn.query_row(
         "SELECT media_type, capacity_bytes FROM volumes WHERE id = ?1",
         params![pending.source_id],
@@ -4762,6 +4795,57 @@ mod tests {
             ["host volume rewrite --resume \"NEW\""]
         );
         assert_eq!(volume_status(&s.w.conn, "NEW"), "sealed");
+    }
+
+    /// Review 15 #30 (B3-1): a cartridge made `retired_permanent` while the
+    /// rewrite was open is refused at the resume's rehearsal, before the
+    /// erase, naming `cartridge unretire`; the init after an erase would
+    /// refuse it anyway. A fresh rewrite of a volume on such a cartridge is
+    /// refused at its plan.
+    #[test]
+    fn a_rewrite_refuses_a_retired_permanent_cartridge_before_the_erase() {
+        let s = scene(1);
+        let fake = Fake::new(&s);
+        let was: String = scalar(&s.w.conn, "SELECT status FROM cartridges");
+        s.w.conn
+            .execute("UPDATE cartridges SET status = 'retired_permanent'", [])
+            .unwrap();
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        let err = rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("retired_permanent"), "{msg}");
+        assert!(msg.contains("tapectl cartridge unretire"), "{msg}");
+        assert!(fake.calls().is_empty(), "nothing touched the drive");
+        assert_eq!(volume_status(&s.w.conn, "SRC"), "sealed");
+        s.w.conn
+            .execute("UPDATE cartridges SET status = ?1", [&was])
+            .unwrap();
+
+        // The resume: the first run stopped at its erase, then the operator
+        // retired the cartridge for good.
+        fake.fail_erase.set(true);
+        rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+        fake.fail_erase.set(false);
+        fake.asked.borrow_mut().clear();
+        s.w.conn
+            .execute("UPDATE cartridges SET status = 'retired_permanent'", [])
+            .unwrap();
+        let before = fake.calls();
+        let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
+        assert!(
+            matches!(err, TapectlError::WriteInterrupted(_)),
+            "exit 4: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("volume rewrite --resume refused before the erase: cartridge"),
+            "{msg}"
+        );
+        assert!(msg.contains("tapectl cartridge unretire"), "{msg}");
+        assert!(msg.contains("The cartridge was not erased"), "{msg}");
+        assert_eq!(fake.calls(), before, "nothing touched the drive");
+        assert_eq!(volume_status(&s.w.conn, "SRC"), "retired");
     }
 
     /// W7, ADR-0012 item 347 (Q24): the question a rewrite or its `--resume`
