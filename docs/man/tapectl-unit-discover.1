@@ -10,7 +10,7 @@ Register the units whose .tapectl\-unit.toml is under a watch root
 .PP
 Scans `[discovery] watch_roots` for unit dotfiles: a new one is registered, a moved one updated, and the rest left unchanged.
 .PP
-Exit status: 0 = a clean scan; 1 = a watch root was skipped (not a directory, as when unmounted) or a unit\*(Aqs folder was refused (each is named).
+Exit status: 0 = a clean scan; 1 = a unit\*(Aqs folder was refused or failed (each is named). A watch root that is skipped (not a directory, as when unmounted) is named and is not a refusal.
 .SH OPTIONS
 .TP
 \fB\-h\fR, \fB\-\-help\fR

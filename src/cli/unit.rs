@@ -120,9 +120,9 @@ pub enum UnitCommands {
     /// Scans `[discovery] watch_roots` for unit dotfiles: a new one is
     /// registered, a moved one updated, and the rest left unchanged.
     ///
-    /// Exit status: 0 = a clean scan; 1 = a watch root was skipped (not a
-    /// directory, as when unmounted) or a unit's folder was refused (each is
-    /// named).
+    /// Exit status: 0 = a clean scan; 1 = a unit's folder was refused or
+    /// failed (each is named). A watch root that is skipped (not a
+    /// directory, as when unmounted) is named and is not a refusal.
     Discover,
 
     /// Check a unit's files against the newest staged version's checksums
@@ -595,9 +595,9 @@ pub fn run(
                     println!("  error: {err}");
                 }
             }
-            // ADR-0012 item 365 (Q13, review 15 UX2-1): a skipped root or a
-            // folder refused is not a clean scan.
-            if !report.errors.is_empty() || !report.skipped_roots.is_empty() {
+            // ADR-0012 item 365 (Q13, review 15 UX2-1): a folder refused or
+            // failed is not a clean scan. A skipped watch root stays advisory.
+            if !report.errors.is_empty() {
                 return Ok(crate::error::EXIT_WARNING);
             }
         }
@@ -2117,10 +2117,10 @@ mod checksum_mode_tests {
     }
 
     /// ADR-0012 item 365 (Q13, review 15 UX2-1): `unit discover` exits 1
-    /// when a watch root was skipped or a folder refused or errored, and 0
-    /// on a clean scan.
+    /// when a folder was refused or errored, and 0 on a clean scan; a
+    /// skipped watch root alone stays advisory (exit 0).
     #[test]
-    fn unit_discover_exits_1_when_a_root_is_skipped() {
+    fn unit_discover_exits_1_when_a_folder_is_refused() {
         let (conn, tmp, paths) = harness();
         let roots = tmp.path().join("roots");
         std::fs::create_dir_all(&roots).unwrap();
@@ -2147,7 +2147,19 @@ mod checksum_mode_tests {
             Globals::default(),
         )
         .unwrap();
-        assert_eq!(code, crate::error::EXIT_WARNING, "a root skipped");
+        assert_eq!(code, crate::error::EXIT_SUCCESS, "a root skipped alone");
+        let bad = roots.join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join(".tapectl-unit.toml"), "not = [valid toml").unwrap();
+        let code = run(
+            &conn,
+            &paths,
+            &config,
+            &UnitCommands::Discover,
+            Globals::default(),
+        )
+        .unwrap();
+        assert_eq!(code, crate::error::EXIT_WARNING, "a folder refused");
     }
 
     /// Adoption by `unit discover`: a dotfile with no `[policy]

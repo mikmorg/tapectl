@@ -153,7 +153,7 @@ Register the units whose .tapectl-unit.toml is under a watch root
 
 Scans `[discovery] watch_roots` for unit dotfiles: a new one is registered, a moved one updated, and the rest left unchanged.
 
-Exit status: 0 = a clean scan; 1 = a watch root was skipped (not a directory, as when unmounted) or a unit's folder was refused (each is named).
+Exit status: 0 = a clean scan; 1 = a unit's folder was refused or failed (each is named). A watch root that is skipped (not a directory, as when unmounted) is named and is not a refusal.
 
 ```text
 tapectl unit discover [OPTIONS]
