@@ -1254,7 +1254,7 @@ fn verify_age_sql() -> String {
                    FROM writes lw
                    JOIN volumes lv ON lv.id = lw.volume_id
                    JOIN stage_sets ls ON ls.id = lw.stage_set_id
-                  WHERE ls.snapshot_id = v.sid AND lw.status IN ('completed', 'range')
+                  WHERE ls.snapshot_id = v.sid AND {label_holds}
                     AND {label_eligible}
                   ORDER BY {label_read} IS NOT NULL, {label_read}, lv.label
                   LIMIT 1)
@@ -1276,6 +1276,7 @@ fn verify_age_sql() -> String {
          LIMIT 1",
         range_eligible = policy::coverage::eligible("rv"),
         label_eligible = policy::coverage::eligible("lv"),
+        label_holds = policy::coverage::holds_slices("lw"),
         label_read = format!(
             "(SELECT MAX({dated}) FROM verification_sessions lvs
                WHERE lvs.volume_id = lv.id AND lvs.outcome = 'passed'
