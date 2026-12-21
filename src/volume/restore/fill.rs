@@ -374,6 +374,12 @@ fn fill_from(
     // copy across filesystems ever installs a repaired file. `--scratch` is
     // not used: it is for `restore file`'s extraction alone. Removed when
     // the repair ends, whichever way it ends.
+    // The destination's folders a tar run sealed (a recorded mode without
+    // owner write) are opened for the repair's own directory and each file it
+    // installs, and given their mode back after that directory is removed:
+    // `opened` is declared first, so it is dropped last (review 15 B4a-2).
+    let mut opened = super::opened::Opened::default();
+    opened.open_dir(&ex.root);
     let (dir, _name) = make_repair_dir(&ex.root, &member_names(ctx.rows))?;
     let _dir = super::RestoreScratch(dir.clone());
     supply.set_subject(format!(
@@ -446,6 +452,7 @@ fn fill_from(
                 let dest = ex.root.join(crate::volume::index::on_disk(path));
                 // One path that cannot be put in place does not end the
                 // fill: it stays lost, with the reason, and the others go on.
+                opened.open_parents(&ex.root, &dest);
                 if let Err(e) = install_under(&ex.root, &source, &dest) {
                     warn!(file = %path, volume = %holder.label, "cannot be installed: {e}");
                     if let Some(why) = lost.get_mut(*path) {
@@ -508,6 +515,8 @@ fn fill_from(
     // writing has received its files and its own time is not moved by them.
     folders.sort_by_key(|(_, dest)| std::cmp::Reverse(dest.components().count()));
     for (meta, dest) in &folders {
+        // Its recorded metadata is what it keeps.
+        opened.forget(dest);
         if let Err(e) = apply_folder_metadata(meta, dest) {
             warn!(folder = %dest.display(), "the copy's metadata could not be set on the folder: {e}");
         }

@@ -17,7 +17,9 @@ pub(crate) mod tests {
 
     use tempfile::TempDir;
 
-    use super::super::fixture::{assert_restored, files, listing, Home, Item, What, BS, TENANT};
+    use super::super::fixture::{
+        assert_restored, files, listing, noise, Home, Item, What, BS, TENANT,
+    };
     use super::super::supply::{Answer, Arrival, Bay, Want};
     use super::super::*;
     use crate::store::TapeStore;
@@ -1774,6 +1776,83 @@ pub(crate) mod tests {
         let meta = fs::metadata(&made).unwrap();
         assert_eq!(meta.mode() & 0o7777, 0o555, "the recorded mode");
         assert_eq!(meta.modified().unwrap(), old, "the recorded time");
+    }
+
+    /// Review 15 B4a-2 (ADR-0012 item 365, Q11): a folder recorded 0555 is
+    /// sealed by tar at the end of each run, a cut run's end included. As a
+    /// user who is not root, the cut member's partial file is still removed,
+    /// the run after the cut still makes the files after it in that folder,
+    /// and the repair from another copy still installs into it; the folder
+    /// ends at its recorded mode. (Root writes into any folder: nothing to
+    /// see there.)
+    #[test]
+    fn a_folder_recorded_read_only_takes_the_run_after_a_cut_and_the_repair() {
+        use std::os::unix::fs::PermissionsExt;
+        let root_user = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false);
+        if root_user {
+            eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+            return;
+        }
+        let mut h = Home::new("256K", None, 2);
+        h.unit(
+            TENANT,
+            UNIT,
+            &[
+                Item::file("sub/big.bin", noise(400_000, 7)),
+                Item::file("sub/z-after.txt", b"after the cut\n".to_vec()),
+                Item::file("top.txt", b"top\n".to_vec()),
+            ],
+        );
+        let sub = h.source(UNIT).join("sub");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+        h.stage(UNIT);
+        h.volume(A);
+        h.volume(B);
+        h.write(A);
+        let one = h.stage_set(UNIT, 1);
+        restage(&mut h, "192K");
+        h.write(B);
+        let rows = stage_files::load(&h.conn, one).unwrap();
+        let big = rows.iter().find(|r| r.path == "sub/big.bin").unwrap();
+        assert!(
+            big.last_slice(SLICE_256K) > big.slice,
+            "positive control: the member is a run over slices"
+        );
+        // Its second slice's first chunk: the cut of a run in progress.
+        damage_in(&mut h, A, one, big.slice as i64 + 1, 0);
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        let made = dest.path().join("sub");
+        let _undo = scopeguard_chmod(vec![sub.clone(), made.clone()]);
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            fs::read(made.join("big.bin")).unwrap(),
+            noise(400_000, 7),
+            "the repair installed it"
+        );
+        assert_eq!(
+            fs::read(made.join("z-after.txt")).unwrap(),
+            b"after the cut\n",
+            "the run after the cut made it"
+        );
+        assert_eq!(
+            report
+                .filled
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<Vec<_>>(),
+            ["sub/big.bin"],
+            "only the cut file is filled: {report:?}"
+        );
+        assert_eq!(
+            fs::metadata(&made).unwrap().permissions().mode() & 0o7777,
+            0o555,
+            "the recorded mode"
+        );
     }
 
     /// Puts 0755 back on the folders when dropped.

@@ -23,6 +23,9 @@ mod decode;
 mod fill;
 mod full;
 pub(crate) use full::{set_root, units_command};
+// Folders opened to their owner while a restore writes into them (review 15
+// B4a-2).
+mod opened;
 mod reader;
 mod request;
 #[cfg(test)]

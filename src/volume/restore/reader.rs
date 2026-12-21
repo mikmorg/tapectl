@@ -151,6 +151,10 @@ struct Reading<'j, 'a> {
     /// The `./` member's bytes as fed to tar (its extension headers and its
     /// header), kept for [`apply_root`].
     root: Option<Vec<u8>>,
+    /// Folders an earlier run sealed (a recorded mode without owner write),
+    /// opened for the next run and a cut member's removal, given their mode
+    /// back when the read ends (review 15 B4a-2).
+    opened: super::opened::Opened,
 }
 
 /// A long member's run, in progress.
@@ -326,6 +330,12 @@ impl<'j, 'a> Reading<'j, 'a> {
     /// known to stand.
     fn put(&mut self, bytes: &[u8]) -> Result<bool> {
         if self.tar.is_none() {
+            // An earlier run gave each folder it made its recorded mode as it
+            // ended: one without owner write is opened, or this run cannot
+            // make the members after it (review 15 B4a-2).
+            if !self.runs.is_empty() {
+                self.opened.open_tree(self.job.dest);
+            }
             self.tar = Some(TarRun::spawn(self.job)?);
         }
         let tar = self.tar.as_mut().expect("just started");
@@ -387,6 +397,8 @@ impl<'j, 'a> Reading<'j, 'a> {
         }
         if let Ok(meta) = std::fs::symlink_metadata(&at) {
             if meta.is_file() {
+                // tar sealed its folder as the run ended (review 15 B4a-2).
+                self.opened.open_parents(self.job.dest, &at);
                 if let Err(e) = std::fs::remove_file(&at) {
                     warn!(path = %at.display(), error = %e, "could not remove a partial file");
                 }
@@ -651,6 +663,7 @@ pub(super) fn run(
         deaths: 0,
         cut_runs: Vec::new(),
         root: None,
+        opened: super::opened::Opened::default(),
     };
     supply.set_route(job.positions);
     let total: u64 = job
