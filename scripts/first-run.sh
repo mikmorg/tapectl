@@ -1253,17 +1253,33 @@ if [ -x /usr/local/bin/tapectl-op ] && [ -z "$HOME_DIR" ]; then U_OP=tapectl-op;
 # back up and migrate a catalog that holds the open session, and the tape
 # would be finished by another build. Asked of the old binary, before step 4
 # replaces it.
+# Review 15 delta w1-setup-3: it fails closed. An answer that cannot tell
+# (`interrupted` null: the catalog busy or unreadable) or is not JSON refuses,
+# naming why; it never goes on unchecked.
 if [ "$INST_VER" = "$OLD_VER" ]; then
-  U_STATUS="$(tc --json status 2>/dev/null || true)"
+  U_STATUS_ERR="$(mktemp)"
+  U_STATUS="$(tc --json status 2>"$U_STATUS_ERR" || true)"
+  U_STATUS_WHY="$(head -c 400 "$U_STATUS_ERR" | tr '\n' ' ')"
+  rm -f "$U_STATUS_ERR"
   U_INTERRUPTED="$(printf '%s' "$U_STATUS" | python3 -c 'import json, sys
 try:
-    print(" ".join(json.load(sys.stdin).get("interrupted") or []))
+    d = json.load(sys.stdin)
 except Exception:
-    print("?")')"
+    d = None
+if not isinstance(d, dict):
+    print("?")
+elif isinstance(d.get("interrupted"), list):
+    print("ok " + " ".join(d["interrupted"]))
+elif d.get("exit_code") == 75:
+    print("busy " + str(d.get("error") or "the catalog is busy"))
+else:
+    print("unknown " + str(d.get("error") or d.get("note") or "it named no list of interrupted sessions"))')"
   case "$U_INTERRUPTED" in
-    "") ;;
-    "?") note "could not read \`tapectl status --json\` with $INSTALL_BIN: check that \`$U_OP status\` names no interrupted write before going on" ;;
-    *) die "a write session is interrupted on $U_INTERRUPTED: finish it first with the installed $OLD_VER, \`$U_OP volume resume <label>\` (or end it with \`$U_OP volume abort <label>\`), then run --upgrade again. An upgrade now would migrate a catalog that holds the open session, and the tape would be finished by another build" ;;
+    "ok ") ;;
+    "ok "*) die "a write session is interrupted on ${U_INTERRUPTED#ok }: finish it first with the installed $OLD_VER, \`$U_OP volume resume <label>\` (or end it with \`$U_OP volume abort <label>\`), then run --upgrade again. An upgrade now would migrate a catalog that holds the open session, and the tape would be finished by another build" ;;
+    "busy "*) die "the catalog is busy, so \`$U_OP status\` could not tell whether a write session is interrupted (${U_INTERRUPTED#busy }): another tapectl holds it, most likely the daily backup timer. Run --upgrade again when the timer is done" ;;
+    "unknown "*) die "\`$U_OP status --json\` could not tell whether a write session is interrupted: ${U_INTERRUPTED#unknown }. Put that right, then run --upgrade again" ;;
+    *) die "could not read \`tapectl status --json\` with $INSTALL_BIN (${U_STATUS_WHY:-it printed no JSON}), so whether a write session is interrupted is not known. Put that right, then run --upgrade again" ;;
   esac
 fi
 ok "installed: $INST_LINE ($INSTALL_BIN)"

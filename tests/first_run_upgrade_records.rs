@@ -250,7 +250,8 @@ impl Real {
 for a; do
   case "$a" in
     --version) echo "tapectl 2.4.0 (v2.4.0, 0123abcd)"; exit 0 ;;
-    status) echo "{{\"interrupted\": ${{STUB_INTERRUPTED:-[]}}}}"; exit 0 ;;
+    status) [ -n "${{STUB_STATUS+x}}" ] && {{ printf '%s' "$STUB_STATUS"; echo "${{STUB_STATUS_ERR:-}}" >&2; exit "${{STUB_STATUS_EXIT:-0}}"; }}
+      echo "{{\"interrupted\": ${{STUB_INTERRUPTED:-[]}}}}"; exit 0 ;;
   esac
 done
 case "$1 $2" in
@@ -465,4 +466,54 @@ fn upgrade_preflight_refuses_an_interrupted_write_session() {
     let text = out_err(&o);
     assert!(!text.contains("is interrupted"), "{text}");
     assert!(text.contains("Upgrade step 2"), "{text}");
+
+    // Review 15 delta w1-setup-3: the preflight fails closed. A status that
+    // could not tell (`interrupted` null: the catalog busy, exit 75, or
+    // unreadable, exit 2) or an answer that is not JSON refuses, naming why,
+    // before step 2; it never goes on silently.
+    let refused = |status: &str, exit: &str, err: &str, why: &[&str]| {
+        let _ = std::fs::remove_file(real.p("calls"));
+        let _ = std::fs::remove_dir_all(real.p("state"));
+        let o = real.run(
+            &repo.join("scripts/first-run.sh"),
+            &[
+                "--upgrade",
+                "--home",
+                home.to_str().unwrap(),
+                "--backup-dir",
+                backup.to_str().unwrap(),
+            ],
+            &[
+                ("TAPECTL_INSTALL_BIN", tapectl.to_str().unwrap()),
+                ("STUB_STATUS", status),
+                ("STUB_STATUS_EXIT", exit),
+                ("STUB_STATUS_ERR", err),
+            ],
+        );
+        let text = out_err(&o);
+        assert_eq!(o.status.code(), Some(1), "{status}: {text}");
+        for w in why {
+            assert!(text.contains(w), "{status}: {w:?} in {text}");
+        }
+        assert!(!text.contains("Upgrade step 2"), "{status}: {text}");
+        assert!(!real.calls().contains("db backup"), "{}", real.calls());
+    };
+    refused(
+        r#"{"interrupted": null, "error": "opening the catalog: database is locked", "exit_code": 75}"#,
+        "75",
+        "",
+        &["busy", "database is locked", "when the timer is done"],
+    );
+    refused(
+        r#"{"interrupted": null, "error": "opening the catalog: file is not a database", "exit_code": 2}"#,
+        "2",
+        "",
+        &["could not tell", "file is not a database"],
+    );
+    refused(
+        "",
+        "70",
+        "error: the config does not load",
+        &["could not read", "the config does not load"],
+    );
 }
