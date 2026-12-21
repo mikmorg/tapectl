@@ -621,8 +621,6 @@ pub fn run(
     Ok(())
 }
 
-/// Whether `key rotate`'s serial `seq` is already used for `tenant`: a key
-/// file of either half of its pair in `keys_dir`, or a catalog alias (T3).
 /// The key's row and its `created` event, in one transaction: a refused
 /// event leaves no row without its history (review 15, wave 1's residual).
 fn register_key(
@@ -648,6 +646,8 @@ fn register_key(
     Ok(())
 }
 
+/// Whether `key rotate`'s serial `seq` is already used for `tenant`: a key
+/// file of either half of its pair in `keys_dir`, or a catalog alias (T3).
 fn rotation_serial_taken(
     conn: &Connection,
     keys_dir: &Path,
