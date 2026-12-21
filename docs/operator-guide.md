@@ -1404,6 +1404,9 @@ of a set that never finished staging, `<home>/tmp` entries whose newest
 file is a day old, and `clone-*` and `compact-*` directories under staging that no
 staged set references and that have been quiet for an hour. They are counted as
 "leftovers of killed runs removed" (`--json`: `home_leftovers_reclaimed`).
+The ciphertext slices (`.tar.age`) of a set already released, which a crash
+between the release and its file removals left behind and no catalog row
+names, are removed too, and counted with the files removed.
 
 ### A quiet host while the tape runs
 

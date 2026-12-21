@@ -450,7 +450,11 @@ fn in_the_window() {}
 /// cannot be deleted without `--force` anyway (a live `build()` is
 /// indistinguishable from crash garbage), so a sweep would produce a report
 /// rather than a cleanup — which is what naming the path here already does,
-/// without a new scan that could race a writer.
+/// without a new scan that could race a writer. A process killed between
+/// the commit and the unlinks prints nothing, though; for that, a later
+/// `stage clean` removes the `.tar.age` files under a `cleaned` set's own
+/// prefix that no row names (`reclaim_cleaned_sets_ciphertext`, review 15
+/// Q3, ADR-0012 item 365): no writer can race a set already released.
 ///
 /// `scope` narrows *which* `'staged'` stage_sets the eligibility rule above
 /// is even allowed to consider — it is a SELECTION, not a policy decision
@@ -1557,6 +1561,72 @@ pub fn reclaim_session_dirs_and_lockfiles(
     reclaim_lockfiles(conn, db_file, report)?;
     reclaim_home_leftovers(db_file, report)?;
     reclaim_recovery_read_dirs(conn, config, report)?;
+    reclaim_cleaned_sets_ciphertext(conn, config, report)?;
+    Ok(())
+}
+
+/// Remove the `.tar.age` slices under a released (`cleaned`) set's name
+/// prefix that no `stage_slices.staging_path` names (review 15 Q3, X2-2,
+/// ADR-0012 item 365): what a process killed between [`clean_staging`]'s
+/// commit and its unlinks (a second Ctrl-C, SIGKILL, a power loss) left
+/// behind, named by nothing. A cleaned set never gets new files under its
+/// own prefix (the prefix carries its id, and ids are never reused), so
+/// nothing live can match; a path a row names again (a read-back) is kept.
+/// Clone directories keep their own age rule ([`reclaim_recovery_read_dirs`]).
+/// One read of the staging directory and one statement, then one lookup per
+/// file found.
+fn reclaim_cleaned_sets_ciphertext(
+    conn: &Connection,
+    config: &Config,
+    report: &mut CleanReport,
+) -> Result<()> {
+    let staging_dir = Path::new(&config.staging.directory);
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return Ok(());
+    };
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(crate::staging::SLICE_SUFFIX)
+            || !entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            continue;
+        }
+        if let Some(dot) = name.find('.') {
+            found.push((name[..=dot].to_string(), entry.path()));
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let prefixes: std::collections::HashSet<String> = conn
+        .prepare(
+            "SELECT u.uuid, sn.version, ss.id FROM stage_sets ss
+               JOIN snapshots sn ON sn.id = ss.snapshot_id
+               JOIN units u ON u.id = sn.unit_id
+              WHERE ss.status = 'cleaned'",
+        )?
+        .query_map([], |r| {
+            Ok(crate::staging::archive_base_prefix(
+                &r.get::<_, String>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    for (prefix, path) in found {
+        if !prefixes.contains(&prefix) {
+            continue;
+        }
+        let named: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM stage_slices WHERE staging_path = ?1)",
+            params![path.to_string_lossy()],
+            |r| r.get(0),
+        )?;
+        if !named {
+            remove_and_account(&path, report);
+        }
+    }
     Ok(())
 }
 
@@ -3943,6 +4013,58 @@ mod tests {
                 if keeps { "staged" } else { "cleaned" }
             );
         }
+    }
+
+    /// Review 15 Q3 (X2-2, ADR-0012 item 365): a released (`cleaned`) set's
+    /// `.tar.age` files that a crash between the release's commit and its
+    /// unlinks left on disk, named by no row, are reclaimed by `stage clean`,
+    /// forced or not. One a row still names is kept, as are another set's
+    /// files and every clone directory (those keep their own age rule).
+    #[test]
+    fn stage_clean_reclaims_a_cleaned_sets_unnamed_ciphertext() {
+        let (conn, set, path, dir) = seed_stage_set_with_status("cleaned");
+        conn.execute("UPDATE stage_slices SET staging_path = NULL", [])
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let prefix = crate::staging::archive_base_prefix("u-uuid", 1, set);
+        let stranded = dir.path().join(format!("{prefix}1.tar.age"));
+        let stranded_2 = dir.path().join(format!("{prefix}2.tar.age"));
+        let named = dir.path().join(format!("{prefix}3.tar.age"));
+        let other_set = dir
+            .path()
+            .join(format!("{}1.tar.age", crate::staging::archive_base_prefix("u-uuid", 1, set + 1)));
+        let clone = dir.path().join("clone-L1-uuid");
+        std::fs::create_dir(&clone).unwrap();
+        let in_clone = clone.join("slice_1.dat");
+        for f in [&stranded, &stranded_2, &named, &other_set, &in_clone] {
+            std::fs::write(f, b"ciphertext").unwrap();
+        }
+        // A read-back recorded this path on a row: it stays.
+        conn.execute(
+            "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes, encrypted_bytes,
+                                        sha256_plain, sha256_encrypted, staging_path)
+             VALUES (?1, 3, 10, 10, 'p', 'e3', ?2)",
+            params![set, named.to_string_lossy()],
+        )
+        .unwrap();
+
+        let db_file = dir.path().join("tapectl.db");
+        let mut report = CleanReport::default();
+        reclaim_session_dirs_and_lockfiles(
+            &conn,
+            &config_for(dir.path()),
+            &db_file,
+            false,
+            &mut report,
+        )
+        .unwrap();
+
+        assert!(!stranded.exists() && !stranded_2.exists(), "reclaimed");
+        assert_eq!(report.files_removed, 2, "{report:?}");
+        assert_eq!(report.bytes_freed, 20);
+        assert!(named.exists(), "a row still names it");
+        assert!(other_set.exists(), "no cleaned set has that prefix");
+        assert!(in_clone.exists(), "clone directories keep their age rule");
     }
 
     /// A `completed` write of the whole set on a new sealed volume `label`.
