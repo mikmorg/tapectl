@@ -14,6 +14,17 @@ use crate::config::{Config, TapectlPaths};
 use crate::db::{events, queries};
 use crate::error::{Result, TapectlError};
 
+/// The checks every adopter of a dotfile the catalog does not know runs on
+/// its name and its place, as `unit init` judges them (ADR-0012 item 356
+/// Q74): a hand-edited or older dotfile can carry what init refuses. Shared
+/// by `unit discover` and `collection sync` (review 15 #17, B8-1), so a rule
+/// cannot land in one adopter only.
+pub(crate) fn check_adoption(conn: &Connection, name: &str, dir_path: &str) -> Result<()> {
+    crate::naming::validate_unit_name(name)?;
+    nesting::check_nesting(conn, dir_path)?;
+    Ok(())
+}
+
 /// The checksum mode a unit being REGISTERED starts with (issue #347): the
 /// resolved policy's, by the one resolver (`policy::resolve` -- dotfile
 /// `[policy]` > archive set > `[defaults]`), rather than a hardcoded

@@ -168,8 +168,7 @@ fn sync_discovered_unit(
 
     // Item 356 Q74: a dotfile's name and place are judged as `unit init`
     // judges them (a hand-edited or older dotfile can carry what init refuses).
-    crate::naming::validate_unit_name(&df.name)?;
-    super::nesting::check_nesting(conn, dir_path)?;
+    super::check_adoption(conn, &df.name, dir_path)?;
 
     // Unit not in DB — resolve tenant and register
     // Item 356 Q73: a deleted tenant is not a target.
