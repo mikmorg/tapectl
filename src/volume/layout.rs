@@ -1455,8 +1455,8 @@ where the tape is restored:
 
   GNU tar, any version: content, permission bits, times (a folder's too
   when the unit is read in one run), owner and group by number as root,
-  extended attributes and ACLs. `bsdtar` the same. BusyBox `tar`: content
-  only.
+  ACLs, and of the extended attributes those named `user.*` only.
+  `bsdtar` the same. BusyBox `tar`: content only.
 
 The extra things a restore may lose are named at its end: "The tar used"
 and "What it does not restore". A restore is judged by the per-file check

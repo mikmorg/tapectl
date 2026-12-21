@@ -159,8 +159,14 @@ CUR_UNIT=""      # the name of the one it began last
 # again at its end when a later unit stopped it (item 363, Q2).
 DONE_DAMAGED=0        # paths damaged or left out
 DONE_NOT_MADE=0       # of them, read whole and not made in the destination
-DONE_DAMAGED_UNITS="" # the units that left them
+DONE_OTHER_UNITS=""   # the units that left them, of the paths a decompressor did not
 DONE_TAR_FAILED=""    # the units tar ended non-zero for under --no-file-check
+# Of them, the paths a decompressor that failed here left out, and their
+# units and decompressors (r25-delta heir-sh-1).
+DONE_DECOMP_LEFT=0
+DONE_DECOMP_UNITS=""
+DONE_DECOMP_NAMES=""
+DONE_DECOMP_UNIT_LIST=()
 DRIVE_HOLDS=""   # the slice the last "done" probe found the cartridge in the drive does hold
 ABSENT_HOW=fresh # which restore says what to do about slices not in the drive: fresh, continue, path or repair
 ABSENT_DEST=""
@@ -201,7 +207,7 @@ say() {
 # age put first on PATH (the Heir Kit's) is not the one found (review 15 UX4-4).
 sudo_path_hint() {
   [ -n "${SUDO_USER:-}" ] || return 0
-  printf ' %s' "Under sudo, PATH is the system's (sudo replaces yours), so an age you put first on PATH is not the one found: give your PATH after sudo, with sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE $0 ..."
+  printf ' %s' "Under sudo, PATH is the system's (sudo replaces yours), so an age you put first on PATH is not the one found: give your PATH after sudo, with sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE bash $SELF ..."
 }
 
 # A folder of the destination is made with the caller's umask, never the
@@ -789,7 +795,7 @@ die_tape_group() { # <what opening it said>
   die "cannot open $DEVICE: $1
        This user may not use the drive: the tape device belongs to a group, usually tape (ls -l $DEVICE shows it). Nothing is wrong with the tape or the drive.
        Add yourself to that group, then log out and in again: sudo usermod -aG tape \$USER
-       Or run this under sudo, giving your PATH (sudo replaces it) and the device after it: sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE $0 ..."
+       Or run this under sudo, giving your PATH (sudo replaces it) and the device after it: sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE bash $SELF ..."
 }
 
 # mt-st can set the block size; GNU cpio's mt (plain `mt` on Debian without
@@ -3621,12 +3627,14 @@ DECOMP_LEFT=0
 DECOMP_UNITS=""
 DECOMP_NAMES=""
 DECOMP_UNIT_LIST=()
+DECOMP_U_NAMES="" # the decompressors of the unit decomp_tally counted last
 
 # Of this unit's damaged paths ($2), those the decompressor left out (the
 # members of the slices decomp.broke names, for a whole unit; the paths
 # decomp.left names, for named paths), counted apart, with the unit and the
 # decompressor named.
 decomp_tally() { # <whole|paths> <damaged paths>
+  DECOMP_U_NAMES=""
   [ -s "$WORK/decomp.broke" ] || return 0
   local n name
   fresh_list "$WORK/decomp.paths"
@@ -3635,7 +3643,7 @@ decomp_tally() { # <whole|paths> <damaged paths>
     write_held "$WORK/decomp.numbers" "the numbers of the slices the decompressor left out" cut -f1 "$WORK/decomp.broke"
     write_held "$WORK/decomp.paths" "the list of the paths the decompressor left out" members_in_slices "$U_TABLE" "$WORK/decomp.numbers"
   else
-    write_held "$WORK/decomp.paths" "the list of the paths the decompressor left out" sort -u "$WORK/decomp.left"
+    write_held "$WORK/decomp.paths" "the list of the paths the decompressor left out" decomp_named "$U_TABLE"
   fi
   n=$(awk 'FILENAME == ARGV[1] { d[$0 ""] = 1; next } (($0 "") in d) { n++ } END { print n + 0 }' "$WORK/decomp.paths" "$2")
   [ "$n" -gt 0 ] || return 0
@@ -3643,11 +3651,29 @@ decomp_tally() { # <whole|paths> <damaged paths>
   DECOMP_UNIT_LIST+=("$U_NAME")
   DECOMP_UNITS="${DECOMP_UNITS:+$DECOMP_UNITS, }$(safe_str "$U_NAME")"
   while IFS=$'\t' read -r _ name _; do
-    case ", $DECOMP_NAMES, " in
-    *", $name, "*) ;;
-    *) DECOMP_NAMES="${DECOMP_NAMES:+$DECOMP_NAMES, }$name" ;;
-    esac
+    DECOMP_NAMES=$(name_added "$DECOMP_NAMES" "$name")
+    DECOMP_U_NAMES=$(name_added "$DECOMP_U_NAMES" "$name")
   done <"$WORK/decomp.broke"
+}
+
+# A list of names ("a, b") with $2 added when it is not in it.
+name_added() { # <list> <name>
+  case ", $1, " in
+  *", $2, "*) printf '%s' "$1" ;;
+  *) printf '%s' "${1:+$1, }$2" ;;
+  esac
+}
+
+# The paths decomp.left names (the named paths a decompressor left out) and,
+# as members_in_slices counts them for a whole unit, each hard-linked name of
+# the table $1 whose first name is one of them: tar cannot make it, and it was
+# the decompressor that lost it (r25-delta heir-sh-2).
+decomp_named() { # <table>
+  awk -F'\t' '
+    FILENAME == ARGV[1] { left[$0 ""] = 1; print; next }
+    /^#/ { next }
+    $1 == "h" && (($8 "") in left) { print $7 }
+  ' "$WORK/decomp.left" "$1" | sort -u
 }
 
 # A file-table path is written under the destination only when it stays there
@@ -4900,7 +4926,7 @@ do_restore() {
       else
         dest="$TO/$name"
       fi
-      local d0=$DAMAGED_TOTAL m0=$NOT_MADE_TOTAL t0=$TAR_FAILED
+      local d0=$DAMAGED_TOTAL m0=$NOT_MADE_TOTAL t0=$TAR_FAILED c0=$DECOMP_LEFT nm
       restore_one "$row" "$dest"
       # A unit this run finished (not the one a full destination or a quit
       # stopped it in): what it left on its list is said again at the end, so
@@ -4909,7 +4935,17 @@ do_restore() {
         if [ "$DAMAGED_TOTAL" -gt "$d0" ]; then
           DONE_DAMAGED=$((DONE_DAMAGED + DAMAGED_TOTAL - d0))
           DONE_NOT_MADE=$((DONE_NOT_MADE + NOT_MADE_TOTAL - m0))
-          DONE_DAMAGED_UNITS="${DONE_DAMAGED_UNITS:+$DONE_DAMAGED_UNITS, }$(safe_str "$name")"
+          # A decompressor that failed here keeps its own verdict for the
+          # paths it left out (r25-delta heir-sh-1).
+          if [ "$DECOMP_LEFT" -gt "$c0" ]; then
+            DONE_DECOMP_LEFT=$((DONE_DECOMP_LEFT + DECOMP_LEFT - c0))
+            DONE_DECOMP_UNIT_LIST+=("$name")
+            DONE_DECOMP_UNITS="${DONE_DECOMP_UNITS:+$DONE_DECOMP_UNITS, }$(safe_str "$name")"
+            for nm in ${DECOMP_U_NAMES//,/ }; do DONE_DECOMP_NAMES=$(name_added "$DONE_DECOMP_NAMES" "$nm"); done
+          fi
+          if [ $((DAMAGED_TOTAL - d0)) -gt $((DECOMP_LEFT - c0)) ]; then
+            DONE_OTHER_UNITS="${DONE_OTHER_UNITS:+$DONE_OTHER_UNITS, }$(safe_str "$name")"
+          fi
         fi
         if [ "$TAR_FAILED" != "$t0" ]; then DONE_TAR_FAILED=$(safe_str "$name"); fi
       fi
@@ -4946,18 +4982,8 @@ do_restore() {
     done_damage verdict
     return 1
   fi
-  if [ "$DAMAGED_TOTAL" -gt 0 ] && [ "$NOT_MADE_TOTAL" -ge "$DAMAGED_TOTAL" ]; then
-    say "RESTORE INCOMPLETE: $DAMAGED_TOTAL path(s) were read whole from the tape but could not be made in the destination (NOT MADE, above). Nothing on the tape is wrong, and another copy will not help: restore to a Linux file system (ext4 or xfs), as root for a device file; the damaged-file list names them."
-    return 1
-  fi
   if [ "$DAMAGED_TOTAL" -gt 0 ]; then
-    local made_too=""
-    if [ "$NOT_MADE_TOTAL" -gt 0 ]; then made_too=" $NOT_MADE_TOTAL of them were read whole but could not be made in the destination (NOT MADE, above): another copy will not help those."; fi
-    if [ "$DECOMP_LEFT" -gt 0 ]; then
-      say_decomp
-      return 1
-    fi
-    say "RESTORE INCOMPLETE: $DAMAGED_TOTAL path(s) are damaged or left out; restore them from another copy (the list is the one repair: give it to --paths-from on a tape that holds the same version).$made_too"
+    damage_verdicts verdict "$DAMAGED_TOTAL" "$NOT_MADE_TOTAL" "$DECOMP_LEFT" "$DECOMP_UNITS" "$DECOMP_NAMES" "" ${DECOMP_UNIT_LIST[@]+"${DECOMP_UNIT_LIST[@]}"}
     return 1
   fi
   if [ "$TAR_FAILED" = 1 ]; then
@@ -5011,37 +5037,72 @@ same_command_lines() { # <listed 0|1> <directory>
   fi
 }
 
-# The end of a run in which a decompressor failed on this computer
-# (r24-delta heir-sh-1): the paths it left out, by unit and by the
-# decompressor that failed, are not the tape's fault, and the way on is a
-# decompressor that works here and the command that goes on with those units
-# alone (never the units that came out whole, at which the same command is
-# refused). The run's other damage keeps its own verdict.
-say_decomp() {
-  local others=$((DAMAGED_TOTAL - DECOMP_LEFT)) listed=0 use made_too=""
-  case $DECOMP_NAMES in
-  *", "*) use="Use a working one of each ($DECOMP_NAMES) here" ;;
-  *) use="Use a $DECOMP_NAMES that works here" ;;
-  esac
-  say "RESTORE INCOMPLETE: $DECOMP_LEFT path(s) of unit(s) $DECOMP_UNITS are left out because the decompressor ($DECOMP_NAMES) failed on this computer (see the slice reasons above): the tape is not at fault for them, and another copy will not help. $use, then:"
-  if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$TO/.tapectl-damaged-files.txt" ]; then listed=1; fi
-  same_command_lines "$listed" "$TO" || decomp_lines "  "
+# The verdicts on the paths a restore left on its list(s), one builder for
+# both ends of a run (r25-delta heir-sh-1): at its end (verdict), and, when a
+# later unit stopped a restore of several, for the units it finished before
+# (finished: RESTORE INCOMPLETE lines; fatal: lines of the FATAL, on standard
+# error). The paths a decompressor left out because it failed on this
+# computer are not the tape's fault: their way on is a decompressor that works
+# here and the command that goes on with those units alone (never the units
+# that came out whole, at which the same command is refused). The others keep
+# the ordinary verdict: read whole and not made, or damaged on the tape.
+# Nothing is written: a full disk calls this.
+damage_verdicts() { # <verdict|finished|fatal> <damaged> <not made> <decompressor's> <its units, shown> <decompressors> <the other units, shown> [the decompressor's units]...
+  local how=$1 dam=$2 made=$3 dl=$4 dshown=$5 dnames=$6 oshown=$7
+  local others when="" of="" other="" use made_too="" listed=0
+  local names_them="the damaged-file list names them" repair="the list is the one repair"
+  shift 7
+  [ "$dam" -gt 0 ] || return 0
+  if [ "$how" != verdict ]; then
+    when=", which this run finished before it stopped,"
+    names_them="the damaged-file list in each unit's directory names them"
+    repair="the list in each unit's directory is the one repair"
+  fi
+  if [ "$dl" -gt 0 ]; then
+    case $dnames in
+    *", "*) use="Use a working one of each ($dnames) here" ;;
+    *) use="Use a $dnames that works here" ;;
+    esac
+    damage_line "$how" "$dl path(s) of unit(s) $dshown$when are left out because the decompressor ($dnames) failed on this computer (see the slice reasons above): the tape is not at fault for them, and another copy will not help. $use, then:"
+    case $how in
+    verdict)
+      if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$TO/.tapectl-damaged-files.txt" ]; then listed=1; fi
+      same_command_lines "$listed" "$TO" || decomp_lines "  " "$@"
+      ;;
+    finished) decomp_lines "  " "$@" ;;
+    *) decomp_lines "       " "$@" >&2 ;;
+    esac
+    other="other "
+  fi
+  others=$((dam - dl))
   [ "$others" -gt 0 ] || return 0
-  if [ "$NOT_MADE_TOTAL" -ge "$others" ]; then
-    say "RESTORE INCOMPLETE: $others other path(s) were read whole from the tape but could not be made in the destination (NOT MADE, above). Nothing on the tape is wrong, and another copy will not help: restore to a Linux file system (ext4 or xfs), as root for a device file; the damaged-file list names them."
+  [ "$how" = verdict ] || of=" of unit(s) $oshown$when"
+  if [ "$made" -ge "$others" ]; then
+    damage_line "$how" "$others ${other}path(s)$of were read whole from the tape but could not be made in the destination (NOT MADE, above). Nothing on the tape is wrong, and another copy will not help: restore to a Linux file system (ext4 or xfs), as root for a device file; $names_them."
     return 0
   fi
-  if [ "$NOT_MADE_TOTAL" -gt 0 ]; then made_too=" $NOT_MADE_TOTAL of them were read whole but could not be made in the destination (NOT MADE, above): another copy will not help those."; fi
-  say "RESTORE INCOMPLETE: $others other path(s) are damaged or left out; restore them from another copy (the list is the one repair: give it to --paths-from on a tape that holds the same version).$made_too"
+  if [ "$made" -gt 0 ]; then made_too=" $made of them were read whole but could not be made in the destination (NOT MADE, above): another copy will not help those."; fi
+  damage_line "$how" "$others ${other}path(s)$of are damaged or left out; restore them from another copy ($repair: give it to --paths-from on a tape that holds the same version).$made_too"
+}
+
+# One verdict of damage_verdicts: a RESTORE INCOMPLETE line, or a FATAL's
+# "Also:" line.
+damage_line() { # <verdict|finished|fatal> <text>
+  if [ "$1" = fatal ]; then
+    echo "       Also: $2" >&2
+  else
+    say "RESTORE INCOMPLETE: $2"
+  fi
 }
 
 # The command that goes on with the units of a restore of several that a
 # decompressor failed in (each in DIR/NAME), and what it does, by
 # continue_command, as continue_lines gives a stopped run's.
-decomp_lines() { # <indent>
+decomp_lines() { # <indent> <unit>...
   local ind=$1 listed=0
-  if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$TO/${DECOMP_UNIT_LIST[0]}/.tapectl-damaged-files.txt" ]; then listed=1; fi
-  continue_command "$listed" "${DECOMP_UNIT_LIST[@]}" || true
+  shift
+  if [ "$NO_FILE_CHECK" = 0 ] && [ -f "$TO/$1/.tapectl-damaged-files.txt" ]; then listed=1; fi
+  continue_command "$listed" "$@" || true
   printf '%s%s\n' "$ind" "$REPLY"
   if [ "$listed" = 1 ]; then
     printf '%sIt continues each of those units from the damaged-file list in its directory.\n' "$ind"
@@ -5056,23 +5117,12 @@ decomp_lines() { # <indent>
 # lines (verdict) or, after a FATAL, as lines of it (fatal). Nothing is
 # written: a full disk calls this.
 done_damage() { # verdict|fatal
-  local b bodies=() made_too=""
-  if [ "$DONE_DAMAGED" -gt 0 ] && [ "$DONE_NOT_MADE" -ge "$DONE_DAMAGED" ]; then
-    bodies+=("$DONE_DAMAGED path(s) of unit(s) $DONE_DAMAGED_UNITS, which this run finished before it stopped, were read whole from the tape but could not be made in the destination (NOT MADE, above). Nothing on the tape is wrong, and another copy will not help: restore to a Linux file system (ext4 or xfs), as root for a device file; the damaged-file list in each unit's directory names them.")
-  elif [ "$DONE_DAMAGED" -gt 0 ]; then
-    if [ "$DONE_NOT_MADE" -gt 0 ]; then made_too=" $DONE_NOT_MADE of them were read whole but could not be made in the destination (NOT MADE, above): another copy will not help those."; fi
-    bodies+=("$DONE_DAMAGED path(s) of unit(s) $DONE_DAMAGED_UNITS, which this run finished before it stopped, are damaged or left out; restore them from another copy (the list in each unit's directory is the one repair: give it to --paths-from on a tape that holds the same version).$made_too")
-  fi
+  local how=finished
+  [ "$1" = verdict ] || how=fatal
+  damage_verdicts "$how" "$DONE_DAMAGED" "$DONE_NOT_MADE" "$DONE_DECOMP_LEFT" "$DONE_DECOMP_UNITS" "$DONE_DECOMP_NAMES" "$DONE_OTHER_UNITS" ${DONE_DECOMP_UNIT_LIST[@]+"${DONE_DECOMP_UNIT_LIST[@]}"}
   if [ -n "$DONE_TAR_FAILED" ]; then
-    bodies+=("tar ended with a status other than 0 for unit $DONE_TAR_FAILED, which this run finished before it stopped, and --no-file-check runs no check to say what it restored. Run it again without --no-file-check to learn which files are whole.")
+    damage_line "$how" "tar ended with a status other than 0 for unit $DONE_TAR_FAILED, which this run finished before it stopped, and --no-file-check runs no check to say what it restored. Run it again without --no-file-check to learn which files are whole."
   fi
-  for b in ${bodies[@]+"${bodies[@]}"}; do
-    if [ "$1" = verdict ]; then
-      say "RESTORE INCOMPLETE: $b"
-    else
-      echo "       Also: $b" >&2
-    fi
-  done
 }
 
 # The units of a restore of several from the one it stopped in (CUR_UNIT,
@@ -5159,6 +5209,18 @@ continue_unprintable() { # <unit>...
 
 make_work_for_restore() {
   dest_mkdir "$TO" 2>/dev/null || die "cannot create --to $(safe_str "$TO")"
+  # A --to that is a unit's root an earlier run gave its recorded mode
+  # without owner write (a run that continues it, r25-delta heir-res-1): the
+  # work directory is made in it, and a dead run's is swept from it, so it
+  # alone is opened to its owner now, and given that mode back (reseal) when
+  # the unit is done, or by the cleanup.
+  local m
+  if [ "$EUID" != 0 ] && [ -d "$TO" ] && { [ ! -w "$TO" ] || [ ! -x "$TO" ]; }; then
+    if m=$(stat -L -c %a -- "$TO" 2>/dev/null) && chmod u+wx -- "$TO" 2>/dev/null; then
+      SEALED+=("$TO")
+      SEALED_MODE+=("$m")
+    fi
+  fi
   sweep_dead_work "$TO"
   if [ -n "$WORK_ARG" ] && [ "$WORK_ARG" != "$TO" ]; then sweep_dead_work "$WORK_ARG"; fi
   make_work

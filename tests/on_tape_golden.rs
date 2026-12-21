@@ -2262,8 +2262,8 @@ where the tape is restored:
 
   GNU tar, any version: content, permission bits, times (a folder's too
   when the unit is read in one run), owner and group by number as root,
-  extended attributes and ACLs. `bsdtar` the same. BusyBox `tar`: content
-  only.
+  ACLs, and of the extended attributes those named `user.*` only.
+  `bsdtar` the same. BusyBox `tar`: content only.
 
 The extra things a restore may lose are named at its end: "The tar used"
 and "What it does not restore". A restore is judged by the per-file check
@@ -4221,8 +4221,8 @@ where the tape is restored:
 
   GNU tar, any version: content, permission bits, times (a folder's too
   when the unit is read in one run), owner and group by number as root,
-  extended attributes and ACLs. `bsdtar` the same. BusyBox `tar`: content
-  only.
+  ACLs, and of the extended attributes those named `user.*` only.
+  `bsdtar` the same. BusyBox `tar`: content only.
 
 The extra things a restore may lose are named at its end: "The tar used"
 and "What it does not restore". A restore is judged by the per-file check
@@ -6146,7 +6146,7 @@ fn layout3_recovery_md_operator_catalog_db_section() {
 /// by its hash, not its text (it is long, and the file in the tree is the text): a change to
 /// it is a change to every tape's heir path, a CTO decision, and proved in the `tapectl-u26`
 /// container as uid 1000 and by the gate's heir legs before this moves.
-const RESTORE_SH_SHA256: &str = "a67110ca7bfe3bda161906f8cef547436c691b77d8248e8e0cf404a18e00a599";
+const RESTORE_SH_SHA256: &str = "4852aebb66d9134f0093f653d5ba69b19b67ca542874d24d35ffea2396378c5c";
 
 #[test]
 fn layout3_restore_sh_sha256() {
