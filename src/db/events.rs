@@ -13,16 +13,21 @@ use crate::error::Result;
 pub const WRITE_LBP_REFUSAL: &str = "write_lbp_refusal";
 
 /// Whether the drive refused a write with Logical Block Protection armed in
-/// a write session of volume `volume_id`: any [`WRITE_LBP_REFUSAL`] event on
-/// it (ADR-0012 item 186). Read from the catalog, never from memory, so a
-/// `volume resume` in another process sees a refusal the first run met. The
-/// volume is the scope: `volume init` mints a new row for every cartridge it
-/// initialises (labels are unique), so the only writers of a volume row's
-/// tape are its own sessions.
+/// the write session of volume `volume_id`: a [`WRITE_LBP_REFUSAL`] event on
+/// it at or after the session's first write began, the earliest `started_at`
+/// of the volume's `writes` rows, as `recorded_ending` scopes the early
+/// warning (ADR-0012 item 186; review 15 B1-3). Read from the catalog, never
+/// from memory, so a `volume resume` in another process sees a refusal the
+/// first run met. An abandoned attempt's rows are deleted when a new session
+/// supersedes it, so its refusals fall before the new session's start and
+/// are not this session's. With no write begun every refusal on the volume
+/// counts.
 pub fn lbp_refusal_seen(conn: &Connection, volume_id: i64) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM events
-                        WHERE entity_type = 'volume' AND entity_id = ?1 AND action = ?2)",
+                        WHERE entity_type = 'volume' AND entity_id = ?1 AND action = ?2
+                          AND timestamp >= COALESCE(
+                                (SELECT MIN(started_at) FROM writes WHERE volume_id = ?1), ''))",
         params![volume_id, WRITE_LBP_REFUSAL],
         |r| r.get(0),
     )?)
@@ -186,5 +191,47 @@ mod tests {
         .unwrap();
         assert!(!lbp_refusal_seen(&conn, 7).unwrap(), "another volume");
         assert!(lbp_refusal_seen(&conn, 8).unwrap(), "positive control");
+    }
+
+    /// Review 15 B1-3 (item 186 is about one session): a refusal an earlier,
+    /// abandoned session met on the same volume, before this session's
+    /// first write started, is not this session's; one at or after it is.
+    #[test]
+    fn a_refusal_before_this_sessions_writes_began_is_not_seen() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        let refusal = |conn: &Connection| {
+            log_event(
+                conn,
+                "volume",
+                9,
+                Some("L6-0009"),
+                WRITE_LBP_REFUSAL,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        };
+        refusal(&conn);
+        conn.execute(
+            "UPDATE events SET timestamp = '2026-01-01 00:00:00' WHERE action = ?1",
+            [WRITE_LBP_REFUSAL],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status, started_at)
+             VALUES (1, 1, 9, 'in_progress', '2026-06-01 00:00:00')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            !lbp_refusal_seen(&conn, 9).unwrap(),
+            "the abandoned attempt's refusal"
+        );
+        refusal(&conn);
+        assert!(lbp_refusal_seen(&conn, 9).unwrap(), "this session's own");
     }
 }

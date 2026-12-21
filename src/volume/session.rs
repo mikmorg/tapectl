@@ -501,6 +501,13 @@ fn supersede_abandoned_attempts(tx: &Connection, volume_id: i64) -> Result<Vec<S
         [],
     )?;
     tx.execute(&format!("DELETE FROM writes WHERE id IN ({ids})"), [])?;
+    // Review 15 B1-3: what the abandoned attempt recorded of Logical Block
+    // Protection was of a session that is gone; the new one records its own
+    // and is not merged into it.
+    tx.execute(
+        "UPDATE volumes SET write_lbp = NULL, write_lbp_note = NULL WHERE id = ?1",
+        params![volume_id],
+    )?;
 
     let mut dirs: Vec<String> = rows.iter().filter_map(|(_, _, d)| d.clone()).collect();
     dirs.sort();
@@ -7698,7 +7705,25 @@ mod tests {
         store.files = short.files.clone();
         store.syncs = short.syncs.clone();
         store.reposition_for_resume(0).unwrap();
+        // Review 15 B1-3: what the abandoned attempt recorded of Logical
+        // Block Protection is not merged into the new session's record.
+        f.conn
+            .execute(
+                "UPDATE volumes SET write_lbp = 'mixed', write_lbp_note = 'planted' WHERE id = ?1",
+                params![f.volume_id],
+            )
+            .unwrap();
         run_to_sealed(retry_of!(f), second, &mut store);
+        let (lbp, note): (Option<String>, Option<String>) = f
+            .conn
+            .query_row(
+                "SELECT write_lbp, write_lbp_note FROM volumes WHERE id = ?1",
+                params![f.volume_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_ne!(lbp.as_deref(), Some("mixed"), "{note:?}");
+        assert_ne!(note.as_deref(), Some("planted"));
 
         assert_eq!(
             statuses_on(&f.conn, f.volume_id),
