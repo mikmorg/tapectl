@@ -32,8 +32,9 @@ use crate::error::{Result, TapectlError};
 /// displayed for every impacted unit that retains coverage, both in the
 /// impact analysis and at the moment consent is asked.
 ///
-/// `--dry-run` reports the same impact analysis — naming any version the
-/// Tier-3 floor would refuse on — and changes nothing. A refusal is
+/// `--dry-run` reports the same impact analysis and changes nothing; a
+/// retirement the Tier-3 floor refuses, it refuses as the real run does,
+/// with the same text and exit (review 15 Q21; r24-delta cartridge-cli-9). A refusal is
 /// reported through the normal return channel (`Err`) *and*, when `--json`
 /// was requested, as a JSON object on stdout — a JSON consumer must be
 /// able to see why, not just observe a non-zero exit.
@@ -52,30 +53,6 @@ pub fn volume_retire(
     let retire = crate::destructive::volume::plan_retire(conn, label, dry_run)?;
     let (vol_id, status, condition) = (retire.vol_id, &retire.status, &retire.condition);
     let (impacts, at_risk) = (&retire.impacts, &retire.at_risk);
-
-    // --dry-run: report the impact analysis and stop, before any consent
-    // prompt and before any mutation.
-    if dry_run {
-        // ADR-0012 item 365 (Q21, review 15 G1-4): the below-policy facts
-        // the real run asks with, and whether it would ask.
-        let tier = retire.tier(conn, config)?;
-        let would_ask = matches!(tier, Tier::Two { .. }) && !assume_yes;
-        if json_output {
-            crate::render::print_json(&dry_run_json(label, impacts, at_risk, would_ask));
-        } else {
-            print_retire_impact(label, status, condition, impacts, at_risk);
-            if let Tier::Two { below_policy } = &tier {
-                for fact in below_policy {
-                    println!("  {fact}");
-                }
-            }
-            if would_ask {
-                println!("  (the real run asks first: --yes answers it)");
-            }
-            println!("\n  DRY RUN — no changes made.");
-        }
-        return Ok(());
-    }
 
     let action = &retire.action;
 
@@ -97,6 +74,32 @@ pub fn volume_retire(
             print_retire_impact(label, status, condition, impacts, at_risk);
         }
         return Err(e);
+    }
+
+    // --dry-run: report the impact analysis and stop, before any consent
+    // prompt and before any mutation. After the floor, which the dry run
+    // asks as the real run does (review 15 Q21; r24-delta cartridge-cli-9):
+    // a retirement it refuses is refused here too, never one that "would ask".
+    if dry_run {
+        // ADR-0012 item 365 (Q21, review 15 G1-4): the below-policy facts
+        // the real run asks with, and whether it would ask.
+        let tier = retire.tier(conn, config)?;
+        let would_ask = matches!(tier, Tier::Two { .. }) && !assume_yes;
+        if json_output {
+            crate::render::print_json(&dry_run_json(label, impacts, at_risk, would_ask));
+        } else {
+            print_retire_impact(label, status, condition, impacts, at_risk);
+            if let Tier::Two { below_policy } = &tier {
+                for fact in below_policy {
+                    println!("  {fact}");
+                }
+            }
+            if would_ask {
+                println!("  (the real run asks first: --yes answers it)");
+            }
+            println!("\n  DRY RUN — no changes made.");
+        }
+        return Ok(());
     }
 
     // ADR-0008 TIER 2: degraded but non-zero. Two populations reach it --
@@ -819,6 +822,58 @@ pub(crate) mod tests {
                 "the Tier-3 floor must be what fired, not a consent prompt: {err}"
             );
             assert_eq!(volume_status(&conn, vol_id), "sealed");
+        }
+
+        /// Review 15 Q21 (ADR-0012 item 365; r24-delta cartridge-cli-9): the
+        /// dry run asks the Tier-3 floor as the real run does, so a
+        /// retirement the real run refuses is refused by the dry run, with
+        /// the same text and the same `--json` refusal, and never reported as
+        /// one that would ask. The positive control: a dry run of a
+        /// retirement that removes nothing still succeeds.
+        #[test]
+        fn the_dry_run_refuses_what_the_tier3_floor_refuses() {
+            let (conn, vol_id) = setup_sealed("L6-LAST-DRY", 0);
+            let real = volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-LAST-DRY",
+                Globals {
+                    json: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("premise: the real run refuses");
+            let dry = volume_retire(
+                &conn,
+                &Config::default(),
+                "L6-LAST-DRY",
+                Globals {
+                    json: true,
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .expect_err("the dry run refuses what the real run refuses");
+            assert_eq!(dry.to_string(), real.to_string());
+            let payload = |e: &crate::error::TapectlError| match e {
+                crate::error::TapectlError::WithJson { payload, .. } => (**payload).clone(),
+                other => panic!("no --json document: {other:?}"),
+            };
+            assert_eq!(payload(&dry), payload(&real));
+            assert!(payload(&dry).get("would_ask").is_none(), "{dry:?}");
+            assert_eq!(volume_status(&conn, vol_id), "sealed");
+
+            let (safe, _) = setup_volume_with_one_unit("L6-SAFE-DRY", true);
+            volume_retire(
+                &safe,
+                &Config::default(),
+                "L6-SAFE-DRY",
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("positive control: nothing at the floor");
         }
 
         /// #478 (ADR-0012 item 128): the floor protects a span in progress,
