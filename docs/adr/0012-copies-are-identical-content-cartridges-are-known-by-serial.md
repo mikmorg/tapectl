@@ -5846,6 +5846,10 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        found (#755, its own commit 6a0ec3b8): 25076859 (265,093 bytes) to a67110ca (273,801 bytes).
        File 0, File 1 and the recorded tapes do not move. Proven in u26 as uid 1000 with the pinned age
        and in the PR's CI.
+     - **Q-PIN3:** RESTORE.sh's pin moves a third time and File 1's (LTO-8 and LTO-6) once, in one
+       commit, for the fixes the review of #754/#755 found (the decompressor verdict of a stopped run,
+       a re-run into a read-only root, `bash` in the sudo hints, File 1's GNU tar summary saying
+       `user.*` only). Further RESTORE.sh findings before 2.5.0 go into one final move.
      - **Q-QA:** quick-archive is removed (item 365's Q23 (c) stands); the mhvtl gate's erase leg writes
        its volume with the ordinary commands instead.
      - **Built without a ruling (#754, #755, #756):** the review of item 365's build (six finders,
