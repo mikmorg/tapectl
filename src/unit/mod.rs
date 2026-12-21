@@ -14,6 +14,37 @@ use crate::config::{Config, TapectlPaths};
 use crate::db::{events, queries};
 use crate::error::{Result, TapectlError};
 
+/// What `unit init` says of a folder that is no unit but carries a dotfile
+/// (review 15 #47, B8-9): whose identity it carries, and the ways out. A
+/// copy (`cp -a`, a restore) keeps the original's uuid.
+fn carried_dotfile(conn: &Connection, abs_str: &str, dotfile_path: &Path) -> Result<String> {
+    let file = dotfile::UNIT_DOTFILE;
+    let df = match dotfile::read_dotfile(dotfile_path) {
+        Ok(df) => df,
+        Err(e) => {
+            return Ok(format!(
+                "{abs_str} carries a {file} that cannot be read ({e}); remove that file to \
+                 register {abs_str} as a new unit"
+            ))
+        }
+    };
+    Ok(match queries::get_unit_by_uuid(conn, &df.uuid)? {
+        Some(unit) => format!(
+            "{abs_str} carries a {file} of unit \"{}\" (uuid {}, recorded at {}): a copy keeps \
+             the original's identity. Remove that file to register {abs_str} as a new unit",
+            unit.name,
+            unit.uuid,
+            unit.current_path.as_deref().unwrap_or("no folder")
+        ),
+        None => format!(
+            "{abs_str} carries a {file} of unit \"{}\" (uuid {}) that this catalog does not \
+             know: run `tapectl unit discover` or `tapectl collection sync` to adopt it, or \
+             remove that file to register {abs_str} as a new unit",
+            df.name, df.uuid
+        ),
+    })
+}
+
 /// The checks every adopter of a dotfile the catalog does not know runs on
 /// its name and its place, as `unit init` judges them (ADR-0012 item 356
 /// Q74): a hand-edited or older dotfile can carry what init refuses. Shared
@@ -278,8 +309,12 @@ pub fn plan_new_unit(
 
     // Check for existing dotfile
     let dotfile_path = abs_path.join(dotfile::UNIT_DOTFILE);
-    if dotfile_path.exists() {
-        return Err(TapectlError::UnitAlreadyExists(abs_str));
+    if dotfile_path.try_exists().unwrap_or(true) {
+        return Err(TapectlError::UnitAlreadyExists(carried_dotfile(
+            conn,
+            &abs_str,
+            &dotfile_path,
+        )?));
     }
 
     // Resolve tenant
@@ -1472,6 +1507,66 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("nested"), "{err}");
+    }
+
+    /// Review 15 #47 (B8-9): `unit init` on a copy of a unit's folder (its
+    /// dotfile came along) names the unit whose identity it carries and the
+    /// way out; a dotfile the catalog does not know names the adopters.
+    #[test]
+    fn unit_init_on_a_copied_dotfile_names_the_unit_it_carries() {
+        let (conn, tmp, paths) = harness();
+        let src = tmp.path().join("a");
+        std::fs::create_dir_all(&src).unwrap();
+        init_unit(
+            &conn,
+            &paths,
+            src.to_str().unwrap(),
+            "alice",
+            Some("a"),
+            &[],
+            None,
+        )
+        .unwrap();
+        let copy = tmp.path().join("b");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::copy(
+            src.join(dotfile::UNIT_DOTFILE),
+            copy.join(dotfile::UNIT_DOTFILE),
+        )
+        .unwrap();
+        let err = init_unit(
+            &conn,
+            &paths,
+            copy.to_str().unwrap(),
+            "alice",
+            None,
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TapectlError::UnitAlreadyExists(_)), "{err}");
+        let err = err.to_string();
+        assert!(err.contains("of unit \"a\""), "{err}");
+        assert!(err.contains("Remove that file"), "{err}");
+
+        // A uuid the catalog does not know: adopt it, or remove the file.
+        let mut df = dotfile::read_dotfile(&copy.join(dotfile::UNIT_DOTFILE)).unwrap();
+        df.uuid = uuid::Uuid::new_v4().to_string();
+        df.name = "stranger".into();
+        dotfile::write_dotfile(&copy.join(dotfile::UNIT_DOTFILE), &df).unwrap();
+        let err = init_unit(
+            &conn,
+            &paths,
+            copy.to_str().unwrap(),
+            "alice",
+            None,
+            &[],
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("\"stranger\""), "{err}");
+        assert!(err.contains("unit discover"), "{err}");
     }
 
     #[test]

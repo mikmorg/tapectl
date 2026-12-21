@@ -14,7 +14,7 @@
 //! the live unit.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::db::models::Unit;
 
@@ -31,10 +31,28 @@ fn same_directory(a: &str, b: &str) -> bool {
 /// unit: `existing`'s recorded directory is another one and still exists.
 /// `None` when `dir` is the recorded directory, or when the recorded one is
 /// gone (a move, which the caller follows as before).
+///
+/// A recorded directory that cannot be looked at (EACCES, EIO, ESTALE) is
+/// unreadable, never vanished (item 105's rule; review 15 #47, B8-6): it is
+/// refused, never followed as a move.
 pub fn copy_refusal(existing: &Unit, dir: &str) -> Option<String> {
     let recorded = existing.current_path.as_deref()?;
-    if same_directory(recorded, dir) || !Path::new(recorded).is_dir() {
+    if same_directory(recorded, dir) {
         return None;
+    }
+    match std::fs::metadata(recorded) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return None,
+        Err(e) => {
+            return Some(format!(
+                "refused: its .tapectl-unit.toml carries the uuid {} of unit \"{}\", whose \
+                 recorded directory {recorded} cannot be looked at ({e}); refused rather than \
+                 read as a move. Run again once {recorded} can be read",
+                existing.uuid, existing.name
+            ))
+        }
+        Ok(m) if !m.is_dir() => return None,
+        Ok(_) => {}
     }
     Some(format!(
         "refused: its .tapectl-unit.toml carries the uuid {} of unit \"{}\", whose \
