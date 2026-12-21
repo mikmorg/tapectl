@@ -217,13 +217,22 @@ fn plan_parsed(original: &str, path: &Path, edit: &Edit, segs: Vec<Seg>) -> Resu
         }
     }?;
     // Review 15 SC3-1: the catalog's row is the policy in force, not the
-    // file's table, so an edit there says how it takes effect.
+    // file's table, so an edit there says how it takes effect. A removal
+    // never does (review 15 delta w2-config-1): sync writes only the keys a
+    // table names and deletes no row.
     if planned.changed && segs.first().is_some_and(|s| s.key == "archive_sets") {
-        planned.warnings.push(
-            "note: an archive set's policy in force is the catalog's row; this edit takes \
+        planned
+            .warnings
+            .push(if matches!(edit, Edit::Remove { .. }) {
+                "note: an archive set's policy in force is the catalog's row; `tapectl \
+             archive-set sync` leaves the catalog row's value as it is, so this removal \
+             does not change it: change the row with `tapectl archive-set edit`"
+                    .to_string()
+            } else {
+                "note: an archive set's policy in force is the catalog's row; this edit takes \
              effect at `tapectl archive-set sync`"
-                .to_string(),
-        );
+                    .to_string()
+            });
     }
     Ok(planned)
 }
@@ -2738,13 +2747,17 @@ mod tests {
     }
 
     /// Review 15 SC3-1: an archive set's table in config.toml is not the
-    /// policy in force (the catalog's row is); a set, add or remove under
-    /// `archive_sets` says it takes effect at `archive-set sync`. An edit of
-    /// any other key does not.
+    /// policy in force (the catalog's row is); a set or add under
+    /// `archive_sets` says it takes effect at `archive-set sync`. A remove
+    /// never does (review 15 delta w2-config-1): sync leaves a column the
+    /// table omits, and a row the file no longer holds, as they are, so the
+    /// note for it says so and names `archive-set edit`. An edit of any
+    /// other key says neither.
     #[test]
     fn an_archive_set_edit_notes_it_takes_effect_at_sync() {
         let with_set = "[[archive_sets]]\nname = \"cold\"\nmin_copies = 2\n";
-        let note = "tapectl archive-set sync";
+        let note = "takes effect at `tapectl archive-set sync`";
+        let kept = "`tapectl archive-set sync` leaves the catalog row's value as it is";
         for edit in [
             Edit::Set {
                 key: "archive_sets[cold].min_copies".into(),
@@ -2754,14 +2767,41 @@ mod tests {
                 key: "archive_sets".into(),
                 values: vec!["name=\"hot\"".into()],
             },
-            Edit::Remove {
-                key: "archive_sets[cold].min_copies".into(),
-                values: Vec::new(),
-            },
         ] {
             let planned = plan(with_set, &p(), &edit).unwrap();
             assert!(
                 planned.warnings.iter().any(|w| w.contains(note)),
+                "{edit:?}: {:?}",
+                planned.warnings
+            );
+            assert!(
+                !planned.warnings.iter().any(|w| w.contains(kept)),
+                "{edit:?}: {:?}",
+                planned.warnings
+            );
+        }
+        for edit in [
+            Edit::Remove {
+                key: "archive_sets[cold].min_copies".into(),
+                values: Vec::new(),
+            },
+            Edit::Remove {
+                key: "archive_sets[cold]".into(),
+                values: Vec::new(),
+            },
+        ] {
+            let planned = plan(with_set, &p(), &edit).unwrap();
+            assert!(planned.changed, "positive control: {edit:?}");
+            assert!(
+                !planned.warnings.iter().any(|w| w.contains(note)),
+                "{edit:?}: a removal never takes effect at sync: {:?}",
+                planned.warnings
+            );
+            assert!(
+                planned
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(kept) && w.contains("`tapectl archive-set edit`")),
                 "{edit:?}: {:?}",
                 planned.warnings
             );
