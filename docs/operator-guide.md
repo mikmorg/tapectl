@@ -3440,16 +3440,37 @@ The drill that matters is not "can tapectl restore this" — it is **can someone
 who is not you, without this database and without this binary, get the data
 back**. Run it from real media once a year.
 
-The procedure already exists in
-[`docs/lto6-validation-checklist.md`](lto6-validation-checklist.md) — see its
-*Disaster recovery from the real tape* section (the "heir script alone (no
-tapectl)" item). Follow it there rather than a second copy here;
-two drifting checklists are a failure waiting to happen. The drill's
-essentials: load a real tape, pull `RESTORE.sh` off the plaintext front zone
-with `mt` + `dd`, and run it using **only** the tools the tape's own guide
-lists — `mt`, `dd`, `age`, `tar`, `sha256sum`, `head` and `tail`, and `gzip`,
-`xz` or `zstd` for a unit stored compressed — plus the shell tools any Linux system has, and no `tapectl`, against
-nothing but the printed key material.
+The drill, on a machine that has no tapectl and no catalog, with the Heir Kit's
+envelope as the heir would open it:
+
+1. Put the kit's `age` first on PATH, as its cover sheet says, and keep the line
+   `age --version` prints for the record: RESTORE.sh refuses an age older than 1.3
+   on a tape 2.2.0 or later wrote, by name.
+2. Type the escrow secret from the sheet into `escrow.key` and check it against the
+   sheet's FINGERPRINT (the cover sheet's HOW TO CHECK THE PAIR).
+3. Load a sealed tape, set `TAPE` to its drive by id, and pull `RESTORE.sh` off the
+   plaintext front of the tape with `mt` and `dd`
+   ([Disaster Recovery](#if-you-hold-a-tenant-key-restore-directly-no-catalog-needed),
+   steps 1 and 2).
+4. Run each of its modes, with only the tools the tape's own guide lists (`mt`, `dd`,
+   `age`, `tar`, `sha256sum`, `head` and `tail`, and `gzip`, `xz` or `zstd` for a unit
+   stored compressed) and the shell tools any Linux system has:
+   ```bash
+   export TAPE_DEVICE="$TAPE"
+   ./RESTORE.sh --info
+   ./RESTORE.sh --verify
+   ./RESTORE.sh --find-envelope --key escrow.key
+   ./RESTORE.sh --list --key escrow.key --unit UNIT
+   ./RESTORE.sh --restore --all --key escrow.key --to /scratch/drill
+   ```
+   The last restores every unit of the tape into an empty scratch destination; compare
+   a few of its files with the originals, then remove it, and `shred -u escrow.key`.
+5. If anything fails, read the output before the next step writes the same cartridge.
+
+`docs/handoff.md` and
+[`docs/lto6-validation-checklist.md`](lto6-validation-checklist.md) hold the same
+drill as it was run on the production host and on the first real drive; this list is
+the one to follow.
 
 Nothing automated performs a drill; schedule it yourself, on real hardware. Then
 record it, so the clock is kept:

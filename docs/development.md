@@ -10,7 +10,7 @@ for and what it needs, and links there rather than copying the command lines.
 ```bash
 cargo check --all-targets       # fast compile verification
 cargo build                     # debug binary at target/debug/tapectl
-cargo test                      # about 4,700 tests; needs GNU tar 1.35 on PATH, no tape hardware
+cargo test                      # about 5,700 tests; needs GNU tar 1.35 on PATH, no tape hardware
 cargo clippy --all-targets      # must stay warning-clean
 cargo fmt --check
 scripts/check-docs.py           # `tapectl …` examples: subcommands and long flags must exist
@@ -37,12 +37,19 @@ runs `config check` on every whole `config.toml` example, and refuses a hard-cod
 `--device /dev/nstN`. `--self-test` is its positive control. Run it with clippy and
 fmt before committing a change to the docs or the CLI.
 
-CI runs fmt, clippy, `cargo test` (with a GNU tar at the floor installed), the `docs/man` drift check and
-a blocking `cargo audit` (ADR-0012 item 323), on pushes and pull requests to `master` only. Its runner
+CI runs fmt, clippy, `cargo test` (with a GNU tar at the floor installed), the `docs/man` drift check,
+a blocking `cargo audit` (ADR-0012 item 323), the heir job (`RESTORE.sh` under `bash -n` and
+`shellcheck`, its awk programs under gawk, mawk and BusyBox awk, and the heir suites and the
+recorded 2.2.0 tape with the pinned real `age`) and the static-asset job (the release's musl build,
+run on an emulated CPU without AVX; item 339), on pushes and pull requests to `master` only. Its runner
 is GitHub's `ubuntu-latest`, Ubuntu 26.04 as of 1.8.0, whose coreutils are uutils, so
 a change to `RESTORE.sh` should pass
 `tests/heir_restore.rs` in an `ubuntu:26.04` container as an ordinary user (root
 hides a pipe-size difference), or in a pull request's CI, before it reaches `master`.
+
+CI is not the whole proof of a release. What runs on the commit to be tagged, the
+mhvtl gate, the rehearsal, the lifecycle suite and the rest, is
+[ADR-0018, "The chain before a tag"](adr/0018-the-host-and-releases.md).
 
 **Byte pins.** `tests/on_tape_golden.rs` is where the pins of the plaintext on-tape
 documents go (`RESTORE.sh`, `MANIFEST.toml`). Layout 2's pins were removed when the

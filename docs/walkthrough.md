@@ -5,6 +5,12 @@ sealed, verified tapes in two places, a restore, a Heir Kit and a disaster-recov
 rehearsal — with the **real output** of every command. It is the fastest way to see
 how the pieces fit before you read the reference pages.
 
+> [!NOTE]
+> This page runs each step by hand, from `init` on. To set up a machine of your own,
+> start at the [Quick start](quick-start.md): `tapectl setup` does the first steps
+> here and also arms the daily catalog backup and the weekly audit, which this page
+> never does.
+
 The session was captured on a virtual tape library ([mhvtl](operator-guide.md)), so
 the drive is an LTO-8 emulation and the cartridges' serials look like
 `E01010L8_1775794348`. The demo's drive also had `capacity_override = "2G"` added to

@@ -1064,9 +1064,15 @@ nothing else; the rest is deliberate, by hand, in this order.
 #    the bash completion and the man pages, daemon-reloads)
 scripts/install-systemd.sh --uninstall
 
-# 2. the binary, and the home pointer (with the home it names; --uninstall keeps it)
-sudo rm -f /usr/local/bin/tapectl
+# 2. the binary, the older ones an upgrade kept (tapectl-<version>), the home
+#    pointer (with the home it names; --uninstall keeps it) and its directory
+sudo rm -f /usr/local/bin/tapectl /usr/local/bin/tapectl-[0-9]*
 sudo rm -f /etc/tapectl/home
+sudo rmdir /etc/tapectl
+#    the tape lock's directory, and the tmpfiles.d rule that makes it again at
+#    every boot (step 6)
+sudo rm -f /etc/tmpfiles.d/tapectl.conf
+sudo rm -f /run/tapectl/tape.lock && sudo rmdir /run/tapectl
 
 # 3. the ACL grants on every unit tree (per tree; -b strips ALL ACLs from the
 #    tree — use -x u:tapectl to remove only tapectl's entries)
@@ -1078,6 +1084,11 @@ sudo setfacl -x u:tapectl /data/alice /data
 #    (step 9) — for ~/heir-kit, your home. Do this before step 6: once the user
 #    is gone the entry shows as a bare uid and u:tapectl no longer names it.
 sudo setfacl -x u:tapectl ~
+#    the ops group (OPS_GROUP, step 7), where the profile named one: its
+#    traverse entries on each directory above the home first, for the same
+#    reason, then the group (here tapectl-ops, home /srv/archive_meta/tapectl)
+sudo setfacl -x g:tapectl-ops /srv/archive_meta
+sudo groupdel tapectl-ops
 #    the unit dotfiles, if the trees are leaving tapectl for good:
 sudo find /data -name .tapectl-unit.toml -delete
 
