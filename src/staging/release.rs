@@ -49,8 +49,9 @@ use crate::policy::coverage::{
     CoverageQuery, LocationShort, NamedScope,
 };
 use crate::staging::clean::{
-    clean_staging, dead_rows_only_sql, reconfirmable_aborted_on, release_blocker, release_covered_slices, slices_short_of,
-    staged_sets_holding_a_range, CleanReport, CleanScope, ReleaseBlocker,
+    clean_staging, dead_rows_only_sql, reconfirmable_aborted_on, release_blocker,
+    release_covered_slices, slices_short_of, staged_sets_holding_a_range, CleanReport, CleanScope,
+    ReleaseBlocker,
 };
 
 /// One unit's copy count against its copy floor, and the `copies_at`

@@ -2021,7 +2021,11 @@ fn a_tape_that_disagrees_on_a_units_name_or_owner_is_reported_not_applied() {
             Some(tenant.as_str())
         )
     );
-    assert!(d.describe().contains("tapectl tenant reassign"), "{}", d.describe());
+    assert!(
+        d.describe().contains("tapectl tenant reassign"),
+        "{}",
+        d.describe()
+    );
     // Left as the catalog has it.
     let kept: (String, String) = conn
         .query_row(

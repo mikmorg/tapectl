@@ -657,12 +657,21 @@ fn setup_writes_its_two_places_to_copies_at() {
         .into_iter()
         .collect();
     assert_eq!(config.defaults.copies_at, want);
-    assert_eq!(config.defaults.min_copies, 2, "the copy floor does not move");
+    assert_eq!(
+        config.defaults.min_copies, 2,
+        "the copy floor does not move"
+    );
 
     let one = World::new();
-    assert_ok(&one.setup(&["--location", "vault"]), "setup --location vault");
+    assert_ok(
+        &one.setup(&["--location", "vault"]),
+        "setup --location vault",
+    );
     let config = tapectl::config::Config::load(&one.home().join("config.toml")).unwrap();
-    assert!(config.defaults.copies_at.is_empty(), "one place is no target");
+    assert!(
+        config.defaults.copies_at.is_empty(),
+        "one place is no target"
+    );
 }
 
 /// #599 9-2: one `--location` is one place; the printed copy 2 is not

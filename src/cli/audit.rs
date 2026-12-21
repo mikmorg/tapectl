@@ -1772,7 +1772,10 @@ fn check_source_missing(
     _policy: Option<&ResolvedPolicy>,
 ) -> Result<Findings> {
     let mut f = Findings::default();
-    let path = unit.current_path.as_deref().unwrap_or("its recorded folder");
+    let path = unit
+        .current_path
+        .as_deref()
+        .unwrap_or("its recorded folder");
     let gone = match unit.status.as_str() {
         "missing" => true,
         "active" => unit.current_path.as_deref().is_some_and(|p| {
@@ -4753,7 +4756,10 @@ mod tests {
                 "{}",
                 w[0].action
             );
-            assert_eq!(run(&conn, &config, Some("released"), false, false).unwrap(), 1);
+            assert_eq!(
+                run(&conn, &config, Some("released"), false, false).unwrap(),
+                1
+            );
         }
 
         /// Review 15 Q5 (B7-3): a source folder that is gone. An `active`
@@ -4795,7 +4801,11 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
             let w = missing(&conn);
             assert_eq!(w.len(), 1, "an active unit's vanished folder: {w:?}");
-            assert!(w[0].action.contains("unit mark-tape-only gone"), "{}", w[0].action);
+            assert!(
+                w[0].action.contains("unit mark-tape-only gone"),
+                "{}",
+                w[0].action
+            );
 
             conn.execute("UPDATE units SET status = 'missing'", [])
                 .unwrap();
@@ -5516,12 +5526,23 @@ mod tests {
         let w = failed(&conn);
         assert_eq!(w.len(), 1, "{w:?}");
         assert_eq!(w[0].unit, "volume:L6-0001");
-        assert!(w[0].message.contains("1 of 4 slices failed"), "{}", w[0].message);
-        assert_eq!(w[0].action, "clean the drive, then tapectl volume verify L6-0001");
+        assert!(
+            w[0].message.contains("1 of 4 slices failed"),
+            "{}",
+            w[0].message
+        );
+        assert_eq!(
+            w[0].action,
+            "clean the drive, then tapectl volume verify L6-0001"
+        );
 
         session("quick", "passed", "2026-12-02 00:00:00");
         session("full", "aborted", "2026-12-03 00:00:00");
-        assert_eq!(failed(&conn).len(), 1, "a quick pass or an abort is no verdict");
+        assert_eq!(
+            failed(&conn).len(),
+            1,
+            "a quick pass or an abort is no verdict"
+        );
 
         session("full", "passed", "2026-12-04 00:00:00");
         assert!(failed(&conn).is_empty(), "a newer full pass clears it");

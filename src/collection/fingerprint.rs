@@ -1860,7 +1860,11 @@ pattern = ["*.tmp"]
         std::fs::write(&file, b"hello").unwrap();
         let unit_id = seed_unit(&conn, tmp.path());
         let name: String = conn
-            .query_row("SELECT name FROM units WHERE id = ?1", params![unit_id], |r| r.get(0))
+            .query_row(
+                "SELECT name FROM units WHERE id = ?1",
+                params![unit_id],
+                |r| r.get(0),
+            )
             .unwrap();
         let config = Config::default();
         crate::staging::snapshot_create(&conn, &name, &config).unwrap();
@@ -1900,8 +1904,11 @@ pattern = ["*.tmp"]
         for stage in ["reclaimable", "purged"] {
             if stage == "purged" {
                 crate::db::files::delete_version(&conn, 2).unwrap();
-                conn.execute("UPDATE snapshots SET status = 'purged' WHERE version = 2", [])
-                    .unwrap();
+                conn.execute(
+                    "UPDATE snapshots SET status = 'purged' WHERE version = 2",
+                    [],
+                )
+                .unwrap();
             }
             assert!(
                 classify(&conn, &unit, &[]).unwrap().is_none(),
@@ -1935,7 +1942,11 @@ pattern = ["*.tmp"]
         std::fs::write(tmp.path().join("full/a.txt"), b"a").unwrap();
         let unit_id = seed_unit(&conn, tmp.path());
         let name: String = conn
-            .query_row("SELECT name FROM units WHERE id = ?1", params![unit_id], |r| r.get(0))
+            .query_row(
+                "SELECT name FROM units WHERE id = ?1",
+                params![unit_id],
+                |r| r.get(0),
+            )
             .unwrap();
         let config = Config {
             defaults: crate::config::DefaultsConfig {
@@ -1954,7 +1965,10 @@ pattern = ["*.tmp"]
         let unit = crate::db::queries::get_unit_by_name(&conn, &name)
             .unwrap()
             .unwrap();
-        assert!(classify(&conn, &unit, &excludes).unwrap().is_none(), "clean");
+        assert!(
+            classify(&conn, &unit, &excludes).unwrap().is_none(),
+            "clean"
+        );
         // A file added to a folder moves the folder's mtime: only the file is a change.
         std::fs::write(tmp.path().join("full/b.txt"), b"b").unwrap();
         let p = classify(&conn, &unit, &excludes).unwrap().expect("dirty");

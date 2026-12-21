@@ -1639,8 +1639,7 @@ mod tests {
         let mut lost = Lost::ready();
         // The re-run, after the verify.
         let scratch = tempfile::tempdir().unwrap();
-        let identity: crate::crypto::identity::AnyIdentity =
-            lost.operator_secret.parse().unwrap();
+        let identity: crate::crypto::identity::AnyIdentity = lost.operator_secret.parse().unwrap();
         let again = crate::volume::rebuild::rebuild_from_store(
             &lost.conn,
             &mut lost.store,
@@ -1661,9 +1660,7 @@ mod tests {
         assert!(again.is_noop(), "{again:?}");
         let actions: Vec<String> = lost
             .conn
-            .prepare(
-                "SELECT action FROM events WHERE action LIKE 'catalog_rebuild%' ORDER BY id",
-            )
+            .prepare("SELECT action FROM events WHERE action LIKE 'catalog_rebuild%' ORDER BY id")
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()

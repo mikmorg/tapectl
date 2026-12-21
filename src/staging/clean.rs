@@ -830,10 +830,9 @@ pub(crate) fn staged_sets_holding_a_range(
         ),
         // A set holding a range is never one of these (`dead_rows_only_sql`).
         CleanScope::Sets(_) => return Ok(Vec::new()),
-        CleanScope::WholeKeepingResumable => (
-            format!("AND NOT {}", resumable_sql("ss.id")),
-            Vec::new(),
-        ),
+        CleanScope::WholeKeepingResumable => {
+            (format!("AND NOT {}", resumable_sql("ss.id")), Vec::new())
+        }
     };
     let sql = format!(
         "SELECT ss.id, sn.unit_id FROM stage_sets ss
@@ -4030,9 +4029,10 @@ mod tests {
         let stranded = dir.path().join(format!("{prefix}1.tar.age"));
         let stranded_2 = dir.path().join(format!("{prefix}2.tar.age"));
         let named = dir.path().join(format!("{prefix}3.tar.age"));
-        let other_set = dir
-            .path()
-            .join(format!("{}1.tar.age", crate::staging::archive_base_prefix("u-uuid", 1, set + 1)));
+        let other_set = dir.path().join(format!(
+            "{}1.tar.age",
+            crate::staging::archive_base_prefix("u-uuid", 1, set + 1)
+        ));
         let clone = dir.path().join("clone-L1-uuid");
         std::fs::create_dir(&clone).unwrap();
         let in_clone = clone.join("slice_1.dat");

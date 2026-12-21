@@ -1599,8 +1599,7 @@ impl Setup<'_> {
         }
         let bare = |n: &str| {
             !n.is_empty()
-                && n
-                    .chars()
+                && n.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         };
         if !bare(first) || !bare(second) {
