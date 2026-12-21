@@ -218,6 +218,17 @@ pub const EXIT_CODE_TABLE: &[ExitCodeRow] = &[
         "every command that opens the catalog, except `volume verify` (3); `drive poll` and \
          `drive eject` when a command holds the drive",
     ),
+    exit_row(
+        crate::signal::EXIT_SIGNALLED_TWICE,
+        "stopped at once: a second Ctrl-C (or SIGTERM, SIGHUP) before the first was acted on; \
+         a write session is left for `volume resume`",
+        "every command",
+    ),
+    exit_row(
+        101,
+        "a defect in tapectl (a panic): the message names where; please report it",
+        "every command",
+    ),
 ];
 
 /// How a write-family command ended, ordered from best to worst — the
@@ -1297,6 +1308,18 @@ mod tests {
             "{text}"
         );
         assert_eq!(text.matches("os error").count(), 1, "{text}");
+    }
+
+    /// Review 15 UX2-6: the table names every code tapectl exits with,
+    /// 130 (a second Ctrl-C) and 101 (a panic) included.
+    #[test]
+    fn the_exit_table_names_a_second_interrupt_and_a_panic() {
+        let codes: Vec<i32> = EXIT_CODE_TABLE.iter().map(|r| r.code).collect();
+        assert!(
+            codes.contains(&crate::signal::EXIT_SIGNALLED_TWICE),
+            "{codes:?}"
+        );
+        assert!(codes.contains(&101), "{codes:?}");
     }
 
     /// ADR-0012 item 212: an error that carries a JSON payload is, under

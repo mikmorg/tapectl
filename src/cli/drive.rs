@@ -398,7 +398,7 @@ pub const EXIT_DRIVE_REPORTED_PROBLEM: i32 = 1;
 
 /// Exit 75 (sysexits' `EX_TEMPFAIL`, as a busy catalog): a tapectl command
 /// holds the drive, so the poll read nothing.
-pub const EXIT_DRIVE_BUSY: i32 = 75;
+pub const EXIT_DRIVE_BUSY: i32 = crate::error::EXIT_CATALOG_BUSY;
 
 /// Run a `drive` subcommand; returns the exit code. Opens the catalog
 /// itself, AFTER the drive lock is taken, so a poll that skips touches

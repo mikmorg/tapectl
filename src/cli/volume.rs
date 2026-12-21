@@ -3743,10 +3743,7 @@ pub fn run(
             }
             let rows = volume_rows(conn, status.as_deref())?;
             if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&volume_rows_to_json(&rows)).unwrap()
-                );
+                crate::render::print_json(&volume_rows_to_json(&rows));
             } else if rows.is_empty() {
                 println!("no volumes");
             } else {
@@ -3779,7 +3776,7 @@ pub fn run(
         VolumeCommands::Info { label, units } => {
             let info = volume_info(conn, label, *units)?;
             if json_output {
-                println!("{}", serde_json::to_string_pretty(&info).unwrap());
+                crate::render::print_json(&info);
             } else {
                 print_volume_info(&info);
             }
@@ -3990,7 +3987,7 @@ fn run_deposit(conn: &Connection, command: &DepositCommands, globals: Globals) -
                 .collect::<std::result::Result<Vec<_>, _>>()?;
 
             if json_output {
-                println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+                crate::render::print_json(&rows);
             } else if rows.is_empty() {
                 println!("no warehouse deposits recorded");
             } else {
@@ -4429,6 +4426,7 @@ struct VolumeRow {
     /// question), which must read as visibly different from "never" — a
     /// volume WITH data nobody has checked (rule #6).
     #[tabled(rename = "VERIFIED", display_with("Self::display_verified", self))]
+    #[serde(serialize_with = "crate::render::json_time_opt_ser")]
     verified: Option<String>,
 }
 
