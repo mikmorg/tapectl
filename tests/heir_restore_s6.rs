@@ -4703,3 +4703,142 @@ fn the_tape_group_hint_runs_the_script_with_bash() {
     assert_eq!(o.code, 1, "{}", o.all());
     assert_tape_group_text(&o);
 }
+
+// ---- review 15 r25-delta: the heir fixes (ADR-0012 item 367) ----
+
+/// A zstd that fails as one missing its library does for its first `fail`
+/// runs, and is the host's after.
+fn zstd_failing_first(h: &Heir, fail: usize) {
+    let real = heir::host_tool("zstd").expect("zstd is needed");
+    let count = h.root.path().join("zstd.count");
+    h.put_tool(
+        "zstd",
+        &format!(
+            "#!/bin/sh\nn=0\n[ -f '{c}' ] && read n <'{c}'\necho $((n + 1)) >'{c}'\n\
+             if [ \"$n\" -ge {fail} ]; then exec '{r}' \"$@\"; fi\n\
+             echo 'zstd: error while loading shared libraries: libzstd.so.1' >&2\nexit 127\n",
+            c = count.display(),
+            r = real.display(),
+        ),
+    );
+}
+
+fn slices_of(t: &Tape, unit: &str) -> usize {
+    t.units.iter().find(|u| u.name == unit).unwrap().slices
+}
+
+/// What a stopped restore of several says of unit A, whose every slice the
+/// decompressor failed on here, when A finished and B stopped the run: the
+/// decompressor's verdict (named, A's paths counted, never "another copy"),
+/// and the command that goes on with A alone. `text` is where the stop's
+/// verdicts are (stdout for a full destination, stderr for a FATAL).
+fn assert_finished_decompressor_verdict(text: &str, dest: &std::path::Path, all: &str) -> String {
+    let a_paths = damaged_list(&dest.join(heir::UNIT_A)).len();
+    assert!(a_paths > 0, "control: {} left a list: {all}", heir::UNIT_A);
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| {
+            l.contains(&format!(
+                "{a_paths} path(s) of unit(s) {}, which this run finished before it stopped, \
+                 are left out because the decompressor (zstd) failed on this computer",
+                heir::UNIT_A
+            ))
+        })
+        .unwrap_or_else(|| panic!("no decompressor verdict for {}: {all}", heir::UNIT_A));
+    assert!(
+        lines[at].contains("another copy will not help"),
+        "{}",
+        lines[at]
+    );
+    for l in &lines {
+        assert!(
+            !(l.contains(heir::UNIT_A) && l.contains("restore them from another copy")),
+            "{} is not the tape's: {l}\n{all}",
+            heir::UNIT_A
+        );
+    }
+    let command = lines[at + 1].trim().to_string();
+    let want = format!(
+        " --restore --key KEY --unit {} --to {}",
+        heir::UNIT_A,
+        dest.join(heir::UNIT_A).display()
+    );
+    assert!(command.ends_with(&want), "{want}\n{command}\n{all}");
+    command
+}
+
+/// r25-delta heir-sh-1: a restore of several (`--all`) whose first unit's
+/// decompressor fails here, stopped by a full destination in the second: the
+/// end still gives the first unit the decompressor's verdict and the command
+/// that goes on with it (never "restore them from another copy", which fails
+/// the same way), and that command, with a zstd that works and room, finishes
+/// it.
+#[test]
+fn a_full_destination_after_a_decompressor_unit_keeps_its_verdict_and_way_on() {
+    let t = two_zstd();
+    let h = Heir::of(t);
+    zstd_failing_first(&h, slices_of(t, heir::UNIT_A));
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("full-after");
+    let fault = faults::destination_full(&dest.join(heir::UNIT_B));
+    h.inject(&fault);
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    h.assert_fired(&fault, "the destination fills in the second unit");
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stdout.contains(&format!(
+            "RESTORE INCOMPLETE: the destination {} is full",
+            dest.join(heir::UNIT_B).display()
+        )),
+        "{}",
+        o.all()
+    );
+    let command = assert_finished_decompressor_verdict(&o.stdout, &dest, &o.all());
+    h.link_tool("zstd", &heir::host_tool("zstd").unwrap());
+    h.link_tool("tar", &heir::host_tool("tar").unwrap());
+    let args = printed_command(&command, &ko);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "the printed command: {}", o.all());
+    assert!(
+        !dest
+            .join(heir::UNIT_A)
+            .join(".tapectl-damaged-files.txt")
+            .exists(),
+        "{}",
+        o.all()
+    );
+}
+
+/// r25-delta heir-sh-1: the same when a FATAL stops the second unit (the work
+/// directory, on the destination's disk, cannot take a slice): the FATAL's
+/// "Also:" line gives the first unit the decompressor's verdict and the
+/// command that goes on with it.
+#[test]
+fn a_fatal_after_a_decompressor_unit_keeps_its_verdict_and_way_on() {
+    let t = two_zstd();
+    let h = Heir::of(t);
+    zstd_failing_first(&h, slices_of(t, heir::UNIT_A));
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("fatal-after");
+    let real = heir::host_tool("tee").unwrap();
+    h.put_tool(
+        "tee",
+        &format!(
+            "#!/bin/bash\ncase \"$1\" in\n  *{plain})\n    if [ -d {b} ]; then\n      echo x >>\"$FAKE_TAPE/fired.r25-tee\"\n      cat >/dev/null\n      echo \"tee: $1: No space left on device\" >&2\n      exit 1\n    fi ;;\nesac\nexec {real} \"$@\"\n",
+            plain = faults::work::PLAIN_CUT,
+            b = dest.join(heir::UNIT_B).display(),
+            real = real.display()
+        ),
+    );
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    assert!(h.fired("r25-tee") > 0, "the fault never acted: {}", o.all());
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(o.stderr.contains("FATAL: "), "{}", o.all());
+    let at = o
+        .stderr
+        .find("       Also: ")
+        .unwrap_or_else(|| panic!("no Also: line: {}", o.all()));
+    assert_finished_decompressor_verdict(&o.stderr[at..], &dest, &o.all());
+}
