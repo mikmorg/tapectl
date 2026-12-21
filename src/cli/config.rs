@@ -857,14 +857,16 @@ pub(crate) fn row_slice_cap_problems(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut problems = Vec::new();
     for (name, slice_size, compression) in rows {
-        // Review 15 delta w2-config-3: a set whose config.toml table names
-        // `slice_size` is held to the cap by that table's own line, and the
-        // next `archive-set sync` writes the table's value over the row; the
-        // row is not reported again, with advice the sync would undo.
+        // Review 15 delta w2-config-3: a set whose config.toml table names a
+        // `slice_size` over the cap is reported by that table's own line, and
+        // the next `archive-set sync` writes the table's value over the row;
+        // the row is not reported again, with advice the sync would undo. A
+        // table within the cap reports nothing, so its row still is (Q-364;
+        // r24-delta delta-fixes-1).
         if cfg
             .archive_sets
             .iter()
-            .any(|t| t.name == name && t.slice_size.is_some())
+            .any(|t| t.name == name && table_breaches_the_cap(cfg, t))
         {
             continue;
         }
@@ -889,6 +891,29 @@ pub(crate) fn row_slice_cap_problems(
         }
     }
     Ok(problems)
+}
+
+/// Whether `table`'s own `slice_size` is over the slice cap, so that
+/// [`crate::config::Config::slice_cap_problems`] reports it: judged as that
+/// function judges it, with the table's algorithm, else the default's.
+fn table_breaches_the_cap(
+    cfg: &crate::config::Config,
+    table: &crate::config::ArchiveSetConfig,
+) -> bool {
+    let Some(bytes) = table
+        .slice_size
+        .as_deref()
+        .and_then(|s| crate::staging::parse_size_to_bytes(s).ok())
+        .filter(|b| *b > 0)
+    else {
+        return false;
+    };
+    let algorithm = table
+        .compression
+        .as_deref()
+        .unwrap_or(&cfg.defaults.compression);
+    let packed = matches!(algorithm, "gzip" | "xz" | "zstd").then_some(algorithm);
+    cfg.slice_cap_problem_for("", bytes as u64, packed).is_some()
 }
 
 /// `config check`'s notes on a config that loads (ADR-0012 item 214): each
@@ -1353,6 +1378,31 @@ mod tests {
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].contains("\"bare\""), "{problems:?}");
         assert!(problems[1].contains("\"loose\""), "{problems:?}");
+    }
+
+    /// Q-364 (ADR-0012 item 365; r24-delta delta-fixes-1): the row is left
+    /// to the table's line only when that line reports a breach. A table
+    /// whose `slice_size` is within the cap reports nothing, so a row over
+    /// the cap under it (a `config set` not yet synced, an `archive-set
+    /// edit` past the table) is still reported, and `config check` exits 2.
+    #[test]
+    fn a_row_over_the_cap_under_a_table_within_it_is_reported() {
+        let mut cfg: crate::config::Config = toml::from_str(
+            "[[backends.lto]]\nname = \"lto6\"\ndevice_tape = \"/dev/nst0\"\n\
+             generation = \"LTO-6\"\npost_warning_bytes = \"99008M\"\n",
+        )
+        .unwrap();
+        cfg.archive_sets
+            .push(set_table("name = \"media\"\nslice_size = \"1G\""));
+        let conn = catalog_with_set("media", ", slice_size", &format!(", {}", 64u64 << 30));
+        let table = cfg.slice_cap_problems(std::path::Path::new("config.toml"));
+        assert!(table.is_empty(), "premise: the table is within: {table:?}");
+        let problems = row_slice_cap_problems(&conn, &cfg).unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("\"media\" (the catalog's row)"),
+            "{problems:?}"
+        );
     }
 
     /// Review 15 SC3-1 (c): a `[[archive_sets]]` table whose keys differ from
