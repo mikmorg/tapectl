@@ -229,7 +229,12 @@ pub fn export_unit(
          ## Unit: {unit_name}\n\
          ## Snapshot version: {snapshot_version}\n\n\
          ### Prerequisites\n\n\
-         - `age` CLI (https://github.com/FiloSottile/age)\n\
+         - `age` CLI, version 1.3.0 or later (age-encryption.org). Every slice since \
+         tapectl 2.2.0 is sealed to post-quantum keys (age's mlkem768x25519 \
+         recipients), which only age 1.3.0 or later reads: the age that Debian 13 and \
+         Ubuntu 26.04 install (1.2.1), every older age, and `rage` 0.11 cannot. Take a \
+         release of 1.3.0 or later from github.com/FiloSottile/age/releases, whose Linux \
+         build needs no installation; `age --version` says which you have\n\
          - `tar` (GNU tar)\n\
          {decompressor_need}\
          - The age secret key used to encrypt this data\n\n\
@@ -354,6 +359,31 @@ mod tests {
             assert!(recovery.contains("cat \"u1_v1_s1.$n.tar\""), "{recovery}");
             assert!(recovery.contains("seq 1 2"), "{recovery}");
             assert!(!dest.join(names[0]).exists() || names[0].starts_with("u1_v1"));
+        }
+    }
+
+    /// Review 15 #20 (B8-5): RECOVERY.md, the export's only guide, says
+    /// that age 1.3.0 or later is needed and why, in File 1's words, and
+    /// where to get one.
+    #[test]
+    fn export_recovery_says_age_1_3_is_needed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        seed_set(&conn, tmp.path(), &[(1, Some("u1_v1_s1.1.tar.age"))]);
+        let dest = tmp.path().join("out");
+        export_unit(&conn, "unit1", dest.to_str().unwrap(), Globals::default()).unwrap();
+        let recovery = std::fs::read_to_string(dest.join("RECOVERY.md")).unwrap();
+        for required in [
+            "`age` CLI, version 1.3.0 or later (age-encryption.org)",
+            "which only age 1.3.0 or later reads: the age that Debian 13 and Ubuntu 26.04 \
+             install (1.2.1), every older age, and `rage` 0.11 cannot",
+            "github.com/FiloSottile/age/releases",
+            "`age --version` says which you have",
+        ] {
+            assert!(
+                recovery.contains(required),
+                "missing {required:?}:\n{recovery}"
+            );
         }
     }
 
