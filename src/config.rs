@@ -1754,6 +1754,31 @@ impl Config {
         problems
     }
 
+    /// The exclusion patterns of `[defaults] global_excludes` and each
+    /// collection's `exclude` that can never match
+    /// ([`crate::staging::exclude::dead_pattern_note`]; review 15 B6-5,
+    /// X3-7): `config check` notes them, and a command that loads the file
+    /// warns of them. Never a refusal.
+    pub fn dead_pattern_notes(&self) -> Vec<String> {
+        let mut notes: Vec<String> = self
+            .defaults
+            .global_excludes
+            .iter()
+            .filter_map(|p| {
+                crate::staging::exclude::dead_pattern_note(p, "defaults.global_excludes")
+            })
+            .collect();
+        for c in &self.collections {
+            let origin = format!("collections[{}].exclude", c.name);
+            notes.extend(
+                c.exclude
+                    .iter()
+                    .filter_map(|p| crate::staging::exclude::dead_pattern_note(p, &origin)),
+            );
+        }
+        notes
+    }
+
     /// ADR-0012 "closed-set values are validated at load" (issue #171):
     /// `[defaults].compression` / `.checksum_mode` used to accept any
     /// string even though the archive-set path already validates the same

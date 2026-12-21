@@ -110,6 +110,41 @@ pub fn pattern_problem(pattern: &str, origin: &str) -> Option<String> {
         .map(|e| format!("{origin}: the exclusion pattern \"{pattern}\" is not a valid glob ({e})"))
 }
 
+/// What is wrong with a valid `pattern` that can never match (module doc:
+/// "Matches nothing"), with the spelling that works, as one line naming
+/// `origin`; `None` for a pattern that can match (review 15 B6-5, X3-7).
+/// Never a refusal: such a pattern loads today, and a refusal would break a
+/// working config on upgrade. `config check` names it, and a load warns.
+pub fn dead_pattern_note(pattern: &str, origin: &str) -> Option<String> {
+    let why = match classify(pattern) {
+        Some(Classified::Plain(p)) if p.contains('/') => {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            let dir = p.split('/').find(|c| !c.is_empty()).unwrap_or(p);
+            format!(
+                "a plain pattern is matched against a name, which never holds a `/`; \
+                 \"{dir}/\" leaves out every folder of that name, \"{base}\" every entry \
+                 of that name"
+            )
+        }
+        Some(_) => return None,
+        None => {
+            let name = pattern.trim_end_matches('/');
+            let last = name.rsplit('/').find(|c| !c.is_empty());
+            match last {
+                Some(last) => format!(
+                    "a folder pattern names one folder, without a `/` inside it; \"{last}/\" \
+                     leaves out every folder named {last}"
+                ),
+                None => "it names no folder".to_string(),
+            }
+        }
+    };
+    Some(format!(
+        "{origin}: the exclusion pattern \"{pattern}\" can never match, and leaves out \
+         nothing: {why}"
+    ))
+}
+
 /// The first rejected pattern of `patterns`, as a refusal naming it and
 /// `origin`.
 pub fn check_patterns(patterns: &[String], origin: &str) -> Result<()> {
@@ -355,6 +390,25 @@ mod tests {
     /// A set rooted at the empty path, for the relative paths below.
     fn compile(patterns: &[String]) -> Excludes {
         Excludes::new(Path::new(""), patterns)
+    }
+
+    /// Review 15 B6-5, X3-7: the patterns that can never match are named,
+    /// with the spelling that works; every other is not.
+    #[test]
+    fn a_pattern_that_can_never_match_is_named_with_the_spelling_that_works() {
+        let note = dead_pattern_note("Downloads/*.iso", "here").unwrap();
+        assert!(
+            note.contains("\"Downloads/*.iso\" can never match"),
+            "{note}"
+        );
+        assert!(note.contains("\"Downloads/\""), "{note}");
+        assert!(note.contains("\"*.iso\""), "{note}");
+        let note = dead_pattern_note("build/cache/", "here").unwrap();
+        assert!(note.contains("\"cache/\""), "{note}");
+        assert!(dead_pattern_note("/", "here").is_some());
+        for live in ["*.tmp", ".cache/", "Thumbs.db", "node_modules//"] {
+            assert_eq!(dead_pattern_note(live, "here"), None, "{live}");
+        }
     }
 
     #[test]

@@ -580,6 +580,11 @@ fn run(
     // `main()` built from them. See `tests/cli_smoke.rs`'s
     // `logging_level_debug_surfaces_this_line`.
     tracing::debug!(config = %paths.config_file.display(), "loaded config");
+    // Review 15 B6-5, X3-7: a pattern that leaves out nothing is said at
+    // every load, never refused (it loads today).
+    for note in cfg.dead_pattern_notes() {
+        tracing::warn!("{note}");
+    }
     // Issue #309 (ADR-0012, 2026-10-07 item 29): `drive poll` takes the
     // drive lock BEFORE the catalog is opened, so a poll that finds a
     // command holding the drive exits 75 having touched nothing at all; it

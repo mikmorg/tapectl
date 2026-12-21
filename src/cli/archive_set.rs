@@ -310,6 +310,63 @@ struct PolicyWrite {
     description: Option<String>,
 }
 
+/// How a config.toml `[[archive_sets]]` table differs from the catalog's row
+/// of the same name, which is the policy in force (review 15 SC3-1): one
+/// line naming the keys whose values differ, or saying there is no row, with
+/// `archive-set sync` the way to apply it; `None` when the row holds every
+/// key the table sets. A table that does not validate says nothing here:
+/// the load's check names it.
+pub(crate) fn table_drift(
+    conn: &Connection,
+    as_cfg: &crate::config::ArchiveSetConfig,
+) -> Result<Option<String>> {
+    let Ok(write) = PolicyWrite::from_config(as_cfg) else {
+        return Ok(None);
+    };
+    let name = &as_cfg.name;
+    let columns = write.columns();
+    let stored: Option<Vec<SqlValue>> = conn
+        .query_row(
+            "SELECT * FROM archive_sets WHERE name = ?1",
+            params![name],
+            |row| {
+                columns
+                    .iter()
+                    .map(|(column, _)| row.get::<_, SqlValue>(*column))
+                    .collect()
+            },
+        )
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(Some(format!(
+            "archive set \"{name}\" is a table in config.toml but not in the catalog, so no \
+             unit can name it yet: `tapectl archive-set sync` makes it"
+        )));
+    };
+    let differs: Vec<String> = columns
+        .iter()
+        .zip(&stored)
+        .filter(|((_, value), stored)| value.to_sql() != **stored)
+        .map(|((column, value), stored)| {
+            format!(
+                "{column} = {} in the file, {} in force",
+                value.shown(),
+                value
+                    .shown_stored(stored)
+                    .unwrap_or_else(|| "unset".to_string())
+            )
+        })
+        .collect();
+    if differs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "archive set \"{name}\": config.toml's table differs from the catalog's row, which is \
+         the policy in force ({}): `tapectl archive-set sync` applies the file",
+        differs.join("; ")
+    )))
+}
+
 impl PolicyWrite {
     /// Whether no field is set — an `edit` with nothing to change.
     fn is_empty(&self) -> bool {

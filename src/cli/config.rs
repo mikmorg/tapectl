@@ -229,7 +229,7 @@ fn run_check(
     json_output: bool,
 ) -> Result<i32> {
     let toml_str = std::fs::read_to_string(&paths.config_file)?;
-    let report = crate::policy::lenient_config::check(&toml_str, &paths.config_file);
+    let mut report = crate::policy::lenient_config::check(&toml_str, &paths.config_file);
     // A best-effort `Config`, present whenever the lenient parse could
     // build one at all (always, when `report.valid`; sometimes, when it
     // isn't — e.g. an unknown key stripped cleanly but a bad `compression`
@@ -247,6 +247,13 @@ fn run_check(
         cfg.fill_derived_sg_nodes();
     }
     let loaded = best_effort.as_ref();
+    // Review 15 SC3-2: the catalog's archive sets are held to the slice cap
+    // as the file's tables are; `stage create` resolves the row.
+    if let (Some(cfg), true) = (loaded, paths.db_file.exists()) {
+        report
+            .slice_cap_problems
+            .extend(row_slice_cap_problems(conn, cfg)?);
+    }
     let sg_derived = loaded
         .map(|cfg| derived_sg_nodes(&toml_str, cfg))
         .unwrap_or_default();
@@ -827,6 +834,52 @@ pub(crate) fn restore_memory_warnings(
         .collect()
 }
 
+/// The slice cap ([`crate::config::Config::slice_cap_problems`]) over the
+/// catalog's archive set rows, which `stage create` resolves (review 15
+/// SC3-2, item 100): a set made by `archive-set create --slice-size` is
+/// held to the cap as a `[[archive_sets]]` table is.
+pub(crate) fn row_slice_cap_problems(
+    conn: &Connection,
+    cfg: &crate::config::Config,
+) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT name, slice_size, compression FROM archive_sets
+         WHERE slice_size IS NOT NULL ORDER BY name",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut problems = Vec::new();
+    for (name, slice_size, compression) in rows {
+        let Ok(bytes) = u64::try_from(slice_size) else {
+            continue;
+        };
+        if bytes == 0 {
+            continue;
+        }
+        // As `stage create` resolves it: the set's own algorithm, else the
+        // default's; one that packs is held to the packed bound (#588).
+        let algorithm = compression.unwrap_or_else(|| cfg.defaults.compression.clone());
+        let packed = matches!(algorithm.as_str(), "gzip" | "xz" | "zstd").then_some(algorithm);
+        if let Some(msg) = cfg.slice_cap_problem_for(
+            &format!("archive set \"{name}\" (the catalog's row).slice_size"),
+            bytes,
+            packed.as_deref(),
+        ) {
+            problems.push(format!(
+                "{msg}; then `tapectl archive-set edit {name} --slice-size <size>`"
+            ));
+        }
+    }
+    Ok(problems)
+}
+
 /// `config check`'s notes on a config that loads (ADR-0012 item 214): each
 /// is something it lacks that a later command will meet, and none touches
 /// the exit code. No drive (every write refuses); a drive without its
@@ -860,7 +913,48 @@ pub(crate) fn check_notes(conn: Option<&Connection>, cfg: &crate::config::Config
             ceiling = (b.fill_ceiling * 100.0).round(),
         ));
     }
+    // Review 15 B6-5, X3-7: a pattern that leaves out nothing.
+    notes.extend(cfg.dead_pattern_notes());
+    // Review 15 SC3-4: a level and an algorithm that meet only at stage
+    // time, one inherited from another layer, judged as `stage create`
+    // judges the pair. A table whose row exists is judged by the row, which
+    // is the policy in force.
+    let rows = conn.map(archive_set_rows).unwrap_or_default();
+    for as_cfg in &cfg.archive_sets {
+        if as_cfg.compression.is_some() && as_cfg.compression_level.is_some() {
+            continue; // judged at load
+        }
+        if rows.iter().any(|(name, ..)| *name == as_cfg.name) {
+            continue;
+        }
+        notes.extend(inherited_level_note(
+            cfg,
+            &format!("archive set \"{}\" (config.toml)", as_cfg.name),
+            as_cfg.compression.as_deref(),
+            as_cfg.compression_level,
+        ));
+    }
+    for (name, compression, level) in &rows {
+        notes.extend(inherited_level_note(
+            cfg,
+            &format!("archive set \"{name}\" (the catalog's row)"),
+            compression.as_deref(),
+            *level,
+        ));
+    }
     if let Some(conn) = conn {
+        // Review 15 SC3-1: config.toml's table is not the policy in force
+        // until `archive-set sync`.
+        for as_cfg in &cfg.archive_sets {
+            match crate::cli::archive_set::table_drift(conn, as_cfg) {
+                Ok(Some(note)) => notes.push(note),
+                Ok(None) => {}
+                Err(e) => notes.push(format!(
+                    "archive set \"{}\" could not be checked against the catalog: {e}",
+                    as_cfg.name
+                )),
+            }
+        }
         for lib in &cfg.collections {
             match crate::collection::collection_problems(conn, lib) {
                 Ok(problems) => notes.extend(
@@ -876,6 +970,38 @@ pub(crate) fn check_notes(conn: Option<&Connection>, cfg: &crate::config::Config
         }
     }
     notes
+}
+
+/// The catalog's archive sets as `(name, compression, compression_level)`;
+/// empty when they cannot be read (the other checks say why).
+fn archive_set_rows(conn: &Connection) -> Vec<(String, Option<String>, Option<i64>)> {
+    conn.prepare("SELECT name, compression, compression_level FROM archive_sets ORDER BY name")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The note for a set whose level and algorithm, after `[defaults]` fills
+/// what the set leaves out, are not a pair `stage create` packs with; `None`
+/// when the set leaves both to `[defaults]` (judged at load) or they agree.
+fn inherited_level_note(
+    cfg: &crate::config::Config,
+    what: &str,
+    compression: Option<&str>,
+    level: Option<i64>,
+) -> Option<String> {
+    if compression.is_none() && level.is_none() {
+        return None;
+    }
+    let algorithm = compression.unwrap_or(&cfg.defaults.compression);
+    let level = level.or(cfg.defaults.compression_level);
+    let problem = crate::config::level_problem(algorithm, level)?;
+    Some(format!(
+        "{what}: {problem} (one of the two is [defaults]'s); `stage create` refuses a unit of \
+         this set until the set names its own level or algorithm"
+    ))
 }
 
 /// `config check`'s lines on the `[ops] group` (issue #393): what the group
@@ -1054,6 +1180,137 @@ mod tests {
             bad_file.display().to_string().as_str()
         );
         assert!(!rows[0]["reason"].as_str().unwrap().is_empty());
+    }
+
+    /// A catalog holding one archive set row, for the checks `config check`
+    /// runs over the rows.
+    fn catalog_with_set(name: &str, columns: &str, values: &str) -> Connection {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute(
+            &format!("INSERT INTO archive_sets (name{columns}) VALUES ('{name}'{values})"),
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn set_table(text: &str) -> crate::config::ArchiveSetConfig {
+        toml::from_str(text).unwrap()
+    }
+
+    /// Review 15 B6-5/X3-7: a pattern that can never match (a plain one
+    /// with a `/`, a directory one whose name holds one) is named, with the
+    /// spelling that works; a pattern that matches is not.
+    #[test]
+    fn config_check_notes_an_exclude_pattern_that_can_never_match() {
+        let mut cfg = crate::config::Config::default();
+        cfg.defaults.global_excludes = vec![
+            "Downloads/*.iso".into(),
+            "*.tmp".into(),
+            "build/cache/".into(),
+            ".cache/".into(),
+        ];
+        let notes = check_notes(None, &cfg);
+        let dead: Vec<&String> = notes
+            .iter()
+            .filter(|n| n.contains("can never match"))
+            .collect();
+        assert_eq!(dead.len(), 2, "{notes:?}");
+        assert!(dead[0].contains("\"Downloads/*.iso\""), "{dead:?}");
+        assert!(dead[0].contains("defaults.global_excludes"), "{dead:?}");
+        assert!(dead[1].contains("\"build/cache/\""), "{dead:?}");
+        assert!(!notes.iter().any(|n| n.contains("\"*.tmp\"")), "{notes:?}");
+    }
+
+    /// Review 15 SC3-4: a level inherited from another layer is judged
+    /// against the algorithm it ends up with, as `stage create` judges it,
+    /// in the file's tables and in the catalog's rows.
+    #[test]
+    fn config_check_notes_a_level_another_layer_set_for_another_algorithm() {
+        let mut cfg = crate::config::Config::default();
+        cfg.defaults.compression = "zstd".into();
+        cfg.defaults.compression_level = Some(19);
+        cfg.archive_sets
+            .push(set_table("name = \"fast\"\ncompression = \"gzip\""));
+        cfg.archive_sets
+            .push(set_table("name = \"same\"\ncompression = \"zstd\""));
+        let conn = catalog_with_set("rowset", ", compression", ", 'xz'");
+        let notes = check_notes(Some(&conn), &cfg);
+        let fast = notes
+            .iter()
+            .find(|n| n.contains("\"fast\"") && n.contains("compression_level"))
+            .unwrap_or_else(|| panic!("{notes:?}"));
+        assert!(fast.contains("outside gzip's levels"), "{fast}");
+        assert!(fast.contains("stage create"), "{fast}");
+        let row = notes
+            .iter()
+            .find(|n| n.contains("\"rowset\"") && n.contains("compression_level"))
+            .unwrap_or_else(|| panic!("{notes:?}"));
+        assert!(row.contains("outside xz's levels"), "{row}");
+        assert!(
+            !notes
+                .iter()
+                .any(|n| n.contains("\"same\"") && n.contains("compression_level")),
+            "zstd at 19 packs: {notes:?}"
+        );
+    }
+
+    /// Review 15 SC3-2: a set made by `archive-set create --slice-size 64G`
+    /// under a drive whose room is 99008M breaks the slice cap as a
+    /// `[[archive_sets]]` table would; a row within it does not.
+    #[test]
+    fn config_check_holds_the_catalogs_archive_sets_to_the_slice_cap() {
+        let cfg: crate::config::Config = toml::from_str(
+            "[[backends.lto]]\nname = \"lto6\"\ndevice_tape = \"/dev/nst0\"\n\
+             generation = \"LTO-6\"\npost_warning_bytes = \"99008M\"\n",
+        )
+        .unwrap();
+        let conn = catalog_with_set("media", ", slice_size", &format!(", {}", 64u64 << 30));
+        conn.execute(
+            "INSERT INTO archive_sets (name, slice_size) VALUES ('small', ?1)",
+            [1i64 << 30],
+        )
+        .unwrap();
+        let problems = row_slice_cap_problems(&conn, &cfg).unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("archive set \"media\""),
+            "{problems:?}"
+        );
+        assert!(problems[0].contains("Set slice_size ="), "{problems:?}");
+    }
+
+    /// Review 15 SC3-1 (c): a `[[archive_sets]]` table whose keys differ from
+    /// the row in force, or that has no row, is named with `archive-set
+    /// sync`; one that agrees is not.
+    #[test]
+    fn config_check_notes_an_archive_set_table_the_catalog_does_not_hold() {
+        let mut cfg = crate::config::Config::default();
+        cfg.archive_sets
+            .push(set_table("name = \"critical\"\nmin_copies = 2"));
+        cfg.archive_sets
+            .push(set_table("name = \"agreed\"\nmin_copies = 3"));
+        cfg.archive_sets
+            .push(set_table("name = \"new\"\nmin_copies = 2"));
+        let conn = catalog_with_set("critical", ", min_copies", ", 3");
+        conn.execute(
+            "INSERT INTO archive_sets (name, min_copies) VALUES ('agreed', 3)",
+            [],
+        )
+        .unwrap();
+        let notes = check_notes(Some(&conn), &cfg);
+        let critical = notes
+            .iter()
+            .find(|n| n.contains("\"critical\""))
+            .unwrap_or_else(|| panic!("{notes:?}"));
+        assert!(critical.contains("min_copies"), "{critical}");
+        assert!(critical.contains("tapectl archive-set sync"), "{critical}");
+        let new = notes
+            .iter()
+            .find(|n| n.contains("\"new\""))
+            .unwrap_or_else(|| panic!("{notes:?}"));
+        assert!(new.contains("tapectl archive-set sync"), "{new}");
+        assert!(!notes.iter().any(|n| n.contains("\"agreed\"")), "{notes:?}");
     }
 
     /// #571: the restore-memory warning takes the largest figure among
