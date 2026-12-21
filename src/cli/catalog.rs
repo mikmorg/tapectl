@@ -578,24 +578,25 @@ fn dispatch(
                     })?;
                 // Q77 (U5): a purged version's file list was removed; it
                 // would read as an empty version.
-                if status == "purged" {
-                    return Err(TapectlError::Other(format!(
-                        "snapshot {unit} v{v} is purged: its file list was removed, so \
-                         there is nothing to list"
-                    )));
-                }
+                refuse_a_purged_listing(unit, *v, &status)?;
                 id
             } else {
-                conn.query_row(
-                    "SELECT id FROM snapshots WHERE unit_id = ?1 ORDER BY version DESC LIMIT 1",
-                    params![unit_row.id],
-                    |row| row.get(0),
-                )
-                .map_err(|e| {
-                    crate::cli::not_found_or_db_error(e, || {
-                        TapectlError::Other("no snapshots found".into())
-                    })
-                })?
+                let (id, v, status): (i64, i64, String) = conn
+                    .query_row(
+                        "SELECT id, version, status FROM snapshots WHERE unit_id = ?1
+                         ORDER BY version DESC LIMIT 1",
+                        params![unit_row.id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(|e| {
+                        crate::cli::not_found_or_db_error(e, || {
+                            TapectlError::Other("no snapshots found".into())
+                        })
+                    })?;
+                // Review 15 #40 (X4-4): the newest version, picked by
+                // default, is refused as Q77 refuses it by `--version`.
+                refuse_a_purged_listing(unit, v, &status)?;
+                id
             };
 
             let mut stmt = conn.prepare(&format!(
@@ -1258,6 +1259,19 @@ fn search_typed(
         limit,
         all_versions,
     )
+}
+
+/// Q77 (U5, item 355): a purged version's file list was removed, so it
+/// would list as an empty version; `catalog list` refuses it, named, with
+/// `--version` or without (review 15 #40, X4-4).
+fn refuse_a_purged_listing(unit: &str, version: i64, status: &str) -> Result<()> {
+    if status == "purged" {
+        return Err(TapectlError::Other(format!(
+            "snapshot {unit} v{version} is purged: its file list was removed, so there is \
+             nothing to list"
+        )));
+    }
+    Ok(())
 }
 
 /// [`search_typed`] cut at `limit` rows, and whether more matched (review 15

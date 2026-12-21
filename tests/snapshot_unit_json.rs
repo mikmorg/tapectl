@@ -364,3 +364,28 @@ fn catalog_list_refuses_a_purged_version() {
         assert!(e.contains("v1") && e.contains("purged"), "{}", shown(&out));
     }
 }
+
+/// Review 15 #40 (X4-4): `catalog list` with no `--version` picks the newest
+/// version, and refuses it by name when it is purged, as Q77 refuses it by
+/// `--version`; it never lists it as an empty version.
+#[test]
+fn catalog_list_refuses_a_purged_newest_version_by_default() {
+    let (home, _root) = unit_with_two_versions();
+    // positive control: the newest version lists by default.
+    let live = ok(home.path(), &["catalog", "list", "u1"]);
+    assert!(stdout(&live).contains("c.txt"), "{}", shown(&live));
+    db(home.path())
+        .execute(
+            "UPDATE snapshots SET status = 'purged' WHERE version = 2",
+            [],
+        )
+        .unwrap();
+    for extra in [vec![], vec!["--json"]] {
+        let mut args = vec!["catalog", "list", "u1"];
+        args.extend(extra);
+        let out = run(home.path(), &args);
+        assert!(!out.status.success(), "{}", shown(&out));
+        let e = stderr(&out);
+        assert!(e.contains("v2") && e.contains("purged"), "{}", shown(&out));
+    }
+}
