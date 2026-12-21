@@ -77,13 +77,19 @@ pub(super) fn collect_health_best_effort(
         }
         Err(unattributed) => {
             note_unattributed(operation, &unattributed);
-            Swept::Unattributed
+            // Review 15 delta w1-tape-2: a backend that claims the device
+            // but fails #329's pairing check is configured, not missing.
+            if configured_backend(config, device).is_some() {
+                Swept::Unpaired(unattributed)
+            } else {
+                Swept::Unattributed
+            }
         }
     }
 }
 
 /// What a contact's one sweep did, for the steps that follow it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Swept {
     /// A configured backend claimed the device and the sweep was taken
     /// (whatever it read: a failed page is still a sweep).
@@ -91,6 +97,11 @@ pub(crate) enum Swept {
     /// No backend claimed the device: nothing was read and nothing
     /// recorded, and [`note_unattributed`] has already said so.
     Unattributed,
+    /// A configured backend claimed the device but its `device_sg` failed
+    /// #329's pairing check (undeclared and underivable, or proven another
+    /// drive's), so nothing was read and nothing recorded: why, as
+    /// [`note_unattributed`] said it (review 15 delta w1-tape-2).
+    Unpaired(String),
 }
 
 /// Say that a contact's drive matched no configured `[[backends.lto]]`
@@ -173,20 +184,12 @@ pub(super) fn health_backend_under<'a>(
     device: &str,
     sysfs_root: &std::path::Path,
 ) -> std::result::Result<&'a crate::config::LtoBackendConfig, String> {
-    let backend = config
-        .backends
-        .lto
-        .iter()
-        // The ONE resolver (`config::device_matches`, canonicalizing), the
-        // same one `resolve_device` and `ContactGuard::open` use — issue
-        // #187 was two lookups of one backend disagreeing on a spelling.
-        .find(|b| crate::config::device_matches(&b.device_tape, device))
-        .ok_or_else(|| {
-            format!(
-                "device {device} matched no configured [[backends.lto]] entry; drive health \
-                 (sg_logs) was not collected and this contact is not attributed to a drive"
-            )
-        })?;
+    let backend = configured_backend(config, device).ok_or_else(|| {
+        format!(
+            "device {device} matched no configured [[backends.lto]] entry; drive health \
+             (sg_logs) was not collected and this contact is not attributed to a drive"
+        )
+    })?;
     // Issue #431 and review 15 #48 (B5a-2): this lookup reaches the backend
     // without `resolve_device`, so it asks #329's pairing check itself: an
     // undeclared, underivable (empty) `device_sg`, or one PROVEN to be
@@ -201,6 +204,19 @@ pub(super) fn health_backend_under<'a>(
         ));
     }
     Ok(backend)
+}
+
+/// The configured backend whose `device_tape` is `device`, before any
+/// pairing check: the ONE resolver (`config::device_matches`,
+/// canonicalizing), the same one `resolve_device` and `ContactGuard::open`
+/// use — issue #187 was two lookups of one backend disagreeing on a
+/// spelling.
+fn configured_backend<'a>(config: &'a Config, device: &str) -> Option<&'a LtoBackendConfig> {
+    config
+        .backends
+        .lto
+        .iter()
+        .find(|b| crate::config::device_matches(&b.device_tape, device))
 }
 
 /// The hardware half of a health reading: ONE log-page sweep

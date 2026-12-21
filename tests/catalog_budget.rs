@@ -396,8 +396,13 @@ fn budget(command: Command) -> (usize, usize, &'static [&'static str]) {
         // (versions with a range on a sealed volume, not every slice on one),
         // with the range invariants folded into `short_seal`'s statement and
         // verify age still two statements a unit, now per slice (item 127):
-        // 16 + 8 a unit, no new full scan.
-        Command::Audit => (16 + 8 * LARGE, 8, &["encryption_keys", "h", "v", "w"]),
+        // 16 + 8 a unit, no new full scan. Then review 15 Q5 (B7-2, ADR-0012
+        // item 365): ONE more statement over the whole catalog, the volumes
+        // whose newest full readback failed (`last_verify_failed`), each
+        // volume's newest session reached by the session index: 17 + 8 a
+        // unit, no new full scan (measured 260 -> 261 statements at 40
+        // units, 1220 -> 1221 at 200).
+        Command::Audit => (17 + 8 * LARGE, 8, &["encryption_keys", "h", "v", "w"]),
         // Per unit by design today: the unit list, then for each unit
         // under the root its policy (`policy::resolve`) and its copy count
         // — three statements a unit.

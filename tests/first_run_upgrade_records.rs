@@ -250,7 +250,8 @@ impl Real {
 for a; do
   case "$a" in
     --version) echo "tapectl 2.4.0 (v2.4.0, 0123abcd)"; exit 0 ;;
-    status) echo "{{\"interrupted\": ${{STUB_INTERRUPTED:-[]}}}}"; exit 0 ;;
+    status) [ -n "${{STUB_STATUS+x}}" ] && {{ printf '%s' "$STUB_STATUS"; echo "${{STUB_STATUS_ERR:-}}" >&2; exit "${{STUB_STATUS_EXIT:-0}}"; }}
+      echo "{{\"interrupted\": ${{STUB_INTERRUPTED:-[]}}}}"; exit 0 ;;
   esac
 done
 case "$1 $2" in
@@ -319,6 +320,23 @@ fn step_9_refuses_a_kit_directory_it_must_not_chown() {
     let real = Real::new();
     std::fs::create_dir_all(real.p("h/notes")).unwrap();
     std::fs::write(real.p("h/notes/a.txt"), "mine").unwrap();
+    std::fs::create_dir_all(real.p("h/locked")).unwrap();
+    std::fs::write(real.p("h/locked/secret"), "root's").unwrap();
+    /// Gives the locked directory back on the way out, a failed assertion
+    /// included, so the scratch directory can be removed.
+    struct Unlock(std::path::PathBuf);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _unlock = Unlock(real.p("h/locked"));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(real.p("h/locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+    }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/first-run.sh");
     let step9 = |kit: &Path| {
         let tapectl = real.p("bin/tapectl");
@@ -347,7 +365,13 @@ fn step_9_refuses_a_kit_directory_it_must_not_chown() {
             "is your home or a directory above it",
         ),
         (real.p("h/notes"), "is not empty and holds no Heir Kit"),
+        // Review 15 delta w1-setup-1: a directory you cannot list (a
+        // root-only one such as /root) is not taken for an empty one.
+        (real.p("h/locked"), "you cannot list"),
     ] {
+        if kit.ends_with("locked") && std::fs::read_dir(&kit).is_ok() {
+            continue; // root lists any directory: nothing to refuse
+        }
         let o = step9(&kit);
         let text = out_err(&o);
         assert_eq!(o.status.code(), Some(1), "{kit:?}: {text}");
@@ -442,4 +466,54 @@ fn upgrade_preflight_refuses_an_interrupted_write_session() {
     let text = out_err(&o);
     assert!(!text.contains("is interrupted"), "{text}");
     assert!(text.contains("Upgrade step 2"), "{text}");
+
+    // Review 15 delta w1-setup-3: the preflight fails closed. A status that
+    // could not tell (`interrupted` null: the catalog busy, exit 75, or
+    // unreadable, exit 2) or an answer that is not JSON refuses, naming why,
+    // before step 2; it never goes on silently.
+    let refused = |status: &str, exit: &str, err: &str, why: &[&str]| {
+        let _ = std::fs::remove_file(real.p("calls"));
+        let _ = std::fs::remove_dir_all(real.p("state"));
+        let o = real.run(
+            &repo.join("scripts/first-run.sh"),
+            &[
+                "--upgrade",
+                "--home",
+                home.to_str().unwrap(),
+                "--backup-dir",
+                backup.to_str().unwrap(),
+            ],
+            &[
+                ("TAPECTL_INSTALL_BIN", tapectl.to_str().unwrap()),
+                ("STUB_STATUS", status),
+                ("STUB_STATUS_EXIT", exit),
+                ("STUB_STATUS_ERR", err),
+            ],
+        );
+        let text = out_err(&o);
+        assert_eq!(o.status.code(), Some(1), "{status}: {text}");
+        for w in why {
+            assert!(text.contains(w), "{status}: {w:?} in {text}");
+        }
+        assert!(!text.contains("Upgrade step 2"), "{status}: {text}");
+        assert!(!real.calls().contains("db backup"), "{}", real.calls());
+    };
+    refused(
+        r#"{"interrupted": null, "error": "opening the catalog: database is locked", "exit_code": 75}"#,
+        "75",
+        "",
+        &["busy", "database is locked", "when the timer is done"],
+    );
+    refused(
+        r#"{"interrupted": null, "error": "opening the catalog: file is not a database", "exit_code": 2}"#,
+        "2",
+        "",
+        &["could not tell", "file is not a database"],
+    );
+    refused(
+        "",
+        "70",
+        "error: the config does not load",
+        &["could not read", "the config does not load"],
+    );
 }

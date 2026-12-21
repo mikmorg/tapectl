@@ -1034,7 +1034,8 @@ fn snapshot_to_stage(
                              releasing them is what would make it unrecoverable. \
                              Reload the same cartridge and resume it, or write these \
                              slices to another volume. Only give them up on purpose \
-                             (`tapectl volume abort`, then `stage clean --force`) \
+                             (`tapectl volume abort`, then `tapectl stage clean --unit {name} \
+                             --version {v} --force`) \
                              once you have decided the interrupted write is not \
                              worth finishing."
                         )
@@ -1649,6 +1650,17 @@ mod tests {
         assert!(
             !msg.contains("copy floor"),
             "the copy floor is not why a clean leaves this one alone: {msg}"
+        );
+        // Review 15 delta w1-catalog-2: the release is scoped to this unit
+        // and version, never the bare `--force` that releases every staged
+        // set (other volumes' interrupted sessions included).
+        assert!(
+            msg.contains("`tapectl stage clean --unit unit1 --version 1 --force`"),
+            "the release names the unit and version: {msg}"
+        );
+        assert!(
+            !msg.contains("`stage clean --force`"),
+            "never the bare --force: {msg}"
         );
     }
 

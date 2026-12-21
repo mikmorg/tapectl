@@ -57,9 +57,13 @@
 //! `pending`, and nothing after K is read. A full seal rebuilds as before.
 //!
 //! **It inserts only what is missing, and never edits what it finds.** Run it
-//! over ten cartridges in any order, twice, and the result is the same
-//! catalog. This is what makes a rebuild safe to run against a catalog that
-//! is damaged rather than absent: it can only ever add.
+//! over ten cartridges twice and it adds nothing the second time. This is
+//! what makes a rebuild safe to run against a catalog that is damaged rather
+//! than absent: it can only ever add. The order matters in one way: a unit's
+//! name and owner are the first tape's. Tapes written before and after a
+//! `unit rename` or a `tenant reassign` disagree; a later tape that does is
+//! reported ([`RebuildReport::units_disagreeing`], review 15 Q12, ADR-0012
+//! item 365) and the rebuild exits 1, and the operator settles it by hand.
 //!
 //! **A unit is its uuid** (ADR-0012 item 249, #527). A tape's unit is found
 //! in the catalog by its uuid, under whatever name the catalog now gives it
@@ -176,6 +180,14 @@ pub struct RebuildReport {
     /// the rest of the tape rebuilt. Listed on every run, a re-run that
     /// changes nothing included, until the name is free.
     pub refused_units: Vec<RefusedUnit>,
+    /// The tape's units the catalog already holds (by uuid) under another
+    /// name or owner than this tape gives (review 15 Q12, SC2-1, ADR-0012
+    /// item 365): tapes written before and after a `unit rename` or a
+    /// `tenant reassign` disagree, and a rebuild keeps what it finds (#158),
+    /// so the catalog holds the first tape's. Reported, never edited; the
+    /// operator settles each by hand. Listed on every run, a re-run that
+    /// changes nothing included.
+    pub units_disagreeing: Vec<DisagreeingUnit>,
     /// Tenant envelopes no copy of which could be read (issue #451), one
     /// description each (kind, position, the backup's position, why). The
     /// rebuild went on without them only because the operator envelope's
@@ -513,6 +525,53 @@ impl RefusedUnit {
              rename the catalog's unit (`tapectl unit rename {} <new name>`) and run this \
              rebuild again",
             self.unit, self.version, self.tape_uuid, self.unit, self.catalog_uuid, self.unit
+        )
+    }
+}
+
+/// A unit the catalog holds by the tape's uuid, whose catalog name or owner
+/// is not the one this tape gives (review 15 Q12, SC2-1, ADR-0012 item 365).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisagreeingUnit {
+    pub uuid: String,
+    /// The version of the tape's first block of this unit.
+    pub version: i64,
+    pub catalog_name: String,
+    pub tape_name: String,
+    pub catalog_tenant: String,
+    /// The owner this tape names; `None` when no envelope or `catalog.db`
+    /// on it names one (then only the name is compared).
+    pub tape_tenant: Option<String>,
+}
+
+impl DisagreeingUnit {
+    /// What disagrees, both sides, and the way to settle it.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.catalog_name != self.tape_name {
+            parts.push(format!(
+                "this tape names it \"{}\", the catalog \"{}\"",
+                self.tape_name, self.catalog_name
+            ));
+        }
+        if let Some(t) = self
+            .tape_tenant
+            .as_ref()
+            .filter(|t| **t != self.catalog_tenant)
+        {
+            parts.push(format!(
+                "this tape gives it to tenant \"{t}\", the catalog to \"{}\"",
+                self.catalog_tenant
+            ));
+        }
+        format!(
+            "unit \"{}\" (uuid {}, v{} on this tape): {}; the catalog kept its own (a rebuild \
+             never edits what it finds). Whichever tape is newer holds the later ruling: settle \
+             it by hand with `tapectl unit rename` or `tapectl tenant reassign`",
+            self.catalog_name,
+            self.uuid,
+            self.version,
+            parts.join(", and ")
         )
     }
 }
@@ -1161,6 +1220,16 @@ fn rebuild_contacted(
         &media,
         &mut report,
     )?;
+    // Review 15 Q4 (G2-3, ADR-0012 item 365): the provenance event is
+    // written in the transaction that commits the rows, so a run killed
+    // during the slice-header reads below (or a catalog busy at the second
+    // transaction) never leaves rows with no `catalog_rebuild` event, the
+    // anchor a lost write's adoption reads (#360). The second transaction
+    // writes the event's full text once attestation and the to-do lists are
+    // known. A run that recorded no row logs `catalog_rebuild_unchanged`
+    // instead (B4b-5): it attached nothing, so it does not move the
+    // adoption's verify anchor.
+    let event_id = record_event(&tx, &report, volume_id, device_label)?;
     tx.commit()?;
 
     // #478 (item 128): a snapshot this run found `staged` and made `current`
@@ -1224,7 +1293,10 @@ fn rebuild_contacted(
         params![volume_id],
         |r| r.get(0),
     )?;
-    record_event(&tx, &report, volume_id, device_label)?;
+    tx.execute(
+        "UPDATE events SET details = ?1 WHERE id = ?2",
+        params![event_detail(&report, device_label), event_id],
+    )?;
     tx.commit()?;
 
     attested?;
@@ -2100,7 +2172,8 @@ fn unreadable_seal_row_unchanged(
     Ok(conn.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM events
                            WHERE entity_type = 'volume' AND entity_id = ?1 AND id > ?2
-                             AND action NOT IN ('catalog_rebuild', 'verify_quarantined'))
+                             AND action NOT IN ('catalog_rebuild', 'catalog_rebuild_unchanged',
+                                                'verify_quarantined'))
             AND NOT EXISTS(SELECT 1 FROM writes WHERE volume_id = ?1 AND status <> 'aborted')
             AND NOT EXISTS(SELECT 1 FROM write_positions wp
                            JOIN writes w ON w.id = wp.write_id
@@ -2399,7 +2472,29 @@ fn insert_all(
         // here, before anything of it is written, and no copy is counted for
         // it. Only this block: the rest of the tape rebuilds.
         let unit_id = match existing_unit(tx, unit)? {
-            UnitMatch::Uuid(id) => id,
+            UnitMatch::Uuid(id) => {
+                // Review 15 Q12 (SC2-1): compared, reported, never edited.
+                let (catalog_name, catalog_tenant): (String, String) = tx.query_row(
+                    "SELECT u.name, t.name FROM units u JOIN tenants t ON t.id = u.tenant_id
+                     WHERE u.id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let tape_tenant = tenant_of.get(&unit.uuid).cloned();
+                let differs = catalog_name != unit.name
+                    || tape_tenant.as_ref().is_some_and(|t| *t != catalog_tenant);
+                if differs && !report.units_disagreeing.iter().any(|d| d.uuid == unit.uuid) {
+                    report.units_disagreeing.push(DisagreeingUnit {
+                        uuid: unit.uuid.clone(),
+                        version: unit.snapshot_version,
+                        catalog_name,
+                        tape_name: unit.name.clone(),
+                        catalog_tenant,
+                        tape_tenant,
+                    });
+                }
+                id
+            }
             UnitMatch::NameOfAnother { catalog_uuid } => {
                 report.refused_units.push(RefusedUnit {
                     unit: unit.name.clone(),
@@ -3320,15 +3415,44 @@ fn ensure_files(
     Ok(())
 }
 
+/// The action of a rebuild that recorded no row (review 15 Q4, B4b-5,
+/// ADR-0012 item 365): its own, so a re-run that attached nothing never
+/// moves a lost write's verify anchor (`adopt_lost::recorded_evidence` reads
+/// `catalog_rebuild` alone). The ledger still holds the run.
+pub const REBUILD_UNCHANGED_EVENT: &str = "catalog_rebuild_unchanged";
+
 /// Provenance as an `events` row, per ADR-0001 — the catalog is a ledger of
 /// claims, and this records which claims came from a tape rather than from
-/// having done the work.
+/// having done the work. `catalog_rebuild`, or [`REBUILD_UNCHANGED_EVENT`]
+/// when the run recorded no row; returns the event's id, whose text the
+/// rebuild's second transaction completes.
 fn record_event(
     tx: &Connection,
     report: &RebuildReport,
     volume_id: i64,
     device: &str,
-) -> Result<()> {
+) -> Result<i64> {
+    let action = if report.is_noop() {
+        REBUILD_UNCHANGED_EVENT
+    } else {
+        "catalog_rebuild"
+    };
+    crate::db::events::log_event(
+        tx,
+        "volume",
+        volume_id,
+        Some(&report.label),
+        action,
+        None,
+        None,
+        None,
+        Some(&event_detail(report, device)),
+        None,
+    )
+}
+
+/// The `catalog_rebuild` event's text.
+fn event_detail(report: &RebuildReport, device: &str) -> String {
     // The cartridge clause (issue #165): names what File 0's identity
     // resolved to, so the events row — a ledger of claims, ADR-0001 — records
     // WHICH cartridge this rebuild bound as plainly as it already records
@@ -3483,6 +3607,21 @@ fn record_event(
             each.join(", ")
         )
     };
+    // Review 15 Q12 (SC2-1): the units whose catalog name or owner this
+    // tape disagrees with, kept as the catalog has them.
+    let refused_clause = if report.units_disagreeing.is_empty() {
+        refused_clause
+    } else {
+        let each: Vec<String> = report
+            .units_disagreeing
+            .iter()
+            .map(|d| d.describe())
+            .collect();
+        format!(
+            "{refused_clause}; DISAGREES with the catalog, which was left as it is: {}",
+            each.join(" | ")
+        )
+    };
     let detail = format!(
         "catalog rebuild from volume {} (uuid {}) on {}: {} envelope(s) opened; \
          inserted {} tenant(s), {} unit(s), {} snapshot(s), {} stage set(s), {} slice(s), \
@@ -3504,19 +3643,7 @@ fn record_event(
         // A tape without one is refused before anything is recorded.
         "present",
     );
-    crate::db::events::log_event(
-        tx,
-        "volume",
-        volume_id,
-        Some(&report.label),
-        "catalog_rebuild",
-        None,
-        None,
-        None,
-        Some(&detail),
-        None,
-    )?;
-    Ok(())
+    detail
 }
 
 // ── Cartridge identity (issue #165) ──────────────────────────────────────

@@ -17,7 +17,9 @@ pub(crate) mod tests {
 
     use tempfile::TempDir;
 
-    use super::super::fixture::{assert_restored, files, listing, Home, Item, What, BS, TENANT};
+    use super::super::fixture::{
+        assert_restored, files, listing, noise, Home, Item, What, BS, TENANT,
+    };
     use super::super::supply::{Answer, Arrival, Bay, Want};
     use super::super::*;
     use crate::store::TapeStore;
@@ -33,6 +35,9 @@ pub(crate) mod tests {
         Skip,
         /// "stop".
         Stop,
+        /// Load this cartridge, then a signal arrives (Ctrl-C while it
+        /// is read).
+        LoadSignalled(&'static str),
     }
 
     /// A drive and an operator, scripted.
@@ -94,6 +99,11 @@ pub(crate) mod tests {
                 Reply::Enter => Answer::Loaded,
                 Reply::Skip => Answer::Skip,
                 Reply::Stop => Answer::Stop,
+                Reply::LoadSignalled(label) => {
+                    self.physical = Some(label.to_string());
+                    crate::signal::interrupt_this_thread(true);
+                    Answer::Loaded
+                }
             }
         }
     }
@@ -1776,6 +1786,83 @@ pub(crate) mod tests {
         assert_eq!(meta.modified().unwrap(), old, "the recorded time");
     }
 
+    /// Review 15 B4a-2 (ADR-0012 item 365, Q11): a folder recorded 0555 is
+    /// sealed by tar at the end of each run, a cut run's end included. As a
+    /// user who is not root, the cut member's partial file is still removed,
+    /// the run after the cut still makes the files after it in that folder,
+    /// and the repair from another copy still installs into it; the folder
+    /// ends at its recorded mode. (Root writes into any folder: nothing to
+    /// see there.)
+    #[test]
+    fn a_folder_recorded_read_only_takes_the_run_after_a_cut_and_the_repair() {
+        use std::os::unix::fs::PermissionsExt;
+        let root_user = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false);
+        if root_user {
+            eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+            return;
+        }
+        let mut h = Home::new("256K", None, 2);
+        h.unit(
+            TENANT,
+            UNIT,
+            &[
+                Item::file("sub/big.bin", noise(400_000, 7)),
+                Item::file("sub/z-after.txt", b"after the cut\n".to_vec()),
+                Item::file("top.txt", b"top\n".to_vec()),
+            ],
+        );
+        let sub = h.source(UNIT).join("sub");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+        h.stage(UNIT);
+        h.volume(A);
+        h.volume(B);
+        h.write(A);
+        let one = h.stage_set(UNIT, 1);
+        restage(&mut h, "192K");
+        h.write(B);
+        let rows = stage_files::load(&h.conn, one).unwrap();
+        let big = rows.iter().find(|r| r.path == "sub/big.bin").unwrap();
+        assert!(
+            big.last_slice(SLICE_256K) > big.slice,
+            "positive control: the member is a run over slices"
+        );
+        // Its second slice's first chunk: the cut of a run in progress.
+        damage_in(&mut h, A, one, big.slice as i64 + 1, 0);
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        let made = dest.path().join("sub");
+        let _undo = scopeguard_chmod(vec![sub.clone(), made.clone()]);
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            fs::read(made.join("big.bin")).unwrap(),
+            noise(400_000, 7),
+            "the repair installed it"
+        );
+        assert_eq!(
+            fs::read(made.join("z-after.txt")).unwrap(),
+            b"after the cut\n",
+            "the run after the cut made it"
+        );
+        assert_eq!(
+            report
+                .filled
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<Vec<_>>(),
+            ["sub/big.bin"],
+            "only the cut file is filled: {report:?}"
+        );
+        assert_eq!(
+            fs::metadata(&made).unwrap().permissions().mode() & 0o7777,
+            0o555,
+            "the recorded mode"
+        );
+    }
+
     /// Puts 0755 back on the folders when dropped.
     struct Chmod(Vec<PathBuf>);
     impl Drop for Chmod {
@@ -1919,6 +2006,56 @@ pub(crate) mod tests {
         assert_eq!(report.filled.len(), 1);
         assert_eq!(bay.asked_labels(), [B]);
         assert!(!dest.path().join(SCRATCH_NAME).exists());
+    }
+
+    /// Review 15 delta w1-tape-1: a signal during the repair's read of
+    /// another copy names where things are. The repair's own directory is
+    /// removed, so the text never names it nor says to empty it: `restore
+    /// file` says nothing was placed in `--to`, `restore unit` names the
+    /// destination the first pass restored into.
+    #[test]
+    fn a_signal_during_the_repair_read_names_the_real_destination() {
+        let (mut h, one, _two) = two_stagings();
+        damage_in(&mut h, A, one, 3, 1);
+        let file = lost_in_chunk(&h, one, SLICE_256K, 3, 1)
+            .into_iter()
+            .find(|p| p.starts_with("alpha-"))
+            .expect("a file lost to the chunk");
+
+        let mut bay = h.bay(A, &[Reply::LoadSignalled(B)]);
+        let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        crate::signal::interrupt_this_thread(false);
+        let e = r.expect_err("the signal ends the restore");
+        assert!(matches!(e, TapectlError::Interrupted(_)), "{e:?}");
+        let text = e.to_string();
+        assert_eq!(bay.asked_labels(), [B], "{text}");
+        assert!(!text.contains(".tapectl-repair"), "{text}");
+        assert!(
+            text.contains(&dest.path().display().to_string()) && text.contains("repair"),
+            "{text}"
+        );
+        assert!(!dest
+            .path()
+            .join(super::super::fill::repair_dir_name(0))
+            .exists());
+
+        let mut bay = h.bay(A, &[Reply::LoadSignalled(B)]);
+        let (r, dest) = h.restore(
+            UNIT,
+            What::File(&file),
+            A,
+            &RestoreOptions::default(),
+            &mut bay,
+        );
+        crate::signal::interrupt_this_thread(false);
+        let text = r.expect_err("the signal ends the restore").to_string();
+        assert_eq!(bay.asked_labels(), [B], "{text}");
+        assert!(!text.contains(".tapectl-repair"), "{text}");
+        assert!(
+            text.contains(&format!("Nothing was placed in {}", dest.path().display())),
+            "{text}"
+        );
+        assert!(!dest.path().join(&file).exists());
     }
 
     // ── cost: what a swap costs the tapes (issue #416's discipline, #480) ──

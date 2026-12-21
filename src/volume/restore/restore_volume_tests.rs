@@ -19,7 +19,7 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 
 use super::fixture::{assert_restored, copy_of, noise, Home, Item, What, DEVICE, TENANT};
-use super::repair_tests::tests::TestBay;
+use super::repair_tests::tests::{Reply, TestBay};
 use super::{
     plan_units, restore_unit_from_loaded_store, restore_units, restore_units_from_bay,
     restore_units_from_loaded_store, unit_requests, units_on_volume, RestoreDrive, RestoreOptions,
@@ -441,6 +441,115 @@ fn a_failed_unit_of_a_set_is_given_the_command_that_restores_it_alone() {
         "{lines:#?}"
     );
     assert_eq!(lines.last().unwrap(), "2 of 3 units restored from FD-2");
+}
+
+/// The three units of [`three`], each written to both `first` and `second`.
+fn three_on_two(first: &str, second: &str) -> Home {
+    let mut h = Home::new("64K", None, 2);
+    for (name, items) in [
+        ("ua", vec![Item::file("a.txt", b"alpha".to_vec())]),
+        ("ub", vec![Item::file("b.bin", noise(120_000, 2))]),
+        ("uc", vec![Item::file("c.txt", b"charlie".to_vec())]),
+    ] {
+        h.unit(TENANT, name, &items);
+        h.stage(name);
+    }
+    h.volume(first);
+    h.volume(second);
+    h.write(first);
+    h.write(second);
+    h
+}
+
+/// Review 15 B4a-1 (ADR-0012 item 365, Q10): "stop" at a cartridge prompt
+/// ends the SET, not only the unit. The drive was released to ask, so no
+/// later unit has a cartridge to read from: each is reported not attempted,
+/// with no `restores` row and no directory, and the run ends through the
+/// set's report (the failure exit), never a panic on the released drive.
+#[test]
+fn stop_at_a_cartridge_prompt_ends_the_set_and_the_rest_are_not_attempted() {
+    let mut h = three_on_two("SP-1", "SP-2");
+    damage_first_slice(&mut h, "SP-1", "ub");
+    let root = TempDir::new().unwrap();
+    let mut bay = h.bay("SP-1", &[Reply::Stop]);
+    let report = run_set(
+        &h,
+        "SP-1",
+        &requests(&["ua", "ub", "uc"], root.path()),
+        false,
+        &mut bay,
+    )
+    .unwrap();
+    assert_eq!(
+        bay.asked_labels(),
+        ["SP-2"],
+        "positive control: the copy on SP-2 is asked for: {report:?}"
+    );
+    assert!(report.units[0].error.is_none(), "{report:?}");
+    let ub = report.units[1].error.as_deref().unwrap_or_default();
+    assert!(ub.contains("stopped at the operator's request"), "{ub}");
+    assert!(
+        !report.units[2].attempted && report.units[2].error.is_none(),
+        "uc is not attempted: {report:?}"
+    );
+    assert!(!root.path().join("uc").exists(), "uc was not begun");
+    let outcomes: Vec<String> = rows(&h.conn)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.outcome)
+        .collect();
+    assert_eq!(outcomes, ["ok", "failed"]);
+    let lines = units_report_lines(&report);
+    let not = lines
+        .iter()
+        .find(|l| l.starts_with("not attempted \"uc\""))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert!(!not.contains("--fail-fast"), "{not}");
+    assert!(
+        not.contains("the restore was stopped at unit \"ub\""),
+        "{not}"
+    );
+    assert_eq!(lines.last().unwrap(), "1 of 3 units restored from SP-1");
+}
+
+/// Review 15 B4a-1: a signal ends the set where it is. The flag stays set,
+/// so every later unit would only fail at its first check with a false
+/// "may now hold a partial restore": they are not attempted instead, with
+/// no row and no directory made.
+#[test]
+fn a_signal_ends_the_set_and_the_rest_are_not_attempted() {
+    let h = three("SG-1");
+    let root = TempDir::new().unwrap();
+    let mut bay = h.bay("SG-1", &[]);
+    crate::signal::interrupt_this_thread(true);
+    let report = run_set(
+        &h,
+        "SG-1",
+        &requests(&["ua", "ub", "uc"], root.path()),
+        false,
+        &mut bay,
+    );
+    crate::signal::interrupt_this_thread(false);
+    let report = report.unwrap();
+    assert!(report.units[0].error.is_some(), "{report:?}");
+    for u in &report.units[1..] {
+        assert!(!u.attempted && u.error.is_none(), "{report:?}");
+        assert!(
+            !root.path().join(&u.unit_name).exists(),
+            "{} was not begun",
+            u.unit_name
+        );
+    }
+    assert_eq!(rows(&h.conn).unwrap().len(), 1);
+    let lines = units_report_lines(&report);
+    let not = lines
+        .iter()
+        .find(|l| l.starts_with("not attempted \"ub\""))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert!(
+        not.contains("the restore was stopped at unit \"ua\""),
+        "{not}"
+    );
 }
 
 /// Everything that can be refused without the tape is refused for the WHOLE

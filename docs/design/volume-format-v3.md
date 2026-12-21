@@ -577,9 +577,10 @@ The `#` notes above are for this document; they are not in the file.
 names, tenant or unit names, plaintext-content hashes (`sha256_plain`), key
 fingerprints, or a user or group id or name (invariant 3 of the plan). Permitted in
 plaintext: per-file **on-tape byte sizes** and per-file **ciphertext hashes**
-(`sha256_encrypted`): structural facts, not attributable to any tenant (no plaintext
+(`sha256_encrypted`): structural facts, not attributable to a named tenant (no plaintext
 file carries a tenant identity; a `data_slice` or `tenant_envelope` entry is labelled
-only by kind) and computable by anyone holding the tape. The plaintext hashes exist
+only by kind; a tenant envelope and its slices can be grouped by recipient count, never
+named) and computable by anyone holding the tape. The plaintext hashes exist
 **solely to verify tape integrity** (the keyless chain, §5, §6) and are never content
 claims.
 
@@ -592,6 +593,11 @@ claims.
   This is finer than the per-unit signal and is accepted.
 - **A compressed slice's size on tape follows how well it packed** (item 284), and is
   accepted.
+- **How many keys each encrypted file is sealed to** (ADR-0012 item 365, Q27). Every age
+  file's header carries one plaintext recipient stanza per recipient, so anyone holding the
+  tape can count each envelope's and each slice's recipients. Files sealed to sets of
+  different sizes can be told apart and grouped, so which slices go with which envelope is
+  inferable; whose they are is not. Accepted.
 - File 1's disclosure section states these inferences plainly.
 
 **Envelope ordering.** Because the front index publishes a ciphertext hash per position,
@@ -600,7 +606,9 @@ write path orders the tenant envelopes by a **deterministic permutation seeded b
 `volume_uuid`**: deterministic so Layout construction stays reproducible
 (`layout-session.md`), seeded so the order is not the raw `tenant_id` sequence. The
 tenant backups (§1.3) repeat the primaries' permuted order, and each carries its
-primary's hash, so a backup is linkable to its primary and to nothing else.
+primary's hash, so a backup is linkable to its primary and to nothing else. The
+permutation hides only the `tenant_id` order; it does not stop grouping by recipient count
+(above).
 
 **The ciphertext-hash relaxation** (decision D4 of 2026-07-21) stands: a hash of age
 ciphertext is a hash of pseudorandom AEAD output, reveals nothing about plaintext, is not
@@ -678,7 +686,9 @@ xattrs too, while `--acls` alone stores the text ACL record and no xattr record.
 - `--numeric-owner` (item 270): a member's owner and group are stored by number only; the
   header's user and group name fields are empty.
 - `--xattrs --xattrs-exclude='system.posix_acl_*'` (with `preserve_xattrs`): extended
-  attributes are kept, and the raw ACL attribute is not among them.
+  attributes are stored, and the raw ACL attribute is not among them. A restore with GNU
+  tar's `--xattrs` (tapectl's and RESTORE.sh's) gives back only `user.*`; `security.*` and
+  `trusted.*` stay on the tape and are not set (ADR-0012 item 365, Q11 ruling (a)).
 - `--acls` (with `preserve_acls`): an ACL is stored
   **once**, in the text record (`SCHILY.acl.access`,
   `SCHILY.acl.default`), with every qualifier a number (items 273, 274; measured by T0.1,

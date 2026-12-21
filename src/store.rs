@@ -1686,8 +1686,13 @@ where
         ) {
             if r.passed.get(&position).map(String::as_str) == Some(want) {
                 files_checked += 1;
-                files_passed += 1;
-                passed(position, want);
+                // Review 15 delta w1-tape-3 (= w2-core-3), as the fresh read
+                // below: a position the Layout diff disputes is a failed
+                // file only, and its checkpoint is not recorded again.
+                if !mismatches.iter().any(|m| m.position == position) {
+                    files_passed += 1;
+                    passed(position, want);
+                }
                 continue;
             }
         }
@@ -5746,6 +5751,61 @@ impl Store for Planted {
             .is_empty());
         assert!(fake.ops().contains(&Op::Read(5)), "{:?}", fake.ops());
         assert!(!fake.ops().contains(&Op::Read(4)), "{:?}", fake.ops());
+    }
+
+    /// Review 15 delta w1-tape-3 (= w2-core-3), #44's residual on the resume
+    /// arm: a checkpoint at a position the Layout diff disputes (left by an
+    /// earlier readback against a catalog layout that agreed) counts as one
+    /// failed file, never also a pass, and is not checkpointed again.
+    #[test]
+    fn a_resumed_checkpoint_at_a_disputed_position_counts_as_failed_only() {
+        let (layout, mem) = build_confirm_fixture_with(None, 3);
+        let checkpoints = interrupted_readback(&layout, &mem.files, 5);
+        assert!(
+            checkpoints.passed.contains_key(&4),
+            "positive control: position 4 was checkpointed clean"
+        );
+        let mut disputed = layout.clone();
+        let slice = disputed
+            .entries
+            .iter_mut()
+            .find(|e| e.position == 4)
+            .unwrap();
+        slice.size_bytes = slice.size_bytes.map(|s| s + 1);
+
+        let reported = std::cell::RefCell::new(Vec::new());
+        let record = |c: Checkpoint<'_>| reported.borrow_mut().push(c.position);
+        let (mut store, _fake) = tape_over(mem.files.clone());
+        let plan = ConfirmPlan::new(Tier::Integrity)
+            .with_order(ReadOrder::SealLast)
+            .resuming(Some(&checkpoints))
+            .checkpointing(&record);
+        let evidence = store.confirm_with(&disputed, plan).unwrap();
+        assert!(
+            evidence
+                .mismatches
+                .iter()
+                .any(|m| m.position == 4 && m.kind == MismatchKind::NavigationDisagreement),
+            "{:?}",
+            evidence.mismatches
+        );
+        let failed = crate::volume::verify::failed_files(&evidence);
+        assert_eq!(failed, 1, "{:?}", evidence.mismatches);
+        assert_eq!(
+            evidence.files_passed as usize + failed,
+            evidence.files_checked as usize,
+            "passed + failed never exceeds checked"
+        );
+        assert!(
+            !reported.borrow().contains(&4),
+            "a disputed checkpoint is not recorded again: {:?}",
+            reported.borrow()
+        );
+        assert!(
+            reported.borrow().contains(&5),
+            "positive control: an undisputed one is: {:?}",
+            reported.borrow()
+        );
     }
 
     /// Issue #397's other acceptance criterion: the read order changes the

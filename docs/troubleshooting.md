@@ -1957,8 +1957,8 @@ instead.
 ```text
 error: volume "<label>" failed pre-write validation: stage set <id> for unit '<unit>' was encrypted without the
 current escrow recipient (<reason>) — its slices cannot be recovered with the escrow key; re-stage it: tapectl
-stage clean --force (releases the old set), then tapectl stage create <unit> --version <snapshot version>
-(ADR-0005)
+stage clean --unit <unit> --version <snapshot version> --force (releases the old set), then tapectl stage create
+<unit> --version <snapshot version> (ADR-0005)
 ```
 
 The set was staged before this archive's escrow recipient existed, or for a
@@ -2584,8 +2584,10 @@ The volume's **condition** becomes `quarantined` (its **status** stays
 missing copies. A volume that was already quarantined and fails again prints
 `volume "<label>" was ALREADY quarantined; this verify confirms it — <n> of
 <m> failures prove the medium is bad.` and exits 2 as well. The whole
-procedure, which stages each unit from its source or a surviving tape before it
-reads anything off this one, is the operator guide's [A tape failed or is
+procedure, which stages each unit from its source and reads a tape-only unit
+back from a surviving tape before it reads anything off this one (an active or
+missing unit whose folder is gone is skipped as one that cannot be staged), is
+the operator guide's [A tape failed or is
 lost](operator-guide.md#a-tape-failed-or-is-lost). When this tape holds the only
 copy of a unit whose source is gone, salvage what still reads, write it to a new
 cartridge, then retire the volume:
@@ -2817,7 +2819,10 @@ With `--fail-fast` the first failure ends the pass, and the units after it
 are reported `not attempted (--fail-fast)`. A destination that fills ends the
 pass the same way without `--fail-fast` (see "The restore is INCOMPLETE: the
 destination is full" below): the units after it are reported `not attempted
-(the destination filled at unit "<name>")`.
+(the destination filled at unit "<name>")`. So does "stop" at a cartridge
+prompt, or a signal (Ctrl-C, a hangup): the units after it are reported `not
+attempted (the restore was stopped at unit "<name>")`; continue with the command
+printed under the unit that stopped, adding the units after it.
 
 A unit that cannot be planned at all (see the sections above) is known before the
 drive is opened. It is listed `FAILED` with its reason, first in the report, and
@@ -3150,7 +3155,9 @@ work directory about twice the largest slice. Where the disk has room for a thir
 slice, the script reads the next slice off the tape while it decrypts one, which is
 faster; without that room it reads one slice at a time and says nothing about it.
 The work directory is made inside `--to` (`.tapectl-work.` and some letters) for a
-restore, and under `$TMPDIR` (default `/tmp`)
+restore (a run killed outright, by `kill -9` or a power cut, cannot remove it; the
+next restore into that `--to` removes it and says so, since it holds what that run
+decrypted), and under `$TMPDIR` (default `/tmp`)
 for the modes that only read; `--work DIR` puts it on another disk. The script measures
 this after it has picked the version and before it reads any slice. Free space, or
 choose a larger disk with `--to` or `--work`. `--no-space-check` skips the check, for a
@@ -3301,6 +3308,43 @@ Nothing on the tape is harmed. With tapectl at hand, any tapectl command that
 opens a tape in the drive clears it too (`tapectl volume identify`), and
 `tapectl drive status` shows whether it is on (`LBP page:  ARMED`) without
 changing it. The Heir Kit's cover sheet says the same.
+
+### RESTORE.sh: the device is refused (`REWINDING`, `Permission denied`)
+
+```text
+FATAL: /dev/st0 is a REWINDING tape device (/dev/st0): it rewinds the tape each time a command ends, …
+FATAL: cannot open /dev/nst0: /dev/nst0: Permission denied
+```
+
+A rewinding device (`/dev/stN`, or a `by-id` link without `-nst` that points at
+one) undoes every move along the tape, so every read would start again at File 0.
+RESTORE.sh refuses it before it reads anything and names the device to use:
+`/dev/nstN`, or the `ls -l /dev/tape/by-id/` entry ending `-nst`.
+
+`Permission denied` is this user's access to the device, not the drive or the
+tape: the device belongs to a group, usually `tape` (`ls -l /dev/nst0` shows
+it). Add the user to it (`sudo usermod -aG tape $USER`, then log out and in
+again), or run the script under sudo with your `PATH` kept:
+`sudo env PATH="$PATH" TAPE_DEVICE=/dev/nst0 ./RESTORE.sh …`. sudo replaces
+`PATH` with the system's, which drops a newer `age` put first on it (the Heir
+Kit's); every refusal about `age` under sudo says so.
+
+### RESTORE.sh: `cannot run on this computer`, `the decompressor … failed on this computer`
+
+```text
+FATAL: the age at /home/heir/kit/age cannot run on this computer (status 126: … Exec format error); `uname -m` says aarch64. Nothing on the tape has been called damaged.
+```
+
+An `age` built for another machine (the Heir Kit's is x86_64 Linux), or one that
+cannot find its libraries, is refused before any envelope is read: nothing on the
+tape is called damaged. Use an age built for this computer and put its directory
+first on `PATH`. In the same way, a decompressor (`gzip`, `xz`, `zstd`) that fails
+on this computer while age gave it authenticated bytes leaves the slice out with
+`the decompressor (zstd) failed on this computer`, and the closing `RESTORE
+INCOMPLETE` says another copy will not help: install a working one and run the
+same command into the same `--to`, which continues from the damaged-file list.
+`XZ_DEFAULTS` and `XZ_OPT` in the environment are ignored (a memory limit set
+there would refuse a slice that is not damaged).
 
 ### RESTORE.sh: `missing required tool(s)`
 
@@ -3625,6 +3669,8 @@ below) run only for a whole-archive audit, not with `--unit`. The `short_seal` f
 | `policy_unresolvable` | violation | `policy could not be resolved (<why>); no per-unit check ran for this unit` | The unit's policy chain (dotfile > archive set > `[defaults]`) is broken, so the audit skips **every** per-unit check for this unit, not only the four the message names (`copy_count`, `location_presence`, `verify_age`, `encryption`): this finding is all it reports for the unit, and `no_archive` never runs for it either. The `fix:` line names the layer at fault: the unit's `.tapectl-unit.toml`, its archive set, or `[defaults]`. |
 | `dirty` | warning | `source has drifted since last archive (<a> added, <r> removed, <m> modified)` | The source moved on after its last snapshot. This is routine. Fix: `snapshot create`, `stage create`, `volume init`, then `volume write`, as the `fix:` line spells out. |
 | `dirty` | violation | `dirty scan could not run (<error>)` | tapectl could not even read the source to compare it (permissions, a missing path). Fix the access or the unit's dotfile. |
+| `released_unwritten` | warning | `` v<n>, the newest version, was staged and its staging released before any write: the source matches it but no tape holds it, and `snapshot create` makes nothing new for it `` | From 2.5.0 (review 15 Q5). The unit has an older version on tape, and its newest was staged, then released unwritten (`stage clean --force`). The dirty scan calls the source unchanged, because it equals that newest version, so nothing else names it. Fix: `tapectl stage create <unit> --version <n>`, then write it, as the `fix:` line says. |
+| `source_missing` | warning | `the source folder <path> is not there: the copies on tape are all there is of this unit, and nothing new can be staged from it` | From 2.5.0 (review 15 Q5). A `missing` unit (`collection sync` found its folder gone), or an `active` one whose recorded folder is not there (a unit from `unit init` outside any collection is never marked `missing`). A folder that cannot be looked at is `dirty`'s violation instead. Fix: put the folder back or mount its disk (then `collection sync` for a collection's unit); if it is gone for good, `tapectl unit mark-tape-only <unit>`. |
 | `no_archive` | warning | `never archived`, or `never written to tape (…)` as `copy_count` words it | A unit no tape holds, reported here only where `copy_count` does not report it: a copy floor of 0. (A unit whose policy could not be resolved gets only `policy_unresolvable`: every per-unit check is skipped for it, `no_archive` included.) Any other unit never written is `copy_count`'s, at 0 copies, so it is reported once (1.9.0). Fix: as the `fix:` line spells out, the one copy loop after a snapshot and a stage where nothing is staged. |
 | `verify_age` | warning | `not verified within <d> days (last: <date or never>)` | Always: 365 days unless the unit's archive set or `[defaults] verify_interval_days` says otherwise (1.2.0; `tapectl config check` prints the value in force). A unit with a copy and no full readback at all shows `(last: never)`, and so does every unit just written with a quick confirm: that is expected, and it clears when a full `volume verify` passes (or the write used `--full-confirm`). Only a full readback counts, dated by when it started (a continued one by its oldest checkpoint). Fix: `volume verify <LABEL>` on a volume holding it. Only a readback of a volume that still counts as a copy (sealed, condition ok, with a completed write of the unit, or from 1.7.0 a range) refreshes the clock (#454). From 1.7.0, for a Version held across cartridges, each slice is dated by the newest full readback among the volumes holding it and the Version by its oldest slice, so a range read yesterday says nothing about the slices on another tape: verify every tape of the span. |
 | `escrow_coverage` | warning | `volume <label> (stage set <id>): <reason> — the current escrow key cannot recover it` | That copy cannot be opened by the escrow key. `coverage unknown …` means a catalog rebuilt from a tape with no recipient list; `catalog rebuild --key <escrow key>` attests it. Otherwise re-stage and rewrite, or accept that only the original recipients can open it. |
@@ -3637,6 +3683,7 @@ below) run only for a whole-archive audit, not with `--unit`. The `short_seal` f
 | `drill_age` | warning | `no heir drill is recorded: nothing shows that RESTORE.sh restores a tape with the stock tools alone`, or `the newest recorded heir drill is from <date>, <n> days ago (more than the <m> days of drill_interval_days)` | Silent until a volume holds written bytes. Fix: run `RESTORE.sh` from a sealed tape as an heir would, with the stock tools alone, then `tapectl drill record <label>`. The interval is `[defaults] drill_interval_days` (365 when unset). |
 | `no_full_verify` | warning | `volume "<label>" is sealed with no full readback recorded — its write confirmed the front index and seal only` | A write's confirm reads back only the front index and the seal marker unless `--full-confirm` was given (ADR-0012, 2026-10-06), so this volume counts as a copy with none of its data read back yet. Fix: `tapectl volume verify <label>` (full, the default); a passing one clears it, a `--quick` one does not. |
 | `volume_verify_age` | warning | `volume "<label>" (cartridge <barcode>, at <place>) was last read back in full on <date>, <n> days ago: past the <d>-day verify interval of the unit on it with the shortest one, whatever the unit's other copies show` | The per-volume clock (#454): `verify_age` is satisfied by the newest readback of any copy, so a fresh home copy would hide a stale offsite one. The interval is the shortest resolved `verify_interval_days` among the units on the volume (an archive set's, else `[defaults]`, 365 days when that is absent). A volume never read back in full is `no_full_verify`'s alone. Fix: fetch the cartridge from the place named and run `tapectl volume verify <label>`. |
+| `last_verify_failed` | warning | `` volume "<label>"'s newest full readback, started <date>, failed (<f> of <c> slices failed): an older pass no longer vouches for it. The copy still counts `` | From 2.5.0 (review 15 Q5). A failed full verify that did not prove the medium bad leaves the volume a copy (no quarantine), and an older passing readback would keep `no_full_verify`, `volume_verify_age` and `verify_age` quiet. The newest full readback that passed or failed, by start time, is the one judged. Fix: clean the drive, then `tapectl volume verify <label>`; a pass clears it. |
 | `tape_alert` | warning | `volume "<label>": the drive raised a TapeAlert — <n> <flag>; … — at <time> during "<command>" with cartridge <barcode> loaded on drive <serial>`, or, for a cleaning or drive flag, `drive "<serial>": the drive raised a TapeAlert about itself — <n> <flag>; … — at <time> during "<command>" with cartridge <barcode> loaded` | A contact with this volume, or with the cartridge it is on (a [`drive poll`](operator-guide.md#the-daily-drive-poll) included), read page 0x2E with a flag raised, not before the volume's last passed full verify started (an alert raised during a readback, its own included, is not answered by it). Retired, erased and quarantined volumes are not named; an `initialized` one an interrupted write left is. A warning, never a violation: the volume still counts as a copy. Each flag goes where `report health` puts it: a medium flag ("Media") or one that does not say ("Read failure") is about each live volume on the cartridge, and its fix is `tapectl volume verify <label>` — a pass clears it; a failure quarantines the volume and the copy checks take over. A cleaning flag (TapeAlert 20-23) or a drive flag ("Drive temperature", "Hardware A") is about the drive: one finding, `drive:<serial>` (`drive:unknown` when no contact named it), whose fix is what the flag asks — `clean the drive: nothing is wrong with the data` for 20 and 21, the cleaning cartridge for 22 and 23, `THE DRIVE is failing: …` for a drive flag. The action then says what clears it: for 20 and 21, insert a cleaning cartridge, then record it with `tapectl drive cleaned`; for the other flags, a passed full `tapectl volume verify <label>` of each volume they were raised with (on `drive:unknown` every flag, since no recorded cleaning answers a drive no contact named). Flags 20 and 21 clear when `tapectl drive cleaned` records a cleaning of that drive at or after the sighting (ADR-0012 items 349 and 350); a cleaning before it, or of another drive, does not answer them. Flags 22 and 23 are raised when a cleaning did not happen, so a recorded cleaning does not answer them. They and a drive flag stay until the volumes' passed full verifies answer them, as a volume's flag does; a cleaning never answers them. `report health` lists every sighting. |
 | `completed_past_ending` | warning | `` volume "<label>" ended after tape file <k>, but <n> writes on it recorded `completed` have a slice past that (up to file <m>): those units are not on this tape whole, yet they count as copies `` | A `short_seal` invariant (1.6.0). A unit with a slice past where the tape ended is not on it whole, but the catalog counts it as a copy, so its copy count is too high. Confirm, `catalog rebuild` and the adoption of a lost write never leave this, nor any of the rows below: each means the catalog was edited around tapectl, or a bug. Fix: `tapectl volume verify <label>` (the `fix:` line): a full verify reads the tape's seal and names any disagreement with the catalog (`ended_after_disagrees`); report the finding. |
 | `completed_without_every_slice` | warning | `` volume "<label>" has <n> writes recorded `completed` that lack a `written` position of some slice of their set: a `completed` write is a copy of every slice, 1 to N, so those units count copies that do not exist `` | A `short_seal` invariant (ADR-0012 item 288: a set is `completed` only when every slice of it is on the tape). Fix: as for `completed_past_ending`. |

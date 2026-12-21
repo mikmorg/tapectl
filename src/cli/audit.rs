@@ -352,6 +352,21 @@ const CHECKS: &[Check] = &[
         },
     },
     Check {
+        // Review 15 Q5 (B7-3, ADR-0012 item 365): a unit whose source folder
+        // is gone. `collection sync` marks a collection's unit `missing`; a
+        // unit from `unit init` outside any collection stays `active` with
+        // its folder gone, and the dirty scan calls that clean. Either way
+        // the tapes are all there is, and nothing else says so. A warning.
+        // A `tape_only` unit has no source by design: the row names it for
+        // the #138 scope rule and finds nothing there.
+        name: "source_missing",
+        scope: Scope::PerUnit {
+            statuses: ACTIVE_TAPE_ONLY_MISSING,
+            needs_policy: false,
+            run: check_source_missing,
+        },
+    },
+    Check {
         name: "encryption",
         scope: Scope::PerUnit {
             statuses: ACTIVE_TAPE_ONLY_MISSING,
@@ -423,6 +438,14 @@ const CHECKS: &[Check] = &[
         name: "volume_verify_age",
         scope: Scope::Archive {
             run: check_volume_verify_age,
+        },
+    },
+    Check {
+        // Review 15 Q5 (B7-2, ADR-0012 item 365): a volume whose newest full
+        // readback failed, which an older pass would otherwise keep fresh.
+        name: "last_verify_failed",
+        scope: Scope::Archive {
+            run: check_last_verify_failed,
         },
     },
     Check {
@@ -1632,7 +1655,7 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
             // staged, and an older version is on tape, so `copy_count` is
             // satisfied and nothing else names it. A unit with no current
             // version is `copy_count`'s (or `no_archive`'s), as `new` is.
-            let version = crate::unit::content_match::latest_snapshot(ctx.conn, unit.id)?
+            let version = crate::unit::content_match::latest_live_snapshot(ctx.conn, unit.id)?
                 .map(|(_, v, _)| v)
                 .unwrap_or_default();
             f.warnings.push(AuditFinding {
@@ -1648,6 +1671,23 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
                     Dest::ANYWHERE.write_new()
                 ),
             });
+        } else if row.state == "clean" {
+            if let Some(version) = released_unwritten(ctx.conn, unit)? {
+                f.warnings.push(AuditFinding {
+                    unit: unit.name.clone(),
+                    check: "released_unwritten".into(),
+                    message: format!(
+                        "v{version}, the newest version, was staged and its staging released \
+                         before any write: the source matches it but no tape holds it, and \
+                         `snapshot create` makes nothing new for it"
+                    ),
+                    action: format!(
+                        "tapectl stage create {0} --version {version} && {1}",
+                        unit.name,
+                        Dest::ANYWHERE.write_new()
+                    ),
+                });
+            }
         } else if row.state == "unreadable" {
             // Issue #263: the dirty scan itself failed for this unit — a
             // dotfile present but not valid TOML, or one `deny_unknown_fields`
@@ -1670,6 +1710,94 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
                 ),
             });
         }
+    }
+    Ok(f)
+}
+
+/// Review 15 Q5 (B7-1, ADR-0012 item 365): the version of `unit`'s newest
+/// live snapshot when it is `staged`, no stage set of it holds live slices,
+/// no write of it holds slices on any tape, and an older version is
+/// `current` (with none current, it is the first copy's: `copy_count` or
+/// `no_archive` names it through [`Unwritten::StagingReleased`]). `stage
+/// clean --force` is how a staged set is released unwritten. `None` when the
+/// source folder is gone (`source_missing`'s; a re-stage reads the source).
+/// Asked only for a unit the dirty scan calls clean, so a changed unit costs
+/// no statement here.
+fn released_unwritten(conn: &Connection, unit: &Unit) -> Result<Option<i64>> {
+    let Some((snapshot_id, version, status)) =
+        crate::unit::content_match::latest_live_snapshot(conn, unit.id)?
+    else {
+        return Ok(None);
+    };
+    if status != "staged" {
+        return Ok(None);
+    }
+    let source_there = unit.current_path.as_deref().is_some_and(|p| {
+        crate::collection::fingerprint::unit_dir_present(std::path::Path::new(p)).unwrap_or(true)
+    });
+    if !source_there || Unwritten::of(conn, unit)?.is_some() {
+        return Ok(None);
+    }
+    let statuses: Vec<String> = conn
+        .prepare("SELECT status FROM stage_sets WHERE snapshot_id = ?1")?
+        .query_map(params![snapshot_id], |row| row.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if statuses
+        .iter()
+        .any(|s| crate::staging::stage_set_has_live_slices(s))
+    {
+        return Ok(None);
+    }
+    let on_tape: bool = conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM writes w
+                 JOIN stage_sets ss ON ss.id = w.stage_set_id
+                 WHERE ss.snapshot_id = ?1 AND {})",
+            crate::policy::coverage::holds_slices("w")
+        ),
+        params![snapshot_id],
+        |row| row.get(0),
+    )?;
+    Ok((!on_tape).then_some(version))
+}
+
+// Review 15 Q5 (B7-3, ADR-0012 item 365): the source folder is gone. A
+// `missing` unit (`collection sync` found its folder gone) always; an
+// `active` one when its recorded folder is not there, which the dirty scan
+// reads as clean. A folder that cannot be looked at is the dirty scan's
+// `unreadable`, not this. A warning: the tapes still hold every copy.
+fn check_source_missing(
+    _ctx: &Ctx<'_>,
+    unit: &Unit,
+    _policy: Option<&ResolvedPolicy>,
+) -> Result<Findings> {
+    let mut f = Findings::default();
+    let path = unit
+        .current_path
+        .as_deref()
+        .unwrap_or("its recorded folder");
+    let gone = match unit.status.as_str() {
+        "missing" => true,
+        "active" => unit.current_path.as_deref().is_some_and(|p| {
+            !crate::collection::fingerprint::unit_dir_present(std::path::Path::new(p))
+                .unwrap_or(true)
+        }),
+        _ => false,
+    };
+    if gone {
+        f.warnings.push(AuditFinding {
+            unit: unit.name.clone(),
+            check: "source_missing".into(),
+            message: format!(
+                "the source folder {path} is not there: the copies on tape are all there is \
+                 of this unit, and nothing new can be staged from it"
+            ),
+            action: format!(
+                "put the folder back (or mount its disk) and run tapectl collection sync if it \
+                 is a collection's; if it is gone for good, tapectl unit mark-tape-only {}",
+                unit.name
+            ),
+        });
     }
     Ok(f)
 }
@@ -2403,6 +2531,35 @@ fn volume_verify_age_findings(
             })
             .collect(),
     )
+}
+
+// LAST VERIFY FAILED (review 15 Q5, B7-2, ADR-0012 item 365). One warning
+// per volume that counts as a copy whose newest full readback with a verdict
+// failed (`evidence::newest_full_verify_failed`). The copy still counts: a
+// failure that did not prove the medium bad does not quarantine it (the
+// 2026-09-17 correction), so this is a warning, never a violation
+// (ADR-0004).
+fn check_last_verify_failed(ctx: &Ctx<'_>) -> Result<Findings> {
+    Ok(Findings {
+        violations: Vec::new(),
+        warnings: policy::evidence::newest_full_verify_failed(ctx.conn)?
+            .into_iter()
+            .map(|v| AuditFinding {
+                unit: format!("volume:{}", v.label),
+                check: "last_verify_failed".into(),
+                message: format!(
+                    "volume \"{label}\"'s newest full readback, started {at}, failed ({failed} \
+                     of {checked} slices failed): an older pass no longer vouches for it. The \
+                     copy still counts",
+                    label = v.label,
+                    at = crate::render::table_time(&v.started_at),
+                    failed = v.slices_failed,
+                    checked = v.slices_checked,
+                ),
+                action: format!("clean the drive, then tapectl volume verify {}", v.label),
+            })
+            .collect(),
+    })
 }
 
 // TAPE ALERT (#308). One warning per live volume whose cartridge raised a
@@ -4537,6 +4694,128 @@ mod tests {
             );
         }
 
+        /// Review 15 Q5 (B7-1): v1 `current`, v2 `staged` and its staging
+        /// released unwritten (`stage clean --force`), the source equal to
+        /// v2. The dirty scan calls it clean and audit said nothing; now a
+        /// `released_unwritten` warning names v2 with a re-stage that runs.
+        #[test]
+        fn a_newest_version_released_unwritten_is_named() {
+            let root = TempDir::new().unwrap();
+            let conn = crate::db::open_memory().unwrap();
+            conn.execute(
+                "INSERT INTO tenants (name, is_operator, status) VALUES ('t', 0, 'active')",
+                [],
+            )
+            .unwrap();
+            let tid = conn.last_insert_rowid();
+            let dir = root.path().join("released");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("f.txt"), b"hello").unwrap();
+            conn.execute(
+                "INSERT INTO units (uuid, name, tenant_id, current_path, checksum_mode, encrypt, status)
+                 VALUES ('u-r', 'released', ?1, ?2, 'mtime_size', 1, 'active')",
+                params![tid, dir.to_string_lossy().to_string()],
+            )
+            .unwrap();
+            let config = config_without_min_copies();
+            crate::staging::snapshot_create(&conn, "released", &config).unwrap();
+            conn.execute("UPDATE snapshots SET status = 'current'", [])
+                .unwrap();
+            std::fs::write(dir.join("f.txt"), b"hello, a longer edit").unwrap();
+            crate::staging::snapshot_create(&conn, "released", &config).unwrap();
+            conn.execute(
+                "UPDATE snapshots SET status = 'staged' WHERE version = 2",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO stage_sets (snapshot_id, status, slice_size)
+                 SELECT id, 'staged', 524288 FROM snapshots WHERE version = 2",
+                [],
+            )
+            .unwrap();
+            let released = |conn: &Connection| -> Vec<AuditFinding> {
+                collect_findings(conn, &config, Some("released"))
+                    .unwrap()
+                    .1
+                    .into_iter()
+                    .filter(|w| w.check == "released_unwritten")
+                    .collect()
+            };
+            // Control: a live set waits for a write; nothing to say here.
+            assert!(released(&conn).is_empty());
+
+            conn.execute("UPDATE stage_sets SET status = 'cleaned'", [])
+                .unwrap();
+            let w = released(&conn);
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].message.contains("v2"), "{}", w[0].message);
+            assert!(
+                w[0].action
+                    .starts_with("tapectl stage create released --version 2 && "),
+                "{}",
+                w[0].action
+            );
+            assert_eq!(
+                run(&conn, &config, Some("released"), false, false).unwrap(),
+                1
+            );
+        }
+
+        /// Review 15 Q5 (B7-3): a source folder that is gone. An `active`
+        /// unit whose folder vanished (the dirty scan calls it clean) and a
+        /// `missing` one are each named; a `tape_only` one is not.
+        #[test]
+        fn a_vanished_source_folder_is_named() {
+            let root = TempDir::new().unwrap();
+            let conn = crate::db::open_memory().unwrap();
+            conn.execute(
+                "INSERT INTO tenants (name, is_operator, status) VALUES ('t', 0, 'active')",
+                [],
+            )
+            .unwrap();
+            let tid = conn.last_insert_rowid();
+            let dir = root.path().join("gone");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("f.txt"), b"hello").unwrap();
+            conn.execute(
+                "INSERT INTO units (uuid, name, tenant_id, current_path, checksum_mode, encrypt, status)
+                 VALUES ('u-g', 'gone', ?1, ?2, 'mtime_size', 1, 'active')",
+                params![tid, dir.to_string_lossy().to_string()],
+            )
+            .unwrap();
+            let config = config_without_min_copies();
+            crate::staging::snapshot_create(&conn, "gone", &config).unwrap();
+            conn.execute("UPDATE snapshots SET status = 'current'", [])
+                .unwrap();
+            let missing = |conn: &Connection| -> Vec<AuditFinding> {
+                collect_findings(conn, &config, Some("gone"))
+                    .unwrap()
+                    .1
+                    .into_iter()
+                    .filter(|w| w.check == "source_missing")
+                    .collect()
+            };
+            assert!(missing(&conn).is_empty(), "control: the folder is there");
+
+            std::fs::remove_dir_all(&dir).unwrap();
+            let w = missing(&conn);
+            assert_eq!(w.len(), 1, "an active unit's vanished folder: {w:?}");
+            assert!(
+                w[0].action.contains("unit mark-tape-only gone"),
+                "{}",
+                w[0].action
+            );
+
+            conn.execute("UPDATE units SET status = 'missing'", [])
+                .unwrap();
+            assert_eq!(missing(&conn).len(), 1, "a missing unit");
+
+            conn.execute("UPDATE units SET status = 'tape_only'", [])
+                .unwrap();
+            assert!(missing(&conn).is_empty(), "a tape-only unit has no source");
+        }
+
         /// A never-archived (`PendingReason::New`) unit must NOT trigger
         /// the dirty check — that would double-report the same condition
         /// `no_archive` already reports. Confirmed this fails without the
@@ -5206,6 +5485,67 @@ mod tests {
         conn.execute("INSERT INTO drills (volume_id) VALUES (1)", [])
             .unwrap();
         assert_eq!(run(&conn, &config, None, false, false).unwrap(), 0);
+    }
+
+    /// Review 15 Q5 (B7-2): a full readback that failed after an older
+    /// pass. Every freshness reader takes the newest PASS, so the volume read
+    /// as fresh; now `last_verify_failed` names it, and a newer pass (or a
+    /// quick verify, which proves nothing about the bytes, does not) clears it.
+    #[test]
+    fn a_failed_newest_full_verify_is_named() {
+        let conn = crate::db::open_memory().unwrap();
+        let config = Config::default();
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status)
+             VALUES ('L6-0001', 'lto', 'lto0', 1000, 'sealed')",
+            [],
+        )
+        .unwrap();
+        let session = |type_: &str, outcome: &str, started: &str| {
+            conn.execute(
+                "INSERT INTO verification_sessions
+                     (volume_id, verify_type, outcome, started_at, completed_at,
+                      slices_checked, slices_failed)
+                 VALUES (1, ?1, ?2, ?3, ?3, 4, CASE WHEN ?2 = 'failed' THEN 1 ELSE 0 END)",
+                params![type_, outcome, started],
+            )
+            .unwrap();
+        };
+        let failed = |conn: &Connection| -> Vec<AuditFinding> {
+            collect_findings(conn, &config, None)
+                .unwrap()
+                .1
+                .into_iter()
+                .filter(|f| f.check == "last_verify_failed")
+                .collect()
+        };
+        session("full", "passed", "2026-06-01 00:00:00");
+        assert!(failed(&conn).is_empty(), "control: the newest full passed");
+
+        session("full", "failed", "2026-12-01 00:00:00");
+        let w = failed(&conn);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].unit, "volume:L6-0001");
+        assert!(
+            w[0].message.contains("1 of 4 slices failed"),
+            "{}",
+            w[0].message
+        );
+        assert_eq!(
+            w[0].action,
+            "clean the drive, then tapectl volume verify L6-0001"
+        );
+
+        session("quick", "passed", "2026-12-02 00:00:00");
+        session("full", "aborted", "2026-12-03 00:00:00");
+        assert_eq!(
+            failed(&conn).len(),
+            1,
+            "a quick pass or an abort is no verdict"
+        );
+
+        session("full", "passed", "2026-12-04 00:00:00");
+        assert!(failed(&conn).is_empty(), "a newer full pass clears it");
     }
 
     /// The summary line is part of the human-readable contract and must
@@ -7617,7 +7957,7 @@ mod tests {
     mod checks_table {
         use super::*;
 
-        /// The 26 distinct `check` name literals this file's findings can
+        /// The 29 distinct `check` name literals this file's findings can
         /// carry (grep-verified against every `check: "..."` / `check ==
         /// "..."` in this file, non-test code). Every `CHECKS` row name
         /// must be one of these, and every one of these must be covered by
@@ -7649,6 +7989,9 @@ mod tests {
             "range_not_one_run",
             "range_without_written_slice",
             "span_in_progress",
+            "released_unwritten",
+            "source_missing",
+            "last_verify_failed",
         ];
 
         #[test]
@@ -7672,8 +8015,8 @@ mod tests {
             // four range invariants (#478, X27).
             assert_eq!(
                 names.len(),
-                21,
-                "expected 10 per-unit + 11 archive-wide CHECKS rows, got: {names:?}"
+                23,
+                "expected 11 per-unit + 12 archive-wide CHECKS rows, got: {names:?}"
             );
 
             for &known in KNOWN_CHECK_NAMES {
@@ -7695,6 +8038,9 @@ mod tests {
                     | "range_written_past_ending"
                     | "range_not_one_run"
                     | "range_without_written_slice" => "short_seal",
+                    // Review 15 Q5 (B7-1): the dirty scan's verdict on a
+                    // clean unit, emitted by the `dirty` row.
+                    "released_unwritten" => "dirty",
                     other => other,
                 };
                 assert!(
@@ -7737,7 +8083,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(saw_per_unit, 10, "expected 10 PerUnit rows in CHECKS");
+            assert_eq!(saw_per_unit, 11, "expected 11 PerUnit rows in CHECKS");
         }
 
         /// Issue #105 / ADR-behaviour: a unit whose policy will not resolve
@@ -7976,6 +8322,9 @@ mod tests {
                     | "range_written_past_ending"
                     | "range_not_one_run"
                     | "range_without_written_slice" => "short_seal",
+                    // Review 15 Q5 (B7-1): the dirty scan's verdict on a
+                    // clean unit, emitted by the `dirty` row.
+                    "released_unwritten" => "dirty",
                     other => other,
                 };
                 CHECKS

@@ -833,8 +833,9 @@ next one at a prompt (see step 5).
    **Disk space.** `--to` needs the sum of the sizes of the units restored (`--find-envelope`
    and `--list` print each unit's "bytes of stream", which is what the restored files take,
    compressed or not), and the work directory needs about twice the largest slice of the
-   unit. The work directory is made INSIDE `--to` (`.tapectl-work.` and some letters), or
-   under `$TMPDIR` for the modes that only read; `--work DIR` puts it on another disk. It
+   unit. The work directory is made INSIDE `--to` (`.tapectl-work.` and some letters; one
+   left by a run that was killed outright is removed by the next restore there, with a
+   NOTE), or under `$TMPDIR` for the modes that only read; `--work DIR` puts it on another disk. It
    holds the decrypted envelopes too, the unit's file table among them: a unit of millions
    of files has a table of hundreds of MiB. The script measures this before it reads any
    slice and stops with `FATAL: … <dir> has N bytes free and this needs about M. Nothing has
@@ -991,7 +992,11 @@ is the same procedure for a service-user host.
    list, or listed but not `sealed`, needs the rebuild (for one listed as
    `initialized`, see runbook D's last bullet). When in doubt, rebuild every
    cartridge: rebuilding a tape the catalog already has is safe. One cartridge
-   at a time, in any order. `--label` is a wrong-tape guard:
+   at a time, in any order, with one exception: a unit's name and owner are
+   the first tape's, so a later tape written before or after a `unit rename` or
+   `tenant reassign` that disagrees is reported (`disagrees:`, `--json`
+   `units_disagreeing`) and the rebuild exits 1, the catalog left as it is.
+   Settle each by hand, by the newer tape. `--label` is a wrong-tape guard:
    ```bash
    tapectl catalog rebuild --from-volume --key escrow.key --device "$TAPE" --label L8-0002
    ```
@@ -1239,7 +1244,12 @@ tapectl audit
   The backup carries the key rows, so `restore` knows whose each file is.
 - **A backup is only as new as the last copy taken.** For each volume sealed
   after the backup was taken, run `catalog rebuild --from-volume` as in runbook C,
-  step 7. If the backup was taken while a volume was still `initialized` (after
+  step 7. When the backup still holds that write's staging (the version reads
+  `staged` and `stage list` shows its set), run a full `tapectl volume verify
+  <label>` on the rebuilt volume before `stage clean` or the next write's
+  release frees that staging: the rebuild records the volume as sealed from its
+  seal alone, and a quarantine the lost catalog had recorded (a failed full
+  confirm or verify in the hours before the loss) is not on the tape. If the backup was taken while a volume was still `initialized` (after
   `volume init`, before `volume write`), the rebuild attaches the tape's units to
   that row but leaves its status alone and says so: until sealed, nothing on it
   counts as a copy. `volume resume` seals it, after a full verify (ADR-0012,
@@ -1253,10 +1263,12 @@ tapectl audit
 
   Resume adopts the volume only when File 0's uuid is this volume's, a seal
   marker binds the front index, a passing full verify is recorded after the
-  rebuild, and every slice hash in the front index is the one this catalog
+  rebuild (a re-run of the rebuild that recorded nothing is logged as
+  `catalog_rebuild_unchanged` and does not void that verify), and every slice hash in the front index is the one this catalog
   recorded when it staged that slice. Otherwise it names the first condition
   that failed. A slice the backup never staged (the backup predates `stage
-  create`) can never satisfy the last condition, so a backup at the end of every
+  create`), or one of a staging the backup caught unfinished, can never satisfy
+  the last condition, so a backup at the end of every
   write session is still the better habit
   (`sudo systemctl start tapectl-backup.service` on a timer install).
 
@@ -1389,7 +1401,13 @@ tapectl, needs to know this:
   wherever those commands say `/dev/nst0` (non-rewinding; a rewinding entry restarts
   at File 0 after every command). RESTORE.sh takes the device as an environment
   prefix: `TAPE_DEVICE=/dev/nst1 ./RESTORE.sh --info`. A wrong device reads a
-  different tape, or fails.
+  different tape, or fails. RESTORE.sh refuses a rewinding device (`/dev/stN`, or a
+  link to one) by name before it reads anything, and names the `-nst` one to use. A
+  `Permission denied` on the device is this user's access, not the drive: add the
+  user to the device's group (usually `tape`, `sudo usermod -aG tape $USER`, then log
+  in again), or run it under sudo with `sudo env PATH="$PATH" TAPE_DEVICE=/dev/nst0
+  ./RESTORE.sh …`: sudo replaces `PATH` with the system's, which drops a newer `age`
+  put first on it (the Heir Kit's).
 - **Every read fails with an I/O error?** If tapectl crashed or was killed on that machine just
   before, it can leave the drive's Logical Block Protection check on (1.7.2 and later): switch
   the drive off and on, then try again. Nothing on the tape is harmed, and no read returns wrong

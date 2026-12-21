@@ -556,7 +556,7 @@ heir kit written to ~/heir-kit
   COVER.txt        the printable cover sheet (print this)
   escrow-kit.html  same content with a QR, for a browser's print dialog
   catalog.db.age   encrypted catalog, 776.5 KiB, covering 1 sealed volume
-  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 248.7 KiB, sha256 2b637e9a0e30f01148c68163788d21130835c305102886bbae5d5d1d32fafd4b (named on the sheet)
+  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 258.9 KiB, sha256 25076859769e27381b799e1b844615c35e358b4fd71f7014a4fe435b63c94a69 (named on the sheet)
   tapectl-2.4.0    the program that made this kit, <its size>, sha256 <its sha256> (named on the sheet)
   age              age v1.3.2, static, for the heir, 6.7 MiB, sha256 eb7dd1b518f0a307c99cd97782623c5321da049154b04acd2d98d21aa7bc9b2c (named on the sheet)
   age-keygen       age-keygen v1.3.2, static, 3.9 MiB, sha256 0a0009db842259d6717f7eeb30acb6b90d2a2eb924c6acd0a0db0ca1f1537899 (named on the sheet)
@@ -1393,13 +1393,25 @@ discard the cheap route to a copy your own policy requires — while everything
 already safely on tape is freed. `--unit` (and `--version`) narrow what is
 considered. `--force` releases the retained ones too, and is wider than the
 gate it overrides: it also drops staged data for sets never written to any
-tape.
+tape. Without `--unit`, `--force` keeps a set an interrupted write session
+still needs (`volume resume` continues from it) and one a span in progress
+continues from, and names each with the scoped command that releases it
+(`tapectl stage clean --unit <UNIT> --version <N> --force`).
+
+A unit already at its copy floor whose set is held only by writes that
+ended for good (an `aborted` write on a cartridge that hit the end of its
+medium, a `failed` one) is released by the write's own release, so later
+writes do not write it again. A sealed tape whose aborted session `volume
+resume` can still re-confirm after a full verify keeps that set until then.
 
 It also clears what a killed run left behind (#465, #474): the partial slices
 of a set that never finished staging, `<home>/tmp` entries whose newest
 file is a day old, and `clone-*` and `compact-*` directories under staging that no
 staged set references and that have been quiet for an hour. They are counted as
 "leftovers of killed runs removed" (`--json`: `home_leftovers_reclaimed`).
+The ciphertext slices (`.tar.age`) of a set already released, which a crash
+between the release and its file removals left behind and no catalog row
+names, are removed too, and counted with the files removed.
 
 ### A quiet host while the tape runs
 
@@ -1686,6 +1698,9 @@ destination that fills is not damage: tar's own words for a full disk end that
 unit INCOMPLETE naming the full destination, no other copy's cartridge is asked
 for, the set stops there (the units after it are `not attempted`), and the
 unit's error prints the command that continues with it and the units after it.
+"stop" at a cartridge prompt, or Ctrl-C, ends the set at that unit too: the
+drive was released for the prompt, so the units after it are `not attempted`
+(the restore was stopped at unit "<name>") and have no `restores` row.
 `--dry-run` lists the set without opening the drive.
 
 **When a slice or a file comes back damaged.** Copies are written from one
@@ -1792,7 +1807,11 @@ regular file, symlink or special file), size, modified time, sha256 once
 staged, and a symlink's target; each path is stored once per unit, however
 many versions hold it. Permissions, owners, ACLs, extended attributes and device
 numbers are not in the catalog: the tar stream on tape is their record, and
-`tar -tv` on a restored unit's stream lists them. The unit's file table, which
+`tar -tv` on a restored unit's stream lists them. A restore (tapectl's or
+RESTORE.sh's) gives back of the extended attributes only those named `user.*`,
+as GNU tar does without `--xattrs-include`: `security.*` (file capabilities,
+SELinux labels) and `trusted.*` are on the tape and are not set, even as root,
+and nothing says so (review 15 B10-6). The unit's file table, which
 the catalog keeps and every tenant envelope on tape carries, adds each member's
 slice and offsets and its sha256, and records a hard link as a link member
 naming the path archived first. A path whose name is not UTF-8 is shown escaped
@@ -2169,8 +2188,11 @@ place `offsite`, and the new cartridge `L6-0009`.
    ```
 3. **Stage the copy for the place the old tape was.** Initialise the new
    cartridge, then let `stage for-location` work out what that place needs and
-   stage it: a unit whose source is on disk is staged from it, and a unit whose
-   source is gone is read back from a surviving tape. For those it prints the
+   stage it: a unit whose source is on disk is staged from it (a version its
+   folder no longer holds is read back from a surviving tape), and a tape-only
+   unit (`unit mark-tape-only`) is read back from a surviving tape. An active or
+   missing unit whose folder is gone is not read back: the plan skips it as one
+   that cannot be staged, and names it. For what is read back it prints the
    `volume read-slices <UNIT> --from <LABEL>` lines, grouped by tape: load each
    tape it names (never the failed one) and run them before the write.
    ```bash

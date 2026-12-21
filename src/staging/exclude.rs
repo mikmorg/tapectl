@@ -117,20 +117,32 @@ pub fn pattern_problem(pattern: &str, origin: &str) -> Option<String> {
 /// working config on upgrade. `config check` names it, and a load warns.
 pub fn dead_pattern_note(pattern: &str, origin: &str) -> Option<String> {
     let why = match classify(pattern) {
+        // Review 15 delta w2-config-2: a folder suggestion is built from the
+        // last component, as the folder branch's is, and never from one
+        // holding glob characters (`**/` or `*/` matches every folder).
         Some(Classified::Plain(p)) if p.contains('/') => {
             let base = p.rsplit('/').next().unwrap_or(p);
-            let dir = p.split('/').find(|c| !c.is_empty()).unwrap_or(p);
-            format!(
-                "a plain pattern is matched against a name, which never holds a `/`; \
-                 \"{dir}/\" leaves out every folder of that name, \"{base}\" every entry \
-                 of that name"
-            )
+            if is_glob(base) {
+                format!(
+                    "a plain pattern is matched against a name, which never holds a `/`; \
+                     \"{base}\" leaves out every entry of that name"
+                )
+            } else {
+                format!(
+                    "a plain pattern is matched against a name, which never holds a `/`; \
+                     \"{base}/\" leaves out every folder of that name, \"{base}\" every entry \
+                     of that name"
+                )
+            }
         }
         Some(_) => return None,
         None => {
             let name = pattern.trim_end_matches('/');
             let last = name.rsplit('/').find(|c| !c.is_empty());
             match last {
+                Some(last) if is_glob(last) => {
+                    "a folder pattern names one folder, without a `/` inside it".to_string()
+                }
                 Some(last) => format!(
                     "a folder pattern names one folder, without a `/` inside it; \"{last}/\" \
                      leaves out every folder named {last}"
@@ -143,6 +155,12 @@ pub fn dead_pattern_note(pattern: &str, origin: &str) -> Option<String> {
         "{origin}: the exclusion pattern \"{pattern}\" can never match, and leaves out \
          nothing: {why}"
     ))
+}
+
+/// Whether a path component holds glob characters, so a folder pattern
+/// built from it would match more than one name ([`dead_pattern_note`]).
+fn is_glob(component: &str) -> bool {
+    component.contains(['*', '?', '['])
 }
 
 /// The first rejected pattern of `patterns`, as a refusal naming it and
@@ -401,8 +419,26 @@ mod tests {
             note.contains("\"Downloads/*.iso\" can never match"),
             "{note}"
         );
-        assert!(note.contains("\"Downloads/\""), "{note}");
         assert!(note.contains("\"*.iso\""), "{note}");
+        // Review 15 delta w2-config-2: the folder suggestion is built from
+        // the last component, as the folder branch's is, and none is made
+        // from one holding glob characters: `**/` or `*/` would match every
+        // folder and leave out every subtree.
+        assert!(!note.contains("/\""), "no folder suggestion: {note}");
+        for (pattern, folder) in [
+            ("**/node_modules", "\"node_modules/\""),
+            ("*/cache", "\"cache/\""),
+            ("build/cache", "\"cache/\""),
+        ] {
+            let note = dead_pattern_note(pattern, "here").unwrap();
+            assert!(note.contains(folder), "{pattern}: {note}");
+            assert!(
+                !note.contains("\"**/\"") && !note.contains("\"*/\""),
+                "{pattern}: {note}"
+            );
+        }
+        let note = dead_pattern_note("src/*/", "here").unwrap();
+        assert!(!note.contains("\"*/\""), "{note}");
         let note = dead_pattern_note("build/cache/", "here").unwrap();
         assert!(note.contains("\"cache/\""), "{note}");
         assert!(dead_pattern_note("/", "here").is_some());

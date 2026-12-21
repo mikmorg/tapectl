@@ -1076,6 +1076,13 @@ pub(crate) fn units_report_lines(report: &volume::restore::UnitsReport) -> Vec<S
         .iter()
         .find(|u| u.dest_full)
         .map(|u| u.unit_name.as_str());
+    // A "stop" at a cartridge prompt or a signal stops it too (review 15
+    // B4a-1).
+    let halted_at = report
+        .units
+        .iter()
+        .find(|u| u.halted)
+        .map(|u| u.unit_name.as_str());
     for u in &report.units {
         // A unit that could not be planned has no version (0) and no slices.
         let what = if u.version > 0 {
@@ -1098,11 +1105,14 @@ pub(crate) fn units_report_lines(report: &volume::restore::UnitsReport) -> Vec<S
             (_, _, true) => format!("would restore {what}"),
             (None, true, false) => format!("restored {what}"),
             (Some(e), _, false) => format!("FAILED {what}: {e}"),
-            (None, false, false) => match filled_at {
-                Some(at) => {
+            (None, false, false) => match (filled_at, halted_at) {
+                (Some(at), _) => {
                     format!("not attempted {what} (the destination filled at unit \"{at}\")")
                 }
-                None => format!("not attempted {what} (--fail-fast)"),
+                (None, Some(at)) => {
+                    format!("not attempted {what} (the restore was stopped at unit \"{at}\")")
+                }
+                (None, None) => format!("not attempted {what} (--fail-fast)"),
             },
         });
         // Review 14 C2: a unit that was read and failed is restored again

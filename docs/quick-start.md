@@ -181,6 +181,9 @@ verify it with: tapectl config check
   The second place, away from the first [offsite]:
 location "home" added (id=1, kind=shelf)
 location "offsite" added (id=2, kind=shelf)
+set defaults.copies_at.home = 1 (was unset) in ~/.tapectl/config.toml
+set defaults.copies_at.offsite = 1 (was unset) in ~/.tapectl/config.toml
+  set [defaults] copies_at = { home = 1, offsite = 1 }: audit now names a unit with no copy at either place
 
 6. First collection: a folder whose subfolders are the units
   a collection is a folder whose subfolders are the units, one folder, one unit: /media/photos with 2019-italy/ and 2020-garden/ in it makes two units
@@ -355,7 +358,15 @@ the catalog, so the backup comes first and is made by the old binary.
    (`docs/releases/<version>.md`, or the release page): the "Upgrading" part of each
    says what only that release asks, a config key or a tool. There is no upgrade from
    2.0 or 2.1 to 2.2.0 or later; their notes say what to do instead.
-2. **Stop the timers and back up the catalog, with the old binary,** into the backup
+2. **Finish or abort any interrupted write session,** with the old binary. A write
+   that a crash or a Ctrl-C stopped is owed a `volume resume`, and no process shows
+   it; `status` names it. The new binary would migrate a catalog that holds the open
+   session, and another build would finish the tape:
+   ```bash
+   tapectl status
+   tapectl volume resume <LABEL>    # or end it: tapectl volume abort <LABEL>
+   ```
+3. **Stop the timers and back up the catalog, with the old binary,** into the backup
    directory setup's step 7 named, and keep the old binary beside the new one:
    ```bash
    systemctl --user stop tapectl-backup.timer tapectl-audit.timer
@@ -364,12 +375,12 @@ the catalog, so the backup comes first and is made by the old binary.
    ```
    `db backup` names the file it wrote (`tapectl-<UTC stamp>.db`); note it for the
    way back.
-3. **Replace the binary in place,** checked as in step 1 of the install:
+4. **Replace the binary in place,** checked as in step 1 of the install:
    ```bash
    sha256sum -c SHA256SUMS
    install -m 0755 tapectl-*-x86_64-linux-musl ~/.local/bin/tapectl
    ```
-4. **Check it, then start the timers again.** `config check` is the new binary's first
+5. **Check it, then start the timers again.** `config check` is the new binary's first
    open of the catalog, where it applies its migrations:
    ```bash
    tapectl --version
@@ -377,7 +388,7 @@ the catalog, so the backup comes first and is made by the old binary.
    tapectl db fsck
    systemctl --user start tapectl-backup.timer tapectl-audit.timer
    ```
-5. **Regenerate the Heir Kit,** so the kit carries the new tapectl, then print the new
+6. **Regenerate the Heir Kit,** so the kit carries the new tapectl, then print the new
    `COVER.txt` and put the new files in each envelope in place of the old (an older
    kit's tapectl may refuse the tapes the new one writes):
    ```bash
@@ -385,7 +396,7 @@ the catalog, so the backup comes first and is made by the old binary.
    ```
 
 **The way back,** before anything new is written: with the timers stopped, import the
-backup of step 2 while the NEW binary is still installed (its `db import` takes the
+backup of step 3 while the NEW binary is still installed (its `db import` takes the
 catalog in any state; the old binary would refuse the migrated one), then put the old
 binary back and check the catalog with it:
 
