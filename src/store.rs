@@ -1616,8 +1616,10 @@ where
         if let Some(p) = ending.readback {
             match parsed_fi.iter().find(|c| c.position as u32 == p) {
                 Some(claim) => {
+                    let disputed = mismatches.iter().any(|m| m.position == p);
                     if read_back_claim(claim, None, read, &mut files_checked, &mut mismatches)
                         .is_some()
+                        && !disputed
                     {
                         files_passed += 1;
                     }
@@ -1699,6 +1701,9 @@ where
                  checked besides the seal)"
             )
         })?;
+        // Review 15 #44 (its residual): a file the Layout diff above already disputes
+        // is a failed file whatever its hash says, never also a pass.
+        let disputed = mismatches.iter().any(|m| m.position == position);
         if let Some(want) = read_back_claim(
             claim,
             held.get(&position),
@@ -1706,10 +1711,12 @@ where
             &mut files_checked,
             &mut mismatches,
         ) {
-            // Issue #410: a checkpoint, as the walk goes — what lets an
-            // interrupted readback be continued rather than redone.
-            files_passed += 1;
-            passed(position, want);
+            if !disputed {
+                // Issue #410: a checkpoint, as the walk goes — what lets an
+                // interrupted readback be continued rather than redone.
+                files_passed += 1;
+                passed(position, want);
+            }
         }
     }
 
@@ -4777,6 +4784,29 @@ impl Store for Planted {
         // Seal + File 3 + the 4 remaining content files (id_thunk, guide,
         // restore_sh, slice) are all read during an Integrity pass.
         assert_eq!(evidence.files_checked, 6);
+    }
+
+    /// Review 15 #44: a file whose bytes hash right but whose position the
+    /// Layout and the front index disagree about is one failed file, not a
+    /// pass AND a failure: passed + failed never exceeds checked.
+    #[test]
+    fn a_hash_pass_at_a_disputed_position_counts_as_failed_only() {
+        let (mut layout, mut store) = build_confirm_fixture(None);
+        let slice = layout.entries.iter_mut().find(|e| e.position == 4).unwrap();
+        slice.size_bytes = slice.size_bytes.map(|s| s + 1);
+        let evidence = store.confirm(&layout, Tier::Integrity).unwrap();
+        assert!(
+            evidence
+                .mismatches
+                .iter()
+                .any(|m| m.position == 4 && m.kind == MismatchKind::NavigationDisagreement),
+            "{:?}",
+            evidence.mismatches
+        );
+        assert_eq!(evidence.files_checked, 6);
+        let failed = crate::volume::verify::failed_files(&evidence);
+        assert_eq!(failed, 1, "{:?}", evidence.mismatches);
+        assert_eq!(evidence.files_passed, 5, "the disputed file is not a pass");
     }
 
     /// Issue #404: a signal stops the readback between content files with

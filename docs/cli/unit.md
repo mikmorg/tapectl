@@ -40,7 +40,7 @@ tapectl unit init [OPTIONS] --tenant <TENANT> <PATH>
 **Options**
 
 - `--tenant <TENANT>` *(required)* — The tenant the unit belongs to
-- `--name <NAME>` — The unit's name (default: made from the directory's name)
+- `--name <NAME>` — The unit's name (default: made from its path, with a leading /media or /mnt dropped)
 - `-t, --tag <TAG>` — A tag to give the unit (repeat it for several)
 - `--archive-set <ARCHIVE_SET>` — The archive set whose policy the unit follows
 

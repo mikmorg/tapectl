@@ -378,7 +378,7 @@ fn both_copies_on_one_shelf(keep: StagingKeep) -> (StagingRelease, i64, StagingR
 fn two_copies_on_one_shelf_fail_audit_and_the_default_hold_releases_staging_at_the_floor() {
     let (second, left, _, _) = both_copies_on_one_shelf(StagingKeep::Release);
     assert!(
-        matches!(second, StagingRelease::Released(_)),
+        matches!(second, StagingRelease::Released(..)),
         "the floor is met: {second:?}"
     );
     assert_eq!(left, 0, "released, both copies on one shelf");
@@ -408,7 +408,7 @@ fn keep_staging_for_locations_waits_for_the_second_place() {
     }
     assert!(left > 0, "staging kept while offsite holds no copy");
     assert!(
-        matches!(after_move, StagingRelease::Released(_)),
+        matches!(after_move, StagingRelease::Released(..)),
         "{after_move:?}"
     );
     assert_eq!(left_after, 0, "released once both places hold a copy");
@@ -505,7 +505,7 @@ fn stage_for_location_and_a_write_for_location_on_a_tar_staging() {
     assert_eq!(about_copies(h.audit()), Vec::new());
     assert!(matches!(
         h.release("FOR-B", StagingKeep::UntilEveryLocation),
-        StagingRelease::Released(_)
+        StagingRelease::Released(..)
     ));
     assert_eq!(h.staged_files("ledger"), 0);
 }

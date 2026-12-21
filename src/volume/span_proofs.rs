@@ -633,7 +633,7 @@ fn item_93_two_copies_over_three_tapes_are_range_completed_range() {
     // The release: a and c have their two copies; b's slices 1 and 2 have
     // theirs and are released, slice 3 is kept (item 129).
     assert!(
-        matches!(release, StagingRelease::Released(_)),
+        matches!(release, StagingRelease::Released(..)),
         "{release:?}"
     );
     assert_eq!(stage_set_status(c, A93), "cleaned");

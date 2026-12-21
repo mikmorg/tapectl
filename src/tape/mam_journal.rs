@@ -325,6 +325,8 @@ pub enum Selector {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Entry {
     pub id: i64,
+    /// RFC 3339 with `Z` in JSON (item 212; review 15 UX2-2).
+    #[serde(serialize_with = "crate::render::json_time_ser")]
     pub captured_at: String,
     pub contact_id: Option<i64>,
     pub trigger: String,

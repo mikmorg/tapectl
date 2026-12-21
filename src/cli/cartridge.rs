@@ -400,8 +400,9 @@ struct CartridgeRow {
     #[tabled(rename = "Location", display_with = "display_opt_string")]
     location: Option<String>,
     /// Table-only until CTO decision 2026-09-11 (architecture review C2
-    /// follow-up, C2b). Raw `total_load_count` (matches `cartridge info
-    /// --json`'s "loads" key for the same column). Since issue #184,
+    /// follow-up, C2b). The chip's count at the newest contact that read
+    /// one, else `total_load_count` from the bind (review 15 B5b-4; the
+    /// same as `cartridge info --json`'s "loads"). Since issue #184,
     /// `None` here is a REAL state (never observed via MAM), not merely
     /// LEFT JOIN defensiveness -- `--json` already serialised it as `null`
     /// (`pin_cartridge_rows_json_shape` below), but every real row used to
@@ -716,10 +717,7 @@ pub fn run(
             }
             let rows = cartridge_rows(conn, status.as_deref(), location)?;
             if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&cartridge_rows_to_json(&rows)).unwrap()
-                );
+                crate::render::print_json(&cartridge_rows_to_json(&rows));
             } else if rows.is_empty() {
                 println!("{}", no_cartridges_text(status.as_deref(), location));
             } else {
@@ -760,7 +758,10 @@ pub fn run(
                 .query_row(
                     // LEFT JOIN: a cartridge that has never been placed must
                     // still be inspectable (ADR-0011).
-                    "SELECT c.id, c.media_type, c.status, c.total_load_count, c.nominal_capacity,
+                    "SELECT c.id, c.media_type, c.status, COALESCE((SELECT cc.chip_load_count FROM cartridge_contacts cc
+                           WHERE cc.cartridge_id = c.id AND cc.chip_load_count IS NOT NULL
+                           ORDER BY cc.opened_at DESC, cc.id DESC LIMIT 1),
+                          c.total_load_count), c.nominal_capacity,
                             c.created_at, c.notes, l.name, c.serial_number, c.operator_serial
                      FROM cartridges c
                      LEFT JOIN locations l ON l.id = c.location_id
@@ -818,8 +819,8 @@ pub fn run(
             // what the hardware raised.
             let wear = crate::tape::wear::for_cartridge(conn, id, None)?;
             if json_output {
-                println!(
-                    "{}",
+                // Review 15 UX2-2 (item 212): every time RFC 3339 with `Z`.
+                crate::render::print_json(&crate::render::timed(
                     // `location` is ADDITIVE (ADR-0011); `serial_number` /
                     // `operator_serial` likewise (ADR-0012 amendment,
                     // 2026-09-16; issue #197); `wear` likewise (#391).
@@ -830,17 +831,18 @@ pub fn run(
                         "wear": {"lines": wear.lines(), "warnings": wear.warnings()},
                         // Issue #307, additive: each mount with both ends,
                         // the last bind and the last contact.
-                        "last_bind": last_bind,
+                        "last_bind": last_bind.as_deref().map(crate::render::json_time),
                         "last_contact": last_contact.as_ref().map(|c| serde_json::json!({
-                            "at": c.at, "operation": c.operation, "outcome": c.outcome,
+                            "at": crate::render::json_time(&c.at), "operation": c.operation,
+                            "outcome": c.outcome,
                         })),
                         "volume_history": volumes.iter().map(|(label, mounted, unmounted)| {
                             serde_json::json!({
                                 "label": label, "mounted_at": mounted, "unmounted_at": unmounted,
                             })
                         }).collect::<Vec<_>>(),
-                    })
-                );
+                    }),
+                ));
             } else {
                 println!("Cartridge: {barcode}");
                 println!("  Generation: {media}");
@@ -1210,7 +1212,7 @@ pub fn run(
                 None => {
                     let rows = crate::tape::mam_journal::entries(conn, &selector)?;
                     if json_output {
-                        println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+                        crate::render::print_json(&rows);
                     } else if rows.is_empty() {
                         println!("no MAM journal rows");
                     } else {
@@ -1851,7 +1853,10 @@ fn cartridge_rows(
     // LEFT JOIN, not JOIN: `location_id` is nullable and a cartridge that
     // has never been placed must still appear in the list. The same
     // reasoning as `catalog.rs`'s volume listing.
-    const SELECT: &str = "SELECT c.barcode, c.media_type, c.status, c.total_load_count,
+    const SELECT: &str = "SELECT c.barcode, c.media_type, c.status, COALESCE((SELECT cc.chip_load_count FROM cartridge_contacts cc
+                           WHERE cc.cartridge_id = c.id AND cc.chip_load_count IS NOT NULL
+                           ORDER BY cc.opened_at DESC, cc.id DESC LIMIT 1),
+                          c.total_load_count),
                 c.serial_number, c.operator_serial,
                 (SELECT v.label FROM cartridge_volumes cv
                  JOIN volumes v ON v.id = cv.volume_id
@@ -3954,6 +3959,9 @@ mod tests {
         assert_eq!(arr[0]["parsed"]["max_capacity"]["value"], 2499053);
         assert_eq!(arr[0]["parsed"]["max_capacity"]["unit"], "MiB");
         assert_eq!(arr[0]["tool_argv"][0], "sg_read_attr");
+        // Review 15 UX2-2 (item 212): a time in JSON is RFC 3339 with `Z`.
+        let at = arr[0]["captured_at"].as_str().unwrap();
+        assert!(at.ends_with('Z') && at.contains('T'), "{at}");
         assert_eq!(
             arr[0]["raw_bytes"],
             crate::tape::mam::tests_support::LTO6_SAMPLE.len()

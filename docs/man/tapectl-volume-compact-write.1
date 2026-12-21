@@ -2,11 +2,13 @@
 .el .ds Aq '
 .TH tapectl-volume-compact-write 1  "tapectl-volume-compact-write " 
 .SH NAME
-tapectl\-volume\-compact\-write \- Write compaction slices from staging to destination (compaction step 2)
+tapectl\-volume\-compact\-write \- Write everything staged, compact\-read\*(Aqs slices included (compaction step 2)
 .SH SYNOPSIS
 \fBtapectl volume compact\-write\fR [\fB\-\-json\fR] <\fB\-\-to\fR> [\fB\-\-device\fR] [\fB\-n\fR|\fB\-\-dry\-run\fR] [\fB\-\-allow\-missing\-escrow\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-\-prewrite\-hash\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-fill\-ceiling\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-config\fR] [\fB\-\-full\-confirm\fR] [\fB\-\-home\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
-Write compaction slices from staging to destination (compaction step 2)
+Write everything staged, compact\-read\*(Aqs slices included (compaction step 2)
+.PP
+It writes everything staged to the destination, as `volume write` does, not only the slices `compact\-read` staged.
 .PP
 Exit status: `volume write`\*(Aqs (0 sealed and confirmed, 2 nothing written, 3 confirm inconclusive, 4 interrupted, 5 aborted, 6 quarantined, 75 catalog busy).
 .SH OPTIONS
@@ -60,7 +62,7 @@ Long operations still write their session log under <home>/logs/: stage create, 
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
 
-It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3), and a command\*(Aqs own \-\-force names what it overrides.
+It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3). A command\*(Aqs own \-\-force either confirms its prompt in advance, as \-\-yes does, or overrides something \-\-yes cannot reach; its help says which.
 .TP
 \fB\-\-config\fR \fI<CONFIG>\fR
 Path to config file

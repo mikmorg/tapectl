@@ -2,6 +2,7 @@
 //! MANIFEST.toml, SHA256SUMS and RECOVERY.md beside them (moved from
 //! `cli/operations.rs`, A6).
 
+use crate::error::IoAt;
 use std::fs;
 use std::path::Path;
 
@@ -150,7 +151,7 @@ pub fn export_unit(
         return Ok(());
     }
 
-    fs::create_dir_all(dest_dir)?;
+    fs::create_dir_all(dest_dir).at("make the export folder", Path::new(dest_dir))?;
     let mut total = 0i64;
     let mut manifest_entries = Vec::new();
 
@@ -160,7 +161,7 @@ pub fn export_unit(
         let src_path = Path::new(src);
         let file_name = crate::staging::slice_file_name(&archive_base, *num as u64);
         let dest_file = Path::new(dest_dir).join(&file_name);
-        fs::copy(src_path, &dest_file)?;
+        fs::copy(src_path, &dest_file).at("copy a slice to", &dest_file)?;
         total += size;
         manifest_entries.push((*num, file_name, *size, sha256.clone()));
         info!(target: LOG_TARGET, slice = num, dest = %dest_file.display(), "exported");
@@ -192,7 +193,8 @@ pub fn export_unit(
              sha256_encrypted = \"{sha256}\"\n\n",
         ));
     }
-    fs::write(Path::new(dest_dir).join("MANIFEST.toml"), &manifest)?;
+    let at = Path::new(dest_dir).join("MANIFEST.toml");
+    fs::write(&at, &manifest).at("write", &at)?;
 
     // SHA256SUMS in the exact format `sha256sum -c` expects — "<hash>  <file>",
     // two spaces. The old awk-in-RECOVERY.md recipe emitted three spaces, which
@@ -201,7 +203,8 @@ pub fn export_unit(
     for (_num, filename, _size, sha256) in &manifest_entries {
         sums.push_str(&format!("{sha256}  {filename}\n"));
     }
-    fs::write(Path::new(dest_dir).join("SHA256SUMS"), &sums)?;
+    let at = Path::new(dest_dir).join("SHA256SUMS");
+    fs::write(&at, &sums).at("write", &at)?;
 
     let last_slice = manifest_entries.len();
 
@@ -255,7 +258,8 @@ pub fn export_unit(
            | tar -x -f - -C /destination/path\n\
          ```\n",
     );
-    fs::write(Path::new(dest_dir).join("RECOVERY.md"), &recovery)?;
+    let at = Path::new(dest_dir).join("RECOVERY.md");
+    fs::write(&at, &recovery).at("write", &at)?;
 
     if json_output {
         crate::render::print_json(

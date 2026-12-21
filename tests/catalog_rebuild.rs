@@ -2568,6 +2568,35 @@ fn a_file_0_without_a_media_table_refuses_the_rebuild() {
     }
 }
 
+/// Review 15 B4b-6: a File 0 whose `[volume]` identity does not parse is
+/// refused as the `[media]` refusal is, naming the ways on (a raw dump, the
+/// tape's own RESTORE.sh), never with the parser's bare error alone.
+#[test]
+fn a_file_0_without_a_readable_identity_names_the_ways_on() {
+    let mut vol = build_sealed_volume(true);
+    let file0 = String::from_utf8(vol.store.files[0].clone()).unwrap();
+    let uuid_line = file0
+        .lines()
+        .find(|l| l.starts_with("uuid"))
+        .expect("premise: File 0's [volume] has a uuid");
+    let damaged = file0.replacen(&format!("{uuid_line}\n"), "", 1);
+    assert_ne!(damaged, file0);
+    vol.store.files[0] = damaged.into_bytes();
+
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = vol.operator_secret.clone();
+    let err = rebuild(&conn, &mut vol, &secret, scratch.path())
+        .expect_err("a File 0 without its uuid is refused")
+        .to_string();
+    assert!(err.contains("restore raw-volume"), "{err}");
+    assert!(err.contains("RESTORE.sh (tape file 2)"), "{err}");
+    for (table, n) in row_counts(&conn) {
+        assert_eq!(n, 0, "nothing was written, but {table} has {n} row(s)");
+    }
+}
+
 /// The explicit trap (item 3): a File 0 recording NO cartridge identity at
 /// all (`cartridge_serial = ""`, what the writer records for a volume bound
 /// to no cartridge with no chip serial read) must not fail the rebuild. The
@@ -2845,6 +2874,16 @@ fn a_rebuild_refuses_an_operator_barcode_whose_row_carries_another_serial() {
     assert!(err.contains("OPBARCODE"), "{err}");
     assert!(err.contains("SER-RECORDED"), "{err}");
     assert!(err.contains("SER-LIVE"), "{err}");
+    // Review 15 G2-4: the refusal names the way on: relabel the row holding
+    // the recorded serial to the sticker that cartridge wears now, then
+    // rebuild again.
+    assert!(
+        err.contains(
+            "tapectl cartridge relabel OPBARCODE <the sticker cartridge SER-RECORDED wears now>"
+        ),
+        "{err}"
+    );
+    assert!(err.contains("then run the rebuild again"), "{err}");
     assert_eq!(before, row_counts(&conn), "a refusal must write nothing");
 }
 

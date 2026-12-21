@@ -114,7 +114,8 @@ pub struct LastContact {
 pub struct CartridgeHealth {
     pub barcode: String,
     pub status: String,
-    /// The chip's load count; `None` is unknown (migration 015).
+    /// The chip's load count at the newest contact that read one, else the
+    /// bind's (`total_load_count`); `None` is unknown (migration 015).
     pub loads: Option<i64>,
     /// `cartridges.last_use`: the last BIND, not the last use.
     pub last_bind: Option<String>,
@@ -215,7 +216,10 @@ pub struct UnattributedAlert {
 /// resolves to none of them.
 pub fn fleet(conn: &Connection, rise_factor: f64) -> Result<Fleet> {
     let mut stmt = conn.prepare(
-        "SELECT c.id, c.barcode, c.status, c.total_load_count, c.last_use,
+        "SELECT c.id, c.barcode, c.status, COALESCE((SELECT cc.chip_load_count FROM cartridge_contacts cc
+                           WHERE cc.cartridge_id = c.id AND cc.chip_load_count IS NOT NULL
+                           ORDER BY cc.opened_at DESC, cc.id DESC LIMIT 1),
+                          c.total_load_count), c.last_use,
                 (SELECT COUNT(*) FROM cartridge_contacts cc WHERE cc.cartridge_id = c.id),
                 (SELECT COUNT(*) FROM verification_sessions s
                    JOIN cartridge_volumes cv ON cv.volume_id = s.volume_id
@@ -1099,6 +1103,31 @@ mod tests {
     fn an_empty_unattributed_section_still_says_so() {
         let text = render_unattributed(&Unattributed::default()).join("\n");
         assert!(text.contains("unattributed: none"), "{text}");
+    }
+
+    /// Review 15 B5b-4: "loads" is the chip's count at the newest contact
+    /// that read one, not the count frozen at the bind; with no contact
+    /// reading one, the bind's count stands.
+    #[test]
+    fn loads_is_the_newest_count_the_chip_gave() {
+        let conn = seed();
+        conn.execute_batch(
+            "UPDATE cartridge_contacts SET chip_load_count = 15 WHERE id = 100;
+             UPDATE cartridge_contacts SET chip_load_count = 20 WHERE id = 101;",
+        )
+        .unwrap();
+        let fleet = fleet(&conn, 2.0).unwrap();
+        let loads = |barcode: &str| {
+            fleet
+                .cartridges
+                .iter()
+                .find(|h| h.barcode == barcode)
+                .unwrap()
+                .loads
+        };
+        assert_eq!(loads("A-BAD"), Some(20), "the newest contact's count");
+        assert_eq!(loads("C-OK"), Some(3), "no count read since the bind");
+        assert_eq!(loads("B-NEW"), None);
     }
 
     /// The never-written wear columns are proven unread by SENTINEL: the

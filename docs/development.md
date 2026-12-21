@@ -22,13 +22,17 @@ and the integration tests import `tapectl::` directly.
 `cargo test` is not hermetic: the staging pipeline, the tar writer and several
 command tests run the real GNU tar, found on `PATH`, and it must meet the writer's
 floor (1.35, built with ACL support). Without it the run fails with panics that do not
-name tar; `cargo test --test test_dependencies` says what is missing.
+name tar; `cargo test --test test_dependencies` says what is missing. It names the
+other tools the suite runs too: `gzip`, `xz` and `zstd`, `setfacl` (acl), `setfattr` and
+`getfattr` (attr), and `python3` (on Debian and Ubuntu, `apt install acl attr gzip python3
+xz-utils zstd`).
 
 After a CLI change, regenerate the two command references:
 
 ```bash
 cargo run --example gen_man       # man pages, docs/man/*.1
 cargo run --example gen_cli_md    # Markdown, docs/cli/*.md (tests/cli_md_fresh.rs fails while stale)
+# tests/man_fresh.rs fails while docs/man is stale, byte for byte
 ```
 
 `scripts/check-docs.py` checks every `tapectl …` line in a shell block of the
@@ -37,7 +41,8 @@ runs `config check` on every whole `config.toml` example, and refuses a hard-cod
 `--device /dev/nstN`. `--self-test` is its positive control. Run it with clippy and
 fmt before committing a change to the docs or the CLI.
 
-CI runs fmt, clippy, `cargo test` (with a GNU tar at the floor installed), the `docs/man` drift check,
+CI runs fmt, clippy, `cargo test` (with a GNU tar at the floor installed; `man_fresh` and
+`cli_md_fresh` hold docs/man and docs/cli to the binary), `scripts/check-docs.py`,
 a blocking `cargo audit` (ADR-0012 item 323), the heir job (`RESTORE.sh` under `bash -n` and
 `shellcheck`, its awk programs under gawk, mawk and BusyBox awk, and the heir suites and the
 recorded 2.2.0 tape with the pinned real `age`) and the static-asset job (the release's musl build,

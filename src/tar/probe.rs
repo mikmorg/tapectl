@@ -272,6 +272,7 @@ fn acl_by_doing_it(tar: &Path, scratch: &Path) -> AclSupport {
     };
     let params = CreateParams {
         binary,
+        run: tar,
         root: &root,
         list: &list,
         xattrs: true,

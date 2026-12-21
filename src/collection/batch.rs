@@ -1766,11 +1766,17 @@ mod tests {
     fn without_a_snapshot_the_same_change_refuses_the_stage() {
         let w = HookWorld::new();
         let id = crate::staging::snapshot_create(&w.conn, "alpha", &w.config).unwrap();
-        std::fs::write(
-            w.root.join("alpha/f.txt"),
-            "changed after the snapshot was taken, and longer",
-        )
-        .unwrap();
+        let live = w.root.join("alpha/f.txt");
+        std::fs::write(&live, "changed after the snapshot was taken, and longer").unwrap();
+        // An edit moves the mtime past the snapshot's whole second (review
+        // 15 B6-4: a size change at the recorded mtime is called possible
+        // damage, not an edit); this test runs inside that second.
+        std::fs::File::options()
+            .write(true)
+            .open(&live)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
         let err = crate::staging::stage_create(&w.conn, &w.paths, &w.config, id, true)
             .expect_err("a live file at another size is refused");
         assert!(err.to_string().contains("DIRTY"), "{err}");

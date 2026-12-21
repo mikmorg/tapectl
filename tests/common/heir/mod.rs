@@ -296,7 +296,6 @@ pub struct Tape {
     /// (what the tape holds), `(unit, planned first, planned last, held first,
     /// held last)`; held is `(0, 0)` when no planned slice is on the tape.
     pub runs: Vec<(String, i64, i64, i64, i64)>,
-    _home: std::sync::Arc<tempfile::TempDir>,
 }
 
 fn key_name(w: Who) -> &'static str {
@@ -319,7 +318,6 @@ struct Home {
 struct Ctx {
     escrow_public: String,
     keys: BTreeMap<&'static str, String>,
-    tmp: std::sync::Arc<tempfile::TempDir>,
 }
 
 fn label_of(n: usize) -> String {
@@ -724,7 +722,6 @@ fn write_tape(
         volume_uuid,
         unit_uuids,
         runs: ranges,
-        _home: ctx.tmp.clone(),
     }
 }
 
@@ -739,7 +736,11 @@ impl Tape {
     /// written from the second staging of the first unit alone. They share
     /// one catalog, so one set of keys and one uuid for each unit.
     pub fn build_series(shape: &Shape) -> Vec<Tape> {
-        let tmp = std::sync::Arc::new(tempfile::tempdir().unwrap());
+        // Review 15 PR3-2: the build home is dropped when the tapes are
+        // built. A tape holds bytes and strings only, and the fixtures are
+        // statics, never dropped: a home kept with them leaked to /tmp on
+        // every run.
+        let tmp = tempfile::tempdir().unwrap();
         let paths = TapectlPaths::new(tmp.path().join("home"));
         paths.ensure_dirs().unwrap();
         let conn = db::open(&paths.db_file).unwrap();
@@ -777,7 +778,6 @@ impl Tape {
         let ctx = Ctx {
             escrow_public: escrow.keypair.public_key.clone(),
             keys,
-            tmp: tmp.clone(),
         };
         let all =
             write::staged_build_units(&h.conn, &Config::default()).expect("the staged selection");

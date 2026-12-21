@@ -2558,7 +2558,7 @@ fn append_files_entries(s: &mut String, files: &[FrontIndexFile]) {
 /// It is §5's **full seal**: `requires` as File 0 states it (empty on every
 /// Layout 3 tape, §1.2) and `ended_after = file_count - 2`, the last data
 /// slice. `build` sizes the seal placeholder
-/// with this function, and a short seal ([`generate_short_seal_marker`]) is
+/// with this function, and a short seal (`generate_short_seal_marker`) is
 /// never longer than it.
 ///
 /// `files` is the **embedded full copy of the front index** (ratified
@@ -2639,7 +2639,9 @@ pub fn generate_seal_marker_requiring_at(
 /// The header is the full seal's, word for word, and the timestamp the same
 /// fixed width: a short seal is never longer than the placeholder `build`
 /// sized with [`generate_seal_marker`] (§5 "Length"), which
-/// `ReadyToSeal::seal` checks.
+/// `ReadyToSeal::seal` checks. Test-only (review 15 PR2-1): production
+/// states its features, [`generate_short_seal_marker_requiring`].
+#[cfg(test)]
 pub fn generate_short_seal_marker(
     label: &str,
     ended_after: i32,
@@ -2657,7 +2659,7 @@ pub fn generate_short_seal_marker(
 
 /// The short seal stating `features` in `requires` (a span tape's: ADR-0012
 /// item 124). The grammar, rules S1-S6 and every other byte are
-/// [`generate_short_seal_marker`]'s (item 126).
+/// `generate_short_seal_marker`'s (item 126).
 pub fn generate_short_seal_marker_requiring(
     label: &str,
     ended_after: i32,

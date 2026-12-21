@@ -1289,6 +1289,7 @@ mod tests {
         let list = write_list(&t.work, names).unwrap();
         let p = CreateParams {
             binary: "tar",
+            run: Path::new("tar"),
             root: &t.root,
             list: &list,
             xattrs,
@@ -1308,6 +1309,7 @@ mod tests {
         let list = write_list(&t.work, names).unwrap();
         let p = CreateParams {
             binary: "tar",
+            run: Path::new("tar"),
             root: &t.root,
             list: &list,
             xattrs: true,
@@ -1758,6 +1760,7 @@ mod tests {
         let list = write_list(&t.work, &names).unwrap();
         let p = CreateParams {
             binary: "tar",
+            run: Path::new("tar"),
             root: &t.root,
             list: &list,
             xattrs: true,
@@ -2580,6 +2583,7 @@ mod tests {
         let list = write_list(&t.work, &names).unwrap();
         let p = CreateParams {
             binary: "tar",
+            run: Path::new("tar"),
             root: &t.root,
             list: &list,
             xattrs: true,

@@ -580,6 +580,11 @@ fn run(
     // `main()` built from them. See `tests/cli_smoke.rs`'s
     // `logging_level_debug_surfaces_this_line`.
     tracing::debug!(config = %paths.config_file.display(), "loaded config");
+    // Review 15 B6-5, X3-7: a pattern that leaves out nothing is said at
+    // every load, never refused (it loads today).
+    for note in cfg.dead_pattern_notes() {
+        tracing::warn!("{note}");
+    }
     // Issue #309 (ADR-0012, 2026-10-07 item 29): `drive poll` takes the
     // drive lock BEFORE the catalog is opened, so a poll that finds a
     // command holding the drive exits 75 having touched nothing at all; it
@@ -834,9 +839,7 @@ fn cmd_init(
             _ => "would mint a primary and a backup key pair".to_string(),
         };
         if json_output {
-            println!(
-                "{}",
-                serde_json::json!({
+            tapectl::render::print_json(&serde_json::json!({
                     "home": paths.home.display().to_string(),
                     "operator": op_name,
                     "operator_keys": operator_key_desc,
@@ -846,8 +849,7 @@ fn cmd_init(
                     "staging": staging_dir.display().to_string(),
                     "escrow": escrow_desc,
                     "dry_run": true,
-                })
-            );
+            }));
         } else {
             println!(
                 "tapectl would be initialized at {} (DRY RUN — no changes made)",
@@ -939,9 +941,7 @@ fn cmd_init(
     );
 
     if json_output {
-        println!(
-            "{}",
-            serde_json::json!({
+        tapectl::render::print_json(&serde_json::json!({
                 "home": paths.home.display().to_string(),
                 "operator": op_name,
                 "operator_id": tenant_id,
@@ -950,8 +950,7 @@ fn cmd_init(
                 "tar_available": tar_ok,
                 "escrow_public_key": escrow_public_key,
                 "next": INIT_NEXT_STEPS.iter().map(|(_, cmd)| cmd).collect::<Vec<_>>(),
-            })
-        );
+        }));
     } else {
         println!("tapectl initialized at {}", paths.home.display());
         println!("  operator: {op_name}");

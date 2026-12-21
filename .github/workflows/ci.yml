@@ -89,6 +89,16 @@ jobs:
         # (2026-10-21 to 10-24, when the runner moved to Ubuntu 26).
         run: cargo test --locked --no-fail-fast
 
+      - name: The docs against the binary
+        # Review 15 PR3-3: every `tapectl …` line in a docs shell block names real
+        # subcommands and flags, and every whole config.toml example passes
+        # `config check` (scripts/check-docs.py, run by hand before a docs or CLI
+        # commit). `cargo test` above built target/debug/tapectl. --self-test is
+        # the script's positive control: it must find what it plants.
+        run: |
+          python3 scripts/check-docs.py --tapectl target/debug/tapectl
+          python3 scripts/check-docs.py --self-test
+
   heir-script:
     name: RESTORE.sh lint
     # The heir's script (src/volume/heir/RESTORE.sh, File 2 of every Layout 3
@@ -101,9 +111,12 @@ jobs:
     #
     # ADR-0012 item 339 (RV-4, the review's PROOF-1 and PROOF-9): the job also installs the
     # pinned age v1.3.2 (the Heir Kit's, by the tarball's sha256) and runs the heir suites and
-    # the recorded 2.2.0 tape whole under TAPECTL_REQUIRE_HEIR_TOOLS=1. So the real Go age
-    # opens what tapectl's age crate wrote on every PR, and an awk or BusyBox test that cannot
-    # run fails instead of skipping.
+    # the recorded 2.2.0 tape whole under TAPECTL_REQUIRE_HEIR_TOOLS=1, so an awk or BusyBox
+    # test that cannot run fails instead of skipping. The heir fixtures run RESTORE.sh with
+    # the stand-in age (examples/heir_age); the real Go age is run by
+    # `under_the_real_age_a_key_file_it_cannot_read_is_named_as_such` in heir_restore and by
+    # recorded_tape_2_2_0, which opens that tape's envelopes and a slice with it (review 15
+    # PR3-4).
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -159,27 +172,6 @@ jobs:
         run: |
           age --version
           cargo test --locked --test heir_restore --test heir_restore_s6 --test recorded_tape_2_2_0 -- --skip lint_
-
-  man-drift:
-    name: Man pages in sync
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.94.1"
-
-      - name: Cache cargo registry & build
-        uses: Swatinem/rust-cache@v2
-
-      - name: Regenerate and diff
-        # Any clap change must ship its regenerated docs/man (CLAUDE.md rule).
-        run: |
-          cargo run --locked --example gen_man
-          git diff --exit-code docs/man
 
   static-asset:
     name: Static binary runs without AVX

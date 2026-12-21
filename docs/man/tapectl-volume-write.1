@@ -16,7 +16,7 @@ A further copy in one command (ADR\-0012 2026\-10\-15 item 59): `tapectl volume 
 .PP
 Every unit may have its slices on more than one tape (ADR\-0012 items 288 and 289). The write lays out first the slices still owed of a span in progress, then the queue in order, to the drive\*(Aqs early warning, which ends the tape inside the last unit it takes (with the drive\*(Aqs `post_warning_bytes`; without it the plan ends at the last slice that fits the fill ceiling). The write names each unit the tape holds as a range of slices, the units it leaves for the next tape (still staged), and, once a range completes a copy across tapes, the tapes to keep together (item 134). A span continues only onto a cartridge of the generation it began on (item 86).
 .PP
-Exit status (every command that writes a tape shares it): 0 = sealed and confirmed. 2 = an error with the medium untouched: nothing was written (or a usage error). 3 = the confirm was inconclusive: the tape is sealed, `volume resume` re\-enters the confirm. 4 = interrupted part\-way: `volume resume` continues. 5 = aborted (end of tape, a slice that changed): write the label again. 6 = the medium was proven bad and the volume quarantined. 75 = the catalog was busy.
+Exit status (every command that writes a tape shares it): 0 = sealed and confirmed. 2 = an error with the medium untouched: nothing was written (or a usage error). 3 = the confirm was inconclusive: the tape is sealed, `volume resume` re\-enters the confirm. 4 = interrupted part\-way: `volume resume` continues. 5 = aborted (the hard end of the tape, a slice that changed): write the label again. 6 = the medium was proven bad and the volume quarantined. 75 = the catalog was busy.
 .SH OPTIONS
 .TP
 \fB\-\-loaded\fR
@@ -118,7 +118,7 @@ Long operations still write their session log under <home>/logs/: stage create, 
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
 
-It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3), and a command\*(Aqs own \-\-force names what it overrides.
+It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3). A command\*(Aqs own \-\-force either confirms its prompt in advance, as \-\-yes does, or overrides something \-\-yes cannot reach; its help says which.
 .TP
 \fB\-\-config\fR \fI<CONFIG>\fR
 Path to config file

@@ -39,7 +39,7 @@ Long operations still write their session log under <home>/logs/: stage create, 
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
 
-It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3), and a command\*(Aqs own \-\-force names what it overrides.
+It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3). A command\*(Aqs own \-\-force either confirms its prompt in advance, as \-\-yes does, or overrides something \-\-yes cannot reach; its help says which.
 .TP
 \fB\-\-config\fR \fI<CONFIG>\fR
 Path to config file
@@ -163,5 +163,11 @@ no verdict: the audit stopped on an error, a usage error after `audit` included 
 .TP
 \fB75\fR
 busy: another tapectl process held the catalog (or the drive) too long; nothing changed, run it again (every command that opens the catalog, except `volume verify` (3); `drive poll` and `drive eject` when a command holds the drive)
+.TP
+\fB130\fR
+stopped at once: a second Ctrl\-C (or SIGTERM, SIGHUP) before the first was acted on; a write session is left for `volume resume` (every command)
+.TP
+\fB101\fR
+a defect in tapectl (a panic): the message names where; please report it (every command)
 .SH VERSION
 v2.4.0

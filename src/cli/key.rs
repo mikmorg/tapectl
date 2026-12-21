@@ -259,18 +259,14 @@ pub fn run(
                 // Q69: a refused row (an alias the catalog already holds, a
                 // busy catalog) must not leave the secret key file behind: the
                 // retry would be refused for the orphan.
-                let registered = queries::insert_key(
+                let registered = register_key(
                     conn,
                     t.id,
                     &full_alias,
-                    &kp.fingerprint,
-                    &kp.public_key,
+                    &kp,
                     key_type,
                     description.as_deref(),
-                )
-                .and_then(|key_id| {
-                    events::log_created(conn, "encryption_key", key_id, &full_alias, Some(t.id))
-                });
+                );
                 if let Err(e) = registered {
                     let (pub_path, key_path) = keys::key_paths(&paths.keys_dir, tenant, alias);
                     let _ = std::fs::remove_file(key_path);
@@ -627,6 +623,31 @@ pub fn run(
 
 /// Whether `key rotate`'s serial `seq` is already used for `tenant`: a key
 /// file of either half of its pair in `keys_dir`, or a catalog alias (T3).
+/// The key's row and its `created` event, in one transaction: a refused
+/// event leaves no row without its history (review 15, wave 1's residual).
+fn register_key(
+    conn: &Connection,
+    tenant_id: i64,
+    full_alias: &str,
+    kp: &keys::GeneratedKeypair,
+    key_type: &str,
+    description: Option<&str>,
+) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let key_id = queries::insert_key(
+        &tx,
+        tenant_id,
+        full_alias,
+        &kp.fingerprint,
+        &kp.public_key,
+        key_type,
+        description,
+    )?;
+    events::log_created(&tx, "encryption_key", key_id, full_alias, Some(tenant_id))?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn rotation_serial_taken(
     conn: &Connection,
     keys_dir: &Path,
@@ -1850,6 +1871,44 @@ mod tests {
         assert_eq!(rows, 0, "a failed import left its row behind");
         std::fs::remove_dir(paths.keys_dir.join("alice-extra.age.pub")).unwrap();
         run(&conn, &paths, &import, Globals::default()).expect("the retry succeeds");
+    }
+
+    /// Review 15 #38 residual: a plain `key generate` writes its row and its
+    /// `created` event in one transaction, so an event that fails leaves no
+    /// row behind (and, Q69, no key files).
+    #[test]
+    fn key_generate_writes_its_row_and_event_together() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = TapectlPaths::new(tmp.path().join("h"));
+        paths.ensure_dirs().unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        crate::tenant::add_tenant(&conn, &paths, "alice", None, false).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_key_events BEFORE INSERT ON events
+               WHEN NEW.entity_type = 'encryption_key'
+             BEGIN SELECT RAISE(ABORT, 'events refused'); END;",
+        )
+        .unwrap();
+        let generate = KeyCommands::Generate {
+            tenant: Some("alice".to_string()),
+            alias: Some("extra".to_string()),
+            key_type: "primary".to_string(),
+            description: None,
+            escrow: false,
+        };
+        let err = run(&conn, &paths, &generate, Globals::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("events refused"), "{err}");
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM encryption_keys WHERE alias = 'alice-extra'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "the row went with its event");
+        assert!(!paths.keys_dir.join("alice-extra.age.key").exists());
     }
 
     /// T3 (review round 1, ADR-0012 item 347 Q14): a rotation that wrote

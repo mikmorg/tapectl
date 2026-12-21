@@ -303,8 +303,9 @@ so the examples in this guide, and in the other pages, leave it out. Pass it,
 as the by-id path, when:
 
 - **more than one drive is configured.** Every command that touches a tape
-  then refuses without it (`multiple LTO drives configured (…); pass --device to
-  select one`).
+  then refuses without it (`multiple LTO drives configured (name = path, …);
+  pass --device to select one: it takes the drive's tape device path, not its
+  name`).
 - **a read has no backend configured.** `volume identify`, `volume verify`,
   `restore`, `catalog rebuild` and `volume read-slices` take any path you give
   them with no `[[backends.lto]]` at all, so a rebuilt machine holding only keys
@@ -3613,7 +3614,10 @@ for one on a `retired_permanent` cartridge, and while a session holds the volume
 
 When tapes become underutilized (snapshots superseded and marked reclaimable),
 copy their still-live slices to a new cartridge and retire the old one. The
-destination must be a volume already initialised with `volume init`.
+destination must be a volume already initialised with `volume init`. Step 2,
+`compact-write`, writes everything staged to the destination, as `volume write`
+does: the slices `compact-read` staged, and any other unit staged and not yet
+written.
 
 ```bash
 # Check candidates

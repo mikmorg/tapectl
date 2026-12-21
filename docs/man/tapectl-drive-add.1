@@ -12,9 +12,9 @@ Writes a validated `[[backends.lto]]` block in place, so existing comments survi
 .SH OPTIONS
 .TP
 \fB\-\-name\fR \fI<NAME>\fR
-Name for this drive, used to select it later
+Name for this drive, used in config keys and messages
 
-Letters, digits, dot, underscore and dash.
+Letters, digits, dot, underscore and dash. The name is how `config get` and `config set` reach the drive\*(Aqs keys (`backends.lto[NAME].…`); `\-\-device` takes its tape device path.
 .TP
 \fB\-\-device\-tape\fR \fI<PATH>\fR
 Tape device node, e.g. /dev/tape/by\-id/scsi\-XXXX\-nst
@@ -35,7 +35,7 @@ Capacity override, for mhvtl and tests only
 A real drive\*(Aqs capacity follows the loaded cartridge\*(Aqs detected generation (ADR\-0010); leave this unset. Decimal, as printed on the cartridge (K=10^3 ... T=10^12; ADR\-0012) — not the binary unit `enospc_buffer` uses.
 .TP
 \fB\-\-enospc\-buffer\fR \fI<SIZE>\fR
-Headroom reserved before end\-of\-tape, e.g. 50M
+Headroom reserved before the hard end of the tape, e.g. 50M
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
@@ -64,7 +64,7 @@ Long operations still write their session log under <home>/logs/: stage create, 
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
 
-It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3), and a command\*(Aqs own \-\-force names what it overrides.
+It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3). A command\*(Aqs own \-\-force either confirms its prompt in advance, as \-\-yes does, or overrides something \-\-yes cannot reach; its help says which.
 .TP
 \fB\-\-config\fR \fI<CONFIG>\fR
 Path to config file

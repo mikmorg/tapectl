@@ -91,7 +91,7 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`stage clean`](stage.md#tapectl-stage-clean) | Release staged slices from disk |
 | &nbsp;&nbsp;[`stage info`](stage.md#tapectl-stage-info) | Show a version's newest stage set: its tar, sizes and slices |
 | [`volume`](volume.md) | Manage volumes and tape operations |
-| &nbsp;&nbsp;[`volume init`](volume.md#tapectl-volume-init) | Initialize a new volume (write ID thunk to tape) |
+| &nbsp;&nbsp;[`volume init`](volume.md#tapectl-volume-init) | Initialize a new volume (write File 0 to tape) |
 | &nbsp;&nbsp;[`volume write`](volume.md#tapectl-volume-write) | Write staged data to volume |
 | &nbsp;&nbsp;[`volume resume`](volume.md#tapectl-volume-resume) | Resume an interrupted write session |
 | &nbsp;&nbsp;[`volume abort`](volume.md#tapectl-volume-abort) | Abandon a volume's unfinished write session for good |
@@ -102,7 +102,7 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`volume unretire`](volume.md#tapectl-volume-unretire) | Return a retired volume to service: the inverse of `volume retire` |
 | &nbsp;&nbsp;[`volume read-slices`](volume.md#tapectl-volume-read-slices) | Read encrypted slices from a volume into staging (then use `volume write` to write them) |
 | &nbsp;&nbsp;[`volume compact-read`](volume.md#tapectl-volume-compact-read) | Read live encrypted slices from a volume to staging (compaction step 1) |
-| &nbsp;&nbsp;[`volume compact-write`](volume.md#tapectl-volume-compact-write) | Write compaction slices from staging to destination (compaction step 2) |
+| &nbsp;&nbsp;[`volume compact-write`](volume.md#tapectl-volume-compact-write) | Write everything staged, compact-read's slices included (compaction step 2) |
 | &nbsp;&nbsp;[`volume plan`](volume.md#tapectl-volume-plan) | Show bin-packing plan for pending staged data |
 | &nbsp;&nbsp;[`volume compact-finish`](volume.md#tapectl-volume-compact-finish) | Retire source volume after compaction (compaction step 3) |
 | &nbsp;&nbsp;[`volume compact`](volume.md#tapectl-volume-compact) | Interactive compaction: read + write + finish in one flow |
@@ -207,7 +207,7 @@ Accepted by every command, before or after the subcommand.
     Long operations still write their session log under <home>/logs/: stage create, stage for-location, quick-archive, collection run, volume init, write, resume, verify, read-slices, compact-read, compact-write, compact, rewrite, restore (not a dry run), and cartridge erase.
 - `-y, --yes` — Answer yes to the confirmation prompts of risks you may accept
   
-    It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR-0008, Tier 3), and a command's own --force names what it overrides.
+    It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR-0008, Tier 3). A command's own --force either confirms its prompt in advance, as --yes does, or overrides something --yes cannot reach; its help says which.
 - `--config <CONFIG>` — Path to config file
   
     NOTE: on its own this ALSO relocates the whole tapectl home to the config file's parent directory — database, keys, staging, stage reports. That is how every test harness gets an isolated home, so it still works, but it is surprising enough that it now warns. Use --home when you mean "operate on a different archive", and --config only to point at a config file inside that home.
@@ -234,3 +234,5 @@ Every code tapectl exits with. A command's own `--help` names the codes it uses;
 | 6 | the medium proven bad: the volume is quarantined (`cartridge erase`: the read-back contradicts the erase) | the commands that write a tape, `cartridge erase` |
 | 70 | no verdict: the audit stopped on an error, a usage error after `audit` included | `audit` |
 | 75 | busy: another tapectl process held the catalog (or the drive) too long; nothing changed, run it again | every command that opens the catalog, except `volume verify` (3); `drive poll` and `drive eject` when a command holds the drive |
+| 130 | stopped at once: a second Ctrl-C (or SIGTERM, SIGHUP) before the first was acted on; a write session is left for `volume resume` | every command |
+| 101 | a defect in tapectl (a panic): the message names where; please report it | every command |

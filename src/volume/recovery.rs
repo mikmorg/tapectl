@@ -2,6 +2,7 @@
 //! compact-read` (slices off a tape into staging), `volume compact-write`
 //! and `volume compact-finish`. Moved unchanged out of `volume/write.rs` (finding A5).
 
+use crate::error::IoAt;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -73,7 +74,7 @@ fn stream_verify_slice_to_staging(
     expected_hashes: &[&str],
     dest_path: &Path,
 ) -> Result<SliceStreamOutcome> {
-    let file = fs::File::create(dest_path)?;
+    let file = fs::File::create(dest_path).at("create", dest_path)?;
     let mut bounded = TruncatingWriter::new(HashingWriter::new(&file), true_len);
     // Issue #386: every byte off the tape counts toward the caller's phase.
     let read_result = store.read_file(position, &mut progress::CountingWriter(&mut bounded));
@@ -438,9 +439,9 @@ fn recovery_dir(
 ) -> Result<PathBuf> {
     let staging_dir = Path::new(&config.staging.directory);
     let dir = staging_dir.join(dir);
-    fs::create_dir_all(staging_dir)?;
+    fs::create_dir_all(staging_dir).at("make the staging folder", staging_dir)?;
     check_recovery_read_space(staging_dir, &dir, slices, what)?;
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(&dir).at("make the folder", &dir)?;
     Ok(dir)
 }
 

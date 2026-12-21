@@ -53,7 +53,10 @@ pub fn volume_import(
             let bytes = parsed.native_capacity_bytes();
             (
                 bytes as i64,
-                format!("{bytes} bytes, the {canonical_generation} default"),
+                format!(
+                    "{}, the {canonical_generation} default",
+                    crate::util::format_bytes_decimal(bytes as i64)
+                ),
             )
         }
     };

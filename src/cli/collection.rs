@@ -170,7 +170,7 @@ pub enum CollectionCommands {
         /// E.g. sizing batches for LTO-5 stock that an LTO-6 drive will
         /// write. No cartridge need be loaded, and with no drive configured
         /// the plan takes a drive's defaults (the 97% fill ceiling, the 50M
-        /// end-of-tape reserve).
+        /// reserve before the hard end).
         #[arg(long)]
         generation: Option<String>,
         /// The configured drive to plan against, by its device path
@@ -1971,9 +1971,7 @@ struct DryRun<'a> {
 fn print_dry_run(d: &DryRun<'_>, json_output: bool) {
     let name = d.lib.name.as_str();
     if json_output {
-        println!(
-            "{}",
-            serde_json::json!({
+        crate::render::print_json(&serde_json::json!({
                 "collection": name,
                 "batch": d.batch_idx,
                 "budget_bytes": d.budget_bytes,
@@ -1991,8 +1989,7 @@ fn print_dry_run(d: &DryRun<'_>, json_output: bool) {
                 "release_command": d.lib.release_command,
                 "refused": refused_json(d.refused),
                 "warnings": d.warnings,
-            })
-        );
+        }));
     } else {
         let nothing = if d.req.init {
             "nothing initialized or staged"

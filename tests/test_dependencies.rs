@@ -76,13 +76,19 @@ fn gnu_tar_at_the_writers_floor_is_on_path_because_staging_runs_it() {
 /// Layout 3's tools (2.0.0, the plan's T4.0): `setfacl` and
 /// `getfacl` from `acl`, for the stream's ACL checks (ADR-0012 items 270, 274),
 /// and the decompressor of each algorithm Layout 3 carries (item 285), which
-/// tests use to read library-made slices back with the real tool.
+/// tests use to read library-made slices back with the real tool;
+/// `setfattr` and `getfattr` from `attr`, which the extended-attribute
+/// staging tests run (review 15 PR3-6); and `python3`, which
+/// `tests/lto_profile.rs` runs the profiler's parser with.
 const LAYOUT3_TOOLS: &[(&str, &str, &str)] = &[
     ("setfacl", "--version", "acl"),
     ("getfacl", "--version", "acl"),
     ("gzip", "--version", "gzip"),
     ("xz", "--version", "xz-utils"),
     ("zstd", "--version", "zstd"),
+    ("setfattr", "--version", "attr"),
+    ("getfattr", "--version", "attr"),
+    ("python3", "--version", "python3"),
 ];
 
 fn tool_runs(name: &str, arg: &str) -> bool {
@@ -105,7 +111,7 @@ fn layout_3s_tools_are_on_path() {
     assert!(
         missing.is_empty(),
         "these tools are not on PATH, and Layout 3's tests run them for real:\n  {}\n\n\
-         Install them (Debian/Ubuntu: `sudo apt install acl gzip xz-utils zstd`).",
+         Install them (Debian/Ubuntu: `sudo apt install acl attr gzip python3 xz-utils zstd`).",
         missing.join("\n  "),
     );
 }

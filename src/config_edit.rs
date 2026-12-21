@@ -209,13 +209,23 @@ fn plan_parsed(original: &str, path: &Path, edit: &Edit, segs: Vec<Seg>) -> Resu
     if !matches!(edit, Edit::Remove { .. }) {
         refuse_under_unknown(&before, path, edit, &segs)?;
     }
-    match edit {
+    let mut planned = match edit {
         Edit::Set { value, .. } => plan_set(&doc, original, path, &before, edit, &segs, value),
         Edit::Add { values, .. } => plan_add(&doc, original, path, &before, edit, &segs, values),
         Edit::Remove { values, .. } => {
             plan_remove(&doc, original, path, &before, edit, &segs, values)
         }
+    }?;
+    // Review 15 SC3-1: the catalog's row is the policy in force, not the
+    // file's table, so an edit there says how it takes effect.
+    if planned.changed && segs.first().is_some_and(|s| s.key == "archive_sets") {
+        planned.warnings.push(
+            "note: an archive set's policy in force is the catalog's row; this edit takes \
+             effect at `tapectl archive-set sync`"
+                .to_string(),
+        );
     }
+    Ok(planned)
 }
 
 // ---------------------------------------------------------------- key paths
@@ -2077,6 +2087,9 @@ fn effective_json(effective: &crate::config::Config) -> serde_json::Value {
     let mut c = effective.clone();
     c.host_check = Some(effective.host_check());
     c.health = Some(effective.health());
+    // Review 15 SC3-8: the drill interval in force, as the audit reads it,
+    // when the file does not set it.
+    c.defaults.drill_interval_days = Some(effective.defaults.drill_interval_days());
     serde_json::to_value(&c).unwrap_or(serde_json::Value::Null)
 }
 
@@ -2724,6 +2737,51 @@ mod tests {
         );
     }
 
+    /// Review 15 SC3-1: an archive set's table in config.toml is not the
+    /// policy in force (the catalog's row is); a set, add or remove under
+    /// `archive_sets` says it takes effect at `archive-set sync`. An edit of
+    /// any other key does not.
+    #[test]
+    fn an_archive_set_edit_notes_it_takes_effect_at_sync() {
+        let with_set = "[[archive_sets]]\nname = \"cold\"\nmin_copies = 2\n";
+        let note = "tapectl archive-set sync";
+        for edit in [
+            Edit::Set {
+                key: "archive_sets[cold].min_copies".into(),
+                value: "3".into(),
+            },
+            Edit::Add {
+                key: "archive_sets".into(),
+                values: vec!["name=\"hot\"".into()],
+            },
+            Edit::Remove {
+                key: "archive_sets[cold].min_copies".into(),
+                values: Vec::new(),
+            },
+        ] {
+            let planned = plan(with_set, &p(), &edit).unwrap();
+            assert!(
+                planned.warnings.iter().any(|w| w.contains(note)),
+                "{edit:?}: {:?}",
+                planned.warnings
+            );
+        }
+        let planned = plan(
+            with_set,
+            &p(),
+            &Edit::Set {
+                key: "defaults.min_copies".into(),
+                value: "3".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            !planned.warnings.iter().any(|w| w.contains(note)),
+            "{:?}",
+            planned.warnings
+        );
+    }
+
     fn set_err(original: &str, key: &str, value: &str) -> String {
         plan(
             original,
@@ -2919,6 +2977,21 @@ mod tests {
         let written = format!("{text}device_sg = \"/dev/sg7\"\n");
         let got = get(&written, &cfg, "device_sg").unwrap();
         assert_eq!(got.source, Source::File);
+    }
+
+    /// Review 15 SC3-8: absent from the file, `drill_interval_days` is 365
+    /// in force (`audit` warns at it), so `get` says 365, not "not set".
+    #[test]
+    fn get_gives_the_drill_interval_in_force_when_the_file_omits_it() {
+        let text = format!("[defaults]\nmin_copies = 3\n\n{ONE_DRIVE}");
+        let cfg = effective(&text);
+        let got = get(&text, &cfg, "drill_interval_days").unwrap();
+        assert_eq!(got.key, "defaults.drill_interval_days");
+        assert_eq!(
+            got.value,
+            Some(serde_json::json!(cfg.defaults.drill_interval_days()))
+        );
+        assert_eq!(got.source, Source::Default);
     }
 
     #[test]

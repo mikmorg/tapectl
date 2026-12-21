@@ -121,7 +121,7 @@ tapectl collection plan [OPTIONS]
     Default: the largest copy floor among the units each collection's plan holds (each unit's `min_copies`, or the sum of its `copies_at` targets when that is larger), which the plan names, as `volume plan` does
 - `--generation <GENERATION>` — Plan for tapes of this generation (LTO-5, LTO-6) instead of the drive's
   
-    E.g. sizing batches for LTO-5 stock that an LTO-6 drive will write. No cartridge need be loaded, and with no drive configured the plan takes a drive's defaults (the 97% fill ceiling, the 50M end-of-tape reserve).
+    E.g. sizing batches for LTO-5 stock that an LTO-6 drive will write. No cartridge need be loaded, and with no drive configured the plan takes a drive's defaults (the 97% fill ceiling, the 50M reserve before the hard end).
 - `--device <DEVICE>` — The configured drive to plan against, by its device path
   
     Only needed when more than one `[[backends.lto]]` is configured.

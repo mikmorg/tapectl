@@ -83,8 +83,9 @@ pub struct Cli {
     /// Answer yes to the confirmation prompts of risks you may accept
     ///
     /// It never reaches a refusal: what is refused is a fact, not a risk to
-    /// accept (ADR-0008, Tier 3), and a command's own --force names what it
-    /// overrides.
+    /// accept (ADR-0008, Tier 3). A command's own --force either confirms
+    /// its prompt in advance, as --yes does, or overrides something --yes
+    /// cannot reach; its help says which.
     #[arg(long, short, global = true, help_heading = GLOBAL_OPTIONS)]
     pub yes: bool,
 

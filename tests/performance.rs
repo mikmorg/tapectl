@@ -876,9 +876,13 @@ fn unit_of_files(n: usize) -> UnitCost {
 /// statements beyond one per entry the walk records, files and directories
 /// alike (an N+1 shows as 2N), scales linearly in
 /// time (a superlinear step, such as #413's, shows as ~100x for 10x the
-/// files), and the process stays under 512 MiB resident: the walk and the
-/// manifest stream, they do not hold the unit in memory. tar runs in its
-/// own process, so its memory is not in the figure.
+/// files), and the process stays under 512 MiB resident at this size. It
+/// does hold the unit's file table in memory (review 15 X2-4): the walk's
+/// entries, the source plan and the stage's rows, each a path per member,
+/// until the stage records them, so the figure grows with the file count;
+/// nothing has measured it above 100,000 files (`TAPECTL_PERF_UNIT_FILES`
+/// sets the count). tar runs in its own process, so its memory is not in
+/// the figure.
 #[test]
 #[ignore = "perf suite: set TAPECTL_PERF_TESTS=1 and pass --ignored"]
 fn perf_a_100k_file_unit_scales_linearly() {

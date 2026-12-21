@@ -20,7 +20,8 @@ EXAMPLES:
   See what each step would do, and change nothing:
     tapectl setup --dry-run
 
-Exit status: 0 = every step is done (a second run on a finished home says so and
+Exit status: 0 = setup ran to its end: each step is done, was already done, or
+says why it was not (skipped, or not registered; a second run on a finished home
 changes nothing); 2 = a step was refused or failed: what was done before it stays
 done, and running setup again finishes the rest.";
 

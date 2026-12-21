@@ -25,6 +25,11 @@ pub(crate) struct PlannedFile {
     expected_size: i64,
     /// `files.sha256` from an earlier stage of this snapshot, if any.
     baseline: Option<String>,
+    /// Whether the file's mtime moved since the snapshot recorded it, read
+    /// at whole seconds as the walk records it (review 15 B6-4, as `unit
+    /// check-integrity` judges, ADR-0012 items 208 and 224). `false` where
+    /// the version recorded no mtime: an edit cannot be told from damage.
+    mtime_moved: bool,
 }
 
 /// The regular files tar reads, checked against the snapshot by metadata
@@ -41,6 +46,15 @@ impl SourcePlan {
         self.files
             .iter()
             .filter_map(|f| f.baseline.as_deref().map(|b| (f.rel_path.as_str(), b)))
+            .collect()
+    }
+
+    /// The planned files whose mtime moved since the snapshot.
+    fn moved(&self) -> HashSet<&str> {
+        self.files
+            .iter()
+            .filter(|f| f.mtime_moved)
+            .map(|f| f.rel_path.as_str())
             .collect()
     }
 
@@ -85,18 +99,21 @@ pub(crate) fn plan(
     // symlink/special included, or a staged symlink would reappear as NEW
     // on every re-stage.
     let mut stmt = conn.prepare(&format!(
-        "SELECT p.path, fv.size_bytes, fv.sha256, fv.kind FROM {}
+        "SELECT p.path, fv.size_bytes, fv.sha256, fv.kind, fv.mtime_ns FROM {}
          WHERE fv.snapshot_id = ?1 AND fv.kind <> 0
          ORDER BY fv.path_id",
         crate::db::files::VERSION_FILES
     ))?;
-    let all_entries: Vec<(String, i64, Option<String>, FileKind)> = stmt
+    // (path, size, baseline, kind, recorded mtime)
+    #[allow(clippy::type_complexity)]
+    let all_entries: Vec<(String, i64, Option<String>, FileKind, Option<i64>)> = stmt
         .query_map(params![snapshot_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
                 crate::db::files::sha256_column(row.get(2)?),
                 row.get::<_, FileKind>(3)?,
+                row.get::<_, Option<i64>>(4)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -142,10 +159,10 @@ pub(crate) fn plan(
     // Content validation applies to regular files only (issue #33/H7). A
     // symlink's recorded size is its target string's length, and opening a
     // FIFO with no writer blocks forever: both are recorded, never hashed.
-    let mut regular: HashMap<&str, (i64, Option<&String>)> = all_entries
+    let mut regular: HashMap<&str, (i64, Option<&String>, Option<i64>)> = all_entries
         .iter()
-        .filter(|(_, _, _, kind)| *kind == FileKind::Regular)
-        .map(|(path, size, sha, _)| (path.as_str(), (*size, sha.as_ref())))
+        .filter(|(_, _, _, kind, _)| *kind == FileKind::Regular)
+        .map(|(path, size, sha, _, mtime)| (path.as_str(), (*size, sha.as_ref(), *mtime)))
         .collect();
 
     let mut files = Vec::with_capacity(regular.len());
@@ -156,16 +173,19 @@ pub(crate) fn plan(
                     rel_path: entry.path.clone(),
                     expected_size: entry.size,
                     baseline: None,
+                    mtime_moved: false,
                 });
             }
             continue;
         }
-        if let Some((size, baseline)) = regular.remove(entry.path.as_str()) {
-            check_source_size(&base.join(on_disk(&entry.path)), &entry.path, size)?;
+        if let Some((size, baseline, mtime)) = regular.remove(entry.path.as_str()) {
+            let mtime_moved =
+                check_source_size(&base.join(on_disk(&entry.path)), &entry.path, size, mtime)?;
             files.push(PlannedFile {
                 rel_path: entry.path.clone(),
                 expected_size: size,
                 baseline: baseline.cloned(),
+                mtime_moved,
             });
         }
     }
@@ -175,12 +195,12 @@ pub(crate) fn plan(
     // say it is not part of the unit, so the snapshot no longer describes
     // the unit (issue #464): refuse, and a new snapshot is the remedy.
     let mut excluded_since: Vec<&str> = Vec::new();
-    for (path, _, _, kind) in &all_entries {
+    for (path, _, _, kind, _) in &all_entries {
         if *kind != FileKind::Regular {
             continue;
         }
-        if let Some((size, _)) = regular.remove(path.as_str()) {
-            check_source_size(&base.join(on_disk(path)), path, size)?;
+        if let Some((size, _, mtime)) = regular.remove(path.as_str()) {
+            check_source_size(&base.join(on_disk(path)), path, size, mtime)?;
             excluded_since.push(path);
         }
     }
@@ -228,17 +248,29 @@ fn named_files<S: AsRef<str>>(paths: &[S]) -> String {
 ///     it from the file table (`staging::backfill_checksums`, whose own
 ///     `sha256 IS NULL` guard is what prevents overwriting a baseline)
 ///   - baseline matches                 -> fine
-///   - baseline differs, SAME size      -> BITROT suspected: refuse to stage
+///   - baseline differs, SAME size      -> BITROT suspected: refuse to stage;
+///     DIRTY instead where the file's mtime moved since the snapshot (an
+///     edit at the same size; review 15 B6-4, ADR-0012 item 208)
 ///   - baseline differs, size DIFFERS   -> DIRTY, refused earlier by [`plan`]
 ///     (see [`check_source_size`])
 ///   - a manifest file absent from disk -> MISSING, refused by [`plan`]
 pub(crate) fn judge_against_baselines(plan: &SourcePlan, rows: &[Row]) -> Result<()> {
     let baselines = plan.baselines();
+    let moved = plan.moved();
     for row in rows {
         let Some(sha) = row.sha256 else { continue };
         if !crate::unit::dotfile::is_unit_dotfile(&row.path) {
             if let Some(baseline) = baselines.get(row.path.as_str()) {
                 let hex = crate::db::files::sha256_to_hex(&sha);
+                if *baseline != hex && moved.contains(row.path.as_str()) {
+                    return Err(TapectlError::Other(format!(
+                        "DIRTY: source file edited since the snapshot: {} — its sha256 differs \
+                         at the same size ({} bytes) and its mtime moved, as an edit moves it. \
+                         Take a new snapshot (`tapectl snapshot create <unit>`) and stage that \
+                         instead.",
+                        row.path, row.size
+                    )));
+                }
                 if *baseline != hex {
                     return Err(TapectlError::Other(format!(
                         "BITROT suspected: {} — sha256 differs at an unchanged size ({} \
@@ -315,7 +347,18 @@ pub(crate) const RACY_WINDOW_NS: i128 = 2_000_000_000;
 ///     wording (and vice versa) so the two outcomes can never be
 ///     conflated — full dirty-detection machinery (`unit info --dirty`,
 ///     `mark-tape-only`'s guard) is issue #36's scope, not this one's.
-fn check_source_size(full_path: &Path, rel_path: &str, expected_size: i64) -> Result<()> {
+///
+/// Returns whether the file's mtime moved since `recorded_mtime_ns` (whole
+/// seconds, as the walk records it; review 15 B6-4). A size change whose
+/// mtime did not move is no edit's mark: it is not called DIRTY but sent to
+/// `unit check-integrity`, as that command calls it SIZE_MISMATCH (ADR-0012
+/// item 224). With no recorded mtime a size change stays DIRTY.
+fn check_source_size(
+    full_path: &Path,
+    rel_path: &str,
+    expected_size: i64,
+    recorded_mtime_ns: Option<i64>,
+) -> Result<bool> {
     let metadata = std::fs::metadata(full_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             TapectlError::Other(format!("source file missing: {rel_path}"))
@@ -324,6 +367,17 @@ fn check_source_size(full_path: &Path, rel_path: &str, expected_size: i64) -> Re
         }
     })?;
 
+    let mtime_moved = recorded_mtime_ns
+        .is_some_and(|then| crate::db::files::mtime_ns_from_secs(metadata.mtime()) != Some(then));
+    if metadata.len() as i64 != expected_size && recorded_mtime_ns.is_some() && !mtime_moved {
+        return Err(TapectlError::Other(format!(
+            "source file size changed at its recorded mtime: {rel_path} (expected \
+             {expected_size} bytes, found {} bytes). An edit moves the mtime and this one did \
+             not, so this may be damage: investigate before staging (`tapectl unit \
+             check-integrity <unit>` checks every file against the snapshot).",
+            metadata.len()
+        )));
+    }
     if metadata.len() as i64 != expected_size {
         return Err(TapectlError::Other(format!(
             "DIRTY: source file size changed: {rel_path} (expected {expected_size} bytes, \
@@ -333,7 +387,7 @@ fn check_source_size(full_path: &Path, rel_path: &str, expected_size: i64) -> Re
             metadata.len()
         )));
     }
-    Ok(())
+    Ok(mtime_moved)
 }
 
 /// Fixed-size buffer for streaming source-file validation (H9 remainder,
@@ -647,6 +701,94 @@ mod tests {
         );
     }
 
+    /// Plants `path` in a one-file snapshot whose version recorded `size`,
+    /// the sha256 of `baseline` and an mtime of `mtime_secs` whole seconds.
+    fn snapshot_with_mtime(
+        path: &str,
+        size: i64,
+        baseline: &[u8],
+        mtime_secs: i64,
+    ) -> (Connection, i64) {
+        let (conn, sid) = setup_conn_with_snapshot(&[]);
+        crate::db::files::fixture::insert_entry(
+            &conn,
+            sid,
+            crate::db::files::FileEntry {
+                path: path.to_string(),
+                kind: FileKind::Regular,
+                size_bytes: size,
+                mtime_ns: crate::db::files::mtime_ns_from_secs(mtime_secs),
+                sha256: Some(Sha256::digest(baseline).into()),
+                link_target: None,
+            },
+        );
+        (conn, sid)
+    }
+
+    fn mtime_secs(path: &Path) -> i64 {
+        std::fs::metadata(path).unwrap().mtime()
+    }
+
+    /// Review 15 B6-4 (ADR-0012 items 208, 224 as `unit check-integrity`
+    /// judges them): a same-size hash change whose mtime moved since the
+    /// snapshot is an edit, DIRTY, remedied by a new snapshot, not BITROT.
+    #[test]
+    fn a_same_size_change_with_a_moved_mtime_is_dirty_not_bitrot() {
+        let tmp = TempDir::new().unwrap();
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, b"HELLO").unwrap();
+        let (conn, sid) = snapshot_with_mtime("a.txt", 5, b"hello", mtime_secs(&f) - 3600);
+        let plan = plan(&conn, sid, tmp.path().to_str().unwrap(), &[]).unwrap();
+        let msg = judge_against_baselines(&plan, &[streamed("a.txt", b"HELLO")])
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("DIRTY"), "{msg}");
+        assert!(!msg.contains("BITROT"), "{msg}");
+        assert!(msg.contains("tapectl snapshot create"), "{msg}");
+        assert!(msg.contains("a.txt"), "{msg}");
+    }
+
+    /// ...and at the recorded mtime it stays BITROT suspected.
+    #[test]
+    fn a_same_size_change_at_the_recorded_mtime_is_bitrot() {
+        let tmp = TempDir::new().unwrap();
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, b"HELLO").unwrap();
+        let (conn, sid) = snapshot_with_mtime("a.txt", 5, b"hello", mtime_secs(&f));
+        let plan = plan(&conn, sid, tmp.path().to_str().unwrap(), &[]).unwrap();
+        let msg = judge_against_baselines(&plan, &[streamed("a.txt", b"HELLO")])
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("BITROT"), "{msg}");
+    }
+
+    /// Review 15 B6-4: a size change at the recorded mtime is not called an
+    /// edit (an edit moves the mtime): it is sent to `unit check-integrity`.
+    /// One whose mtime moved stays DIRTY.
+    #[test]
+    fn a_size_change_is_called_an_edit_only_when_the_mtime_moved() {
+        let tmp = TempDir::new().unwrap();
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, b"hello, longer").unwrap();
+        let (conn, sid) = snapshot_with_mtime("a.txt", 5, b"hello", mtime_secs(&f));
+        let msg = plan(&conn, sid, tmp.path().to_str().unwrap(), &[])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(msg.contains("size changed"), "{msg}");
+        assert!(msg.contains("a.txt"), "{msg}");
+        assert!(!msg.contains("a real edit"), "{msg}");
+        assert!(msg.contains("tapectl unit check-integrity"), "{msg}");
+
+        let (conn, sid) = snapshot_with_mtime("a.txt", 5, b"hello", mtime_secs(&f) - 3600);
+        let msg = plan(&conn, sid, tmp.path().to_str().unwrap(), &[])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(msg.contains("DIRTY"), "{msg}");
+        assert!(msg.contains("tapectl snapshot create"), "{msg}");
+    }
+
     #[test]
     fn new_file_on_disk_not_in_manifest_warns_but_does_not_refuse() {
         // NEW is a WARNING, not a gate — see the rationale at the check
@@ -856,9 +998,9 @@ mod tests {
         let path = tmp.path().join("f.bin");
         std::fs::write(&path, vec![0u8; 4096]).unwrap();
 
-        assert!(check_source_size(&path, "f.bin", 4096).is_ok());
+        assert!(check_source_size(&path, "f.bin", 4096, None).is_ok());
 
-        let err = check_source_size(&path, "f.bin", 9999).unwrap_err();
+        let err = check_source_size(&path, "f.bin", 9999, None).unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("size changed"), "got: {msg}");
         assert!(msg.contains("f.bin"), "got: {msg}");
@@ -869,7 +1011,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("nope.bin");
 
-        let err = check_source_size(&path, "nope.bin", 10).unwrap_err();
+        let err = check_source_size(&path, "nope.bin", 10, None).unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("missing"), "got: {msg}");
         assert!(msg.contains("nope.bin"), "got: {msg}");
@@ -889,7 +1031,7 @@ mod tests {
         std::fs::write(&path, vec![0xCDu8; 4096]).unwrap();
 
         // Metadata check passes: on-disk size matches the recorded size.
-        check_source_size(&path, "shifting.bin", 4096).unwrap();
+        check_source_size(&path, "shifting.bin", 4096, None).unwrap();
 
         // File changes size in the gap before the streaming pass runs.
         std::fs::write(&path, vec![0xCDu8; 2048]).unwrap();

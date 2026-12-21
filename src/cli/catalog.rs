@@ -329,6 +329,7 @@ struct LocationRow {
     /// be -- every row here comes from a completed (or, from 1.7.0, range)
     /// tape `write` only.
     #[tabled(rename = "Verified", display_with = "display_verification_age")]
+    #[serde(serialize_with = "crate::render::json_time_opt_ser")]
     last_verified: Option<String>,
 }
 
@@ -620,10 +621,7 @@ fn dispatch(
                 .collect::<std::result::Result<Vec<_>, _>>()?;
 
             if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&file_rows_to_json(&rows)).unwrap()
-                );
+                crate::render::print_json(&file_rows_to_json(&rows));
             } else if rows.is_empty() {
                 println!("no files found");
             } else {
@@ -651,7 +649,7 @@ fn dispatch(
                         serde_json::json!({"path": h.path, "size": h.size, "unit": h.unit, "version": h.version})
                     })
                     .collect();
-                println!("{}", serde_json::to_string_pretty(&json).unwrap());
+                crate::render::print_json(&json);
             } else if rows.is_empty() && !cut {
                 println!("no files matching \"{pattern}\"");
             } else {
@@ -675,10 +673,7 @@ fn dispatch(
             let rows = locate_rows(conn, unit_row.id)?;
 
             if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&location_rows_to_json(&rows)).unwrap()
-                );
+                crate::render::print_json(&location_rows_to_json(&rows));
             } else if rows.is_empty() {
                 println!("unit \"{unit}\" not found on any volume");
             } else {
@@ -2926,7 +2921,7 @@ mod tests {
         let value = location_rows_to_json(&rows);
         assert_eq!(
             serde_json::to_string(&value).unwrap(),
-            r#"[{"condition":"ok","escrow":"-","holds":"whole","last_verified":"2026-06-01 00:00:00","location":"unknown","serviceable":true,"slices":3,"status":"sealed","version":1,"volume":"L6-0001","warehouse_deposits":[],"written":"2026-07-01T00:00:00Z"},{"condition":"quarantined","escrow":"?","holds":"slices 1-2","last_verified":null,"location":"parents-house","serviceable":false,"slices":0,"status":"sealed","version":2,"volume":"L6-0002","warehouse_deposits":["glacier","vault2"],"written":""}]"#
+            r#"[{"condition":"ok","escrow":"-","holds":"whole","last_verified":"2026-06-01T00:00:00Z","location":"unknown","serviceable":true,"slices":3,"status":"sealed","version":1,"volume":"L6-0001","warehouse_deposits":[],"written":"2026-07-01T00:00:00Z"},{"condition":"quarantined","escrow":"?","holds":"slices 1-2","last_verified":null,"location":"parents-house","serviceable":false,"slices":0,"status":"sealed","version":2,"volume":"L6-0002","warehouse_deposits":["glacier","vault2"],"written":""}]"#
         );
     }
 
@@ -2966,7 +2961,8 @@ mod tests {
             .is_empty());
         assert_eq!(obj.get("escrow").unwrap(), "-");
         // The new keys (issue #196's last_verified, issue #242's condition).
-        assert_eq!(obj.get("last_verified").unwrap(), "2026-06-01 00:00:00");
+        // Review 15 UX2-2 (item 212): a time in JSON is RFC 3339 with `Z`.
+        assert_eq!(obj.get("last_verified").unwrap(), "2026-06-01T00:00:00Z");
         assert_eq!(obj.get("condition").unwrap(), "ok");
     }
 

@@ -327,7 +327,7 @@ pub enum RestoreCommands {
         /// Dump only the files at these tape positions (comma-separated or repeated).
         ///
         /// Dump only the files at these tape positions (comma-separated or
-        /// repeated; File 0 is the ID thunk, 2 RESTORE.sh, 3 the front
+        /// repeated; File 0 is the volume's identity, 2 RESTORE.sh, 3 the front
         /// index). With --only, a file either names is dumped
         #[arg(long, value_delimiter = ',', value_name = "N")]
         positions: Vec<i32>,

@@ -501,6 +501,13 @@ fn supersede_abandoned_attempts(tx: &Connection, volume_id: i64) -> Result<Vec<S
         [],
     )?;
     tx.execute(&format!("DELETE FROM writes WHERE id IN ({ids})"), [])?;
+    // Review 15 B1-3: what the abandoned attempt recorded of Logical Block
+    // Protection was of a session that is gone; the new one records its own
+    // and is not merged into it.
+    tx.execute(
+        "UPDATE volumes SET write_lbp = NULL, write_lbp_note = NULL WHERE id = ?1",
+        params![volume_id],
+    )?;
 
     let mut dirs: Vec<String> = rows.iter().filter_map(|(_, _, d)| d.clone()).collect();
     dirs.sort();
@@ -674,7 +681,9 @@ impl WriteIntent {
         let json = serde_json::to_vec_pretty(self).map_err(|e| unwritten(&e))?;
         let mut file = std::fs::File::create(&path).map_err(|e| unwritten(&e))?;
         file.write_all(&json).map_err(|e| unwritten(&e))?;
-        file.sync_all().map_err(|e| unwritten(&e))?;
+        // Review 15 X2-3: the directory entry too, or a crash can keep the
+        // file's bytes and lose its name, and a resume finds no intent.
+        crate::staging::make_durable(&file, &path).map_err(|e| unwritten(&e))?;
         Ok(())
     }
 
@@ -1003,7 +1012,7 @@ pub enum ConfirmOutcome {
 
 // ── shared contact check (File 0 + seal marker) — issue #27 ──
 
-/// What [`check_tape_contact`] found. Carries no side effects (no
+/// What [`contact_report`] found. Carries no side effects (no
 /// `Connection`, no DB writes) — every caller decides for itself what an
 /// outcome means: `InterruptedSession::resume_checking` maps it onto its
 /// existing quarantine bookkeeping (below); the fresh-write path
@@ -1076,43 +1085,10 @@ pub enum ContactOutcome {
     OtherLayout(format::OtherLayout),
 }
 
-/// The one check both [`InterruptedSession::resume_checking`] and the
-/// fresh-write path (`write::volume_init`/`write::volume_write`, issue #27)
-/// run before ever executing an entry — `docs/design/layout-session.md`'s
-/// Resume rule: "rewind, read file 0, require ID-thunk identity match (label
-/// and uuid) — mismatch = divergence = quarantine, not overwrite," plus the
-/// seal-marker absence check that follows it ("The absent seal marker
-/// confirms the tape is legitimately unsealed"). Factored out so the two
-/// call sites cannot drift apart — this is the algorithm, not a description
-/// of it.
-///
-/// `seal_position` is the tape position to probe for a seal marker, if the
-/// caller has one to check: `resume_checking` and `volume_write` always
-/// pass `Some` (they hold a real [`BuiltLayout`] with a known seal-marker
-/// entry); `volume_init` has no Layout yet (no staged units — only a label
-/// and a freshly generated candidate uuid) and passes `None`. This loses
-/// nothing in practice: the only way this function would ever reach a
-/// *matching*-identity seal check is if the tape's File 0 already carried
-/// the caller's own `expected_uuid` — impossible for `volume_init`, whose
-/// uuid is always freshly generated. Any tape `volume_init` is about to
-/// stamp that already has a parseable File 0 therefore already refuses via
-/// `IdentityMismatch`, sealed or not.
-///
-/// The two probes are independent: the seal-marker check runs whether or
-/// not File 0 was readable (a File-0-unreadable-but-sealed-tail tape is
-/// exactly the front/tail damage asymmetry `volume-format-v3.md` §5 designs
-/// for), but not if File 0 was readable and already mismatched (no need —
-/// that already refuses).
-///
-/// A seal position that cannot be READ is not an absent seal (issue #460).
-/// "No seal here" needs positive evidence -- the file was read and is not a
-/// seal marker, or the medium itself shows it ends before the position
-/// ([`Store::eod_at_or_before`]), or it is blank at BOT. A read that fails
-/// any other way is [`ContactOutcome::SealUnreadable`], returned before the
-/// identity is weighed: the tape may carry a sealed volume the drive cannot
-/// read just now, and nothing about a read that did not succeed is a
-/// finding about the medium. (ADR-0012's 2026-09-21 "deliberate and correct
-/// for a fresh write" conflation held only where the tape is blank there.)
+/// [`contact_report`]'s outcome alone, without the facts it read: the shape
+/// the tests and the integration suite read. Production asks
+/// `contact_report` itself (review 15 PR2-1: this doc used to describe the
+/// algorithm as if this were the check production runs).
 pub fn check_tape_contact(
     store: &mut dyn Store,
     expected_label: &str,
@@ -1122,7 +1098,7 @@ pub fn check_tape_contact(
     contact_report(store, expected_label, expected_uuid, seal_position).0
 }
 
-/// What one contact read off the tape, beside [`check_tape_contact`]'s
+/// What one contact read off the tape, beside [`contact_report`]'s
 /// outcome (issue #403) — so a caller that must re-derive a decision from
 /// the tape's own facts ([`resume_reconfirm_eligible`]) does it from these
 /// reads instead of rewinding and reading File 0 and the seal again, and
@@ -1234,7 +1210,45 @@ impl ContactFacts {
     }
 }
 
-/// [`check_tape_contact`], with the facts it read.
+/// The one check both [`InterruptedSession::resume_checking`] and the
+/// fresh-write path (`write::volume_init`/`write::volume_write`, issue #27)
+/// run before ever executing an entry — `docs/design/layout-session.md`'s
+/// Resume rule: "rewind, read file 0, require ID-thunk identity match (label
+/// and uuid) — mismatch = divergence = quarantine, not overwrite," plus the
+/// seal-marker absence check that follows it ("The absent seal marker
+/// confirms the tape is legitimately unsealed"). Factored out so the two
+/// call sites cannot drift apart — this is the algorithm, not a description
+/// of it.
+///
+/// `seal_position` is the tape position to probe for a seal marker, if the
+/// caller has one to check: `resume_checking` and `volume_write` always
+/// pass `Some` (they hold a real [`BuiltLayout`] with a known seal-marker
+/// entry); `volume_init` has no Layout yet (no staged units — only a label
+/// and a freshly generated candidate uuid) and passes `None`. This loses
+/// nothing in practice: the only way this function would ever reach a
+/// *matching*-identity seal check is if the tape's File 0 already carried
+/// the caller's own `expected_uuid` — impossible for `volume_init`, whose
+/// uuid is always freshly generated. Any tape `volume_init` is about to
+/// stamp that already has a parseable File 0 therefore already refuses via
+/// `IdentityMismatch`, sealed or not.
+///
+/// The two probes are independent: the seal-marker check runs whether or
+/// not File 0 was readable (a File-0-unreadable-but-sealed-tail tape is
+/// exactly the front/tail damage asymmetry `volume-format-v3.md` §5 designs
+/// for), but not if File 0 was readable and already mismatched (no need —
+/// that already refuses).
+///
+/// A seal position that cannot be READ is not an absent seal (issue #460).
+/// "No seal here" needs positive evidence -- the file was read and is not a
+/// seal marker, or the medium itself shows it ends before the position
+/// ([`Store::eod_at_or_before`]), or it is blank at BOT. A read that fails
+/// any other way is [`ContactOutcome::SealUnreadable`], returned before the
+/// identity is weighed: the tape may carry a sealed volume the drive cannot
+/// read just now, and nothing about a read that did not succeed is a
+/// finding about the medium. (ADR-0012's 2026-09-21 "deliberate and correct
+/// for a fresh write" conflation held only where the tape is blank there.)
+///
+/// Returns the outcome with the facts it read.
 pub(crate) fn contact_report(
     store: &mut dyn Store,
     expected_label: &str,
@@ -6049,6 +6063,22 @@ mod tests {
         assert_eq!(intent.flags(), ["--for-location 'safe at home'"]);
     }
 
+    /// Review 15 X2-3: the intent is made durable whole, its directory
+    /// entry with its bytes (`staging::make_durable`), or a crash could
+    /// lose the file and a resume read "no intent" for it.
+    #[test]
+    fn the_write_intent_is_made_durable_with_its_directory_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        crate::staging::durability::take();
+        WriteIntent::default().record(dir.path()).unwrap();
+        assert_eq!(
+            crate::staging::durability::take(),
+            [crate::staging::durability::Event::Synced(
+                dir.path().join(WRITE_INTENT_FILE)
+            )]
+        );
+    }
+
     use crate::volume::build::{self, BuildInputs, BuildSlice, TenantInfo};
     use rusqlite::params;
     use sha2::{Digest, Sha256};
@@ -7698,7 +7728,25 @@ mod tests {
         store.files = short.files.clone();
         store.syncs = short.syncs.clone();
         store.reposition_for_resume(0).unwrap();
+        // Review 15 B1-3: what the abandoned attempt recorded of Logical
+        // Block Protection is not merged into the new session's record.
+        f.conn
+            .execute(
+                "UPDATE volumes SET write_lbp = 'mixed', write_lbp_note = 'planted' WHERE id = ?1",
+                params![f.volume_id],
+            )
+            .unwrap();
         run_to_sealed(retry_of!(f), second, &mut store);
+        let (lbp, note): (Option<String>, Option<String>) = f
+            .conn
+            .query_row(
+                "SELECT write_lbp, write_lbp_note FROM volumes WHERE id = ?1",
+                params![f.volume_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_ne!(lbp.as_deref(), Some("mixed"), "{note:?}");
+        assert_ne!(note.as_deref(), Some("planted"));
 
         assert_eq!(
             statuses_on(&f.conn, f.volume_id),

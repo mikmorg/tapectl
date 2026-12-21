@@ -309,7 +309,16 @@ pub fn plan_new_unit(
 
     // Check for existing dotfile
     let dotfile_path = abs_path.join(dotfile::UNIT_DOTFILE);
-    if dotfile_path.try_exists().unwrap_or(true) {
+    // Review 15 B8-9: a folder this account cannot look into says so, not
+    // that it carries a dotfile nothing has seen.
+    let carries = dotfile_path.try_exists().map_err(|e| {
+        TapectlError::Other(format!(
+            "could not look for {} in {abs_str}: {e}. Give this account read and search access \
+             to the folder (`ls -ld {abs_str}`), then run it again",
+            dotfile::UNIT_DOTFILE
+        ))
+    })?;
+    if carries {
         return Err(TapectlError::UnitAlreadyExists(carried_dotfile(
             conn,
             &abs_str,
@@ -1567,6 +1576,37 @@ mod tests {
         .to_string();
         assert!(err.contains("\"stranger\""), "{err}");
         assert!(err.contains("unit discover"), "{err}");
+    }
+
+    /// Review 15 B8-9 residual: a folder whose dotfile cannot even be looked
+    /// for (no search permission) is said to be that, not to carry a dotfile
+    /// that cannot be read.
+    #[cfg(unix)]
+    #[test]
+    fn unit_init_on_a_folder_it_cannot_look_into_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let (conn, tmp, paths) = harness();
+        let shut = tmp.path().join("shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if shut.join(dotfile::UNIT_DOTFILE).try_exists().is_ok() {
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return; // root looks anywhere: nothing to prove here
+        }
+        let err = init_unit(
+            &conn,
+            &paths,
+            shut.to_str().unwrap(),
+            "alice",
+            Some("shut"),
+            &[],
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.contains("could not look"), "{err}");
+        assert!(!err.contains("carries a"), "{err}");
     }
 
     #[test]

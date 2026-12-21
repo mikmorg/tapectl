@@ -43,7 +43,7 @@ Examples:
 
 #[derive(Subcommand, Debug)]
 pub enum VolumeCommands {
-    /// Initialize a new volume (write ID thunk to tape)
+    /// Initialize a new volume (write File 0 to tape)
     ///
     /// After the volume line, prints one line naming the medium the
     /// cartridge was taken for: its generation, the capacity stored on the
@@ -162,8 +162,8 @@ pub enum VolumeCommands {
     /// 0 = sealed and confirmed. 2 = an error with the medium untouched: nothing was
     /// written (or a usage error). 3 = the confirm was inconclusive: the
     /// tape is sealed, `volume resume` re-enters the confirm. 4 =
-    /// interrupted part-way: `volume resume` continues. 5 = aborted (end of
-    /// tape, a slice that changed): write the label again. 6 = the medium
+    /// interrupted part-way: `volume resume` continues. 5 = aborted (the
+    /// hard end of the tape, a slice that changed): write the label again. 6 = the medium
     /// was proven bad and the volume quarantined. 75 = the catalog was busy.
     #[command(after_long_help = WRITE_EXAMPLES)]
     Write {
@@ -424,8 +424,9 @@ pub enum VolumeCommands {
     /// you, which is why resume never decides this on its own.
     ///
     /// The tape is never contacted (hence no --device): the cartridge is left
-    /// exactly as the session left it, and the staged files stay pinned
-    /// until `stage clean --force` runs. The session becomes ABORTED:
+    /// exactly as the session left it, and the staged files stay until you
+    /// release them: the abort prints the `tapectl stage clean --unit U
+    /// --version V --force` of each set it leaves. The session becomes ABORTED:
     /// `volume resume` will not pick it up again unless its seal is recorded
     /// AND a clean full verify is recorded after the abort (ADR-0012,
     /// 2026-09-23), and a session aborted before its seal is never
@@ -621,7 +622,10 @@ pub enum VolumeCommands {
         device: Option<String>,
     },
 
-    /// Write compaction slices from staging to destination (compaction step 2)
+    /// Write everything staged, compact-read's slices included (compaction step 2)
+    ///
+    /// It writes everything staged to the destination, as `volume write`
+    /// does, not only the slices `compact-read` staged.
     ///
     /// Exit status: `volume write`'s (0 sealed and confirmed, 2 nothing
     /// written, 3 confirm inconclusive, 4 interrupted, 5 aborted, 6
@@ -682,7 +686,7 @@ pub enum VolumeCommands {
         /// own (ADR-0010) — e.g. counting LTO-5 cartridges for an LTO-6
         /// drive. No cartridge need be loaded, and with no drive configured
         /// the estimate takes a drive's defaults (the 97% fill ceiling, the
-        /// 50M end-of-tape reserve); this is an estimate, and the
+        /// 50M reserve before the hard end); this is an estimate, and the
         /// authoritative figure is each volume's own `capacity_bytes` once
         /// `volume init` has detected the medium it is actually on.
         #[arg(long)]
@@ -1192,7 +1196,7 @@ pub(crate) fn staging_release_json(
     release: &StagingRelease,
 ) -> serde_json::Value {
     let (released, sets, bytes) = match release {
-        StagingRelease::Released(c) => (true, c.sets_cleaned, c.bytes_freed),
+        StagingRelease::Released(c, _) => (true, c.sets_cleaned, c.bytes_freed),
         // #478: slices released while the whole-set release kept the rest;
         // item 217: and the units released beside the kept ones.
         StagingRelease::Retained {
@@ -1205,7 +1209,9 @@ pub(crate) fn staging_release_json(
         _ => (false, 0, 0),
     };
     let units_released: Vec<&str> = match release {
-        StagingRelease::Retained { released, .. } => released.iter().map(String::as_str).collect(),
+        StagingRelease::Retained { released, .. } | StagingRelease::Released(_, released) => {
+            released.iter().map(String::as_str).collect()
+        }
         _ => Vec::new(),
     };
     let under: Vec<serde_json::Value> = match release {
@@ -1267,7 +1273,7 @@ pub(crate) fn staging_release_json(
 /// or the per-slice report kept beside a retained staging.
 fn release_slices(release: &StagingRelease) -> Option<&crate::staging::clean::CleanReport> {
     match release {
-        StagingRelease::Released(r) => Some(r),
+        StagingRelease::Released(r, _) => Some(r),
         StagingRelease::Retained { slices, .. } => Some(slices),
         _ => None,
     }
@@ -1398,7 +1404,7 @@ pub(crate) fn render_staging_release(
             out.extend(slice_release_lines(slices));
             err.extend(stranded_lines(label, &slices.stranded));
         }
-        StagingRelease::Released(r) => {
+        StagingRelease::Released(r, _) => {
             if r.sets_cleaned == 0 && r.slices_released.is_empty() {
                 out.push("staging: no stage set was eligible for release".to_string());
             } else if r.sets_cleaned == 0 {
@@ -3743,10 +3749,7 @@ pub fn run(
             }
             let rows = volume_rows(conn, status.as_deref())?;
             if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&volume_rows_to_json(&rows)).unwrap()
-                );
+                crate::render::print_json(&volume_rows_to_json(&rows));
             } else if rows.is_empty() {
                 println!("no volumes");
             } else {
@@ -3779,7 +3782,7 @@ pub fn run(
         VolumeCommands::Info { label, units } => {
             let info = volume_info(conn, label, *units)?;
             if json_output {
-                println!("{}", serde_json::to_string_pretty(&info).unwrap());
+                crate::render::print_json(&info);
             } else {
                 print_volume_info(&info);
             }
@@ -3990,7 +3993,7 @@ fn run_deposit(conn: &Connection, command: &DepositCommands, globals: Globals) -
                 .collect::<std::result::Result<Vec<_>, _>>()?;
 
             if json_output {
-                println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+                crate::render::print_json(&rows);
             } else if rows.is_empty() {
                 println!("no warehouse deposits recorded");
             } else {
@@ -4429,6 +4432,7 @@ struct VolumeRow {
     /// question), which must read as visibly different from "never" — a
     /// volume WITH data nobody has checked (rule #6).
     #[tabled(rename = "VERIFIED", display_with("Self::display_verified", self))]
+    #[serde(serialize_with = "crate::render::json_time_opt_ser")]
     verified: Option<String>,
 }
 
@@ -6294,7 +6298,7 @@ mod tests {
             let release = release_staging_after_write(&conn, &config, &s.volumes[1], false);
 
             match &release {
-                StagingRelease::Released(r) => {
+                StagingRelease::Released(r, _) => {
                     assert_eq!(r.sets_cleaned, 1);
                     assert!(r.bytes_freed > 0);
                 }
@@ -6305,6 +6309,9 @@ mod tests {
             let json = staging_release_json(serde_json::json!({"label": "x"}), &release);
             assert_eq!(json["staging_released"], true);
             assert_eq!(json["stage_sets_released"], 1);
+            // Review 15 B2-3: the units released are named on a full
+            // release too, as `collection run --json` names them.
+            assert_eq!(json["units_released"], serde_json::json!(["testlib/alpha"]));
             assert_eq!(json["under_copied"], serde_json::json!([]));
             assert_eq!(json["keep_staging"], false);
             assert!(json["release_warning"].is_null());
@@ -6519,7 +6526,7 @@ mod tests {
 
             // Positive control: without the flag this catalog DOES release.
             let again = release_staging_after_write(&conn, &config, &s.volumes[1], false);
-            assert!(matches!(again, StagingRelease::Released(_)), "{again:?}");
+            assert!(matches!(again, StagingRelease::Released(..)), "{again:?}");
             assert!(!s.file.exists());
         }
 
@@ -6616,7 +6623,7 @@ mod tests {
             // because the write failed, not because nothing could be freed.
             let release = release_staging_after_write(&conn, &config, &s.volumes[1], false);
             assert!(
-                matches!(release, StagingRelease::Released(_)),
+                matches!(release, StagingRelease::Released(..)),
                 "{release:?}"
             );
         }
@@ -7079,7 +7086,7 @@ mod tests {
             );
             assert!(done.initialized.is_some());
             assert!(
-                matches!(done.release, StagingRelease::Released(_)),
+                matches!(done.release, StagingRelease::Released(..)),
                 "the write brought the unit to its second copy: {:?}",
                 done.release
             );
@@ -7487,7 +7494,7 @@ mod tests {
                 .unwrap();
             assert_eq!(sealed, "sealed", "the copy stands");
             assert!(
-                matches!(done.release, StagingRelease::Released(_)),
+                matches!(done.release, StagingRelease::Released(..)),
                 "a failed move leaves the release as it was"
             );
             let json = write_done_json(NEW, &done);
