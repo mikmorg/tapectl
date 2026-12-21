@@ -15,7 +15,7 @@ Writes a .tapectl\-unit.toml into the directory, which carries the unit\*(Aqs id
 The tenant the unit belongs to
 .TP
 \fB\-\-name\fR \fI<NAME>\fR
-The unit\*(Aqs name (default: made from the directory\*(Aqs name)
+The unit\*(Aqs name (default: made from its path, with a leading /media or /mnt dropped)
 .TP
 \fB\-t\fR, \fB\-\-tag\fR \fI<TAG>\fR
 A tag to give the unit (repeat it for several)
@@ -53,7 +53,7 @@ Long operations still write their session log under <home>/logs/: stage create, 
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
 
-It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3), and a command\*(Aqs own \-\-force names what it overrides.
+It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3). A command\*(Aqs own \-\-force either confirms its prompt in advance, as \-\-yes does, or overrides something \-\-yes cannot reach; its help says which.
 .TP
 \fB\-\-config\fR \fI<CONFIG>\fR
 Path to config file

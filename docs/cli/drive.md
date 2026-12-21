@@ -33,9 +33,9 @@ tapectl drive add [OPTIONS] --name <NAME> --device-tape <PATH>
 
 **Options**
 
-- `--name <NAME>` *(required)* — Name for this drive, used to select it later
+- `--name <NAME>` *(required)* — Name for this drive, used in config keys and messages
   
-    Letters, digits, dot, underscore and dash.
+    Letters, digits, dot, underscore and dash. The name is how `config get` and `config set` reach the drive's keys (`backends.lto[NAME].…`); `--device` takes its tape device path.
 - `--device-tape <PATH>` *(required)* — Tape device node, e.g. /dev/tape/by-id/scsi-XXXX-nst
 - `--device-sg <PATH>` — SCSI generic node, e.g. /dev/sg1 (default: derived)
   
@@ -46,7 +46,7 @@ tapectl drive add [OPTIONS] --name <NAME> --device-tape <PATH>
 - `--capacity-override <SIZE>` — Capacity override, for mhvtl and tests only
   
     A real drive's capacity follows the loaded cartridge's detected generation (ADR-0010); leave this unset. Decimal, as printed on the cartridge (K=10^3 ... T=10^12; ADR-0012) — not the binary unit `enospc_buffer` uses.
-- `--enospc-buffer <SIZE>` — Headroom reserved before end-of-tape, e.g. 50M
+- `--enospc-buffer <SIZE>` — Headroom reserved before the hard end of the tape, e.g. 50M
 
 **Examples**
 

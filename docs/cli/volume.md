@@ -12,7 +12,7 @@ tapectl volume [OPTIONS] <COMMAND>
 
 **Subcommands**
 
-- [`init`](#tapectl-volume-init) — Initialize a new volume (write ID thunk to tape)
+- [`init`](#tapectl-volume-init) — Initialize a new volume (write File 0 to tape)
 - [`write`](#tapectl-volume-write) — Write staged data to volume
 - [`resume`](#tapectl-volume-resume) — Resume an interrupted write session
 - [`abort`](#tapectl-volume-abort) — Abandon a volume's unfinished write session for good
@@ -23,7 +23,7 @@ tapectl volume [OPTIONS] <COMMAND>
 - [`unretire`](#tapectl-volume-unretire) — Return a retired volume to service: the inverse of `volume retire`
 - [`read-slices`](#tapectl-volume-read-slices) — Read encrypted slices from a volume into staging (then use `volume write` to write them)
 - [`compact-read`](#tapectl-volume-compact-read) — Read live encrypted slices from a volume to staging (compaction step 1)
-- [`compact-write`](#tapectl-volume-compact-write) — Write compaction slices from staging to destination (compaction step 2)
+- [`compact-write`](#tapectl-volume-compact-write) — Write everything staged, compact-read's slices included (compaction step 2)
 - [`plan`](#tapectl-volume-plan) — Show bin-packing plan for pending staged data
 - [`compact-finish`](#tapectl-volume-compact-finish) — Retire source volume after compaction (compaction step 3)
 - [`compact`](#tapectl-volume-compact) — Interactive compaction: read + write + finish in one flow
@@ -35,7 +35,7 @@ tapectl volume [OPTIONS] <COMMAND>
 
 ### tapectl volume init
 
-Initialize a new volume (write ID thunk to tape)
+Initialize a new volume (write File 0 to tape)
 
 After the volume line, prints one line naming the medium the cartridge was taken for: its generation, the capacity stored on the volume (decimal) and what decided each, e.g. `medium: LTO-5, 1.50 TB (the cartridge chip's medium density code 0x58)`. An LTO-5 cartridge in an LTO-6 drive is seen to be LTO-5 here. `--json` carries the same facts as a `medium` object.
 
@@ -81,7 +81,7 @@ A further copy in one command (ADR-0012 2026-10-15 item 59): `tapectl volume wri
 
 Every unit may have its slices on more than one tape (ADR-0012 items 288 and 289). The write lays out first the slices still owed of a span in progress, then the queue in order, to the drive's early warning, which ends the tape inside the last unit it takes (with the drive's `post_warning_bytes`; without it the plan ends at the last slice that fits the fill ceiling). The write names each unit the tape holds as a range of slices, the units it leaves for the next tape (still staged), and, once a range completes a copy across tapes, the tapes to keep together (item 134). A span continues only onto a cartridge of the generation it began on (item 86).
 
-Exit status (every command that writes a tape shares it): 0 = sealed and confirmed. 2 = an error with the medium untouched: nothing was written (or a usage error). 3 = the confirm was inconclusive: the tape is sealed, `volume resume` re-enters the confirm. 4 = interrupted part-way: `volume resume` continues. 5 = aborted (end of tape, a slice that changed): write the label again. 6 = the medium was proven bad and the volume quarantined. 75 = the catalog was busy.
+Exit status (every command that writes a tape shares it): 0 = sealed and confirmed. 2 = an error with the medium untouched: nothing was written (or a usage error). 3 = the confirm was inconclusive: the tape is sealed, `volume resume` re-enters the confirm. 4 = interrupted part-way: `volume resume` continues. 5 = aborted (the hard end of the tape, a slice that changed): write the label again. 6 = the medium was proven bad and the volume quarantined. 75 = the catalog was busy.
 
 ```text
 tapectl volume write [OPTIONS] [LABEL]
@@ -205,7 +205,7 @@ Abandon a volume's unfinished write session for good.
 
 The session becomes ABORTED. Use this when a `volume resume` reports a revalidation failure you know to be permanent (the staged data is really gone), or to clear a `planned` session that was killed before anything was written. Nothing can tell a transient cause from a permanent one but you, which is why resume never decides this on its own.
 
-The tape is never contacted (hence no --device): the cartridge is left exactly as the session left it, and the staged files stay pinned until `stage clean --force` runs. The session becomes ABORTED: `volume resume` will not pick it up again unless its seal is recorded AND a clean full verify is recorded after the abort (ADR-0012, 2026-09-23), and a session aborted before its seal is never resumable. When the seal is recorded, keep staging if you intend to verify and resume: that re-confirm revalidates against the staged files, so releasing them forfeits it.
+The tape is never contacted (hence no --device): the cartridge is left exactly as the session left it, and the staged files stay until you release them: the abort prints the `tapectl stage clean --unit U --version V --force` of each set it leaves. The session becomes ABORTED: `volume resume` will not pick it up again unless its seal is recorded AND a clean full verify is recorded after the abort (ADR-0012, 2026-09-23), and a session aborted before its seal is never resumable. When the seal is recorded, keep staging if you intend to verify and resume: that re-confirm revalidates against the staged files, so releasing them forfeits it.
 
 Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy.
 
@@ -382,7 +382,9 @@ tapectl volume compact-read [OPTIONS] <LABEL>
 
 ### tapectl volume compact-write
 
-Write compaction slices from staging to destination (compaction step 2)
+Write everything staged, compact-read's slices included (compaction step 2)
+
+It writes everything staged to the destination, as `volume write` does, not only the slices `compact-read` staged.
 
 Exit status: `volume write`'s (0 sealed and confirmed, 2 nothing written, 3 confirm inconclusive, 4 interrupted, 5 aborted, 6 quarantined, 75 catalog busy).
 
@@ -424,7 +426,7 @@ tapectl volume plan [OPTIONS]
     Default: the largest copy floor among the staged units (each unit's `min_copies`, or the sum of its `copies_at` targets when that is larger), which the plan names
 - `--generation <GENERATION>` — Estimate against this media generation rather than the drive's own.
   
-    Estimate against this media generation rather than the drive's own (ADR-0010) — e.g. counting LTO-5 cartridges for an LTO-6 drive. No cartridge need be loaded, and with no drive configured the estimate takes a drive's defaults (the 97% fill ceiling, the 50M end-of-tape reserve); this is an estimate, and the authoritative figure is each volume's own `capacity_bytes` once `volume init` has detected the medium it is actually on.
+    Estimate against this media generation rather than the drive's own (ADR-0010) — e.g. counting LTO-5 cartridges for an LTO-6 drive. No cartridge need be loaded, and with no drive configured the estimate takes a drive's defaults (the 97% fill ceiling, the 50M reserve before the hard end); this is an estimate, and the authoritative figure is each volume's own `capacity_bytes` once `volume init` has detected the medium it is actually on.
 - `--device <DEVICE>` — Which configured drive to plan against, by its device path.
   
     Only needed when more than one `[[backends.lto]]` is configured — without it, planning errored outright on a multi-drive config rather than asking.

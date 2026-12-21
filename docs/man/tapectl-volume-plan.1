@@ -23,7 +23,7 @@ Default: the largest copy floor among the staged units (each unit\*(Aqs `min_cop
 \fB\-\-generation\fR \fI<GENERATION>\fR
 Estimate against this media generation rather than the drive\*(Aqs own.
 
-Estimate against this media generation rather than the drive\*(Aqs own (ADR\-0010) — e.g. counting LTO\-5 cartridges for an LTO\-6 drive. No cartridge need be loaded, and with no drive configured the estimate takes a drive\*(Aqs defaults (the 97% fill ceiling, the 50M end\-of\-tape reserve); this is an estimate, and the authoritative figure is each volume\*(Aqs own `capacity_bytes` once `volume init` has detected the medium it is actually on.
+Estimate against this media generation rather than the drive\*(Aqs own (ADR\-0010) — e.g. counting LTO\-5 cartridges for an LTO\-6 drive. No cartridge need be loaded, and with no drive configured the estimate takes a drive\*(Aqs defaults (the 97% fill ceiling, the 50M reserve before the hard end); this is an estimate, and the authoritative figure is each volume\*(Aqs own `capacity_bytes` once `volume init` has detected the medium it is actually on.
 .TP
 \fB\-\-device\fR \fI<DEVICE>\fR
 Which configured drive to plan against, by its device path.
@@ -67,7 +67,7 @@ Long operations still write their session log under <home>/logs/: stage create, 
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
 
-It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3), and a command\*(Aqs own \-\-force names what it overrides.
+It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3). A command\*(Aqs own \-\-force either confirms its prompt in advance, as \-\-yes does, or overrides something \-\-yes cannot reach; its help says which.
 .TP
 \fB\-\-config\fR \fI<CONFIG>\fR
 Path to config file

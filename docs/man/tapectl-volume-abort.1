@@ -10,7 +10,7 @@ Abandon a volume\*(Aqs unfinished write session for good.
 .PP
 The session becomes ABORTED. Use this when a `volume resume` reports a revalidation failure you know to be permanent (the staged data is really gone), or to clear a `planned` session that was killed before anything was written. Nothing can tell a transient cause from a permanent one but you, which is why resume never decides this on its own.
 .PP
-The tape is never contacted (hence no \-\-device): the cartridge is left exactly as the session left it, and the staged files stay pinned until `stage clean \-\-force` runs. The session becomes ABORTED: `volume resume` will not pick it up again unless its seal is recorded AND a clean full verify is recorded after the abort (ADR\-0012, 2026\-09\-23), and a session aborted before its seal is never resumable. When the seal is recorded, keep staging if you intend to verify and resume: that re\-confirm revalidates against the staged files, so releasing them forfeits it.
+The tape is never contacted (hence no \-\-device): the cartridge is left exactly as the session left it, and the staged files stay until you release them: the abort prints the `tapectl stage clean \-\-unit U \-\-version V \-\-force` of each set it leaves. The session becomes ABORTED: `volume resume` will not pick it up again unless its seal is recorded AND a clean full verify is recorded after the abort (ADR\-0012, 2026\-09\-23), and a session aborted before its seal is never resumable. When the seal is recorded, keep staging if you intend to verify and resume: that re\-confirm revalidates against the staged files, so releasing them forfeits it.
 .PP
 Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy.
 .SH OPTIONS
@@ -45,7 +45,7 @@ Long operations still write their session log under <home>/logs/: stage create, 
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
 
-It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3), and a command\*(Aqs own \-\-force names what it overrides.
+It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3). A command\*(Aqs own \-\-force either confirms its prompt in advance, as \-\-yes does, or overrides something \-\-yes cannot reach; its help says which.
 .TP
 \fB\-\-config\fR \fI<CONFIG>\fR
 Path to config file

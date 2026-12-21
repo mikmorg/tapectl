@@ -31,7 +31,7 @@ Refuse unless the tape\*(Aqs own reported label matches (wrong\-tape guard) — 
 \fB\-\-positions\fR \fI<N>\fR
 Dump only the files at these tape positions (comma\-separated or repeated).
 
-Dump only the files at these tape positions (comma\-separated or repeated; File 0 is the ID thunk, 2 RESTORE.sh, 3 the front index). With \-\-only, a file either names is dumped
+Dump only the files at these tape positions (comma\-separated or repeated; File 0 is the volume\*(Aqs identity, 2 RESTORE.sh, 3 the front index). With \-\-only, a file either names is dumped
 .TP
 \fB\-\-only\fR \fI<TYPE>\fR
 Dump only the files of these front\-index types (comma\-separated or repeated).
@@ -65,7 +65,7 @@ Long operations still write their session log under <home>/logs/: stage create, 
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
 
-It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3), and a command\*(Aqs own \-\-force names what it overrides.
+It never reaches a refusal: what is refused is a fact, not a risk to accept (ADR\-0008, Tier 3). A command\*(Aqs own \-\-force either confirms its prompt in advance, as \-\-yes does, or overrides something \-\-yes cannot reach; its help says which.
 .TP
 \fB\-\-config\fR \fI<CONFIG>\fR
 Path to config file
