@@ -2822,7 +2822,11 @@ destination is full" below): the units after it are reported `not attempted
 (the destination filled at unit "<name>")`. So does "stop" at a cartridge
 prompt, or a signal (Ctrl-C, a hangup): the units after it are reported `not
 attempted (the restore was stopped at unit "<name>")`; continue with the command
-printed under the unit that stopped, adding the units after it.
+printed under the unit that stopped, adding the units after it. A signal that
+comes before the first unit is begun (while the drive loads, or the tape's first
+file is read) stops the pass there: every unit is reported `not attempted (the
+restore was stopped before any unit was begun)`, nothing is written and no
+`restores` row is recorded; run the same command again.
 
 A unit that cannot be planned at all (see the sections above) is known before the
 drive is opened. It is listed `FAILED` with its reason, first in the report, and

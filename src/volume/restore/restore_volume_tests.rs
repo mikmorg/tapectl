@@ -515,7 +515,11 @@ fn stop_at_a_cartridge_prompt_ends_the_set_and_the_rest_are_not_attempted() {
 /// Review 15 B4a-1: a signal ends the set where it is. The flag stays set,
 /// so every later unit would only fail at its first check with a false
 /// "may now hold a partial restore": they are not attempted instead, with
-/// no row and no directory made.
+/// no row and no directory made. A signal that came before the first unit
+/// (here, before the set) is checked before that unit too (r25-delta
+/// heir-other-1): no unit is begun, none gets a row, a directory or the
+/// partial-restore text, and the report says the restore was stopped before
+/// any unit, never `--fail-fast`.
 #[test]
 fn a_signal_ends_the_set_and_the_rest_are_not_attempted() {
     let h = three("SG-1");
@@ -531,25 +535,35 @@ fn a_signal_ends_the_set_and_the_rest_are_not_attempted() {
     );
     crate::signal::interrupt_this_thread(false);
     let report = report.unwrap();
-    assert!(report.units[0].error.is_some(), "{report:?}");
-    for u in &report.units[1..] {
+    assert!(report.stopped_before_any, "{report:?}");
+    for u in &report.units {
         assert!(!u.attempted && u.error.is_none(), "{report:?}");
+        assert!(!u.halted, "no unit is the one it stopped at: {report:?}");
         assert!(
             !root.path().join(&u.unit_name).exists(),
             "{} was not begun",
             u.unit_name
         );
     }
-    assert_eq!(rows(&h.conn).unwrap().len(), 1);
+    assert_eq!(rows(&h.conn).unwrap().len(), 0);
+    assert_eq!(report.failed(), 3, "{report:?}");
     let lines = units_report_lines(&report);
-    let not = lines
-        .iter()
-        .find(|l| l.starts_with("not attempted \"ub\""))
-        .unwrap_or_else(|| panic!("{lines:#?}"));
+    for name in ["ua", "ub", "uc"] {
+        let not = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("not attempted \"{name}\"")))
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        assert!(
+            not.contains("the restore was stopped before any unit was begun")
+                && !not.contains("--fail-fast"),
+            "{not}"
+        );
+    }
     assert!(
-        not.contains("the restore was stopped at unit \"ua\""),
-        "{not}"
+        !lines.iter().any(|l| l.contains("partial restore")),
+        "{lines:#?}"
     );
+    assert_eq!(lines.last().unwrap(), "0 of 3 units restored from SG-1");
 }
 
 /// A store that is the medium it wraps, and raises the signal flag (on this

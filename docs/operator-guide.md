@@ -1700,7 +1700,9 @@ for, the set stops there (the units after it are `not attempted`), and the
 unit's error prints the command that continues with it and the units after it.
 "stop" at a cartridge prompt, or Ctrl-C, ends the set at that unit too: the
 drive was released for the prompt, so the units after it are `not attempted`
-(the restore was stopped at unit "<name>") and have no `restores` row.
+(the restore was stopped at unit "<name>") and have no `restores` row. A
+signal before the first unit is begun stops the set before any unit: each is
+`not attempted` (the restore was stopped before any unit was begun).
 `--dry-run` lists the set without opening the drive.
 
 **When a slice or a file comes back damaged.** Copies are written from one
