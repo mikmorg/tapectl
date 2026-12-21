@@ -731,6 +731,97 @@ fn a_tar_that_exits_non_zero_under_no_file_check_is_an_incomplete_restore() {
     r.expect("with the check, tar's exit status is not the verdict");
 }
 
+/// Review 15 PR3-1: each verdict of the check on disk (invariant 6), seen
+/// through a tar that restores everything and exits 0, and then spoils one
+/// path the way the verdict names: the restore is INCOMPLETE, the path is
+/// named with that reason, and nothing else is.
+#[test]
+fn the_check_on_disk_names_each_way_a_restored_path_can_be_wrong() {
+    let mut cases = vec![
+        (
+            "alpha-01.bin",
+            "printf x >> \"$d/alpha-01.bin\"",
+            "bytes restored where the table says",
+        ),
+        (
+            "alpha-02.bin",
+            "printf ZZZZ | dd of=\"$d/alpha-02.bin\" bs=1 seek=0 conv=notrunc 2>/dev/null",
+            "does not hash to the table's sha256",
+        ),
+        (
+            "alpha-link",
+            "rm \"$d/alpha-link\" && echo x > \"$d/alpha-link\"",
+            "restored as something that is not a link",
+        ),
+        (
+            "sub",
+            "rm -r \"$d/sub\" && echo x > \"$d/sub\"",
+            "restored as something that is not a folder",
+        ),
+    ];
+    // Root reads a file of mode 000: the branch is not reachable as root.
+    if !nix::unistd::geteuid().is_root() {
+        cases.push((
+            "alpha-03.bin",
+            "chmod 000 \"$d/alpha-03.bin\"",
+            "cannot be read back",
+        ));
+    }
+    for (path, spoil, reason) in cases {
+        let mut h = home_with("alpha", &small_tree(), "64K", None);
+        let dir = tempfile::TempDir::new().unwrap();
+        let tar = crate::tar::stand_in(
+            dir.path(),
+            "spoiling-tar",
+            &format!(
+                "{} \"$@\"\nrc=$?\nd=\n\
+                 for a in \"$@\"; do case \"$a\" in --directory=*) d=${{a#--directory=}};; esac; \
+                 done\n\
+                 if [ -n \"$d\" ]; then {spoil}; fi\nexit $rc",
+                h.config.tar.binary
+            ),
+        );
+        h.config.tar.binary = tar.to_string_lossy().into_owned();
+        let mut bay = h.bay("RDR-A", &[]);
+        let (r, dest) = h.restore(
+            "alpha",
+            What::Unit,
+            "RDR-A",
+            &RestoreOptions::default(),
+            &mut bay,
+        );
+        let err = r.expect_err(reason).to_string();
+        assert!(err.contains("INCOMPLETE"), "{path}: {err}");
+        assert!(
+            err.lines()
+                .any(|l| l.trim().starts_with(&format!("{path} (")) && l.contains(reason)),
+            "{path}: {reason}: {err}"
+        );
+        // `lost_paths` splits at the last " (", and an OS error carries its
+        // own parentheses: split at the first.
+        let lost: BTreeSet<String> = err
+            .lines()
+            .skip_while(|l| !l.contains("file(s) damaged or missing:"))
+            .skip(1)
+            .take_while(|l| l.starts_with("    ") && !l.starts_with("     "))
+            .filter_map(|l| l.trim().split_once(" (").map(|(p, _)| p.to_string()))
+            .collect();
+        assert!(lost.contains(path), "{path}: {err}");
+        // A folder made a file takes what was in it along: nothing else.
+        let others: Vec<&String> = lost
+            .iter()
+            .filter(|p| *p != path && !p.starts_with(&format!("{path}/")))
+            .collect();
+        assert!(others.is_empty(), "{path}: only it is named: {err}");
+        // Let the temp dir go.
+        let _ = std::process::Command::new("chmod")
+            .arg("-R")
+            .arg("u+rwX")
+            .arg(dest.path())
+            .status();
+    }
+}
+
 /// What tar says is repeated, not dropped, and its exit status is recorded:
 /// an extract that tar cannot finish (a non-empty folder where a file goes,
 /// with `--overwrite`) is named by the check, tar's complaint is in the
@@ -753,6 +844,12 @@ fn what_tar_says_is_repeated_and_recorded() {
         .expect_err("tar cannot put a file where a folder is")
         .to_string();
     assert!(err.contains("alpha-02.bin"), "{err}");
+    // Review 15 PR3-1: the check's own reason, which tar's words alone
+    // would not give.
+    assert!(
+        err.contains("alpha-02.bin (restored as something that is not a file)"),
+        "{err}"
+    );
     let row = crate::volume::restore_record::rows(&h.conn)
         .unwrap()
         .pop()

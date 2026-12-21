@@ -530,3 +530,53 @@ fn the_reference_s_exit_code_table_is_the_constant() {
     let readme = &pages.iter().find(|(n, _)| n == "README.md").unwrap().1;
     assert!(readme.contains(&table), "the README renders the constant");
 }
+
+/// Issue #281's own specific claim, kept as a named assertion because a
+/// drift check (`tests/man_fresh.rs`) would go quiet the moment someone
+/// regenerated the man page from a help text that had been changed BACK.
+/// Moved here from `tests/man_matches_help.rs`, whose prose comparison
+/// `man_fresh` subsumes (review 15 PR3-8).
+///
+/// `InterruptedSession::resume_checking`'s `AlreadySealed` arm routes
+/// through `resume_reconfirm_eligible` and returns `ResumeOutcome::
+/// Confirming` — no seal call, no quarantine — when the tape proves it is
+/// this session's own. The help must not tell the operator otherwise, since
+/// the message `volume write` prints at that exact moment sends them here.
+#[test]
+fn volume_resume_help_does_not_promise_to_quarantine_an_already_sealed_tape() {
+    let root = Cli::command();
+    let volume = root
+        .get_subcommands()
+        .find(|c| c.get_name() == "volume")
+        .expect("volume subcommand");
+    let resume = volume
+        .get_subcommands()
+        .find(|c| c.get_name() == "resume")
+        .expect("volume resume subcommand");
+    let help = resume
+        .get_long_about()
+        .or_else(|| resume.get_about())
+        .expect("volume resume must have help text")
+        .to_string();
+
+    // The falsified sentence, in the shape it actually shipped.
+    let quarantines_sealed = help.contains("quarantining the volume)")
+        && help.contains("tape is already\n    /// sealed")
+        || help.contains("or if the tape is already sealed");
+    assert!(
+        !quarantines_sealed,
+        "resume's help must not claim an already-sealed tape is refused and \
+         quarantined — commit 8b061b7 made that false, and `volume write` \
+         prints \"run `tapectl volume resume <label>`\" in exactly that \
+         situation. Help was:\n{help}"
+    );
+
+    // The positive control: without it, the assertion above would also pass
+    // for help text that said nothing about sealed tapes at all, which is
+    // the silence that caused #281 rather than a fix for it.
+    assert!(
+        help.contains("RE-CONFIRMED") || help.to_lowercase().contains("re-confirm"),
+        "resume's help must say what DOES happen to an already-sealed tape, \
+         not merely omit the wrong claim. Help was:\n{help}"
+    );
+}

@@ -30,10 +30,8 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 anyhow = "1"
-dialoguer = "0.11"
 tabled = "0.15"
 walkdir = "2"
-bytesize = "2"
 glob = "0.3"
 # Item 336: production encrypts to post-quantum (`mlkem768x25519`) recipients only.
 # Without `legacy`, age cannot even build an X25519 recipient or mint an X25519 key;
@@ -48,8 +46,6 @@ tracing-subscriber = { version = "0.3", features = ["json"] }
 # `termination`: SIGTERM and SIGHUP reach the same handler as SIGINT (issue #404).
 ctrlc = { version = "3", features = ["termination"] }
 nix = { version = "0.29", features = ["ioctl", "fs", "user"] }
-indicatif = "0.17"
-rand = "0.9"
 tar = "0.4"
 tempfile = "3"
 qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
@@ -68,6 +64,8 @@ research = []
 
 [dev-dependencies]
 clap_mangen = "0.2"
+# Review 15 PR2-3: the staging plaintext audit's random bytes, a test module only.
+rand = "0.9"
 # `hooks` for `commit_hook`: the on-tape catalog.db build is asserted to be one
 # transaction by counting its commits (issue #399). `trace` for `trace_v2`: the
 # catalog commands' statement and query-plan budgets (issue #416).

@@ -963,7 +963,7 @@ pub const HP_PERFORMANCE_PAGE: u8 = 0x34;
 
 /// Page 0x34 decoded: each parameter as the drive gave it, `None` when the
 /// page did not carry it. The rates are in HP's units, 100 KB/s (see
-/// [`HpPerformance::mb_per_s`]).
+/// `HpPerformance::mb_per_s`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct HpPerformance {
     /// Parameter 0: tape direction changes per 100 MB written.
@@ -1015,7 +1015,9 @@ impl HpPerformance {
         Some(out)
     }
 
-    /// A rate parameter (100 KB/s units) in decimal MB/s.
+    /// A rate parameter (100 KB/s units) in decimal MB/s. Test-only (review
+    /// 15 PR2-1): nothing in production reads a rate as MB/s.
+    #[cfg(test)]
     pub fn mb_per_s(units_of_100kb: u32) -> f64 {
         f64::from(units_of_100kb) / 10.0
     }

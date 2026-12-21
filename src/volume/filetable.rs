@@ -8,7 +8,7 @@
 //! ([`ranges`]), which slices some members need ([`slices_of`]), where a
 //! slice begins in the stream ([`slice_start`]), which members a set of
 //! slices holds whole ([`held_whole`]) and which a lost slice costs
-//! ([`members_of`]). The catalog's copy is `db::stage_files`, which stores
+//! (`members_of`, test-only). The catalog's copy is `db::stage_files`, which stores
 //! the same [`Row`]s.
 //!
 //! **Geometry** (§3.3, D3). A member's length is `end - start` (its
@@ -23,7 +23,7 @@
 //! what it names is its target's bytes, the member of the name archived
 //! first. So a hard link needs its target's slices too: [`select`] brings
 //! the target, [`held_whole`] holds a link only when its target is held,
-//! and [`members_of`] counts a link whose target a lost slice costs.
+//! and `members_of` counts a link whose target a lost slice costs.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -621,7 +621,9 @@ pub fn held_whole<'a>(
 /// The members a lost slice `n` costs: every member with bytes in it (one
 /// that begins in it, or a long member whose run holds it), and every hard
 /// link whose target is one of them (item 293: such a name is listed for
-/// the repair). In stream order.
+/// the repair). In stream order. Test-only (review 15 PR2-1): the tests
+/// state a lost slice's cost with it; production reads the catalog's copy.
+#[cfg(test)]
 pub fn members_of(rows: &[Row], slice_size: u64, n: u64) -> Vec<&Row> {
     let hit: Vec<bool> = rows
         .iter()

@@ -1283,7 +1283,7 @@ fn find_envelope_with_the_escrow_key_lists_every_unit_and_closes_with_a_command_
 fn a_key_that_is_not_a_recipient_opens_nothing_and_says_so() {
     let t = two();
     let h = Heir::of(t);
-    let other = tempfile_key();
+    let (_dir, other) = tempfile_key();
     let o = h.run(&["--find-envelope", "--key", other.to_str().unwrap()]);
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(
@@ -1311,14 +1311,15 @@ fn a_key_that_is_not_a_recipient_opens_nothing_and_says_so() {
     );
 }
 
-fn tempfile_key() -> std::path::PathBuf {
+/// A key file for no recipient of the tape, in a directory the caller holds
+/// (review 15 PR3-2: it used to be leaked).
+fn tempfile_key() -> (tempfile::TempDir, std::path::PathBuf) {
     use age::secrecy::ExposeSecret;
     let id = age::pq::Identity::generate();
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("other.key");
     std::fs::write(&p, format!("{}\n", id.to_string().expose_secret())).unwrap();
-    std::mem::forget(dir);
-    p
+    (dir, p)
 }
 
 /// The `age` stand-in reads both kinds of identity by their prefix, as Go
@@ -3699,7 +3700,7 @@ fn a_restore_from_an_unsealed_tape_leaves_out_the_slices_that_are_not_there() {
 fn a_key_may_be_repeated_and_each_is_offered_to_age() {
     let t = two();
     let h = Heir::of(t);
-    let stranger = tempfile_key();
+    let (_dir, stranger) = tempfile_key();
     let dest = h.dest("out");
     let o = h.run(&[
         "--restore",
