@@ -422,6 +422,19 @@ pub fn run(
             let primary = keys::generate_and_save(&paths.keys_dir, tenant, &p_suffix)?;
             let backup = keys::generate_and_save(&paths.keys_dir, tenant, &b_suffix)?;
 
+            // ADR-0012 item 365 (Q20, review 15 B6-3): the staged sets still
+            // encrypted to the keys this rotation retires, read before they
+            // are retired. Named, never refused: a write puts them on tape as
+            // staged.
+            let retiring: Vec<String> = conn
+                .prepare(
+                    "SELECT public_key FROM encryption_keys
+                     WHERE tenant_id = ?1 AND is_active = 1 AND is_escrow = 0",
+                )?
+                .query_map(rusqlite::params![t.id], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            let affected = crate::policy::tenancy::staged_sets_sealed_to(conn, &retiring)?;
+
             // Deactivate + insert atomically: a failure anywhere rolls the whole
             // rotation back rather than leaving the tenant keyless.
             let tx = conn.unchecked_transaction()?;
@@ -460,9 +473,17 @@ pub fn run(
                 crate::render::print_json(&serde_json::json!({
                     "tenant": tenant, "deactivated": deactivated,
                     "new_primary": p_alias, "new_backup": b_alias,
+                    "affected_staged_sets":
+                        crate::policy::tenancy::staged_sets_json(&affected),
                 }));
             } else {
                 println!("rotated keys for \"{tenant}\": {deactivated} deactivated, 2 new keys generated");
+                for line in crate::policy::tenancy::staged_sets_lines(
+                    &affected,
+                    "encrypted to the keys just retired",
+                ) {
+                    println!("  {line}");
+                }
             }
         }
         KeyCommands::Import {

@@ -136,6 +136,22 @@ rotated keys for "family": 2 deactivated, 2 new keys generated
 ```
 
 The new pair is named `<tenant>-rotated-primary-<N>` / `<tenant>-rotated-backup-<N>`.
+
+A rotation does not re-encrypt what is already staged. A staged set still holding
+slices to write keeps the recipients it was staged for, so a later `volume write`
+puts it on tape encrypted to the keys just retired. `key rotate` names each such
+set (and `--json` lists them as `affected_staged_sets`, each with its `unit`,
+`version` and `stage_set_id`); it does not refuse. If the rotation was because a
+key leaked, re-stage each one before it is written:
+
+```bash
+tapectl stage clean --unit photos --version 3 --force
+tapectl stage create photos --version 3
+```
+
+`tenant reassign` names the same way the staged sets none of the new tenant's
+keys opens, with the same JSON key.
+
 The old key files are **not deleted**. Old tapes stay encrypted to the old keys,
 and tapectl's own `restore` trial-decrypts with every `.age.key` file in `keys/`
 that belongs to the tenant or to the operator, active or deactivated. So after a
