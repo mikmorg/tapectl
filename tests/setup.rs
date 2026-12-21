@@ -768,7 +768,10 @@ fn a_bad_config_on_a_made_home_is_never_to_be_moved_aside() {
 #[test]
 fn setup_refuses_a_home_chosen_by_the_pointer() {
     let w = World::new();
+    // The home the pointer names exists (first-run.sh made it); setup must
+    // still make nothing in it.
     let service_home = w.p("srv/tapectl/home");
+    std::fs::create_dir_all(&service_home).unwrap();
     let pointer = w.p("etc-tapectl-home");
     std::fs::write(&pointer, format!("{}\n", service_home.display())).unwrap();
     let mut args = w.setup_args();
@@ -806,7 +809,11 @@ fn setup_refuses_a_home_chosen_by_the_pointer() {
         ] {
             assert!(stderr.contains(needed), "dry {dry}: {needed:?} in {stderr}");
         }
-        assert!(!service_home.exists(), "dry {dry}: nothing made there");
+        assert_eq!(
+            std::fs::read_dir(&service_home).unwrap().count(),
+            0,
+            "dry {dry}: nothing made there"
+        );
         assert!(!w.p("user/.tapectl").exists(), "dry {dry}");
     }
     assert_ok(&w.setup(&[]), "the same account, --home");

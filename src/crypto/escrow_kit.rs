@@ -3730,9 +3730,15 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let at = txt
-            .find("FINGERPRINT")
-            .expect("the sheet prints a fingerprint");
+        // The block under THE ESCROW IDENTITY; HOW TO CHECK THE PAIR, above
+        // it, names the FINGERPRINT in its prose.
+        let identity = txt
+            .find("THE ESCROW IDENTITY (")
+            .expect("the identity section");
+        let at = identity
+            + txt[identity..]
+                .find("FINGERPRINT")
+                .expect("the sheet prints a fingerprint");
         let groups: Vec<&str> = txt[at..]
             .lines()
             .skip(1)
@@ -5328,7 +5334,11 @@ mod tests {
             let at = txt.find(chmod).unwrap_or_else(|| panic!("{chmod:?}:\n{txt}"));
             let pair = txt.find("HOW TO CHECK THE PAIR\n---").unwrap();
             assert!(first < copy && copy < at && at < pair, "{txt}");
-            // Before every other command on the sheet.
+            // Before every other command on the sheet that runs a file of the
+            // kit. WHAT TO DO FIRST, at the top (review 15, UX4-2), shows the
+            // File 0 read, which reads the tape and nothing of the kit: the
+            // tape commands are held from the end of that section on.
+            let after_first = txt.find("THE ESCROW SECRET -- WRITE IT HERE").unwrap();
             for later in [
                 "    age-keygen -y",
                 "RESTORE.sh --list",
@@ -5337,10 +5347,17 @@ mod tests {
                 "    mt -f",
                 "    KIT=",
             ] {
-                if let Some(n) = txt.find(later) {
+                if let Some(n) = txt[after_first..].find(later) {
+                    let n = after_first + n;
                     assert!(copy < n, "{later:?} comes after the copy:\n{txt}");
                 }
             }
+            assert!(
+                !txt[..after_first].contains("    age-keygen -y")
+                    && !txt[..after_first].contains("RESTORE.sh --list")
+                    && !txt[..after_first].contains("    KIT="),
+                "WHAT TO DO FIRST runs no file of the kit:\n{txt}"
+            );
             let flat = flat(&txt);
             assert!(flat.contains("FAT or exFAT"), "{txt}");
             assert!(flat.contains("\"Permission denied\""), "{txt}");
