@@ -181,9 +181,6 @@ tapectl collection run [OPTIONS] --label <LABEL> [NAME]
 - `--full-confirm` — Read every copy this run writes back in full after sealing it
   
     As `volume write --full-confirm`.
-- `--full-confirm-first` — Read the run's first copy back in full, the others quickly
-  
-    The one full readback to have before the run releases staging. A run writes one copy today, so this reads back the same copy `--full-confirm` does.
 - `--policy-aware` — Number the batches as `collection plan --policy-aware` does
   
     The units a write would help (too few copies, a required location with no copy) are packed first.

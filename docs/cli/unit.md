@@ -50,6 +50,8 @@ Register each subdirectory of a directory as a unit
 
 Each is registered as `unit init` registers it; one that cannot be is skipped and named, and the others are registered.
 
+Exit status: 0 = every folder registered, or already the unit at its path; 1 = a folder was refused or failed (each is named).
+
 ```text
 tapectl unit init-bulk [OPTIONS] --tenant <TENANT> <PATH>
 ```
@@ -150,6 +152,8 @@ tapectl unit rename [OPTIONS] <CURRENT> <NEW>
 Register the units whose .tapectl-unit.toml is under a watch root
 
 Scans `[discovery] watch_roots` for unit dotfiles: a new one is registered, a moved one updated, and the rest left unchanged.
+
+Exit status: 0 = a clean scan; 1 = a watch root was skipped (not a directory, as when unmounted) or a unit's folder was refused (each is named).
 
 ```text
 tapectl unit discover [OPTIONS]

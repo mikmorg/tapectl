@@ -9,6 +9,8 @@ tapectl\-unit\-init\-bulk \- Register each subdirectory of a directory as a unit
 Register each subdirectory of a directory as a unit
 .PP
 Each is registered as `unit init` registers it; one that cannot be is skipped and named, and the others are registered.
+.PP
+Exit status: 0 = every folder registered, or already the unit at its path; 1 = a folder was refused or failed (each is named).
 .SH OPTIONS
 .TP
 \fB\-\-tenant\fR \fI<TENANT>\fR

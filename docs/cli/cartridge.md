@@ -19,7 +19,7 @@ tapectl cartridge [OPTIONS] <COMMAND>
 - [`retire`](#tapectl-cartridge-retire) — Retire a cartridge permanently — it must never be written again
 - [`erase`](#tapectl-cartridge-erase) — Erase the tape in the drive, then read it back to prove it
 - [`mark-erased`](#tapectl-cartridge-mark-erased) — Mark a cartridge as erased (available for reuse)
-- [`edit`](#tapectl-cartridge-edit) — Correct a registered cartridge's generation and/or its claimed serial
+- [`edit`](#tapectl-cartridge-edit) — Correct a registered cartridge's generation, capacity or claimed serial
 - [`relabel`](#tapectl-cartridge-relabel) — Correct a cartridge's barcode label
 - [`unretire`](#tapectl-cartridge-unretire) — Reverse a `cartridge retire`: the medium is fit after all
 - [`journal`](#tapectl-cartridge-journal) — Show the MAM journal: every MAM read taken of a cartridge, verbatim
@@ -191,11 +191,11 @@ tapectl cartridge mark-erased [OPTIONS] <CARTRIDGE>
 
 ### tapectl cartridge edit
 
-Correct a registered cartridge's generation and/or its claimed serial
+Correct a registered cartridge's generation, capacity or claimed serial
 
 ADR-0012, *Rulings recorded as consequences*: "`cartridge edit --generation` corrects a wrong generation (Tier 1: it is a fact correction, and the wrong-medium check at the next init still applies)." Tier 1 under ADR-0008 — no prompt, no `--force`, no `--yes`, and it applies to every status, `retired_permanent` included. This edits only the cartridge's record: it never changes the generation or capacity of a volume on it (ADR-0010 decision 3: capacity is decided once at init and stored on the volume).
 
-`--serial` is a SEPARATE, independently gated correction (ADR-0012 amendment, 2026-09-16): gating is per-flag, not per-command, because `--generation` is a fact correction (Tier 1) while `--serial` is a claim about IDENTITY (Tier 2: it asks for consent). It writes only the claimed serial, never the chip-confirmed `serial_number`, which no operator command may ever touch. At least one of `--generation`/`--serial` must be given; both may be given in one call, and each is gated independently.
+`--serial` is a SEPARATE, independently gated correction (ADR-0012 amendment, 2026-09-16): gating is per-flag, not per-command, because `--generation` is a fact correction (Tier 1) while `--serial` is a claim about IDENTITY (Tier 2: it asks for consent). It writes only the claimed serial, never the chip-confirmed `serial_number`, which no operator command may ever touch. At least one of `--generation`/`--capacity`/`--serial` must be given; each is gated independently. `--capacity` (Tier 1) corrects the recorded nominal capacity alone; it cannot be given with `--generation`, which re-defaults it.
 
 Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy.
 
@@ -213,6 +213,9 @@ tapectl cartridge edit [OPTIONS] <CARTRIDGE>
 - `--serial <SERIAL>` — Correct the OPERATOR-claimed serial (never the chip-confirmed one).
   
     Tier 2 under ADR-0008: it asks for consent (the global `--yes` gives it), unlike `--generation` above.
+- `--capacity <SIZE>` — Correct the cartridge's recorded nominal capacity (e.g. 2500G, 2.5T)
+  
+    Tier 1, a row-only fact correction (ADR-0012 item 365, Q8): the cartridge's record alone. It never changes the capacity of a volume on it, which was decided at its `volume init` (ADR-0010).
 
 ### tapectl cartridge relabel
 
