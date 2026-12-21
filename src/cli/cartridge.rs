@@ -2424,40 +2424,6 @@ pub fn cartridge_mark_erased(
     // ADR-0012 item 365 (Q21, review 15 G1-3, G1-4): the tier, with the
     // below-policy facts, read once for the dry run and the consent alike.
     let tier = erase.tier(conn, config)?;
-    if dry_run {
-        let below_policy: &[String] = match &tier {
-            Tier::Two { below_policy } => below_policy,
-            Tier::One => &[],
-        };
-        let would_ask = matches!(tier, Tier::Two { .. }) && !(force || assume_yes);
-        if json_output {
-            let mut obj = serde_json::json!({
-                "barcode": barcode,
-                "status": status,
-                "volumes_to_erase": volume_labels,
-                "affected_units": retire_impacts_json(merged),
-                "at_risk_units": at_risk,
-                "would_ask": would_ask,
-            });
-            obj["dry_run"] = serde_json::json!(true);
-            crate::render::print_json(&obj);
-        } else {
-            println!("would mark cartridge \"{barcode}\" erased (currently: {status})");
-            for label in volume_labels {
-                println!("  would move volume \"{label}\" to \"erased\"");
-            }
-            print_mark_erased_impact(barcode, status, volume_labels, merged, at_risk);
-            for fact in below_policy {
-                println!("  {fact}");
-            }
-            if would_ask {
-                println!("  (the real run asks first: --force or --yes answers it)");
-            }
-            println!("DRY RUN — no changes made.");
-        }
-        return Ok(());
-    }
-
     let action = &erase.action;
 
     // ADR-0008 TIER 3, the absolute floor (ADR-0012, issue #147; a FOURTH
@@ -2498,6 +2464,44 @@ pub fn cartridge_mark_erased(
             print_mark_erased_impact(barcode, status, volume_labels, merged, at_risk);
         }
         return Err(e);
+    }
+
+    // --dry-run: after the floor, which the dry run asks as the real run
+    // does (review 15 r25, as `volume retire` and `cartridge retire` since
+    // r24-delta cartridge-cli-9): a mark-erased the floor refuses is refused
+    // here too, never one that "would ask".
+    if dry_run {
+        let below_policy: &[String] = match &tier {
+            Tier::Two { below_policy } => below_policy,
+            Tier::One => &[],
+        };
+        let would_ask = matches!(tier, Tier::Two { .. }) && !(force || assume_yes);
+        if json_output {
+            let mut obj = serde_json::json!({
+                "barcode": barcode,
+                "status": status,
+                "volumes_to_erase": volume_labels,
+                "affected_units": retire_impacts_json(merged),
+                "at_risk_units": at_risk,
+                "would_ask": would_ask,
+            });
+            obj["dry_run"] = serde_json::json!(true);
+            crate::render::print_json(&obj);
+        } else {
+            println!("would mark cartridge \"{barcode}\" erased (currently: {status})");
+            for label in volume_labels {
+                println!("  would move volume \"{label}\" to \"erased\"");
+            }
+            print_mark_erased_impact(barcode, status, volume_labels, merged, at_risk);
+            for fact in below_policy {
+                println!("  {fact}");
+            }
+            if would_ask {
+                println!("  (the real run asks first: --force or --yes answers it)");
+            }
+            println!("DRY RUN — no changes made.");
+        }
+        return Ok(());
     }
 
     // ADR-0008 Tier 2: the normal path (cartridge already pending_erase)
@@ -6016,6 +6020,57 @@ pub(crate) mod command_tests {
             );
             assert_eq!(cartridge_status(&conn, cart_id), "in_use");
             assert_eq!(volume_status(&conn, vol_id), "sealed");
+        }
+
+        /// Review 15 (r25 mark-erased; the residual 36c3c74e named): the
+        /// dry run asks the Tier-3 floor as the real run does, as `volume
+        /// retire` and `cartridge retire` do: refused with the same text and
+        /// `--json` refusal, never reported as one that would ask. The
+        /// positive control: a dry run with another copy still succeeds.
+        #[test]
+        fn the_dry_run_refuses_what_the_tier3_floor_refuses() {
+            let (conn, cart_id, vol_id) = setup_sealed_for_mark_erased(false);
+            let json = Globals {
+                json: true,
+                ..Globals::default()
+            };
+            let real = cartridge_mark_erased(&conn, &Config::default(), "BC-RET", false, json)
+                .expect_err("premise: the real run refuses");
+            let dry = cartridge_mark_erased(
+                &conn,
+                &Config::default(),
+                "BC-RET",
+                false,
+                Globals {
+                    dry_run: true,
+                    ..json
+                },
+            )
+            .expect_err("the dry run refuses what the real run refuses");
+            assert_eq!(dry.to_string(), real.to_string());
+            let payload = |e: &crate::error::TapectlError| match e {
+                crate::error::TapectlError::WithJson { payload, .. } => (**payload).clone(),
+                other => panic!("no --json document: {other:?}"),
+            };
+            assert_eq!(payload(&dry), payload(&real));
+            assert!(payload(&dry).get("would_ask").is_none(), "{dry:?}");
+            assert_eq!(cartridge_status(&conn, cart_id), "in_use");
+            assert_eq!(volume_status(&conn, vol_id), "sealed");
+
+            let (safe, safe_cart, safe_vol) = setup_sealed_for_mark_erased(true);
+            cartridge_mark_erased(
+                &safe,
+                &Config::default(),
+                "BC-RET",
+                false,
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("positive control: nothing at the floor");
+            assert_eq!(cartridge_status(&safe, safe_cart), "in_use");
+            assert_eq!(volume_status(&safe, safe_vol), "sealed");
         }
 
         /// ADR-0012 item 365 (Q21, review 15 G1-3): `mark-erased` of a

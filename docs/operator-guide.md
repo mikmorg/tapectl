@@ -3627,7 +3627,8 @@ would ask (`would_ask`); `cartridge retire --dry-run` does the same. A
 retirement the absolute floor refuses (it takes a live version to zero copies)
 is refused by its `--dry-run` too, with the same text, `--json` and exit 2, so
 `would_ask` is true only when the real run would ask. `cartridge mark-erased` of a cartridge that is not `pending_erase` names those
-versions in its prompt and its dry run. A retirement's `--json` names the
+versions in its prompt and its dry run, and its `--dry-run` refuses what the
+floor refuses in the same way. A retirement's `--json` names the
 cartridge it freed for erasing as `cartridge_freed` (null when none).
 
 A `volume retire` can be taken back while the cartridge is not yet erased:
