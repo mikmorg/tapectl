@@ -390,6 +390,21 @@ pub fn read_slices(
     )
 }
 
+/// What a recovery read can refuse from the catalog alone, asked before the
+/// drive is reached (review 15 #39, X4-1; #406's rule for the restore
+/// family): an unknown source label is `VolumeNotFound`, and, for
+/// `read-slices`, an unknown unit is `UnitNotFound`. The in-contact checks
+/// stay as they are; this only moves a typo's refusal ahead of the contact.
+pub fn refuse_before_tape(conn: &Connection, label: &str, unit_name: Option<&str>) -> Result<()> {
+    queries::volume_id(conn, label)?
+        .ok_or_else(|| TapectlError::VolumeNotFound(label.to_string()))?;
+    if let Some(unit_name) = unit_name {
+        queries::get_unit_by_name(conn, unit_name)?
+            .ok_or_else(|| TapectlError::UnitNotFound(unit_name.to_string()))?;
+    }
+    Ok(())
+}
+
 /// The source volume of a recovery read, corroborated at contact before a
 /// single slice is read (ADR-0012, issue #193): slices read off the wrong
 /// tape would fail their sha256 one at a time with no word about WHY; this

@@ -4350,19 +4350,13 @@ impl SealedPending {
                      {STARTED_AT_FROM_CHECKPOINTS}
                  WHERE id = ?5"
                     ),
+                    // Review 15 #44: tape files, as the walk counted
+                    // them, the same figures `volume verify` records.
                     params![
                         if passed { "passed" } else { "failed" },
                         evidence.files_checked as i64,
-                        if passed {
-                            evidence.files_checked as i64
-                        } else {
-                            0
-                        },
-                        if passed {
-                            0
-                        } else {
-                            evidence.mismatches.len() as i64
-                        },
+                        evidence.files_passed as i64,
+                        super::verify::failed_files(&evidence) as i64,
                         vs_id,
                     ],
                 )?)

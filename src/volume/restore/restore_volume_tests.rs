@@ -849,7 +849,8 @@ fn restore_volume_refuses_before_the_drive() {
         .to_string()
     };
     let err = go("NOPE");
-    assert!(err.contains("no volume \"NOPE\""), "{err}");
+    // Review 15 #39 (X4-2): the one unknown-volume refusal, did-you-mean and all.
+    assert!(err.contains("volume not found: NOPE"), "{err}");
     let err = go("RV-5");
     assert!(err.contains("inside"), "{err}");
     assert!(err.contains("Nothing was read from tape"), "{err}");

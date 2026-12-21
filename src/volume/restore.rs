@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use tracing::{info, warn};
 
 use crate::config::{Config, TapectlPaths};
@@ -552,6 +552,42 @@ fn refuse_loaded_contact<T>(
 /// the order an operator would want them named: a leftover scratch
 /// directory, the destination. (The requested file is checked against the
 /// file table by [`plan_restore`], and the space after it.)
+/// The refusal of a scratch directory that is already there: at the
+/// preflight, and again where it is made, inside the contact (review 15 #45,
+/// X1-1: an entry made in between, a symlink included, is never used).
+fn scratch_exists(scratch: &Path) -> TapectlError {
+    TapectlError::Other(format!(
+        "refusing to restore: the scratch directory {} already exists. A restore that was \
+         killed (or lost power) leaves it behind, and it may hold the restored file. \
+         Remove it (`rm -rf {}`) and run the restore again. Nothing was read from tape.",
+        scratch.display(),
+        scratch.display()
+    ))
+}
+
+/// Make `restore file`'s scratch directory, which holds decrypted plaintext:
+/// mode 0700, and only a new one (review 15 #45, X1-1). Its parent is made
+/// as needed; the directory itself is never taken over, so a symlink or a
+/// directory planted at the name since the preflight is refused, not
+/// extracted through.
+fn make_scratch(scratch: &Path) -> Result<RestoreScratch> {
+    use std::os::unix::fs::DirBuilderExt;
+    let cannot = |e: std::io::Error| {
+        TapectlError::Other(format!(
+            "cannot create the restore scratch directory {}: {e}",
+            scratch.display()
+        ))
+    };
+    if let Some(parent) = scratch.parent() {
+        fs::create_dir_all(parent).map_err(cannot)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(scratch) {
+        Ok(()) => Ok(RestoreScratch(scratch.to_path_buf())),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(scratch_exists(scratch)),
+        Err(e) => Err(cannot(e)),
+    }
+}
+
 fn preflight_checks(
     target: RestoreTarget<'_>,
     scratch: &Path,
@@ -564,13 +600,7 @@ fn preflight_checks(
     // hold a restored file. Never mixed with a new one, never silently
     // removed. (A restore of a unit makes none.)
     if matches!(target, RestoreTarget::File { .. }) && fs::symlink_metadata(scratch).is_ok() {
-        return Err(TapectlError::Other(format!(
-            "refusing to restore: the scratch directory {} already exists. A restore that was \
-             killed (or lost power) leaves it behind, and it may hold the restored file. \
-             Remove it (`rm -rf {}`) and run the restore again. Nothing was read from tape.",
-            scratch.display(),
-            scratch.display()
-        )));
+        return Err(scratch_exists(scratch));
     }
 
     // The destination. `restore unit` wants an empty (or new) directory: tar
@@ -1673,13 +1703,7 @@ fn restore_planned(
     let (extract, _scratch) = match target {
         RestoreTarget::Unit { dest_dir } => (PathBuf::from(dest_dir), None),
         RestoreTarget::File { .. } => {
-            fs::create_dir_all(scratch).map_err(|e| {
-                TapectlError::Other(format!(
-                    "cannot create the restore scratch directory {}: {e}",
-                    scratch.display()
-                ))
-            })?;
-            let guard = RestoreScratch(scratch.to_path_buf());
+            let guard = make_scratch(scratch)?;
             let extract = scratch.join("extract");
             info!(scratch = %scratch.display(), "the file is extracted here, then placed");
             (extract, Some(guard))
@@ -1701,6 +1725,8 @@ fn restore_planned(
         identities,
         tar_binary: &config.tar.binary,
         dest: &extract,
+        placed_in: matches!(target, RestoreTarget::File { .. })
+            .then(|| Path::new(target.destination())),
         overwrite: options.overwrite,
         // `restore unit` without `--overwrite` is refused unless the
         // destination was empty (the preflight), so here it was: tar keeps
@@ -1796,6 +1822,9 @@ fn restore_planned(
         root: extract.clone(),
         lost: outcome.lost,
         holes,
+        placed_in: matches!(target, RestoreTarget::File { .. })
+            .then(|| PathBuf::from(target.destination())),
+        overwrite: options.overwrite,
     };
     let ctx = fill::Finish {
         conn,
@@ -2601,8 +2630,26 @@ fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Resu
             fs::remove_file(dest)?;
         }
         std::os::unix::fs::symlink(&target, dest)?;
-    } else {
+    } else if meta.is_file() {
+        // Review 15 #45 (B4a-4): `fs::copy` opens `dest` and follows a
+        // symlink there; remove what is at the name first, as the symlink arm
+        // does and as tar's `--overwrite` does (the preflight lets `dest`
+        // exist only under `--overwrite`).
+        if fs::symlink_metadata(dest).is_ok() {
+            fs::remove_file(dest)?;
+        }
         fs::copy(source, dest)?;
+    } else if meta.is_dir() {
+        fs::copy(source, dest)?;
+    } else {
+        // A FIFO, a device or a socket: `fs::copy` would open it, and a
+        // FIFO's open waits for a writer for ever. Refused before any open.
+        return Err(TapectlError::Other(format!(
+            "cannot place {}: the restored entry is not a regular file or a symlink, and it \
+             could not be moved into place (the scratch directory is on another filesystem). \
+             Restore it with --scratch on the destination's filesystem, or without --scratch.",
+            crate::volume::index::escape_os(dest.as_os_str())
+        )));
     }
     Ok(())
 }
@@ -2817,7 +2864,7 @@ fn select(
     // and read across cartridges (`volume-format-v3.md` §5.3). A set the tape
     // was planned to take and did not (ADR-0012 item 288) has no row.
     let mut stmt = conn.prepare(&format!(
-        "SELECT DISTINCT s.version, ss.id, w.status, v.ended_after
+        "SELECT DISTINCT s.version, ss.id, w.status, v.ended_after, v.status
          FROM writes w
          JOIN stage_sets ss ON ss.id = w.stage_set_id
          JOIN snapshots s ON s.id = ss.snapshot_id
@@ -2836,15 +2883,35 @@ fn select(
                 r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<i64>>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     if candidates.is_empty() {
+        // Review 15 #39 (X4-2): a label the catalog does not know is
+        // `VolumeNotFound`, with its did-you-mean, not "no data on it". Asked
+        // only here, on the refusal, so a restore's statements stay as many.
+        if queries::volume_id(conn, volume_label)?.is_none() {
+            return Err(TapectlError::VolumeNotFound(volume_label.to_string()));
+        }
         return Err(TapectlError::Other(format!(
             "no data for unit \"{unit_name}\" on volume \"{volume_label}\""
         )));
     }
+    // Review 15 #39 (X4-5): an erased volume keeps its `writes` rows, but its
+    // bytes are gone; refused here, before any drive, so a dry run does not
+    // say "would restore" a tape that holds nothing.
+    if candidates
+        .iter()
+        .any(|c| crate::policy::coverage::status_is_erased(&c.4))
+    {
+        return Err(erased_volume(volume_label));
+    }
+    let candidates: Vec<(i64, i64, String, Option<i64>)> = candidates
+        .into_iter()
+        .map(|(v, set, status, ended, _)| (v, set, status, ended))
+        .collect();
 
     // The versions this volume holds whole: what `--version` may name.
     let mut versions_on_volume: Vec<i64> = candidates
@@ -2930,6 +2997,15 @@ fn select(
     })
 }
 
+/// The refusal of a restore from a volume the catalog records as erased
+/// (review 15 #39, X4-5): its rows remain, its bytes do not.
+fn erased_volume(volume_label: &str) -> TapectlError {
+    TapectlError::Other(format!(
+        "volume \"{volume_label}\" was erased; its bytes are gone. Restore from another \
+         copy (`tapectl catalog locate <unit>` lists them). Nothing was read from tape."
+    ))
+}
+
 /// Every unit with a live copy on `volume_label` — written slices of a
 /// completed write or a range (item 266), the predicate
 /// [`select_write_positions`] reads by, so
@@ -2937,16 +3013,28 @@ fn select(
 /// the order its first slice lies on the tape. `restore volume`'s default
 /// set (ADR-0012 2026-10-06 item 23, issue #398).
 ///
-/// Not gated on the volume's status or condition: a quarantined or retired
-/// tape can be the only copy left, and reading it is the operator's call,
-/// exactly as with `restore unit`. Refused when the catalog has no such
-/// volume or nothing on it, so an empty set never reaches the drive.
+/// Not gated on the volume's condition, nor on a retired status: a
+/// quarantined or retired tape can be the only copy left, and reading it is
+/// the operator's call, exactly as with `restore unit`. Refused when the
+/// catalog has no such volume (`VolumeNotFound`), when it was erased (its
+/// bytes are gone, review 15 #39), or when nothing is on it, so an empty set
+/// never reaches the drive.
 pub fn units_on_volume(conn: &Connection, volume_label: &str) -> Result<Vec<String>> {
-    let known: Option<i64> = queries::volume_id(conn, volume_label)?;
-    if known.is_none() {
-        return Err(TapectlError::Other(format!(
-            "no volume \"{volume_label}\" in the catalog. Nothing was read from tape."
-        )));
+    // Review 15 #39 (X4-2, X4-5): an unknown label is `VolumeNotFound`, and
+    // an erased volume, whose bytes are gone, is refused before the drive.
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM volumes WHERE label = ?1",
+            params![volume_label],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match status.as_deref() {
+        None => return Err(TapectlError::VolumeNotFound(volume_label.to_string())),
+        Some(s) if crate::policy::coverage::status_is_erased(s) => {
+            return Err(erased_volume(volume_label))
+        }
+        Some(_) => {}
     }
     let mut stmt = conn.prepare(&format!(
         "SELECT u.name, MIN(CAST(wp.position AS INTEGER)) AS first
@@ -3518,6 +3606,62 @@ mod tests {
         assert!(std::fs::symlink_metadata(&dest).unwrap().is_symlink());
     }
 
+    /// Review 15 #45 (X1-1): `restore file`'s scratch directory is made
+    /// 0700 and new; one planted at its name after the preflight (a symlink
+    /// to another account's directory, say) is refused with the preflight's
+    /// own words, and what it points at is left alone.
+    #[test]
+    fn the_scratch_directory_is_made_private_and_never_taken_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("big").join(SCRATCH_NAME);
+        let guard = make_scratch(&scratch).unwrap();
+        let mode = std::fs::metadata(&scratch).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        drop(guard);
+        assert!(!scratch.exists(), "the guard removes it");
+
+        let theirs = dir.path().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        std::os::unix::fs::symlink(&theirs, &scratch).unwrap();
+        let err = make_scratch(&scratch).err().expect("refused").to_string();
+        assert!(err.contains("the scratch directory"), "{err}");
+        assert!(err.contains("already exists"), "{err}");
+        assert!(std::fs::symlink_metadata(&scratch).unwrap().is_symlink());
+        assert!(theirs.is_dir());
+    }
+
+    /// Review 15 #45 (B4a-4): the copy across filesystems writes a new file
+    /// at the destination name, never through a symlink there (`fs::copy`
+    /// opens `dest` and follows it), as tar's `--overwrite` replaces the
+    /// link; and an entry that is not a regular file is refused before it is
+    /// opened (a FIFO's open would wait for a writer for ever).
+    #[test]
+    fn a_copy_replaces_a_symlink_at_the_destination_and_refuses_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("notes.txt");
+        std::fs::write(&src, b"archived").unwrap();
+        let victim = dir.path().join("bashrc");
+        std::fs::write(&victim, b"the operator's own").unwrap();
+        let dest = dir.path().join("dest");
+        std::os::unix::fs::symlink(&victim, &dest).unwrap();
+
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        place_restored_entry(&src, &meta, &dest).unwrap();
+        assert!(!std::fs::symlink_metadata(&dest).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"archived");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"the operator's own");
+
+        let fifo = dir.path().join("pipe");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let meta = std::fs::symlink_metadata(&fifo).unwrap();
+        let err = place_restored_entry(&fifo, &meta, &dir.path().join("pipe-out"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(!dir.path().join("pipe-out").exists());
+    }
+
     /// Issue #315: one volume can carry the SAME unit in several snapshot
     /// versions — every staged stage set rides the same write. Restore must
     /// select exactly ONE version's slices, the newest by default (the rule
@@ -3666,14 +3810,57 @@ mod tests {
             assert!(err.contains("1, 2"), "{err}");
         }
 
-        /// A unit with nothing on the volume keeps its old message.
+        /// A unit with nothing on a volume the catalog knows keeps its old
+        /// message.
         #[test]
         fn a_unit_with_nothing_on_the_volume_says_so() {
             let f = two_versions_on_one_volume();
+            f.conn
+                .execute(
+                    "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                          capacity_bytes, status)
+                     VALUES ('ELSEWHERE', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed')",
+                    [],
+                )
+                .unwrap();
             let err = select_write_positions(&f.conn, "big", "ELSEWHERE", None)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("no data for unit \"big\""), "{err}");
+        }
+
+        /// Review 15 #39 (X4-2, X4-5): a label the catalog does not know is
+        /// `VolumeNotFound` (with its did-you-mean), in `restore unit/file
+        /// --from` and in `restore volume`; an erased volume is refused
+        /// before the drive, dry run included, because its bytes are gone.
+        #[test]
+        fn an_unknown_or_erased_volume_is_refused_before_the_tape() {
+            let f = two_versions_on_one_volume();
+            let err = select_write_positions(&f.conn, "big", "VOL-PM9", None).unwrap_err();
+            assert!(matches!(err, TapectlError::VolumeNotFound(_)), "{err:?}");
+            let err = units_on_volume(&f.conn, "VOL-PM9").unwrap_err();
+            assert!(matches!(err, TapectlError::VolumeNotFound(_)), "{err:?}");
+
+            // Positive control: the volume reads before it is erased.
+            select_write_positions(&f.conn, "big", "VOL-PM4", None).unwrap();
+            units_on_volume(&f.conn, "VOL-PM4").unwrap();
+            f.conn
+                .execute(
+                    "UPDATE volumes SET status = 'erased' WHERE label = 'VOL-PM4'",
+                    [],
+                )
+                .unwrap();
+            for err in [
+                select_write_positions(&f.conn, "big", "VOL-PM4", None)
+                    .unwrap_err()
+                    .to_string(),
+                units_on_volume(&f.conn, "VOL-PM4").unwrap_err().to_string(),
+            ] {
+                assert!(
+                    err.contains("volume \"VOL-PM4\" was erased; its bytes are gone"),
+                    "{err}"
+                );
+            }
         }
 
         /// The unreachable-through-the-CLI tie (two stage sets of ONE version
@@ -4733,7 +4920,10 @@ mod tests {
         #[test]
         fn a_by_id_restore_unit_contact_still_takes_its_reading() {
             let tmp = TempDir::new().unwrap();
-            let nst = tmp.path().join("nst1");
+            // Not a node name sysfs knows (the sweep asks #329's pairing
+            // check, review 15 #48): a host with a real nst1 would prove
+            // this fixture mispaired.
+            let nst = tmp.path().join("nst-fixture1");
             std::fs::File::create(&nst).unwrap();
             let by_id = tmp.path().join("scsi-XYZZY_A1-nst");
             std::os::unix::fs::symlink(&nst, &by_id).unwrap();

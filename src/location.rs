@@ -59,24 +59,7 @@ fn move_together(
     // once, so every use below (the lookup, the refusal text, and the
     // event's `new_value`) agrees with what `add`/`rename` actually stored.
     let location_name = location_name.trim();
-    // Only "no row" is "not found" (T8): any other error is the catalog's,
-    // busy included (busy rule 4), and goes up as itself.
-    let found: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT id, kind FROM locations WHERE name = ?1",
-            params![location_name],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    // Item 358 Q91 (item 356 Q76): a failing list is the catalog's error,
-    // busy included, never "none defined yet".
-    let Some((loc_id, loc_kind)) = found else {
-        let known = known_location_names(conn)?;
-        let list = known_locations_hint(&known);
-        return Err(TapectlError::Other(format!(
-            "location \"{location_name}\" not found ({list})"
-        )));
-    };
+    let (loc_id, loc_kind) = find(conn, location_name)?;
 
     // Issue #100 (fallout from #73). `volumes.location_id` answers exactly one
     // question — "where do I go to fetch this cartridge" — and the answer can
@@ -303,6 +286,33 @@ fn resolve_location_name(conn: &Connection, location_id: Option<i64>) -> Result<
 /// The parenthesised tail of every "location ... not found" refusal: the
 /// registered names, or how to add the first one. The one spelling (round 8
 /// U2/A3); each caller adds its own prefix and suffix.
+/// A location by the name the operator typed: `(id, kind)`. The one lookup
+/// every command that names a location makes (review 15 #39, X4-6): the name
+/// is trimmed, as `location add` and `rename` store it (#231); only "no row"
+/// is "not found" (T8), and any other error is the catalog's, busy included
+/// (busy rule 4); the refusal lists the known locations, and a failing list
+/// is the catalog's error too (item 358 Q91). A caller adds its own tail.
+pub(crate) fn find(conn: &Connection, name: &str) -> Result<(i64, String)> {
+    let name = name.trim();
+    let found: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, kind FROM locations WHERE name = ?1",
+            params![name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match found {
+        Some(found) => Ok(found),
+        None => {
+            let known = known_location_names(conn)?;
+            let list = known_locations_hint(&known);
+            Err(TapectlError::Other(format!(
+                "location \"{name}\" not found ({list})"
+            )))
+        }
+    }
+}
+
 pub(crate) fn known_locations_hint(known: &[String]) -> String {
     if known.is_empty() {
         "no locations are defined yet — add one with `tapectl location add <NAME>`".to_string()

@@ -493,6 +493,10 @@ impl Mismatch {
 pub struct Evidence {
     pub tier: Tier,
     pub files_checked: u32,
+    /// Of `files_checked`, the files that read back and matched what binds
+    /// them (review 15 #44): counted in the walk where each passes, never
+    /// `files_checked` less the mismatches, which are not one per file.
+    pub files_passed: u32,
     pub mismatches: Vec<Mismatch>,
 }
 
@@ -1282,6 +1286,7 @@ where
                 return Ok(Evidence {
                     tier,
                     files_checked,
+                    files_passed: 0,
                     mismatches: vec![mismatch],
                 })
             }
@@ -1447,6 +1452,10 @@ where
 struct FromIndex {
     /// Files read back in full, the seal not included.
     files_checked: u32,
+    /// Of those, the content files that read back and matched their claim
+    /// (and the resumed checkpoints that stand for them); File 3's own pass
+    /// is [`judge`]'s, which holds the seal it must bind to.
+    files_passed: u32,
     /// sha256 of File 3's true bytes, when they came back in full — what
     /// step 2 compares with the seal's binding.
     front_index_sha256: Option<String>,
@@ -1473,6 +1482,7 @@ where
     let tier = plan.tier;
     let mut mismatches: Vec<Mismatch> = Vec::new();
     let mut files_checked: u32 = 0;
+    let mut files_passed: u32 = 0;
     // Issue #410: what an interrupted readback already read back clean.
     // Only a full readback skips anything (a navigable one reads no
     // content file at all).
@@ -1508,6 +1518,7 @@ where
         });
         return Ok(FromIndex {
             files_checked,
+            files_passed,
             front_index_sha256: None,
             mismatches,
         });
@@ -1522,6 +1533,7 @@ where
         });
         return Ok(FromIndex {
             files_checked,
+            files_passed,
             front_index_sha256: None,
             mismatches,
         });
@@ -1543,6 +1555,7 @@ where
             });
             return Ok(FromIndex {
                 files_checked,
+                files_passed,
                 front_index_sha256: Some(fi_hash),
                 mismatches,
             });
@@ -1603,7 +1616,11 @@ where
         if let Some(p) = ending.readback {
             match parsed_fi.iter().find(|c| c.position as u32 == p) {
                 Some(claim) => {
-                    read_back_claim(claim, None, read, &mut files_checked, &mut mismatches);
+                    if read_back_claim(claim, None, read, &mut files_checked, &mut mismatches)
+                        .is_some()
+                    {
+                        files_passed += 1;
+                    }
                 }
                 // The Layout diff above reports a Layout position File 3
                 // does not list; say it here only if nothing named it.
@@ -1621,6 +1638,7 @@ where
         }
         return Ok(FromIndex {
             files_checked,
+            files_passed,
             front_index_sha256: Some(fi_hash),
             mismatches,
         });
@@ -1666,6 +1684,7 @@ where
         ) {
             if r.passed.get(&position).map(String::as_str) == Some(want) {
                 files_checked += 1;
+                files_passed += 1;
                 passed(position, want);
                 continue;
             }
@@ -1689,12 +1708,14 @@ where
         ) {
             // Issue #410: a checkpoint, as the walk goes — what lets an
             // interrupted readback be continued rather than redone.
+            files_passed += 1;
             passed(position, want);
         }
     }
 
     Ok(FromIndex {
         files_checked,
+        files_passed,
         front_index_sha256: Some(fi_hash),
         mismatches,
     })
@@ -1805,6 +1826,7 @@ fn judge(tier: Tier, fi_pos: u32, ending: WalkEnding, seal: SealRead, rest: From
         } => Evidence {
             tier,
             files_checked,
+            files_passed: 0,
             mismatches: vec![mismatch],
         },
         SealRead::Bound {
@@ -1812,6 +1834,20 @@ fn judge(tier: Tier, fi_pos: u32, ending: WalkEnding, seal: SealRead, rest: From
             ended_after,
         } => {
             let mut mismatches = Vec::with_capacity(rest.mismatches.len() + 2);
+            // Review 15 #44: File 3 passes when it read back, binds to the
+            // seal, and nothing found it at fault; the seal passes when it
+            // states where the catalog says the tape ended.
+            let mut files_passed = rest.files_passed;
+            if let Some(fi_hash) = &rest.front_index_sha256 {
+                if *fi_hash == front_index_sha256
+                    && !rest.mismatches.iter().any(|m| m.position == fi_pos)
+                {
+                    files_passed += 1;
+                }
+            }
+            if ended_after == Some(u64::from(ending.ended_after)) {
+                files_passed += 1;
+            }
             if let Some(fi_hash) = rest.front_index_sha256 {
                 if fi_hash != front_index_sha256 {
                     // Divergence is quarantine-grade (§2.5), but the walk
@@ -1848,6 +1884,7 @@ fn judge(tier: Tier, fi_pos: u32, ending: WalkEnding, seal: SealRead, rest: From
             Evidence {
                 tier,
                 files_checked: 1 + rest.files_checked,
+                files_passed,
                 mismatches,
             }
         }
@@ -4666,6 +4703,7 @@ impl Store for Planted {
         let mixed = Evidence {
             tier: Tier::Integrity,
             files_checked: 6,
+            files_passed: 0,
             mismatches: vec![
                 mismatch_of(MismatchKind::EndedAfterDisagrees),
                 mismatch_of(MismatchKind::ContentHashMismatch),
@@ -4694,6 +4732,7 @@ impl Store for Planted {
         let clean = Evidence {
             tier: Tier::Integrity,
             files_checked: 6,
+            files_passed: 0,
             mismatches: Vec::new(),
         };
         assert!(!clean.proves_medium_bad());
@@ -4702,6 +4741,7 @@ impl Store for Planted {
         let drive_only = Evidence {
             tier: Tier::Integrity,
             files_checked: 2,
+            files_passed: 0,
             mismatches: vec![
                 mismatch_of(MismatchKind::SealUnreadable),
                 mismatch_of(MismatchKind::FrontIndexUnreadable),
@@ -4716,6 +4756,7 @@ impl Store for Planted {
         let mixed = Evidence {
             tier: Tier::Integrity,
             files_checked: 6,
+            files_passed: 0,
             mismatches: vec![
                 mismatch_of(MismatchKind::SealUnreadable),
                 mismatch_of(MismatchKind::ContentHashMismatch),

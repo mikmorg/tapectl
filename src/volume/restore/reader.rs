@@ -79,6 +79,10 @@ pub(super) struct Job<'a> {
     pub tar_binary: &'a str,
     /// Where tar extracts to.
     pub dest: &'a Path,
+    /// `restore file`: the directory the operator named, when `dest` is a
+    /// scratch directory removed on failure (review 15 #45). A failure's
+    /// text names this one, where nothing was placed.
+    pub placed_in: Option<&'a Path>,
     pub overwrite: bool,
     /// The destination was empty at the preflight and tar keeps old files
     /// (no `--overwrite`): tar skips the `./` member's own metadata because
@@ -744,13 +748,18 @@ pub(super) fn run(
     }
     trace.tar = reading.runs.last().cloned();
     if let Some(e) = failure {
-        let partial = |what: String| {
-            format!(
+        let partial = |what: String| match job.placed_in {
+            Some(dir) => format!(
+                "{what}. Nothing was placed in {}: the file was being extracted into a scratch \
+                 directory, which is removed",
+                dir.display()
+            ),
+            None => format!(
                 "{what}. tar was extracting the unit into {} as its slices arrived, so that \
                  directory may now hold a partial restore: empty it (or restore again with \
                  --overwrite) before trusting what is there",
                 job.dest.display()
-            )
+            ),
         };
         // A stop by signal (#404) stays one, so it exits as one.
         return Err(match e {

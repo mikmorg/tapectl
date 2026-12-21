@@ -1082,7 +1082,7 @@ mod tests {
     #[test]
     fn a_by_id_device_spelling_finds_its_health_backend() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let nst = tmp.path().join("nst1");
+        let nst = tmp.path().join("nst-fixture1");
         std::fs::File::create(&nst).unwrap();
         let by_id = tmp.path().join("scsi-XYZZY_A1-nst");
         std::os::unix::fs::symlink(&nst, &by_id).unwrap();
@@ -1107,7 +1107,7 @@ mod tests {
     #[test]
     fn a_backend_with_no_sg_node_is_not_swept_and_says_why() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let nst = tmp.path().join("nst1");
+        let nst = tmp.path().join("nst-fixture1");
         std::fs::File::create(&nst).unwrap();
         let mut config = health_backend_config(&nst);
         let device = nst.display().to_string();
@@ -1119,6 +1119,34 @@ mod tests {
             .expect_err("an empty device_sg must not resolve for a sweep");
         assert!(msg.contains("by-id-drive"), "names the backend: {msg}");
         assert!(msg.contains("device_sg"), "names the field: {msg}");
+        assert!(
+            msg.contains("not attributed to a drive"),
+            "says what was lost: {msg}"
+        );
+    }
+
+    /// Review 15 #48 (B5a-2): a backend whose `device_sg` is PROVEN to be
+    /// another drive (#329's pairing check) is not swept, as
+    /// `resolve_device` already promises ("this read records no cartridge
+    /// chip, log pages or drive"): the sweep would read another device's
+    /// log pages, page 0x2E's read-to-clear TapeAlerts included. A fake
+    /// sysfs tree binds the tape node to /dev/sg7; the config names another.
+    #[test]
+    fn a_mispaired_backend_is_not_swept_and_says_why() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let nst = tmp.path().join("nst1");
+        std::fs::File::create(&nst).unwrap();
+        let config = health_backend_config(&nst);
+        let device = nst.display().to_string();
+        let root = tmp.path().join("sysfs");
+        // Positive control: a tree that proves nothing finds the backend.
+        assert!(health_backend_under(&config, &device, &root).is_ok());
+
+        std::fs::create_dir_all(root.join("nst1/device/scsi_generic/sg7")).unwrap();
+        let msg = health_backend_under(&config, &device, &root)
+            .expect_err("a proven mispairing must not be swept");
+        assert!(msg.contains("/dev/sg7"), "names the bound node: {msg}");
+        assert!(msg.contains("by-id-drive"), "names the backend: {msg}");
         assert!(
             msg.contains("not attributed to a drive"),
             "says what was lost: {msg}"

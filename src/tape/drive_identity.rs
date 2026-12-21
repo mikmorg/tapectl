@@ -471,6 +471,13 @@ pub fn unresolved_sg_problem(backend: &LtoBackendConfig) -> String {
 /// declared, and [`fill_derived_sg`] could not derive it at load); an
 /// unprovable pairing of a configured node is `None`, never a refusal.
 pub fn sg_pairing_problem(backend: &LtoBackendConfig) -> Option<String> {
+    sg_pairing_problem_under(Path::new(SCSI_TAPE_SYSFS_ROOT), backend)
+}
+
+/// [`sg_pairing_problem`] under an injectable sysfs `root`
+/// ([`SCSI_TAPE_SYSFS_ROOT`] in production), so a test proves a mispairing
+/// from a fake tree and never reads the real `/sys`.
+pub(crate) fn sg_pairing_problem_under(root: &Path, backend: &LtoBackendConfig) -> Option<String> {
     // Issue #431: an empty `device_sg` is "not declared and not derivable at
     // load" — no pairing exists to judge, and the one thing a caller must
     // never do is read a chip through it. Refused here so every gate that
@@ -479,7 +486,7 @@ pub fn sg_pairing_problem(backend: &LtoBackendConfig) -> Option<String> {
     if backend.device_sg.is_empty() {
         return Some(unresolved_sg_problem(backend));
     }
-    let bound = sg_node_for_tape(&backend.device_tape)?;
+    let bound = sg_node_for_tape_under(root, &backend.device_tape)?;
     pairing_problem(
         &backend.name,
         &backend.device_tape,

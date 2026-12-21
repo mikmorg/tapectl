@@ -159,6 +159,20 @@ pub(super) fn health_backend<'a>(
     config: &'a Config,
     device: &str,
 ) -> std::result::Result<&'a crate::config::LtoBackendConfig, String> {
+    health_backend_under(
+        config,
+        device,
+        std::path::Path::new(crate::tape::drive_identity::SCSI_TAPE_SYSFS_ROOT),
+    )
+}
+
+/// [`health_backend`] under an injectable sysfs `root`, for #329's pairing
+/// check (review 15 #48, B5a-2).
+pub(super) fn health_backend_under<'a>(
+    config: &'a Config,
+    device: &str,
+    sysfs_root: &std::path::Path,
+) -> std::result::Result<&'a crate::config::LtoBackendConfig, String> {
     let backend = config
         .backends
         .lto
@@ -173,14 +187,17 @@ pub(super) fn health_backend<'a>(
                  (sg_logs) was not collected and this contact is not attributed to a drive"
             )
         })?;
-    // Issue #431: this lookup reaches the backend without `resolve_device`'s
-    // sg check, and an undeclared, underivable `device_sg` is empty — never
-    // sweep log pages through it.
-    if backend.device_sg.is_empty() {
+    // Issue #431 and review 15 #48 (B5a-2): this lookup reaches the backend
+    // without `resolve_device`, so it asks #329's pairing check itself: an
+    // undeclared, underivable (empty) `device_sg`, or one PROVEN to be
+    // another drive, is never swept, as `resolve_device` promises ("this
+    // read records no cartridge chip, log pages or drive").
+    if let Some(problem) =
+        crate::tape::drive_identity::sg_pairing_problem_under(sysfs_root, backend)
+    {
         return Err(format!(
-            "{} Drive health (sg_logs) was not collected and this contact is not attributed \
-             to a drive.",
-            crate::tape::drive_identity::unresolved_sg_problem(backend)
+            "{problem} Drive health (sg_logs) was not collected and this contact is not \
+             attributed to a drive."
         ));
     }
     Ok(backend)

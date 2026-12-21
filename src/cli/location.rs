@@ -274,17 +274,12 @@ pub fn run(conn: &Connection, command: &LocationCommands, globals: Globals) -> R
             // Issue #231 (finding 2): trim so a trailing/leading space typed
             // at the CLI still matches the trimmed name `add`/`rename` store.
             let name = name.trim();
-            let (id, desc, created, kind): (i64, Option<String>, String, String) = conn
-                .query_row(
-                    "SELECT id, description, created_at, kind FROM locations WHERE name = ?1",
-                    params![name],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .map_err(|e| {
-                    crate::cli::not_found_or_db_error(e, || {
-                        TapectlError::Other(format!("location \"{name}\" not found"))
-                    })
-                })?;
+            let (id, kind) = crate::location::find(conn, name)?;
+            let (desc, created): (Option<String>, String) = conn.query_row(
+                "SELECT description, created_at FROM locations WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
 
             // Issue #157: the ADR-0011 half of this view that never got
             // built. A cartridge can sit here with nothing currently
@@ -389,17 +384,7 @@ pub fn run(conn: &Connection, command: &LocationCommands, globals: Globals) -> R
                 ));
             }
             refuse_list_syntax(new)?;
-            let id: i64 = conn
-                .query_row(
-                    "SELECT id FROM locations WHERE name = ?1",
-                    params![current],
-                    |row| row.get(0),
-                )
-                .map_err(|e| {
-                    crate::cli::not_found_or_db_error(e, || {
-                        TapectlError::Other(format!("location \"{current}\" not found"))
-                    })
-                })?;
+            let (id, _) = crate::location::find(conn, current)?;
             // Pre-check the destination and refuse by name rather than
             // surface the raw UNIQUE constraint failure -- same discipline
             // as `add` and `cartridge relabel`. Guard against `new == current`
@@ -964,6 +949,50 @@ mod tests {
     }
 
     /// Seed one shelf location, one warehouse location, and a sealed volume.
+    /// Review 15 #39 (X4-6): every command that looks a location up by name
+    /// refuses an unknown one with the known locations listed, through one
+    /// helper (`location::find`): `location info` and `location rename` said
+    /// a bare "not found". A catalog error stays the catalog's (T8).
+    #[test]
+    fn an_unknown_location_lists_the_known_ones_wherever_it_is_named() {
+        let conn = setup();
+        for cmd in [
+            LocationCommands::Info {
+                name: " hme ".into(),
+            },
+            LocationCommands::Rename {
+                current: "hme".into(),
+                new: "house".into(),
+            },
+        ] {
+            let err = run(&conn, &cmd, Globals::default())
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err, "location \"hme\" not found (known locations: glacier, home)",
+                "{cmd:?}"
+            );
+        }
+        // Positive control: a known name is found, kind and all.
+        let (_, kind) = crate::location::find(&conn, " glacier ").unwrap();
+        assert_eq!(kind, "warehouse");
+
+        conn.execute_batch("ALTER TABLE locations RENAME TO locations_gone")
+            .unwrap();
+        let err = run(
+            &conn,
+            &LocationCommands::Info {
+                name: "home".into(),
+            },
+            Globals::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::error::TapectlError::Database(_)),
+            "{err:?}"
+        );
+    }
+
     fn setup() -> Connection {
         let conn = crate::db::open_memory().unwrap();
         conn.execute(

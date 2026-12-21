@@ -1951,7 +1951,7 @@ fn verify_status_row_text(row: &VerifyStatusRow) -> String {
     // Both ends, each named (issue #392): `volume info` printed the start
     // and this the completion, unlabelled, so one verify showed two times.
     format!(
-        "  {label}: {} {}, started {}, completed {} ({}/{}/{} checked/passed/failed); write \
+        "  {label}: {} {}, started {}, completed {} ({}/{}/{} tape files checked/passed/failed); write \
          check: {write_check}",
         vtype.as_deref().unwrap_or("?"),
         outcome.as_deref().unwrap_or("?"),

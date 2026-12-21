@@ -1440,6 +1440,56 @@ fn a_slice_whose_every_chunk_fails_is_a_hole_and_the_restore_is_incomplete() {
     );
 }
 
+/// Review 15 #45 (B4a-3): the INCOMPLETE text of `restore file` names the
+/// directory the operator gave, never the scratch directory tar extracted
+/// into (removed by then), and says nothing was placed; under `--overwrite`
+/// a unit's text says a lost path may still hold the file that was there.
+#[test]
+fn an_incomplete_restore_names_where_it_was_asked_to_go() {
+    let mut h = written(&tree(), "128K", "ST-4");
+    let pos = h.position("ST-4", UNIT, 2);
+    let at = nonce_offset(&h, "ST-4", pos);
+    h.flip("ST-4", pos, at);
+    let r = Rig::new(h, "ST-4");
+    let dest = TempDir::new().unwrap();
+    let err = r
+        .file("ST-4", "big.bin", dest.path(), &RestoreOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!("into {} is INCOMPLETE", dest.path().display())),
+        "{err}"
+    );
+    assert!(
+        !err.contains(SCRATCH_NAME),
+        "the scratch directory is gone: {err}"
+    );
+    assert!(err.contains("Nothing was placed in"), "{err}");
+    assert!(!err.contains("Everything else was restored"), "{err}");
+    assert!(!dest.path().join("big.bin").exists());
+
+    let dest = TempDir::new().unwrap();
+    fs::write(dest.path().join("big.bin"), b"an older big.bin").unwrap();
+    let err = r
+        .unit(
+            "ST-4",
+            dest.path(),
+            &RestoreOptions {
+                overwrite: true,
+                ..RestoreOptions::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("INCOMPLETE"), "{err}");
+    assert!(
+        err.contains(
+            "under --overwrite, a path left out may still hold the file that was there before"
+        ),
+        "{err}"
+    );
+}
+
 /// THE acceptance test for #411's file half: `restore file` reads only the
 /// slices that hold the one file, in one forward pass, never the whole unit.
 #[test]
