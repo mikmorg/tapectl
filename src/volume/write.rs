@@ -1103,7 +1103,12 @@ fn check_write_medium(
 /// volume's: a serial-less row learns the chip's serial now (ADR-0012 item
 /// 365, Q8, review 15 G3-1), never at the contact's first chip read. A
 /// contradiction or a failure here only warns: the seal is recorded.
-fn learn_serial_after_seal(conn: &Connection, volume_id: i64, label: &str, serial: Option<&str>) {
+pub(super) fn learn_serial_after_seal(
+    conn: &Connection,
+    volume_id: i64,
+    label: &str,
+    serial: Option<&str>,
+) {
     if serial.is_none() {
         return;
     }
@@ -3501,7 +3506,14 @@ fn adopt_lost_in_contact(
         label,
         volume_id, "adopting a volume this catalog lost mid-write"
     );
-    match adopt_lost::adopt(conn, &mut store, volume_id, label, block_size as u64)? {
+    match adopt_lost::adopt_at_contact(
+        conn,
+        &mut store,
+        volume_id,
+        label,
+        block_size as u64,
+        det.mam.serial.as_deref(),
+    )? {
         adopt_lost::LostAdoption::Adopted { slices } => {
             info!(
                 label,

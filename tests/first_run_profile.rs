@@ -1017,6 +1017,94 @@ fn tapectl_home_dir_is_the_home_every_command_opens() {
     assert!(out.contains(&format!("home: {}", other.display())), "{out}");
 }
 
+/// Review 15 Q5 (UX3-5, ADR-0012 item 365; r24-delta staging-audit-4): step
+/// 10 writes the profile's two places to `[defaults] copies_at`, one copy at
+/// each, as `tapectl setup` does, when it adds them and config.toml names no
+/// `copies_at`. A home whose config.toml already names one keeps it (the
+/// control), and a re-run, which adds nothing, writes nothing.
+#[test]
+fn step_10_arms_the_profiles_two_places_as_setup_does() {
+    let step10 = |rig: &Rig, home: &Path| {
+        let profile = rig.profile(
+            "p.profile",
+            &format!(
+                "TAPECTL_HOME_DIR={}\nLOCATIONS=(\n  \"t-rack|the test rack\"\n  \"t-off|offsite\"\n)\n",
+                home.display()
+            ),
+        );
+        ok(&rig.run(&[
+            "--profile",
+            profile.to_str().unwrap(),
+            "--auto",
+            "--from",
+            "10",
+            "--to",
+            "10",
+            "--tapectl",
+            env!("CARGO_BIN_EXE_tapectl"),
+        ]))
+    };
+    let copies_at = |rig: &Rig, home: &Path| {
+        tapectl_at(
+            rig,
+            home,
+            &["config", "get", "defaults.copies_at", "--json"],
+        )
+    };
+
+    let rig = Rig::new();
+    let home = rig.p("srv/tapectl/home");
+    tapectl_at(
+        &rig,
+        &home,
+        &["init", "--operator", "fr-tester", "--no-escrow"],
+    );
+    step10(&rig, &home);
+    let got: serde_json::Value = serde_json::from_str(&copies_at(&rig, &home)).unwrap();
+    assert_eq!(
+        got["value"],
+        serde_json::json!({"t-off": 1, "t-rack": 1}),
+        "{got}"
+    );
+
+    // The control: a home that already names a copies_at keeps it.
+    let rig = Rig::new();
+    let home = rig.p("srv/tapectl/home");
+    tapectl_at(
+        &rig,
+        &home,
+        &["init", "--operator", "fr-tester", "--no-escrow"],
+    );
+    tapectl_at(
+        &rig,
+        &home,
+        &["config", "set", "defaults.copies_at.elsewhere", "2"],
+    );
+    let before = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    step10(&rig, &home);
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        before
+    );
+
+    // A re-run adds no place, so it arms nothing either.
+    let rig = Rig::new();
+    let home = rig.p("srv/tapectl/home");
+    tapectl_at(
+        &rig,
+        &home,
+        &["init", "--operator", "fr-tester", "--no-escrow"],
+    );
+    tapectl_at(&rig, &home, &["location", "add", "t-rack"]);
+    tapectl_at(&rig, &home, &["location", "add", "t-off"]);
+    let before = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    step10(&rig, &home);
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.toml")).unwrap(),
+        before
+    );
+}
+
 /// Item 197: a relative `TAPECTL_HOME_DIR` is refused. (The refusal of a
 /// `~/.tapectl` left beside it was step 0's until 2.0.0 and is step 14's now:
 /// ADR-0012 item 258(c) removed the pre-step-1 check; install-systemd.sh keeps

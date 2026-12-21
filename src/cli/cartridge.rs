@@ -2094,10 +2094,38 @@ pub fn cartridge_retire(
     let (status, volume_labels) = (&retire.status, &retire.volume_labels);
     let (merged, at_risk) = (&retire.merged, &retire.at_risk);
 
+    let action = &retire.action;
+
+    // ADR-0008 TIER 3, the absolute floor (ADR-0012, issue #147). Before
+    // consent, and with no `force` in scope to defeat it. Per volume, so
+    // the refusal can name the one whose slices have to be copied off.
+    if let Err(e) = retire.refuse_tier_three(conn) {
+        let reason_text = e.to_string();
+        if json_output {
+            return Err(TapectlError::with_json(
+                serde_json::json!({
+                    "barcode": barcode,
+                    "status": status,
+                    "affected_units": retire_impacts_json(merged),
+                    "at_risk_units": at_risk,
+                    "consent": "refused",
+                    "reason": reason_text,
+                }),
+                e,
+            ));
+        } else {
+            // Impact analysis only; `main` prints the floor's own text
+            // once, on stderr. See `volume_retire`.
+            print_cartridge_retire_impact(barcode, status, volume_labels, merged, at_risk);
+        }
+        return Err(e);
+    }
+
     if dry_run {
         // ADR-0012 item 365 (Q21, review 15 G1-4): the below-policy facts
         // the real run asks with, and whether it would ask (always, unless
-        // `--force` or `--yes` answers it).
+        // `--force` or `--yes` answers it). After the floor, which the dry
+        // run asks as the real run does (r24-delta cartridge-cli-9).
         let below_policy = match retire.tier(conn, config)? {
             Tier::Two { below_policy } => below_policy,
             Tier::One => Vec::new(),
@@ -2124,33 +2152,6 @@ pub fn cartridge_retire(
             println!("\n  DRY RUN — no changes made.");
         }
         return Ok(());
-    }
-
-    let action = &retire.action;
-
-    // ADR-0008 TIER 3, the absolute floor (ADR-0012, issue #147). Before
-    // consent, and with no `force` in scope to defeat it. Per volume, so
-    // the refusal can name the one whose slices have to be copied off.
-    if let Err(e) = retire.refuse_tier_three(conn) {
-        let reason_text = e.to_string();
-        if json_output {
-            return Err(TapectlError::with_json(
-                serde_json::json!({
-                    "barcode": barcode,
-                    "status": status,
-                    "affected_units": retire_impacts_json(merged),
-                    "at_risk_units": at_risk,
-                    "consent": "refused",
-                    "reason": reason_text,
-                }),
-                e,
-            ));
-        } else {
-            // Impact analysis only; `main` prints the floor's own text
-            // once, on stderr. See `volume_retire`.
-            print_cartridge_retire_impact(barcode, status, volume_labels, merged, at_risk);
-        }
-        return Err(e);
     }
 
     // ADR-0008 TIER 2: consent is asked EVERY time, because retiring a
@@ -4699,6 +4700,57 @@ pub(crate) mod command_tests {
             assert_eq!(status_of(&conn, "volumes", vol_id), "sealed");
         }
 
+        /// Review 15 Q21 (ADR-0012 item 365; r24-delta cartridge-cli-9): the
+        /// dry run asks the Tier-3 floor as the real run does: refused with
+        /// the same text and `--json` refusal, never reported as one that
+        /// would ask. The positive control: a dry run that removes nothing
+        /// still succeeds.
+        #[test]
+        fn the_dry_run_refuses_what_the_tier3_floor_refuses() {
+            let (conn, cart_id, vol_id) = setup_sealed_cartridge();
+            let json = Globals {
+                json: true,
+                ..Globals::default()
+            };
+            let real = cartridge_retire(&conn, &Config::default(), "BC-RET", None, false, json)
+                .expect_err("premise: the real run refuses");
+            let dry = cartridge_retire(
+                &conn,
+                &Config::default(),
+                "BC-RET",
+                None,
+                false,
+                Globals {
+                    dry_run: true,
+                    ..json
+                },
+            )
+            .expect_err("the dry run refuses what the real run refuses");
+            assert_eq!(dry.to_string(), real.to_string());
+            let payload = |e: &crate::error::TapectlError| match e {
+                crate::error::TapectlError::WithJson { payload, .. } => (**payload).clone(),
+                other => panic!("no --json document: {other:?}"),
+            };
+            assert_eq!(payload(&dry), payload(&real));
+            assert!(payload(&dry).get("would_ask").is_none(), "{dry:?}");
+            assert_eq!(status_of(&conn, "cartridges", cart_id), "in_use");
+            assert_eq!(status_of(&conn, "volumes", vol_id), "sealed");
+
+            let (safe, _, _) = setup(false);
+            cartridge_retire(
+                &safe,
+                &Config::default(),
+                "BC-RET",
+                None,
+                false,
+                Globals {
+                    dry_run: true,
+                    ..Globals::default()
+                },
+            )
+            .expect("positive control: nothing at the floor");
+        }
+
         /// Neither `--force` nor `--yes` reaches the floor. Both are passed
         /// here because `cartridge_retire` ORs them into one waiver, and a
         /// waiver is precisely what Tier 3 does not accept.
@@ -4772,11 +4824,13 @@ pub(crate) mod command_tests {
             assert_eq!(status_of(&conn, "cartridges", cart_id), "retired_permanent");
         }
 
-        /// `--dry-run` still reports before any gate, floor included.
+        /// `--dry-run` reports the impact and changes nothing; since review
+        /// 15 Q21 (r24-delta cartridge-cli-9) it refuses at the floor as the
+        /// real run does.
         #[test]
-        fn tier3_dry_run_still_reports_and_changes_nothing() {
+        fn tier3_dry_run_refuses_and_changes_nothing() {
             let (conn, cart_id, vol_id) = setup_sealed_cartridge();
-            cartridge_retire(
+            let err = cartridge_retire(
                 &conn,
                 &Config::default(),
                 "BC-RET",
@@ -4787,7 +4841,8 @@ pub(crate) mod command_tests {
                     ..Globals::default()
                 },
             )
-            .expect("dry-run reports, it does not gate");
+            .expect_err("the dry run refuses at the floor, as the real run does");
+            assert!(err.to_string().contains("LAST eligible copy"), "{err}");
             assert_eq!(status_of(&conn, "cartridges", cart_id), "in_use");
             assert_eq!(status_of(&conn, "volumes", vol_id), "sealed");
         }

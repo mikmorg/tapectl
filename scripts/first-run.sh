@@ -2241,6 +2241,33 @@ while IFS= read -r other; do
 done < <(find "$HOME" -maxdepth 2 -name COVER.txt 2>/dev/null || true)
 }
 
+# arm_two_places FIRST SECOND (review 15 Q5, UX3-5, ADR-0012 item 365): the
+# profile's first two places into [defaults] copies_at, one copy at each, as
+# `tapectl setup` does, so audit's location_presence holds every unit to both
+# places. Not when config.toml already names a copies_at: the operator's own is
+# kept. Two copies at one each are the default min_copies of 2.
+arm_two_places() {
+  local first="$1" second="$2" src n
+  src="$(tc config get defaults.copies_at --json 2>/dev/null | python3 -c 'import json, sys
+print(json.load(sys.stdin)["source"])')" \
+    || die "could not read defaults.copies_at ($OP_CMD config get defaults.copies_at failed; $OP_CMD config check says why)"
+  if [ "$src" = config.toml ]; then
+    ok "config.toml already names [defaults] copies_at: kept as it is"
+    return 0
+  fi
+  for n in "$first" "$second"; do
+    case "$n" in
+      ''|*[!A-Za-z0-9_-]*)
+        note "to have audit hold every unit to both places, set [defaults] copies_at = { \"$first\" = 1, \"$second\" = 1 } in config.toml by hand"
+        return 0 ;;
+    esac
+  done
+  for n in "$first" "$second"; do
+    run tc config set "defaults.copies_at.$n" 1 || die "could not set defaults.copies_at.$n = 1 (the refusal above)"
+  done
+  ok "set [defaults] copies_at = { $first = 1, $second = 1 }: audit now names a unit with no copy at either place"
+}
+
 # ================================================================ step 10
 hdr 10 "A shelf location"
 skip_if || {
@@ -2254,13 +2281,19 @@ except Exception: pass' 2>/dev/null || true)"
 if [ "${#LOCATIONS[@]}" -gt 0 ]; then
   # The profile names every place; the first is the shelf beside the drive,
   # where step 13 records tape 1. Copy 2 goes to the second.
+  ADDED_PLACE=0
   for spec in "${LOCATIONS[@]}"; do
     LNAME="${spec%%|*}"; LDESC="${spec#*|}"; [ "$LDESC" = "$spec" ] && LDESC=""
     case " $EXISTING " in
       *" $LNAME "*) ok "location $LNAME already exists" ;;
-      *) run tc location add "$LNAME" ${LDESC:+-d "$LDESC"} ;;
+      *) run tc location add "$LNAME" ${LDESC:+-d "$LDESC"}; ADDED_PLACE=1 ;;
     esac
   done
+  # Review 15 Q5 (UX3-5): when this run adds them, the first two places go to
+  # [defaults] copies_at, as setup writes them.
+  if [ "$ADDED_PLACE" = 1 ] && [ "${#LOCATIONS[@]}" -ge 2 ]; then
+    arm_two_places "${LOCATIONS[0]%%|*}" "${LOCATIONS[1]%%|*}"
+  fi
   [ -n "$LOCATION" ] || LOCATION="${LOCATIONS[0]%%|*}"
   ok "tape 1 goes to $LOCATION"
 else

@@ -4229,3 +4229,56 @@ fn db_backup_keep_prunes_the_directory_and_refuses_a_file() {
     );
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// r24-delta cartridge-cli-5 (item 365 Q14): `db backup --keep` says what it
+/// wrote before it prunes, so a removal that fails reports after the
+/// backup's own report (text or `--json`), not in its place; the exit is 2.
+#[test]
+fn db_backup_keep_reports_the_backup_before_a_prune_that_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("skipped: root removes a directory whatever its mode");
+        return;
+    }
+    let home = TempDir::new().expect("tempdir");
+    let out = run_tapectl(home.path(), &["init"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for json in [false, true] {
+        let dir = home.path().join(format!("backups-{json}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("tapectl-20200101T000000Z.db"), b"old").unwrap();
+        // Its `.keys` directory holds a directory that cannot be emptied.
+        let stuck = dir.join("tapectl-20200101T000000Z.keys/sub");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("k"), b"secret").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let mut args = vec!["db", "backup", dir.to_str().unwrap(), "--keep", "1"];
+        if json {
+            args.insert(0, "--json");
+        }
+        let out = run_tapectl(home.path(), &args);
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(2), "{stdout}{stderr}");
+        assert!(stderr.contains("could not remove"), "{stderr}");
+        if json {
+            let doc: serde_json::Value = serde_json::from_str(stdout.trim())
+                .unwrap_or_else(|e| panic!("one JSON document: {e}: {stdout}"));
+            assert_eq!(doc["check"], "ok", "{doc}");
+            assert!(
+                doc["backup"]
+                    .as_str()
+                    .is_some_and(|b| b.contains("tapectl-")),
+                "{doc}"
+            );
+        } else {
+            assert!(stdout.contains("database backed up to"), "{stdout}");
+        }
+    }
+}

@@ -93,9 +93,9 @@ Reconstruct catalog rows by reading a sealed volume.
 
 The path back when the database is gone and there is no backup.
 
-A unit is its uuid. A unit on the tape whose name this catalog gives a unit of another uuid is another unit: it is refused, by name, nothing of it is recorded and no copy is counted for it, while the rest of the tape is rebuilt; the run then exits 2. Rename the catalog's unit (`tapectl unit rename`) and rebuild the tape again to record it.
+A unit is its uuid. A unit on the tape whose name this catalog gives a unit of another uuid is another unit: it is refused, by name, nothing of it is recorded and no copy is counted for it, while the rest of the tape is rebuilt; the run then exits 2. Rename the catalog's unit (`tapectl unit rename`) and rebuild the tape again to record it. A unit the catalog gives another name or owner than the tape does is reported and left as it is; with none refused, the run then exits 1.
 
-Exit status: 0 = done; 2 = an error or a refusal, of the tape or of one of its units; 75 = the catalog was busy.
+Exit status: 0 = done; 1 = done, a unit's name or owner disagrees with the catalog's, left as it is; 2 = an error or a refusal, of the tape or of one of its units; 75 = the catalog was busy.
 
 ```text
 tapectl catalog rebuild [OPTIONS] --from-volume --key <FILE>

@@ -77,10 +77,13 @@ pub enum CatalogCommands {
     /// unit of another uuid is another unit: it is refused, by name, nothing of
     /// it is recorded and no copy is counted for it, while the rest of the tape
     /// is rebuilt; the run then exits 2. Rename the catalog's unit
-    /// (`tapectl unit rename`) and rebuild the tape again to record it.
+    /// (`tapectl unit rename`) and rebuild the tape again to record it. A
+    /// unit the catalog gives another name or owner than the tape does is
+    /// reported and left as it is; with none refused, the run then exits 1.
     ///
-    /// Exit status: 0 = done; 2 = an error or a refusal, of the tape or of one of
-    /// its units; 75 = the catalog was busy.
+    /// Exit status: 0 = done; 1 = done, a unit's name or owner disagrees with
+    /// the catalog's, left as it is; 2 = an error or a refusal, of the tape or
+    /// of one of its units; 75 = the catalog was busy.
     Rebuild {
         /// Rebuild from a sealed tape volume.
         ///
@@ -533,11 +536,12 @@ pub fn run(
     command: &CatalogCommands,
     globals: Globals,
 ) -> Result<()> {
-    dispatch(conn, None, config, command, globals)
+    dispatch(conn, None, config, command, globals).map(|_| ())
 }
 
 /// Run any `catalog` command, `catalog rebuild` included, in the tapectl home
-/// `paths` names.
+/// `paths` names, for a caller that needs no exit code ([`run_in_home`]
+/// gives it).
 pub fn run_with_paths(
     conn: &Connection,
     paths: &crate::config::TapectlPaths,
@@ -545,6 +549,19 @@ pub fn run_with_paths(
     command: &CatalogCommands,
     globals: Globals,
 ) -> Result<()> {
+    run_in_home(conn, paths, config, command, globals).map(|_| ())
+}
+
+/// [`run_with_paths`], returning the process exit code: 1 for a `catalog
+/// rebuild` whose only finding is a unit whose name or owner disagrees with
+/// the catalog (review 15 Q12, ADR-0012 item 365), 0 otherwise.
+pub fn run_in_home(
+    conn: &Connection,
+    paths: &crate::config::TapectlPaths,
+    config: &crate::config::Config,
+    command: &CatalogCommands,
+    globals: Globals,
+) -> Result<i32> {
     dispatch(conn, Some(paths), config, command, globals)
 }
 
@@ -554,7 +571,7 @@ fn dispatch(
     config: &crate::config::Config,
     command: &CatalogCommands,
     globals: Globals,
-) -> Result<()> {
+) -> Result<i32> {
     let Globals {
         json: json_output,
         dry_run,
@@ -786,7 +803,9 @@ fn dispatch(
             // and committed; the run reports it whole, then ends non-zero, as
             // a batch that skipped something does (#539), so a script that
             // rebuilds tape after tape cannot read the refusal as success.
-            let refused_error = refused_error(&report).or_else(|| disagreeing_error(&report));
+            // Review 15 Q12 (item 365): a unit whose name or owner disagrees,
+            // and none refused, ends 1 instead, after the same report.
+            let end = rebuild_end(&report);
 
             if json_output {
                 let mut obj = serde_json::json!({
@@ -926,10 +945,21 @@ fn dispatch(
                 // Review 15 Q12 (SC2-1, ADR-0012 item 365): the units whose
                 // catalog name or owner this tape disagrees with.
                 obj["units_disagreeing"] = units_disagreeing_json(&report);
-                if let Some(err) = refused_error {
-                    return Err(TapectlError::with_json(obj, err));
+                match end {
+                    RebuildEnd::Done => crate::render::print_json(&obj),
+                    RebuildEnd::Refused(err) => return Err(TapectlError::with_json(obj, err)),
+                    // The document an error carries (`error`, `exit_code`
+                    // beside the report), with exit 1.
+                    RebuildEnd::Disagreeing(text) => {
+                        crate::render::print_json(&crate::error::json_error_document(
+                            &text,
+                            crate::error::EXIT_WARNING,
+                            Some(&obj),
+                        ));
+                        eprintln!("warning: {text}");
+                        return Ok(crate::error::EXIT_WARNING);
+                    }
                 }
-                crate::render::print_json(&obj);
             } else {
                 println!(
                     "rebuilt from volume \"{}\" (uuid {}), {} opened",
@@ -1188,8 +1218,13 @@ fn dispatch(
                         println!("{line}");
                     }
                 }
-                if let Some(err) = refused_error {
-                    return Err(err);
+                match end {
+                    RebuildEnd::Done => {}
+                    RebuildEnd::Refused(err) => return Err(err),
+                    RebuildEnd::Disagreeing(text) => {
+                        eprintln!("warning: {text}");
+                        return Ok(crate::error::EXIT_WARNING);
+                    }
                 }
             }
         }
@@ -1220,7 +1255,7 @@ fn dispatch(
             }
         }
     }
-    Ok(())
+    Ok(crate::error::EXIT_SUCCESS)
 }
 
 /// One `catalog search` hit.
@@ -1844,9 +1879,40 @@ fn units_disagreeing_json(report: &RebuildReport) -> serde_json::Value {
         .collect::<Vec<_>>())
 }
 
-/// The error a rebuild ends with when a unit disagrees and none was refused
+/// How a rebuild ends once its report is out.
+enum RebuildEnd {
+    /// Exit 0.
+    Done,
+    /// A unit refused (#527): the error, exit 2.
+    Refused(TapectlError),
+    /// A unit whose name or owner disagrees, none refused (review 15 Q12,
+    /// ADR-0012 item 365): the text, exit 1, the catalog left as it is.
+    Disagreeing(String),
+}
+
+fn rebuild_end(report: &RebuildReport) -> RebuildEnd {
+    if let Some(err) = refused_error(report) {
+        return RebuildEnd::Refused(err);
+    }
+    match disagreeing_text(report) {
+        Some(text) => RebuildEnd::Disagreeing(text),
+        None => RebuildEnd::Done,
+    }
+}
+
+/// The exit code a rebuild ends with once its report is out.
+#[cfg(test)]
+fn rebuild_exit_code(report: &RebuildReport) -> i32 {
+    match rebuild_end(report) {
+        RebuildEnd::Done => crate::error::EXIT_SUCCESS,
+        RebuildEnd::Refused(_) => crate::error::EXIT_ERROR,
+        RebuildEnd::Disagreeing(_) => crate::error::EXIT_WARNING,
+    }
+}
+
+/// What a rebuild ends saying when a unit disagrees and none was refused
 /// (review 15 Q12): exit 1, after the report.
-fn disagreeing_error(report: &RebuildReport) -> Option<TapectlError> {
+fn disagreeing_text(report: &RebuildReport) -> Option<String> {
     if report.units_disagreeing.is_empty() {
         return None;
     }
@@ -1855,14 +1921,14 @@ fn disagreeing_error(report: &RebuildReport) -> Option<TapectlError> {
         .iter()
         .map(|d| d.catalog_name.as_str())
         .collect();
-    Some(TapectlError::Other(format!(
+    Some(format!(
         "{} on this tape {} another name or owner than the catalog gives, and the catalog \
          was left as it is: {}; settle each by hand (`tapectl unit rename`, `tapectl tenant \
          reassign`) once you know which tape is newer",
         crate::render::plural(names.len() as i64, "unit", "units"),
         if names.len() == 1 { "has" } else { "have" },
         names.join(", ")
-    )))
+    ))
 }
 
 /// The error a rebuild that refused a unit ends with (#527): it names each
@@ -2258,6 +2324,47 @@ mod tests {
         assert_eq!(json[0]["catalog_uuid"], "catalog-uuid");
         let err = super::refused_error(&report).unwrap().to_string();
         assert!(err.contains("photos/2019 v7"), "{err}");
+    }
+
+    /// Review 15 Q12 (ADR-0012 item 365; r24-delta staging-audit-1): a
+    /// rebuild whose only finding is a unit whose name or owner disagrees
+    /// exits 1, the report out and the catalog left as it is; a refused unit
+    /// still exits 2, and a clean run 0.
+    #[test]
+    fn a_rebuild_that_only_disagrees_exits_1_and_a_refusal_2() {
+        use crate::volume::rebuild::{DisagreeingUnit, RebuildReport, RefusedUnit};
+        let disagreeing = DisagreeingUnit {
+            uuid: "u-uuid".to_string(),
+            version: 3,
+            catalog_name: "photos/2019".to_string(),
+            tape_name: "photos/old".to_string(),
+            catalog_tenant: "op".to_string(),
+            tape_tenant: None,
+        };
+        let refused = RefusedUnit {
+            unit: "music".to_string(),
+            version: 1,
+            tape_uuid: "t".to_string(),
+            catalog_uuid: "c".to_string(),
+        };
+        assert_eq!(
+            super::rebuild_exit_code(&RebuildReport::default()),
+            crate::error::EXIT_SUCCESS
+        );
+        let only_disagrees = RebuildReport {
+            units_disagreeing: vec![disagreeing.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::rebuild_exit_code(&only_disagrees),
+            crate::error::EXIT_WARNING
+        );
+        let both = RebuildReport {
+            units_disagreeing: vec![disagreeing],
+            refused_units: vec![refused],
+            ..Default::default()
+        };
+        assert_eq!(super::rebuild_exit_code(&both), crate::error::EXIT_ERROR);
     }
 
     /// #418 R4: the rebuild lists the volumes the tape's cross-volume index

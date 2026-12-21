@@ -3424,6 +3424,45 @@ fn a_second_run_with_the_escrow_key_fills_what_the_first_left_unknown() {
     assert!(third.is_noop(), "{third:?}");
 }
 
+/// Review 15 Q4 (B4b-5, ADR-0012 item 365; r24-delta staging-audit-2): the
+/// rebuild's event names what the whole run did, attestation included. A
+/// re-run whose only change is attesting receipts is a `catalog_rebuild`,
+/// as its own report says; a re-run that changes nothing is
+/// `catalog_rebuild_unchanged`.
+#[test]
+fn a_rerun_that_only_attests_is_logged_as_a_rebuild() {
+    let mut vol = build_sealed_volume_without_receipts();
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    register_escrow(&conn, &vol.escrow_public);
+    let scratch = tempfile::tempdir().unwrap();
+
+    let op = vol.operator_secret.clone();
+    rebuild(&conn, &mut vol, &op, scratch.path()).unwrap();
+    let esc = vol.escrow_secret.clone();
+    let second = rebuild(&conn, &mut vol, &esc, scratch.path()).unwrap();
+    assert_eq!(second.units, 0, "premise: nothing new to insert");
+    assert_eq!(second.attested, UNITS.len(), "premise: it attests");
+    let third = rebuild(&conn, &mut vol, &esc, scratch.path()).unwrap();
+    assert!(third.is_noop(), "positive control: {third:?}");
+
+    let actions: Vec<String> = conn
+        .prepare("SELECT action FROM events WHERE action LIKE 'catalog_rebuild%' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        actions,
+        [
+            "catalog_rebuild",
+            "catalog_rebuild",
+            "catalog_rebuild_unchanged"
+        ]
+    );
+}
+
 // ── Contact corroboration on the rebuild path (ADR-0012, issues #193/#158) ──
 //
 // `catalog rebuild` is a contact under CONTEXT.md's definition, and the one

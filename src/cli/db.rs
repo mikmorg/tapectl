@@ -65,6 +65,7 @@ pub fn run(
             // ADR-0012 item 210 (OQ20): PATH may be a directory, where the
             // backup gets a dated name, so every line names the file the
             // report says was written, never the argument.
+            let to_dir = to.as_str();
             let backup = crate::db::maintenance::db_backup(paths, to, *include_keys, dry_run)?;
             if let (crate::db::maintenance::Backup::Previewed { file, .. }, Some(n)) =
                 (&backup, keep)
@@ -136,19 +137,6 @@ pub fn run(
                     );
                     exit_code = crate::error::EXIT_ERROR;
                 }
-                // Item 365 (Q14): pruned only after a copy that passes its
-                // check, so a bad copy never costs a good one.
-                let pruned = match keep {
-                    Some(n) if report.check_failure.is_none() => {
-                        crate::db::maintenance::prune_backups(
-                            Path::new(to),
-                            &report.file,
-                            *n as usize,
-                            false,
-                        )?
-                    }
-                    _ => Vec::new(),
-                };
                 let size = crate::util::format_bytes_binary(report.db_bytes as i64);
                 let to = report.file.display();
                 if json_output {
@@ -178,11 +166,32 @@ pub fn run(
                          --include-keys to copy them"
                     );
                 }
-                if let (Some(n), false) = (keep, json_output) {
+                // Item 365 (Q14): pruned only after a copy that passes its
+                // check, so a bad copy never costs a good one; and only after
+                // the backup's own report is out, so a removal that fails is
+                // said after it, never in its place (r24-delta
+                // cartridge-cli-5). The copy stands: the exit is 2.
+                if let Some(n) = keep {
                     if report.check_failure.is_some() {
-                        println!("--keep {n}: nothing removed, since the new copy fails its check");
+                        if !json_output {
+                            println!(
+                                "--keep {n}: nothing removed, since the new copy fails its check"
+                            );
+                        }
                     } else {
-                        print_pruned(*n, &pruned, false);
+                        match crate::db::maintenance::prune_backups(
+                            Path::new(to_dir),
+                            &report.file,
+                            *n as usize,
+                            false,
+                        ) {
+                            Ok(pruned) if !json_output => print_pruned(*n, &pruned, false),
+                            Ok(_) => {}
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                exit_code = crate::error::EXIT_ERROR;
+                            }
+                        }
                     }
                 }
             }

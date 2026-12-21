@@ -324,9 +324,11 @@ Given a directory, `db backup` writes a dated file in it,
 `tapectl-YYYYmmddTHHMMSSZ.db`, the name the daily backup timer uses, so the same
 command run after every write session keeps every backup. `--keep N` then keeps
 only the newest N dated copies in that directory: the copy just written counts
-first, each older one beyond N is removed with its `.keys` directory and named,
+first, each older one beyond N is removed with its `.keys` directory and named
+in the text output (`--json` does not list them),
 other files are never touched, and nothing is removed when the new copy fails its
-integrity check. `--keep` needs a directory. The timer `tapectl setup` writes runs
+integrity check. A copy that cannot be removed is said after the backup's own
+report, and the command exits 2: the new backup stands. `--keep` needs a directory. The timer `tapectl setup` writes runs
 `db backup DIR --keep 14` (2.5.0; a setup run again replaces the unit an earlier
 setup wrote without it, and leaves one you edited):
 
@@ -334,8 +336,9 @@ setup wrote without it, and leaves one you edited):
 $ tapectl db backup /tmp/tour/backup --keep 2
 database backed up to /tmp/tour/backup/tapectl-20261122T020000Z.db (520.0 KiB); private keys not included — pass --include-keys to copy them
 --keep 2: removed 1 older backup (tapectl-20261121T020000Z.db)
-``` Given a file name, it
-writes that file. Either way it never overwrites: a file that is already there is
+```
+
+Given a file name, it writes that file. Either way it never overwrites: a file that is already there is
 refused, and nothing is written (1.9.0):
 
 ```text

@@ -675,7 +675,9 @@ tenant, the operator and the escrow recipient, and `stage create` warns when a
 policy says `encrypt = false`.
 
 A policy value resolves through up to three layers, and the first layer that
-sets it wins:
+sets it wins. One exception: a layer that sets `compression` without
+`compression_level` also resets the level to that algorithm's default (ADR-0012
+item 365, Q18):
 
 ```mermaid
 flowchart LR

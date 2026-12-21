@@ -3625,8 +3625,10 @@ you're about to retire.
 
 A version the retirement would leave below its policy is named in the prompt,
 and, since 2.5.0, in `--dry-run` too, whose `--json` says whether the real run
-would ask (`would_ask`); `cartridge retire --dry-run` does the same, and
-`cartridge mark-erased` of a cartridge that is not `pending_erase` names those
+would ask (`would_ask`); `cartridge retire --dry-run` does the same. A
+retirement the absolute floor refuses (it takes a live version to zero copies)
+is refused by its `--dry-run` too, with the same text, `--json` and exit 2, so
+`would_ask` is true only when the real run would ask. `cartridge mark-erased` of a cartridge that is not `pending_erase` names those
 versions in its prompt and its dry run. A retirement's `--json` names the
 cartridge it freed for erasing as `cartridge_freed` (null when none).
 
