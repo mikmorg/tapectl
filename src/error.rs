@@ -2,6 +2,24 @@ use std::process;
 
 use thiserror::Error;
 
+/// An io error that names what was being done and where (review 15 X3-3):
+/// a bare `?` on an `io::Error` prints the OS's words alone (`Read-only file
+/// system (os error 30)`), naming neither the step nor the path. The kind is
+/// kept, so a caller that matches on it still can, and `?` still makes the
+/// error [`TapectlError::Io`].
+pub(crate) trait IoAt<T> {
+    /// `cannot {what} {path}: {the OS's words}`.
+    fn at(self, what: &str, path: &std::path::Path) -> std::io::Result<T>;
+}
+
+impl<T> IoAt<T> for std::io::Result<T> {
+    fn at(self, what: &str, path: &std::path::Path) -> std::io::Result<T> {
+        self.map_err(|e| {
+            std::io::Error::new(e.kind(), format!("cannot {what} {}: {e}", path.display()))
+        })
+    }
+}
+
 /// Exit codes per design: 0=success, 1=warnings, 2=errors/violations.
 ///
 /// Mirrors the convention `audit` already established (`src/cli/audit.rs`):
@@ -1260,6 +1278,26 @@ fn x25519_refusal(what: &str, shown: &str, home: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 15 X3-3: `.at` names the step and the path, keeps the kind,
+    /// and prints the OS's words once.
+    #[test]
+    fn an_io_error_at_a_path_names_the_step_and_the_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        let under = file.join("sub");
+        let err = std::fs::create_dir_all(&under)
+            .at("make the folder", &under)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
+        let text = render(&anyhow::Error::from(TapectlError::Io(err)), None);
+        assert!(
+            text.starts_with(&format!("cannot make the folder {}: ", under.display())),
+            "{text}"
+        );
+        assert_eq!(text.matches("os error").count(), 1, "{text}");
+    }
 
     /// ADR-0012 item 212: an error that carries a JSON payload is, under
     /// `--json`, ONE document (the payload's keys, `error` and `exit_code`),

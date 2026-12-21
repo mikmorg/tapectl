@@ -16,6 +16,7 @@
 //! type label alone (e.g. `0004_data_slice.bin`), never resolved against the
 //! DB for a friendlier name.
 
+use crate::error::IoAt;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -464,7 +465,7 @@ pub fn restore_raw_selected(
     let r2 = ending.is_none();
     let mut end_of_data_at = None;
 
-    fs::create_dir_all(dest)?;
+    fs::create_dir_all(dest).at("make the dump folder", dest)?;
 
     let mut files = Vec::with_capacity(entries.len());
     let mut bytes_written_total: u64 = 0;

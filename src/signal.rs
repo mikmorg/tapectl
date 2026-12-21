@@ -73,13 +73,21 @@ pub enum Action {
 /// Install the handler for SIGINT, SIGTERM and SIGHUP. Call once at
 /// startup.
 pub fn install_handler() {
+    // Review 15 X3-1: a write to a hung-up terminal (an ssh drop) fails with
+    // EIO, and a panic here would kill the handler's thread: a second Ctrl-C
+    // would then do nothing. The words are dropped instead; the signal is
+    // still acted on.
+    use std::io::Write as _;
     ctrlc::set_handler(|| match STATE.on_signal() {
-        Action::StopAtSafePoint => eprintln!(
-            "tapectl: signal received — stopping at the next point the work can be resumed \
-             from. Send it again (Ctrl-C) to stop immediately."
-        ),
+        Action::StopAtSafePoint => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "tapectl: signal received — stopping at the next point the work can be \
+                 resumed from. Send it again (Ctrl-C) to stop immediately."
+            );
+        }
         Action::ExitNow => {
-            eprintln!("tapectl: second signal — stopping now");
+            let _ = writeln!(std::io::stderr(), "tapectl: second signal — stopping now");
             std::process::exit(EXIT_SIGNALLED_TWICE);
         }
     })

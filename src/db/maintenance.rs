@@ -3,6 +3,7 @@
 //! with its repair. `cli::db` calls these and prints what they return;
 //! nothing here prints, and the consent `db import` asks is the caller's.
 
+use crate::error::IoAt;
 use std::fs;
 use std::path::Path;
 
@@ -243,7 +244,7 @@ pub fn db_backup(
         return Err(e);
     }
     crate::config::secure_path(&file, 0o600);
-    let db_bytes = fs::metadata(&file)?.len();
+    let db_bytes = fs::metadata(&file).at("read the size of", &file)?.len();
 
     // Issue #40: unconditionally copying every private key to an arbitrary
     // operator-chosen destination (USB stick, network share, cloud-synced
@@ -383,7 +384,7 @@ fn sync_parent_dir(file: &Path) -> Result<()> {
 /// sync it to the disk.
 fn copy_file_synced(from: &Path, to: &Path) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut src = fs::File::open(from)?;
+    let mut src = fs::File::open(from).at("open", from)?;
     let mut dst = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -539,7 +540,7 @@ fn db_import_stepping(
             Err(e) => return Err(e.into()),
         }
     }
-    fs::rename(&incoming, live)?;
+    fs::rename(&incoming, live).at("move the imported catalog to", live)?;
     sync_parent_dir(live)?;
     crate::config::secure_path(live, 0o600);
 
@@ -1038,16 +1039,16 @@ pub struct FsckReport {
 ///
 /// Returns the summed size of the files copied (issue #310).
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<u64> {
-    fs::create_dir_all(dst)?;
+    fs::create_dir_all(dst).at("make the folder", dst)?;
     crate::config::secure_path(dst, 0o700);
     let mut bytes = 0;
-    for entry in fs::read_dir(src)? {
+    for entry in fs::read_dir(src).at("read the folder", src)? {
         let entry = entry?;
         let dest = dst.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             bytes += copy_dir_all(&entry.path(), &dest)?;
         } else {
-            bytes += fs::copy(entry.path(), &dest)?;
+            bytes += fs::copy(entry.path(), &dest).at("copy a file to", &dest)?;
         }
     }
     Ok(bytes)

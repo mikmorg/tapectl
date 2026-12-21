@@ -18,6 +18,7 @@ mod tar_stage_tests;
 pub mod validate;
 pub mod view;
 
+use crate::error::IoAt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -2032,7 +2033,8 @@ fn cleanup_failed_stage_set(conn: &Connection, config: &Config, stage_set_id: i6
 /// so on, and the older one keeps its bytes.
 fn write_stage_report(paths: &TapectlPaths, stage_set_id: i64, report: &str) -> Result<PathBuf> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    fs::create_dir_all(&paths.stage_reports_dir)?;
+    fs::create_dir_all(&paths.stage_reports_dir)
+        .at("make the stage report folder", &paths.stage_reports_dir)?;
     let stem = format!("{}_{}", chrono::Utc::now().format("%Y%m%d"), stage_set_id);
     for attempt in 1..=1000u32 {
         let name = if attempt == 1 {
@@ -2050,7 +2052,8 @@ fn write_stage_report(paths: &TapectlPaths, stage_set_id: i64, report: &str) -> 
             .open(&report_path)
         {
             Ok(mut file) => {
-                file.write_all(report.as_bytes())?;
+                file.write_all(report.as_bytes())
+                    .at("write the stage report", &report_path)?;
                 file.set_permissions(fs::Permissions::from_mode(0o600))?;
                 return Ok(report_path);
             }
