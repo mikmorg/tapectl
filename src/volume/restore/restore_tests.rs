@@ -1460,7 +1460,10 @@ fn an_incomplete_restore_names_where_it_was_asked_to_go() {
         err.contains(&format!("into {} is INCOMPLETE", dest.path().display())),
         "{err}"
     );
-    assert!(!err.contains(SCRATCH_NAME), "the scratch directory is gone: {err}");
+    assert!(
+        !err.contains(SCRATCH_NAME),
+        "the scratch directory is gone: {err}"
+    );
     assert!(err.contains("Nothing was placed in"), "{err}");
     assert!(!err.contains("Everything else was restored"), "{err}");
     assert!(!dest.path().join("big.bin").exists());
@@ -1480,7 +1483,9 @@ fn an_incomplete_restore_names_where_it_was_asked_to_go() {
         .to_string();
     assert!(err.contains("INCOMPLETE"), "{err}");
     assert!(
-        err.contains("under --overwrite, a path left out may still hold the file that was there before"),
+        err.contains(
+            "under --overwrite, a path left out may still hold the file that was there before"
+        ),
         "{err}"
     );
 }

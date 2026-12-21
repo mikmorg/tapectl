@@ -2489,7 +2489,11 @@ mod tests {
         // Positive control: the stream as tar wrote it reads.
         read_with(&stream, list(), true).unwrap();
         let start = rows[1].start as usize;
-        assert_eq!(stream[start + 156], b'x', "the control: b has an extended header");
+        assert_eq!(
+            stream[start + 156],
+            b'x',
+            "the control: b has an extended header"
+        );
         let ext = stream[start..own_header(&rows[1])].to_vec();
         let mut bad = stream[..start].to_vec();
         bad.extend_from_slice(&ext);

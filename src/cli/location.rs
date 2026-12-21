@@ -969,8 +969,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert_eq!(
-                err,
-                "location \"hme\" not found (known locations: glacier, home)",
+                err, "location \"hme\" not found (known locations: glacier, home)",
                 "{cmd:?}"
             );
         }

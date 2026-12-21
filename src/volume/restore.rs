@@ -3845,7 +3845,10 @@ mod tests {
             select_write_positions(&f.conn, "big", "VOL-PM4", None).unwrap();
             units_on_volume(&f.conn, "VOL-PM4").unwrap();
             f.conn
-                .execute("UPDATE volumes SET status = 'erased' WHERE label = 'VOL-PM4'", [])
+                .execute(
+                    "UPDATE volumes SET status = 'erased' WHERE label = 'VOL-PM4'",
+                    [],
+                )
                 .unwrap();
             for err in [
                 select_write_positions(&f.conn, "big", "VOL-PM4", None)

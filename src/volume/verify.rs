@@ -1703,7 +1703,15 @@ mod tests {
         let conn = crate::db::open_memory().unwrap();
         let good = b"the bytes the front index promises. ".repeat(4);
         let rotted = b"the bytes the tape actually holds!! ".repeat(4);
-        seed_one_slice_fixture(&conn, "VR-COUNT", "vc-unit", 4, &good, "completed", "staged");
+        seed_one_slice_fixture(
+            &conn,
+            "VR-COUNT",
+            "vc-unit",
+            4,
+            &good,
+            "completed",
+            "staged",
+        );
         let volume_id: i64 = conn
             .query_row("SELECT id FROM volumes WHERE label = 'VR-COUNT'", [], |r| {
                 r.get(0)
@@ -1720,7 +1728,11 @@ mod tests {
             site(Operation::VolumeVerify),
         )
         .unwrap();
-        assert_eq!(report.checked, 6, "File 0 to the seal: {:?}", report.mismatches);
+        assert_eq!(
+            report.checked, 6,
+            "File 0 to the seal: {:?}",
+            report.mismatches
+        );
         assert_eq!((report.passed, report.failed), (5, 1));
         let row: (i64, i64, i64) = conn
             .query_row(
@@ -1733,7 +1745,15 @@ mod tests {
 
         // Positive control: a clean tape passes every file it checked.
         let conn = crate::db::open_memory().unwrap();
-        seed_one_slice_fixture(&conn, "VR-CLEAN", "vc-unit", 4, &good, "completed", "staged");
+        seed_one_slice_fixture(
+            &conn,
+            "VR-CLEAN",
+            "vc-unit",
+            4,
+            &good,
+            "completed",
+            "staged",
+        );
         let volume_id: i64 = conn
             .query_row("SELECT id FROM volumes WHERE label = 'VR-CLEAN'", [], |r| {
                 r.get(0)
@@ -1764,7 +1784,15 @@ mod tests {
     fn a_mismatch_at_a_pending_position_is_not_recorded_and_the_set_can_be_withdrawn() {
         let conn = crate::db::open_memory().unwrap();
         let good = b"slice bytes written before the warning. ".repeat(4);
-        seed_one_slice_fixture(&conn, "VR-SHORT", "vs-unit", 4, &good, "interrupted", "staged");
+        seed_one_slice_fixture(
+            &conn,
+            "VR-SHORT",
+            "vs-unit",
+            4,
+            &good,
+            "interrupted",
+            "staged",
+        );
         let volume_id: i64 = conn
             .query_row("SELECT id FROM volumes WHERE label = 'VR-SHORT'", [], |r| {
                 r.get(0)
@@ -1772,7 +1800,9 @@ mod tests {
             .unwrap();
         // A second set, planned at K+1 = 5 and never written: `pending`.
         let unit_id: i64 = conn
-            .query_row("SELECT id FROM units WHERE name = 'vs-unit'", [], |r| r.get(0))
+            .query_row("SELECT id FROM units WHERE name = 'vs-unit'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         conn.execute(
             "INSERT INTO snapshots (unit_id, version, status, source_path, file_count, total_size)
@@ -1836,7 +1866,12 @@ mod tests {
             ],
         };
         let recorded = record_verification_results(&conn, session, volume_id, &evidence).unwrap();
-        assert_eq!(recorded, 1, "only the written position: {:?}", verification_result_rows(&conn));
+        assert_eq!(
+            recorded,
+            1,
+            "only the written position: {:?}",
+            verification_result_rows(&conn)
+        );
         assert_eq!(verification_result_rows(&conn)[0].0, "4");
 
         // The passing re-confirm's split withdraws the set: its DELETE holds.
