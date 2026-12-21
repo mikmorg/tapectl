@@ -63,6 +63,37 @@ pub enum CleanScope<'a> {
     /// copy requirement for any scope, unit- or version-shaped, to
     /// protect.
     UnitVersion { unit_id: i64, version: i64 },
+    /// Exactly these stage sets, each still one whose only unfinished
+    /// writes are `aborted` or `failed` ([`dead_rows_only_sql`], asked
+    /// again inside the release's transaction): the default release's
+    /// whole-set release of a covered unit's set that such rows alone
+    /// pin (review 15 Q1, B2-1, ADR-0012 item 365). Given with `force`,
+    /// since the non-force rule is exactly what those rows fail; the
+    /// caller has already left out a set `volume resume` could still
+    /// re-confirm ([`reconfirmable_aborted_on`]). An empty slice matches
+    /// no `'staged'` set. The `'failed'` branch is, as for every scope,
+    /// never restricted.
+    Sets(&'a [i64]),
+}
+
+/// A SQL boolean: the stage set `id_expr` has a `completed` write, holds
+/// no `range`, and every write of it that is not `completed` is `aborted`
+/// or `failed` (at least one is): it is pinned only by rows no write will
+/// finish (review 15 Q1, B2-1, ADR-0012 item 365). Whether `volume resume`
+/// could still re-confirm one of its `aborted` sessions is the caller's
+/// question ([`reconfirmable_aborted_on`]).
+pub(crate) fn dead_rows_only_sql(id_expr: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM writes w
+                  WHERE w.stage_set_id = {id_expr} AND w.status = 'completed')
+         AND EXISTS (SELECT 1 FROM writes w
+                      WHERE w.stage_set_id = {id_expr} AND w.status IN ('aborted', 'failed'))
+         AND NOT EXISTS (SELECT 1 FROM writes w
+                          WHERE w.stage_set_id = {id_expr}
+                            AND w.status NOT IN ('completed', 'aborted', 'failed'))
+         AND NOT {range}",
+        range = crate::policy::coverage::holds_a_range(id_expr),
+    )
 }
 
 /// The exact non-force `'staged'` eligibility condition [`clean_staging`]
@@ -407,7 +438,7 @@ pub fn clean_staging(
     // zero or more unit ids, `UnitVersion` binds exactly two (unit_id,
     // version).
     let scope_join = match scope {
-        CleanScope::Whole => "",
+        CleanScope::Whole | CleanScope::Sets(_) => "",
         CleanScope::Units(_) | CleanScope::UnitVersion { .. } => {
             "JOIN snapshots __scope_sn ON __scope_sn.id = stage_sets.snapshot_id"
         }
@@ -433,6 +464,15 @@ pub fn clean_staging(
         CleanScope::UnitVersion { unit_id, version } => (
             "AND __scope_sn.unit_id = ? AND __scope_sn.version = ?".to_string(),
             vec![unit_id, version],
+        ),
+        CleanScope::Sets([]) => ("AND 0".to_string(), Vec::new()),
+        CleanScope::Sets(ids) => (
+            format!(
+                "AND stage_sets.id IN ({}) AND {}",
+                ids.iter().map(|_| "?").collect::<Vec<_>>().join(","),
+                dead_rows_only_sql("stage_sets.id")
+            ),
+            ids.to_vec(),
         ),
     };
 
@@ -720,6 +760,8 @@ pub(crate) fn staged_sets_holding_a_range(
             "AND sn.unit_id = ? AND sn.version = ?".to_string(),
             vec![unit_id, version],
         ),
+        // A set holding a range is never one of these (`dead_rows_only_sql`).
+        CleanScope::Sets(_) => return Ok(Vec::new()),
     };
     let sql = format!(
         "SELECT ss.id, sn.unit_id FROM stage_sets ss

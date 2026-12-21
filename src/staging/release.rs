@@ -49,7 +49,7 @@ use crate::policy::coverage::{
     CoverageQuery, LocationShort, NamedScope,
 };
 use crate::staging::clean::{
-    clean_staging, release_blocker, release_covered_slices, slices_short_of,
+    clean_staging, dead_rows_only_sql, reconfirmable_aborted_on, release_blocker, release_covered_slices, slices_short_of,
     staged_sets_holding_a_range, CleanReport, CleanScope, ReleaseBlocker,
 };
 
@@ -257,7 +257,15 @@ pub fn release_if_covered_holding(
         (None, Vec::new())
     } else {
         let before = staged_whole_sets(conn, &covered)?;
-        let report = clean_staging(conn, config, false, CleanScope::Units(scope))?;
+        let mut report = clean_staging(conn, config, false, CleanScope::Units(scope))?;
+        // Review 15 Q1 (B2-1, ADR-0012 item 365): a covered unit's set
+        // that only `aborted` or `failed` rows still pin, none of which
+        // `volume resume` can re-confirm, is released too; otherwise every
+        // later write would write the covered unit again.
+        let dead = pinned_only_by_dead_rows(conn, &covered)?;
+        if !dead.is_empty() {
+            report.absorb(clean_staging(conn, config, true, CleanScope::Sets(&dead))?);
+        }
         (Some(report), units_released(conn, &before)?)
     };
     let released: Vec<i64> = unit_ids
@@ -313,6 +321,39 @@ fn staged_whole_sets(conn: &Connection, unit_ids: &[i64]) -> Result<Vec<(i64, i6
         )
     });
     Ok(rows)
+}
+
+/// The `'staged'` sets of `unit_ids` (covered units) that only rows no
+/// write will finish pin ([`dead_rows_only_sql`]): none of their `aborted`
+/// sessions is one `volume resume` could still re-confirm
+/// ([`reconfirmable_aborted_on`], #325 and #280, whose pin stays). One
+/// statement, then one question per set found.
+fn pinned_only_by_dead_rows(conn: &Connection, unit_ids: &[i64]) -> Result<Vec<i64>> {
+    if unit_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = (1..=unit_ids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let found: Vec<i64> = conn
+        .prepare(&format!(
+            "SELECT ss.id FROM stage_sets ss
+               JOIN snapshots sn ON sn.id = ss.snapshot_id
+              WHERE ss.status = 'staged' AND sn.unit_id IN ({placeholders})
+                AND {dead}
+              ORDER BY ss.id",
+            dead = dead_rows_only_sql("ss.id")
+        ))?
+        .query_map(rusqlite::params_from_iter(unit_ids.iter()), |r| r.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut sets = Vec::with_capacity(found.len());
+    for set in found {
+        if reconfirmable_aborted_on(conn, set)?.is_none() {
+            sets.push(set);
+        }
+    }
+    Ok(sets)
 }
 
 /// The names of the units, in `before`'s order and once each, one of whose
@@ -924,6 +965,98 @@ mod tests {
         assert_eq!(out.cleaned.expect("the gate passed").sets_cleaned, 0);
         assert_eq!(stage_set_status(&conn, s.stage_set_id), "staged");
         assert!(s.file.exists());
+    }
+
+    /// Review 15 Q1 (B2-1, ADR-0012 item 365): a covered unit whose set is
+    /// pinned only by an `aborted` and a `failed` row that nothing can
+    /// re-confirm is released by the default release, and named as
+    /// released. Before, every later write wrote it again.
+    #[test]
+    fn a_covered_unit_pinned_only_by_dead_rows_is_released() {
+        let conn = db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), 2);
+        let alpha = unit(&conn, tenant(&conn), "testlib/alpha");
+        let s = staged_version(&conn, alpha, 1, "current", dir.path(), 2);
+        // An end-of-medium abort on a volume that never sealed, and a
+        // failed attempt: neither can be re-confirmed by `volume resume`.
+        add_write(&conn, &s, "V-ended", "initialized", "aborted");
+        add_write(&conn, &s, "V-failed", "initialized", "failed");
+
+        let out = release_if_covered(&conn, &config, &[alpha]).unwrap();
+
+        assert!(out.under_copied.is_empty(), "{:?}", out.under_copied);
+        assert_eq!(out.released_units, ["testlib/alpha"]);
+        assert_eq!(out.cleaned.expect("released").sets_cleaned, 1);
+        assert_eq!(stage_set_status(&conn, s.stage_set_id), "cleaned");
+        assert!(!s.file.exists());
+    }
+
+    /// The pin a sealed abort holds stays (#325, #280): `volume resume`
+    /// re-confirms that session against these staged slices.
+    #[test]
+    fn a_reconfirmable_sealed_abort_keeps_its_pin() {
+        let conn = db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), 2);
+        let alpha = unit(&conn, tenant(&conn), "testlib/alpha");
+        let s = staged_version(&conn, alpha, 1, "current", dir.path(), 2);
+        add_write(&conn, &s, "V-sealed-abort", "initialized", "aborted");
+        let volume_id: i64 = conn
+            .query_row(
+                "SELECT id FROM volumes WHERE label = 'V-sealed-abort'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE volumes SET sealed_at = datetime('now') WHERE id = ?1",
+            params![volume_id],
+        )
+        .unwrap();
+        crate::db::events::log_event(
+            &conn,
+            "volume",
+            volume_id,
+            Some("V-sealed-abort"),
+            "write_aborted",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::staging::clean::reconfirmable_aborted_on(&conn, s.stage_set_id).unwrap(),
+            Some("V-sealed-abort".to_string()),
+            "the fixture is a re-confirmable sealed abort"
+        );
+
+        let out = release_if_covered(&conn, &config, &[alpha]).unwrap();
+
+        assert!(out.released_units.is_empty(), "{:?}", out.released_units);
+        assert_eq!(stage_set_status(&conn, s.stage_set_id), "staged");
+        assert!(s.file.exists(), "the re-confirm reads these bytes");
+    }
+
+    /// A dead row never frees a set no write completed: the version on
+    /// that set is on no tape, whatever covers the unit.
+    #[test]
+    fn a_dead_row_alone_never_frees_an_unwritten_set() {
+        let conn = db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), 2);
+        let alpha = unit(&conn, tenant(&conn), "testlib/alpha");
+        staged_version(&conn, alpha, 1, "current", dir.path(), 2);
+        let v2 = staged_version(&conn, alpha, 2, "staged", dir.path(), 0);
+        add_write(&conn, &v2, "V-ended", "initialized", "aborted");
+
+        let out = release_if_covered(&conn, &config, &[alpha]).unwrap();
+
+        assert_eq!(stage_set_status(&conn, v2.stage_set_id), "staged");
+        assert!(v2.file.exists());
+        assert_eq!(out.released_units, ["testlib/alpha"], "v1 was released");
     }
 
     /// The floor is the one tape-only rule's: one copy meets `min_copies =
