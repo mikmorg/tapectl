@@ -676,6 +676,140 @@ fn a_collection_sync_that_fails_fails_setup_and_names_the_fix() {
     assert!(all.contains(".tapectl-unit.toml"), "{all}");
     assert!(all.contains("tapectl tenant add"), "{all}");
     assert!(all.contains("tapectl collection sync"), "{all}");
+    // Review 15 #22 (G5-1): run again with nothing fixed, setup syncs again
+    // and fails the same way, never "already done" with exit 0.
+    let again = w.setup(&["--operator", "other"]);
+    let (stdout, stderr) = text(&again);
+    assert_eq!(
+        again.status.code(),
+        Some(2),
+        "the re-run\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("every step was already done"),
+        "the re-run: {stdout}"
+    );
+    assert!(
+        stdout.contains("the last sync refused some of its folders"),
+        "the re-run says why it syncs again: {stdout}"
+    );
+    let all = format!("{stdout}\n{stderr}");
+    assert!(
+        all.contains("names tenant \"friend\", which does not exist"),
+        "the re-run: {all}"
+    );
+}
+
+/// Review 15 #22 (G5-2): a run that skipped a step names it instead of
+/// saying every step was already done. Positive control: a run with nothing
+/// skipped still says so.
+#[test]
+fn a_rerun_names_the_steps_it_did_not_do() {
+    let w = World::new();
+    assert_ok(&w.setup(&["--no-timers"]), "setup --no-timers");
+    let (stdout, _) = assert_ok(&w.setup(&["--no-timers"]), "setup --no-timers again");
+    assert!(!stdout.contains("every step was already done"), "{stdout}");
+    assert!(
+        stdout.contains("setup: nothing changed; not done: timers skipped by --no-timers"),
+        "{stdout}"
+    );
+    let control = World::new();
+    assert_ok(&control.setup(&[]), "setup");
+    let (stdout, _) = assert_ok(&control.setup(&[]), "setup again");
+    assert!(
+        stdout.contains("setup: every step was already done; nothing changed"),
+        "{stdout}"
+    );
+}
+
+/// Review 15 #22 (G5-3): on a home with a catalog, a config.toml that does
+/// not load is to be fixed, not moved aside: no new default one is ever
+/// written there. Positive control: a home with no catalog yet, where step
+/// 1 does write a default, still gives the `mv`.
+#[test]
+fn a_bad_config_on_a_made_home_is_never_to_be_moved_aside() {
+    let w = World::new();
+    assert_ok(&w.setup(&[]), "setup");
+    let config = w.home().join("config.toml");
+    let mut text_of = std::fs::read_to_string(&config).unwrap();
+    text_of.push_str("\n[no_such_section]\nkey = 1\n");
+    std::fs::write(&config, &text_of).unwrap();
+    let out = w.setup(&[]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("is there already and does not load"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`tapectl config check` names each problem"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("mv "), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text_of);
+
+    let fresh = World::new();
+    std::fs::create_dir_all(fresh.home()).unwrap();
+    std::fs::write(
+        fresh.home().join("config.toml"),
+        "[no_such_section]\nkey = 1\n",
+    )
+    .unwrap();
+    let out = fresh.setup(&[]);
+    let (_, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("for a new default one"), "{stderr}");
+}
+
+/// Review 15 #22 (G5-6): a home the system pointer chose is the service
+/// user's, set up by first-run.sh: setup refuses it before anything, naming
+/// the pointer, `tapectl-op` and `--home DIR`, and makes nothing there.
+/// Positive control: the same account with --home sets up its own.
+#[test]
+fn setup_refuses_a_home_chosen_by_the_pointer() {
+    let w = World::new();
+    let service_home = w.p("srv/tapectl/home");
+    let pointer = w.p("etc-tapectl-home");
+    std::fs::write(&pointer, format!("{}\n", service_home.display())).unwrap();
+    let mut args = w.setup_args();
+    args.push("--dry-run".into());
+    for dry in [false, true] {
+        let used: Vec<&str> = args
+            .iter()
+            .map(String::as_str)
+            .filter(|a| dry || *a != "--dry-run")
+            .collect();
+        let out = Command::new(env!("CARGO_BIN_EXE_tapectl"))
+            .args(&used)
+            .env("HOME", w.p("user"))
+            .env("USER", "friend")
+            .env_remove("TAPECTL_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env("TAPECTL_HOME_POINTER", &pointer)
+            .env("TAPECTL_SETUP_UNIT_DIR", w.units())
+            .env("TAPECTL_TEST_SETUP_GROUPS", "friend,users")
+            .env("TAPECTL_TEST_SETUP_BY_ID_DIR", w.p("by-id"))
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn tapectl");
+        let (stdout, stderr) = text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "dry {dry}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        for needed in [
+            "named by the home pointer",
+            "scripts/first-run.sh",
+            "tapectl-op",
+            "tapectl --home DIR setup",
+        ] {
+            assert!(stderr.contains(needed), "dry {dry}: {needed:?} in {stderr}");
+        }
+        assert!(!service_home.exists(), "dry {dry}: nothing made there");
+        assert!(!w.p("user/.tapectl").exists(), "dry {dry}");
+    }
+    assert_ok(&w.setup(&[]), "the same account, --home");
 }
 
 /// KEY-1 (ADR-0012 item 341): setup's escrow line gives the box's stdin
