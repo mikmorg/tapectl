@@ -7,7 +7,7 @@
 use rusqlite::Connection;
 
 use crate::config::{CollectionConfig, Config};
-use crate::error::Result;
+use crate::error::{PolicyLayer, Result, TapectlError};
 
 use super::fingerprint::{PendingReason, RefusedUnit};
 
@@ -82,7 +82,35 @@ pub fn status_for_collection(
     // its "copy_count" violation check (§11: "from the audit derivations")
     // — reused, not reinvented.
     for unit in tracked.iter().filter(|u| u.status == "active") {
-        let resolved = crate::policy::resolve(conn, config, unit)?;
+        // Review 15 #16 (B8-4): a unit whose OWN dotfile fails to resolve is
+        // refused, as `collection plan` refuses it (ADR-0012 2026-09-22: the
+        // unit, not the collection), and the scan goes on; it is not judged
+        // under-copied. A `[defaults]` or archive-set fault is no one unit's
+        // and still ends the command.
+        let resolved = match crate::policy::resolve(conn, config, unit) {
+            Ok(resolved) => resolved,
+            Err(
+                e @ TapectlError::PolicyUnresolvable {
+                    layer: PolicyLayer::Dotfile,
+                    ..
+                },
+            ) => {
+                // The pending scan may have refused it already (a dotfile
+                // that does not parse): one row per unit.
+                if !status.refused.iter().any(|r| r.unit_name == unit.name) {
+                    status.refused.push(RefusedUnit {
+                        unit_name: unit.name.clone(),
+                        path: std::path::Path::new(unit.current_path.as_deref().unwrap_or(""))
+                            .join(crate::unit::dotfile::UNIT_DOTFILE)
+                            .display()
+                            .to_string(),
+                        reason: e.to_string(),
+                    });
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         // Routed through `policy::coverage`'s shared expression (issue
         // #73) rather than the hand-written query this used to carry.
         // That query joined only writes/stage_sets/snapshots -- no
@@ -140,6 +168,60 @@ pub fn left_out_for_collection(
 mod tests {
     use super::*;
     use crate::db;
+
+    /// Review 15 #16 (B8-4): one active unit whose dotfile `[policy]` cannot
+    /// be resolved is refused, named with its dotfile, and the collection's
+    /// status is still read (its help: "Every collection is shown"); the
+    /// other unit is still judged under-copied.
+    #[test]
+    fn status_refuses_a_unit_whose_dotfile_policy_is_unresolvable_and_goes_on() {
+        let conn = db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tenants (name, is_operator, status) VALUES ('media', 0, 'active')",
+            [],
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        for name in ["alpha", "beta"] {
+            std::fs::create_dir_all(root_path.join(name)).unwrap();
+        }
+        let lib = CollectionConfig {
+            name: "testlib".into(),
+            root: root_path.to_string_lossy().to_string(),
+            tenant: "media".into(),
+            unit_depth: 1,
+            exclude: vec![],
+            archive_set: None,
+            dotfiles: true,
+            snapshot_command: None,
+            release_command: None,
+        };
+        super::super::sync::sync_collection(&conn, &lib, false, &[]).unwrap();
+        let beta_dotfile = root_path
+            .join("beta")
+            .join(crate::unit::dotfile::UNIT_DOTFILE);
+        let mut text = std::fs::read_to_string(&beta_dotfile).unwrap();
+        text.push_str("\n[policy]\ncompression = \"bogus\"\n");
+        std::fs::write(&beta_dotfile, text).unwrap();
+
+        let config = Config::default();
+        let status = status_for_collection(&conn, &config, &lib)
+            .expect("one unit's [policy] fault must not end `collection status`");
+        assert_eq!(status.refused.len(), 1, "{:?}", status.refused);
+        assert_eq!(status.refused[0].unit_name, "testlib/beta");
+        assert_eq!(
+            status.refused[0].path,
+            beta_dotfile.to_string_lossy().to_string()
+        );
+        assert!(
+            status.refused[0].reason.contains("compression"),
+            "{}",
+            status.refused[0].reason
+        );
+        // Positive control: alpha is still judged.
+        assert_eq!(status.under_copied, 1, "alpha alone is judged");
+    }
 
     #[test]
     fn status_counts_a_fresh_sync_as_pending_and_under_copied_not_dirty() {
