@@ -686,7 +686,7 @@ pub fn fleet_json(f: &Fleet) -> serde_json::Value {
         "unattributed": {
             "readings": u.readings.iter().map(|r| serde_json::json!({
                 "id": r.id,
-                "logged_at": r.logged_at,
+                "logged_at": crate::render::json_time(&r.logged_at),
                 "volume": r.volume,
                 "contact_id": r.contact_id,
                 "operation": r.operation,
@@ -695,7 +695,7 @@ pub fn fleet_json(f: &Fleet) -> serde_json::Value {
             })).collect::<Vec<_>>(),
             "medium_alerts": u.medium_alerts.iter().map(|a| serde_json::json!({
                 "contact_id": a.contact_id,
-                "at": a.at,
+                "at": crate::render::json_time(&a.at),
                 "volume": a.volume,
                 "flags": flags(&a.flags),
             })).collect::<Vec<_>>(),
@@ -727,10 +727,10 @@ pub fn to_json(h: &CartridgeHealth) -> serde_json::Value {
             _ => Vec::new(),
         },
         "loads": h.loads,
-        "last_bind": h.last_bind,
+        "last_bind": h.last_bind.as_deref().map(crate::render::json_time),
         "contacts": h.contacts,
         "last_contact": h.last_contact.as_ref().map(|c| serde_json::json!({
-            "at": c.at, "operation": c.operation, "outcome": c.outcome,
+            "at": crate::render::json_time(&c.at), "operation": c.operation, "outcome": c.outcome,
         })),
         "readings": h.readings,
         "max_uncorrected": h.max_uncorrected,
@@ -1013,6 +1013,15 @@ mod tests {
         assert!(text.contains("contact 103"), "{text}");
         let json = fleet_json(&f);
         assert_eq!(json["unattributed"]["readings"][0]["volume"], "V-LOOSE");
+        // Review 15 delta w2-core-4 (item 212): times in JSON are RFC 3339
+        // with `Z`, as `cartridge info --json` prints them.
+        for at in [
+            &json["unattributed"]["readings"][0]["logged_at"],
+            &json["unattributed"]["medium_alerts"][0]["at"],
+        ] {
+            let at = at.as_str().unwrap();
+            assert!(at.contains('T') && at.ends_with('Z'), "{at}");
+        }
         assert_eq!(json["unattributed"]["readings"][0]["contact_id"], 103);
         assert_eq!(
             json["unattributed"]["medium_alerts"][0]["flags"][0]["code"],
@@ -1171,7 +1180,11 @@ mod tests {
         assert_eq!(rows[1]["loads"], serde_json::Value::Null);
         assert_eq!(rows[1]["verdict"], "no_evidence");
         assert_eq!(rows[1]["last_contact"], serde_json::Value::Null);
-        assert_eq!(rows[0]["last_bind"], "2026-09-01 00:00:00");
+        // Review 15 delta w2-core-4 (item 212): RFC 3339 with `Z`, as
+        // `cartridge info --json` prints the same field.
+        assert_eq!(rows[0]["last_bind"], "2026-09-01T00:00:00Z");
+        let last = rows[0]["last_contact"]["at"].as_str().unwrap();
+        assert!(last.contains('T') && last.ends_with('Z'), "{last}");
         assert_eq!(rows[0]["reasons"].as_array().unwrap().len(), 3);
         assert_eq!(rows[3]["barcode"], "E-UNREAD");
         assert_eq!(rows[3]["unproven_failed_verifies"][0], "V-E");
