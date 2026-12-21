@@ -621,11 +621,11 @@ Examples:
         ///
         /// PATH must be a directory. The copy just written counts first and
         /// is always kept; the older `tapectl-YYYYmmddTHHMMSSZ.db` copies
-        /// beyond N are removed, each with its `.keys` directory, and named.
-        /// Other files in the directory are never touched. Nothing is removed
-        /// when the new copy fails its integrity check. A copy that cannot be
-        /// removed is reported after the backup's own report, and the command
-        /// exits 2.
+        /// beyond N are removed, each with its `.keys` directory, and named in
+        /// the text output (`--json` does not list them). Other files in the
+        /// directory are never touched. Nothing is removed when the new copy
+        /// fails its integrity check. A copy that cannot be removed is
+        /// reported after the backup's own report, and the command exits 2.
         /// `tapectl setup`'s backup timer runs it with `--keep 14`.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         keep: Option<u32>,

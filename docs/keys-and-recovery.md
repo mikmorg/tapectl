@@ -324,7 +324,8 @@ Given a directory, `db backup` writes a dated file in it,
 `tapectl-YYYYmmddTHHMMSSZ.db`, the name the daily backup timer uses, so the same
 command run after every write session keeps every backup. `--keep N` then keeps
 only the newest N dated copies in that directory: the copy just written counts
-first, each older one beyond N is removed with its `.keys` directory and named,
+first, each older one beyond N is removed with its `.keys` directory and named
+in the text output (`--json` does not list them),
 other files are never touched, and nothing is removed when the new copy fails its
 integrity check. A copy that cannot be removed is said after the backup's own
 report, and the command exits 2: the new backup stands. `--keep` needs a directory. The timer `tapectl setup` writes runs
