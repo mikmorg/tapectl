@@ -598,6 +598,7 @@ where
             let start = self.offset;
             self.held.clear();
             let mut ext = Extended::default();
+            let mut saw_extended = false;
             let mut block = [0u8; BLOCK];
             // The member's extension headers, then its own header.
             loop {
@@ -666,6 +667,17 @@ where
                     }
                     b'x' => {
                         self.names_in_header(&header, ext.path.as_deref().map(shown_path))?;
+                        // Review 15 #48 (G6-2): GNU tar writes one extended
+                        // header per member, so a second is refused, and
+                        // `MAX_EXTENDED` bounds one member's records.
+                        if saw_extended {
+                            return Err(self.refuse(
+                                Rule::Malformed,
+                                ext.path.as_deref().map(shown_path),
+                                "a second extended header for one member",
+                            ));
+                        }
+                        saw_extended = true;
                         self.extended(&header, &mut ext)?;
                     }
                     _ => break,
@@ -2463,6 +2475,29 @@ mod tests {
         let mut bad = stream[..rows[2].start as usize + 2 * BLOCK].to_vec();
         bad.extend_from_slice(&[0u8; 2 * BLOCK]);
         assert_refused(read_with(&bad, list(), true), Rule::Malformed, None);
+    }
+
+    /// Review 15 #48 (G6-2): GNU tar writes one extended header per member
+    /// (measured: a long name, ACLs and xattrs share one), so a second one
+    /// before the member's own header is refused, and `MAX_EXTENDED` bounds
+    /// what one member's records hold, as its doc says: N headers of 64 MiB
+    /// each were held whole before.
+    #[test]
+    fn a_second_extended_header_for_one_member_is_refused() {
+        let (t, stream, rows) = two_files();
+        let list = || list_of(&t, &["a", "b", "p"]);
+        // Positive control: the stream as tar wrote it reads.
+        read_with(&stream, list(), true).unwrap();
+        let start = rows[1].start as usize;
+        assert_eq!(stream[start + 156], b'x', "the control: b has an extended header");
+        let ext = stream[start..own_header(&rows[1])].to_vec();
+        let mut bad = stream[..start].to_vec();
+        bad.extend_from_slice(&ext);
+        bad.extend_from_slice(&stream[start..]);
+        let refusal = refused(read_with(&bad, list(), true));
+        assert_eq!(refusal.rule, Rule::Malformed, "{refusal}");
+        let text = TapectlError::from(StreamError::Refused(refusal)).to_string();
+        assert!(text.contains("a second extended header"), "{text}");
     }
 
     // ---------- a member over 8 GiB (gated) ----------

@@ -4917,7 +4917,10 @@ mod tests {
         #[test]
         fn a_by_id_restore_unit_contact_still_takes_its_reading() {
             let tmp = TempDir::new().unwrap();
-            let nst = tmp.path().join("nst1");
+            // Not a node name sysfs knows (the sweep asks #329's pairing
+            // check, review 15 #48): a host with a real nst1 would prove
+            // this fixture mispaired.
+            let nst = tmp.path().join("nst-fixture1");
             std::fs::File::create(&nst).unwrap();
             let by_id = tmp.path().join("scsi-XYZZY_A1-nst");
             std::os::unix::fs::symlink(&nst, &by_id).unwrap();
