@@ -67,9 +67,15 @@ const BLOCK_SIZE: u64 = 512 * 1024;
 pub fn check_location(conn: &Connection, config: &Config, location: &str) -> Result<String> {
     let name = location.trim();
     // Review 15: the one lookup `location::find` (its refusal lists the
-    // known locations); this command adds that nothing was done.
-    let (_, kind) = crate::location::find(conn, name)
-        .map_err(|e| TapectlError::Other(format!("{e}. Nothing was staged or written.")))?;
+    // known locations); this command adds that nothing was done. Only to
+    // that refusal (review 15 delta w2-core-5): a catalog error, busy
+    // included, stays the catalog's, exit 75 "run it again" for busy.
+    let (_, kind) = crate::location::find(conn, name).map_err(|e| match e {
+        TapectlError::Other(refusal) => {
+            TapectlError::Other(format!("{refusal}. Nothing was staged or written."))
+        }
+        catalog => catalog,
+    })?;
     if kind == "warehouse" {
         return Err(TapectlError::Other(warehouse_refusal(conn, config, name)?));
     }
@@ -1851,6 +1857,24 @@ mod tests {
             err.contains("known locations: glacier, home, offsite"),
             "{err}"
         );
+        assert!(err.ends_with(". Nothing was staged or written."), "{err}");
+    }
+
+    /// Review 15 delta w2-core-5: a catalog error from the lookup stays
+    /// the catalog's (a busy one is still `Database`, exit 75, "run it
+    /// again"); only the not-found refusal gets this command's tail.
+    #[test]
+    fn a_catalog_error_from_the_location_lookup_is_kept_as_itself() {
+        let c = Cat::new();
+        c.conn
+            .execute_batch("ALTER TABLE locations RENAME TO locations_gone")
+            .unwrap();
+        let err = check_location(&c.conn, &c.config, "home").unwrap_err();
+        assert!(
+            matches!(err, TapectlError::Database(_)),
+            "the catalog's own error: {err:?}"
+        );
+        assert!(!err.to_string().contains("Nothing was staged"), "{err}");
     }
 
     /// Item 152's order over item 158's groups: group 1 by how far short

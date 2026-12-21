@@ -938,8 +938,10 @@ nothing excluded is written to tape).
 An excluded directory is archived as an empty directory. A pattern that is not a
 valid glob, a plain pattern containing `/`, and a directory pattern with a `/` inside
 its name (`a/b/`) match nothing. In `[defaults] global_excludes` and a collection's
-`exclude`, such a pattern is named, with the spelling that works (`"Downloads/"`
-for a folder, `"*.iso"` for a name), by `config check` and by a warning each time a
+`exclude`, such a pattern is named, with the spelling that works (for `"build/cache"`,
+`"cache/"` for a folder and `"cache"` for a name; for `"Downloads/*.iso"`, `"*.iso"`
+alone, since a folder spelling is never offered from a component with a wildcard,
+which would leave out every folder), by `config check` and by a warning each time a
 command loads the file; it is never refused (a config that holds one loads as
 before).
 

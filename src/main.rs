@@ -34,6 +34,9 @@ use cli::{Cli, Commands, ConfigCommands, Globals};
 use config::{Config, TapectlPaths};
 
 fn main() {
+    // Review 15 delta w2-core-1: whether stdout is a terminal is decided
+    // here, before any write, and kept: asked after a hangup it says no.
+    tapectl::output::stdout_is_terminal();
     let args: Vec<OsString> = std::env::args_os().collect();
     // ADR-0012 item 212 (OQ7): under `--json` every error is one JSON
     // document on stdout, those raised before clap has parsed the line

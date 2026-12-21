@@ -857,6 +857,17 @@ pub(crate) fn row_slice_cap_problems(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut problems = Vec::new();
     for (name, slice_size, compression) in rows {
+        // Review 15 delta w2-config-3: a set whose config.toml table names
+        // `slice_size` is held to the cap by that table's own line, and the
+        // next `archive-set sync` writes the table's value over the row; the
+        // row is not reported again, with advice the sync would undo.
+        if cfg
+            .archive_sets
+            .iter()
+            .any(|t| t.name == name && t.slice_size.is_some())
+        {
+            continue;
+        }
         let Ok(bytes) = u64::try_from(slice_size) else {
             continue;
         };
@@ -1278,6 +1289,43 @@ mod tests {
             "{problems:?}"
         );
         assert!(problems[0].contains("Set slice_size ="), "{problems:?}");
+    }
+
+    /// Review 15 delta w2-config-3: a set whose `[[archive_sets]]` table
+    /// names `slice_size` is held to the cap by the table's own line
+    /// (`Config::slice_cap_problems`), and the next `archive-set sync`
+    /// writes the table's value over the row: its row is not reported a
+    /// second time, with advice the sync would undo. A row whose table
+    /// names no `slice_size`, or that has no table, still is.
+    #[test]
+    fn a_row_whose_table_names_slice_size_is_left_to_the_tables_line() {
+        let mut cfg: crate::config::Config = toml::from_str(
+            "[[backends.lto]]\nname = \"lto6\"\ndevice_tape = \"/dev/nst0\"\n\
+             generation = \"LTO-6\"\npost_warning_bytes = \"99008M\"\n",
+        )
+        .unwrap();
+        cfg.archive_sets
+            .push(set_table("name = \"media\"\nslice_size = \"64G\""));
+        cfg.archive_sets
+            .push(set_table("name = \"bare\"\nmin_copies = 2"));
+        let conn = catalog_with_set("media", ", slice_size", &format!(", {}", 64u64 << 30));
+        for name in ["bare", "loose"] {
+            conn.execute(
+                "INSERT INTO archive_sets (name, slice_size) VALUES (?1, ?2)",
+                rusqlite::params![name, 64i64 << 30],
+            )
+            .unwrap();
+        }
+        let table = cfg.slice_cap_problems(std::path::Path::new("config.toml"));
+        assert_eq!(table.len(), 1, "the table's own line: {table:?}");
+        let problems = row_slice_cap_problems(&conn, &cfg).unwrap();
+        assert!(
+            !problems.iter().any(|p| p.contains("\"media\"")),
+            "reported once, by the table: {problems:?}"
+        );
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("\"bare\""), "{problems:?}");
+        assert!(problems[1].contains("\"loose\""), "{problems:?}");
     }
 
     /// Review 15 SC3-1 (c): a `[[archive_sets]]` table whose keys differ from

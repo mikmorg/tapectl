@@ -1900,7 +1900,8 @@ same options.
 /// typed there, never onto the kit's medium (often a USB stick, which
 /// travels with the kit). A kit without age (UX4-9) has the heir unpack
 /// the release's tarball in ~/kit and put its `age` folder first on PATH,
-/// with the same `command -v` check. Otherwise any age 1.3 or newer.
+/// with the same `command -v` check, then type the secret in a folder of
+/// their own, as with age in the kit. Otherwise any age 1.3 or newer.
 fn pair_check(age: Option<&AgeFact>) -> String {
     match age {
         Some(AgeFact::InKit { version, .. }) => format!(
@@ -1942,10 +1943,12 @@ there and put its folder first on PATH:
     command -v age-keygen
 
 The last command must print the kit's folder followed by
-/age/age-keygen (in a new shell, set PATH again). Then type the
-secret, alone, on one line of a file (say escrow.key) and run
-these two commands, with age 1.3 or newer (the one just put on
-PATH):
+/age/age-keygen (in a new shell, set PATH again). Then go to a
+folder of your own on this machine's disk, NOT the kit's folder
+or its medium: the secret must never be left beside the kit.
+Type the secret, alone, on one line of a file in that folder
+(say escrow.key), and there run these two commands, with age 1.3
+or newer (the one just put on PATH):
 
     age-keygen -y escrow.key > escrow.pub
     sha256sum escrow.pub
@@ -4289,6 +4292,12 @@ mod tests {
             .unwrap();
         assert!(unpack < path && path < which && which < keygen, "{check}");
         assert!(flat(check).contains("/age/age-keygen"), "{check}");
+        // Review 15 delta w1-setup-4: the secret is typed in a folder of the
+        // heir's own, as the InKit text says, never in ~/kit beside the kit.
+        let own = check
+            .find("Then go to a\nfolder of your own on this machine's disk, NOT the kit's folder")
+            .expect("the heir leaves ~/kit before typing the secret");
+        assert!(which < own && own < keygen, "{check}");
         for line in check[..keygen].lines() {
             assert!(line.chars().count() <= 64, "wider than the sheet: {line:?}");
         }

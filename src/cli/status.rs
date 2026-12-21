@@ -1960,7 +1960,9 @@ mod tests {
             let next = screen.next_commands();
             assert!(next[0].starts_with(command), "{gap:?}: {next:?}");
             let text = render_overview(&Overview::Read(Box::new(screen.clone())));
-            assert!(!text.contains("nothing to do"), "{gap:?}: {text}");
+            // Review 15 delta w1-catalog-3: the empty-next line, as it is
+            // spelled now, never shows while a rung is missing.
+            assert!(!text.contains("next: nothing to write"), "{gap:?}: {text}");
             let startup = startup_at(c.dir.path());
             let json = overview_json(&startup, &[], &Overview::Read(Box::new(screen)));
             assert_eq!(json["setup_gap"], gap.key(), "{json}");
@@ -2000,6 +2002,30 @@ mod tests {
             .unwrap();
         let screen = gather(&c.conn, &config).unwrap();
         assert_eq!(screen.setup_gap, None, "{screen:?}");
+    }
+
+    /// Review 15 #11 (B7-5) and delta w1-catalog-3: with every rung made
+    /// and nothing to write or verify, the home screen says that is all it
+    /// judged and names `audit` for the rest; it never says "nothing to do"
+    /// (read as "safe" while `audit` found places, keys, drills or tapes
+    /// short).
+    #[test]
+    fn an_empty_next_names_audit_for_what_status_does_not_judge() {
+        // Every rung made (no setup gap), and nothing pending.
+        let screen = HomeScreen::default();
+        assert!(
+            screen.next_commands().is_empty(),
+            "positive control: nothing to write or verify: {screen:?}"
+        );
+        let text = render_overview(&Overview::Read(Box::new(screen)));
+        assert!(
+            text.contains(
+                "next: nothing to write or verify; `tapectl audit` judges places, keys, \
+                 drills and tapes\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("nothing to do"), "{text}");
     }
 
     /// UX-5: a home that lacks a location but holds a staged unit names

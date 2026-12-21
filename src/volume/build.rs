@@ -479,6 +479,9 @@ pub fn build_with_plan_bound(
             "{backup_pos:04}_tenant_envelope_backup_{tenant_id}"
         ));
         fs::copy(&path, &backup_path)?;
+        // Review 15 delta w1-catalog-1: synced like every other frozen file
+        // (#38, X2-3), since a resume re-hashes it.
+        sync_path(&backup_path)?;
         entries.push(LayoutEntry {
             position: backup_pos,
             kind: ZoneKind::TenantEnvelopeBackup { tenant_id },
@@ -556,6 +559,7 @@ pub fn build_with_plan_bound(
     // invariant under streaming.
     let op_backup_path = session_dir.join(format!("{op_backup_pos:04}_operator_envelope_backup"));
     fs::copy(&op_path, &op_backup_path)?;
+    sync_path(&op_backup_path)?;
     entries.push(LayoutEntry {
         position: op_backup_pos,
         kind: ZoneKind::OperatorEnvelopeBackup,

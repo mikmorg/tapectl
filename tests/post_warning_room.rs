@@ -187,3 +187,46 @@ fn config_check_fails_on_a_file_that_breaks_the_cap_but_every_other_command_stil
     ok(h, &["config", "set", "defaults.slice_size", "256M"]);
     ok(h, &["config", "check"]);
 }
+
+/// Review 15 delta w2-config-4 (ADR-0012 item 364): a catalog archive-set
+/// row over the slice cap makes `config check` exit 2, through the real
+/// binary and `run_check`'s wiring (the catalog's rows are read when it
+/// exists, and their lines join the cap's). Positive control: the same home
+/// checks clean before the row is there.
+#[test]
+fn config_check_exits_2_for_a_catalog_archive_set_row_over_the_cap() {
+    let home = home_with_drive();
+    let h = home.path();
+    ok(
+        h,
+        &[
+            "config",
+            "set",
+            "backends.lto[hp].post_warning_bytes",
+            "40G",
+        ],
+    );
+    let out = run(h, &["config", "check"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+
+    let db = h.join(".tapectl").join("tapectl.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO archive_sets (name, slice_size) VALUES ('media', ?1)",
+        [64i64 << 30],
+    )
+    .unwrap();
+    drop(conn);
+
+    let out = run(h, &["config", "check"]);
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{all}");
+    assert!(
+        all.contains("archive set \"media\" (the catalog's row).slice_size"),
+        "{all}"
+    );
+    assert!(
+        all.contains("tapectl archive-set edit media --slice-size"),
+        "{all}"
+    );
+}

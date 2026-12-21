@@ -181,6 +181,11 @@ pub fn parse_first_line(line: &str) -> (bool, Option<TarVersion>) {
 /// Find `binary` as it will be run: a name with a `/` is taken as given, a
 /// bare name is looked up on `PATH` (never a hard-coded `/usr/bin/tar`).
 fn resolve(binary: &str) -> Result<PathBuf> {
+    resolve_in(binary, &std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// [`resolve`] against the `PATH` value `path_var`.
+fn resolve_in(binary: &str, path_var: &std::ffi::OsStr) -> Result<PathBuf> {
     if binary.contains('/') {
         // Absolute: the writer runs tar in the unit's root, where a relative
         // name would be a different file (#591 1-C1).
@@ -192,8 +197,11 @@ fn resolve(binary: &str) -> Result<PathBuf> {
             Err(TapectlError::TarNotFound(binary.to_string()))
         };
     }
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
-    crate::policy::depth_check::resolve_on_path(binary, &path_var)
+    // Absolute too (review 15 delta w2-core-2, verdict-G6): a relative
+    // `PATH` entry gives a relative path, which the writer would look for
+    // in the unit's root.
+    crate::policy::depth_check::resolve_on_path(binary, path_var)
+        .and_then(|p| std::path::absolute(p).ok())
         .ok_or_else(|| TapectlError::TarNotFound(binary.to_string()))
 }
 
@@ -474,6 +482,17 @@ mod tests {
         let p = resolve("./Cargo.toml").unwrap();
         assert!(p.is_absolute(), "{}", p.display());
         assert!(p.ends_with("Cargo.toml"));
+    }
+
+    /// Review 15 delta w2-core-2 (verdict-G6): a bare name found through a
+    /// RELATIVE `PATH` entry is made absolute too, or the writer, which runs
+    /// tar in the unit's root, would look for it there.
+    #[test]
+    fn a_bare_name_found_through_a_relative_path_entry_is_absolute() {
+        let p = resolve_in("first-run.sh", std::ffi::OsStr::new("scripts")).unwrap();
+        assert!(p.is_absolute(), "{}", p.display());
+        assert!(p.ends_with("scripts/first-run.sh"), "{}", p.display());
+        assert!(p.is_file(), "the same file: {}", p.display());
     }
 
     /// The version table: GNU tar's lines, a distribution's suffix, bsdtar
