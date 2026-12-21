@@ -2601,7 +2601,10 @@ step_erase_then_init_no_force() {
             || { echo "home $h: init/drive add/config set failed"; return 1; }
     done
     "$BIN" --home "$w/p" volume init EP-0001 --device "$TAPE_DEV" >"$w/p-init.out" 2>&1 \
-        && "$BIN" --home "$w/p" quick-archive "$w/src/u1" --tenant gate-p --volume EP-0001 --device "$TAPE_DEV" --yes >"$w/p-write.out" 2>&1 \
+        && { "$BIN" --home "$w/p" unit init "$w/src/u1" --tenant gate-p --name u1 \
+            && "$BIN" --home "$w/p" snapshot create u1 \
+            && "$BIN" --home "$w/p" --yes stage create u1 \
+            && "$BIN" --home "$w/p" volume write EP-0001 --device "$TAPE_DEV" --yes; } >"$w/p-write.out" 2>&1 \
         || { echo "home P could not write and seal EP-0001:"; tail -n 20 "$w/p-init.out" "$w/p-write.out"; return 1; }
     # The dry run names what is on the tape; its JSON carries the consent word.
     out="$("$BIN" --home "$w/c" cartridge erase --device "$TAPE_DEV" --dry-run --json 2>"$w/c-dry.err")"; rc=$?

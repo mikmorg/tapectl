@@ -336,7 +336,7 @@ TAPE = {
 }
 def is_tape(cmd):
     first, _, second = cmd.partition(" ")
-    return first == "quick-archive" or second in TAPE.get(first, ())
+    return second in TAPE.get(first, ())
 rows = [l.rstrip("\n").split("\t") for l in open(tsv) if l.strip()]
 bad, tape, other = [], {}, 0
 for pid, cmd, nice, io in rows:

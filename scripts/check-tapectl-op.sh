@@ -7,7 +7,7 @@
 # What it proves, each with its own PASS/FAIL line:
 #
 #   raised     every tape command (volume write/resume/verify/rewrite/..., restore ...,
-#              cartridge erase, collection run, quick-archive, drive poll) runs
+#              cartridge erase, collection run, drive poll) runs
 #              at the knobs' nice value and best-effort/realtime/idle I/O class,
 #              wherever the global options stand (--home X, --home=X, -qy,
 #              --json after the subcommand)
@@ -156,7 +156,6 @@ for args in \
   "restore unit u" "restore file u f" "restore volume L1" "restore raw-volume L1 /out" \
   "cartridge erase --device /dev/x" "collection run keepsake" "drive poll" "drive eject" \
   "catalog rebuild --from-volume --key /k --device /dev/x" \
-  "quick-archive vol /some/path" \
   "--home /x --quiet volume write L1" "--home=/x volume write L1" "-qy volume write L1" \
   "--json --home /x -v volume verify L1" "--config /c/config.toml volume resume L1" \
   "volume --json write L1" "volume -q verify L1" "--dry-run collection run c" ; do
@@ -174,7 +173,8 @@ for args in \
   "restore --help" "stage create write" "snapshot create volume" "tenant add run" \
   "catalog search volume write" "location add poll" "key list" "host check" "db backup" \
   "--home write status" "--home volume --quiet status" "--config volume volume list" \
-  "-q volume info write" "help volume write" "volume --help" "--version" "write" "run" ; do
+  "-q volume info write" "help volume write" "volume --help" "--version" "write" "run" \
+  "quick-archive vol /some/path" ; do
   # shellcheck disable=SC2086
   expect plain "$WORK/on" $args
 done
@@ -246,7 +246,11 @@ if [ -n "$BIN" ]; then
   valued="$("$BIN" --help 2>&1 | awk '/^(Global options|Options):$/ { on = 1 } on' | sed -n 's/^ *\(-[a-zA-Z], \)\{0,1\}--\([a-z-]*\) <.*/\2/p' | sort | tr '\n' ' ')"
   [ "$valued" = "config home " ] && pass "names: --config and --home are the only global options that take a value" \
     || fail "names: global options that take a value are '$valued', the wrapper skips only 'config home'"
-  printf '%s\n' "$top" | grep -x quick-archive >/dev/null && pass "names: quick-archive is a top-level command" || fail "names: no top-level quick-archive"
+  # quick-archive was removed (ADR-0012 item 365, Q23): the wrapper no longer
+  # raises it, and the binary must not list it. The positive control: the same
+  # parse finds a command that is there, so an empty list cannot pass.
+  printf '%s\n' "$top" | grep -x volume >/dev/null && pass "names: volume is a top-level command (the parse's positive control)" || fail "names: no top-level volume: the command list did not parse"
+  printf '%s\n' "$top" | grep -x quick-archive >/dev/null && fail "names: quick-archive is still a top-level command" || pass "names: quick-archive is not a command"
   for pair in "volume write" "volume resume" "volume verify" "volume rewrite" "volume compact-write" "volume compact" "volume read-slices" "volume compact-read" \
               "volume init" "volume identify" "restore unit" "restore file" "restore volume" "restore raw-volume" "cartridge erase" "collection run" \
               "catalog rebuild" "drive poll" "drive eject"; do

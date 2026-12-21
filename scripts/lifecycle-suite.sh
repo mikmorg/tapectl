@@ -53,7 +53,7 @@ RUN_ALL=0
 SCENARIO_NAMES=(
     first-year evolving-source key-rotation tenant-reassign
     tape-only-and-reclaim compaction retire-and-reuse db-loss
-    escrow-ordering restore-file-and-catalog quick-archive collection permute
+    escrow-ordering restore-file-and-catalog collection permute
     stale-catalog-sealed-tape cartridge-displacement collection-second-copy
     rewrite-in-place
 )
@@ -68,7 +68,6 @@ SCENARIO_DESCS=(
     "Recover via db backup/import, DB-less raw-volume + import, and the pure heir path"
     "issue #115 regression: stage-before-escrow refusal, then a working escrow restore"
     "Catalog browsing, single-file restore (incl. unicode/empty/symlink), integrity checks"
-    "The one-shot create+stage+write flow"
     "Folder-per-unit collection sync/status/plan/run, including a rename-by-uuid"
     "Seeded random walk exercising the full command surface (--seed/--steps)"
     "issue #208: a sealed tape refuses a write the CATALOG still thinks is allowed"
@@ -359,7 +358,7 @@ else
 fi
 
 # Every command that writes a tape here (`volume write`, `volume compact-write`,
-# `quick-archive`, `collection run`) passes --yes: it answers the quiet-host
+# `collection run`) passes --yes: it answers the quiet-host
 # pre-flight (ADR-0012, 2026-09-24 amendment, item 7), which a non-interactive
 # run without --yes declines as an ADR-0008 Tier-2 question. None of those
 # commands asks anything else, and --yes reaches no Tier-3 refusal; the
@@ -1241,8 +1240,9 @@ rm_step_verify() {
 # restore_matrix <label> <unit> <tenant> <src> <tag> [other-tenant]
 #
 # Deliberately has NO "skip this whole matrix" escape hatch. One was added while
-# closing #128, on the premise that quick-archive, collection, tenant-reassign
-# and key-rotation had matrices a single cartridge could not satisfy. Every one
+# closing #128, on the premise that quick-archive (a scenario since removed with
+# its command, ADR-0012 item 365 Q23), collection, tenant-reassign and
+# key-rotation had matrices a single cartridge could not satisfy. Every one
 # of those turned out to be a real bug — a missing escrow step, a missing
 # `volume init`, and #131 — so the hatch was removed. If a matrix fails here,
 # find out why before deciding the media is at fault.
@@ -3211,51 +3211,6 @@ scenario_restore_file_and_catalog() {
     check rfc.check_integrity_after_modify rfc_check_integrity_after_modify
 }
 # ============================================================
-# Scenario: quick-archive
-# ============================================================
-# The one-shot create+stage+write flow (src/cli/quick_archive.rs
-# quick_archive: unit init -> snapshot -> stage -> write). `quick-archive`
-# has no `--name` override, so the unit name is whatever
-# `unit::auto_name_from_path` derives — every Normal path component
-# joined with "/" (src/unit/mod.rs:221), which for a path under $RUN is
-# the whole absolute path minus the leading "/". Captured from the run's
-# own log rather than guessed, so this scenario works regardless of where
-# $OUT_DIR happens to be.
-qa_tenants() { TCTL tenant add alice && TCTL tenant add bob; }
-
-qa_escrow() { TCTL key generate --escrow; }
-
-qa_run() {
-    make_source "$SRC/qa-unit" "plain+links" "$CANARY" || return 1
-    next_tape VOL-Q || return 1
-    # `quick-archive --volume L` writes to an EXISTING volume; it does not
-    # initialize one. Without this the whole scenario died with "volume not
-    # found: VOL-Q" on every drive, single- or multi-cartridge — which #128 read
-    # as a cartridge-reuse limitation. vinit supplies --force when a cartridge
-    # is being reused.
-    vinit VOL-Q || return 1
-    TCTL quick-archive --tenant alice --volume VOL-Q "$SRC/qa-unit" --device "$TAPE_DEV" --yes
-}
-
-scenario_quick_archive() {
-    check qa.init    bootstrap_config
-    check qa.tenants qa_tenants
-    check qa.escrow  qa_escrow
-    capture_escrow_secret qa.escrow
-    check qa.run     qa_run
-
-    local qa_unit_name
-    if [ "$DRY_RUN" = 1 ]; then
-        qa_unit_name="<auto-named-from-path>"
-    else
-        qa_unit_name="$(grep -oE 'unit "[^"]+" initialized' "$RUN/log-qa.run.txt" 2>/dev/null \
-            | head -1 | sed -E 's/unit "([^"]+)".*/\1/')"
-        [ -n "$qa_unit_name" ] || { echo "qa.unit_name: could not capture the auto-named unit from qa.run's log"; qa_unit_name="qa-unit"; }
-    fi
-
-    restore_matrix VOL-Q "$qa_unit_name" alice "$SRC/qa-unit" qa-unit bob
-}
-# ============================================================
 # Scenario: collection
 # ============================================================
 # A folder-per-unit collection: 4 pre-existing folders, `collection sync`
@@ -3268,14 +3223,13 @@ scenario_quick_archive() {
 # "{collection-name}/{relative_path}" (the struct's own doc comment), so
 # with name="media" and unit_depth=1 the four folders become
 # "media/alpha", "media/bravo", "media/charlie", "media/delta" —
-# deterministic, no log-scraping needed (unlike quick-archive's
-# path-derived name).
+# deterministic, no log-scraping needed.
 col_setup() {
     bootstrap_config || return 1
     TCTL tenant add alice || return 1
     # ADR-0005: staging refuses without an escrow recipient, so this is a
-    # precondition of `collection run`, not optional setup. quick-archive has
-    # always had this step; collection did not, and col.run_batch failed with
+    # precondition of `collection run`, not optional setup. The removed
+    # quick-archive scenario always had this step; collection did not, and col.run_batch failed with
     # "no escrow recipient is registered" on ANY drive — which a
     # single-cartridge SKIP would have hidden as a media limitation.
     if [ "$DRY_RUN" = 1 ]; then
