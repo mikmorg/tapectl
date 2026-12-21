@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::config::Config;
 use crate::db::models::Unit;
@@ -1151,9 +1151,17 @@ fn check_verify_age(
         // copy since retired kept the clock fresh while the only live copy
         // went unread — the same gate `evidence::tape_rows(only_eligible:
         // true)` applies. Per slice from 1.7.0: [`verify_age_sql`].
-        let last_verify: Option<String> =
-            ctx.conn
-                .query_row(&verify_age_sql(), params![unit.id], |row| row.get(0))?;
+        //
+        // Review 15 #46 (B7-6, B7-7): the unit's date is its least-read
+        // current version's, and the same statement names that version's
+        // eligible holder read longest ago (or never), the fix's label.
+        let (last_verify, label): (Option<String>, Option<String>) = ctx
+            .conn
+            .query_row(&verify_age_sql(), params![unit.id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?
+            .unwrap_or((None, None));
 
         let overdue = if let Some(ref last) = last_verify {
             if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(last, "%Y-%m-%d %H:%M:%S") {
@@ -1174,7 +1182,10 @@ fn check_verify_age(
                     "not verified within {verify_days} days (last: {})",
                     last_verify.as_deref().unwrap_or("never")
                 ),
-                action: "tapectl volume verify <LABEL>".to_string(),
+                action: format!(
+                    "tapectl volume verify {}",
+                    label.as_deref().unwrap_or("<LABEL>")
+                ),
             });
         }
     }
@@ -1199,10 +1210,16 @@ fn check_verify_age(
 ///   holders alone, as 1.6.0 judged every set (every slice of it has the same
 ///   holders), and so is a set with no slice rows (item 138's fallback).
 ///
-/// The unit's date is the NEWEST of its sets' dates, as it was the newest of
+/// A version's date is the NEWEST of its sets' dates, as it was the newest of
 /// its copies' before: with whole writes only this is exactly 1.6.0's figure.
-/// Taking the oldest across versions instead would let a long-released
-/// version's tape hold the unit's clock back.
+/// The unit's date is the OLDEST of its CURRENT versions' dates, a never-read
+/// one (NULL) first (review 15 #46, B7-6): a released version's readback no
+/// longer speaks for the unit, and a freshly read v1 tape does not hide an
+/// unread v2 tape. A unit with no current version staged has no row.
+///
+/// The second column is the label `verify_age`'s fix names (B7-7): of that
+/// version's eligible holders (a `completed` or `range` write), the one whose
+/// newest full readback is oldest, never-read first, then by label.
 ///
 /// [`eligible`]: policy::coverage::eligible
 fn verify_age_sql() -> String {
@@ -1232,8 +1249,18 @@ fn verify_age_sql() -> String {
     // `ORDER BY n IS NOT NULL, n`: a never-read slice (NULL) sorts first, so
     // it is the set's date; otherwise the oldest slice's.
     format!(
-        "SELECT MAX(set_date) FROM (
-           SELECT CASE
+        "SELECT ver_date,
+                (SELECT lv.label
+                   FROM writes lw
+                   JOIN volumes lv ON lv.id = lw.volume_id
+                   JOIN stage_sets ls ON ls.id = lw.stage_set_id
+                  WHERE ls.snapshot_id = v.sid AND lw.status IN ('completed', 'range')
+                    AND {label_eligible}
+                  ORDER BY {label_read} IS NOT NULL, {label_read}, lv.label
+                  LIMIT 1)
+         FROM (
+         SELECT d.snapshot_id AS sid, MAX(d.set_date) AS ver_date FROM (
+           SELECT css.snapshot_id AS snapshot_id, CASE
                     WHEN EXISTS (SELECT 1 FROM writes rw JOIN volumes rv ON rv.id = rw.volume_id
                                   WHERE rw.stage_set_id = css.id AND rw.status = 'range'
                                     AND {range_eligible})
@@ -1243,8 +1270,18 @@ fn verify_age_sql() -> String {
                     ELSE {whole}
                   END AS set_date
              FROM snapshots s JOIN stage_sets css ON css.snapshot_id = s.id
-            WHERE s.unit_id = ?1)",
+            WHERE s.unit_id = ?1 AND s.status = 'current') d
+          GROUP BY d.snapshot_id) v
+         ORDER BY ver_date IS NOT NULL, ver_date
+         LIMIT 1",
         range_eligible = policy::coverage::eligible("rv"),
+        label_eligible = policy::coverage::eligible("lv"),
+        label_read = format!(
+            "(SELECT MAX({dated}) FROM verification_sessions lvs
+               WHERE lvs.volume_id = lv.id AND lvs.outcome = 'passed'
+                 AND lvs.verify_type = 'full')",
+            dated = policy::evidence::full_readback_date("lvs"),
+        ),
     )
 }
 
@@ -6153,6 +6190,99 @@ mod tests {
             (chrono::Utc::now().naive_utc() - chrono::Duration::days(days))
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
+        }
+
+        /// `verify_age`'s `(message, action)` pairs for `aged`.
+        fn verify_age_findings(conn: &Connection) -> Vec<(String, String)> {
+            let (_violations, warnings) =
+                collect_findings(conn, &Config::default(), Some("aged")).unwrap();
+            warnings
+                .into_iter()
+                .filter(|f| f.check == "verify_age")
+                .map(|f| (f.message, f.action))
+                .collect()
+        }
+
+        /// Add version 2 of `aged` (status `status`), one stage set written
+        /// `completed` to a new sealed volume `label` that was never read.
+        fn add_version_unread(conn: &Connection, status: &str, label: &str) {
+            conn.execute(
+                "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+                 SELECT id, 2, 'full', ?1, '/src' FROM units WHERE name = 'aged'",
+                params![status],
+            )
+            .unwrap();
+            let snap_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO stage_sets (snapshot_id, status, slice_size)
+                 VALUES (?1, 'staged', 524288)",
+                params![snap_id],
+            )
+            .unwrap();
+            let ss_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                      capacity_bytes, status)
+                 VALUES (?1, 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed')",
+                params![label],
+            )
+            .unwrap();
+            let vol_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status)
+                 VALUES (?1, ?2, ?3, 'completed')",
+                params![ss_id, snap_id, vol_id],
+            )
+            .unwrap();
+        }
+
+        /// Review 15 #46 (B7-6): a freshly read current v1 tape does not
+        /// hide a current v2 tape never read in full; and (B7-7) the fix
+        /// names that tape, not a `<LABEL>` placeholder.
+        #[test]
+        fn an_unread_current_version_is_not_hidden_by_a_fresh_one() {
+            let conn = setup(&[("full", &days_ago(2))]);
+            // Positive control: one fresh current version is fresh.
+            assert!(verify_age_findings(&conn).is_empty());
+            add_version_unread(&conn, "current", "V-NEW");
+            assert_eq!(
+                verify_age_findings(&conn),
+                [(
+                    "not verified within 30 days (last: never)".to_string(),
+                    "tapectl volume verify V-NEW".to_string()
+                )]
+            );
+        }
+
+        /// Review 15 #46 (B7-6): a released version's readback no longer
+        /// speaks for the unit.
+        #[test]
+        fn a_released_version_s_readback_does_not_date_the_unit() {
+            let conn = setup(&[("full", &days_ago(2))]);
+            conn.execute("UPDATE snapshots SET status = 'reclaimable'", [])
+                .unwrap();
+            add_version_unread(&conn, "current", "V-NEW");
+            assert_eq!(
+                verify_age_findings(&conn),
+                [(
+                    "not verified within 30 days (last: never)".to_string(),
+                    "tapectl volume verify V-NEW".to_string()
+                )]
+            );
+        }
+
+        /// Review 15 #46 (B7-7): an overdue unit's fix names its tape.
+        #[test]
+        fn the_fix_names_the_tape_read_longest_ago() {
+            let old_full = days_ago(100);
+            let conn = setup(&[("full", &old_full)]);
+            assert_eq!(
+                verify_age_findings(&conn),
+                [(
+                    format!("not verified within 30 days (last: {old_full})"),
+                    "tapectl volume verify V-AGED".to_string()
+                )]
+            );
         }
 
         #[test]
