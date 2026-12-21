@@ -1431,7 +1431,7 @@ it.)
 
 | Reader | Content | Owner and group (numeric) | xattrs | ACLs (text record) | Folders' mtimes | Hard links |
 |---|---|---|---|---|---|---|
-| GNU tar 1.30, 1.34, 1.35 | yes | yes, as root | yes | yes, access and default | yes, in one run | yes, when the first name is read first |
+| GNU tar 1.30, 1.34, 1.35 | yes | yes, as root | `user.*` only with `--xattrs` (item 365, Q11 (a)) | yes, access and default | yes, in one run | yes, when the first name is read first |
 | bsdtar 3.6.2 (`-p`) | yes | yes, as root | yes | yes | yes, in one run | the same |
 | BusyBox tar 1.36.1 | yes | — | no | no | no | the same |
 
