@@ -4930,3 +4930,52 @@ fn a_hard_link_whose_first_name_the_decompressor_lost_is_counted_as_its() {
         "{verdicts:#?}"
     );
 }
+
+/// r25-delta heir-res-1: as a user who is not root, a run that continues a
+/// unit restored into --to itself, whose root is recorded read-only (0555,
+/// given back by the first run), makes its work directory there, continues
+/// from the damaged-file list, and leaves the root at its recorded mode.
+#[test]
+fn a_rerun_into_a_root_recorded_read_only_continues_and_reseals() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = sealed_root();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let run = large_run(t, &h, &kb);
+    h.flip(run[1], 4000);
+    let dest = h.dest("sealed-rerun");
+    let _w = Writable(dest.clone());
+    let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+    let o = h.run(&args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let mode = || std::fs::metadata(&dest).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(), 0o555, "control: the root is sealed: {}", o.all());
+    assert!(!damaged_list(&dest).is_empty(), "{}", o.all());
+    // The slice whole again (the flip undone), the same command.
+    h.flip(run[1], 4000);
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+    let large = format!("{}-large.bin", heir::UNIT_B);
+    let (_, bytes) = unit_files(t, heir::UNIT_B)
+        .iter()
+        .find(|(p, _)| *p == large)
+        .unwrap();
+    assert_eq!(heir::tree(&dest).get(&large), Some(bytes), "{}", o.all());
+    assert!(
+        !dest.join(".tapectl-damaged-files.txt").exists(),
+        "{}",
+        o.all()
+    );
+    assert_eq!(mode(), 0o555, "the root ends at its recorded mode");
+    let left: Vec<_> = std::fs::read_dir(&dest)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tapectl-work"))
+        .collect();
+    assert!(left.is_empty(), "no work directory is left: {}", o.all());
+}
