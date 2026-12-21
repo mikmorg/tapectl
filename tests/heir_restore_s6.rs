@@ -4225,3 +4225,148 @@ fn no_envelope_opens_says_what_to_try() {
         o.stderr
     );
 }
+
+// ---- review 15 r24-delta: the heir fixes (ADR-0012 item 365) ----
+
+fn two_zstd() -> &'static Tape {
+    static T: OnceLock<Tape> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut shape = Shape::two();
+        shape.compression = "zstd";
+        Tape::build(&shape)
+    })
+}
+
+/// A zstd that is the host's for its first `pass` runs and then fails as a
+/// zstd missing its library does.
+fn zstd_failing_after(h: &Heir, pass: usize) {
+    let real = heir::host_tool("zstd").expect("zstd is needed");
+    let count = h.root.path().join("zstd.count");
+    h.put_tool(
+        "zstd",
+        &format!(
+            "#!/bin/sh\nn=0\n[ -f '{c}' ] && read n <'{c}'\necho $((n + 1)) >'{c}'\n\
+             if [ \"$n\" -lt {pass} ]; then exec '{r}' \"$@\"; fi\n\
+             echo 'zstd: error while loading shared libraries: libzstd.so.1' >&2\nexit 127\n",
+            c = count.display(),
+            r = real.display(),
+        ),
+    );
+}
+
+/// The words of the command a verdict prints after `--restore`, with KEY
+/// given as `key`.
+fn printed_command(line: &str, key: &str) -> Vec<String> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let at = words
+        .iter()
+        .position(|w| *w == "--restore")
+        .unwrap_or_else(|| panic!("no command in {line:?}"));
+    words[at..]
+        .iter()
+        .map(|w| if *w == "KEY" { key.to_string() } else { w.to_string() })
+        .collect()
+}
+
+/// r24-delta heir-sh-1: a restore of several units (`--all`) whose second
+/// unit's decompressor fails here. The verdict names that decompressor (not
+/// the last unit's, nor an empty one), counts that unit's paths, and gives
+/// the command that goes on with that unit alone: with a working zstd, that
+/// command completes (the same command again is refused at the unit that
+/// restored clean).
+#[test]
+fn a_decompressor_verdict_in_a_restore_of_several_names_the_unit_and_its_way_on() {
+    let t = two_zstd();
+    let h = Heir::of(t);
+    let a_slices = t
+        .units
+        .iter()
+        .find(|u| u.name == heir::UNIT_A)
+        .unwrap()
+        .slices;
+    zstd_failing_after(&h, a_slices);
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("several");
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("RESTORE INCOMPLETE"))
+        .unwrap_or_else(|| panic!("{}", o.all()));
+    let verdict = lines[at];
+    let b_paths = damaged_list(&dest.join(heir::UNIT_B)).len();
+    assert!(b_paths > 0, "{}", o.all());
+    assert!(
+        verdict.starts_with(&format!("RESTORE INCOMPLETE: {b_paths} path(s) of unit(s) {}", heir::UNIT_B))
+            && verdict.contains("the decompressor (zstd) failed on this computer")
+            && !verdict.contains("()")
+            && !verdict.contains("run the same command again"),
+        "{verdict}"
+    );
+    let command = lines[at + 1..]
+        .iter()
+        .find(|l| l.contains("--restore --key KEY"))
+        .unwrap_or_else(|| panic!("no command after the verdict: {}", o.stdout));
+    assert!(
+        command.contains(&format!("--unit {}", heir::UNIT_B))
+            && !command.contains(&format!("--unit {}", heir::UNIT_A))
+            && !command.contains("--overwrite"),
+        "{command}"
+    );
+    // The command it printed, with a zstd that works.
+    h.link_tool("zstd", &heir::host_tool("zstd").unwrap());
+    let args = printed_command(command, &ko);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "the printed command: {}", o.all());
+    assert!(
+        !dest.join(heir::UNIT_B).join(".tapectl-damaged-files.txt").exists(),
+        "{}",
+        o.all()
+    );
+}
+
+/// r24-delta heir-sh-1 (c): a run in which one unit's slice fails age's
+/// check and another unit's decompressor fails here gives each its own
+/// verdict: the tape's fault for the first, "another copy will not help" only
+/// for the paths the decompressor left out.
+#[test]
+fn a_decompressor_verdict_counts_only_its_own_paths() {
+    let t = two_zstd();
+    let h = Heir::of(t);
+    let a_slices = t
+        .units
+        .iter()
+        .find(|u| u.name == heir::UNIT_A)
+        .unwrap()
+        .slices;
+    let first_a = t.slice_positions()[0];
+    h.flip(first_a, t.size_of(first_a) - 40);
+    zstd_failing_after(&h, a_slices);
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("mixed");
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let a_paths = damaged_list(&dest.join(heir::UNIT_A)).len();
+    let b_paths = damaged_list(&dest.join(heir::UNIT_B)).len();
+    assert!(a_paths > 0 && b_paths > 0, "{}", o.all());
+    let verdicts: Vec<&str> = o
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with("RESTORE INCOMPLETE"))
+        .collect();
+    assert!(
+        verdicts.iter().any(|v| v.starts_with(&format!(
+            "RESTORE INCOMPLETE: {b_paths} path(s) of unit(s) {} are left out because the decompressor (zstd)",
+            heir::UNIT_B
+        ))),
+        "{verdicts:#?}"
+    );
+    assert!(
+        verdicts.iter().any(|v| v.starts_with(&format!(
+            "RESTORE INCOMPLETE: {a_paths} other path(s) are damaged or left out; restore them from another copy"
+        ))),
+        "{verdicts:#?}"
+    );
+}
