@@ -3256,6 +3256,7 @@ mod tests {
 
         let unforced = crate::cli::cartridge::cartridge_mark_erased(
             &conn,
+            &crate::config::Config::default(),
             "L6-0009",
             false,
             crate::cli::Globals::default(),
@@ -3263,6 +3264,7 @@ mod tests {
         assert!(unforced.is_err(), "the flag is needed from in_use");
         crate::cli::cartridge::cartridge_mark_erased(
             &conn,
+            &crate::config::Config::default(),
             "L6-0009",
             true,
             crate::cli::Globals::default(),
@@ -3322,6 +3324,7 @@ mod tests {
 
         let floor = crate::cli::cartridge::cartridge_mark_erased(
             &conn,
+            &crate::config::Config::default(),
             "L6-0009",
             true,
             crate::cli::Globals::default(),

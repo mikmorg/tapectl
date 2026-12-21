@@ -5028,6 +5028,7 @@ mod tests {
         );
         let msg = crate::cli::cartridge::cartridge_mark_erased(
             c,
+            &crate::config::Config::default(),
             "CART-1",
             true,
             crate::cli::Globals {
@@ -5822,6 +5823,7 @@ mod tests {
         );
         crate::cli::cartridge::cartridge_mark_erased(
             &s.w.conn,
+            &crate::config::Config::default(),
             "CART-1",
             false,
             crate::cli::Globals::default(),

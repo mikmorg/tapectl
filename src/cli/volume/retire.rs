@@ -56,16 +56,22 @@ pub fn volume_retire(
     // --dry-run: report the impact analysis and stop, before any consent
     // prompt and before any mutation.
     if dry_run {
+        // ADR-0012 item 365 (Q21, review 15 G1-4): the below-policy facts
+        // the real run asks with, and whether it would ask.
+        let tier = retire.tier(conn, config)?;
+        let would_ask = matches!(tier, Tier::Two { .. }) && !assume_yes;
         if json_output {
-            let mut obj = serde_json::json!({
-                "volume": label,
-                "affected_units": retire_impacts_json(impacts),
-                "at_risk_units": at_risk,
-            });
-            obj["dry_run"] = serde_json::json!(true);
-            crate::render::print_json(&obj);
+            crate::render::print_json(&dry_run_json(label, impacts, at_risk, would_ask));
         } else {
             print_retire_impact(label, status, condition, impacts, at_risk);
+            if let Tier::Two { below_policy } = &tier {
+                for fact in below_policy {
+                    println!("  {fact}");
+                }
+            }
+            if would_ask {
+                println!("  (the real run asks first: --yes answers it)");
+            }
             println!("\n  DRY RUN — no changes made.");
         }
         return Ok(());
@@ -169,9 +175,7 @@ pub fn volume_retire(
     // `--json` speaks once the change is written: a refusal above is its
     // own JSON object, never a second one after this.
     if json_output {
-        crate::render::print_json(
-            &serde_json::json!({"volume": label, "affected_units": retire_impacts_json(impacts)}),
-        );
+        crate::render::print_json(&retired_json(label, impacts, freed.as_deref()));
     } else {
         println!("  Volume \"{label}\" retired.");
         if let Some(barcode) = &freed {
@@ -179,6 +183,34 @@ pub fn volume_retire(
         }
     }
     Ok(())
+}
+
+/// `volume retire --dry-run --json`: the impact, and whether the real run
+/// would ask (`would_ask`, ADR-0012 item 365, Q21).
+fn dry_run_json(
+    label: &str,
+    impacts: &[RetireImpact],
+    at_risk: &[String],
+    would_ask: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "volume": label,
+        "affected_units": retire_impacts_json(impacts),
+        "at_risk_units": at_risk,
+        "would_ask": would_ask,
+        "dry_run": true,
+    })
+}
+
+/// `volume retire --json` once the change is written: the cartridge the
+/// retirement freed for erasing (`cartridge_freed`, null when none; ADR-0012
+/// item 365, Q21, review 15 G1-4).
+fn retired_json(label: &str, impacts: &[RetireImpact], freed: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "volume": label,
+        "affected_units": retire_impacts_json(impacts),
+        "cartridge_freed": freed,
+    })
 }
 
 /// Return a volume `volume retire` gave up to service: `volume unretire`,
@@ -353,6 +385,22 @@ pub(crate) mod tests {
     use crate::destructive::{below_policy_facts, refuse_last_eligible_copy, BEFORE_THE_COMMIT};
     use rusqlite::params;
     use std::path::Path;
+
+    /// ADR-0012 item 365 (Q21, review 15 G1-4): the dry run's JSON says
+    /// whether the real run would ask (`would_ask`), and the success JSON
+    /// names the cartridge the retirement freed (`cartridge_freed`, null
+    /// when none).
+    #[test]
+    fn the_retire_json_says_would_ask_and_the_cartridge_freed() {
+        let dry = dry_run_json("L6-0005", &[], &[], true);
+        assert_eq!(dry["would_ask"], serde_json::json!(true), "{dry}");
+        assert_eq!(dry["dry_run"], serde_json::json!(true), "{dry}");
+        assert_eq!(dry_run_json("L6-0005", &[], &[], false)["would_ask"], false);
+        let done = retired_json("L6-0005", &[], Some("BC-1"));
+        assert_eq!(done["cartridge_freed"], serde_json::json!("BC-1"), "{done}");
+        assert_eq!(done["volume"], serde_json::json!("L6-0005"), "{done}");
+        assert!(retired_json("L6-0005", &[], None)["cartridge_freed"].is_null());
+    }
 
     /// Issue #503: the hint `volume retire` prints for a freed cartridge names
     /// `cartridge erase` first and `mark-erased` as the fallback, and every

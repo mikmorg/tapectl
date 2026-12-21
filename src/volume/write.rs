@@ -21116,6 +21116,7 @@ mod tests {
         .expect("the first step as printed");
         crate::cli::cartridge::cartridge_mark_erased(
             &conn,
+            &crate::config::Config::default(),
             "L6-CART",
             false,
             crate::cli::Globals::default(),

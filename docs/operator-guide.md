@@ -3594,6 +3594,13 @@ tells you what you're trusting. `report verify-status` before the fact remains
 the right way to check coverage across the fleet, not just at the one volume
 you're about to retire.
 
+A version the retirement would leave below its policy is named in the prompt,
+and, since 2.5.0, in `--dry-run` too, whose `--json` says whether the real run
+would ask (`would_ask`); `cartridge retire --dry-run` does the same, and
+`cartridge mark-erased` of a cartridge that is not `pending_erase` names those
+versions in its prompt and its dry run. A retirement's `--json` names the
+cartridge it freed for erasing as `cartridge_freed` (null when none).
+
 A `volume retire` can be taken back while the cartridge is not yet erased:
 
 ```bash

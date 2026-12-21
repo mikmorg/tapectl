@@ -3384,6 +3384,7 @@ mod tests {
         assert!(
             crate::cli::cartridge::cartridge_mark_erased(
                 &conn,
+                &crate::config::Config::default(),
                 "BC002",
                 false,
                 crate::cli::Globals::default()
@@ -3393,6 +3394,7 @@ mod tests {
         );
         crate::cli::cartridge::cartridge_mark_erased(
             &conn,
+            &crate::config::Config::default(),
             "BC002",
             true,
             crate::cli::Globals::default(),
