@@ -1578,6 +1578,59 @@ impl Setup<'_> {
             )?;
             self.changed = true;
         }
+        self.arm_two_places(&places)
+    }
+
+    /// Review 15 Q5 (UX3-5, ADR-0012 item 365): the two places are asked for
+    /// "so one copy survives", so setup writes them to `[defaults] copies_at`,
+    /// one copy at each, and `audit`'s `location_presence` holds every unit to
+    /// them. Not when the file already names a `copies_at` (the operator's own
+    /// is kept), nor with fewer than two places. The two copies at one each
+    /// are the default `min_copies` of 2, so the copy floor does not move.
+    fn arm_two_places(&mut self, places: &[String]) -> Result<()> {
+        let [first, second, ..] = places else {
+            return Ok(());
+        };
+        if self
+            .config()?
+            .is_some_and(|c| !c.defaults.copies_at.is_empty())
+        {
+            return Ok(());
+        }
+        let bare = |n: &str| {
+            !n.is_empty()
+                && n
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        };
+        if !bare(first) || !bare(second) {
+            println!(
+                "  to have audit hold every unit to both places, set [defaults] copies_at = \
+                 {{ \"{first}\" = 1, \"{second}\" = 1 }} in config.toml by hand"
+            );
+            return Ok(());
+        }
+        for name in [first, second] {
+            if self.dry() {
+                println!("  would set defaults.copies_at.{name} = 1 in config.toml");
+                continue;
+            }
+            crate::cli::config::run_edit(
+                self.paths,
+                &ConfigCommands::Set {
+                    key: format!("defaults.copies_at.{name}"),
+                    value: "1".to_string(),
+                },
+                crate::cli::Globals::default(),
+            )?;
+            self.changed = true;
+        }
+        if !self.dry() {
+            println!(
+                "  set [defaults] copies_at = {{ {first} = 1, {second} = 1 }}: audit now names \
+                 a unit with no copy at either place"
+            );
+        }
         Ok(())
     }
 
