@@ -4279,6 +4279,13 @@ fn db_backup_keep_reports_the_backup_before_a_prune_that_fails() {
             );
         } else {
             assert!(stdout.contains("database backed up to"), "{stdout}");
+            // r25-delta cli-db-1: the copy removed before the failure is
+            // named (its .db went; its .keys directory could not).
+            assert!(
+                stdout.contains("--keep 1: removed 1 older backup (tapectl-20200101T000000Z.db)"),
+                "{stdout}{stderr}"
+            );
+            assert!(!dir.join("tapectl-20200101T000000Z.db").exists());
         }
     }
 }

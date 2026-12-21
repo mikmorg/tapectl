@@ -71,7 +71,8 @@ pub fn run(
                 (&backup, keep)
             {
                 let would =
-                    crate::db::maintenance::prune_backups(Path::new(to), file, *n as usize, true)?;
+                    crate::db::maintenance::prune_backups(Path::new(to), file, *n as usize, true)?
+                        .removed;
                 if !json_output {
                     print_pruned(*n, &would, true);
                 }
@@ -185,8 +186,19 @@ pub fn run(
                             *n as usize,
                             false,
                         ) {
-                            Ok(pruned) if !json_output => print_pruned(*n, &pruned, false),
-                            Ok(_) => {}
+                            // r25-delta cli-db-1: a removal that fails names
+                            // the copies removed before it first.
+                            Ok(pruned) => {
+                                if !json_output
+                                    && (pruned.failed.is_none() || !pruned.removed.is_empty())
+                                {
+                                    print_pruned(*n, &pruned.removed, false);
+                                }
+                                if let Some(e) = pruned.failed {
+                                    eprintln!("error: {e}");
+                                    exit_code = crate::error::EXIT_ERROR;
+                                }
+                            }
                             Err(e) => {
                                 eprintln!("error: {e}");
                                 exit_code = crate::error::EXIT_ERROR;
