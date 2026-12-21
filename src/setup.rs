@@ -526,6 +526,17 @@ impl Ask<'_> {
     }
 }
 
+/// What step 4's question settled (ADR-0012 item 365, Q22).
+#[derive(Debug, PartialEq, Eq)]
+enum EscrowChoice {
+    /// Mint a new escrow identity.
+    Mint,
+    /// Adopt this public key (or `.pub` file).
+    Adopt(String),
+    /// Neither, this run.
+    NotNow,
+}
+
 struct Setup<'a> {
     startup: &'a Startup,
     paths: &'a TapectlPaths,
@@ -1462,24 +1473,18 @@ impl Setup<'_> {
                         .to_string(),
                 ));
             }
-            None => {
-                println!(
-                    "  the escrow identity is the one key that reads every tape if everything \
-                     else is lost; setup mints a new one unless you already have one to adopt"
-                );
-                if self.ask.confirm("Mint a new escrow identity?", true)? {
-                    None
-                } else {
-                    self.ask
-                        .text(
-                            "The escrow public key to adopt (age1pq1…, or a .pub file)",
-                            None,
-                            "--escrow-public-key KEY_OR_FILE",
-                        )?
-                        .map(|v| crate::crypto::keys::read_or_parse_public_key(&v))
-                        .transpose()?
+            None => match self.ask_escrow()? {
+                EscrowChoice::Mint => None,
+                EscrowChoice::Adopt(v) => Some(crate::crypto::keys::read_or_parse_public_key(&v)?),
+                EscrowChoice::NotNow => {
+                    println!(
+                        "  not done: no escrow identity yet; run `tapectl setup` again when \
+                         you have paper ready, or with --escrow-public-key KEY_OR_FILE"
+                    );
+                    self.not_done.push("escrow identity not made (step 4)");
+                    return Ok(());
                 }
-            }
+            },
         };
         if self.dry() {
             match adopt {
@@ -1534,6 +1539,39 @@ impl Setup<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Step 4's question (ADR-0012 item 365, Q22, review 15 G5-4): the
+    /// escrow identity is minted only on a typed yes once paper is ready;
+    /// Enter is no, then the offer to adopt one already held, whose Enter is
+    /// no too: nothing is made, and a later run asks again. A dry run takes
+    /// the mint, to show it.
+    fn ask_escrow(&mut self) -> Result<EscrowChoice> {
+        println!(
+            "  the escrow identity is the one key that reads every tape if everything else is \
+             lost. Minting one shows its secret once, to copy onto paper by hand: have paper \
+             and a pen ready before you say yes. Or adopt the public key of one you already hold"
+        );
+        if self.ask.confirm(
+            "Paper ready? Mint a new escrow identity now (its secret is shown once)",
+            self.mode != Mode::Ask,
+        )? {
+            return Ok(EscrowChoice::Mint);
+        }
+        if !self.ask.confirm(
+            "Adopt the public key of an escrow identity you already hold?",
+            false,
+        )? {
+            return Ok(EscrowChoice::NotNow);
+        }
+        Ok(self
+            .ask
+            .text(
+                "The escrow public key to adopt (age1pq1…, or a .pub file)",
+                None,
+                "--escrow-public-key KEY_OR_FILE",
+            )?
+            .map_or(EscrowChoice::NotNow, EscrowChoice::Adopt))
     }
 
     // ── 5. Locations ─────────────────────────────────────────────────────
@@ -2523,6 +2561,60 @@ mod tests {
             choose("n\n3\n/dev/tape/by-id/d-nst\n", &two[..1]),
             "/dev/tape/by-id/d-nst",
             "one drive declined: a relative answer is asked again"
+        );
+    }
+
+    /// ADR-0012 item 365 (Q22, review 15 G5-4): asked, Enter at the
+    /// escrow question means no, after "Paper ready?"; Enter again at the
+    /// adopt question leaves the identity for a later run, minted by nothing.
+    #[test]
+    fn enter_at_the_escrow_question_mints_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let startup =
+            crate::startup::resolve_from(Some(home.to_str().unwrap()), None, None, None, None)
+                .unwrap();
+        let args = SetupArgs::default();
+        let facts = Facts {
+            user: "friend".into(),
+            euid: 1000,
+            user_home: tmp.path().to_path_buf(),
+            groups: vec!["friend".into()],
+            path_var: std::ffi::OsString::new(),
+            unit_dir: tmp.path().join("units"),
+            by_id_dir: tmp.path().join("by-id"),
+            tapectl_exe: PathBuf::from("/usr/local/bin/tapectl"),
+            stdin_is_terminal: true,
+            linger: false,
+        };
+        let choose = |answers: &str| -> EscrowChoice {
+            let mut input = std::io::Cursor::new(answers.as_bytes().to_vec());
+            let mut setup = Setup {
+                escrow_key: None,
+                startup: &startup,
+                paths: &startup.paths,
+                args: &args,
+                mode: Mode::Ask,
+                facts: &facts,
+                ask: Ask {
+                    mode: Mode::Ask,
+                    input: &mut input,
+                },
+                conn: None,
+                changed: false,
+                check_failed: false,
+                sync_failed: false,
+                timers_written: false,
+                not_done: Vec::new(),
+            };
+            setup.ask_escrow().unwrap()
+        };
+        assert_eq!(choose("\n\n"), EscrowChoice::NotNow, "Enter, Enter");
+        assert_eq!(choose("n\nn\n"), EscrowChoice::NotNow);
+        assert_eq!(choose("y\n"), EscrowChoice::Mint, "typed y");
+        assert_eq!(
+            choose("\ny\n/some/escrow.pub\n"),
+            EscrowChoice::Adopt("/some/escrow.pub".into())
         );
     }
 
