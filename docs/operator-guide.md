@@ -2183,8 +2183,11 @@ place `offsite`, and the new cartridge `L6-0009`.
    ```
 3. **Stage the copy for the place the old tape was.** Initialise the new
    cartridge, then let `stage for-location` work out what that place needs and
-   stage it: a unit whose source is on disk is staged from it, and a unit whose
-   source is gone is read back from a surviving tape. For those it prints the
+   stage it: a unit whose source is on disk is staged from it (a version its
+   folder no longer holds is read back from a surviving tape), and a tape-only
+   unit (`unit mark-tape-only`) is read back from a surviving tape. An active or
+   missing unit whose folder is gone is not read back: the plan skips it as one
+   that cannot be staged, and names it. For what is read back it prints the
    `volume read-slices <UNIT> --from <LABEL>` lines, grouped by tape: load each
    tape it names (never the failed one) and run them before the write.
    ```bash

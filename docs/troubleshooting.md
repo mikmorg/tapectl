@@ -2579,8 +2579,10 @@ The volume's **condition** becomes `quarantined` (its **status** stays
 missing copies. A volume that was already quarantined and fails again prints
 `volume "<label>" was ALREADY quarantined; this verify confirms it — <n> of
 <m> failures prove the medium is bad.` and exits 2 as well. The whole
-procedure, which stages each unit from its source or a surviving tape before it
-reads anything off this one, is the operator guide's [A tape failed or is
+procedure, which stages each unit from its source and reads a tape-only unit
+back from a surviving tape before it reads anything off this one (an active or
+missing unit whose folder is gone is skipped as one that cannot be staged), is
+the operator guide's [A tape failed or is
 lost](operator-guide.md#a-tape-failed-or-is-lost). When this tape holds the only
 copy of a unit whose source is gone, salvage what still reads, write it to a new
 cartridge, then retire the volume:
