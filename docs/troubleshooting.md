@@ -3148,7 +3148,9 @@ work directory about twice the largest slice. Where the disk has room for a thir
 slice, the script reads the next slice off the tape while it decrypts one, which is
 faster; without that room it reads one slice at a time and says nothing about it.
 The work directory is made inside `--to` (`.tapectl-work.` and some letters) for a
-restore, and under `$TMPDIR` (default `/tmp`)
+restore (a run killed outright, by `kill -9` or a power cut, cannot remove it; the
+next restore into that `--to` removes it and says so, since it holds what that run
+decrypted), and under `$TMPDIR` (default `/tmp`)
 for the modes that only read; `--work DIR` puts it on another disk. The script measures
 this after it has picked the version and before it reads any slice. Free space, or
 choose a larger disk with `--to` or `--work`. `--no-space-check` skips the check, for a
@@ -3299,6 +3301,43 @@ Nothing on the tape is harmed. With tapectl at hand, any tapectl command that
 opens a tape in the drive clears it too (`tapectl volume identify`), and
 `tapectl drive status` shows whether it is on (`LBP page:  ARMED`) without
 changing it. The Heir Kit's cover sheet says the same.
+
+### RESTORE.sh: the device is refused (`REWINDING`, `Permission denied`)
+
+```text
+FATAL: /dev/st0 is a REWINDING tape device (/dev/st0): it rewinds the tape each time a command ends, …
+FATAL: cannot open /dev/nst0: /dev/nst0: Permission denied
+```
+
+A rewinding device (`/dev/stN`, or a `by-id` link without `-nst` that points at
+one) undoes every move along the tape, so every read would start again at File 0.
+RESTORE.sh refuses it before it reads anything and names the device to use:
+`/dev/nstN`, or the `ls -l /dev/tape/by-id/` entry ending `-nst`.
+
+`Permission denied` is this user's access to the device, not the drive or the
+tape: the device belongs to a group, usually `tape` (`ls -l /dev/nst0` shows
+it). Add the user to it (`sudo usermod -aG tape $USER`, then log out and in
+again), or run the script under sudo with your `PATH` kept:
+`sudo env PATH="$PATH" TAPE_DEVICE=/dev/nst0 ./RESTORE.sh …`. sudo replaces
+`PATH` with the system's, which drops a newer `age` put first on it (the Heir
+Kit's); every refusal about `age` under sudo says so.
+
+### RESTORE.sh: `cannot run on this computer`, `the decompressor … failed on this computer`
+
+```text
+FATAL: the age at /home/heir/kit/age cannot run on this computer (status 126: … Exec format error); `uname -m` says aarch64. Nothing on the tape has been called damaged.
+```
+
+An `age` built for another machine (the Heir Kit's is x86_64 Linux), or one that
+cannot find its libraries, is refused before any envelope is read: nothing on the
+tape is called damaged. Use an age built for this computer and put its directory
+first on `PATH`. In the same way, a decompressor (`gzip`, `xz`, `zstd`) that fails
+on this computer while age gave it authenticated bytes leaves the slice out with
+`the decompressor (zstd) failed on this computer`, and the closing `RESTORE
+INCOMPLETE` says another copy will not help: install a working one and run the
+same command into the same `--to`, which continues from the damaged-file list.
+`XZ_DEFAULTS` and `XZ_OPT` in the environment are ignored (a memory limit set
+there would refuse a slice that is not damaged).
 
 ### RESTORE.sh: `missing required tool(s)`
 

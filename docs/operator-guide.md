@@ -1790,7 +1790,11 @@ regular file, symlink or special file), size, modified time, sha256 once
 staged, and a symlink's target; each path is stored once per unit, however
 many versions hold it. Permissions, owners, ACLs, extended attributes and device
 numbers are not in the catalog: the tar stream on tape is their record, and
-`tar -tv` on a restored unit's stream lists them. The unit's file table, which
+`tar -tv` on a restored unit's stream lists them. A restore (tapectl's or
+RESTORE.sh's) gives back of the extended attributes only those named `user.*`,
+as GNU tar does without `--xattrs-include`: `security.*` (file capabilities,
+SELinux labels) and `trusted.*` are on the tape and are not set, even as root,
+and nothing says so (review 15 B10-6). The unit's file table, which
 the catalog keeps and every tenant envelope on tape carries, adds each member's
 slice and offsets and its sha256, and records a hard link as a link member
 naming the path archived first. A path whose name is not UTF-8 is shown escaped
