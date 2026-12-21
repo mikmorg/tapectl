@@ -238,6 +238,9 @@ secret **once**, in the box above (on the terminal's error stream, under `--yes 
 too), and stores it nowhere, not in the catalog and not in any file. Copy it onto
 paper before you go on, check the copy character by character, and keep the paper in
 two places, as [Keys and recovery](keys-and-recovery.md#the-escrow-recipient) says.
+Do not run setup under `script` or `tee`, which would write the secret into a file,
+and clear a `tmux` or `screen` scrollback once the paper is checked
+([the escrow recipient](keys-and-recovery.md#the-escrow-recipient) says how).
 If the box scrolled away before you copied it, nothing can show it again. No tape
 has been written yet, so start over: remove the new home (`~/.tapectl`), delete the
 `.tapectl-unit.toml` file setup's sync wrote in each unit folder of your collection
@@ -253,6 +256,16 @@ and `age-keygen` first on PATH, or pass `--age-dir DIR` (or `--without-age`):
 tapectl key escrow-kit ~/heir-kit
 ```
 
+Neither the kit nor the daily backup timer holds your own private keys. Copy them
+off this machine once now, and again after each `key rotate` or `tenant add`, to a
+medium you keep as safe as the escrow paper:
+
+```bash
+tapectl db backup /media/usb/tapectl.db --include-keys
+```
+
+Without that copy, losing this machine leaves only the escrow secret, and every
+tenant's key must be rotated.
 [Keys and recovery](keys-and-recovery.md#the-escrow-recipient) explains every key
 and what losing each one costs.
 

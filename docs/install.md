@@ -1119,3 +1119,12 @@ ls -l ~/.local/state/tapectl/rehearsal-ok-*         # the step-12 marker for THI
 
 If `tapectl-op` is installed, the three `sudo -u tapectl -H tapectl` lines are
 `tapectl-op …`.
+
+Then one copy that neither the daily backup nor the Heir Kit makes: the private
+keys, off this machine. Write it to a medium the service user can write and that
+you keep as safe as the escrow paper, and again after each `key rotate` or
+`tenant add` ([What your backups contain](keys-and-recovery.md#what-your-backups-contain)):
+
+```bash
+sudo -u tapectl -H tapectl db backup /media/usb/tapectl.db --include-keys
+```

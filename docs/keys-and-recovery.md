@@ -222,6 +222,14 @@ $ tapectl init --operator alice
 > password managers, cloud notes and photos. It belongs in a sealed envelope, in
 > two places, and nowhere else.
 
+> [!WARNING]
+> **The screen is not the only place the secret can stay.** Do not run `init` or
+> `tapectl setup` (or `scripts/first-run.sh`'s step 7) under `script`, `tee` or
+> anything else that records the terminal: the secret would be written into that
+> file. A terminal multiplexer keeps it in its scrollback: after copying it, clear
+> that (`tmux clear-history`, or close the window in `screen`), and close any
+> terminal tab or window whose history keeps it.
+
 The public half is kept as `<home>/keys/<operator>-escrow.age.pub` and in the
 catalog. `key list --tenant mike` (the operator) lists it as `mike-escrow`, with
 Type `escrow` and `ESCROW (ADR-0005)` in the Escrow column.
@@ -331,8 +339,17 @@ nothing, when:
 
 **Somewhere off this machine there must be a copy that includes the keys.** Either
 `db backup --include-keys` or a tarball of the home, on media you treat as being as
-secret as the escrow paper. Otherwise the escrow secret is the only way back into
-your tapes, and tapectl's own `restore` cannot use it (see the loss table below).
+secret as the escrow paper. Otherwise the escrow secret is the only way back:
+it still opens every tape, through RESTORE.sh or tapectl's own `restore --key`,
+but the operator's and every tenant's own key files are gone, and every tenant's
+key must be rotated (see the loss table below). Make that copy now, and again
+after each `key rotate` or `tenant add`:
+
+```bash
+tapectl db backup /media/usb/tapectl.db --include-keys
+```
+
+The daily backup timer does not make it: it leaves the keys out.
 
 ---
 

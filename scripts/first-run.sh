@@ -3139,6 +3139,10 @@ ${NEXT_STEP}
      \`${OP_CMD} volume read-slices <unit> --from ${LABEL:-<label>}\` per unit.)
    • \`tapectl audit\` runs weekly and the catalog is copied daily to ${BACKUP_DIR:-$BACKUP_DIR_DEFAULT} (systemctl list-timers 'tapectl-*');
      after each session: sudo systemctl start tapectl-backup.service, and regenerate the heir kit (step 9).
+   • The private keys: neither the daily copy nor the heir kit holds one. Copy them off this machine now,
+     and again after each key rotate or tenant add, to a medium ${SVC_USER} can write and you keep as safe as
+     the escrow paper: ${OP_CMD} db backup /media/usb/tapectl.db --include-keys
+     (docs/keys-and-recovery.md, "What your backups contain").
    • \`${OP_CMD} report fire-risk\`, \`catalog locate <unit>\` answer the operator questions;
      \`report health\` shows the drive's error counters from every tape contact (ADR-0013).
    • Disaster recovery, the whole procedure: docs/operator-guide.md, "Disaster Recovery".
