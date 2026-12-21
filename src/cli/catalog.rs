@@ -1086,7 +1086,9 @@ fn dispatch(
                              copy, and `tapectl volume resume {}` will refuse it (it adopts no \
                              aborted session whose seal was never recorded). Do NOT run `volume \
                              write` on it: the tape carries a sealed volume. What works today: \
-                             `tapectl restore unit` or RESTORE.sh (tape file 2) restore what it holds, \
+                             RESTORE.sh at tape file 2, with a tenant key or the escrow key, \
+                             restores what it holds (`tapectl restore unit` finds nothing on \
+                             it while its writes are \"aborted\"), \
                              `tapectl volume verify {}` checks it, and a rebuild into a catalog \
                              with no row for \"{}\" records it as sealed",
                             report.label, report.label, report.label, report.label
@@ -1659,8 +1661,9 @@ fn seal_unreadable_lines(report: &RebuildReport, why: &str) -> Vec<String> {
          volume `sealed`, its writes and positions a sealed tape's) while nothing has changed the \
          row since (ADR-0012 item 302). `tapectl volume verify {label}` checks \
          the tape against its own front index; it neither clears the quarantine nor seals the \
-         row, in either order with the rebuild. What the tape holds restores with `tapectl restore unit` or \
-         RESTORE.sh at its file 2. Only to give the tape up: `tapectl volume retire {label}`, \
+         row, in either order with the rebuild. What the tape holds restores now with RESTORE.sh at \
+         tape file 2 and a tenant key or the escrow key; `tapectl restore unit` finds nothing on it \
+         until a rebuild has read the seal cleanly. Only to give the tape up: `tapectl volume retire {label}`, \
          then `tapectl cartridge erase`, which asks for the tape's label."
     ));
     lines

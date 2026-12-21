@@ -566,7 +566,9 @@ pub enum TapectlError {
          again into this catalog, which finishes the record as sealed while nothing has changed \
          the row since (`tapectl volume verify {label}` checks the tape against its own front \
          index; it neither clears the quarantine nor seals the row); what it holds \
-         restores with `tapectl restore unit` or RESTORE.sh at its file 2. Only if the tape is to be \
+         restores now with RESTORE.sh at tape file 2 and a tenant key or the escrow key \
+         (`tapectl restore unit` finds nothing on it until a rebuild has read the seal \
+         cleanly). Only if the tape is to be \
          given up: `tapectl volume retire {label}`, then `tapectl cartridge erase`, which asks \
          for the tape's label."
     )]
