@@ -1952,8 +1952,8 @@ instead.
 ```text
 error: volume "<label>" failed pre-write validation: stage set <id> for unit '<unit>' was encrypted without the
 current escrow recipient (<reason>) — its slices cannot be recovered with the escrow key; re-stage it: tapectl
-stage clean --force (releases the old set), then tapectl stage create <unit> --version <snapshot version>
-(ADR-0005)
+stage clean --unit <unit> --version <snapshot version> --force (releases the old set), then tapectl stage create
+<unit> --version <snapshot version> (ADR-0005)
 ```
 
 The set was staged before this archive's escrow recipient existed, or for a
