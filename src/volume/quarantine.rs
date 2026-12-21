@@ -374,6 +374,7 @@ mod tests {
         crate::store::Evidence {
             tier: Tier::Integrity,
             files_checked: 2,
+            files_passed: 0,
             mismatches: vec![crate::store::Mismatch {
                 position: 3,
                 kind,
@@ -471,6 +472,7 @@ mod tests {
             &crate::store::Evidence {
                 tier: Tier::Integrity,
                 files_checked: 1,
+                files_passed: 0,
                 mismatches: vec![],
             },
         )
@@ -529,6 +531,7 @@ mod tests {
             &crate::store::Evidence {
                 tier: Tier::Navigable,
                 files_checked: 1,
+                files_passed: 0,
                 mismatches: vec![],
             },
         )
@@ -618,6 +621,7 @@ mod tests {
         let evidence = Evidence {
             tier: Tier::Integrity,
             files_checked: 5,
+            files_passed: 0,
             mismatches: vec![
                 Mismatch {
                     position: 4,
@@ -661,6 +665,7 @@ mod tests {
         let quick = describe_quarantine(&QuarantineReason::ConfirmFailed(Evidence {
             tier: Tier::Navigable,
             files_checked: 1,
+            files_passed: 0,
             mismatches: vec![Mismatch {
                 position: 3,
                 kind: MismatchKind::FrontIndexUnreadable,

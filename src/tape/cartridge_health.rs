@@ -1156,6 +1156,7 @@ mod tests {
         let evidence = crate::store::Evidence {
             tier: crate::store::Tier::Integrity,
             files_checked: 1,
+            files_passed: 0,
             mismatches: Vec::new(),
         };
         let reason = crate::volume::quarantine::describe_quarantine(

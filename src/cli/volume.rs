@@ -5184,7 +5184,7 @@ fn render_verification_history(verifications: &[VerificationRow]) -> String {
     let mut out = String::from("Verification history:\n");
     for v in verifications {
         out.push_str(&format!(
-            "    [{}] {}: started {}, completed {} ({}/{} slices passed)\n",
+            "    [{}] {}: started {}, completed {} ({}/{} tape files passed)\n",
             v.verify_type,
             // OQ19: a verdict word, coloured on a terminal only.
             crate::render::verdict(&v.outcome),

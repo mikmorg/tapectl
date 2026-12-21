@@ -141,6 +141,17 @@ pub(crate) fn record_verification_results(
     Ok(recorded)
 }
 
+/// How many tape files a walk failed (review 15 #44): the distinct positions
+/// among its mismatches. A position can carry several (File 3's
+/// self-consistency checks all report at File 3), and one file is one
+/// failure; the full list stays in `Evidence::mismatches`.
+pub(crate) fn failed_files(evidence: &crate::store::Evidence) -> usize {
+    let mut positions: Vec<u32> = evidence.mismatches.iter().map(|m| m.position).collect();
+    positions.sort_unstable();
+    positions.dedup();
+    positions.len()
+}
+
 /// Why a verify cannot make its Layout of volume `label`'s front index:
 /// File 3 read and does not parse (`e`, the parser's error).
 fn front_index_unparseable(label: &str, e: &TapectlError) -> TapectlError {
@@ -931,6 +942,7 @@ fn verify_contacted(
         None => Ok(crate::store::Evidence {
             tier,
             files_checked: 0,
+            files_passed: 0,
             mismatches: Vec::new(),
         }),
     };
@@ -985,15 +997,13 @@ fn verify_contacted(
          WHERE id = ?5",
             session::STARTED_AT_FROM_CHECKPOINTS
         ),
+        // Review 15 #44: tape files, as the walk counted them; the
+        // columns keep their `slices_*` names until a batched 002.
         params![
             outcome,
             evidence.files_checked as i64,
-            if evidence.mismatches.is_empty() {
-                evidence.files_checked as i64
-            } else {
-                0
-            },
-            evidence.mismatches.len() as i64,
+            evidence.files_passed as i64,
+            failed_files(&evidence) as i64,
             session_id,
         ],
     )?;
@@ -1054,8 +1064,8 @@ fn verify_contacted(
         // Filled by `volume_verify_with_store`, which holds the guard.
         contact_id: None,
         checked: evidence.files_checked as usize,
-        passed: (evidence.files_checked as usize).saturating_sub(evidence.mismatches.len()),
-        failed: evidence.mismatches.len(),
+        passed: evidence.files_passed as usize,
+        failed: failed_files(&evidence),
         mismatches: evidence.mismatches,
         quarantine,
         cleared,
@@ -1684,6 +1694,65 @@ mod tests {
         assert_eq!(failed, 1);
     }
 
+    /// Review 15 #44 (SC1-1, B4b-3): a verify counts tape files. One bad
+    /// slice of a whole tape is one failed and every other file passed, in
+    /// the report and in the session row alike (the row said 0 passed for
+    /// any mismatch, so `volume info` read "0/N" beside the report's N-1).
+    #[test]
+    fn one_bad_slice_is_one_failed_file_and_the_rest_passed_in_report_and_row() {
+        let conn = crate::db::open_memory().unwrap();
+        let good = b"the bytes the front index promises. ".repeat(4);
+        let rotted = b"the bytes the tape actually holds!! ".repeat(4);
+        seed_one_slice_fixture(&conn, "VR-COUNT", "vc-unit", 4, &good, "completed", "staged");
+        let volume_id: i64 = conn
+            .query_row("SELECT id FROM volumes WHERE label = 'VR-COUNT'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut store = mem_store_v2_tape("VR-COUNT", &good, &rotted);
+        let report = volume_verify_with_store(
+            &conn,
+            &mut store,
+            "VR-COUNT",
+            volume_id,
+            4096,
+            Tier::Integrity,
+            site(Operation::VolumeVerify),
+        )
+        .unwrap();
+        assert_eq!(report.checked, 6, "File 0 to the seal: {:?}", report.mismatches);
+        assert_eq!((report.passed, report.failed), (5, 1));
+        let row: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT slices_checked, slices_passed, slices_failed FROM verification_sessions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (6, 5, 1), "the row says what the report says");
+
+        // Positive control: a clean tape passes every file it checked.
+        let conn = crate::db::open_memory().unwrap();
+        seed_one_slice_fixture(&conn, "VR-CLEAN", "vc-unit", 4, &good, "completed", "staged");
+        let volume_id: i64 = conn
+            .query_row("SELECT id FROM volumes WHERE label = 'VR-CLEAN'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut store = mem_store_v2_tape("VR-CLEAN", &good, &good);
+        let report = volume_verify_with_store(
+            &conn,
+            &mut store,
+            "VR-CLEAN",
+            volume_id,
+            4096,
+            Tier::Integrity,
+            site(Operation::VolumeVerify),
+        )
+        .unwrap();
+        assert_eq!((report.checked, report.passed, report.failed), (6, 6, 0));
+    }
+
     /// Review 15 #3 (B1-1): a mismatch at a position the tape never held is
     /// not recorded against the planned slice whose `pending` row sits
     /// there. On a short seal at K+1 that row is a set the seal withdrew; a
@@ -1750,6 +1819,7 @@ mod tests {
         let evidence = crate::store::Evidence {
             tier: Tier::Integrity,
             files_checked: 5,
+            files_passed: 0,
             mismatches: vec![
                 crate::store::Mismatch {
                     position: 4,
