@@ -400,8 +400,9 @@ struct CartridgeRow {
     #[tabled(rename = "Location", display_with = "display_opt_string")]
     location: Option<String>,
     /// Table-only until CTO decision 2026-09-11 (architecture review C2
-    /// follow-up, C2b). Raw `total_load_count` (matches `cartridge info
-    /// --json`'s "loads" key for the same column). Since issue #184,
+    /// follow-up, C2b). The chip's count at the newest contact that read
+    /// one, else `total_load_count` from the bind (review 15 B5b-4; the
+    /// same as `cartridge info --json`'s "loads"). Since issue #184,
     /// `None` here is a REAL state (never observed via MAM), not merely
     /// LEFT JOIN defensiveness -- `--json` already serialised it as `null`
     /// (`pin_cartridge_rows_json_shape` below), but every real row used to
@@ -757,7 +758,10 @@ pub fn run(
                 .query_row(
                     // LEFT JOIN: a cartridge that has never been placed must
                     // still be inspectable (ADR-0011).
-                    "SELECT c.id, c.media_type, c.status, c.total_load_count, c.nominal_capacity,
+                    "SELECT c.id, c.media_type, c.status, COALESCE((SELECT cc.chip_load_count FROM cartridge_contacts cc
+                           WHERE cc.cartridge_id = c.id AND cc.chip_load_count IS NOT NULL
+                           ORDER BY cc.opened_at DESC, cc.id DESC LIMIT 1),
+                          c.total_load_count), c.nominal_capacity,
                             c.created_at, c.notes, l.name, c.serial_number, c.operator_serial
                      FROM cartridges c
                      LEFT JOIN locations l ON l.id = c.location_id
@@ -1849,7 +1853,10 @@ fn cartridge_rows(
     // LEFT JOIN, not JOIN: `location_id` is nullable and a cartridge that
     // has never been placed must still appear in the list. The same
     // reasoning as `catalog.rs`'s volume listing.
-    const SELECT: &str = "SELECT c.barcode, c.media_type, c.status, c.total_load_count,
+    const SELECT: &str = "SELECT c.barcode, c.media_type, c.status, COALESCE((SELECT cc.chip_load_count FROM cartridge_contacts cc
+                           WHERE cc.cartridge_id = c.id AND cc.chip_load_count IS NOT NULL
+                           ORDER BY cc.opened_at DESC, cc.id DESC LIMIT 1),
+                          c.total_load_count),
                 c.serial_number, c.operator_serial,
                 (SELECT v.label FROM cartridge_volumes cv
                  JOIN volumes v ON v.id = cv.volume_id

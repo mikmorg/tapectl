@@ -429,6 +429,19 @@ fn wrong_state(volume: &LoadedVolume, wants: &str, hint: &str) -> TapectlError {
     ))
 }
 
+/// The unfinished statuses among the volume's `writes` rows
+/// (`planned`, `in_progress`, `interrupted`), each once.
+fn unfinished_statuses(conn: &Connection, volume_id: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT status FROM writes
+         WHERE volume_id = ?1 AND status IN ('planned','in_progress','interrupted')",
+    )?;
+    let rows = stmt
+        .query_map(params![volume_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
 /// How many `writes` rows the volume has in each of `statuses`, as `2
 /// interrupted, 1 completed`; empty when it has none.
 fn session_summary(conn: &Connection, volume_id: i64) -> Result<String> {
@@ -468,19 +481,29 @@ pub(crate) fn require_writable(conn: &Connection, volume: &LoadedVolume) -> Resu
             "It already holds a recorded write.",
         ));
     }
-    let unfinished: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM writes
-         WHERE volume_id = ?1 AND status IN ('planned','in_progress','interrupted')",
-        params![volume.volume_id],
-        |r| r.get(0),
-    )?;
-    if unfinished > 0 {
+    let unfinished = unfinished_statuses(conn, volume.volume_id)?;
+    if !unfinished.is_empty() {
+        // Review 15 B1-2: a `planned` session never wrote, and `--loaded`'s
+        // resume does not adopt it: sending the operator there bounced them
+        // between the two commands.
+        let next = if unfinished.iter().any(|s| s == "interrupted") {
+            "`tapectl volume resume --loaded` continues it.".to_string()
+        } else if unfinished.iter().any(|s| s == "in_progress") {
+            "A write may be running on it now; if none is, run the same command again: opening \
+             the catalog marks the session `interrupted`, and `tapectl volume resume --loaded` \
+             continues it."
+                .to_string()
+        } else {
+            format!(
+                "Nothing was written; clear it with `tapectl volume abort {}`, then write again.",
+                volume.label
+            )
+        };
         return Err(wrong_state(
             volume,
             wants,
             &format!(
-                "It has an unfinished write session ({}); `tapectl volume resume --loaded` \
-                 continues it.",
+                "It has an unfinished write session ({}). {next}",
                 session_summary(conn, volume.volume_id)?
             ),
         ));
@@ -539,6 +562,17 @@ pub(crate) fn require_resumable(conn: &Connection, volume: &LoadedVolume) -> Res
                 volume.label
             ),
         )),
+        ResumeAdmission::Nothing
+            if unfinished_statuses(conn, volume.volume_id)?
+                .iter()
+                .any(|s| s == "planned") =>
+        {
+            Err(crate::volume::write::nothing_to_resume(
+                conn,
+                volume.volume_id,
+                &volume.label,
+            ))
+        }
         ResumeAdmission::Nothing => {
             let summary = session_summary(conn, volume.volume_id)?;
             let sessions = if summary.is_empty() {
@@ -797,6 +831,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("already holds a recorded write"), "{err}");
+    }
+
+    /// Review 15 B1-2: a session only `planned` never reached the tape, so
+    /// neither `--loaded` command sends the operator to the other: both say
+    /// to abort it and write again (item 347 W6, `nothing_to_resume`).
+    #[test]
+    fn a_planned_session_is_cleared_by_abort_not_bounced_between_the_two_commands() {
+        let (conn, id) = catalog_with("P1", "u-p1", "initialized", "ok");
+        add_write(&conn, id, "planned");
+        let write = require_writable(&conn, &loaded(&conn, "u-p1"))
+            .unwrap_err()
+            .to_string();
+        assert!(write.contains("tapectl volume abort P1"), "{write}");
+        assert!(!write.contains("volume resume --loaded"), "{write}");
+        let resume = require_resumable(&conn, &loaded(&conn, "u-p1"))
+            .unwrap_err()
+            .to_string();
+        assert!(resume.contains("tapectl volume abort P1"), "{resume}");
+        assert!(!resume.contains("volume write --loaded"), "{resume}");
     }
 
     #[test]

@@ -170,7 +170,7 @@ pub enum CollectionCommands {
         /// E.g. sizing batches for LTO-5 stock that an LTO-6 drive will
         /// write. No cartridge need be loaded, and with no drive configured
         /// the plan takes a drive's defaults (the 97% fill ceiling, the 50M
-        /// end-of-tape reserve).
+        /// reserve before the hard end).
         #[arg(long)]
         generation: Option<String>,
         /// The configured drive to plan against, by its device path

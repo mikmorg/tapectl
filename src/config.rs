@@ -2516,19 +2516,25 @@ fn resolve_lto_backend_unchecked<'a>(
     match config.backends.lto.len() {
         0 => Err(no_lto_backend_error(config.source_file.as_deref())),
         1 => Ok(&config.backends.lto[0]),
-        _ => {
-            let names: Vec<&str> = config
-                .backends
-                .lto
-                .iter()
-                .map(|b| b.name.as_str())
-                .collect();
-            Err(TapectlError::Config(format!(
-                "multiple LTO drives configured ({}); pass --device to select one",
-                names.join(", ")
-            )))
-        }
+        _ => Err(several_drives_refusal(config)),
     }
+}
+
+/// The refusal when several drives are configured and no `--device` was
+/// given: each drive's name with its tape device path, since `--device`
+/// takes the path (review 15 UX1-2; a name is matched by nothing there).
+fn several_drives_refusal(config: &Config) -> TapectlError {
+    let drives: Vec<String> = config
+        .backends
+        .lto
+        .iter()
+        .map(|b| format!("{} = {}", b.name, b.device_tape))
+        .collect();
+    TapectlError::Config(format!(
+        "multiple LTO drives configured ({}); pass --device to select one: it takes the drive's \
+         tape device path, not its name",
+        drives.join(", ")
+    ))
 }
 
 /// The name of the drive [`planning_config`] stands in when none is
@@ -2650,18 +2656,7 @@ fn resolve_device_unchecked<'a>(
             let b = &config.backends.lto[0];
             Ok((b.device_tape.clone(), Some(b)))
         }
-        _ => {
-            let names: Vec<&str> = config
-                .backends
-                .lto
-                .iter()
-                .map(|b| b.name.as_str())
-                .collect();
-            Err(TapectlError::Config(format!(
-                "multiple LTO drives configured ({}); pass --device to select one",
-                names.join(", ")
-            )))
-        }
+        _ => Err(several_drives_refusal(config)),
     }
 }
 
@@ -4189,6 +4184,9 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains('a') && msg.contains('b'), "{msg}");
         assert!(msg.contains("--device"), "{msg}");
+        // Review 15 UX1-2: each drive's name with the path `--device` takes.
+        assert!(msg.contains("a = /dev/null, b = /dev/zero"), "{msg}");
+        assert!(msg.contains("takes the drive's tape device path"), "{msg}");
     }
 
     /// Issue #272: the #261 leniency invariant was purely positional — a
@@ -4342,6 +4340,9 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains('a') && msg.contains('b'), "{msg}");
         assert!(msg.contains("--device"), "{msg}");
+        // Review 15 UX1-2: each drive's name with the path `--device` takes.
+        assert!(msg.contains("a = /dev/null, b = /dev/zero"), "{msg}");
+        assert!(msg.contains("takes the drive's tape device path"), "{msg}");
     }
 
     // ---- issue #172: logging.level / logging.format wired into tracing ----

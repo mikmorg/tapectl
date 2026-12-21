@@ -3870,7 +3870,7 @@ fn in_progress_after_lock(label: &str, verb: &str) -> TapectlError {
 /// which only touches `in_progress`. Nothing has been written to tape at that
 /// point, so the honest instruction is to clear it and start over, not to
 /// resume it.
-fn nothing_to_resume(conn: &Connection, volume_id: i64, label: &str) -> TapectlError {
+pub(crate) fn nothing_to_resume(conn: &Connection, volume_id: i64, label: &str) -> TapectlError {
     let statuses: Vec<String> = match conn
         .prepare("SELECT DISTINCT status FROM writes WHERE volume_id = ?1 ORDER BY status")
         .and_then(|mut s| {
@@ -5667,10 +5667,11 @@ fn decide_fresh_write_contact_on(
                      that holds a recorded volume is that volume on a drive that cannot read it \
                      now — a drive needing cleaning, a damaged first block — not a blank tape, \
                      and --force cannot override this (ADR-0003). Check the drive and the \
-                     cartridge and run the command again. If those bytes are really gone, say \
-                     so first (`tapectl volume retire <label>`, or `tapectl cartridge \
-                     mark-erased <barcode>`); if this cartridge is to be reused, \
-                     {ERASE_IN_THE_DRIVE}. {NEVER_DEGAUSS}"
+                     cartridge and run the command again. If those bytes are really gone and \
+                     the cartridge is to be reused: retire its volume(s) first (`tapectl volume \
+                     retire <label>`, which refuses while one holds the only copy of a unit), \
+                     then `tapectl cartridge erase <barcode>`, or {ERASE_IN_THE_DRIVE}. \
+                     {NEVER_DEGAUSS}"
                 )));
             }
             // Issue #434: a chip that reads zero MiB ever written is the
@@ -5797,7 +5798,7 @@ fn decide_fresh_write_contact_on(
 
 /// The fresh-write contact check (issue #27): the same File-0 + seal-marker
 /// check `session::InterruptedSession::resume_checking` runs
-/// ([`session::check_tape_contact`]), applied before the very first byte of a fresh
+/// ([`session::contact_report`]), applied before the very first byte of a fresh
 /// `volume_init`/`volume_write` — closing the gap the issue describes:
 /// neither call read File 0 before this fix, so loading the wrong cartridge
 /// (including one already holding a different, SEALED volume) silently
@@ -11720,6 +11721,13 @@ mod tests {
             err.contains("L6-0001") && err.contains("--force cannot override"),
             "{err}"
         );
+        // Review 15 B2-4: the way to reuse the cartridge is in order: the
+        // live volume retired first, then the erase, never the erase alone.
+        assert!(err.contains("retire its volume"), "{err}");
+        let retire = err.find("tapectl volume retire").expect(&err);
+        let erase = err.find("mt -f").expect(&err);
+        assert!(retire < erase, "{err}");
+        assert!(!err.contains("say so first"), "{err}");
     }
 
     /// Issue #434, the pure decision: each blank proof explains exactly the
@@ -18722,7 +18730,7 @@ mod tests {
                 assert!(
                     matches!(
                         release,
-                        crate::staging::post_seal::StagingRelease::Released(_)
+                        crate::staging::post_seal::StagingRelease::Released(..)
                     ),
                     "{release:?}"
                 );

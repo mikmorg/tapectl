@@ -60,9 +60,11 @@ Examples:
   # A model tapectl does not know names its generation
   tapectl drive add --name lto6 --device-tape /dev/tape/by-id/<DRIVE>-nst --generation LTO-6")]
     Add {
-        /// Name for this drive, used to select it later
+        /// Name for this drive, used in config keys and messages
         ///
-        /// Letters, digits, dot, underscore and dash.
+        /// Letters, digits, dot, underscore and dash. The name is how
+        /// `config get` and `config set` reach the drive's keys
+        /// (`backends.lto[NAME].…`); `--device` takes its tape device path.
         #[arg(long, value_name = "NAME")]
         name: String,
         /// Tape device node, e.g. /dev/tape/by-id/scsi-XXXX-nst
@@ -97,7 +99,7 @@ Examples:
         /// ADR-0012) — not the binary unit `enospc_buffer` uses.
         #[arg(long, value_name = "SIZE")]
         capacity_override: Option<String>,
-        /// Headroom reserved before end-of-tape, e.g. 50M
+        /// Headroom reserved before the hard end of the tape, e.g. 50M
         #[arg(long, value_name = "SIZE")]
         enospc_buffer: Option<String>,
     },

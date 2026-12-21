@@ -16,8 +16,10 @@ pub enum StagingRelease {
     /// `--keep-staging-for-locations`, every per-location target): the
     /// report of the release (which may count zero sets when none was
     /// eligible), the per-slice release of the sets that hold a range
-    /// absorbed into it (#478: `slices_released`, `slices_short`).
-    Released(crate::staging::clean::CleanReport),
+    /// absorbed into it (#478: `slices_released`, `slices_short`); and the
+    /// units released, by name (review 15 B2-3: `units_released` names
+    /// them on a full release too).
+    Released(crate::staging::clean::CleanReport, Vec<String>),
     /// At least one unit written is still short: its staging was kept, and
     /// `units` are the units that keep theirs, with why. Every other unit
     /// written was judged on its own (ADR-0012 item 217): `released` names
@@ -57,7 +59,7 @@ impl StagingRelease {
             // notice of files no later `stage clean` can find, issue #108).
             let mut cleaned = o.cleaned.unwrap_or_default();
             cleaned.absorb(o.slices);
-            StagingRelease::Released(cleaned)
+            StagingRelease::Released(cleaned, o.released_units)
         } else {
             StagingRelease::Retained {
                 units: o.under_copied,
@@ -384,7 +386,7 @@ mod tests {
                         followed.moved
                     );
                     assert!(
-                        matches!(followed.release, StagingRelease::Released(_)),
+                        matches!(followed.release, StagingRelease::Released(..)),
                         "{:?}",
                         followed.release
                     );

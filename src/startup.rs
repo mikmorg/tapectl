@@ -406,17 +406,22 @@ pub fn not_initialized_message(startup: &Startup) -> String {
             p.display()
         ));
     } else if startup.pointer_file.is_none() && !startup.tapectl_home_set {
-        let init = match &startup.source {
+        let tapectl = match &startup.source {
             HomeSource::HomeFlag | HomeSource::ConfigFlag => {
-                format!("tapectl --home {} init", home.display())
+                format!("tapectl --home {}", home.display())
             }
-            _ => "tapectl init".to_string(),
+            _ => "tapectl".to_string(),
         };
+        let init = format!("{tapectl} init");
+        // Review 15 UX1-3 (items 227, 228): the docs send a new operator to
+        // `setup`, so the first refusal they meet names it too.
+        let setup = format!("{tapectl} setup");
         // #524: a reader from the Heir Kit's sheet must not take the plain
         // form for a way in to an existing archive.
         msg.push_str(&format!(
-            " To start a new archive there: `{init}`, which mints a NEW escrow identity with a \
-             new secret shown once, that no tape knows. To read tapes of an existing archive, \
+            " To start a new archive there: `{setup}` (one drive on your own account, step by \
+             step), or `{init}` (the catalog and keys alone), which mints a NEW escrow identity \
+             with a new secret shown once, that no tape knows. To read tapes of an existing archive, \
              give the home that archive's escrow public key (it is on the Heir Kit's sheet): \
              `{init} --operator NAME --escrow-public-key KEY`."
         ));
@@ -1758,11 +1763,14 @@ mod tests {
         );
         assert!(msg.contains("nothing named a home"), "{msg}");
         assert!(msg.contains("`tapectl init`"), "{msg}");
+        // Review 15 UX1-3: items 227-228 send a new operator to `setup`.
+        assert!(msg.contains("`tapectl setup`"), "{msg}");
 
         // --home, no pointer: init offered with the same --home.
         let msg = not_initialized(Some("/mnt/new"), None, &none, Some(&absent));
         assert!(msg.contains("--home named it"), "{msg}");
         assert!(msg.contains("`tapectl --home /mnt/new init`"), "{msg}");
+        assert!(msg.contains("`tapectl --home /mnt/new setup`"), "{msg}");
 
         // TAPECTL_HOME: the archive should exist; no init.
         let env = os("/mnt/env-home");

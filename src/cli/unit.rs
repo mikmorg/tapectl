@@ -23,7 +23,7 @@ pub enum UnitCommands {
         /// The tenant the unit belongs to
         #[arg(long)]
         tenant: String,
-        /// The unit's name (default: made from the directory's name)
+        /// The unit's name (default: made from its path, with a leading /media or /mnt dropped)
         #[arg(long)]
         name: Option<String>,
         /// A tag to give the unit (repeat it for several)
