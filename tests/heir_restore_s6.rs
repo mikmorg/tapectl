@@ -4264,7 +4264,13 @@ fn printed_command(line: &str, key: &str) -> Vec<String> {
         .unwrap_or_else(|| panic!("no command in {line:?}"));
     words[at..]
         .iter()
-        .map(|w| if *w == "KEY" { key.to_string() } else { w.to_string() })
+        .map(|w| {
+            if *w == "KEY" {
+                key.to_string()
+            } else {
+                w.to_string()
+            }
+        })
         .collect()
 }
 
@@ -4298,8 +4304,10 @@ fn a_decompressor_verdict_in_a_restore_of_several_names_the_unit_and_its_way_on(
     let b_paths = damaged_list(&dest.join(heir::UNIT_B)).len();
     assert!(b_paths > 0, "{}", o.all());
     assert!(
-        verdict.starts_with(&format!("RESTORE INCOMPLETE: {b_paths} path(s) of unit(s) {}", heir::UNIT_B))
-            && verdict.contains("the decompressor (zstd) failed on this computer")
+        verdict.starts_with(&format!(
+            "RESTORE INCOMPLETE: {b_paths} path(s) of unit(s) {}",
+            heir::UNIT_B
+        )) && verdict.contains("the decompressor (zstd) failed on this computer")
             && !verdict.contains("()")
             && !verdict.contains("run the same command again"),
         "{verdict}"
@@ -4321,7 +4329,10 @@ fn a_decompressor_verdict_in_a_restore_of_several_names_the_unit_and_its_way_on(
     let o = h.run(&args);
     assert_eq!(o.code, 0, "the printed command: {}", o.all());
     assert!(
-        !dest.join(heir::UNIT_B).join(".tapectl-damaged-files.txt").exists(),
+        !dest
+            .join(heir::UNIT_B)
+            .join(".tapectl-damaged-files.txt")
+            .exists(),
         "{}",
         o.all()
     );
@@ -4451,7 +4462,11 @@ fn a_killed_runs_work_directory_is_swept_by_a_path_run_and_from_a_work_dir() {
         dstr(&dest),
     ]);
     assert_eq!(o.code, 0, "{}", o.all());
-    assert!(!dead.exists(), "--path left the dead work directory: {}", o.all());
+    assert!(
+        !dead.exists(),
+        "--path left the dead work directory: {}",
+        o.all()
+    );
     assert!(
         o.stderr.contains("the work directory of an earlier run"),
         "{}",
@@ -4492,7 +4507,11 @@ fn a_work_directory_with_no_pid_is_left_and_said() {
         dstr(&dest),
     ]);
     assert_eq!(o.code, 0, "{}", o.all());
-    assert!(unknown.exists(), "a work directory with no .pid was removed: {}", o.all());
+    assert!(
+        unknown.exists(),
+        "a work directory with no .pid was removed: {}",
+        o.all()
+    );
     assert!(
         o.stderr.contains(".tapectl-work.NoPiD1") && o.stderr.contains("rm -rf"),
         "{}",
@@ -4539,7 +4558,7 @@ fn a_symlinked_to_is_unsealed_and_its_list_is_found() {
             .unwrap();
         assert_eq!(got.get(name), Some(bytes), "{name}: {}", o.all());
     }
-    assert_eq!(damaged_list(&real), [large.clone()], "{}", o.all());
+    assert_eq!(damaged_list(&real), [large], "{}", o.all());
     assert_eq!(
         std::fs::metadata(&real).unwrap().permissions().mode() & 0o7777,
         0o555,
@@ -4564,7 +4583,8 @@ fn a_symlinked_to_is_unsealed_and_its_list_is_found() {
         o.all()
     );
     assert!(
-        o.stderr.contains("holds the damaged-file list of an earlier run"),
+        o.stderr
+            .contains("holds the damaged-file list of an earlier run"),
         "{}",
         o.all()
     );
