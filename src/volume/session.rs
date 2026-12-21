@@ -1210,7 +1210,45 @@ impl ContactFacts {
     }
 }
 
-/// [`check_tape_contact`], with the facts it read.
+/// The one check both [`InterruptedSession::resume_checking`] and the
+/// fresh-write path (`write::volume_init`/`write::volume_write`, issue #27)
+/// run before ever executing an entry — `docs/design/layout-session.md`'s
+/// Resume rule: "rewind, read file 0, require ID-thunk identity match (label
+/// and uuid) — mismatch = divergence = quarantine, not overwrite," plus the
+/// seal-marker absence check that follows it ("The absent seal marker
+/// confirms the tape is legitimately unsealed"). Factored out so the two
+/// call sites cannot drift apart — this is the algorithm, not a description
+/// of it.
+///
+/// `seal_position` is the tape position to probe for a seal marker, if the
+/// caller has one to check: `resume_checking` and `volume_write` always
+/// pass `Some` (they hold a real [`BuiltLayout`] with a known seal-marker
+/// entry); `volume_init` has no Layout yet (no staged units — only a label
+/// and a freshly generated candidate uuid) and passes `None`. This loses
+/// nothing in practice: the only way this function would ever reach a
+/// *matching*-identity seal check is if the tape's File 0 already carried
+/// the caller's own `expected_uuid` — impossible for `volume_init`, whose
+/// uuid is always freshly generated. Any tape `volume_init` is about to
+/// stamp that already has a parseable File 0 therefore already refuses via
+/// `IdentityMismatch`, sealed or not.
+///
+/// The two probes are independent: the seal-marker check runs whether or
+/// not File 0 was readable (a File-0-unreadable-but-sealed-tail tape is
+/// exactly the front/tail damage asymmetry `volume-format-v3.md` §5 designs
+/// for), but not if File 0 was readable and already mismatched (no need —
+/// that already refuses).
+///
+/// A seal position that cannot be READ is not an absent seal (issue #460).
+/// "No seal here" needs positive evidence -- the file was read and is not a
+/// seal marker, or the medium itself shows it ends before the position
+/// ([`Store::eod_at_or_before`]), or it is blank at BOT. A read that fails
+/// any other way is [`ContactOutcome::SealUnreadable`], returned before the
+/// identity is weighed: the tape may carry a sealed volume the drive cannot
+/// read just now, and nothing about a read that did not succeed is a
+/// finding about the medium. (ADR-0012's 2026-09-21 "deliberate and correct
+/// for a fresh write" conflation held only where the tape is blank there.)
+///
+/// Returns the outcome with the facts it read.
 pub(crate) fn contact_report(
     store: &mut dyn Store,
     expected_label: &str,
