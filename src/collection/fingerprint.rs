@@ -172,7 +172,17 @@ pub(super) fn walk_fingerprint(
         let meta = entry
             .metadata()
             .map_err(|e| TapectlError::Other(format!("unreadable: {}: {e}", path.display())))?;
+        // Review 15 Q19 (B6-2, ADR-0012 item 365): a folder is content, by
+        // its path alone, as `snapshot create` compares it; a folder a
+        // directory pattern prunes is listed (it is recorded, empty) and
+        // nothing below it.
         if meta.is_dir() {
+            out.push(FileStamp::folder(
+                crate::volume::index::escape_os(
+                    path.strip_prefix(unit_path).unwrap_or(path).as_os_str(),
+                )
+                .into_owned(),
+            ));
             continue;
         }
         // Issue #49: identical predicate to walk_directory's — see the
@@ -1160,7 +1170,9 @@ mod tests {
             .into_iter()
             .map(|f| f.path)
             .collect();
-        assert_eq!(paths, ["keep.txt"]);
+        // The pruned folder itself is listed, empty (review 15 Q19): its
+        // path is content, what is under it is not read.
+        assert_eq!(paths, [".cache", "keep.txt"]);
     }
 
     // ── issue #49: shared exclude matcher, walk_directory/walk_fingerprint lockstep ──
@@ -1314,11 +1326,18 @@ mod tests {
         assert_eq!(
             from_fingerprint,
             vec![
+                ".cache".to_string(),
                 ".tapectl-unit.toml".to_string(),
+                "keep".to_string(),
                 "keep/k.txt".to_string(),
+                "src".to_string(),
+                "src/.CACHE".to_string(),
+                "web".to_string(),
                 "web/app.js".to_string(),
+                "web/node_modules".to_string(),
             ],
-            "everything under .cache/ (any case, any depth) and node_modules/ must be gone"
+            "everything under .cache/ (any case, any depth) and node_modules/ must be gone; \
+             each pruned folder itself is kept, empty (review 15 Q19: folders are listed)"
         );
     }
 
@@ -1896,5 +1915,69 @@ pattern = ["*.tmp"]
         assert!(classify(&conn, &unit, &[]).unwrap().is_some());
         let out = crate::staging::snapshot_create_detailed(&conn, &name, &config).unwrap();
         assert_eq!((out.version, out.minted), (3, true));
+    }
+
+    /// Review 15 Q19 (B6-2, ADR-0012 item 365): folder paths are content.
+    /// A removed empty folder, or one an exclude pattern prunes, makes the
+    /// unit dirty and `snapshot create` mints a new version (before, stage
+    /// create refused "source entry missing" and snapshot create minted
+    /// nothing, forever); an added empty folder does too. A folder whose
+    /// files change is judged by its files, never by its own mtime.
+    #[test]
+    fn an_added_or_removed_folder_makes_a_new_version() {
+        let conn = db::open_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f.txt"), b"hello").unwrap();
+        std::fs::create_dir(tmp.path().join("empty")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(tmp.path().join("node_modules/pkg/i.js"), b"x").unwrap();
+        std::fs::create_dir(tmp.path().join("full")).unwrap();
+        std::fs::write(tmp.path().join("full/a.txt"), b"a").unwrap();
+        let unit_id = seed_unit(&conn, tmp.path());
+        let name: String = conn
+            .query_row("SELECT name FROM units WHERE id = ?1", params![unit_id], |r| r.get(0))
+            .unwrap();
+        let config = Config {
+            defaults: crate::config::DefaultsConfig {
+                global_excludes: vec!["node_modules/".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let excludes = config.defaults.global_excludes.clone();
+        let current = |conn: &Connection| {
+            conn.execute("UPDATE snapshots SET status = 'current'", [])
+                .unwrap();
+        };
+        crate::staging::snapshot_create(&conn, &name, &config).unwrap();
+        current(&conn);
+        let unit = crate::db::queries::get_unit_by_name(&conn, &name)
+            .unwrap()
+            .unwrap();
+        assert!(classify(&conn, &unit, &excludes).unwrap().is_none(), "clean");
+        // A file added to a folder moves the folder's mtime: only the file is a change.
+        std::fs::write(tmp.path().join("full/b.txt"), b"b").unwrap();
+        let p = classify(&conn, &unit, &excludes).unwrap().expect("dirty");
+        assert_eq!(p.changes.added, ["full/b.txt"]);
+        assert!(p.changes.modified.is_empty(), "{:?}", p.changes);
+        std::fs::remove_file(tmp.path().join("full/b.txt")).unwrap();
+
+        for (step, change) in [("removed", "empty"), ("pruned removed", "node_modules")] {
+            std::fs::remove_dir_all(tmp.path().join(change)).unwrap();
+            let p = classify(&conn, &unit, &excludes)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{step}: a removed folder is a change"));
+            assert_eq!(p.changes.removed, [change], "{step}");
+            let out = crate::staging::snapshot_create_detailed(&conn, &name, &config).unwrap();
+            assert!(out.minted, "{step}: a new version");
+            current(&conn);
+        }
+        std::fs::create_dir(tmp.path().join("2027")).unwrap();
+        let p = classify(&conn, &unit, &excludes)
+            .unwrap()
+            .expect("an added empty folder is a change");
+        assert_eq!(p.changes.added, ["2027"]);
+        let out = crate::staging::snapshot_create_detailed(&conn, &name, &config).unwrap();
+        assert!(out.minted);
     }
 }

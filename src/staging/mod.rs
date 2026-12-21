@@ -160,13 +160,20 @@ pub fn snapshot_create_detailed_reading(
     if let Some((latest_id, latest_version, latest_status)) =
         crate::unit::content_match::latest_live_snapshot(conn, unit.id)?
     {
+        // Review 15 Q19 (B6-2, ADR-0012 item 365): folders too, by their
+        // path alone, so an added or removed folder is a change.
         let mut fresh_stamps: Vec<crate::unit::content_match::FileStamp> = walked
             .iter()
-            .filter(|e| !e.is_dir)
-            .map(|e| crate::unit::content_match::FileStamp {
-                path: e.path.clone(),
-                size_bytes: e.size,
-                mtime_ns: e.mtime_ns,
+            .map(|e| {
+                if e.is_dir {
+                    crate::unit::content_match::FileStamp::folder(e.path.clone())
+                } else {
+                    crate::unit::content_match::FileStamp {
+                        path: e.path.clone(),
+                        size_bytes: e.size,
+                        mtime_ns: e.mtime_ns,
+                    }
+                }
             })
             .collect();
         fresh_stamps.sort();
@@ -3511,11 +3518,8 @@ pub(crate) fn walk_directory_relative_paths_for_test(
     global_excludes: &[String],
 ) -> Result<Vec<String>> {
     let (_, _, entries) = walk_directory(path, global_excludes)?;
-    Ok(entries
-        .into_iter()
-        .filter(|e| !e.is_dir)
-        .map(|e| e.path)
-        .collect())
+    // Folders included (review 15 Q19): `walk_fingerprint` lists them too.
+    Ok(entries.into_iter().map(|e| e.path).collect())
 }
 
 struct ManifestEntry {
