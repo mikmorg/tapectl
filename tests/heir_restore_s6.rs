@@ -4500,3 +4500,72 @@ fn a_work_directory_with_no_pid_is_left_and_said() {
     );
     assert!(!o.stderr.contains("was killed"), "{}", o.stderr);
 }
+
+/// r24-delta heir-sh-4: --to a symbolic link to a directory. A unit root
+/// recorded read-only is opened through the link after a cut (the partial
+/// file is removed, the files after it are made), the real directory ends at
+/// exactly its recorded mode, and a second run finds the damaged-file list
+/// through the link and continues from it.
+#[test]
+fn a_symlinked_to_is_unsealed_and_its_list_is_found() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = sealed_root();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let run = large_run(t, &h, &kb);
+    h.flip(run[1], 4000);
+    let real = h.dest("real-dest");
+    let _w = Writable(real.clone());
+    let link = h.root.path().join("linked-dest");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&link)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let large = format!("{}-large.bin", heir::UNIT_B);
+    assert!(
+        o.stderr.contains("its partial file was removed"),
+        "{}",
+        o.stderr
+    );
+    assert!(!real.join(&large).exists(), "the partial file was removed");
+    let got = heir::tree(&real);
+    for name in ["notes.txt", "inner/mid-7.dat"] {
+        let (_, bytes) = unit_files(t, heir::UNIT_B)
+            .iter()
+            .find(|(p, _)| p == name)
+            .unwrap();
+        assert_eq!(got.get(name), Some(bytes), "{name}: {}", o.all());
+    }
+    assert_eq!(damaged_list(&real), [large.clone()], "{}", o.all());
+    assert_eq!(
+        std::fs::metadata(&real).unwrap().permissions().mode() & 0o7777,
+        0o555,
+        "the real root ends at its recorded mode"
+    );
+    // The same command again finds the list through the link. (Its work
+    // directory goes elsewhere: the root, sealed at its recorded 0555, takes
+    // none.)
+    let work = h.dest("wk-again");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &kb,
+        "--to",
+        dstr(&link),
+        "--work",
+        dstr(&work),
+    ]);
+    assert!(
+        !o.stderr.contains("no damaged-file list"),
+        "the list behind the link was not found: {}",
+        o.all()
+    );
+    assert!(
+        o.stderr.contains("holds the damaged-file list of an earlier run"),
+        "{}",
+        o.all()
+    );
+}
