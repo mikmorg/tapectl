@@ -1215,7 +1215,9 @@ fn check_verify_age(
 /// The unit's date is the OLDEST of its CURRENT versions' dates, a never-read
 /// one (NULL) first (review 15 #46, B7-6): a released version's readback no
 /// longer speaks for the unit, and a freshly read v1 tape does not hide an
-/// unread v2 tape. A unit with no current version staged has no row.
+/// unread v2 tape. Only a current version some eligible volume holds is
+/// judged (one with nothing to read back must not hide another's overdue
+/// date); a unit with none has no row.
 ///
 /// The second column is the label `verify_age`'s fix names (B7-7): of that
 /// version's eligible holders (a `completed` or `range` write), the one whose
@@ -1270,13 +1272,20 @@ fn verify_age_sql() -> String {
                     ELSE {whole}
                   END AS set_date
              FROM snapshots s JOIN stage_sets css ON css.snapshot_id = s.id
-            WHERE s.unit_id = ?1 AND s.status = 'current') d
+            WHERE s.unit_id = ?1 AND s.status = 'current'
+              AND EXISTS (SELECT 1 FROM writes ew
+                            JOIN volumes ev ON ev.id = ew.volume_id
+                            JOIN stage_sets es ON es.id = ew.stage_set_id
+                           WHERE es.snapshot_id = s.id AND {exists_holds}
+                             AND {exists_eligible})) d
           GROUP BY d.snapshot_id) v
          ORDER BY ver_date IS NOT NULL, ver_date
          LIMIT 1",
         range_eligible = policy::coverage::eligible("rv"),
         label_eligible = policy::coverage::eligible("lv"),
         label_holds = policy::coverage::holds_slices("lw"),
+        exists_holds = policy::coverage::holds_slices("ew"),
+        exists_eligible = policy::coverage::eligible("ev"),
         label_read = format!(
             "(SELECT MAX({dated}) FROM verification_sessions lvs
                WHERE lvs.volume_id = lv.id AND lvs.outcome = 'passed'
@@ -6268,6 +6277,28 @@ mod tests {
                 [(
                     "not verified within 30 days (last: never)".to_string(),
                     "tapectl volume verify V-NEW".to_string()
+                )]
+            );
+        }
+
+        /// Review 15 #46: a current version no eligible volume holds (its
+        /// only tape retired) has nothing to read back; it does not hide the
+        /// other current version's overdue date.
+        #[test]
+        fn a_current_version_with_no_eligible_holder_does_not_hide_an_overdue_one() {
+            let old_full = days_ago(400);
+            let conn = setup(&[("full", &old_full)]);
+            add_version_unread(&conn, "current", "V-NEW");
+            conn.execute(
+                "UPDATE volumes SET status = 'retired' WHERE label = 'V-NEW'",
+                [],
+            )
+            .unwrap();
+            assert_eq!(
+                verify_age_findings(&conn),
+                [(
+                    format!("not verified within 30 days (last: {old_full})"),
+                    "tapectl volume verify V-AGED".to_string()
                 )]
             );
         }
