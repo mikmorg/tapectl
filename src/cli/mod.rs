@@ -13,7 +13,6 @@ pub mod export;
 pub mod host;
 pub mod key;
 pub mod location;
-pub mod quick_archive;
 /// Test support for remedy strings (#468): a message that tells the operator
 /// to run a command is only right if the CLI's own definition accepts that
 /// command line, and a substring pin cannot say so.
@@ -74,7 +73,7 @@ pub struct Cli {
     /// No live progress on stderr
     ///
     /// Long operations still write their session log under <home>/logs/:
-    /// stage create, stage for-location, quick-archive, collection run, volume init, write,
+    /// stage create, stage for-location, collection run, volume init, write,
     /// resume, verify, read-slices, compact-read, compact-write, compact,
     /// rewrite, restore (not a dry run), and cartridge erase.
     #[arg(long, short, global = true, help_heading = GLOBAL_OPTIONS)]
@@ -179,7 +178,7 @@ pub const HELP_GROUPS: &[(&str, &[&str])] = &[
         ],
     ),
     ("Sources", &["collection", "unit", "snapshot"]),
-    ("Stage and write", &["stage", "volume", "quick-archive"]),
+    ("Stage and write", &["stage", "volume"]),
     ("Check", &["status", "audit", "report"]),
     ("Restore", &["restore", "drill"]),
     ("Drive and cartridges", &["drive", "cartridge"]),
@@ -464,46 +463,6 @@ pub enum Commands {
     Restore {
         #[command(subcommand)]
         command: restore::RestoreCommands,
-    },
-
-    /// Quick archive: create + stage + write in one flow
-    ///
-    /// The volume must already exist — run `tapectl volume init LABEL
-    /// --device /dev/tape/by-id/<drive>-nst` first. This command creates the
-    /// unit, snapshot and stage set, but not the volume.
-    ///
-    /// Exit status: `volume write`'s (0 sealed and confirmed, 2 nothing
-    /// written, 3 confirm inconclusive, 4 interrupted, 5 aborted, 6
-    /// quarantined, 75 catalog busy).
-    QuickArchive {
-        /// Path to directory
-        path: String,
-        /// Tenant name
-        #[arg(long)]
-        tenant: String,
-        /// Label of an already initialized volume to write to
-        ///
-        /// Create it with `tapectl volume init LABEL --device ...`;
-        /// quick-archive does not.
-        #[arg(long)]
-        volume: String,
-        /// Tags
-        #[arg(long, short)]
-        tag: Vec<String>,
-        /// Tape device (by-id path; default: the only configured drive)
-        ///
-        /// Required when more than one drive is configured.
-        #[arg(long)]
-        device: Option<String>,
-        /// See `volume write --prewrite-hash`.
-        #[arg(long)]
-        prewrite_hash: bool,
-        /// See `volume write --fill-ceiling`: this command's write only.
-        #[arg(long, value_parser = crate::config::parse_fill_ceiling)]
-        fill_ceiling: Option<f64>,
-        /// See `volume write --full-confirm`.
-        #[arg(long)]
-        full_confirm: bool,
     },
 
     /// The tape drive: add it, see what is loaded, eject, health, cleanings
@@ -801,8 +760,7 @@ Examples:
 /// - `volume verify`: [`ErrorContract::Verify`] (issue #356).
 /// - `audit`: [`ErrorContract::Audit`] (issue #408).
 /// - The write family — `volume write`, `volume resume`, `volume
-///   compact-write`, `volume compact`, `volume rewrite`, `collection run`,
-///   `quick-archive`:
+///   compact-write`, `volume compact`, `volume rewrite`, `collection run`:
 ///   [`ErrorContract::Write`] (ADR-0012, 2026-10-07 item 20).
 /// - `cartridge erase`: [`ErrorContract::Erase`] (ADR-0012 2026-10-12).
 /// - Everything else: [`ErrorContract::Ordinary`].
@@ -819,8 +777,7 @@ pub fn error_contract(command: &Commands) -> crate::error::ErrorContract {
         Commands::Audit { .. } => ErrorContract::Audit,
         Commands::Collection {
             command: collection::CollectionCommands::Run { .. },
-        }
-        | Commands::QuickArchive { .. } => ErrorContract::Write,
+        } => ErrorContract::Write,
         Commands::Cartridge {
             command: cartridge::CartridgeCommands::Erase { .. },
         } => ErrorContract::Erase,
@@ -857,7 +814,6 @@ pub fn invocation_contract(args: &[std::ffi::OsString]) -> crate::error::ErrorCo
             _ => ErrorContract::Ordinary,
         },
         Some(("collection", c)) if c.subcommand_name() == Some("run") => ErrorContract::Write,
-        Some(("quick-archive", _)) => ErrorContract::Write,
         Some(("cartridge", c)) if c.subcommand_name() == Some("erase") => ErrorContract::Erase,
         Some(("audit", _)) => ErrorContract::Audit,
         _ => ErrorContract::Ordinary,
@@ -887,7 +843,6 @@ pub fn progress_session_name(command: &Commands) -> Option<String> {
         Commands::Stage {
             command: S::ForLocation { location, .. },
         } => format!("stage for-location {location}"),
-        Commands::QuickArchive { volume, .. } => format!("quick-archive {volume}"),
         Commands::Collection {
             command: C::Run { collection, .. },
         } => match collection {
@@ -1271,10 +1226,6 @@ mod tests {
                 &["stage", "for-location", "loc", "--volume", "L"],
                 "stage for-location",
             ),
-            (
-                &["quick-archive", "/src", "--tenant", "t", "--volume", "L"],
-                "quick-archive",
-            ),
             (&["collection", "run", "--label", "L"], "collection run"),
             (&["volume", "init", "L"], "init"),
             (&["volume", "write", "L"], "write"),
@@ -1317,10 +1268,6 @@ mod tests {
             (&["volume", "rewrite", "--resume", "L"], Write),
             (&["collection", "run", "c", "--label", "L"], Write),
             (&["collection", "run", "--label", "L"], Write),
-            (
-                &["quick-archive", "/src", "--tenant", "t", "--volume", "L"],
-                Write,
-            ),
             (&["volume", "verify", "L"], Verify),
             (&["audit"], Audit),
             (&["cartridge", "erase"], Erase),

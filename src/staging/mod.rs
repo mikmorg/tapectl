@@ -911,7 +911,7 @@ pub(crate) fn stage_create_reporting(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Admission {
     /// The caller picked a snapshot that had not been staged (`stage create`
-    /// with no `--version`, `collection run`, `quick-archive`). A sibling
+    /// with no `--version`, `collection run`). A sibling
     /// that went `staged` between that lookup and admission refuses this
     /// stage: it would be the same version staged twice.
     #[default]
@@ -2546,7 +2546,7 @@ thread_local! {
 
 /// Test-only: pretend the staging filesystem has `bytes` free, on this
 /// test's thread, until dropped. Crate-visible so that a caller's own tests
-/// (`cli::stage`, `collection::batch`, `cli::quick_archive`)
+/// (`cli::stage`, `collection::batch`)
 /// can drive the staging-space consent gate through that caller, proving the
 /// global `--yes` reaches it (issue #354) — `stage_create` runs on the
 /// calling thread, so the override is seen.

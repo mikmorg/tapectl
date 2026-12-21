@@ -51,7 +51,7 @@
 //! Issue #247 closed the last nine leaves that issue #241 had to fence off
 //! to a concurrent worker (`db backup`/`export`/`fsck`/`import`/`stats` and
 //! the four top-level `main.rs` dispatchers `export`/`import`/`init`/
-//! `quick-archive`) — [`TABLE`] carries no "fenced off, not fixed" verdict
+//! `quick-archive`, the last since removed by ADR-0012 item 365 Q23) — [`TABLE`] carries no "fenced off, not fixed" verdict
 //! any more, and the enum variant that spelled one has been removed
 //! entirely so it cannot silently regrow: a future leaf this branch cannot
 //! fix must invent its own documented escape hatch, not resurrect this one
@@ -188,7 +188,8 @@ const TABLE: &[(&[&str], Verdict)] = &[
     // Issue #428: status reads the st driver's answer and the catalog and
     // writes nothing anywhere (no contact, no journal row, no lock).
     (&["drive", "status"], Verdict::ReadOnly),
-    // init/quick-archive: top-level `Commands::*` arms in `main.rs` that
+    // init (and the since-removed quick-archive, ADR-0012 item 365 Q23):
+    // top-level `Commands::*` arms in `main.rs` that
     // call `cli::operations::*`/`cmd_init` directly, never a
     // `cli::<mod>::run(...)` dispatch — fixed by issue #247, which extended
     // its scope past #241's "the argument lists of the `cli::<mod>::run(...)`
@@ -231,23 +232,6 @@ const TABLE: &[(&[&str], Verdict)] = &[
     (&["location", "info"], Verdict::ReadOnly),
     (&["location", "list"], Verdict::ReadOnly),
     (&["location", "rename"], Verdict::Honours),
-    // Issue #247: the worst of the ten — `operations::quick_archive` took no
-    // `dry_run` parameter at all and ended in `volume write`, so
-    // `--dry-run` staged a whole unit and sealed a real cartridge. Refused
-    // the same way `volume write` is: before `write_device`, so the
-    // refusal can never itself open the drive.
-    (
-        &["quick-archive"],
-        Verdict::Refuses {
-            probe_args: &[
-                "/tmp/tapectl-dry-run-contract-nonexistent",
-                "--tenant",
-                "nonexistent-tenant",
-                "--volume",
-                "NOSUCHVOL",
-            ],
-        },
-    ),
     (&["report", "age"], Verdict::ReadOnly),
     (&["report", "capacity"], Verdict::ReadOnly),
     (&["report", "cartridge-health"], Verdict::ReadOnly),

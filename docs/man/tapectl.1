@@ -34,7 +34,7 @@ Raises the log level to DEBUG (never lowers a `[logging] level` set higher); it 
 \fB\-q\fR, \fB\-\-quiet\fR
 No live progress on stderr
 
-Long operations still write their session log under <home>/logs/: stage create, stage for\-location, quick\-archive, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
+Long operations still write their session log under <home>/logs/: stage create, stage for\-location, collection run, volume init, write, resume, verify, read\-slices, compact\-read, compact\-write, compact, rewrite, restore (not a dry run), and cartridge erase.
 .TP
 \fB\-y\fR, \fB\-\-yes\fR
 Answer yes to the confirmation prompts of risks you may accept
@@ -105,9 +105,6 @@ Generate reports
 tapectl\-restore(1)
 Restore data from volumes
 .TP
-tapectl\-quick\-archive(1)
-Quick archive: create + stage + write in one flow
-.TP
 tapectl\-drive(1)
 The tape drive: add it, see what is loaded, eject, health, cleanings
 .TP
@@ -144,7 +141,7 @@ an error, a usage error included: nothing was decided (every command, except the
 a verdict, not an error: at least one violation (`audit`); the medium proven bad and the volume quarantined (`volume verify`); the configuration invalid (`config check`); the database's integrity broken (`db fsck`); the catalog unreadable (`status`) (`audit`, `volume verify`, `config check`, `db fsck`, `status`)
 .TP
 \fB2\fR
-refused, the medium untouched (the commands that write a tape (`volume write`, `volume resume`, `volume rewrite`, `volume compact\-write`, `volume compact`, `collection run`, `quick\-archive`) and `cartridge erase`)
+refused, the medium untouched (the commands that write a tape (`volume write`, `volume resume`, `volume rewrite`, `volume compact\-write`, `volume compact`, `collection run`) and `cartridge erase`)
 .TP
 \fB3\fR
 inconclusive: no verdict about the medium, which is untouched; every error of `volume verify`, a usage error after `verify` included (`volume verify`; the commands that write a tape (sealed, the confirm inconclusive); `cartridge erase` (erased, the read\-back inconclusive))

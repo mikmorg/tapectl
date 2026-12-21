@@ -737,8 +737,8 @@ pub(crate) fn chip_blank_proof(mam: &MamInfo) -> Option<BlankProof> {
 /// default -- the catalog proof counts a contact that WROTE as the end of
 /// the erase's word.
 ///
-/// `volume write` is also the operation `volume compact-write`, `collection
-/// run` and `quick-archive` record. `volume compact`'s first step reads;
+/// `volume write` is also the operation `volume compact-write` and
+/// `collection run` record. `volume compact`'s first step reads;
 /// its second is a `volume write` contact. A later `cartridge erase` is not
 /// a write here: a verified one is itself the newest proof, and one that
 /// found the tape already EMPTY (or only identified it) wrote nothing. A

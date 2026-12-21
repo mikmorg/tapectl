@@ -691,7 +691,7 @@ it, and skipped when the service user is the account running the installer.
 A **tape command** is the exception: `volume write`, `resume`, `verify`,
 `rewrite`, `compact-write`, `compact`, `read-slices`, `compact-read`, `init` and
 `identify`; `restore unit`, `file`, `volume` and `raw-volume`; `cartridge erase`;
-`collection run`; `quick-archive`; `catalog rebuild`; and `drive poll` and
+`collection run`; `catalog rebuild`; and `drive poll` and
 `eject` (ADR-0012 items 58 and 196). They move or read the tape. The drive wants
 an even feed, and a busy host starves it (a write once used 1.505 bytes of tape
 per byte of data, #426). A process cannot raise its own priority, so the wrapper raises

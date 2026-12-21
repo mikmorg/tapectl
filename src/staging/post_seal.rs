@@ -621,14 +621,10 @@ mod tests {
             ),
         ];
         // Every production file, not the list above (review round 2's A3):
-        // a file split out next (quick_archive.rs, quarantine.rs, recorded.rs
-        // were) is read without a list edit. Comment lines dropped.
+        // a file split out next (quarantine.rs, recorded.rs were) is read
+        // without a list edit. Comment lines dropped.
         let sources = crate::source_walk::production_sources();
-        for read in [
-            "cli/quick_archive.rs",
-            "volume/quarantine.rs",
-            "volume/recorded.rs",
-        ] {
+        for read in ["volume/quarantine.rs", "volume/recorded.rs"] {
             assert!(
                 sources.iter().any(|(p, _)| p == read),
                 "positive control: {read} was read"

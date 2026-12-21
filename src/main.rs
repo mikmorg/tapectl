@@ -548,10 +548,10 @@ fn run(
     //
     // Every other command (`Volume`, `Collection`, `Snapshot`, the rest of
     // `Stage`, `Tenant`, `Key`, `Unit`, `Cartridge`, `ArchiveSet`,
-    // `QuickArchive`, `Drive`, `Db::{Export,Stats}`, `Config::Show`; `Db::Import`
+    // `Drive`, `Db::{Export,Stats}`, `Config::Show`; `Db::Import`
     // is dispatched before the initialization gate, issue #530)
     // keeps the strict loader below unconditionally —
-    // several of them (`Volume`, `Collection`, `QuickArchive`) reach
+    // several of them (`Volume`, `Collection`) reach
     // `resolve_lto_backend` directly and must never see this door.
     let lenient_backend_ok = matches!(
         cli.command,
@@ -694,33 +694,6 @@ fn run(
         }
         Commands::Report { ref command } => {
             cli::report::run(&conn, &cfg, command, cli.json)?;
-        }
-        Commands::QuickArchive {
-            ref path,
-            ref tenant,
-            ref volume,
-            ref tag,
-            ref device,
-            prewrite_hash,
-            fill_ceiling,
-            full_confirm,
-        } => {
-            cli::quick_archive::quick_archive(
-                &conn,
-                &paths,
-                // Issue #391: `--fill-ceiling` for this command's write only.
-                &cfg.with_fill_ceiling(fill_ceiling),
-                path,
-                tenant,
-                volume,
-                tag,
-                device.as_deref(),
-                cli::quick_archive::QuickArchiveOptions {
-                    prewrite_hash,
-                    full_confirm,
-                },
-                globals,
-            )?;
         }
         Commands::Db { ref command } => {
             // Body lives in `cli::db` (issue #112). The exit CODE comes back

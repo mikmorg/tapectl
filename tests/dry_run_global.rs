@@ -2008,65 +2008,6 @@ fn init_dry_run_creates_nothing() {
     );
 }
 
-/// `quick-archive`: the worst of the ten (issue #247) — `operations::
-/// quick_archive` took no `dry_run` parameter at all and ended in `volume
-/// write`, so `--dry-run` staged a whole unit and sealed a real cartridge.
-/// This is the exact negative control the issue names: a home with NO
-/// `[[backends.lto]]` configured, so a refusal that fires after even one
-/// lookup surfaces `config::no_lto_backend_error`'s text instead of the
-/// `--dry-run` refusal — which is what the pre-fix run of this test showed.
-#[test]
-fn quick_archive_dry_run_refuses_before_resolving_a_backend() {
-    let home = TempDir::new().unwrap();
-    ok(home.path(), &["init"]);
-    ok(home.path(), &["tenant", "add", "acme"]);
-    let root = TempDir::new().unwrap();
-    let unit_dir = root.path().join("u1");
-    std::fs::create_dir_all(&unit_dir).unwrap();
-    std::fs::write(unit_dir.join("f.txt"), b"hello").unwrap();
-
-    let out = run_tapectl(
-        home.path(),
-        &[
-            "quick-archive",
-            unit_dir.to_str().unwrap(),
-            "--tenant",
-            "acme",
-            "--volume",
-            "NOSUCHVOL",
-            "--dry-run",
-        ],
-    );
-
-    assert!(
-        !out.status.success(),
-        "quick-archive --dry-run must refuse, not run: stdout={}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("--dry-run"),
-        "refusal must name --dry-run: {stderr}"
-    );
-    assert!(
-        !stderr.contains("no LTO drive configured"),
-        "the refusal must fire before backend resolution, not surface the backend error: \
-         {stderr}"
-    );
-
-    let conn = db(home.path());
-    assert_eq!(
-        count(&conn, "SELECT COUNT(*) FROM units"),
-        0,
-        "--dry-run created a unit"
-    );
-    assert_eq!(
-        count(&conn, "SELECT COUNT(*) FROM stage_sets"),
-        0,
-        "--dry-run staged anything"
-    );
-}
-
 /// ADR-0012 item 220: a move to where the tape already is changes nothing and
 /// says so, for `volume move` and `cartridge move` alike (W3-B's mover, the
 /// commands' text): no "moved", no movement row, no event, and `--json`

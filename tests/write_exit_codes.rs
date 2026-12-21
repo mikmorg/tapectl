@@ -1,7 +1,7 @@
 //! The write family's exit table, through the real binary (ADR-0012, the
 //! 2026-10-07 amendment, item 20; issue #408).
 //!
-//! `volume write`, `volume resume`, `collection run`, `quick-archive`,
+//! `volume write`, `volume resume`, `collection run`,
 //! `volume compact-write` and `volume compact` exit 0 sealed and confirmed;
 //! 2 an error with the medium untouched (refused before anything was
 //! written, or a usage error); 3 confirm inconclusive; 4 interrupted,
@@ -43,9 +43,6 @@ fn assert_exit(out: &Output, want: i32, what: &str) {
 #[test]
 fn each_write_command_refused_before_the_tape_moved_exits_2() {
     let home = initialised_home();
-    let src = home.path().join("src");
-    std::fs::create_dir_all(&src).unwrap();
-    let src = src.to_str().unwrap();
     for args in [
         &["volume", "write", "NOSUCH", "--device", NO_DRIVE][..],
         // Issue #438: the one-command form refuses the same way — an init
@@ -98,15 +95,6 @@ fn each_write_command_refused_before_the_tape_moved_exits_2() {
             "--device",
             NO_DRIVE,
         ][..],
-        &[
-            "--dry-run",
-            "quick-archive",
-            src,
-            "--tenant",
-            "t",
-            "--volume",
-            "NOSUCH",
-        ][..],
     ] {
         let out = tapectl(home.path(), args);
         assert!(
@@ -134,7 +122,6 @@ fn a_write_command_line_that_does_not_parse_exits_2() {
         &["volume", "resume", "L", "--fill-ceiling", "99%"][..],
         &["volume", "compact-write"][..],
         &["collection", "run", "--bogus"][..],
-        &["quick-archive", "/src"][..],
     ] {
         let out = tapectl(home.path(), args);
         assert_exit(&out, 2, &format!("{args:?}"));

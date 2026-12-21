@@ -597,10 +597,8 @@ media root — a [collection](#adding-a-collection) does steps 1–3 for you:
 snapshots and stages its pending units one batch at a time and writes the
 batch as one copy, in the same one command; each further copy is the
 `volume write … --init --full-confirm --move-to` it names last.
-`quick-archive` registers, snapshots, stages and writes a single directory
-onto a volume you have already initialised. Once the copy is sealed it follows
-it as `volume write` does: it releases the staging if the unit has its copy
-floor (and says why when it keeps it), and ends with the next-copy command.
+A single directory takes the same steps by hand: `unit init`, `snapshot
+create`, `stage create`, then `volume write`.
 
 `status` names whichever of these is due: with pending units in a collection it
 names `collection run`, with staged or under-copied units the one copy loop.
@@ -760,8 +758,8 @@ Two things to get right:
 ### Watching a long operation: progress and the session log
 
 `stage create`, `volume write`, `volume resume`, `volume verify`,
-`volume read-slices`, the compaction reads and writes, `restore`,
-`quick-archive` and `collection run` each run as named **phases**, and show
+`volume read-slices`, the compaction reads and writes, `restore`
+and `collection run` each run as named **phases**, and show
 where they are on stderr while they run:
 
 - **On a terminal**, one status line is redrawn in place: the phase, bytes
@@ -1206,7 +1204,7 @@ tar's headers). If free space is below that, the unit may or may not fit
 asks. The question is an ADR-0008 Tier-2 one: a terminal gets
 `stage unit "…" — proceed? [y/N]`, `--yes` proceeds (the figures are still
 printed), and a run with no terminal and no `--yes` refuses. That includes
-`collection run`, `quick-archive` and anything you script. If a stage that
+`collection run` and anything you script. If a stage that
 went ahead does run out of room, it stops and the partial slices are removed.
 
 Each stage set also leaves a short stage report (unit, tenant, snapshot, and
@@ -1256,7 +1254,7 @@ hash of every staged slice from disk first, so a rotted slice is refused before
 any tape I/O, at the cost of one extra full read of the batch (hours for a
 full LTO-6). It is off by default (ADR-0012, 2026-09-30) because the streaming
 hash already keeps a bad slice off a sealed tape; `volume resume`,
-`volume compact-write`, `volume compact`, `collection run` and `quick-archive`
+`volume compact-write`, `volume compact` and `collection run`
 take the same flag.
 
 **The fill ceiling.** A write fills at most 97% of the cartridge's capacity by
@@ -1463,8 +1461,8 @@ host check: quiet — nothing listed above is running or over its limit
 ```
 
 `volume write` runs the same check after its own fact checks and before it
-touches the drive (so do `volume compact-write`, `collection run` and
-`quick-archive`, which write through it, and `volume resume`; `volume rewrite`
+touches the drive (so do `volume compact-write` and `collection run`,
+which write through it, and `volume resume`; `volume rewrite`
 asks it once, before its read or, with `--resume`, before it goes on): when
 anything trips it prints each
 finding — what, what was measured, the limit — and asks. `--yes` answers the
@@ -2418,7 +2416,7 @@ thirteen rows put a finding in their exit status:
 | `unit check-integrity` | every file matches, or only changed since the snapshot (`CHANGED`) | a file is `BITROT`, `MISSING` or a `SIZE_MISMATCH` | an error | — |
 | `collection sync`, `status`, `plan`, `run` | clean, every unit ran | warnings: a unit or folder refused (its dotfile, an invalid name), something under the root that belongs to no unit, a unit marked missing; the rest ran | errors: a root that is not absolute or does not exist, an unknown tenant or archive set, permission denied, a dotfile that could not be written (`run`: the write family's codes, below). Every collection is still swept, and the exit is the worst seen | — |
 | `host check` | quiet | something tripped | an error | — |
-| the write family: `volume write`, `volume resume`, `volume rewrite`, `collection run`, `quick-archive`, `volume compact-write`, `volume compact` | sealed and confirmed | (`collection run` only) sealed, and a unit was refused | an error with the medium untouched: nothing was written | the confirm was inconclusive; more codes below |
+| the write family: `volume write`, `volume resume`, `volume rewrite`, `collection run`, `volume compact-write`, `volume compact` | sealed and confirmed | (`collection run` only) sealed, and a unit was refused | an error with the medium untouched: nothing was written | the confirm was inconclusive; more codes below |
 | `config check` | the config loads | — | it does not, or an error | — |
 | `restore raw-volume` | every named file dumped and checked, from a whole tape | a damaged tape, every named file dumped and checked (`damage` under `--json`) | a file failed its checksum or did not read, or an error | — |
 | `drive poll` | recorded, the drive reported nothing | recorded, and the drive raised a TapeAlert or reported an unrecovered error (named) | no reading, or a reading the catalog could not record, or an error | — |

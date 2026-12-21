@@ -4130,7 +4130,8 @@ fn refuse_unattended_compact(
 
 /// One line of `volume compact`'s progress. Under `--json` it goes to stderr,
 /// so stdout keeps to the one document (ADR-0012 item 212; finding U1), as
-/// `quick-archive`'s step lines do; in text mode it is a `println!` as before.
+/// `collection run --init`'s interim line does; in text mode it is a
+/// `println!` as before.
 fn compact_say_to(
     json_output: bool,
     line: &str,
@@ -6790,8 +6791,8 @@ mod tests {
                 seq.contains("AfterSeal::from(&post_seal)"),
                 "the move and the keep are the ones the resume kept or was told"
             );
-            // And nowhere else in the library: `collection run`, `quick-archive`
-            // and `volume compact*` reach `volume_write` directly and have
+            // And nowhere else in the library: `collection run` and
+            // `volume compact*` reach `volume_write` directly and have
             // their own release step, so a release inside it would double up.
             // Its production code only: its tests may build a catalog with
             // the release module's fixtures (the copy summary's does).

@@ -466,7 +466,7 @@ pub struct KeyAvailability {
 ///
 /// It names `--fill-ceiling`, so it belongs only to a write planned afresh:
 /// `volume write` and the commands that end in one (`volume compact-write`,
-/// `volume compact`, `quick-archive`, `collection run`), which all take the
+/// `volume compact`, `collection run`), which all take the
 /// flag. `volume resume` never reaches it — it revalidates the frozen
 /// layout against the budget that layout was planned with, which cannot
 /// newly exceed it.
