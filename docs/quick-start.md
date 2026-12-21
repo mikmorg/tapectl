@@ -181,6 +181,9 @@ verify it with: tapectl config check
   The second place, away from the first [offsite]:
 location "home" added (id=1, kind=shelf)
 location "offsite" added (id=2, kind=shelf)
+set defaults.copies_at.home = 1 (was unset) in ~/.tapectl/config.toml
+set defaults.copies_at.offsite = 1 (was unset) in ~/.tapectl/config.toml
+  set [defaults] copies_at = { home = 1, offsite = 1 }: audit now names a unit with no copy at either place
 
 6. First collection: a folder whose subfolders are the units
   a collection is a folder whose subfolders are the units, one folder, one unit: /media/photos with 2019-italy/ and 2020-garden/ in it makes two units

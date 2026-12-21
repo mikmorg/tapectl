@@ -63,6 +63,97 @@ pub enum CleanScope<'a> {
     /// copy requirement for any scope, unit- or version-shaped, to
     /// protect.
     UnitVersion { unit_id: i64, version: i64 },
+    /// Exactly these stage sets, each still one whose only unfinished
+    /// writes are `aborted` or `failed` ([`dead_rows_only_sql`], asked
+    /// again inside the release's transaction): the default release's
+    /// whole-set release of a covered unit's set that such rows alone
+    /// pin (review 15 Q1, B2-1, ADR-0012 item 365). Given with `force`,
+    /// since the non-force rule is exactly what those rows fail; the
+    /// caller has already left out a set `volume resume` could still
+    /// re-confirm ([`reconfirmable_aborted_on`]). An empty slice matches
+    /// no `'staged'` set. The `'failed'` branch is, as for every scope,
+    /// never restricted.
+    Sets(&'a [i64]),
+    /// [`Self::Whole`] less the sets a session or a span still needs:
+    /// one with an `interrupted` write (`volume resume` revalidates
+    /// against its slices) and one a span in progress continues from
+    /// ([`crate::policy::coverage::span_in_progress_sql`]). An unscoped
+    /// `stage clean --force` (review 15 Q16, B2-2 and UX1-8, ADR-0012 item
+    /// 365): `--unit` naming them releases them. [`kept_from_whole_force`]
+    /// names what it keeps.
+    WholeKeepingResumable,
+}
+
+/// The SQL boolean [`CleanScope::WholeKeepingResumable`] keeps by.
+fn resumable_sql(id_expr: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM writes rw
+                   WHERE rw.stage_set_id = {id_expr} AND rw.status = 'interrupted')
+          OR {span})",
+        span = crate::policy::coverage::span_in_progress_sql(id_expr),
+    )
+}
+
+/// One staged set an unscoped `stage clean --force` keeps
+/// ([`CleanScope::WholeKeepingResumable`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptResumable {
+    pub stage_set_id: i64,
+    pub unit: String,
+    pub version: i64,
+    /// The volume of its `interrupted` write, when it has one; `None` for a
+    /// span in progress.
+    pub interrupted_on: Option<String>,
+}
+
+/// The staged sets an unscoped `stage clean --force` keeps, in set order,
+/// read before it runs: what its text names, each with the scoped command
+/// that releases it. One statement.
+pub fn kept_from_whole_force(conn: &Connection) -> Result<Vec<KeptResumable>> {
+    let sql = format!(
+        "SELECT ss.id, u.name, sn.version,
+                (SELECT v.label FROM writes w JOIN volumes v ON v.id = w.volume_id
+                  WHERE w.stage_set_id = ss.id AND w.status = 'interrupted'
+                  ORDER BY w.id LIMIT 1)
+           FROM stage_sets ss
+           JOIN snapshots sn ON sn.id = ss.snapshot_id
+           JOIN units u ON u.id = sn.unit_id
+          WHERE ss.status = 'staged' AND {}
+          ORDER BY ss.id",
+        resumable_sql("ss.id")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(KeptResumable {
+                stage_set_id: r.get(0)?,
+                unit: r.get(1)?,
+                version: r.get(2)?,
+                interrupted_on: r.get(3)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// A SQL boolean: the stage set `id_expr` has a `completed` write, holds
+/// no `range`, and every write of it that is not `completed` is `aborted`
+/// or `failed` (at least one is): it is pinned only by rows no write will
+/// finish (review 15 Q1, B2-1, ADR-0012 item 365). Whether `volume resume`
+/// could still re-confirm one of its `aborted` sessions is the caller's
+/// question ([`reconfirmable_aborted_on`]).
+pub(crate) fn dead_rows_only_sql(id_expr: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM writes w
+                  WHERE w.stage_set_id = {id_expr} AND w.status = 'completed')
+         AND EXISTS (SELECT 1 FROM writes w
+                      WHERE w.stage_set_id = {id_expr} AND w.status IN ('aborted', 'failed'))
+         AND NOT EXISTS (SELECT 1 FROM writes w
+                          WHERE w.stage_set_id = {id_expr}
+                            AND w.status NOT IN ('completed', 'aborted', 'failed'))
+         AND NOT {range}",
+        range = crate::policy::coverage::holds_a_range(id_expr),
+    )
 }
 
 /// The exact non-force `'staged'` eligibility condition [`clean_staging`]
@@ -359,7 +450,11 @@ fn in_the_window() {}
 /// cannot be deleted without `--force` anyway (a live `build()` is
 /// indistinguishable from crash garbage), so a sweep would produce a report
 /// rather than a cleanup — which is what naming the path here already does,
-/// without a new scan that could race a writer.
+/// without a new scan that could race a writer. A process killed between
+/// the commit and the unlinks prints nothing, though; for that, a later
+/// `stage clean` removes the `.tar.age` files under a `cleaned` set's own
+/// prefix that no row names (`reclaim_cleaned_sets_ciphertext`, review 15
+/// Q3, ADR-0012 item 365): no writer can race a set already released.
 ///
 /// `scope` narrows *which* `'staged'` stage_sets the eligibility rule above
 /// is even allowed to consider — it is a SELECTION, not a policy decision
@@ -407,7 +502,7 @@ pub fn clean_staging(
     // zero or more unit ids, `UnitVersion` binds exactly two (unit_id,
     // version).
     let scope_join = match scope {
-        CleanScope::Whole => "",
+        CleanScope::Whole | CleanScope::Sets(_) | CleanScope::WholeKeepingResumable => "",
         CleanScope::Units(_) | CleanScope::UnitVersion { .. } => {
             "JOIN snapshots __scope_sn ON __scope_sn.id = stage_sets.snapshot_id"
         }
@@ -433,6 +528,19 @@ pub fn clean_staging(
         CleanScope::UnitVersion { unit_id, version } => (
             "AND __scope_sn.unit_id = ? AND __scope_sn.version = ?".to_string(),
             vec![unit_id, version],
+        ),
+        CleanScope::WholeKeepingResumable => (
+            format!("AND NOT {}", resumable_sql("stage_sets.id")),
+            Vec::new(),
+        ),
+        CleanScope::Sets([]) => ("AND 0".to_string(), Vec::new()),
+        CleanScope::Sets(ids) => (
+            format!(
+                "AND stage_sets.id IN ({}) AND {}",
+                ids.iter().map(|_| "?").collect::<Vec<_>>().join(","),
+                dead_rows_only_sql("stage_sets.id")
+            ),
+            ids.to_vec(),
         ),
     };
 
@@ -720,6 +828,11 @@ pub(crate) fn staged_sets_holding_a_range(
             "AND sn.unit_id = ? AND sn.version = ?".to_string(),
             vec![unit_id, version],
         ),
+        // A set holding a range is never one of these (`dead_rows_only_sql`).
+        CleanScope::Sets(_) => return Ok(Vec::new()),
+        CleanScope::WholeKeepingResumable => {
+            (format!("AND NOT {}", resumable_sql("ss.id")), Vec::new())
+        }
     };
     let sql = format!(
         "SELECT ss.id, sn.unit_id FROM stage_sets ss
@@ -1447,6 +1560,72 @@ pub fn reclaim_session_dirs_and_lockfiles(
     reclaim_lockfiles(conn, db_file, report)?;
     reclaim_home_leftovers(db_file, report)?;
     reclaim_recovery_read_dirs(conn, config, report)?;
+    reclaim_cleaned_sets_ciphertext(conn, config, report)?;
+    Ok(())
+}
+
+/// Remove the `.tar.age` slices under a released (`cleaned`) set's name
+/// prefix that no `stage_slices.staging_path` names (review 15 Q3, X2-2,
+/// ADR-0012 item 365): what a process killed between [`clean_staging`]'s
+/// commit and its unlinks (a second Ctrl-C, SIGKILL, a power loss) left
+/// behind, named by nothing. A cleaned set never gets new files under its
+/// own prefix (the prefix carries its id, and ids are never reused), so
+/// nothing live can match; a path a row names again (a read-back) is kept.
+/// Clone directories keep their own age rule ([`reclaim_recovery_read_dirs`]).
+/// One read of the staging directory and one statement, then one lookup per
+/// file found.
+fn reclaim_cleaned_sets_ciphertext(
+    conn: &Connection,
+    config: &Config,
+    report: &mut CleanReport,
+) -> Result<()> {
+    let staging_dir = Path::new(&config.staging.directory);
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return Ok(());
+    };
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(crate::staging::SLICE_SUFFIX)
+            || !entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            continue;
+        }
+        if let Some(dot) = name.find('.') {
+            found.push((name[..=dot].to_string(), entry.path()));
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let prefixes: std::collections::HashSet<String> = conn
+        .prepare(
+            "SELECT u.uuid, sn.version, ss.id FROM stage_sets ss
+               JOIN snapshots sn ON sn.id = ss.snapshot_id
+               JOIN units u ON u.id = sn.unit_id
+              WHERE ss.status = 'cleaned'",
+        )?
+        .query_map([], |r| {
+            Ok(crate::staging::archive_base_prefix(
+                &r.get::<_, String>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    for (prefix, path) in found {
+        if !prefixes.contains(&prefix) {
+            continue;
+        }
+        let named: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM stage_slices WHERE staging_path = ?1)",
+            params![path.to_string_lossy()],
+            |r| r.get(0),
+        )?;
+        if !named {
+            remove_and_account(&path, report);
+        }
+    }
     Ok(())
 }
 
@@ -3749,6 +3928,143 @@ mod tests {
             params![write_id, stage_set_id, written.start(), written.end()],
         )
         .unwrap();
+    }
+
+    /// Review 15 Q16 (B2-2, UX1-8; ADR-0012 item 365): an unscoped
+    /// `--force` keeps a set an interrupted session revalidates against,
+    /// and one a span in progress continues from, and names both; the
+    /// positive control, `Whole` (what `--unit` reaches), releases both.
+    #[test]
+    fn an_unscoped_force_keeps_interrupted_and_spanning_sets() {
+        for scope in [CleanScope::WholeKeepingResumable, CleanScope::Whole] {
+            let (conn, interrupted, first, dir) = seed_stage_set();
+            seed_write(&conn, interrupted, "V-INT", "interrupted");
+            // A second unit's spanning set: slices 1-2 on a sealed tape,
+            // slice 3 owed.
+            let tenant: i64 = conn
+                .query_row("SELECT id FROM tenants", [], |r| r.get(0))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO units (uuid, name, tenant_id, current_path, status)
+                 VALUES ('s-uuid', 's', ?1, '/tmp/s', 'active')",
+                params![tenant],
+            )
+            .unwrap();
+            let unit_s = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO snapshots (unit_id, version, status, source_path, file_count,
+                                        total_size)
+                 VALUES (?1, 1, 'staged', '/tmp/s', 1, 10)",
+                params![unit_s],
+            )
+            .unwrap();
+            let snap = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO stage_sets (snapshot_id, status, slice_size, num_slices)
+                 VALUES (?1, 'staged', 524288, 3)",
+                params![snap],
+            )
+            .unwrap();
+            let span = conn.last_insert_rowid();
+            let mut span_files = Vec::new();
+            for k in 1..=3 {
+                let path = dir.path().join(format!("span_{k}.age"));
+                std::fs::write(&path, b"x").unwrap();
+                conn.execute(
+                    "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes,
+                                                encrypted_bytes, sha256_plain,
+                                                sha256_encrypted, staging_path)
+                     VALUES (?1, ?2, 1, 1, 'p', ?3, ?4)",
+                    params![span, k, format!("s{k}"), path.to_string_lossy()],
+                )
+                .unwrap();
+                span_files.push(path);
+            }
+            seed_range_on(&conn, span, "V-SPAN", 1..=2);
+
+            if matches!(scope, CleanScope::WholeKeepingResumable) {
+                let kept = kept_from_whole_force(&conn).unwrap();
+                assert_eq!(
+                    kept,
+                    vec![
+                        KeptResumable {
+                            stage_set_id: interrupted,
+                            unit: "u".into(),
+                            version: 1,
+                            interrupted_on: Some("V-INT".into()),
+                        },
+                        KeptResumable {
+                            stage_set_id: span,
+                            unit: "s".into(),
+                            version: 1,
+                            interrupted_on: None,
+                        },
+                    ]
+                );
+            }
+            let report = clean_staging(&conn, &config_for(dir.path()), true, scope).unwrap();
+            let keeps = matches!(scope, CleanScope::WholeKeepingResumable);
+            assert_eq!(report.sets_cleaned, if keeps { 0 } else { 2 });
+            assert_eq!(first.exists(), keeps);
+            assert_eq!(span_files[2].exists(), keeps);
+            assert_eq!(
+                set_status(&conn, interrupted),
+                if keeps { "staged" } else { "cleaned" }
+            );
+        }
+    }
+
+    /// Review 15 Q3 (X2-2, ADR-0012 item 365): a released (`cleaned`) set's
+    /// `.tar.age` files that a crash between the release's commit and its
+    /// unlinks left on disk, named by no row, are reclaimed by `stage clean`,
+    /// forced or not. One a row still names is kept, as are another set's
+    /// files and every clone directory (those keep their own age rule).
+    #[test]
+    fn stage_clean_reclaims_a_cleaned_sets_unnamed_ciphertext() {
+        let (conn, set, path, dir) = seed_stage_set_with_status("cleaned");
+        conn.execute("UPDATE stage_slices SET staging_path = NULL", [])
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let prefix = crate::staging::archive_base_prefix("u-uuid", 1, set);
+        let stranded = dir.path().join(format!("{prefix}1.tar.age"));
+        let stranded_2 = dir.path().join(format!("{prefix}2.tar.age"));
+        let named = dir.path().join(format!("{prefix}3.tar.age"));
+        let other_set = dir.path().join(format!(
+            "{}1.tar.age",
+            crate::staging::archive_base_prefix("u-uuid", 1, set + 1)
+        ));
+        let clone = dir.path().join("clone-L1-uuid");
+        std::fs::create_dir(&clone).unwrap();
+        let in_clone = clone.join("slice_1.dat");
+        for f in [&stranded, &stranded_2, &named, &other_set, &in_clone] {
+            std::fs::write(f, b"ciphertext").unwrap();
+        }
+        // A read-back recorded this path on a row: it stays.
+        conn.execute(
+            "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes, encrypted_bytes,
+                                        sha256_plain, sha256_encrypted, staging_path)
+             VALUES (?1, 3, 10, 10, 'p', 'e3', ?2)",
+            params![set, named.to_string_lossy()],
+        )
+        .unwrap();
+
+        let db_file = dir.path().join("tapectl.db");
+        let mut report = CleanReport::default();
+        reclaim_session_dirs_and_lockfiles(
+            &conn,
+            &config_for(dir.path()),
+            &db_file,
+            false,
+            &mut report,
+        )
+        .unwrap();
+
+        assert!(!stranded.exists() && !stranded_2.exists(), "reclaimed");
+        assert_eq!(report.files_removed, 2, "{report:?}");
+        assert_eq!(report.bytes_freed, 20);
+        assert!(named.exists(), "a row still names it");
+        assert!(other_set.exists(), "no cleaned set has that prefix");
+        assert!(in_clone.exists(), "clone directories keep their age rule");
     }
 
     /// A `completed` write of the whole set on a new sealed volume `label`.

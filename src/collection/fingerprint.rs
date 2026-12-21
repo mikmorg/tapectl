@@ -172,7 +172,17 @@ pub(super) fn walk_fingerprint(
         let meta = entry
             .metadata()
             .map_err(|e| TapectlError::Other(format!("unreadable: {}: {e}", path.display())))?;
+        // Review 15 Q19 (B6-2, ADR-0012 item 365): a folder is content, by
+        // its path alone, as `snapshot create` compares it; a folder a
+        // directory pattern prunes is listed (it is recorded, empty) and
+        // nothing below it.
         if meta.is_dir() {
+            out.push(FileStamp::folder(
+                crate::volume::index::escape_os(
+                    path.strip_prefix(unit_path).unwrap_or(path).as_os_str(),
+                )
+                .into_owned(),
+            ));
             continue;
         }
         // Issue #49: identical predicate to walk_directory's — see the
@@ -204,7 +214,7 @@ pub(super) fn walk_fingerprint(
 /// Whether the unit's directory is there. `try_exists`, not `is_dir`: EACCES,
 /// EIO or ESTALE on the look is an unreadable unit, never a vanished or clean
 /// one (item 105's rule, as item 358 Q89 applied it to the dotfile).
-pub(super) fn unit_dir_present(unit_path: &Path) -> Result<bool> {
+pub(crate) fn unit_dir_present(unit_path: &Path) -> Result<bool> {
     match unit_path.try_exists() {
         Ok(there) => Ok(there && unit_path.is_dir()),
         Err(e) => Err(TapectlError::Other(format!(
@@ -264,7 +274,9 @@ fn classify_from_walk(
 ) -> Result<Option<PendingUnit>> {
     let estimated_bytes: u64 = fresh.iter().map(|f| f.size_bytes.max(0) as u64).sum();
 
-    let Some((snapshot_id, _version, status)) = content_match::latest_snapshot(conn, unit.id)?
+    // Review 15 Q7 (X4-3): the newest LIVE version, as `snapshot create`
+    // compares against; a unit with none is not archived.
+    let Some((snapshot_id, _version, status)) = content_match::latest_live_snapshot(conn, unit.id)?
     else {
         return Ok(Some(PendingUnit {
             unit: unit.clone(),
@@ -287,7 +299,8 @@ fn classify_from_walk(
         // snapshot is not waiting to be staged (#529): a `created` row has no
         // stage set, so a `stage create` that failed or never ran left the
         // newest content on no tape. (`staged` holds its slices, awaiting a
-        // write; `current` is written; a dead row is not newest content.)
+        // write; `current` is written. A dead row is never compared: the
+        // newest live one is.)
         if status == "created" {
             return Ok(Some(PendingUnit {
                 unit: unit.clone(),
@@ -1157,7 +1170,9 @@ mod tests {
             .into_iter()
             .map(|f| f.path)
             .collect();
-        assert_eq!(paths, ["keep.txt"]);
+        // The pruned folder itself is listed, empty (review 15 Q19): its
+        // path is content, what is under it is not read.
+        assert_eq!(paths, [".cache", "keep.txt"]);
     }
 
     // ── issue #49: shared exclude matcher, walk_directory/walk_fingerprint lockstep ──
@@ -1311,11 +1326,18 @@ mod tests {
         assert_eq!(
             from_fingerprint,
             vec![
+                ".cache".to_string(),
                 ".tapectl-unit.toml".to_string(),
+                "keep".to_string(),
                 "keep/k.txt".to_string(),
+                "src".to_string(),
+                "src/.CACHE".to_string(),
+                "web".to_string(),
                 "web/app.js".to_string(),
+                "web/node_modules".to_string(),
             ],
-            "everything under .cache/ (any case, any depth) and node_modules/ must be gone"
+            "everything under .cache/ (any case, any depth) and node_modules/ must be gone; \
+             each pruned folder itself is kept, empty (review 15 Q19: folders are listed)"
         );
     }
 
@@ -1823,5 +1845,153 @@ pattern = ["*.tmp"]
         )
         .unwrap();
         assert!(classify(&conn, &unit, &[]).unwrap().is_none());
+    }
+
+    /// Review 15 Q7 (X4-3, ADR-0012 item 365): the dirty scan and `snapshot
+    /// create` both compare against the newest LIVE version. With the newest
+    /// released (`reclaimable`) or purged, an unchanged source is clean and
+    /// mints nothing, before the purge and after it; a changed one is dirty
+    /// and mints a new version.
+    #[test]
+    fn a_dead_newest_version_is_judged_by_the_newest_live_one() {
+        let conn = db::open_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("f.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let unit_id = seed_unit(&conn, tmp.path());
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM units WHERE id = ?1",
+                params![unit_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let config = Config::default();
+        crate::staging::snapshot_create(&conn, &name, &config).unwrap();
+        conn.execute("UPDATE snapshots SET status = 'current'", [])
+            .unwrap();
+        // v2: the same content under another mtime, released.
+        std::fs::write(&file, b"hello, a longer edit").unwrap();
+        crate::staging::snapshot_create(&conn, &name, &config).unwrap();
+        conn.execute(
+            "UPDATE snapshots SET status = 'reclaimable' WHERE version = 2",
+            [],
+        )
+        .unwrap();
+        // Back to v1's content (size and mtime).
+        let v1_mtime: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT fv.mtime_ns FROM {} WHERE fv.snapshot_id = 1 AND p.path = 'f.txt'",
+                    crate::db::files::VERSION_FILES
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        std::fs::write(&file, b"hello").unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(v1_mtime as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let unit = crate::db::queries::get_unit_by_name(&conn, &name)
+            .unwrap()
+            .unwrap();
+
+        for stage in ["reclaimable", "purged"] {
+            if stage == "purged" {
+                crate::db::files::delete_version(&conn, 2).unwrap();
+                conn.execute(
+                    "UPDATE snapshots SET status = 'purged' WHERE version = 2",
+                    [],
+                )
+                .unwrap();
+            }
+            assert!(
+                classify(&conn, &unit, &[]).unwrap().is_none(),
+                "{stage}: the source equals v1, the newest live version"
+            );
+            let out = crate::staging::snapshot_create_detailed(&conn, &name, &config).unwrap();
+            assert_eq!((out.version, out.minted), (1, false), "{stage}");
+        }
+        // A changed source still makes a new version, above every row.
+        std::fs::write(&file, b"changed again").unwrap();
+        assert!(classify(&conn, &unit, &[]).unwrap().is_some());
+        let out = crate::staging::snapshot_create_detailed(&conn, &name, &config).unwrap();
+        assert_eq!((out.version, out.minted), (3, true));
+    }
+
+    /// Review 15 Q19 (B6-2, ADR-0012 item 365): folder paths are content.
+    /// A removed empty folder, or one an exclude pattern prunes, makes the
+    /// unit dirty and `snapshot create` mints a new version (before, stage
+    /// create refused "source entry missing" and snapshot create minted
+    /// nothing, forever); an added empty folder does too. A folder whose
+    /// files change is judged by its files, never by its own mtime.
+    #[test]
+    fn an_added_or_removed_folder_makes_a_new_version() {
+        let conn = db::open_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f.txt"), b"hello").unwrap();
+        std::fs::create_dir(tmp.path().join("empty")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(tmp.path().join("node_modules/pkg/i.js"), b"x").unwrap();
+        std::fs::create_dir(tmp.path().join("full")).unwrap();
+        std::fs::write(tmp.path().join("full/a.txt"), b"a").unwrap();
+        let unit_id = seed_unit(&conn, tmp.path());
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM units WHERE id = ?1",
+                params![unit_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let config = Config {
+            defaults: crate::config::DefaultsConfig {
+                global_excludes: vec!["node_modules/".to_string()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let excludes = config.defaults.global_excludes.clone();
+        let current = |conn: &Connection| {
+            conn.execute("UPDATE snapshots SET status = 'current'", [])
+                .unwrap();
+        };
+        crate::staging::snapshot_create(&conn, &name, &config).unwrap();
+        current(&conn);
+        let unit = crate::db::queries::get_unit_by_name(&conn, &name)
+            .unwrap()
+            .unwrap();
+        assert!(
+            classify(&conn, &unit, &excludes).unwrap().is_none(),
+            "clean"
+        );
+        // A file added to a folder moves the folder's mtime: only the file is a change.
+        std::fs::write(tmp.path().join("full/b.txt"), b"b").unwrap();
+        let p = classify(&conn, &unit, &excludes).unwrap().expect("dirty");
+        assert_eq!(p.changes.added, ["full/b.txt"]);
+        assert!(p.changes.modified.is_empty(), "{:?}", p.changes);
+        std::fs::remove_file(tmp.path().join("full/b.txt")).unwrap();
+
+        for (step, change) in [("removed", "empty"), ("pruned removed", "node_modules")] {
+            std::fs::remove_dir_all(tmp.path().join(change)).unwrap();
+            let p = classify(&conn, &unit, &excludes)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{step}: a removed folder is a change"));
+            assert_eq!(p.changes.removed, [change], "{step}");
+            let out = crate::staging::snapshot_create_detailed(&conn, &name, &config).unwrap();
+            assert!(out.minted, "{step}: a new version");
+            current(&conn);
+        }
+        std::fs::create_dir(tmp.path().join("2027")).unwrap();
+        let p = classify(&conn, &unit, &excludes)
+            .unwrap()
+            .expect("an added empty folder is a change");
+        assert_eq!(p.changes.added, ["2027"]);
+        let out = crate::staging::snapshot_create_detailed(&conn, &name, &config).unwrap();
+        assert!(out.minted);
     }
 }

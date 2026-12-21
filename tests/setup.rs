@@ -633,6 +633,47 @@ fn setup_dry_run_on_a_kept_config_with_a_collection_does_not_panic() {
     assert!(stdout.contains("collection photos"), "{stdout}");
 }
 
+/// Review 15 Q5 (UX3-5, ADR-0012 item 365): setup asks for two places "so
+/// one copy survives", so it writes them to `[defaults] copies_at`, one copy
+/// at each, and audit's `location_presence` holds every unit to them. A dry
+/// run says it would; one place writes no target.
+#[test]
+fn setup_writes_its_two_places_to_copies_at() {
+    let w = World::new();
+    let mut args = w.setup_args();
+    args.retain(|a| a != "--yes");
+    args.push("--dry-run".into());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (stdout, _) = assert_ok(&w.tapectl(&args), "setup --dry-run");
+    assert!(
+        stdout.contains("would set defaults.copies_at.home = 1")
+            && stdout.contains("would set defaults.copies_at.offsite = 1"),
+        "{stdout}"
+    );
+
+    assert_ok(&w.setup(&[]), "setup --yes");
+    let config = tapectl::config::Config::load(&w.home().join("config.toml")).unwrap();
+    let want: BTreeMap<String, i64> = [("home".to_string(), 1), ("offsite".to_string(), 1)]
+        .into_iter()
+        .collect();
+    assert_eq!(config.defaults.copies_at, want);
+    assert_eq!(
+        config.defaults.min_copies, 2,
+        "the copy floor does not move"
+    );
+
+    let one = World::new();
+    assert_ok(
+        &one.setup(&["--location", "vault"]),
+        "setup --location vault",
+    );
+    let config = tapectl::config::Config::load(&one.home().join("config.toml")).unwrap();
+    assert!(
+        config.defaults.copies_at.is_empty(),
+        "one place is no target"
+    );
+}
+
 /// #599 9-2: one `--location` is one place; the printed copy 2 is not
 /// shelved beside copy 1, and setup says a second place is missing.
 #[test]

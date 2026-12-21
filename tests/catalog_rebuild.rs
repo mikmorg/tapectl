@@ -1965,6 +1965,79 @@ fn a_damaged_primary_and_a_backup_damaged_in_its_stanzas_fail_the_rebuild() {
     );
 }
 
+/// Review 15 Q12 (SC2-1, ADR-0012 item 365): a tape that gives a unit the
+/// catalog holds (by uuid) another name or owner is reported, both sides,
+/// and the catalog is left as it is; the control, a re-run over an
+/// unchanged catalog, reports nothing.
+#[test]
+fn a_tape_that_disagrees_on_a_units_name_or_owner_is_reported_not_applied() {
+    let mut vol = build_sealed_volume(true);
+    let dir = tempfile::tempdir().unwrap();
+    let conn = fresh_db(dir.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let secret = vol.operator_secret.clone();
+    rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
+    let again = rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
+    assert!(again.units_disagreeing.is_empty(), "{again:?}");
+
+    let (uuid, name, tenant): (String, String, String) = conn
+        .query_row(
+            "SELECT u.uuid, u.name, t.name FROM units u JOIN tenants t ON t.id = u.tenant_id
+             ORDER BY u.id LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    conn.execute(
+        "INSERT INTO tenants (name, is_operator, status) VALUES ('newowner', 0, 'active')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE units SET name = 'renamed', tenant_id = (SELECT id FROM tenants
+                                                        WHERE name = 'newowner')
+         WHERE uuid = ?1",
+        rusqlite::params![uuid],
+    )
+    .unwrap();
+
+    let report = rebuild(&conn, &mut vol, &secret, scratch.path()).unwrap();
+
+    assert_eq!(report.units_disagreeing.len(), 1, "{report:?}");
+    let d = &report.units_disagreeing[0];
+    assert_eq!(
+        (
+            d.uuid.as_str(),
+            d.catalog_name.as_str(),
+            d.tape_name.as_str(),
+            d.catalog_tenant.as_str(),
+            d.tape_tenant.as_deref()
+        ),
+        (
+            uuid.as_str(),
+            "renamed",
+            name.as_str(),
+            "newowner",
+            Some(tenant.as_str())
+        )
+    );
+    assert!(
+        d.describe().contains("tapectl tenant reassign"),
+        "{}",
+        d.describe()
+    );
+    // Left as the catalog has it.
+    let kept: (String, String) = conn
+        .query_row(
+            "SELECT u.name, t.name FROM units u JOIN tenants t ON t.id = u.tenant_id
+             WHERE u.uuid = ?1",
+            rusqlite::params![uuid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(kept, ("renamed".to_string(), "newowner".to_string()));
+}
+
 /// Idempotence is the property that makes a rebuild safe to run across a
 /// shelf of cartridges, twice, in any order.
 #[test]

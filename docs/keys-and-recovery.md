@@ -964,7 +964,11 @@ is the same procedure for a service-user host.
    list, or listed but not `sealed`, needs the rebuild (for one listed as
    `initialized`, see runbook D's last bullet). When in doubt, rebuild every
    cartridge: rebuilding a tape the catalog already has is safe. One cartridge
-   at a time, in any order. `--label` is a wrong-tape guard:
+   at a time, in any order, with one exception: a unit's name and owner are
+   the first tape's, so a later tape written before or after a `unit rename` or
+   `tenant reassign` that disagrees is reported (`disagrees:`, `--json`
+   `units_disagreeing`) and the rebuild exits 1, the catalog left as it is.
+   Settle each by hand, by the newer tape. `--label` is a wrong-tape guard:
    ```bash
    tapectl catalog rebuild --from-volume --key escrow.key --device "$TAPE" --label L8-0002
    ```
@@ -1212,7 +1216,12 @@ tapectl audit
   The backup carries the key rows, so `restore` knows whose each file is.
 - **A backup is only as new as the last copy taken.** For each volume sealed
   after the backup was taken, run `catalog rebuild --from-volume` as in runbook C,
-  step 7. If the backup was taken while a volume was still `initialized` (after
+  step 7. When the backup still holds that write's staging (the version reads
+  `staged` and `stage list` shows its set), run a full `tapectl volume verify
+  <label>` on the rebuilt volume before `stage clean` or the next write's
+  release frees that staging: the rebuild records the volume as sealed from its
+  seal alone, and a quarantine the lost catalog had recorded (a failed full
+  confirm or verify in the hours before the loss) is not on the tape. If the backup was taken while a volume was still `initialized` (after
   `volume init`, before `volume write`), the rebuild attaches the tape's units to
   that row but leaves its status alone and says so: until sealed, nothing on it
   counts as a copy. `volume resume` seals it, after a full verify (ADR-0012,
@@ -1226,10 +1235,12 @@ tapectl audit
 
   Resume adopts the volume only when File 0's uuid is this volume's, a seal
   marker binds the front index, a passing full verify is recorded after the
-  rebuild, and every slice hash in the front index is the one this catalog
+  rebuild (a re-run of the rebuild that recorded nothing is logged as
+  `catalog_rebuild_unchanged` and does not void that verify), and every slice hash in the front index is the one this catalog
   recorded when it staged that slice. Otherwise it names the first condition
   that failed. A slice the backup never staged (the backup predates `stage
-  create`) can never satisfy the last condition, so a backup at the end of every
+  create`), or one of a staging the backup caught unfinished, can never satisfy
+  the last condition, so a backup at the end of every
   write session is still the better habit
   (`sudo systemctl start tapectl-backup.service` on a timer install).
 

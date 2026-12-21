@@ -399,11 +399,12 @@ fn staged_match(
         )));
     }
 
-    let mut catalog: std::collections::BTreeMap<i64, (String, String, i64)> =
-        std::collections::BTreeMap::new();
-    let rows: Vec<(i64, String, String, i64)> = conn
+    type Staged = (String, String, i64, String);
+    let mut catalog: std::collections::BTreeMap<i64, Staged> = std::collections::BTreeMap::new();
+    let rows: Vec<(i64, String, String, i64, String)> = conn
         .prepare(
-            "SELECT CAST(wp.position AS INTEGER), sl.sha256_encrypted, ss.origin, ss.id
+            "SELECT CAST(wp.position AS INTEGER), sl.sha256_encrypted, ss.origin, ss.id,
+                    ss.status
              FROM write_positions wp
              JOIN writes w ON w.id = wp.write_id
              JOIN stage_slices sl ON sl.id = wp.stage_slice_id
@@ -411,12 +412,12 @@ fn staged_match(
              WHERE w.volume_id = ?1",
         )?
         .query_map(params![volume_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for (position, sha, origin, stage_set_id) in rows {
+    for (position, sha, origin, stage_set_id, set_status) in rows {
         if catalog
-            .insert(position, (sha, origin, stage_set_id))
+            .insert(position, (sha, origin, stage_set_id, set_status))
             .is_some()
         {
             return Ok(Err(format!(
@@ -432,7 +433,7 @@ fn staged_match(
                 "the front index records no hash for the slice at file {position}"
             )));
         };
-        let Some((staged_sha, origin, stage_set_id)) = catalog.get(position) else {
+        let Some((staged_sha, origin, stage_set_id, set_status)) = catalog.get(position) else {
             return Ok(Err(format!(
                 "the slice at file {position} is attached to nothing this catalog staged \
                  (no slice of this volume is recorded at that position)"
@@ -443,6 +444,18 @@ fn staged_match(
                 "the slice at file {position} belongs to stage set {stage_set_id}, which the \
                  rebuild made from the tape itself (origin `{origin}`): this catalog never \
                  staged it"
+            )));
+        }
+        // Review 15 Q4 (G2-2, ADR-0012 item 365): only a finished staging
+        // recorded its every slice. A set a backup caught mid-staging (left
+        // `failed` when the catalog opened) had its missing slices filled in
+        // by the rebuild from the tape's own MANIFEST, and those compare the
+        // tape with itself.
+        if set_status != "staged" && set_status != "cleaned" {
+            return Ok(Err(format!(
+                "the slice at file {position} belongs to stage set {stage_set_id}, which this \
+                 catalog never finished staging (status `{set_status}`): its slice hashes \
+                 are not all ones this catalog staged"
             )));
         }
         if staged_sha != tape_sha {
@@ -1597,6 +1610,68 @@ mod tests {
             "{verdict:?}"
         );
         assert_refused_untouched(&lost, &verdict);
+    }
+
+    /// Review 15 Q4 (G2-2, ADR-0012 item 365): a stage set this catalog
+    /// never finished staging (a backup caught it mid-staging, so it opened
+    /// `failed`) had its missing slices filled in from the tape by the
+    /// rebuild; those compare the tape with itself, and it is refused.
+    #[test]
+    fn condition_3_refuses_a_stage_set_this_catalog_never_finished_staging() {
+        let mut lost = Lost::ready();
+        lost.conn
+            .execute("UPDATE stage_sets SET status = 'failed'", [])
+            .unwrap();
+        let verdict = lost.adopt();
+        assert!(
+            matches!(&verdict, LostAdoption::NotWhatThisCatalogStaged { why }
+                if why.contains("never finished staging")),
+            "{verdict:?}"
+        );
+        assert_refused_untouched(&lost, &verdict);
+    }
+
+    /// Review 15 Q4 (B4b-5, ADR-0012 item 365): a re-run of the rebuild that
+    /// records nothing logs its own event, so the full verify taken after
+    /// the first rebuild still adopts. The ledger keeps the re-run.
+    #[test]
+    fn a_rebuild_rerun_that_changes_nothing_keeps_the_verify_anchor() {
+        let mut lost = Lost::ready();
+        // The re-run, after the verify.
+        let scratch = tempfile::tempdir().unwrap();
+        let identity: crate::crypto::identity::AnyIdentity = lost.operator_secret.parse().unwrap();
+        let again = crate::volume::rebuild::rebuild_from_store(
+            &lost.conn,
+            &mut lost.store,
+            &[identity],
+            Some(LABEL),
+            "recovered",
+            Some("lto0"),
+            scratch.path(),
+            "memstore",
+            ContactSite::new(
+                cfg(),
+                Operation::CatalogRebuild,
+                "memstore",
+                Medium::NoBackend,
+            ),
+        )
+        .unwrap();
+        assert!(again.is_noop(), "{again:?}");
+        let actions: Vec<String> = lost
+            .conn
+            .prepare("SELECT action FROM events WHERE action LIKE 'catalog_rebuild%' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(actions, ["catalog_rebuild", "catalog_rebuild_unchanged"]);
+        let verdict = lost.adopt();
+        assert!(
+            matches!(verdict, LostAdoption::Adopted { .. }),
+            "{verdict:?}"
+        );
     }
 
     #[test]

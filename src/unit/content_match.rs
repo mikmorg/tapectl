@@ -46,6 +46,18 @@ pub(crate) struct FileStamp {
     pub(crate) mtime_ns: Option<i64>,
 }
 
+impl FileStamp {
+    /// A folder's stamp: its path alone, on both sides of a comparison
+    /// (review 15 Q19, B6-2, ADR-0012 item 365).
+    pub(crate) fn folder(path: String) -> FileStamp {
+        FileStamp {
+            path,
+            size_bytes: 0,
+            mtime_ns: None,
+        }
+    }
+}
+
 /// Specific added/removed/modified paths behind a content mismatch. Empty
 /// means "matches" — a brand new unit (nothing recorded yet) is never
 /// represented by this type at all; that's the caller's `None`/`New` case.
@@ -167,12 +179,42 @@ pub(crate) fn latest_snapshot(
         .optional()?)
 }
 
-/// `snapshot_id`'s recorded `(path, size_bytes, mtime_ns)` for every
-/// non-directory row, sorted by path.
+/// The unit's newest LIVE snapshot (`created`, `staged` or `current`), if
+/// any: `(id, version, status)`. What the Dirty scan
+/// (`collection::fingerprint::classify`) and the minting short-circuit
+/// (`staging::snapshot_create`) both compare a walk against (review 15 Q7,
+/// X4-3, ADR-0012 item 365): a released (`reclaimable`) or `purged` newest
+/// row is not the unit's content, so an unchanged source matches the newest
+/// live version whatever was released above it, and a purge (which deletes
+/// the released version's file rows) changes no verdict. A new version is
+/// still numbered above every row, dead ones included.
+pub(crate) fn latest_live_snapshot(
+    conn: &Connection,
+    unit_id: i64,
+) -> Result<Option<(i64, i64, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, version, status FROM snapshots
+             WHERE unit_id = ?1 AND status IN ('created', 'staged', 'current')
+             ORDER BY version DESC LIMIT 1",
+            params![unit_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?)
+}
+
+/// `snapshot_id`'s recorded `(path, size_bytes, mtime_ns)` for every row,
+/// sorted by path. A folder is its path alone ([`FileStamp::folder`]):
+/// adding or removing one is a change, and its own size and mtime (which
+/// move whenever an entry inside it does) never are (review 15 Q19, B6-2,
+/// ADR-0012 item 365).
 fn recorded_stamps(conn: &Connection, snapshot_id: i64) -> Result<Vec<FileStamp>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT p.path, fv.size_bytes, fv.mtime_ns FROM {}
-         WHERE fv.snapshot_id = ?1 AND fv.kind <> 0",
+        "SELECT p.path,
+                CASE WHEN fv.kind = 0 THEN 0 ELSE fv.size_bytes END,
+                CASE WHEN fv.kind = 0 THEN NULL ELSE fv.mtime_ns END
+         FROM {}
+         WHERE fv.snapshot_id = ?1",
         crate::db::files::VERSION_FILES
     ))?;
     let mut rows: Vec<FileStamp> = stmt

@@ -14,7 +14,7 @@ A stage set is released once it has a completed write and its unit is not below 
 \fB\-\-force\fR
 Release unwritten sets and units below their copy floor too
 
-Releases every staged set in scope, not just those with completed writes, and a unit\*(Aqs staged data that a bare `stage clean` would retain for being below its copy floor (the larger of its policy\*(Aqs min_copies and the sum of its copies_at targets, times the tape\-only multiplier for a tape\-only unit). It never releases a set a live write session or a pending `volume rewrite` is using.
+Releases every staged set in scope, not just those with completed writes, and a unit\*(Aqs staged data that a bare `stage clean` would retain for being below its copy floor (the larger of its policy\*(Aqs min_copies and the sum of its copies_at targets, times the tape\-only multiplier for a tape\-only unit). It never releases a set a live write session or a pending `volume rewrite` is using. Without `\-\-unit` it also keeps a set an interrupted write session or a span in progress still needs; name its unit (and version) to release it.
 .TP
 \fB\-\-unit\fR \fI<UNIT>\fR
 Only this unit\*(Aqs staged sets (repeat it for several)
