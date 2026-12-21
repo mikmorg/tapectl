@@ -387,7 +387,8 @@ From the top:
   collection's, `snapshot create` otherwise); staged or under-copied units (the
   one copy loop, `volume write <NEW-LABEL> --init --full-confirm --move-to
   <location>`); a volume to verify. With nothing due it says `next: nothing to
-  do`.
+  write or verify`, and points at `tapectl audit`, which judges places, keys,
+  drills and tapes.
 
 `--json` gives the same as one document, with the next commands under `next`.
 `status` exits 0 when it read the catalog, 2 when it could not (not
