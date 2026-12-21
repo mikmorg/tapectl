@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use tracing::{info, warn};
 
 use crate::config::{Config, TapectlPaths};
@@ -2817,7 +2817,7 @@ fn select(
     // and read across cartridges (`volume-format-v3.md` §5.3). A set the tape
     // was planned to take and did not (ADR-0012 item 288) has no row.
     let mut stmt = conn.prepare(&format!(
-        "SELECT DISTINCT s.version, ss.id, w.status, v.ended_after
+        "SELECT DISTINCT s.version, ss.id, w.status, v.ended_after, v.status
          FROM writes w
          JOIN stage_sets ss ON ss.id = w.stage_set_id
          JOIN snapshots s ON s.id = ss.snapshot_id
@@ -2836,15 +2836,35 @@ fn select(
                 r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<i64>>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     if candidates.is_empty() {
+        // Review 15 #39 (X4-2): a label the catalog does not know is
+        // `VolumeNotFound`, with its did-you-mean, not "no data on it". Asked
+        // only here, on the refusal, so a restore's statements stay as many.
+        if queries::volume_id(conn, volume_label)?.is_none() {
+            return Err(TapectlError::VolumeNotFound(volume_label.to_string()));
+        }
         return Err(TapectlError::Other(format!(
             "no data for unit \"{unit_name}\" on volume \"{volume_label}\""
         )));
     }
+    // Review 15 #39 (X4-5): an erased volume keeps its `writes` rows, but its
+    // bytes are gone; refused here, before any drive, so a dry run does not
+    // say "would restore" a tape that holds nothing.
+    if candidates
+        .iter()
+        .any(|c| crate::policy::coverage::status_is_erased(&c.4))
+    {
+        return Err(erased_volume(volume_label));
+    }
+    let candidates: Vec<(i64, i64, String, Option<i64>)> = candidates
+        .into_iter()
+        .map(|(v, set, status, ended, _)| (v, set, status, ended))
+        .collect();
 
     // The versions this volume holds whole: what `--version` may name.
     let mut versions_on_volume: Vec<i64> = candidates
@@ -2930,6 +2950,15 @@ fn select(
     })
 }
 
+/// The refusal of a restore from a volume the catalog records as erased
+/// (review 15 #39, X4-5): its rows remain, its bytes do not.
+fn erased_volume(volume_label: &str) -> TapectlError {
+    TapectlError::Other(format!(
+        "volume \"{volume_label}\" was erased; its bytes are gone. Restore from another \
+         copy (`tapectl catalog locate <unit>` lists them). Nothing was read from tape."
+    ))
+}
+
 /// Every unit with a live copy on `volume_label` — written slices of a
 /// completed write or a range (item 266), the predicate
 /// [`select_write_positions`] reads by, so
@@ -2937,16 +2966,28 @@ fn select(
 /// the order its first slice lies on the tape. `restore volume`'s default
 /// set (ADR-0012 2026-10-06 item 23, issue #398).
 ///
-/// Not gated on the volume's status or condition: a quarantined or retired
-/// tape can be the only copy left, and reading it is the operator's call,
-/// exactly as with `restore unit`. Refused when the catalog has no such
-/// volume or nothing on it, so an empty set never reaches the drive.
+/// Not gated on the volume's condition, nor on a retired status: a
+/// quarantined or retired tape can be the only copy left, and reading it is
+/// the operator's call, exactly as with `restore unit`. Refused when the
+/// catalog has no such volume (`VolumeNotFound`), when it was erased (its
+/// bytes are gone, review 15 #39), or when nothing is on it, so an empty set
+/// never reaches the drive.
 pub fn units_on_volume(conn: &Connection, volume_label: &str) -> Result<Vec<String>> {
-    let known: Option<i64> = queries::volume_id(conn, volume_label)?;
-    if known.is_none() {
-        return Err(TapectlError::Other(format!(
-            "no volume \"{volume_label}\" in the catalog. Nothing was read from tape."
-        )));
+    // Review 15 #39 (X4-2, X4-5): an unknown label is `VolumeNotFound`, and
+    // an erased volume, whose bytes are gone, is refused before the drive.
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM volumes WHERE label = ?1",
+            params![volume_label],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match status.as_deref() {
+        None => return Err(TapectlError::VolumeNotFound(volume_label.to_string())),
+        Some(s) if crate::policy::coverage::status_is_erased(s) => {
+            return Err(erased_volume(volume_label))
+        }
+        Some(_) => {}
     }
     let mut stmt = conn.prepare(&format!(
         "SELECT u.name, MIN(CAST(wp.position AS INTEGER)) AS first
@@ -3666,14 +3707,54 @@ mod tests {
             assert!(err.contains("1, 2"), "{err}");
         }
 
-        /// A unit with nothing on the volume keeps its old message.
+        /// A unit with nothing on a volume the catalog knows keeps its old
+        /// message.
         #[test]
         fn a_unit_with_nothing_on_the_volume_says_so() {
             let f = two_versions_on_one_volume();
+            f.conn
+                .execute(
+                    "INSERT INTO volumes (label, backend_type, backend_name, media_type,
+                                          capacity_bytes, status)
+                     VALUES ('ELSEWHERE', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed')",
+                    [],
+                )
+                .unwrap();
             let err = select_write_positions(&f.conn, "big", "ELSEWHERE", None)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("no data for unit \"big\""), "{err}");
+        }
+
+        /// Review 15 #39 (X4-2, X4-5): a label the catalog does not know is
+        /// `VolumeNotFound` (with its did-you-mean), in `restore unit/file
+        /// --from` and in `restore volume`; an erased volume is refused
+        /// before the drive, dry run included, because its bytes are gone.
+        #[test]
+        fn an_unknown_or_erased_volume_is_refused_before_the_tape() {
+            let f = two_versions_on_one_volume();
+            let err = select_write_positions(&f.conn, "big", "VOL-PM9", None).unwrap_err();
+            assert!(matches!(err, TapectlError::VolumeNotFound(_)), "{err:?}");
+            let err = units_on_volume(&f.conn, "VOL-PM9").unwrap_err();
+            assert!(matches!(err, TapectlError::VolumeNotFound(_)), "{err:?}");
+
+            // Positive control: the volume reads before it is erased.
+            select_write_positions(&f.conn, "big", "VOL-PM4", None).unwrap();
+            units_on_volume(&f.conn, "VOL-PM4").unwrap();
+            f.conn
+                .execute("UPDATE volumes SET status = 'erased' WHERE label = 'VOL-PM4'", [])
+                .unwrap();
+            for err in [
+                select_write_positions(&f.conn, "big", "VOL-PM4", None)
+                    .unwrap_err()
+                    .to_string(),
+                units_on_volume(&f.conn, "VOL-PM4").unwrap_err().to_string(),
+            ] {
+                assert!(
+                    err.contains("volume \"VOL-PM4\" was erased; its bytes are gone"),
+                    "{err}"
+                );
+            }
         }
 
         /// The unreachable-through-the-CLI tie (two stage sets of ONE version

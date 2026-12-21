@@ -755,6 +755,13 @@ pub fn status_holds_slices(status: &str) -> bool {
     HOLDS_SLICES.contains(&status)
 }
 
+/// A volume status read as a value: `status` says the volume was erased, its
+/// rows kept and its bytes gone (review 15 #39, X4-5: restore refuses one
+/// before the drive). The one Rust spelling of that test.
+pub fn status_is_erased(status: &str) -> bool {
+    status == "erased"
+}
+
 /// `{write_alias}`'s status is one whose slices can count: `completed` or
 /// `range`.
 pub fn holds_slices(write_alias: &str) -> String {

@@ -1778,27 +1778,20 @@ fn for_location_json(
 /// moved into); the mover itself, through [`post_seal::follow`], still decides the
 /// move and reports whatever else it finds as a warning.
 pub(crate) fn check_move_destination(conn: &Connection, location: &str) -> Result<()> {
-    use rusqlite::OptionalExtension;
     let name = location.trim();
-    let kind: Option<String> = conn
-        .query_row("SELECT kind FROM locations WHERE name = ?1", [name], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    match kind.as_deref() {
-        Some("warehouse") => Err(TapectlError::Other(format!(
+    let (_, kind) = crate::location::find(conn, name).map_err(|e| match e {
+        TapectlError::Other(refusal) => {
+            TapectlError::Other(format!("--move-to {refusal}. Nothing was written."))
+        }
+        other => other,
+    })?;
+    if kind == "warehouse" {
+        return Err(TapectlError::Other(format!(
             "--move-to \"{name}\" is a warehouse location, and a physical cartridge cannot be \
              moved into one. Nothing was written."
-        ))),
-        Some(_) => Ok(()),
-        None => {
-            let known = crate::location::known_location_names(conn)?;
-            let list = crate::location::known_locations_hint(&known);
-            Err(TapectlError::Other(format!(
-                "--move-to location \"{name}\" not found ({list}). Nothing was written."
-            )))
-        }
+        )));
     }
+    Ok(())
 }
 
 /// The human lines for [`MoveAfterWrite`], printed after the staging lines
@@ -3162,6 +3155,8 @@ pub fn run(
                      volume to know what would be read.",
                 ));
             }
+            // Review 15 #39: a typo is refused before the drive is reached.
+            recovery::refuse_before_tape(conn, from, Some(unit))?;
             let device = read_device(config, device.as_deref())?;
             // Issue #166: same fact check as `Identify`, before the store
             // is opened.
@@ -3365,6 +3360,8 @@ pub fn run(
                      to know which slices are still live.",
                 ));
             }
+            // Review 15 #39: a typo is refused before the drive is reached.
+            recovery::refuse_before_tape(conn, label, None)?;
             let device = read_device(config, device.as_deref())?;
             // Issue #166: same fact check as `Identify`, before the store
             // is opened.
@@ -3484,6 +3481,8 @@ pub fn run(
             // Interactive: run all 3 steps. Strict resolution (ADR-0010):
             // step 2 writes, so this needs a real backend even though step 1
             // only reads.
+            // Review 15 #39: a typo is refused before the drive is reached.
+            recovery::refuse_before_tape(conn, label, None)?;
             let device = write_device(config, device.as_deref())?;
             // Issue #358: ONE drive serves both steps, so someone must swap
             // cartridges between them. With no terminal nobody can, and the
@@ -3873,14 +3872,7 @@ fn run_deposit(conn: &Connection, command: &DepositCommands, globals: Globals) -
             // T8: trimmed as `volume move`'s destination is (#231), and only
             // "no row" is "not found"; any other error is the catalog's.
             let to = to.trim();
-            let (loc_id, kind): (i64, String) = conn
-                .query_row(
-                    "SELECT id, kind FROM locations WHERE name = ?1",
-                    params![to],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?
-                .ok_or_else(|| TapectlError::Other(format!("location \"{to}\" not found")))?;
+            let (loc_id, kind) = crate::location::find(conn, to)?;
 
             if kind != "warehouse" {
                 return Err(TapectlError::Other(format!(
@@ -7573,6 +7565,49 @@ mod tests {
             assert!(!init && move_to.is_none(), "both default off");
         }
 
+        /// Review 15 #39 (X4-1): `volume read-slices` and `volume
+        /// compact-read` refuse an unknown label, and read-slices an unknown
+        /// unit, before the drive is reached, as `volume verify` and the
+        /// restore family do (#406): the device here does not exist, so any
+        /// other answer means the drive was tried first.
+        #[test]
+        fn the_recovery_reads_refuse_a_typo_before_the_drive() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conn = crate::db::open_memory().unwrap();
+            let config = drive_config(dir.path());
+            let paths = TapectlPaths::new(dir.path().join("home"));
+            let device = Some("/nonexistent/tapectl-438-nst".to_string());
+            for cmd in [
+                VolumeCommands::ReadSlices {
+                    unit: "photos".into(),
+                    from: "NO-SUCH".into(),
+                    version: None,
+                    device: device.clone(),
+                },
+                VolumeCommands::CompactRead {
+                    label: "NO-SUCH".into(),
+                    device: device.clone(),
+                },
+            ] {
+                let err = run(&conn, &paths, &config, &cmd, Globals::default()).unwrap_err();
+                assert!(matches!(err, TapectlError::VolumeNotFound(_)), "{err:?}");
+            }
+            conn.execute(
+                "INSERT INTO volumes (label, backend_type, backend_name, media_type, capacity_bytes, status)
+                 VALUES ('L6-0001', 'lto', 'lto0', 'LTO-6', 2500000000000, 'sealed')",
+                [],
+            )
+            .unwrap();
+            let cmd = VolumeCommands::ReadSlices {
+                unit: "photoz".into(),
+                from: "L6-0001".into(),
+                version: None,
+                device,
+            };
+            let err = run(&conn, &paths, &config, &cmd, Globals::default()).unwrap_err();
+            assert!(matches!(err, TapectlError::UnitNotFound(_)), "{err:?}");
+        }
+
         fn drive_config(dir: &std::path::Path) -> Config {
             let mut c = config(dir, 2);
             c.backends.lto.push(crate::config::LtoBackendConfig {
@@ -9002,6 +9037,8 @@ mod tests {
             ));
             let err = add(&conn, "L6-0003", "nowhere").unwrap_err().to_string();
             assert!(err.contains("location \"nowhere\" not found"), "{err}");
+            // Review 15 #39 (X4-6): with the known locations, as everywhere.
+            assert!(err.contains("(known locations: "), "{err}");
         }
 
         #[test]
