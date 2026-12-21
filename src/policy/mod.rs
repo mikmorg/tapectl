@@ -265,10 +265,13 @@ pub fn resolve(conn: &Connection, config: &Config, unit: &Unit) -> Result<Resolv
         if let Some(v) = encrypt {
             policy.encrypt = v != 0;
         }
+        // ADR-0012 item 365 (Q18, amending item 287): a layer that names
+        // its algorithm names its level with it; with none, the level is
+        // that algorithm's default, never a level set for another one.
         if let Some(v) = compression {
             policy.compression = v;
-        }
-        if compression_level.is_some() {
+            policy.compression_level = compression_level;
+        } else if compression_level.is_some() {
             policy.compression_level = compression_level;
         }
         if let Some(v) = checksum_mode {
@@ -464,11 +467,13 @@ pub fn resolve(conn: &Connection, config: &Config, unit: &Unit) -> Result<Resolv
                         }
                     })?;
                     policy.compression = v;
-                }
-                // Item 287: beside `compression`, the most specific layer
-                // that sets it winning; its range is the resolved
-                // algorithm's, judged where a slice is packed.
-                if section.compression_level.is_some() {
+                    // Item 365 (Q18): the algorithm named here takes this
+                    // layer's level, or its own default.
+                    policy.compression_level = section.compression_level;
+                } else if section.compression_level.is_some() {
+                    // Item 287: beside `compression`, the most specific
+                    // layer that sets it winning; its range is the resolved
+                    // algorithm's, judged where a slice is packed.
                     policy.compression_level = section.compression_level;
                 }
                 if let Some(v) = section.slice_size {
@@ -970,6 +975,60 @@ slice_size = "500M"
         assert_eq!(p.checksum_mode, "sha256_on_archive");
         assert_eq!(p.compression, "gzip");
         assert_eq!(p.slice_size, 500 * 1024 * 1024);
+    }
+
+    /// ADR-0012 item 365 (Q18, review 15 SC3-4, amending item 287): a layer
+    /// that sets `compression` without `compression_level` resets the level
+    /// to that algorithm's own default (`None`), so `[defaults]`' zstd 19 is
+    /// never judged against an archive set's or a dotfile's gzip. A layer that
+    /// sets both keeps its level; a layer that sets only a level keeps the
+    /// algorithm it inherits.
+    #[test]
+    fn a_layer_setting_compression_alone_resets_the_level_to_its_default() {
+        let conn = fresh_conn();
+        let mut config = Config::default();
+        config.defaults.compression = "zstd".into();
+        config.defaults.compression_level = Some(19);
+        conn.execute(
+            "INSERT INTO archive_sets (name, compression) VALUES ('fast', 'gzip')",
+            [],
+        )
+        .unwrap();
+        let fast = conn.last_insert_rowid();
+        let p = resolve(&conn, &config, &make_unit(Some(fast), None)).unwrap();
+        assert_eq!(p.compression, "gzip");
+        assert_eq!(p.compression_level, None, "the set's algorithm, at its default");
+
+        // The control: a set that names both keeps its level, and one that
+        // names only a level keeps [defaults]' algorithm with it.
+        conn.execute(
+            "INSERT INTO archive_sets (name, compression, compression_level) \
+             VALUES ('both', 'xz', 9)",
+            [],
+        )
+        .unwrap();
+        let both = conn.last_insert_rowid();
+        let p = resolve(&conn, &config, &make_unit(Some(both), None)).unwrap();
+        assert_eq!((p.compression.as_str(), p.compression_level), ("xz", Some(9)));
+        conn.execute(
+            "INSERT INTO archive_sets (name, compression_level) VALUES ('level', 5)",
+            [],
+        )
+        .unwrap();
+        let level = conn.last_insert_rowid();
+        let p = resolve(&conn, &config, &make_unit(Some(level), None)).unwrap();
+        assert_eq!((p.compression.as_str(), p.compression_level), ("zstd", Some(5)));
+
+        // The dotfile layer the same: gzip alone under the set's xz 9.
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join(".tapectl-unit.toml"),
+            "[policy]\ncompression = \"gzip\"\n",
+        )
+        .unwrap();
+        let unit = make_unit(Some(both), Some(tmp.path().to_str().unwrap().to_string()));
+        let p = resolve(&conn, &config, &unit).unwrap();
+        assert_eq!((p.compression.as_str(), p.compression_level), ("gzip", None));
     }
 
     /// ADR-0006 / issue #73: `warehouse_copies` resolves through the same
