@@ -168,7 +168,7 @@ if part "Create $BACKUP (tapectl, 0700)?"; then run sudo install -d -o "$SVC" -g
 hdr "6  Packages"
 # gzip, xz-utils and zstd: the decompressors step 4's `cargo test` runs (tests/test_dependencies.rs)
 # and the heir's RESTORE.sh needs for a compressed staging; 1.x never needed zstd (ADR-0012 item 341, OPS-3).
-PKGS=(mtx build-essential libacl1-dev libattr1-dev gzip xz-utils zstd acl)
+PKGS=(mtx build-essential libacl1-dev libattr1-dev gzip xz-utils zstd acl attr python3)
 MISSING=(); for p in "${PKGS[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep "ok installed" >/dev/null || MISSING+=("$p"); done
 if [ "${#MISSING[@]}" = 0 ]; then ok "all present"
 elif part "apt-get install ${MISSING[*]}?"; then run sudo apt-get install -y "${MISSING[@]}"; fi
