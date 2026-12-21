@@ -1759,7 +1759,7 @@ hdr 4 "The ungated test suite"
 skip_if || {
 if [ "$SKIP_TESTS" = 1 ]; then note "--skip-tests"; else
 explain <<'EOF'
-`cargo test` runs the ungated suite (about 4,600 tests), which needs no tape and no mhvtl — only a GNU tar at the floor (step 2). It proves this machine's tar, filesystem and toolchain behave the way the suite expects. Two to three minutes.
+`cargo test` runs the ungated suite (about 5,700 tests), which needs no tape and no mhvtl — only what step 2 checks for it: a GNU tar at the floor, `setfacl` and `getfacl` (acl), `setfattr` and `getfattr` (attr), `gzip`, `xz` and `zstd` (tests/test_dependencies.rs names each). It proves this machine's tar, filesystem and toolchain behave the way the suite expects. Two to three minutes.
 EOF
 if confirm "Run cargo test now?"; then toolchain_check; ( cd "$REPO" && PATH="$(tar_path_prefix)$PATH" run flock -w 1200 -E 99 "$BUILD_LOCK" cargo test </dev/null ) || die "the suite is red on this machine (exit 99 = timed out waiting for the build lock) — stop here and look"; ok "suite green"; fi
 fi
