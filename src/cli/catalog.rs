@@ -640,7 +640,7 @@ fn dispatch(
         } => {
             // The query is a name's bytes as typed; the catalog keeps a path
             // escaped (§1.5; ADR-0012 item 297), so it is searched so.
-            let rows = search_typed(conn, pattern, *limit, *all_versions)?;
+            let (rows, cut) = search_page(conn, pattern, *limit, *all_versions)?;
             let pattern = crate::volume::index::escape_os(pattern);
 
             if json_output {
@@ -651,7 +651,7 @@ fn dispatch(
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&json).unwrap());
-            } else if rows.is_empty() {
+            } else if rows.is_empty() && !cut {
                 println!("no files matching \"{pattern}\"");
             } else {
                 for h in &rows {
@@ -663,10 +663,7 @@ fn dispatch(
                         crate::util::format_bytes_binary(h.size)
                     );
                 }
-                println!(
-                    "{}",
-                    crate::render::plural(rows.len() as i64, "result", "results")
-                );
+                println!("{}", search_count_line(rows.len(), cut));
             }
         }
 
@@ -1261,6 +1258,33 @@ fn search_typed(
         limit,
         all_versions,
     )
+}
+
+/// [`search_typed`] cut at `limit` rows, and whether more matched (review 15
+/// #24, UX1-4): one statement asking for `limit + 1`, so a cut list is never
+/// read as the whole answer. A negative `limit` is SQLite's "no limit".
+fn search_page(
+    conn: &Connection,
+    typed: &std::ffi::OsStr,
+    limit: i64,
+    all_versions: bool,
+) -> Result<(Vec<SearchHit>, bool)> {
+    if limit < 0 {
+        return Ok((search_typed(conn, typed, limit, all_versions)?, false));
+    }
+    let mut rows = search_typed(conn, typed, limit.saturating_add(1), all_versions)?;
+    let cut = rows.len() as u64 > limit as u64;
+    rows.truncate(limit as usize);
+    Ok((rows, cut))
+}
+
+/// `catalog search`'s closing line: the count, or that the list was cut.
+fn search_count_line(shown: usize, cut: bool) -> String {
+    if cut {
+        format!("first {shown} shown; --limit for more")
+    } else {
+        crate::render::plural(shown as i64, "result", "results")
+    }
 }
 
 /// `catalog search` (issue #380). By default only each unit's NEWEST version
@@ -3513,6 +3537,38 @@ mod tests {
         );
         assert_eq!(search_rows(&conn, "report", 2, true).unwrap().len(), 2);
         assert!(search_rows(&conn, "  //  ", 50, true).unwrap().is_empty());
+    }
+
+    /// Review 15 #24 (UX1-4): a search cut at `--limit` says so, and one
+    /// that is not keeps its count.
+    #[test]
+    fn a_search_cut_at_its_limit_says_first_n_shown() {
+        let conn = db::open_memory().unwrap();
+        seed_versions(
+            &conn,
+            "u",
+            &[
+                (1, "current", 2, 15, REPORT_V1),
+                (2, "current", 1, 10, REPORT_V2),
+            ],
+        );
+        seed_versions(
+            &conn,
+            "a-unit",
+            &[(1, "current", 1, 3, &[("report/zz.txt", 3, "regular")])],
+        );
+        let typed = std::ffi::OsStr::new("report");
+        let (rows, cut) = search_page(&conn, typed, 2, true).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(cut, "three hits matched and two were shown");
+        assert_eq!(
+            search_count_line(rows.len(), cut),
+            "first 2 shown; --limit for more"
+        );
+        // Positive control: the whole answer fits, so it is a count.
+        let (rows, cut) = search_page(&conn, typed, 3, true).unwrap();
+        assert_eq!((rows.len(), cut), (3, false));
+        assert_eq!(search_count_line(rows.len(), cut), "3 results");
     }
 
     /// `catalog stats` sums each version's own totals instead of scanning
