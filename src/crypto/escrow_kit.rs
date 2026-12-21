@@ -3733,7 +3733,7 @@ mod tests {
         // The block under THE ESCROW IDENTITY; HOW TO CHECK THE PAIR, above
         // it, names the FINGERPRINT in its prose.
         let identity = txt
-            .find("THE ESCROW IDENTITY (")
+            .find("THE ESCROW IDENTITY (public half")
             .expect("the identity section");
         let at = identity
             + txt[identity..]
