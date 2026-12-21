@@ -963,6 +963,13 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
         self.bay.attended()
     }
 
+    /// No cartridge is in the drive: the operator stopped at a prompt that
+    /// released it, or the one to go on with could not be had back. Nothing
+    /// more can be read in this contact (review 15 B4a-1).
+    pub(crate) fn nothing_loaded(&self) -> bool {
+        self.here.is_none()
+    }
+
     pub(crate) fn here_volume(&self) -> Option<i64> {
         self.here.as_ref().and_then(|p| p.volume_id)
     }
@@ -1487,6 +1494,14 @@ impl<'c, 's, 'b> Supply<'c, 's, 'b> {
                 ))
             })
         };
+        // Nothing in the drive (released for a prompt that was answered
+        // "stop"): no read can be made, and none is tried (review 15 B4a-1).
+        if self.here.is_none() {
+            return Err(TapectlError::Other(format!(
+                "restore of {} stopped: no cartridge is in the drive to read slice {} from",
+                self.subject, wp.slice_number
+            )));
+        }
         let Some(here) = self.here_volume() else {
             // A cartridge the catalog has no row for: the slice's own
             // position, once, and nothing to substitute from.

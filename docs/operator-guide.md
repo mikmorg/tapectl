@@ -1681,6 +1681,9 @@ destination that fills is not damage: tar's own words for a full disk end that
 unit INCOMPLETE naming the full destination, no other copy's cartridge is asked
 for, the set stops there (the units after it are `not attempted`), and the
 unit's error prints the command that continues with it and the units after it.
+"stop" at a cartridge prompt, or Ctrl-C, ends the set at that unit too: the
+drive was released for the prompt, so the units after it are `not attempted`
+(the restore was stopped at unit "<name>") and have no `restores` row.
 `--dry-run` lists the set without opening the drive.
 
 **When a slice or a file comes back damaged.** Copies are written from one

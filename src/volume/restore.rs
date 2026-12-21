@@ -1972,6 +1972,9 @@ pub struct UnitOutcome {
     /// Its destination filled (review 14 C1): the set stopped at it, and the
     /// units after it were not attempted.
     pub dest_full: bool,
+    /// The set was stopped at it, by "stop" at a cartridge prompt or by a
+    /// signal (review 15 B4a-1): the units after it were not attempted.
+    pub halted: bool,
 }
 
 /// What a multi-unit restore did, unit by unit, in tape order.
@@ -2237,6 +2240,7 @@ impl PlannedUnit {
             left_out_slices: self.plan.unheld.keys().copied().collect(),
             left_out: self.plan.unheld.values().next().cloned(),
             dest_full: false,
+            halted: false,
         }
     }
 }
@@ -2471,7 +2475,14 @@ fn restore_units_in_contact(
         // Its way on is the command for this unit and the ones after it, never
         // the whole set's (C2).
         let filled_up = trace.dest_full.take().filter(|_| r.is_err());
-        if r.is_err() && (fail_fast || filled_up.is_some()) {
+        // Review 15 B4a-1 (ADR-0012 item 365, Q10): an operator's "stop" at a
+        // cartridge prompt, or a signal, ends the SET here. The prompt released
+        // the drive, so no later unit has a cartridge to read from; and the
+        // signal flag stays set, so each later unit would only fail at its
+        // first check. The units after it are not attempted, as --fail-fast
+        // leaves them.
+        let halted = r.is_err() && (supply.nothing_loaded() || crate::signal::is_interrupted());
+        if r.is_err() && (fail_fast || filled_up.is_some() || halted) {
             stopped = true;
         }
         let error = match &filled_up {
@@ -2518,6 +2529,7 @@ fn restore_units_in_contact(
         );
         let mut outcome = p.outcome(error, true);
         outcome.dest_full = filled_up.is_some();
+        outcome.halted = halted && filled_up.is_none();
         outcome.substitutions = supply.substitutions[substitutions_before..].to_vec();
         outcome.filled = trace.filled.clone();
         outcome.tar_said = trace.tar_said.clone();
