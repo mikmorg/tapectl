@@ -6747,7 +6747,7 @@ fn prompt_driver(dir: &Path) -> std::path::PathBuf {
              recheck_drive() {{ :; }}\n\
              accept_cartridge() {{ return 1; }}\n\
              {functions}\
-             DEVICE=/dev/null U_NAME=unit U_VER=1 NSL=2 GAVE_UP=0 WORK=/nonexistent U_POS=0\n\
+             DEVICE=/dev/null SELF=./RESTORE.sh U_NAME=unit U_VER=1 NSL=2 GAVE_UP=0 WORK=/nonexistent U_POS=0\n\
              SL_ENC=(0 10 20)\nSL_SHAE=(- aa bb)\n\
              swap_for 2 || exit 7\nexit 0\n"
         ),
