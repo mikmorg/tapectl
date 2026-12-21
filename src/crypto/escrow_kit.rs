@@ -1653,7 +1653,11 @@ WHAT TO DO FIRST
    it) and the device after it:
 
        sudo env PATH=\"$PATH\" TAPE_DEVICE=/dev/nst0 \\
-           {restore_cmd} ...
+           bash /path/to/RESTORE.sh ...
+
+   where /path/to/RESTORE.sh is the script you run, by its full
+   path (RESTORING THE TAPES, below, says which), and ... are
+   its options.
 
 THE ESCROW SECRET -- WRITE IT HERE
 ----------------------------------
@@ -1695,10 +1699,22 @@ character data part\", any other with \"invalid checksum\".
 RESTORING THE TAPES
 -------------------
 Run each tape's own RESTORE.sh first: File 2 of that tape, which
-reads that tape and every older Layout 3 tape (its guide, File
-1, says how to copy it off). The kit's RESTORE.sh is for a tape
-whose own does not read: run it in its place, with the same
-options.
+reads that tape and every older Layout 3 tape. Copy it off the
+loaded tape as its guide (File 1) does, here into a file named
+tape-RESTORE.sh, so that it never replaces the kit's, and run
+it with the key:
+
+    mt -f /dev/nst0 setblk 524288
+    mt -f /dev/nst0 rewind && mt -f /dev/nst0 fsf 2
+    dd if=/dev/nst0 bs=512k | tr -d '\\0' > tape-RESTORE.sh
+    chmod +x tape-RESTORE.sh
+    TAPE_DEVICE=/dev/nst0 ./tape-RESTORE.sh --list \\
+        --key escrow.key
+    TAPE_DEVICE=/dev/nst0 ./tape-RESTORE.sh --restore \\
+        --key escrow.key --all --to ./out
+
+The kit's RESTORE.sh is for a tape whose own does not read: run
+it in its place, with the same options, as below.
 
 The same escrow.key is what every recovery tool takes
 {recovery_lines}
@@ -1740,7 +1756,15 @@ continues on another cartridge asks for that cartridge at a
 prompt: load it and press ENTER; type done if you do not have
 it, or quit to stop. The files left out are restored from
 another copy of the same unit (another cartridge that holds it),
-with that list:
+with that list, by that cartridge's own RESTORE.sh, copied off
+it as RESTORING THE TAPES shows:
+
+    TAPE_DEVICE=/dev/nst0 ./tape-RESTORE.sh --restore \\
+        --paths-from ./out/UNIT/.tapectl-damaged-files.txt \\
+        --key escrow.key --to ./out/UNIT
+
+or, where that one does not read, by the kit's in its place,
+with the same options:
 
     TAPE_DEVICE=/dev/nst0 {restore_cmd} --restore \\
         --paths-from ./out/UNIT/.tapectl-damaged-files.txt \\
@@ -4173,6 +4197,76 @@ mod tests {
         let own = txt.find("Run each tape's own RESTORE.sh first").unwrap();
         let kit = txt.find("The kit's RESTORE.sh is for a tape").unwrap();
         assert!(own < kit, "the tape's own first");
+    }
+
+    /// r24-delta cartridge-cli-2 and -3 (review 15, ADR-0017): step 4's sudo
+    /// line uses no `$KIT`, which the sheet sets only later, whatever the kit
+    /// holds; and the sheet's commands follow its order: the tape's own
+    /// RESTORE.sh is copied off (File 1's four lines) and run first, the
+    /// kit's after it as the fallback, for a restore and for the repair.
+    #[test]
+    fn the_sheets_commands_run_the_tapes_own_restore_sh_first_and_step_4_needs_no_kit() {
+        let in_kit = AgeFact::InKit {
+            version: "1.3.2".into(),
+            arch: "amd64".into(),
+            age: ("b".repeat(64), 1),
+            age_keygen: ("c".repeat(64), 1),
+        };
+        let at_release = AgeFact::AtRelease {
+            version: "1.3.2".into(),
+            url: "https://example.invalid/age.tar.gz".into(),
+            tarball_name: "age.tar.gz".into(),
+            sha256: "d".repeat(64),
+        };
+        for age in [None, Some(in_kit), Some(at_release)] {
+            let mut f = facts_for(&[], &[]);
+            let what = format!("{age:?}");
+            f.age = age;
+            let txt = render_cover_text(&f);
+            let secret = txt.find("THE ESCROW SECRET -- WRITE IT HERE").unwrap();
+            let step4 = &txt[txt.find("\n4. Reading File 0").unwrap()..secret];
+            assert!(
+                !step4.contains("$KIT"),
+                "{what}: step 4 uses $KIT:\n{step4}"
+            );
+            assert!(
+                step4.contains("sudo env PATH=\"$PATH\" TAPE_DEVICE=/dev/nst0 \\\n           bash /path/to/RESTORE.sh ..."),
+                "{what}:\n{step4}"
+            );
+            let restoring = txt.find("RESTORING THE TAPES").unwrap();
+            let read = txt[restoring..]
+                .find(
+                    "    mt -f /dev/nst0 setblk 524288\n\
+                     \x20   mt -f /dev/nst0 rewind && mt -f /dev/nst0 fsf 2\n\
+                     \x20   dd if=/dev/nst0 bs=512k | tr -d '\\0' > tape-RESTORE.sh\n\
+                     \x20   chmod +x tape-RESTORE.sh\n",
+                )
+                .map(|n| restoring + n)
+                .unwrap_or_else(|| panic!("{what}: File 2 is not copied off:\n{txt}"));
+            let own = txt
+                .find("TAPE_DEVICE=/dev/nst0 ./tape-RESTORE.sh --restore \\\n        --key escrow.key --all --to ./out")
+                .unwrap_or_else(|| panic!("{what}:\n{txt}"));
+            let kit_cmd = if matches!(f.age, Some(AgeFact::InKit { .. })) {
+                "\"$KIT/RESTORE.sh\" --restore"
+            } else {
+                " ./RESTORE.sh --restore"
+            };
+            let kit = restoring
+                + txt[restoring..]
+                    .find(kit_cmd)
+                    .unwrap_or_else(|| panic!("{what}:\n{txt}"));
+            assert!(
+                read < own && own < kit,
+                "{what}: the tape's own first:\n{txt}"
+            );
+            let own_repair = txt
+                .find("./tape-RESTORE.sh --restore \\\n        --paths-from")
+                .unwrap_or_else(|| panic!("{what}:\n{txt}"));
+            let kit_repair = txt
+                .find(&format!("{kit_cmd} \\\n        --paths-from"))
+                .unwrap_or_else(|| panic!("{what}:\n{txt}"));
+            assert!(own_repair < kit_repair, "{what}: the repair too:\n{txt}");
+        }
     }
 
     /// #524: step 4 gives File 0's two commands (the block size, then `dd`

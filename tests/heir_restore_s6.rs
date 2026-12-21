@@ -4225,3 +4225,439 @@ fn no_envelope_opens_says_what_to_try() {
         o.stderr
     );
 }
+
+// ---- review 15 r24-delta: the heir fixes (ADR-0012 item 365) ----
+
+fn two_zstd() -> &'static Tape {
+    static T: OnceLock<Tape> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut shape = Shape::two();
+        shape.compression = "zstd";
+        Tape::build(&shape)
+    })
+}
+
+/// A zstd that is the host's for its first `pass` runs and then fails as a
+/// zstd missing its library does.
+fn zstd_failing_after(h: &Heir, pass: usize) {
+    let real = heir::host_tool("zstd").expect("zstd is needed");
+    let count = h.root.path().join("zstd.count");
+    h.put_tool(
+        "zstd",
+        &format!(
+            "#!/bin/sh\nn=0\n[ -f '{c}' ] && read n <'{c}'\necho $((n + 1)) >'{c}'\n\
+             if [ \"$n\" -lt {pass} ]; then exec '{r}' \"$@\"; fi\n\
+             echo 'zstd: error while loading shared libraries: libzstd.so.1' >&2\nexit 127\n",
+            c = count.display(),
+            r = real.display(),
+        ),
+    );
+}
+
+/// The words of the command a verdict prints after `--restore`, with KEY
+/// given as `key`.
+fn printed_command(line: &str, key: &str) -> Vec<String> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let at = words
+        .iter()
+        .position(|w| *w == "--restore")
+        .unwrap_or_else(|| panic!("no command in {line:?}"));
+    words[at..]
+        .iter()
+        .map(|w| {
+            if *w == "KEY" {
+                key.to_string()
+            } else {
+                w.to_string()
+            }
+        })
+        .collect()
+}
+
+/// r24-delta heir-sh-1: a restore of several units (`--all`) whose second
+/// unit's decompressor fails here. The verdict names that decompressor (not
+/// the last unit's, nor an empty one), counts that unit's paths, and gives
+/// the command that goes on with that unit alone: with a working zstd, that
+/// command completes (the same command again is refused at the unit that
+/// restored clean).
+#[test]
+fn a_decompressor_verdict_in_a_restore_of_several_names_the_unit_and_its_way_on() {
+    let t = two_zstd();
+    let h = Heir::of(t);
+    let a_slices = t
+        .units
+        .iter()
+        .find(|u| u.name == heir::UNIT_A)
+        .unwrap()
+        .slices;
+    zstd_failing_after(&h, a_slices);
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("several");
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("RESTORE INCOMPLETE"))
+        .unwrap_or_else(|| panic!("{}", o.all()));
+    let verdict = lines[at];
+    let b_paths = damaged_list(&dest.join(heir::UNIT_B)).len();
+    assert!(b_paths > 0, "{}", o.all());
+    assert!(
+        verdict.starts_with(&format!(
+            "RESTORE INCOMPLETE: {b_paths} path(s) of unit(s) {}",
+            heir::UNIT_B
+        )) && verdict.contains("the decompressor (zstd) failed on this computer")
+            && !verdict.contains("()")
+            && !verdict.contains("run the same command again"),
+        "{verdict}"
+    );
+    let command = lines[at + 1..]
+        .iter()
+        .find(|l| l.contains("--restore --key KEY"))
+        .unwrap_or_else(|| panic!("no command after the verdict: {}", o.stdout));
+    assert!(
+        command.contains(&format!("--unit {}", heir::UNIT_B))
+            && !command.contains(&format!("--unit {}", heir::UNIT_A))
+            && !command.contains("--overwrite"),
+        "{command}"
+    );
+    // The command it printed, with a zstd that works.
+    h.link_tool("zstd", &heir::host_tool("zstd").unwrap());
+    let args = printed_command(command, &ko);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "the printed command: {}", o.all());
+    assert!(
+        !dest
+            .join(heir::UNIT_B)
+            .join(".tapectl-damaged-files.txt")
+            .exists(),
+        "{}",
+        o.all()
+    );
+}
+
+/// r24-delta heir-sh-1 (c): a run in which one unit's slice fails age's
+/// check and another unit's decompressor fails here gives each its own
+/// verdict: the tape's fault for the first, "another copy will not help" only
+/// for the paths the decompressor left out.
+#[test]
+fn a_decompressor_verdict_counts_only_its_own_paths() {
+    let t = two_zstd();
+    let h = Heir::of(t);
+    let a_slices = t
+        .units
+        .iter()
+        .find(|u| u.name == heir::UNIT_A)
+        .unwrap()
+        .slices;
+    let first_a = t.slice_positions()[0];
+    h.flip(first_a, t.size_of(first_a) - 40);
+    zstd_failing_after(&h, a_slices);
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("mixed");
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let a_paths = damaged_list(&dest.join(heir::UNIT_A)).len();
+    let b_paths = damaged_list(&dest.join(heir::UNIT_B)).len();
+    assert!(a_paths > 0 && b_paths > 0, "{}", o.all());
+    let verdicts: Vec<&str> = o
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with("RESTORE INCOMPLETE"))
+        .collect();
+    assert!(
+        verdicts.iter().any(|v| v.starts_with(&format!(
+            "RESTORE INCOMPLETE: {b_paths} path(s) of unit(s) {} are left out because the decompressor (zstd)",
+            heir::UNIT_B
+        ))),
+        "{verdicts:#?}"
+    );
+    assert!(
+        verdicts.iter().any(|v| v.starts_with(&format!(
+            "RESTORE INCOMPLETE: {a_paths} other path(s) are damaged or left out; restore them from another copy"
+        ))),
+        "{verdicts:#?}"
+    );
+}
+
+/// The UX4-3 text: the user's access, never the tape.
+fn assert_tape_group_text(o: &heir::Out) {
+    assert!(
+        o.stderr.contains("group")
+            && o.stderr.contains("usermod -aG tape")
+            && o.stderr.contains("sudo env PATH="),
+        "{}",
+        o.stderr
+    );
+    assert!(
+        !o.stderr.contains("both ends of the tape are damaged")
+            && !o.stderr.contains("the device is the problem"),
+        "{}",
+        o.stderr
+    );
+}
+
+/// r24-delta heir-sh-2: with GNU cpio's mt (which refuses setblk before it
+/// opens the device), a device this user may not read is still named as the
+/// user's access, before any mt call.
+#[test]
+fn a_device_this_user_cannot_read_names_the_tape_group_whatever_mt_is() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        eprintln!("SKIPPED: root reads any device; this needs a user who is not root");
+        return;
+    }
+    let t = two();
+    let h = Heir::of(t);
+    let device = h.root.path().join("nst-noaccess");
+    std::fs::write(&device, b"").unwrap();
+    std::fs::set_permissions(&device, std::fs::Permissions::from_mode(0o000)).unwrap();
+    h.put_tool(
+        "mt",
+        "#!/bin/sh\ncase \"$*\" in *--version*) echo 'mt (GNU cpio) 2.15'; exit 0 ;; esac\n\
+         case \"$*\" in *setblk*) echo \"mt: invalid argument 'setblk' for 'operation'\" >&2; exit 2 ;; esac\n\
+         echo \"mt: $2: Permission denied\" >&2\nexit 2\n",
+    );
+    let o = h.run_with(&["--info"], &[("TAPE_DEVICE", dstr(&device))]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_tape_group_text(&o);
+    assert!(
+        o.stderr.contains("cannot open") || o.stderr.contains("cannot read"),
+        "{}",
+        o.stderr
+    );
+}
+
+/// A work directory a killed run left: a process id no process has.
+fn dead_work_dir(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let dead = dir.join(name);
+    std::fs::create_dir_all(dead.join("env.4")).unwrap();
+    std::fs::write(dead.join("env.4/MANIFEST.toml"), "decrypted\n").unwrap();
+    std::fs::write(dead.join(".pid"), "99999999\n").unwrap();
+    dead
+}
+
+/// r24-delta heir-sh-3: a killed run's work directory in --to is swept by a
+/// `--path` run too (and a repair), not only by a whole-unit restore; and one
+/// in a `--work DIR` is swept as well.
+#[test]
+fn a_killed_runs_work_directory_is_swept_by_a_path_run_and_from_a_work_dir() {
+    let t = two();
+    let h = Heir::of(t);
+    let ka = key(&h, Who::TenantA);
+    let dest = h.dest("path-run");
+    let dead = dead_work_dir(&dest, ".tapectl-work.PaThRn");
+    let path = &unit_files(t, heir::UNIT_A)[0].0;
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ka,
+        "--unit",
+        heir::UNIT_A,
+        "--path",
+        path,
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        !dead.exists(),
+        "--path left the dead work directory: {}",
+        o.all()
+    );
+    assert!(
+        o.stderr.contains("the work directory of an earlier run"),
+        "{}",
+        o.stderr
+    );
+
+    let dest = h.dest("work-arg");
+    let work = h.dest("wk");
+    let dead = dead_work_dir(&work, ".tapectl-work.WoRkDr");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ka,
+        "--to",
+        dstr(&dest),
+        "--work",
+        dstr(&work),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(!dead.exists(), "--work's dead work directory: {}", o.all());
+}
+
+/// r24-delta heir-sh-6: a work directory whose run cannot be told (no .pid,
+/// or one this user cannot read) is never removed: the run says it is there
+/// and how to remove it once no run is using it.
+#[test]
+fn a_work_directory_with_no_pid_is_left_and_said() {
+    let t = two();
+    let h = Heir::of(t);
+    let dest = h.dest("no-pid");
+    let unknown = dest.join(".tapectl-work.NoPiD1");
+    std::fs::create_dir_all(unknown.join("env.4")).unwrap();
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        unknown.exists(),
+        "a work directory with no .pid was removed: {}",
+        o.all()
+    );
+    assert!(
+        o.stderr.contains(".tapectl-work.NoPiD1") && o.stderr.contains("rm -rf"),
+        "{}",
+        o.stderr
+    );
+    assert!(!o.stderr.contains("was killed"), "{}", o.stderr);
+}
+
+/// r24-delta heir-sh-4: --to a symbolic link to a directory. A unit root
+/// recorded read-only is opened through the link after a cut (the partial
+/// file is removed, the files after it are made), the real directory ends at
+/// exactly its recorded mode, and a second run finds the damaged-file list
+/// through the link and continues from it.
+#[test]
+fn a_symlinked_to_is_unsealed_and_its_list_is_found() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = sealed_root();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let run = large_run(t, &h, &kb);
+    h.flip(run[1], 4000);
+    let real = h.dest("real-dest");
+    let _w = Writable(real.clone());
+    let link = h.root.path().join("linked-dest");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&link)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let large = format!("{}-large.bin", heir::UNIT_B);
+    assert!(
+        o.stderr.contains("its partial file was removed"),
+        "{}",
+        o.stderr
+    );
+    assert!(!real.join(&large).exists(), "the partial file was removed");
+    let got = heir::tree(&real);
+    for name in ["notes.txt", "inner/mid-7.dat"] {
+        let (_, bytes) = unit_files(t, heir::UNIT_B)
+            .iter()
+            .find(|(p, _)| p == name)
+            .unwrap();
+        assert_eq!(got.get(name), Some(bytes), "{name}: {}", o.all());
+    }
+    assert_eq!(damaged_list(&real), [large], "{}", o.all());
+    assert_eq!(
+        std::fs::metadata(&real).unwrap().permissions().mode() & 0o7777,
+        0o555,
+        "the real root ends at its recorded mode"
+    );
+    // The same command again finds the list through the link. (Its work
+    // directory goes elsewhere: the root, sealed at its recorded 0555, takes
+    // none.)
+    let work = h.dest("wk-again");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &kb,
+        "--to",
+        dstr(&link),
+        "--work",
+        dstr(&work),
+    ]);
+    assert!(
+        !o.stderr.contains("no damaged-file list"),
+        "the list behind the link was not found: {}",
+        o.all()
+    );
+    assert!(
+        o.stderr
+            .contains("holds the damaged-file list of an earlier run"),
+        "{}",
+        o.all()
+    );
+}
+
+/// r24-delta heir-sh-5: a TERM to the script alone while tar is inside a
+/// member of a folder recorded read-only: tar ends at the closed input and
+/// seals the folder, and the cleanup still removes the partial file.
+#[test]
+fn a_term_to_the_script_removes_the_partial_file_from_a_sealed_folder() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = sealed_root();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let run = large_run(t, &h, &kb);
+    let dest = h.dest("sealed-term");
+    let _w = Writable(dest.clone());
+    let large = format!("{}-large.bin", heir::UNIT_B);
+    let held = faults::held_read(run[1]);
+    let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+    let mut r = h.spawn(&args, &held.env());
+    held.wait(&h, &mut r);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !dest.join(&large).exists() {
+        assert!(
+            std::time::Instant::now() < until,
+            "tar began nothing: {}",
+            r.text()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    r.send("TERM", false);
+    held.release(&h);
+    let o = r.finish();
+    assert_eq!(o.code, 143, "{}", o.all());
+    assert!(
+        !dest.join(&large).exists(),
+        "the partial file stayed: {}",
+        o.all()
+    );
+}
+
+/// r24-delta heir-sh-7: an age with no execute bit (or on a noexec mount)
+/// ends 126 "Permission denied": that is said, with chmod and noexec, never
+/// "an age built for another computer".
+#[test]
+fn an_age_that_may_not_run_names_the_execute_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = two();
+    let h = Heir::of(t);
+    h.put_tool("age", "#!/bin/sh\nexit 0\n");
+    std::fs::set_permissions(h.bin().join("age"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let dest = h.dest("out");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains("chmod +x") && o.stderr.contains("noexec"),
+        "{}",
+        o.stderr
+    );
+    assert!(
+        !o.stderr.contains("Use an age built for this computer"),
+        "{}",
+        o.stderr
+    );
+    assert!(!o.stderr.contains("DAMAGED"), "{}", o.stderr);
+}

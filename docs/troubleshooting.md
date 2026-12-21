@@ -3156,8 +3156,10 @@ slice, the script reads the next slice off the tape while it decrypts one, which
 faster; without that room it reads one slice at a time and says nothing about it.
 The work directory is made inside `--to` (`.tapectl-work.` and some letters) for a
 restore (a run killed outright, by `kill -9` or a power cut, cannot remove it; the
-next restore into that `--to` removes it and says so, since it holds what that run
-decrypted), and under `$TMPDIR` (default `/tmp`)
+next restore into that `--to`, or with that `--work DIR`, whole unit, `--path` or
+repair, removes it and says so, since it holds what that run decrypted; one whose
+run it cannot tell, with no `.pid` it can read, is left, with a WARNING that gives
+the `rm -rf` to run once no run is using it), and under `$TMPDIR` (default `/tmp`)
 for the modes that only read; `--work DIR` puts it on another disk. The script measures
 this after it has picked the version and before it reads any slice. Free space, or
 choose a larger disk with `--to` or `--work`. `--no-space-check` skips the check, for a
@@ -3323,7 +3325,9 @@ RESTORE.sh refuses it before it reads anything and names the device to use:
 
 `Permission denied` is this user's access to the device, not the drive or the
 tape: the device belongs to a group, usually `tape` (`ls -l /dev/nst0` shows
-it). Add the user to it (`sudo usermod -aG tape $USER`, then log out and in
+it). The script checks that it may read the device before it runs `mt`, so the
+same words come whichever `mt` is installed (GNU cpio's refuses `setblk` before it
+opens the device, and would otherwise end in "nothing can be read"). Add the user to it (`sudo usermod -aG tape $USER`, then log out and in
 again), or run the script under sudo with your `PATH` kept:
 `sudo env PATH="$PATH" TAPE_DEVICE=/dev/nst0 ./RESTORE.sh …`. sudo replaces
 `PATH` with the system's, which drops a newer `age` put first on it (the Heir
@@ -3338,11 +3342,23 @@ FATAL: the age at /home/heir/kit/age cannot run on this computer (status 126: �
 An `age` built for another machine (the Heir Kit's is x86_64 Linux), or one that
 cannot find its libraries, is refused before any envelope is read: nothing on the
 tape is called damaged. Use an age built for this computer and put its directory
-first on `PATH`. In the same way, a decompressor (`gzip`, `xz`, `zstd`) that fails
+first on `PATH`. An `age` with no execute bit, or on a file system mounted
+`noexec` (a USB stick as a desktop mounts it), ends with status 126 `Permission
+denied` and is said as that (`may not be run here`): give it the bit (`chmod +x`),
+or copy it to the computer's own disk and give it the bit there.
+
+In the same way, a decompressor (`gzip`, `xz`, `zstd`) that fails
 on this computer while age gave it authenticated bytes leaves the slice out with
-`the decompressor (zstd) failed on this computer`, and the closing `RESTORE
-INCOMPLETE` says another copy will not help: install a working one and run the
-same command into the same `--to`, which continues from the damaged-file list.
+`the decompressor (zstd) failed on this computer`. The closing `RESTORE
+INCOMPLETE: N path(s) of unit(s) … are left out because the decompressor (zstd)
+failed on this computer` counts only the paths it left out, names their units and
+the decompressor that failed, and says another copy will not help them. Install a
+working one, then run what it prints: the same command for one unit, a `--path`
+run (with `--overwrite`) or a repair; for a restore of several units, a command
+for the units the decompressor failed in alone, which continues each from its
+damaged-file list (the same command again would be refused at a unit that came
+out whole). Any other damage in the same run has its own `RESTORE INCOMPLETE: N
+other path(s) are damaged or left out` line, whose way on is another copy.
 `XZ_DEFAULTS` and `XZ_OPT` in the environment are ignored (a memory limit set
 there would refuse a slice that is not damaged).
 
