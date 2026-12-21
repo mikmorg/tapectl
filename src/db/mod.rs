@@ -37,6 +37,7 @@ use crate::error::{Result, TapectlError};
 pub fn open(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
     refuse_another_catalog(&conn, path)?;
+    refuse_a_newer_catalog(&conn, path)?;
     configure(&conn)?;
     migrate(&mut conn)?;
     recover_orphaned_sessions(&conn, path)?;
@@ -54,6 +55,33 @@ pub fn open(path: &Path) -> Result<Connection> {
         }
     }
     Ok(conn)
+}
+
+/// What a catalog of `schema_version` is to a tapectl whose newest is
+/// `latest`: the sentence `db import` and `db::open` share.
+fn newer_than_this(schema_version: i64, latest: i64) -> String {
+    format!(
+        "it is a catalog of schema version {schema_version}, newer than this tapectl's \
+         {latest}: a newer tapectl wrote it, and this one cannot open it"
+    )
+}
+
+/// Refuse a catalog a newer tapectl migrated (review 15 SC1-2), before
+/// anything writes to it: the migration runner would refuse it in its own
+/// words ("a migration number that is too high"). Read as a plain pragma, so
+/// an open still never needs the write lock (issue #377).
+fn refuse_a_newer_catalog(conn: &Connection, path: &Path) -> Result<()> {
+    let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let latest = latest_schema_version()?;
+    if schema_version <= latest {
+        return Ok(());
+    }
+    Err(TapectlError::Other(format!(
+        "cannot open {}: {}. Run that tapectl, or `tapectl db import` the backup taken before \
+         the upgrade with this one (`tapectl --version` names this one)",
+        path.display(),
+        newer_than_this(schema_version, latest)
+    )))
 }
 
 /// The mark of a 2.x catalog: SQLite's `application_id`, set by the
@@ -483,9 +511,8 @@ fn check_import_conn(
     let latest = latest_schema_version()?;
     if schema_version > latest {
         return Err(refuse(format!(
-            "it is a catalog of schema version {schema_version}, newer than this tapectl's \
-             {latest}: a newer tapectl wrote it, and this one cannot open it. Import it with \
-             that tapectl (`tapectl --version` names this one)"
+            "{}. Import it with that tapectl (`tapectl --version` names this one)",
+            newer_than_this(schema_version, latest)
         )));
     }
     Ok(ImportSource {
@@ -996,6 +1023,83 @@ mod tests {
             matches!(err, TapectlError::Migration(_)),
             "a non-FK migration failure must stay the generic variant, not \
              DatabaseNeedsRepair: got {err:?}"
+        );
+    }
+
+    /// Review 15 SC1-2: an older tapectl opening a catalog a newer one
+    /// migrated refuses in `db import`'s sentence, naming both versions and
+    /// the way back, not rusqlite_migration's "migration number that is too
+    /// high". Judged against [`latest_schema_version`], never a literal.
+    #[test]
+    fn a_catalog_from_a_newer_tapectl_is_refused_naming_both_versions() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("newer.db");
+        drop(open(&db_path).unwrap());
+        let latest = latest_schema_version().unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "user_version", latest + 1)
+                .unwrap();
+        }
+        let err = open(&db_path).expect_err("a newer catalog").to_string();
+        assert!(
+            err.contains(&format!(
+                "it is a catalog of schema version {}, newer than this tapectl's {latest}",
+                latest + 1
+            )),
+            "{err}"
+        );
+        assert!(err.contains("tapectl db import"), "{err}");
+        assert!(!err.contains("too high"), "{err}");
+        // The file is untouched: still the newer version.
+        let conn = Connection::open(&db_path).unwrap();
+        assert_eq!(user_version(&conn), latest + 1);
+    }
+
+    /// Review 15 SC1-3: the baseline is frozen (it ran on every 2.x
+    /// catalog, and a catalog at `user_version` 1 never runs it again), so
+    /// the schema it makes is pinned: the sha256 of `sqlite_master` and the
+    /// `application_id` at version 1. THIS PIN MOVES ONLY WITH A NEW
+    /// NUMBERED MIGRATION: an edit to 001_baseline.sql's statements forks
+    /// every catalog already made from the fresh ones and fails here.
+    /// Comments between statements are not stored, so they are free.
+    #[test]
+    fn the_baseline_schema_is_frozen_at_version_one() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_to(&mut conn, Some(1)).unwrap();
+        assert_eq!(user_version(&conn), 1);
+        let application_id: i64 = conn
+            .query_row("PRAGMA application_id", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(application_id, APPLICATION_ID);
+        let mut stmt = conn
+            .prepare(
+                "SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master \
+                 ORDER BY type, name",
+            )
+            .unwrap();
+        let mut text = String::new();
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(format!(
+                    "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1e}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?
+                ))
+            })
+            .unwrap();
+        for row in rows {
+            text.push_str(&row.unwrap());
+        }
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(text.as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex, "33008d294c89dd4b777684ad849a15e3d82fd1340d3b64762584f3fd91fd1753",
+            "the baseline's schema (sqlite_master at user_version 1) changed: 001 is frozen, \
+             so a change is a new numbered migration, and this pin moves only with one"
         );
     }
 

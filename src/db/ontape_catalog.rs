@@ -1023,6 +1023,104 @@ mod tests {
         (unit_id, ss_id)
     }
 
+    /// `(name, declared type, notnull, default, pk)` of each column of
+    /// `table`, in order.
+    fn columns_of(
+        conn: &Connection,
+        table: &str,
+    ) -> Vec<(String, String, i64, Option<String>, i64)> {
+        conn.prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// Every `CHECK(...)` clause of `table`'s CREATE statement, its
+    /// whitespace collapsed, sorted.
+    fn checks_of(conn: &Connection, table: &str) -> Vec<String> {
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut checks = Vec::new();
+        let mut rest = sql.as_str();
+        while let Some(at) = rest.find("CHECK(") {
+            let body = &rest[at..];
+            let mut depth = 0;
+            let mut end = body.len();
+            for (i, c) in body.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            checks.push(body[..end].split_whitespace().collect::<Vec<_>>().join(" "));
+            rest = &body[end..];
+        }
+        checks.sort();
+        checks
+    }
+
+    /// Review 15 SC2-3: `SCHEMA` is a hand copy of the catalog's tables, and
+    /// the baseline is frozen, so the next numbered migration must meet this
+    /// test: every on-tape column is the catalog's, with its type; the three
+    /// tables Appendix A.4 carries "as A.3" (`file_versions`, `stage_files`,
+    /// `stage_ids`) are the catalog's column for column, CHECKs included.
+    /// A failure is the question "does this ride on tape?", and a yes moves
+    /// on-tape bytes: a CTO decision.
+    #[test]
+    fn the_on_tape_schema_is_the_catalogs_own() {
+        let catalog = crate::db::open_memory().unwrap();
+        let on_tape = Connection::open_in_memory().unwrap();
+        on_tape.execute_batch(SCHEMA).unwrap();
+        let tables: Vec<String> = on_tape
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(tables.len(), 9, "{tables:?}");
+        for table in &tables {
+            let theirs = columns_of(&catalog, table);
+            assert!(!theirs.is_empty(), "the catalog has no table {table}");
+            for (name, ty, ..) in columns_of(&on_tape, table) {
+                let found = theirs.iter().find(|c| c.0 == name);
+                assert_eq!(
+                    found.map(|c| c.1.as_str()),
+                    Some(ty.as_str()),
+                    "on-tape {table}.{name} ({ty}) is not the catalog's column"
+                );
+            }
+        }
+        for table in ["file_versions", "stage_files", "stage_ids"] {
+            assert_eq!(
+                columns_of(&on_tape, table),
+                columns_of(&catalog, table),
+                "{table}'s columns"
+            );
+            assert_eq!(
+                checks_of(&on_tape, table),
+                checks_of(&catalog, table),
+                "{table}'s CHECKs"
+            );
+        }
+    }
+
     #[test]
     fn snapshot_covers_only_the_given_stage_sets() {
         let conn = crate::db::open_memory().unwrap();
