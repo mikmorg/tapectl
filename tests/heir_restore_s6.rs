@@ -4473,3 +4473,30 @@ fn a_killed_runs_work_directory_is_swept_by_a_path_run_and_from_a_work_dir() {
     assert_eq!(o.code, 0, "{}", o.all());
     assert!(!dead.exists(), "--work's dead work directory: {}", o.all());
 }
+
+/// r24-delta heir-sh-6: a work directory whose run cannot be told (no .pid,
+/// or one this user cannot read) is never removed: the run says it is there
+/// and how to remove it once no run is using it.
+#[test]
+fn a_work_directory_with_no_pid_is_left_and_said() {
+    let t = two();
+    let h = Heir::of(t);
+    let dest = h.dest("no-pid");
+    let unknown = dest.join(".tapectl-work.NoPiD1");
+    std::fs::create_dir_all(unknown.join("env.4")).unwrap();
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(unknown.exists(), "a work directory with no .pid was removed: {}", o.all());
+    assert!(
+        o.stderr.contains(".tapectl-work.NoPiD1") && o.stderr.contains("rm -rf"),
+        "{}",
+        o.stderr
+    );
+    assert!(!o.stderr.contains("was killed"), "{}", o.stderr);
+}
