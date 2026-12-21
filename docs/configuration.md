@@ -428,7 +428,7 @@ written to the database, and each has a matching `archive-set create`/`edit` fla
 | `required_locations` | list of location names | The places that must each hold a copy. Every current Version of the unit needs an eligible copy (or a warehouse deposit) at **each named location**: copies at two other places do not count. From 1.7.1 it is shorthand for a copy target of one at each name: it is folded into this set's `copies_at` map, whose own counts are laid over it name by name, and the names then count towards the copy floor. So a set whose `required_locations` name more places than its `min_copies` has a floor of the number of names. `audit` reports each missing place as a `location_presence` violation, and `unit mark-tape-only`, `snapshot mark-reclaimable` and the retire gate of `volume retire`, `cartridge retire` and `volume compact-finish` check the same names. A unit's dotfile `[policy.copies_at]` replaces the whole map, these names included. Every name must be a location registered with [`location add`](cli/location.md#tapectl-location-add). | `--required-locations a,b` |
 | `copies_at` | table: location name = count | This set's copy targets per location (from 1.7.1; see [`[defaults] copies_at`](#defaults)), laid over `required_locations` name by name: `required_locations = ["home-rack", "offsite"]` with `copies_at = { home-rack = 2 }` is `{ home-rack = 2, offsite = 1 }`. Either key makes this set's layer set the map, which then hides `[defaults] copies_at`; a unit's dotfile `[policy.copies_at]` replaces it in turn. Each name must be a registered location and each count 0 or more: `create`, `edit` and `sync` refuse otherwise, by name. `--copies-at` replaces the set's whole map; it takes `NAME=N` and is repeated for each location. | `--copies-at NAME=N` (repeatable) |
 | `encrypt` | bool | See `[defaults] encrypt`: `false` is warned about and the data is encrypted anyway, but `audit` stops checking this set's units for unencrypted stage sets. | `--encrypt true\|false` |
-| `compression` | closed set, as in `[defaults]` | Overrides `[defaults] compression`. | `--compression` |
+| `compression` | closed set, as in `[defaults]` | Overrides `[defaults] compression`. Set without a `compression_level`, it takes the algorithm's default level, not `[defaults] compression_level` (2.5.0). | `--compression` |
 | `compression_level` | integer | Overrides `[defaults] compression_level`, in the range of the algorithm in force. | `--compression-level` |
 | `checksum_mode` | closed set, as in `[defaults]` | Overrides `[defaults] checksum_mode` for units registered into this set. Units already registered keep their mode. | `--checksum-mode` |
 | `slice_size` | size (binary) | Overrides `[defaults] slice_size`. | `--slice-size` |
@@ -869,7 +869,7 @@ takes effect straight away. It accepts exactly six keys:
 | Key | Type | Overrides |
 |---|---|---|
 | `slice_size` | size (binary) | the archive set, then `[defaults]` |
-| `compression` | closed set, as in `[defaults]` | the archive set, then `[defaults]` |
+| `compression` | closed set, as in `[defaults]` | the archive set, then `[defaults]`. Set without a `compression_level`, it takes the algorithm's default level, not a level the archive set or `[defaults]` sets (2.5.0) |
 | `compression_level` | integer | the archive set, then `[defaults]` |
 | `checksum_mode` | closed set, as in `[defaults]` | Read when a unit is registered from this dotfile (`unit discover`, `collection sync`), where it wins over the archive set and `[defaults]`. Changing it later does not change the registered unit's mode (see [above](#keys-that-are-accepted-but-do-less-than-their-name-says)). It is still validated every time the policy is resolved, so a bad value makes every command that resolves the unit's policy refuse it. |
 | `warehouse_copies` | integer | the archive set, then `[defaults]` |
@@ -967,7 +967,9 @@ patterns = ["*.iso", "*.bak", "cache/"]
 ## Policy resolution
 
 Each policy field of a unit is resolved separately. The first layer that sets the
-field wins:
+field wins, with one exception: `compression` and `compression_level` resolve as a
+pair. A layer that sets `compression` without a `compression_level` takes that
+algorithm's default level, never a level a lower layer set (2.5.0):
 
 ```mermaid
 flowchart LR
