@@ -4569,3 +4569,43 @@ fn a_symlinked_to_is_unsealed_and_its_list_is_found() {
         o.all()
     );
 }
+
+/// r24-delta heir-sh-5: a TERM to the script alone while tar is inside a
+/// member of a folder recorded read-only: tar ends at the closed input and
+/// seals the folder, and the cleanup still removes the partial file.
+#[test]
+fn a_term_to_the_script_removes_the_partial_file_from_a_sealed_folder() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = sealed_root();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let run = large_run(t, &h, &kb);
+    let dest = h.dest("sealed-term");
+    let _w = Writable(dest.clone());
+    let large = format!("{}-large.bin", heir::UNIT_B);
+    let held = faults::held_read(run[1]);
+    let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+    let mut r = h.spawn(&args, &held.env());
+    held.wait(&h, &mut r);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !dest.join(&large).exists() {
+        assert!(
+            std::time::Instant::now() < until,
+            "tar began nothing: {}",
+            r.text()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    r.send("TERM", false);
+    held.release(&h);
+    let o = r.finish();
+    assert_eq!(o.code, 143, "{}", o.all());
+    assert!(
+        !dest.join(&large).exists(),
+        "the partial file stayed: {}",
+        o.all()
+    );
+}
