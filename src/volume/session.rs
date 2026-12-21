@@ -2710,7 +2710,27 @@ impl InterruptedSession {
         keys: &KeyAvailability,
         slice_check: SliceCheck,
         store: &mut dyn Store,
+        is_interrupted: impl FnMut() -> bool,
+    ) -> Result<ResumeOutcome> {
+        self.resume_rechecking_blank(conn, keys, slice_check, store, is_interrupted, &mut || {
+            Ok(())
+        })
+    }
+
+    /// [`InterruptedSession::resume_checking`], with `on_blank` asked before
+    /// a resume writes to a tape that reads BLANK (ADR-0012 item 365, Q9,
+    /// review 15 G3-2): a blank tape has no File 0 to show it is this
+    /// volume's cartridge, so `volume resume` reads the chip again there,
+    /// after the drive is open, and refuses a serial that is not the one its
+    /// contact was corroborated by. An `Err` from it refuses, nothing written.
+    pub fn resume_rechecking_blank(
+        self,
+        conn: &Connection,
+        keys: &KeyAvailability,
+        slice_check: SliceCheck,
+        store: &mut dyn Store,
         mut is_interrupted: impl FnMut() -> bool,
+        on_blank: &mut dyn FnMut() -> Result<()>,
     ) -> Result<ResumeOutcome> {
         // 1. Revalidate: staged slices present at their recorded size (and
         // full-hashed under `--prewrite-hash`), frozen zones re-hash
@@ -2877,6 +2897,7 @@ impl InterruptedSession {
         let seal_bytes_for =
             |ending: Ending| seal_position.and_then(|p| facts.seal_bytes(ending.seal_position(p)));
         let seal_bytes = seal_bytes_for(recorded_ending);
+        let reads_blank = matches!(contact, ContactOutcome::Blank);
         match contact {
             ContactOutcome::Blank | ContactOutcome::Matches => {
                 // ADR-0012's 2026-09-21 correction "the seal is RECORDED,
@@ -2925,6 +2946,11 @@ impl InterruptedSession {
                             self.nothing_written()
                         )));
                     }
+                }
+                // Item 365 (Q9): a blank tape writes from BOT with nothing
+                // on it to say whose cartridge it is: the caller's check.
+                if reads_blank {
+                    on_blank()?;
                 }
                 // Fall through to the two-case cursor rule exactly as
                 // before.

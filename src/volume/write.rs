@@ -564,7 +564,8 @@ pub(crate) fn volume_init_in_contact<'c>(
             this_contact: contact.id(),
         }),
         Some(conn),
-    )?;
+    )?
+    .proof;
     if let Some(proof) = &blank_proof {
         // ONE line, on stderr where the operator is, and the same words in
         // the log. Not a `warn!`: a proof is not an override.
@@ -1055,6 +1056,68 @@ fn resolve_cartridge_identity(
         // NULL: bound before migration 014. Unknown, and unknown is said by
         // saying nothing.
         _ => Ok(legacy()),
+    }
+}
+
+/// The tape-side refusals of every write contact, `volume write` and
+/// `volume resume` alike (ADR-0012 item 365, Q9, review 15 B5a-1), in their
+/// order: the wrong cartridge (corroboration at contact, ADR-0012 issue #193),
+/// the wrong medium ([`check_loaded_generation`]), and a drive that cannot
+/// write the medium (ADR-0010 decision 2, issue #166). All before anything is
+/// recorded, opened or written.
+///
+/// Corroboration takes the MAM read ONLY, deliberately: File 0's discipline
+/// on the write paths is the ADR-0003 CONSENT gate (`check_fresh_write_contact`
+/// for a write, which `--force` may override and which must also handle a
+/// BLANK tape; the divergence check for a resume). Feeding File 0 to the fact
+/// refusal would pre-empt it. It learns no serial here (item 365, Q8): a
+/// write learns one after its seal ([`learn_serial_after_seal`]).
+///
+/// The drive check is detection first; only when NOTHING is detected does
+/// the volume's own recorded generation stand in.
+fn check_write_medium(
+    conn: &Connection,
+    volume_id: i64,
+    label: &str,
+    det: &crate::tape::media_detect::Detected,
+    volume_media_type: Option<&str>,
+    backend: &crate::config::LtoBackendConfig,
+) -> Result<()> {
+    binding::corroborate_volume(
+        conn,
+        volume_id,
+        label,
+        &binding::MediumFacts::from_serial(det.mam.serial.clone()),
+    )?;
+    check_loaded_generation(label, det, volume_media_type)?;
+    let medium_for_write_check = det
+        .generation
+        .or_else(|| volume_media_type.and_then(crate::media::Generation::parse));
+    if let Some(m) = medium_for_write_check {
+        crate::tape::media_detect::check_drive_can_write(backend, m)?;
+    }
+    Ok(())
+}
+
+/// A write that recorded its seal has shown the loaded cartridge is the
+/// volume's: a serial-less row learns the chip's serial now (ADR-0012 item
+/// 365, Q8, review 15 G3-1), never at the contact's first chip read. A
+/// contradiction or a failure here only warns: the seal is recorded.
+fn learn_serial_after_seal(conn: &Connection, volume_id: i64, label: &str, serial: Option<&str>) {
+    if serial.is_none() {
+        return;
+    }
+    if let Err(e) = binding::corroborate_volume(
+        conn,
+        volume_id,
+        label,
+        &binding::MediumFacts::proven(serial.map(str::to_string)),
+    ) {
+        tracing::warn!(err = %e, volume = %label, "the chip serial was not recorded after the seal");
+        crate::progress::stderr_println(&format!(
+            "warning: volume \"{label}\" is sealed, but its cartridge's chip serial was not \
+             recorded: {e}"
+        ));
     }
 }
 
@@ -2521,40 +2584,16 @@ fn volume_write_in_contact<'c>(
     } = staged;
     let mam = det.mam.clone();
 
-    // Corroborate at contact (ADR-0012, issue #193) — wrong-cartridge
-    // discipline one layer earlier than the File 0 check (ADR-0010): the
-    // volume knows which medium serial it was initialised on, so a swapped
-    // cartridge is caught before `build()` materialises a single slice —
-    // never mind before anything is written.
-    //
-    // MAM ONLY, deliberately: File 0's discipline on the write path is the
-    // ADR-0003 CONSENT gate below (`check_fresh_write_contact`, which
-    // `--force` may override and which must also handle a BLANK tape).
-    // Feeding File 0 to the fact refusal would pre-empt it.
-    binding::corroborate_volume(
+    // The three tape-side refusals (ADR-0012 item 365, Q9: one function for
+    // write and resume), before anything is recorded or written.
+    check_write_medium(
         conn,
         volume_id,
         label,
-        &binding::MediumFacts::from_serial(mam.serial.clone()),
+        det,
+        volume_media_type.as_deref(),
+        backend,
     )?;
-    check_loaded_generation(label, det, volume_media_type.as_deref())?;
-
-    // ADR-0010 decision 2, issue #166: the drive/medium refusal is checked
-    // at every write contact, not only at `volume_init` — a volume
-    // initialised on one drive can be written (or resumed) from a different
-    // one. Same cannot-see-cannot-refuse rule as `check_loaded_generation`
-    // just above: detection wins, and only when NOTHING is detected does the
-    // volume's own recorded generation stand in. Before `bind_late` (issue
-    // #154: a refused write must displace nothing) and before the session
-    // directory / `build()`.
-    let medium_for_write_check = det.generation.or_else(|| {
-        volume_media_type
-            .as_deref()
-            .and_then(crate::media::Generation::parse)
-    });
-    if let Some(m) = medium_for_write_check {
-        crate::tape::media_detect::check_drive_can_write(backend, m)?;
-    }
 
     // MAM bookkeeping, moved BELOW the three refusals above (issue #220).
     //
@@ -2720,6 +2759,8 @@ fn volume_write_in_contact<'c>(
     // `validate` above and every fact check run first); an injected store
     // is never opened (issue #342, the seam `volume init` has).
     let phase = progress::phase("positioning", None);
+    // Item 365 (Q9): only a real drive has a chip to read again.
+    let on_the_drive = matches!(store, ContactStore::Device);
     let mut opened;
     let store: &mut dyn Store = match store {
         ContactStore::Device => {
@@ -2745,7 +2786,7 @@ fn volume_write_in_contact<'c>(
     // this volume's File 0 was written by its own init, so a File 0 that now
     // cannot be read or reads EMPTY is a change since, which only `--force`
     // may call expendable.
-    check_fresh_write_contact_on(
+    let fresh = check_fresh_write_contact_on(
         store,
         label,
         &layout_snapshot.volume_uuid,
@@ -2755,6 +2796,19 @@ fn volume_write_in_contact<'c>(
         None,
         None,
     )?;
+    // ADR-0012 item 365 (Q9, review 15 G3-2): a blank tape says nothing of
+    // whose cartridge it is, so its chip is read again now the drive is
+    // open, and must be the serial this contact was corroborated by.
+    if fresh.blank && on_the_drive {
+        recheck_chip_on_blank(
+            contact,
+            Operation::VolumeWrite,
+            device,
+            backend,
+            label,
+            mam.serial.as_deref(),
+        )?;
+    }
     // Undo the position change the read-based check above made (TapeStore's
     // read_file leaves the head after the file it read) — the write below
     // must start at BOT exactly like an untouched fresh session would.
@@ -2838,6 +2892,7 @@ fn volume_write_in_contact<'c>(
         execute_outcome.into(),
         post_seal,
         Some(config.defaults.verify_interval_days),
+        mam.serial.as_deref(),
     )?;
     // #478: the units the plan left for a later tape, named once the write
     // is done (`layout-session.md` "The plan order"): still staged, and
@@ -3247,7 +3302,7 @@ fn volume_resume_contacted<'c>(
             timings: Timings::VolumeOrDrain("volume resume"),
         },
         || crate::tape::media_detect::detect(device, &backend.device_sg),
-        |_, det| {
+        |contact, det| {
             volume_resume_in_contact(
                 conn,
                 label,
@@ -3255,6 +3310,7 @@ fn volume_resume_contacted<'c>(
                 block_size,
                 backend,
                 det,
+                contact,
                 volume_id,
                 volume_media_type.as_deref(),
                 usable_bytes,
@@ -3289,6 +3345,7 @@ fn volume_resume_in_contact(
     block_size: usize,
     backend: &crate::config::LtoBackendConfig,
     det: &crate::tape::media_detect::Detected,
+    contact: &contact::ContactGuard<'_>,
     volume_id: i64,
     volume_media_type: Option<&str>,
     usable_bytes: u64,
@@ -3300,26 +3357,11 @@ fn volume_resume_in_contact(
     default_verify_interval_days: Option<i64>,
     store: ContactStore<'_>,
 ) -> Result<()> {
-    binding::corroborate_volume(
-        conn,
-        volume_id,
-        label,
-        &binding::MediumFacts::from_serial(det.mam.serial.clone()),
-    )?;
-
-    // ADR-0010 decision 2, issue #166: resume never checked the drive
-    // against the medium at all — this is the gap that let an interrupted
-    // session be continued on a drive that cannot write the loaded medium,
-    // failing loudly on the first physical write instead of refusing here,
-    // free, before the store is opened. Must call `detect` itself (just
-    // above) rather than reuse one from elsewhere — resume's `det` is
-    // this contact's own reading of the tape, exactly like `volume_write`'s.
-    let medium_for_write_check = det
-        .generation
-        .or_else(|| volume_media_type.and_then(crate::media::Generation::parse));
-    if let Some(m) = medium_for_write_check {
-        crate::tape::media_detect::check_drive_can_write(backend, m)?;
-    }
+    // ADR-0010 decision 2, issue #166, and ADR-0012 item 365 (Q9, review 15
+    // B5a-1): the same three refusals as a write, before the store is opened;
+    // resume never checked the loaded generation against the volume's.
+    // `det` is this contact's own reading of the tape, as a write's is.
+    check_write_medium(conn, volume_id, label, det, volume_media_type, backend)?;
 
     // Issue #407: a session whose seal is recorded can only re-enter
     // `confirm` — every arm of `resume_checking` then ends without writing
@@ -3332,6 +3374,7 @@ fn volume_resume_in_contact(
         OpenMode::ReadWrite
     };
     let phase = progress::phase("drive-open", None);
+    let on_the_drive = matches!(store, ContactStore::Device);
     let mut opened;
     let store: &mut dyn Store = match store {
         ContactStore::Device => {
@@ -3343,7 +3386,29 @@ fn volume_resume_in_contact(
     phase.done();
 
     info!(label, volume_id, "resuming interrupted volume write");
-    let outcome = session.resume(conn, keys, slice_check, store)?;
+    // ADR-0012 item 365 (Q9, review 15 G3-2): a resume that would write to a
+    // tape reading blank reads the chip again first, as a write does.
+    let before = det.mam.serial.clone();
+    let outcome = session.resume_rechecking_blank(
+        conn,
+        keys,
+        slice_check,
+        store,
+        crate::signal::is_interrupted,
+        &mut || {
+            if !on_the_drive {
+                return Ok(());
+            }
+            recheck_chip_on_blank(
+                contact,
+                Operation::VolumeResume,
+                device,
+                backend,
+                label,
+                before.as_deref(),
+            )
+        },
+    )?;
 
     // Every `Err` above and this one return to the caller's sweep.
     finish_session(
@@ -3356,6 +3421,7 @@ fn volume_resume_in_contact(
         outcome,
         post_seal,
         default_verify_interval_days,
+        det.mam.serial.as_deref(),
     )
 }
 
@@ -4257,6 +4323,9 @@ fn finish_session(
     // what the hints tell the operator a resume will do.
     post_seal: &PostSeal,
     default_verify_interval_days: Option<i64>,
+    // The chip serial this contact read: a serial-less cartridge row learns
+    // it once the seal is recorded (ADR-0012 item 365, Q8).
+    serial: Option<&str>,
 ) -> Result<()> {
     match outcome {
         ResumeOutcome::Ready(ready) => {
@@ -4333,6 +4402,7 @@ fn finish_session(
             )
             .map_err(|e| e.in_write_session(label))?;
             phase.done();
+            learn_serial_after_seal(conn, volume_id, label, serial);
 
             // Issue #276: sibling to `session`'s `TAPECTL_TEST_PAUSE_AFTER_PLAN`
             // hook, for a state that one cannot reach -- it parks BEFORE any
@@ -5857,8 +5927,9 @@ fn check_fresh_write_contact_on(
     live_on_cartridge: &[String],
     evidence: Option<BlankEvidence<'_>>,
     catalog: Option<&Connection>,
-) -> Result<Option<binding::BlankProof>> {
+) -> Result<FreshContact> {
     let (outcome, facts) = session::contact_report(store, label, volume_uuid, seal_position);
+    let blank = matches!(outcome, ContactOutcome::Blank);
     // #649 P4 (ADR-0012 item 345): a File 0 whose identity MATCHES, so the
     // write would continue this tape, but which states a feature this
     // tapectl does not know (`volume-format-v3.md` §1.2 rule 1), is refused
@@ -5901,7 +5972,66 @@ fn check_fresh_write_contact_on(
         proof.as_ref(),
         &sealed,
     )?;
-    Ok(proof)
+    Ok(FreshContact { proof, blank })
+}
+
+/// What [`check_fresh_write_contact_on`] let a write go on with: the blank
+/// proof that allowed it, if one did, and whether the tape read blank
+/// (ADR-0012 item 365, Q9: a blank tape's chip is read again).
+struct FreshContact {
+    proof: Option<binding::BlankProof>,
+    blank: bool,
+}
+
+/// The refusal when the chip read again after the drive opened, on a tape
+/// that reads blank, is not the one the contact was corroborated by
+/// (ADR-0012 item 365, Q9, review 15 G3-2); `None` to go on. With no serial
+/// at the first read (a drive that shows no chip) there is nothing to hold
+/// the second to.
+fn blank_recheck_refusal(
+    label: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> Option<TapectlError> {
+    let before = before?;
+    if after == Some(before) {
+        return None;
+    }
+    Some(TapectlError::Other(format!(
+        "refusing to write volume \"{label}\": the tape reads blank, so nothing on it says \
+         whose cartridge it is, and the chip reported serial {before} when the volume was \
+         checked but {} now, with the drive open. The cartridge loaded may not be the one \
+         checked. Nothing was written. Run the command again to check what is loaded now.",
+        match after {
+            Some(s) => format!("serial {s}"),
+            None => "no serial (the chip could not be read)".to_string(),
+        }
+    )))
+}
+
+/// The chip read again on a tape that reads blank, journalled as the
+/// contact's [`Hook::WriteBlankRecheck`], and held to the first read's
+/// serial ([`blank_recheck_refusal`]; ADR-0012 item 365, Q9).
+///
+/// [`Hook::WriteBlankRecheck`]: crate::tape::mam_journal::Hook::WriteBlankRecheck
+fn recheck_chip_on_blank(
+    contact: &contact::ContactGuard<'_>,
+    operation: Operation,
+    device: &str,
+    backend: &crate::config::LtoBackendConfig,
+    label: &str,
+    before: Option<&str>,
+) -> Result<()> {
+    let again = crate::tape::media_detect::detect(device, &backend.device_sg);
+    contact.journal_mam(
+        operation,
+        crate::tape::mam_journal::Hook::WriteBlankRecheck,
+        &again.capture,
+    );
+    match blank_recheck_refusal(label, before, again.mam.serial.as_deref()) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
 }
 
 /// The bytes a full readback of `layout`'s tape reads, block-padded: the
@@ -12922,18 +13052,26 @@ mod tests {
         /// that has no serial yet learns it at that contact, once". Silence
         /// left the row unable to be corroborated at any later contact,
         /// forever.
+        ///
+        /// ADR-0012 item 365 (Q8, review 15 G3-1): it learns it once the
+        /// write has shown the cartridge is the volume's (its seal recorded,
+        /// `learn_serial_after_seal`), never at the write's first chip read,
+        /// before any refusal has run.
         #[test]
         fn a_cartridge_row_with_no_recorded_serial_learns_it() {
             let (conn, vol) = bound_volume(None);
-            binding::corroborate_volume(&conn, vol, "L6-0001", &mam(Some("SER-2"))).unwrap();
-            let recorded: Option<String> = conn
-                .query_row(
+            let recorded = || -> Option<String> {
+                conn.query_row(
                     "SELECT serial_number FROM cartridges WHERE barcode = 'BC001'",
                     [],
                     |r| r.get(0),
                 )
-                .unwrap();
-            assert_eq!(recorded.as_deref(), Some("SER-2"));
+                .unwrap()
+            };
+            binding::corroborate_volume(&conn, vol, "L6-0001", &mam(Some("SER-2"))).unwrap();
+            assert_eq!(recorded(), None, "the contact's first chip read teaches nothing");
+            learn_serial_after_seal(&conn, vol, "L6-0001", Some("SER-2"));
+            assert_eq!(recorded().as_deref(), Some("SER-2"));
         }
 
         #[test]
@@ -15810,6 +15948,7 @@ mod tests {
                 outcome,
                 &PostSeal::default(),
                 None,
+                None,
             )
             .expect("the resume seals and confirms");
             assert_eq!(verify_types_of(&conn, volume_id), ["full"]);
@@ -16588,13 +16727,23 @@ mod tests {
                     "{f}: body extraction overran into another function; fix this test's \
                      scan before trusting its verdict"
                 );
+                // Item 365 (Q9): write and resume corroborate through their
+                // one `check_write_medium`, held below to call it.
                 assert!(
-                    body.contains("binding::corroborate_volume("),
+                    body.contains("binding::corroborate_volume(")
+                        || body.contains("check_write_medium("),
                     "{f} no longer corroborates the loaded medium at contact (ADR-0012, \
                      issue #193). If this call moved, move this assertion with it; do not \
                      delete it."
                 );
             }
+            let f = "fn check_write_medium(";
+            let start = src.find(f).unwrap_or_else(|| panic!("no {f}"));
+            let end = src[start..].find("\n}\n").unwrap() + start;
+            assert!(
+                src[start..end].contains("binding::corroborate_volume("),
+                "check_write_medium no longer corroborates the loaded medium (issue #193)"
+            );
         }
 
         /// Issue #407: `volume resume` opens the drive by its recorded seal —
@@ -16658,6 +16807,50 @@ mod tests {
             );
         }
 
+        /// ADR-0012 item 365 (Q9, review 15 G3-2): on a tape that reads
+        /// blank, the chip read again after the open must be the serial the
+        /// contact was corroborated by; another serial, or none, refuses,
+        /// and a drive that showed no chip at first has nothing to hold it to.
+        #[test]
+        fn a_blank_tape_whose_chip_changed_after_the_open_is_refused() {
+            assert!(blank_recheck_refusal("L6-0001", Some("SER-1"), Some("SER-1")).is_none());
+            assert!(blank_recheck_refusal("L6-0001", None, Some("SER-9")).is_none());
+            assert!(blank_recheck_refusal("L6-0001", None, None).is_none());
+            let other = blank_recheck_refusal("L6-0001", Some("SER-1"), Some("SER-9"))
+                .expect("another serial refuses")
+                .to_string();
+            for part in ["volume \"L6-0001\"", "SER-1", "serial SER-9", "Nothing was written"] {
+                assert!(other.contains(part), "{part}: {other}");
+            }
+            let none = blank_recheck_refusal("L6-0001", Some("SER-1"), None)
+                .expect("no serial refuses")
+                .to_string();
+            assert!(none.contains("the chip could not be read"), "{none}");
+        }
+
+        /// ADR-0012 item 365 (Q9): the write's and the resume's blank tape
+        /// read the chip again, journalled under its own hook, before they
+        /// write; pinned by source, as the drive cannot be driven ungated.
+        #[test]
+        fn write_and_resume_read_the_chip_again_on_a_blank_tape() {
+            let src: &str = &crate::source_walk::production_text(include_str!("write.rs"));
+            for (f, before) in [
+                ("fn volume_write_in_contact", "store.reposition_for_resume(0)?;"),
+                ("fn volume_resume_in_contact", "finish_session("),
+            ] {
+                let start = src.find(f).unwrap_or_else(|| panic!("no fn {f}"));
+                let end = src[start..].find("\n}\n").unwrap() + start;
+                let body = &src[start..end];
+                let recheck = body
+                    .find("recheck_chip_on_blank(")
+                    .unwrap_or_else(|| panic!("{f} no longer reads the chip again on a blank tape"));
+                assert!(recheck < body.find(before).unwrap(), "{f}: before it writes");
+            }
+            let start = src.find("fn recheck_chip_on_blank(").unwrap();
+            let end = src[start..].find("\n}\n").unwrap() + start;
+            assert!(src[start..end].contains("Hook::WriteBlankRecheck"));
+        }
+
         /// Issue #220. The three tape-side refusals -- corroboration,
         /// `check_loaded_generation`, `check_drive_can_write` -- all need a
         /// drive, so "a refused write leaves the MAM columns untouched"
@@ -16687,6 +16880,36 @@ mod tests {
             let mam_update = body
                 .find("UPDATE volumes SET mam_capacity_bytes")
                 .expect("volume_write no longer records MAM facts at all");
+            // Item 365 (Q9): the three refusals are `check_write_medium`'s,
+            // in their order, and write and resume both call it: write
+            // before its MAM bookkeeping, resume before it opens the drive.
+            let guard = body
+                .find("check_write_medium(")
+                .expect("volume_write no longer calls check_write_medium");
+            assert!(
+                guard < mam_update,
+                "the MAM bookkeeping UPDATE must run AFTER the tape-side refusals (issue \
+                 #220): a write refused there would otherwise record THAT cartridge's \
+                 capacity facts onto this volume's row -- and on the corroboration path \
+                 those are facts about a different physical cartridge, which is the \
+                 refusal's whole point"
+            );
+            let f = "fn volume_resume_in_contact";
+            let start = src.find(f).unwrap_or_else(|| panic!("no fn {f}"));
+            let end = src[start..].find("\n}\n").unwrap() + start;
+            let resume = &src[start..end];
+            let check = resume
+                .find("check_write_medium(")
+                .expect("volume_resume no longer calls check_write_medium");
+            let open = resume
+                .find("TapeStore::open_as(")
+                .expect("volume_resume no longer opens the drive");
+            assert!(check < open, "resume's refusals run before the drive opens");
+            let f = "fn check_write_medium(";
+            let start = src.find(f).unwrap_or_else(|| panic!("no {f}"));
+            let end = src[start..].find("\n}\n").unwrap() + start;
+            let checks = &src[start..end];
+            let mut at = 0;
             for (needle, what) in [
                 (
                     "binding::corroborate_volume(",
@@ -16695,16 +16918,10 @@ mod tests {
                 ("check_loaded_generation(", "the wrong-medium refusal"),
                 ("check_drive_can_write(", "the drive-cannot-write refusal"),
             ] {
-                let guard = body
+                let found = checks[at..]
                     .find(needle)
-                    .unwrap_or_else(|| panic!("volume_write no longer calls {needle}"));
-                assert!(
-                    guard < mam_update,
-                    "the MAM bookkeeping UPDATE must run AFTER {what} (issue #220): a write \
-                     refused there would otherwise record THAT cartridge's capacity facts \
-                     onto this volume's row -- and on the corroboration path those are facts \
-                     about a different physical cartridge, which is the refusal's whole point"
-                );
+                    .unwrap_or_else(|| panic!("check_write_medium no longer runs {what}, in order"));
+                at += found + needle.len();
             }
         }
 

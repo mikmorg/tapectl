@@ -3954,6 +3954,7 @@ tapectl location add offsite-vault -d "the bank's safe deposit box"   # a place 
 tapectl cartridge list --location offsite-vault
 tapectl cartridge info L6-0001
 tapectl cartridge edit L6-0001 --generation LTO-5  # the registration was wrong about the medium
+tapectl cartridge edit L6-0001 --capacity 2500G    # the registration was wrong about its capacity
 tapectl cartridge move L6-0001 --to offsite-vault   # the cartridge and every volume on it
 tapectl cartridge retire L6-0001            # worn out or too many errors: never write it again
 tapectl cartridge unretire L6-0001          # you were wrong about the medium; undo the retire
@@ -4012,6 +4013,12 @@ and gets re-defaulted to the new generation's; if it differs — you passed
 `--capacity`, or a virtual drive's `capacity_override` was baked in — it is left
 alone. Either way the command tells you which happened and why, so you never
 have to infer it.
+
+`cartridge edit --capacity <SIZE>` corrects the recorded nominal capacity by
+itself (2.5.0): a Tier-1 row-only correction with its audit row, never a
+volume's capacity, and not given with `--generation`. `cartridge register`
+echoes the capacity it parsed, in bytes, given or defaulted
+(`2.5 TB (2500000000000 bytes), the LTO-6 default`), so a typo shows at once.
 
 If the catalog was rebuilt since the retirement, the events rows that recorded
 the prior statuses may be gone. `unretire` then restores the cartridge to

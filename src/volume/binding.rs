@@ -1914,6 +1914,11 @@ impl File0Facts {
 pub(crate) struct MediumFacts {
     pub serial: Option<String>,
     pub file0: File0Facts,
+    /// The contact itself showed this is the volume's cartridge, apart from
+    /// File 0: a write past every refusal, its seal recorded (ADR-0012 item
+    /// 365, Q8). With `file0` naming the claim's label and uuid, what lets a
+    /// serial-less row learn the chip's serial ([`MediumFacts::proves`]).
+    pub proven: bool,
 }
 
 impl MediumFacts {
@@ -1929,12 +1934,39 @@ impl MediumFacts {
         Self {
             serial,
             file0: File0Facts::default(),
+            proven: false,
         }
     }
 
     /// The MAM read plus File 0 — the shape every READ contact uses.
     pub(crate) fn new(serial: Option<String>, file0: File0Facts) -> Self {
-        Self { serial, file0 }
+        Self {
+            serial,
+            file0,
+            proven: false,
+        }
+    }
+
+    /// The MAM read of a contact that wrote this volume past every refusal
+    /// and recorded its seal (ADR-0012 item 365, Q8): the write's own proof
+    /// that the loaded cartridge is the volume's.
+    pub(crate) fn proven(serial: Option<String>) -> Self {
+        Self {
+            serial,
+            file0: File0Facts::default(),
+            proven: true,
+        }
+    }
+
+    /// Whether this contact showed the loaded cartridge is `claim`'s volume:
+    /// [`MediumFacts::proven`], or File 0 naming its label AND its uuid
+    /// (ADR-0012 item 365, Q8, review 15 G3-1). A blank or unreadable File 0,
+    /// a bare chip read, or a label without the uuid shows nothing.
+    fn proves(&self, claim: &CatalogClaim) -> bool {
+        self.proven
+            || (self.file0.label.as_deref() == Some(claim.volume_label.as_str())
+                && self.file0.uuid.is_some()
+                && self.file0.uuid == claim.volume_uuid)
     }
 }
 
@@ -2318,6 +2350,14 @@ pub(crate) fn corroborate_contact(
         if claimed != loaded {
             return Err(contradicted_operator_claim(barcode, claimed, loaded));
         }
+    }
+
+    // ADR-0012 item 365 (Q8, review 15 G3-1): learnt only where this contact
+    // showed the loaded cartridge is the volume's (File 0 naming its label
+    // and uuid, or a write's seal); a chip read alone, before any of that,
+    // could teach the row a wrong cartridge's serial for good.
+    if !medium.proves(claim) {
+        return Ok(Corroboration::Agreed);
     }
 
     // BEST-EFFORT, deliberately (issue #193's judgement point). The serial is
@@ -4695,13 +4735,29 @@ mod tests {
 
         // ── Branch 2: the row learns a serial, ONCE ──
 
+        /// File 0 naming this volume by its label and uuid: what lets a
+        /// read contact teach a row its serial (ADR-0012 item 365, Q8).
+        fn this_volumes_file0(conn: &Connection, vol: i64) -> File0Facts {
+            conn.execute(
+                "UPDATE volumes SET uuid = COALESCE(uuid, 'uuid-L6-0001') WHERE id = ?1",
+                params![vol],
+            )
+            .unwrap();
+            File0Facts {
+                label: Some("L6-0001".into()),
+                uuid: Some("uuid-L6-0001".into()),
+                ..File0Facts::default()
+            }
+        }
+
         #[test]
         fn a_row_with_no_serial_learns_it_once() {
             let (conn, vol, cart) = bound("BC001", None, Some("operator"));
+            let file0 = this_volumes_file0(&conn, vol);
             let out = corroborate_contact(
                 &conn,
                 Some(&claim(&conn, vol)),
-                &MediumFacts::from_serial(Some("SER-1".into())),
+                &MediumFacts::new(Some("SER-1".into()), file0),
                 None,
             )
             .unwrap();
@@ -4743,6 +4799,49 @@ mod tests {
                 Some("SER-1"),
                 "a refused contact must not have rewritten the serial"
             );
+        }
+
+        /// ADR-0012 item 365 (Q8, review 15 G3-1): a serial-less row learns
+        /// the chip's serial only from a contact that showed it is this
+        /// volume's cartridge: File 0 naming its label AND uuid, or a write
+        /// past its refusals ([`MediumFacts::proven`]). A bare chip read (the
+        /// write paths' pre-check), a blank or unreadable File 0, or a File 0
+        /// naming the label with another uuid teaches nothing.
+        #[test]
+        fn a_row_learns_its_serial_only_where_the_contact_proved_the_cartridge() {
+            let (conn, vol, cart) = bound("BC001", None, Some("operator"));
+            let matching = this_volumes_file0(&conn, vol);
+            for (what, medium) in [
+                ("a bare chip read", MediumFacts::from_serial(Some("SER-9".into()))),
+                (
+                    "a blank or unreadable File 0",
+                    MediumFacts::new(Some("SER-9".into()), File0Facts::default()),
+                ),
+                (
+                    "the label alone",
+                    MediumFacts::new(
+                        Some("SER-9".into()),
+                        File0Facts {
+                            uuid: None,
+                            ..matching.clone()
+                        },
+                    ),
+                ),
+            ] {
+                let out = corroborate_contact(&conn, Some(&claim(&conn, vol)), &medium, None)
+                    .unwrap();
+                assert_eq!(out, Corroboration::Agreed, "{what}");
+                assert_eq!(row_serial(&conn, cart), None, "{what}: nothing learnt");
+            }
+            let out = corroborate_contact(
+                &conn,
+                Some(&claim(&conn, vol)),
+                &MediumFacts::proven(Some("SER-1".into())),
+                None,
+            )
+            .unwrap();
+            assert!(matches!(out, Corroboration::SerialLearned { .. }), "{out:?}");
+            assert_eq!(row_serial(&conn, cart).as_deref(), Some("SER-1"));
         }
 
         /// ADR-0012 amendment, 2026-09-16 (issue #197). This is the case the
