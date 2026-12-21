@@ -214,7 +214,7 @@ pub(super) fn walk_fingerprint(
 /// Whether the unit's directory is there. `try_exists`, not `is_dir`: EACCES,
 /// EIO or ESTALE on the look is an unreadable unit, never a vanished or clean
 /// one (item 105's rule, as item 358 Q89 applied it to the dotfile).
-pub(super) fn unit_dir_present(unit_path: &Path) -> Result<bool> {
+pub(crate) fn unit_dir_present(unit_path: &Path) -> Result<bool> {
     match unit_path.try_exists() {
         Ok(there) => Ok(there && unit_path.is_dir()),
         Err(e) => Err(TapectlError::Other(format!(
