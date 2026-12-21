@@ -4418,3 +4418,58 @@ fn a_device_this_user_cannot_read_names_the_tape_group_whatever_mt_is() {
         o.stderr
     );
 }
+
+/// A work directory a killed run left: a process id no process has.
+fn dead_work_dir(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let dead = dir.join(name);
+    std::fs::create_dir_all(dead.join("env.4")).unwrap();
+    std::fs::write(dead.join("env.4/MANIFEST.toml"), "decrypted\n").unwrap();
+    std::fs::write(dead.join(".pid"), "99999999\n").unwrap();
+    dead
+}
+
+/// r24-delta heir-sh-3: a killed run's work directory in --to is swept by a
+/// `--path` run too (and a repair), not only by a whole-unit restore; and one
+/// in a `--work DIR` is swept as well.
+#[test]
+fn a_killed_runs_work_directory_is_swept_by_a_path_run_and_from_a_work_dir() {
+    let t = two();
+    let h = Heir::of(t);
+    let ka = key(&h, Who::TenantA);
+    let dest = h.dest("path-run");
+    let dead = dead_work_dir(&dest, ".tapectl-work.PaThRn");
+    let path = &unit_files(t, heir::UNIT_A)[0].0;
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ka,
+        "--unit",
+        heir::UNIT_A,
+        "--path",
+        path,
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(!dead.exists(), "--path left the dead work directory: {}", o.all());
+    assert!(
+        o.stderr.contains("the work directory of an earlier run"),
+        "{}",
+        o.stderr
+    );
+
+    let dest = h.dest("work-arg");
+    let work = h.dest("wk");
+    let dead = dead_work_dir(&work, ".tapectl-work.WoRkDr");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ka,
+        "--to",
+        dstr(&dest),
+        "--work",
+        dstr(&work),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(!dead.exists(), "--work's dead work directory: {}", o.all());
+}
