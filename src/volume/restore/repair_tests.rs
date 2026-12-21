@@ -35,6 +35,9 @@ pub(crate) mod tests {
         Skip,
         /// "stop".
         Stop,
+        /// Load this cartridge, then a signal arrives (Ctrl-C while it
+        /// is read).
+        LoadSignalled(&'static str),
     }
 
     /// A drive and an operator, scripted.
@@ -96,6 +99,11 @@ pub(crate) mod tests {
                 Reply::Enter => Answer::Loaded,
                 Reply::Skip => Answer::Skip,
                 Reply::Stop => Answer::Stop,
+                Reply::LoadSignalled(label) => {
+                    self.physical = Some(label.to_string());
+                    crate::signal::interrupt_this_thread(true);
+                    Answer::Loaded
+                }
             }
         }
     }
@@ -1998,6 +2006,56 @@ pub(crate) mod tests {
         assert_eq!(report.filled.len(), 1);
         assert_eq!(bay.asked_labels(), [B]);
         assert!(!dest.path().join(SCRATCH_NAME).exists());
+    }
+
+    /// Review 15 delta w1-tape-1: a signal during the repair's read of
+    /// another copy names where things are. The repair's own directory is
+    /// removed, so the text never names it nor says to empty it: `restore
+    /// file` says nothing was placed in `--to`, `restore unit` names the
+    /// destination the first pass restored into.
+    #[test]
+    fn a_signal_during_the_repair_read_names_the_real_destination() {
+        let (mut h, one, _two) = two_stagings();
+        damage_in(&mut h, A, one, 3, 1);
+        let file = lost_in_chunk(&h, one, SLICE_256K, 3, 1)
+            .into_iter()
+            .find(|p| p.starts_with("alpha-"))
+            .expect("a file lost to the chunk");
+
+        let mut bay = h.bay(A, &[Reply::LoadSignalled(B)]);
+        let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        crate::signal::interrupt_this_thread(false);
+        let e = r.expect_err("the signal ends the restore");
+        assert!(matches!(e, TapectlError::Interrupted(_)), "{e:?}");
+        let text = e.to_string();
+        assert_eq!(bay.asked_labels(), [B], "{text}");
+        assert!(!text.contains(".tapectl-repair"), "{text}");
+        assert!(
+            text.contains(&dest.path().display().to_string()) && text.contains("repair"),
+            "{text}"
+        );
+        assert!(!dest
+            .path()
+            .join(super::super::fill::repair_dir_name(0))
+            .exists());
+
+        let mut bay = h.bay(A, &[Reply::LoadSignalled(B)]);
+        let (r, dest) = h.restore(
+            UNIT,
+            What::File(&file),
+            A,
+            &RestoreOptions::default(),
+            &mut bay,
+        );
+        crate::signal::interrupt_this_thread(false);
+        let text = r.expect_err("the signal ends the restore").to_string();
+        assert_eq!(bay.asked_labels(), [B], "{text}");
+        assert!(!text.contains(".tapectl-repair"), "{text}");
+        assert!(
+            text.contains(&format!("Nothing was placed in {}", dest.path().display())),
+            "{text}"
+        );
+        assert!(!dest.path().join(&file).exists());
     }
 
     // ── cost: what a swap costs the tapes (issue #416's discipline, #480) ──

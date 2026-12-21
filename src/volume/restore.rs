@@ -1730,6 +1730,7 @@ fn restore_planned(
         dest: &extract,
         placed_in: matches!(target, RestoreTarget::File { .. })
             .then(|| Path::new(target.destination())),
+        repair_of: None,
         overwrite: options.overwrite,
         // `restore unit` without `--overwrite` is refused unless the
         // destination was empty (the preflight), so here it was: tar keeps

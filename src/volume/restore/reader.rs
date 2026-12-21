@@ -83,6 +83,11 @@ pub(super) struct Job<'a> {
     /// scratch directory removed on failure (review 15 #45). A failure's
     /// text names this one, where nothing was placed.
     pub placed_in: Option<&'a Path>,
+    /// The repair's read of another copy (`fill`): `dest` is its own scratch
+    /// directory, removed on failure, and this is the destination the first
+    /// pass restored into. A failure's text names this one (review 15 delta
+    /// w1-tape-1).
+    pub repair_of: Option<&'a Path>,
     pub overwrite: bool,
     /// The destination was empty at the preflight and tar keeps old files
     /// (no `--overwrite`): tar skips the `./` member's own metadata because
@@ -761,13 +766,20 @@ pub(super) fn run(
     }
     trace.tar = reading.runs.last().cloned();
     if let Some(e) = failure {
-        let partial = |what: String| match job.placed_in {
-            Some(dir) => format!(
+        let partial = |what: String| match (job.placed_in, job.repair_of) {
+            (Some(dir), _) => format!(
                 "{what}. Nothing was placed in {}: the file was being extracted into a scratch \
                  directory, which is removed",
                 dir.display()
             ),
-            None => format!(
+            (None, Some(dest)) => format!(
+                "{what}. The repair was reading the files the restore lost from another copy \
+                 into a scratch directory, which is removed: {} holds what the restore placed \
+                 before the repair, without those files, so restore the unit again (with \
+                 --overwrite) before trusting what is there",
+                dest.display()
+            ),
+            (None, None) => format!(
                 "{what}. tar was extracting the unit into {} as its slices arrived, so that \
                  directory may now hold a partial restore: empty it (or restore again with \
                  --overwrite) before trusting what is there",

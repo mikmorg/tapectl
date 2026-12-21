@@ -412,7 +412,11 @@ fn fill_from(
         identities: ctx.identities,
         tar_binary: &ctx.config.tar.binary,
         dest: &out,
-        placed_in: None,
+        // `restore file`: nothing was placed in the directory the operator
+        // named; `restore unit`: the destination the first pass restored
+        // into. Never `out`, which is removed (review 15 delta w1-tape-1).
+        placed_in: ex.placed_in.as_deref(),
+        repair_of: Some(&ex.root),
         overwrite: false,
         // The copy's own root member is kept, for a lost `.` of the
         // destination (item 306: the root is a member, so it can be lost).
