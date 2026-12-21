@@ -335,6 +335,50 @@ pub fn sealed_without_full_verify(conn: &Connection, label: Option<&str>) -> Res
     Ok(labels)
 }
 
+/// A volume whose newest full readback failed ([`newest_full_verify_failed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedFullVerify {
+    pub label: String,
+    pub started_at: String,
+    pub slices_checked: i64,
+    pub slices_failed: i64,
+}
+
+/// Every volume that counts as a copy ([`crate::policy::coverage::eligible`])
+/// whose newest FULL readback that reached a verdict, `passed` or `failed`,
+/// by `started_at` then id, `failed`, in label order. Review 15 Q5 (B7-2,
+/// ADR-0012 item 365): a failure that did not prove the medium bad leaves the
+/// volume a copy (no quarantine, the 2026-09-17 correction), and every other
+/// freshness reader takes the newest PASS, so an older pass kept the volume
+/// fresh. `audit` (`last_verify_failed`) names these. One statement however
+/// many volumes there are (the budget pin in `tests/catalog_budget.rs`).
+pub fn newest_full_verify_failed(conn: &Connection) -> Result<Vec<FailedFullVerify>> {
+    let sql = format!(
+        "SELECT v.label, vs.started_at, vs.slices_checked, vs.slices_failed
+         FROM volumes v
+         JOIN verification_sessions vs ON vs.id = (
+             SELECT x.id FROM verification_sessions x
+             WHERE x.volume_id = v.id AND x.verify_type = 'full'
+               AND x.outcome IN ('passed', 'failed')
+             ORDER BY x.started_at DESC, x.id DESC LIMIT 1)
+         WHERE {eligible} AND vs.outcome = 'failed'
+         ORDER BY v.label",
+        eligible = crate::policy::coverage::eligible("v")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(FailedFullVerify {
+                label: r.get(0)?,
+                started_at: r.get(1)?,
+                slices_checked: r.get(2)?,
+                slices_failed: r.get(3)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Per-volume remaining-coverage evidence for `unit_id`, optionally
 /// excluding `exclude_volume_id` (the volume being retired/consumed) by
 /// identity.

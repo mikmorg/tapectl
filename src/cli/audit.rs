@@ -441,6 +441,14 @@ const CHECKS: &[Check] = &[
         },
     },
     Check {
+        // Review 15 Q5 (B7-2, ADR-0012 item 365): a volume whose newest full
+        // readback failed, which an older pass would otherwise keep fresh.
+        name: "last_verify_failed",
+        scope: Scope::Archive {
+            run: check_last_verify_failed,
+        },
+    },
+    Check {
         // Issue #308 (ADR-0012, 2026-10-07 item 29): a raised TapeAlert
         // on a live volume's cartridge (`policy::tape_alerts`).
         name: "tape_alert",
@@ -2520,6 +2528,35 @@ fn volume_verify_age_findings(
             })
             .collect(),
     )
+}
+
+// LAST VERIFY FAILED (review 15 Q5, B7-2, ADR-0012 item 365). One warning
+// per volume that counts as a copy whose newest full readback with a verdict
+// failed (`evidence::newest_full_verify_failed`). The copy still counts: a
+// failure that did not prove the medium bad does not quarantine it (the
+// 2026-09-17 correction), so this is a warning, never a violation
+// (ADR-0004).
+fn check_last_verify_failed(ctx: &Ctx<'_>) -> Result<Findings> {
+    Ok(Findings {
+        violations: Vec::new(),
+        warnings: policy::evidence::newest_full_verify_failed(ctx.conn)?
+            .into_iter()
+            .map(|v| AuditFinding {
+                unit: format!("volume:{}", v.label),
+                check: "last_verify_failed".into(),
+                message: format!(
+                    "volume \"{label}\"'s newest full readback, started {at}, failed ({failed} \
+                     of {checked} slices failed): an older pass no longer vouches for it. The \
+                     copy still counts",
+                    label = v.label,
+                    at = crate::render::table_time(&v.started_at),
+                    failed = v.slices_failed,
+                    checked = v.slices_checked,
+                ),
+                action: format!("clean the drive, then tapectl volume verify {}", v.label),
+            })
+            .collect(),
+    })
 }
 
 // TAPE ALERT (#308). One warning per live volume whose cartridge raised a
@@ -5440,6 +5477,56 @@ mod tests {
         assert_eq!(run(&conn, &config, None, false, false).unwrap(), 0);
     }
 
+    /// Review 15 Q5 (B7-2): a full readback that failed after an older
+    /// pass. Every freshness reader takes the newest PASS, so the volume read
+    /// as fresh; now `last_verify_failed` names it, and a newer pass (or a
+    /// quick verify, which proves nothing about the bytes, does not) clears it.
+    #[test]
+    fn a_failed_newest_full_verify_is_named() {
+        let conn = crate::db::open_memory().unwrap();
+        let config = Config::default();
+        conn.execute(
+            "INSERT INTO volumes (label, backend_type, backend_name, capacity_bytes, status)
+             VALUES ('L6-0001', 'lto', 'lto0', 1000, 'sealed')",
+            [],
+        )
+        .unwrap();
+        let session = |type_: &str, outcome: &str, started: &str| {
+            conn.execute(
+                "INSERT INTO verification_sessions
+                     (volume_id, verify_type, outcome, started_at, completed_at,
+                      slices_checked, slices_failed)
+                 VALUES (1, ?1, ?2, ?3, ?3, 4, CASE WHEN ?2 = 'failed' THEN 1 ELSE 0 END)",
+                params![type_, outcome, started],
+            )
+            .unwrap();
+        };
+        let failed = |conn: &Connection| -> Vec<AuditFinding> {
+            collect_findings(conn, &config, None)
+                .unwrap()
+                .1
+                .into_iter()
+                .filter(|f| f.check == "last_verify_failed")
+                .collect()
+        };
+        session("full", "passed", "2026-06-01 00:00:00");
+        assert!(failed(&conn).is_empty(), "control: the newest full passed");
+
+        session("full", "failed", "2026-12-01 00:00:00");
+        let w = failed(&conn);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].unit, "volume:L6-0001");
+        assert!(w[0].message.contains("1 of 4 slices failed"), "{}", w[0].message);
+        assert_eq!(w[0].action, "clean the drive, then tapectl volume verify L6-0001");
+
+        session("quick", "passed", "2026-12-02 00:00:00");
+        session("full", "aborted", "2026-12-03 00:00:00");
+        assert_eq!(failed(&conn).len(), 1, "a quick pass or an abort is no verdict");
+
+        session("full", "passed", "2026-12-04 00:00:00");
+        assert!(failed(&conn).is_empty(), "a newer full pass clears it");
+    }
+
     /// The summary line is part of the human-readable contract and must
     /// survive — the fix for the above must not delete it outright.
     #[test]
@@ -7849,7 +7936,7 @@ mod tests {
     mod checks_table {
         use super::*;
 
-        /// The 28 distinct `check` name literals this file's findings can
+        /// The 29 distinct `check` name literals this file's findings can
         /// carry (grep-verified against every `check: "..."` / `check ==
         /// "..."` in this file, non-test code). Every `CHECKS` row name
         /// must be one of these, and every one of these must be covered by
@@ -7883,6 +7970,7 @@ mod tests {
             "span_in_progress",
             "released_unwritten",
             "source_missing",
+            "last_verify_failed",
         ];
 
         #[test]
@@ -7906,8 +7994,8 @@ mod tests {
             // four range invariants (#478, X27).
             assert_eq!(
                 names.len(),
-                22,
-                "expected 11 per-unit + 11 archive-wide CHECKS rows, got: {names:?}"
+                23,
+                "expected 11 per-unit + 12 archive-wide CHECKS rows, got: {names:?}"
             );
 
             for &known in KNOWN_CHECK_NAMES {
