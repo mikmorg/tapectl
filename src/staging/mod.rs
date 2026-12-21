@@ -998,7 +998,10 @@ fn after_failed_stage(conn: &Connection, config: &Config, stage_set_id: i64, e: 
             params![stage_set_id],
             |r| r.get::<_, bool>(0),
         )
-        .unwrap_or(false);
+        // Review 15 #38 (X3-2): a status that cannot be read keeps the files
+        // (the next open's sweep and `stage clean` reclaim them); deleting
+        // a set that may be staged is the wrong way to fail.
+        .unwrap_or(true);
     if busy::is_busy_error(e) || staged {
         tracing::warn!(
             stage_set_id,
@@ -1607,11 +1610,27 @@ fn stage_create_inner(
 
     // The stage report is filesystem work and must not sit inside a DB
     // transaction — done here, after commit, along with the creation event.
-    let mut report = generate_stage_report(conn, stage_set_id, &unit, &snapshot, &tenant)?;
-    report.push_str(&render_phase_timings(&timings));
-    let _report_path = write_stage_report(paths, stage_set_id, &report)?;
+    //
+    // Review 15 #38 (X3-2): the set is committed `staged` above, so nothing
+    // here un-stages it: a report or event that fails is a warning naming
+    // the set, as the phase timings' is, and the command succeeds (the write
+    // family's `unfinished_after_seal` shape, item 33).
+    let label = format!("{} v{}", unit.name, snapshot.version);
+    let report = generate_stage_report(conn, stage_set_id, &unit, &snapshot, &tenant).and_then(
+        |mut report| {
+            report.push_str(&render_phase_timings(&timings));
+            write_stage_report(paths, stage_set_id, &report)
+        },
+    );
+    if let Err(e) = report {
+        eprintln!(
+            "warning: stage set {stage_set_id} of {label} is staged; its report could not be \
+             written in {}: {e}",
+            paths.stage_reports_dir.display()
+        );
+    }
 
-    busy::retry(
+    if let Err(e) = busy::retry(
         BusyPolicy::DEFAULT,
         "the stage set's creation event",
         || {
@@ -1619,11 +1638,16 @@ fn stage_create_inner(
                 conn,
                 "stage_set",
                 stage_set_id,
-                &format!("{} v{}", unit.name, snapshot.version),
+                &label,
                 Some(unit.tenant_id),
             )
         },
-    )?;
+    ) {
+        eprintln!(
+            "warning: stage set {stage_set_id} of {label} is staged; its creation event could \
+             not be recorded: {e}"
+        );
+    }
 
     Ok(stage_set_id)
 }
@@ -4064,6 +4088,64 @@ mod tests {
     /// archive_set field, and this test proves that end to end. Because the
     /// archive set names a real compressor, it also packs each slice with
     /// it, the path #92 made reachable for the first time.
+    /// Review 15 #38 (X3-2): once the set is committed `staged`, a stage
+    /// report that cannot be written is a warning, not a failed command; the
+    /// set and its slices stay, and its creation event is still recorded.
+    #[test]
+    fn stage_create_succeeds_when_only_its_report_cannot_be_written() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let paths = TapectlPaths::new(home);
+        paths.ensure_dirs().unwrap();
+        let conn = crate::db::open(&paths.db_file).unwrap();
+        let staging_dir = tmp.path().join("staging");
+        fs::create_dir_all(&staging_dir).unwrap();
+        let mut config = Config::default();
+        config.staging.directory = staging_dir.to_string_lossy().into_owned();
+        crate::tenant::add_tenant(&conn, &paths, "op", None, true).unwrap();
+        crate::tenant::add_tenant(&conn, &paths, "alice", None, false).unwrap();
+        register_test_escrow(&conn);
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("f.txt"), b"report-less stage").unwrap();
+        crate::unit::init_unit(
+            &conn,
+            &paths,
+            src.to_str().unwrap(),
+            "alice",
+            Some("unit1"),
+            &[],
+            None,
+        )
+        .unwrap();
+        // A regular file where the reports directory goes: the report
+        // cannot be written, even as root.
+        let _ = fs::remove_dir_all(&paths.stage_reports_dir);
+        fs::write(&paths.stage_reports_dir, b"not a directory").unwrap();
+
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let stage_set_id = stage_create(&conn, &paths, &config, snap_id, false)
+            .expect("a staged set is not a failed stage for want of its report");
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM stage_sets WHERE id = ?1",
+                params![stage_set_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "staged");
+        let created: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE entity_type = 'stage_set'
+                 AND entity_id = ?1 AND action = 'created'",
+                params![stage_set_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(created, 1, "the creation event is still recorded");
+    }
+
     #[test]
     fn stage_create_uses_archive_set_resolved_slice_size_not_global_default() {
         let tmp = TempDir::new().unwrap();

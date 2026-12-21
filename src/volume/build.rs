@@ -754,6 +754,15 @@ pub fn build_with_plan_bound(
         .map_err(|e| TapectlError::Other(format!("build: serializing the layout sidecar: {e}")))?;
     fs::write(&sidecar, &json)
         .map_err(|e| TapectlError::Other(format!("build: writing {}: {e}", sidecar.display())))?;
+    // Review 15 #38 (X2-3): the frozen files are the rewrite source a resume
+    // re-hashes, so they reach the disk, names included, before the drive
+    // opens: each file was synced as it was written; the sidecar now, then
+    // the session directory's entries once, and the directory's own name.
+    sync_path(&sidecar)?;
+    sync_path(session_dir)?;
+    if let Some(parent) = session_dir.parent() {
+        sync_path(parent)?;
+    }
 
     Ok(BuiltLayout {
         layout,
@@ -1012,7 +1021,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn materialize(session_dir: &Path, filename: &str, bytes: &[u8]) -> Result<(PathBuf, u64, String)> {
     let path = session_dir.join(filename);
     fs::write(&path, bytes)?;
+    sync_path(&path)?;
     Ok((path, bytes.len() as u64, sha256_hex(bytes)))
+}
+
+/// Flush `path` (a file, or a directory's entries) to the disk: a frozen
+/// session file whose bytes or name are lost to a power cut makes `volume
+/// resume` refuse (review 15 #38, X2-3).
+fn sync_path(path: &Path) -> Result<()> {
+    fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| TapectlError::Other(format!("build: syncing {}: {e}", path.display())))
 }
 
 /// The §2.1 permutation key: hex(sha256(volume_uuid_bytes || 0x00 ||
@@ -1288,6 +1307,8 @@ fn materialize_envelope_streaming(
         index_members,
         recipients,
     );
+    // Review 15 #38 (X2-3): synced as the zones are.
+    let result = result.and_then(|done| sync_path(&path).map(|()| done));
     if result.is_err() {
         // Mirrors `staging::encrypt_file_streaming`'s cleanup: the buffered
         // predecessor could never leave a partial envelope behind, because it
