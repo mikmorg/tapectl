@@ -125,8 +125,9 @@ pub enum RestoreCommands {
     /// the units are read in the order they lie on the tape, each into its
     /// own directory, `DIR/<unit name>`. Each unit's newest version on the
     /// volume is restored (use `restore unit --version` for an older one).
-    /// One unit's failure does not stop the others (unless --fail-fast);
-    /// the command fails if any unit was not restored
+    /// One unit's failure does not stop the others (unless --fail-fast, or
+    /// the destination fills: the set stops at that unit); the command
+    /// fails if any unit was not restored
     ///
     /// Exit status: 0 = every unit restored; 2 = a unit not restored, an error or a
     /// refusal; 75 = the catalog was busy.
@@ -184,7 +185,8 @@ pub enum RestoreCommands {
         no_file_check: bool,
         /// Stop at the first unit that fails; the units after it are not attempted.
         ///
-        /// Without it every unit is tried
+        /// Without it every unit is tried, except after a unit whose
+        /// destination filled: the set stops there
         #[arg(long)]
         fail_fast: bool,
         /// An age identity file (a secret key) to decrypt with, in this command only.
@@ -1067,6 +1069,13 @@ fn unit_dry_run_lines(report: &volume::restore::RestoreReport) -> Vec<String> {
 /// on the tape (the order they were restored in), then a summary.
 pub(crate) fn units_report_lines(report: &volume::restore::UnitsReport) -> Vec<String> {
     let mut lines = Vec::with_capacity(report.units.len() + 1);
+    // The unit whose destination filled stops the set (review 14 C1): the
+    // units after it were not attempted for that, not for --fail-fast.
+    let filled_at = report
+        .units
+        .iter()
+        .find(|u| u.dest_full)
+        .map(|u| u.unit_name.as_str());
     for u in &report.units {
         // A unit that could not be planned has no version (0) and no slices.
         let what = if u.version > 0 {
@@ -1089,8 +1098,27 @@ pub(crate) fn units_report_lines(report: &volume::restore::UnitsReport) -> Vec<S
             (_, _, true) => format!("would restore {what}"),
             (None, true, false) => format!("restored {what}"),
             (Some(e), _, false) => format!("FAILED {what}: {e}"),
-            (None, false, false) => format!("not attempted {what} (--fail-fast)"),
+            (None, false, false) => match filled_at {
+                Some(at) => {
+                    format!("not attempted {what} (the destination filled at unit \"{at}\")")
+                }
+                None => format!("not attempted {what} (--fail-fast)"),
+            },
         });
+        // Review 14 C2: a unit that was read and failed is restored again
+        // alone, never by the whole set's command, which reads and extracts
+        // every unit again. A full destination's error names its own way on,
+        // for the units after it too.
+        if u.error.is_some() && u.attempted && !u.dest_full && !report.dry_run {
+            lines.push(format!(
+                "  restore it alone: {}",
+                volume::restore::units_command(
+                    &report.volume_label,
+                    &[u.unit_name.as_str()],
+                    &volume::restore::set_root(&u.destination, &u.unit_name),
+                )
+            ));
+        }
         lines.extend(repair_lines(&u.substitutions, &u.filled));
         lines.extend(id_map_lines(&u.id_map));
     }

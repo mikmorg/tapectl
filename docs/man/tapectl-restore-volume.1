@@ -8,7 +8,7 @@ tapectl\-restore\-volume \- Restore several units from one volume in one pass ov
 .SH DESCRIPTION
 Restore several units from one volume in one pass over the tape
 .PP
-The disaster\-recovery path: the drive is opened and rewound once and the units are read in the order they lie on the tape, each into its own directory, `DIR/<unit name>`. Each unit\*(Aqs newest version on the volume is restored (use `restore unit \-\-version` for an older one). One unit\*(Aqs failure does not stop the others (unless \-\-fail\-fast); the command fails if any unit was not restored
+The disaster\-recovery path: the drive is opened and rewound once and the units are read in the order they lie on the tape, each into its own directory, `DIR/<unit name>`. Each unit\*(Aqs newest version on the volume is restored (use `restore unit \-\-version` for an older one). One unit\*(Aqs failure does not stop the others (unless \-\-fail\-fast, or the destination fills: the set stops at that unit); the command fails if any unit was not restored
 .PP
 Exit status: 0 = every unit restored; 2 = a unit not restored, an error or a refusal; 75 = the catalog was busy.
 .SH OPTIONS
@@ -51,7 +51,7 @@ See `restore unit \-\-no\-file\-check`
 \fB\-\-fail\-fast\fR
 Stop at the first unit that fails; the units after it are not attempted.
 
-Without it every unit is tried
+Without it every unit is tried, except after a unit whose destination filled: the set stops there
 .TP
 \fB\-\-key\fR \fI<FILE>\fR
 An age identity file (a secret key) to decrypt with, in this command only.

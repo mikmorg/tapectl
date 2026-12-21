@@ -339,6 +339,110 @@ fn fail_fast_stops_at_the_first_failing_unit() {
     assert!(root.path().join("uc").exists());
 }
 
+/// Review 14 C1 and C2 (Q113): a destination that fills stops the set at
+/// that unit, as RESTORE.sh's run of several units does. The unit is named
+/// full (not damaged: no cartridge is asked for), the units after it are not
+/// attempted (and not for `--fail-fast`, which was not given), and the way on
+/// is the command for that unit and the ones after it, never the whole set's.
+#[test]
+fn a_destination_that_fills_stops_the_set_and_names_the_way_on() {
+    let mut h = three("FD-1");
+    let dir = TempDir::new().unwrap();
+    let tar = crate::tar::stand_in(
+        dir.path(),
+        "filling-tar",
+        &format!(
+            "{} \"$@\" || exit $?\nfor a in \"$@\"; do case $a in --directory=*/ub) d=${{a#--directory=}}; rm -f \"$d/b.bin\"; echo 'tar: b.bin: Cannot write: No space left on device' >&2; exit 2;; esac; done",
+            h.config.tar.binary
+        ),
+    );
+    h.config.tar.binary = tar.to_string_lossy().into_owned();
+    let root = TempDir::new().unwrap();
+    let mut bay = h.bay("FD-1", &[]);
+    let report = run_set(
+        &h,
+        "FD-1",
+        &requests(&["ua", "ub", "uc"], root.path()),
+        false,
+        &mut bay,
+    )
+    .unwrap();
+    assert!(
+        bay.asked_labels().is_empty(),
+        "no cartridge asked: {report:?}"
+    );
+    assert!(report.units[0].error.is_none(), "{report:?}");
+    let ub = report.units[1].error.as_deref().unwrap_or_default();
+    assert!(ub.contains("is full"), "{ub}");
+    assert!(ub.contains("Nothing on the tape is wrong"), "{ub}");
+    assert!(
+        !report.units[2].attempted && report.units[2].error.is_none(),
+        "uc is not attempted: {report:?}"
+    );
+    assert!(!root.path().join("uc").exists(), "uc was not begun");
+    let outcomes: Vec<String> = rows(&h.conn)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.outcome)
+        .collect();
+    assert_eq!(outcomes, ["ok", "failed"]);
+    let lines = units_report_lines(&report);
+    let command = format!(
+        "tapectl restore volume FD-1 --unit ub --unit uc --to {} --overwrite",
+        crate::unit::shell_word(&root.path().to_string_lossy())
+    );
+    assert!(
+        lines.iter().any(|l| l.contains(&command)),
+        "{command}: {lines:#?}"
+    );
+    let not = lines
+        .iter()
+        .find(|l| l.starts_with("not attempted \"uc\""))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert!(!not.contains("--fail-fast"), "{not}");
+    assert!(not.contains("filled"), "{not}");
+    assert_eq!(lines.last().unwrap(), "1 of 3 units restored from FD-1");
+}
+
+/// Review 14 C2: a unit of a set that failed is given the command that
+/// restores it alone, `restore volume LABEL --unit NAME --to DIR
+/// --overwrite`, not the whole set's, which would read and extract every
+/// unit again. The units that were restored get no such line.
+#[test]
+fn a_failed_unit_of_a_set_is_given_the_command_that_restores_it_alone() {
+    let mut h = three("FD-2");
+    damage_first_slice(&mut h, "FD-2", "ub");
+    let root = TempDir::new().unwrap();
+    let mut bay = h.bay("FD-2", &[]);
+    let report = run_set(
+        &h,
+        "FD-2",
+        &requests(&["ua", "ub", "uc"], root.path()),
+        false,
+        &mut bay,
+    )
+    .unwrap();
+    let lines = units_report_lines(&report);
+    let alone = format!(
+        "  restore it alone: tapectl restore volume FD-2 --unit ub --to {} --overwrite",
+        crate::unit::shell_word(&root.path().to_string_lossy())
+    );
+    let failed = lines
+        .iter()
+        .position(|l| l.starts_with("FAILED \"ub\""))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert_eq!(lines[failed + 1], alone, "{lines:#?}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("restore it alone"))
+            .count(),
+        1,
+        "{lines:#?}"
+    );
+    assert_eq!(lines.last().unwrap(), "2 of 3 units restored from FD-2");
+}
+
 /// Everything that can be refused without the tape is refused for the WHOLE
 /// set before the drive opens: an unknown unit, a unit asked for twice, two
 /// units into one directory, a destination that is not empty, and a set that

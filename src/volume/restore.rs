@@ -21,6 +21,8 @@ use crate::volume::restore_record::{self, RestoreRecord, TarReport};
 
 mod decode;
 mod fill;
+mod full;
+pub(crate) use full::{set_root, units_command};
 mod reader;
 mod request;
 #[cfg(test)]
@@ -203,6 +205,9 @@ struct RestoreTrace {
     /// Files that came back damaged or missing and were filled from another
     /// copy of the same version: the path, and the volume and check.
     filled: Vec<(String, String)>,
+    /// The restore ended because its destination filled (review 14 C1): a
+    /// set stops there and says the way on with its own command (C2).
+    dest_full: Option<full::DestFull>,
 }
 
 /// Removes the restore scratch directory when it goes out of scope, on every
@@ -1742,6 +1747,47 @@ fn restore_planned(
         outcome.lost.retain(|path, _| path == asked);
     }
 
+    // A destination that filled (review 14 C1, RESTORE.sh's HEIR-3): tar said
+    // so, and something is short (or no check ran to say). Not damage: no
+    // other copy is asked for, since it would find no more room, and the
+    // verdict names the full disk. tar's words alone are never the verdict
+    // (invariant 6): a restore the check finds whole stays whole.
+    if let Some(line) = full::dest_full_line(&trace.tar_said) {
+        if options.no_file_check || !outcome.lost.is_empty() {
+            for (path, why) in &outcome.lost {
+                progress::log(&format!("not restored: {path} ({why})"));
+            }
+            let (at, then) = match target {
+                RestoreTarget::Unit { .. } => (
+                    format!("the destination {}", extract.display()),
+                    "run the same command again with --overwrite: the unit is restored again \
+                     over what is there",
+                ),
+                RestoreTarget::File { .. } => (
+                    format!(
+                        "the disk of {}, where the file is extracted before it is placed,",
+                        scratch.display()
+                    ),
+                    "run the same command again",
+                ),
+            };
+            let fd = full::DestFull {
+                at,
+                line: line.to_string(),
+                lost: outcome.lost.into_iter().collect(),
+                unchecked: options.no_file_check,
+                left_out: outcome.skipped,
+                damage: supply.damage[damage_before..]
+                    .iter()
+                    .map(supply::Damage::describe)
+                    .collect(),
+            };
+            let text = fd.text(unit_name, version, target.destination(), then);
+            trace.dest_full = Some(fd);
+            return Err(TapectlError::Other(text));
+        }
+    }
+
     // What was lost, and — when a copy of the same version holds the rest —
     // the files filled from it (issue #480, ADR-0012 items 101, 102, 255).
     let holes = supply.damage[damage_before..].to_vec();
@@ -1894,6 +1940,9 @@ pub struct UnitOutcome {
     /// As [`RestoreReport::left_out_slices`], for a dry run.
     pub left_out_slices: Vec<i64>,
     pub left_out: Option<String>,
+    /// Its destination filled (review 14 C1): the set stopped at it, and the
+    /// units after it were not attempted.
+    pub dest_full: bool,
 }
 
 /// What a multi-unit restore did, unit by unit, in tape order.
@@ -2158,6 +2207,7 @@ impl PlannedUnit {
             tar_said: Vec::new(),
             left_out_slices: self.plan.unheld.keys().copied().collect(),
             left_out: self.plan.unheld.values().next().cloned(),
+            dest_full: false,
         }
     }
 }
@@ -2360,7 +2410,7 @@ fn restore_units_in_contact(
     let corroborated = supply.corroborate_first(volume_label);
     let mut units = Vec::with_capacity(planned.len());
     let mut stopped = false;
-    for p in planned {
+    for (i, p) in planned.iter().enumerate() {
         if stopped {
             units.push(p.outcome(None, false));
             continue;
@@ -2383,6 +2433,46 @@ fn restore_units_in_contact(
                 restore_planned_unit(conn, paths, config, p, options, &mut supply, &mut trace)
             }
         };
+        match &r {
+            Ok(()) => info!(unit = %p.unit, volume = volume_label, "unit restored"),
+            Err(e) => warn!(unit = %p.unit, error = %e, "unit not restored"),
+        }
+        // A destination that filled stops the set at this unit, as RESTORE.sh
+        // does (review 14 C1): every unit after it would find no room either.
+        // Its way on is the command for this unit and the ones after it, never
+        // the whole set's (C2).
+        let filled_up = trace.dest_full.take().filter(|_| r.is_err());
+        if r.is_err() && (fail_fast || filled_up.is_some()) {
+            stopped = true;
+        }
+        let error = match &filled_up {
+            Some(fd) => {
+                let mut names = vec![p.unit.as_str()];
+                names.extend(planned[i + 1..].iter().map(|q| q.unit.as_str()));
+                let command = full::units_command(
+                    volume_label,
+                    &names,
+                    &full::set_root(&p.dest_dir, &p.unit),
+                );
+                let after = if names.len() > 1 {
+                    ", and the unit(s) after it, which this run did not begin"
+                } else {
+                    ""
+                };
+                Some(fd.text(
+                    &p.unit,
+                    p.version,
+                    &p.dest_dir,
+                    &format!(
+                        "continue with `{command}` (add the --device and --key this run was \
+                         given): it restores unit \"{}\" again over what is there{after}",
+                        p.unit
+                    ),
+                ))
+            }
+            None => r.err().map(|e| e.to_string()),
+        };
+        // The row says what the report says.
         record_restore(
             conn,
             RecordAt {
@@ -2394,17 +2484,11 @@ fn restore_units_in_contact(
             &p.unit,
             p.version,
             p.target(),
-            r.as_ref().err(),
+            error.clone().map(TapectlError::Other).as_ref(),
             &trace,
         );
-        match &r {
-            Ok(()) => info!(unit = %p.unit, volume = volume_label, "unit restored"),
-            Err(e) => warn!(unit = %p.unit, error = %e, "unit not restored"),
-        }
-        if r.is_err() && fail_fast {
-            stopped = true;
-        }
-        let mut outcome = p.outcome(r.err().map(|e| e.to_string()), true);
+        let mut outcome = p.outcome(error, true);
+        outcome.dest_full = filled_up.is_some();
         outcome.substitutions = supply.substitutions[substitutions_before..].to_vec();
         outcome.filled = trace.filled.clone();
         outcome.tar_said = trace.tar_said.clone();

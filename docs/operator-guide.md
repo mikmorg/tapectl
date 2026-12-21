@@ -1667,8 +1667,15 @@ one pass instead of a rewind and locate per unit, which is what makes it the
 disaster-recovery path ([keys-and-recovery](keys-and-recovery.md#c-the-catalog-is-gone-and-you-hold-the-operator-or-escrow-key)).
 One unit's failure does not stop the others: the report lists every unit in
 tape order with how it ended, and the command fails when any unit did
-(`--fail-fast` stops at the first failure instead). `--dry-run` lists the set
-without opening the drive.
+(`--fail-fast` stops at the first failure instead). Under a unit that failed,
+the report prints the command that restores that unit alone,
+`tapectl restore volume <label> --unit <name> --to DIR --overwrite`; running the
+whole set again with `--overwrite` would read and extract every unit again. A
+destination that fills is not damage: tar's own words for a full disk end that
+unit INCOMPLETE naming the full destination, no other copy's cartridge is asked
+for, the set stops there (the units after it are `not attempted`), and the
+unit's error prints the command that continues with it and the units after it.
+`--dry-run` lists the set without opening the drive.
 
 **When a slice or a file comes back damaged.** Copies are written from one
 staging, so a slice damaged on one cartridge is read from another that holds it:
