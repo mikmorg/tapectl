@@ -834,8 +834,9 @@ next one at a prompt (see step 5).
    and `--list` print each unit's "bytes of stream", which is what the restored files take,
    compressed or not), and the work directory needs about twice the largest slice of the
    unit. The work directory is made INSIDE `--to` (`.tapectl-work.` and some letters; one
-   left by a run that was killed outright is removed by the next restore there, with a
-   NOTE), or under `$TMPDIR` for the modes that only read; `--work DIR` puts it on another disk. It
+   left by a run that was killed outright is removed by the next restore there or with
+   that `--work DIR`, with a NOTE; one with no `.pid` it can read is left, with a WARNING
+   giving the `rm -rf` for it), or under `$TMPDIR` for the modes that only read; `--work DIR` puts it on another disk. It
    holds the decrypted envelopes too, the unit's file table among them: a unit of millions
    of files has a table of hundreds of MiB. The script measures this before it reads any
    slice and stops with `FATAL: … <dir> has N bytes free and this needs about M. Nothing has
