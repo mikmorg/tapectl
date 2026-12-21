@@ -4825,11 +4825,13 @@ pub(crate) mod command_tests {
             assert_eq!(status_of(&conn, "cartridges", cart_id), "retired_permanent");
         }
 
-        /// `--dry-run` still reports before any gate, floor included.
+        /// `--dry-run` reports the impact and changes nothing; since review
+        /// 15 Q21 (r24-delta cartridge-cli-9) it refuses at the floor as the
+        /// real run does.
         #[test]
-        fn tier3_dry_run_still_reports_and_changes_nothing() {
+        fn tier3_dry_run_refuses_and_changes_nothing() {
             let (conn, cart_id, vol_id) = setup_sealed_cartridge();
-            cartridge_retire(
+            let err = cartridge_retire(
                 &conn,
                 &Config::default(),
                 "BC-RET",
@@ -4840,7 +4842,8 @@ pub(crate) mod command_tests {
                     ..Globals::default()
                 },
             )
-            .expect("dry-run reports, it does not gate");
+            .expect_err("the dry run refuses at the floor, as the real run does");
+            assert!(err.to_string().contains("LAST eligible copy"), "{err}");
             assert_eq!(status_of(&conn, "cartridges", cart_id), "in_use");
             assert_eq!(status_of(&conn, "volumes", vol_id), "sealed");
         }

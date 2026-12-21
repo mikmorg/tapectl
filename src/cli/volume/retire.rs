@@ -1258,10 +1258,12 @@ pub(crate) mod tests {
 
         /// `--dry-run` must say what the real run would do — a dry run that
         /// stayed silent about an absolute refusal would be worse than none.
+        /// Since review 15 Q21 (r24-delta cartridge-cli-9) it refuses as the
+        /// real run does, naming the version.
         #[test]
         fn dry_run_names_the_versions_the_floor_would_refuse_on() {
             let (conn, vol_id) = setup_sealed("L6-DRY3", 0);
-            volume_retire(
+            let err = volume_retire(
                 &conn,
                 &Config::default(),
                 "L6-DRY3",
@@ -1270,7 +1272,9 @@ pub(crate) mod tests {
                     ..Globals::default()
                 },
             )
-            .expect("dry-run reports, it does not gate");
+            .expect_err("the dry run refuses at the floor, as the real run does");
+            assert!(err.to_string().contains("LAST eligible copy"), "{err}");
+            assert!(err.to_string().contains("v1"), "{err}");
             assert_eq!(volume_status(&conn, vol_id), "sealed");
             let impacts = retire_impacts(&conn, vol_id).unwrap();
             let json = retire_impacts_json(&impacts);
