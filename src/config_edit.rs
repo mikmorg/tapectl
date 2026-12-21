@@ -217,13 +217,22 @@ fn plan_parsed(original: &str, path: &Path, edit: &Edit, segs: Vec<Seg>) -> Resu
         }
     }?;
     // Review 15 SC3-1: the catalog's row is the policy in force, not the
-    // file's table, so an edit there says how it takes effect. A removal
-    // never does (review 15 delta w2-config-1): sync writes only the keys a
-    // table names and deletes no row.
+    // file's table, so an edit there says how it takes effect. A whole key's
+    // or table's removal never does (review 15 delta w2-config-1): sync
+    // writes only the keys a table names and deletes no row. A removal inside
+    // a list or a `copies_at` map leaves the table naming the key, and sync
+    // writes what is left over the row (r24-delta delta-fixes-2).
     if planned.changed && segs.first().is_some_and(|s| s.key == "archive_sets") {
+        let whole_key_removed = match edit {
+            Edit::Remove { values, .. } => {
+                let names: Vec<String> = segs.iter().map(|s| s.key.clone()).collect();
+                values.is_empty() && known(&names) != Known::MapEntry
+            }
+            _ => false,
+        };
         planned
             .warnings
-            .push(if matches!(edit, Edit::Remove { .. }) {
+            .push(if whole_key_removed {
                 "note: an archive set's policy in force is the catalog's row; `tapectl \
              archive-set sync` leaves the catalog row's value as it is, so this removal \
              does not change it: change the row with `tapectl archive-set edit`"
@@ -2818,6 +2827,57 @@ mod tests {
         assert!(
             !planned.warnings.iter().any(|w| w.contains(note)),
             "{:?}",
+            planned.warnings
+        );
+    }
+
+    /// r24-delta delta-fixes-2: a removal that takes values out of a list,
+    /// or one entry out of a `copies_at` map, leaves the table naming the
+    /// key, and the next `archive-set sync` writes the smaller value over the
+    /// row: its note says it takes effect at sync. (A whole key's removal
+    /// keeps the other note: `an_archive_set_edit_notes_it_takes_effect_at_sync`.)
+    #[test]
+    fn a_removal_inside_a_list_or_map_takes_effect_at_sync() {
+        let with_set = "[[archive_sets]]\nname = \"cold\"\n\
+                        required_locations = [\"home\", \"offsite\"]\n\
+                        copies_at = { home = 1, offsite = 1 }\n";
+        let note = "takes effect at `tapectl archive-set sync`";
+        let kept = "`tapectl archive-set sync` leaves the catalog row's value as it is";
+        for edit in [
+            Edit::Remove {
+                key: "archive_sets[cold].required_locations".into(),
+                values: vec!["offsite".into()],
+            },
+            Edit::Remove {
+                key: "archive_sets[cold].copies_at.offsite".into(),
+                values: Vec::new(),
+            },
+        ] {
+            let planned = plan(with_set, &p(), &edit).unwrap();
+            assert!(planned.changed, "positive control: {edit:?}");
+            assert!(
+                planned.warnings.iter().any(|w| w.contains(note)),
+                "{edit:?}: {:?}",
+                planned.warnings
+            );
+            assert!(
+                !planned.warnings.iter().any(|w| w.contains(kept)),
+                "{edit:?}: {:?}",
+                planned.warnings
+            );
+        }
+        let planned = plan(
+            with_set,
+            &p(),
+            &Edit::Remove {
+                key: "archive_sets[cold].copies_at".into(),
+                values: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(
+            planned.warnings.iter().any(|w| w.contains(kept)),
+            "the whole map: {:?}",
             planned.warnings
         );
     }
