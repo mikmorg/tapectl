@@ -636,14 +636,19 @@ impl crate::tape::contact_runner::Follow<VerifyReport> for VerifyFollow<'_> {
         // keys and no `drive add`, ADR-0005: the verify itself is
         // unaffected). ADR-0012 item 220: a read path; the sweep's note said
         // it once.
-        if swept == Swept::Unattributed {
-            if let Ok(report) = r.as_mut() {
-                report.drive_health_note = Some(format!(
-                    "no [[backends.lto]] entry configured for device {}; drive health \
-                     (sg_logs) was not collected. The verification above is unaffected.",
-                    self.device
-                ));
-            }
+        // Review 15 delta w1-tape-2: a backend that is configured but fails
+        // #329's pairing check is named with its problem, never as missing.
+        let note = match &swept {
+            Swept::Taken => None,
+            Swept::Unattributed => Some(format!(
+                "no [[backends.lto]] entry configured for device {}; drive health \
+                 (sg_logs) was not collected. The verification above is unaffected.",
+                self.device
+            )),
+            Swept::Unpaired(why) => Some(format!("{why} The verification above is unaffected.")),
+        };
+        if let (Some(note), Ok(report)) = (note, r.as_mut()) {
+            report.drive_health_note = Some(note);
         }
         let conn = self.conn;
         // Issue #421 (ADR-0012 2026-10-06 item 12): the read errors the drive
@@ -5270,6 +5275,71 @@ mod tests {
 
             assert_one_verify_sweep(&conn, cid, v, Some(session_id));
             assert_each_page_read_once(&src.borrow().reads);
+        }
+
+        /// Review 15 delta w1-tape-2: a backend IS configured for the
+        /// device but its `device_sg` fails #329's pairing check (here
+        /// empty: not declared and not derivable), so the sweep is not
+        /// taken. The report's note names that pairing problem; it never
+        /// says no `[[backends.lto]]` entry is configured, which is false.
+        /// Positive control: with no backend at all the note says exactly
+        /// that.
+        #[test]
+        fn a_mispaired_backend_s_verify_note_names_the_pairing_problem() {
+            let run = |config: &Config| {
+                let conn = crate::db::open_memory().unwrap();
+                let data = b"verify mispaired note fixture bytes. ".repeat(4);
+                seed_one_slice_fixture(
+                    &conn,
+                    "VMP-VOL",
+                    "vmp-unit",
+                    4,
+                    &data,
+                    "completed",
+                    "staged",
+                );
+                let v = volume_id(&conn, "VMP-VOL");
+                let mut store = mem_store_v2_tape("VMP-VOL", &data, &data);
+                volume_verify_with_store(
+                    &conn,
+                    &mut store,
+                    "VMP-VOL",
+                    v,
+                    4096,
+                    Tier::Integrity,
+                    ContactSite::new(
+                        config,
+                        Operation::VolumeVerify,
+                        TEST_DEVICE,
+                        Medium::NoBackend,
+                    ),
+                )
+                .unwrap()
+                .drive_health_note
+                .expect("no sweep was taken, so the report says so")
+            };
+            let tmp = tempfile::TempDir::new().unwrap();
+            let none = run(&Config::default());
+            assert!(
+                none.contains("no [[backends.lto]] entry configured"),
+                "positive control: no backend at all says so: {none}"
+            );
+
+            let mut config = swept_config(tmp.path());
+            config.backends.lto[0].device_sg = String::new();
+            let note = run(&config);
+            assert!(
+                !note.contains("no [[backends.lto]] entry"),
+                "a configured backend is not 'no entry': {note}"
+            );
+            assert!(
+                note.contains("device_sg") && note.contains("\"lto0\""),
+                "names the backend's pairing problem: {note}"
+            );
+            assert!(
+                note.contains("The verification above is unaffected."),
+                "{note}"
+            );
         }
 
         /// Issue #342, the outcome that took no sweep at all before it: a
