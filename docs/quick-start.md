@@ -325,6 +325,65 @@ takes about 4.5 hours on LTO-6. Without it, each copy's full readback
 (`--full-confirm`) is the proof that the tape is good, and planning stays at the fill
 ceiling. See [LTO profiling](lto-profiling.md).
 
+## Upgrading
+
+What setup installed is one binary, `~/.local/bin/tapectl`, and two user timers that
+run it by that path. An upgrade replaces the binary in place, so the timers run the
+new one; the home, the keys, the catalog and the tapes stay. (`scripts/first-run.sh
+--upgrade` is for a host `first-run.sh` installed, and refuses this one.) The new
+binary moves the catalog forward at its first open, and an older binary then refuses
+the catalog, so the backup comes first and is made by the old binary.
+
+1. **Read the notes** of every release after yours, up to the new one
+   (`docs/releases/<version>.md`, or the release page): the "Upgrading" part of each
+   says what only that release asks, a config key or a tool. There is no upgrade from
+   2.0 or 2.1 to 2.2.0 or later; their notes say what to do instead.
+2. **Stop the timers and back up the catalog, with the old binary,** into the backup
+   directory setup's step 7 named, and keep the old binary beside the new one:
+   ```bash
+   systemctl --user stop tapectl-backup.timer tapectl-audit.timer
+   tapectl db backup ~/tapectl-backups
+   cp -p ~/.local/bin/tapectl ~/.local/bin/tapectl-old
+   ```
+   `db backup` names the file it wrote (`tapectl-<UTC stamp>.db`); note it for the
+   way back.
+3. **Replace the binary in place,** checked as in step 1 of the install:
+   ```bash
+   sha256sum -c SHA256SUMS
+   install -m 0755 tapectl-*-x86_64-linux-musl ~/.local/bin/tapectl
+   ```
+4. **Check it, then start the timers again.** `config check` is the new binary's first
+   open of the catalog, where it applies its migrations:
+   ```bash
+   tapectl --version
+   tapectl config check
+   tapectl db fsck
+   systemctl --user start tapectl-backup.timer tapectl-audit.timer
+   ```
+5. **Regenerate the Heir Kit,** so the kit carries the new tapectl, then print the new
+   `COVER.txt` and put the new files in each envelope in place of the old (an older
+   kit's tapectl may refuse the tapes the new one writes):
+   ```bash
+   tapectl key escrow-kit ~/heir-kit
+   ```
+
+**The way back,** before anything new is written: with the timers stopped, import the
+backup of step 2 while the NEW binary is still installed (its `db import` takes the
+catalog in any state; the old binary would refuse the migrated one), then put the old
+binary back and check the catalog with it:
+
+```bash
+systemctl --user stop tapectl-backup.timer tapectl-audit.timer
+tapectl db import ~/tapectl-backups/tapectl-20261221T090000Z.db
+cp -p ~/.local/bin/tapectl-old ~/.local/bin/tapectl
+tapectl db fsck
+systemctl --user start tapectl-backup.timer tapectl-audit.timer
+```
+
+Whatever the catalog recorded after the backup is lost, and the old binary may refuse a
+tape the new one wrote. [Installing tapectl, "Upgrading in place"](install.md#10-upgrading-in-place)
+says the same for a host run by a service user.
+
 ## Where next
 
 - [The walkthrough](walkthrough.md): the whole life of an archive, step by step,

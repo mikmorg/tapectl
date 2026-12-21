@@ -182,7 +182,10 @@ resume, reinstall, upgrade, move to a new host, or uninstall. To build by hand:
 
 ## Upgrading
 
-An upgrade in place is from 2.2.0 on, from a checkout of the new release tag:
+A one-drive install made by `tapectl setup` is upgraded by replacing its binary in
+place, after a catalog backup with the old one: [docs/quick-start.md,
+"Upgrading"](docs/quick-start.md#upgrading). On a host `first-run.sh` installed, an
+upgrade in place is from 2.2.0 on, from a checkout of the new release tag:
 `scripts/first-run.sh --upgrade`. It backs the catalog up with the old binary and keeps
 that binary, installs the new one (there is no downgrade past a migration), stops at each
 newer release's own steps, rehearses on a test cartridge, regenerates the Heir Kit and
