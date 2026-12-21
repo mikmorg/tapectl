@@ -2840,7 +2840,7 @@ mod tests {
     fn a_removal_inside_a_list_or_map_takes_effect_at_sync() {
         let with_set = "[[archive_sets]]\nname = \"cold\"\n\
                         required_locations = [\"home\", \"offsite\"]\n\
-                        copies_at = { home = 1, offsite = 1 }\n";
+                        [archive_sets.copies_at]\nhome = 1\noffsite = 1\n";
         let note = "takes effect at `tapectl archive-set sync`";
         let kept = "`tapectl archive-set sync` leaves the catalog row's value as it is";
         for edit in [
