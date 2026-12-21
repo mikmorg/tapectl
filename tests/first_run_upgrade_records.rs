@@ -319,6 +319,23 @@ fn step_9_refuses_a_kit_directory_it_must_not_chown() {
     let real = Real::new();
     std::fs::create_dir_all(real.p("h/notes")).unwrap();
     std::fs::write(real.p("h/notes/a.txt"), "mine").unwrap();
+    std::fs::create_dir_all(real.p("h/locked")).unwrap();
+    std::fs::write(real.p("h/locked/secret"), "root's").unwrap();
+    /// Gives the locked directory back on the way out, a failed assertion
+    /// included, so the scratch directory can be removed.
+    struct Unlock(std::path::PathBuf);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _unlock = Unlock(real.p("h/locked"));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(real.p("h/locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+    }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/first-run.sh");
     let step9 = |kit: &Path| {
         let tapectl = real.p("bin/tapectl");
@@ -347,7 +364,13 @@ fn step_9_refuses_a_kit_directory_it_must_not_chown() {
             "is your home or a directory above it",
         ),
         (real.p("h/notes"), "is not empty and holds no Heir Kit"),
+        // Review 15 delta w1-setup-1: a directory you cannot list (a
+        // root-only one such as /root) is not taken for an empty one.
+        (real.p("h/locked"), "you cannot list"),
     ] {
+        if kit.ends_with("locked") && std::fs::read_dir(&kit).is_ok() {
+            continue; // root lists any directory: nothing to refuse
+        }
         let o = step9(&kit);
         let text = out_err(&o);
         assert_eq!(o.status.code(), Some(1), "{kit:?}: {text}");

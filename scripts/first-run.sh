@@ -795,6 +795,11 @@ kit_dir_check() {
     q="$(realpath -m "$q")"
     case "$q/" in "$k/"*) die "the kit directory $1 is or holds $q: the kit is written by a root \`chown -R\` of the whole tree, to $SVC_USER and back to you, which would hand $q's files to you. Name a directory of its own, e.g. $HOME/heir-kit" ;; esac
   done
+  # Review 15 delta w1-setup-1: a directory you cannot list (a root-only one
+  # such as /root) is not taken for an empty one.
+  if [ -d "$k" ] && { [ ! -r "$k" ] || [ ! -x "$k" ]; }; then
+    die "the kit directory $1 is one you cannot list, so whether it holds anything is not known: the kit is written by a root \`chown -R\` of the whole tree. Name a new or empty directory of your own, e.g. $HOME/heir-kit (if an earlier run left a kit there to $SVC_USER, take it back first: sudo chown -R $USER $1)"
+  fi
   if [ -d "$k" ] && [ ! -f "$k/COVER.txt" ] && [ -n "$(ls -A "$k" 2>/dev/null)" ]; then
     die "the kit directory $1 is not empty and holds no Heir Kit (no COVER.txt): the kit is written by a root \`chown -R\` of the whole tree. Name a new or empty directory, e.g. $HOME/heir-kit, or the one an earlier kit is in"
   fi
