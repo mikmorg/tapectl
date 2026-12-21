@@ -15,7 +15,9 @@ pub struct CleanArgs {
     /// retain for being below its copy floor (the larger of its policy's
     /// min_copies and the sum of its copies_at targets, times the tape-only
     /// multiplier for a tape-only unit). It never releases a set a live
-    /// write session or a pending `volume rewrite` is using.
+    /// write session or a pending `volume rewrite` is using. Without
+    /// `--unit` it also keeps a set an interrupted write session or a span
+    /// in progress still needs; name its unit (and version) to release it.
     #[arg(long)]
     pub force: bool,
 
@@ -331,10 +333,17 @@ pub fn clean(
     // stage_sets carry no copy requirement at all, so they are
     // swept by `clean_staging` regardless of this scope (issue
     // #262's ruling on `CleanScope::Units`).
+    // Review 15 Q16 (B2-2, UX1-8; ADR-0012 item 365): an unscoped `--force`
+    // keeps the sets an interrupted session or a span in progress still
+    // needs; `--unit` naming them releases them. Read before the release.
+    let mut kept_resumable: Vec<clean::KeptResumable> = Vec::new();
     let (mut report, retained): (clean::CleanReport, Vec<UnderCopiedUnit>) = if *force {
         let scope = match unit_scope {
             Some(ids) => release_scope(ids, *version),
-            None => clean::CleanScope::Whole,
+            None => {
+                kept_resumable = clean::kept_from_whole_force(conn)?;
+                clean::CleanScope::WholeKeepingResumable
+            }
         };
         (clean::clean_staging(conn, config, true, scope)?, Vec::new())
     } else {
@@ -497,6 +506,9 @@ pub fn clean(
         for (id, hold) in &report.held_by_pending_rewrite {
             println!("  {}", hold.describe(*id));
         }
+        for kept in &kept_resumable {
+            println!("  {}", kept_resumable_line(kept));
+        }
         // Issue #108: `stage clean` nulls `staging_path` before it
         // unlinks, so a file whose unlink failed can never be found
         // by a later clean. This printout is the operator's only
@@ -523,6 +535,25 @@ pub fn clean(
         print!("{}", slice_release_notice(&report));
     }
     Ok(())
+}
+
+/// What an unscoped `stage clean --force` says of a set it kept (review 15
+/// Q16, ADR-0012 item 365): why, and the scoped command that releases it.
+fn kept_resumable_line(kept: &clean::KeptResumable) -> String {
+    let why = match &kept.interrupted_on {
+        Some(label) => format!(
+            "its write to volume \"{label}\" was interrupted, and `tapectl volume resume \
+             {label}` continues it from these slices"
+        ),
+        None => "it continues a span in progress: its slices short of copies go onto the \
+                 next cartridge"
+            .to_string(),
+    };
+    format!(
+        "stage set {} ({} v{}) kept: {why}; to release it all the same, name it: `tapectl \
+         stage clean --unit {} --version {} --force`",
+        kept.stage_set_id, kept.unit, kept.version, kept.unit, kept.version
+    )
 }
 
 #[cfg(test)]

@@ -3244,6 +3244,22 @@ fn source_holds(conn: &Connection, volume_id: i64, slice_id: i64) -> crate::erro
     )?)
 }
 
+/// A SQL boolean: the stage set `set_expr` is a span in progress: it has a
+/// [`sealed_range`] row and not every slice of it is on a sealed volume
+/// ([`every_slice_on_sealed_volume_sql`]), so its staged slices are what
+/// continues the span. An unscoped `stage clean --force` keeps such a set
+/// (review 15 Q16, B2-2, ADR-0012 item 365). Embeds the aliases `pw`, `pv`
+/// and those of [`every_slice_on_sealed_volume_sql`].
+pub fn span_in_progress_sql(set_expr: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM writes pw JOIN volumes pv ON pv.id = pw.volume_id
+                   WHERE pw.stage_set_id = {set_expr} AND {range})
+          AND NOT {every})",
+        range = sealed_range("pw", "pv", None),
+        every = every_slice_on_sealed_volume_sql(set_expr, None),
+    )
+}
+
 /// A SQL boolean: the stage set `id_expr` has a `range` row on SOME volume,
 /// whatever the volume's status (ADR-0012 item 121): its slices are on
 /// different volumes and its staging is released slice by slice (item

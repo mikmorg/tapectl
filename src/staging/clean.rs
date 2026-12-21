@@ -74,6 +74,66 @@ pub enum CleanScope<'a> {
     /// no `'staged'` set. The `'failed'` branch is, as for every scope,
     /// never restricted.
     Sets(&'a [i64]),
+    /// [`Self::Whole`] less the sets a session or a span still needs:
+    /// one with an `interrupted` write (`volume resume` revalidates
+    /// against its slices) and one a span in progress continues from
+    /// ([`crate::policy::coverage::span_in_progress_sql`]). An unscoped
+    /// `stage clean --force` (review 15 Q16, B2-2 and UX1-8, ADR-0012 item
+    /// 365): `--unit` naming them releases them. [`kept_from_whole_force`]
+    /// names what it keeps.
+    WholeKeepingResumable,
+}
+
+/// The SQL boolean [`CleanScope::WholeKeepingResumable`] keeps by.
+fn resumable_sql(id_expr: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM writes rw
+                   WHERE rw.stage_set_id = {id_expr} AND rw.status = 'interrupted')
+          OR {span})",
+        span = crate::policy::coverage::span_in_progress_sql(id_expr),
+    )
+}
+
+/// One staged set an unscoped `stage clean --force` keeps
+/// ([`CleanScope::WholeKeepingResumable`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptResumable {
+    pub stage_set_id: i64,
+    pub unit: String,
+    pub version: i64,
+    /// The volume of its `interrupted` write, when it has one; `None` for a
+    /// span in progress.
+    pub interrupted_on: Option<String>,
+}
+
+/// The staged sets an unscoped `stage clean --force` keeps, in set order,
+/// read before it runs: what its text names, each with the scoped command
+/// that releases it. One statement.
+pub fn kept_from_whole_force(conn: &Connection) -> Result<Vec<KeptResumable>> {
+    let sql = format!(
+        "SELECT ss.id, u.name, sn.version,
+                (SELECT v.label FROM writes w JOIN volumes v ON v.id = w.volume_id
+                  WHERE w.stage_set_id = ss.id AND w.status = 'interrupted'
+                  ORDER BY w.id LIMIT 1)
+           FROM stage_sets ss
+           JOIN snapshots sn ON sn.id = ss.snapshot_id
+           JOIN units u ON u.id = sn.unit_id
+          WHERE ss.status = 'staged' AND {}
+          ORDER BY ss.id",
+        resumable_sql("ss.id")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(KeptResumable {
+                stage_set_id: r.get(0)?,
+                unit: r.get(1)?,
+                version: r.get(2)?,
+                interrupted_on: r.get(3)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// A SQL boolean: the stage set `id_expr` has a `completed` write, holds
@@ -438,7 +498,7 @@ pub fn clean_staging(
     // zero or more unit ids, `UnitVersion` binds exactly two (unit_id,
     // version).
     let scope_join = match scope {
-        CleanScope::Whole | CleanScope::Sets(_) => "",
+        CleanScope::Whole | CleanScope::Sets(_) | CleanScope::WholeKeepingResumable => "",
         CleanScope::Units(_) | CleanScope::UnitVersion { .. } => {
             "JOIN snapshots __scope_sn ON __scope_sn.id = stage_sets.snapshot_id"
         }
@@ -464,6 +524,10 @@ pub fn clean_staging(
         CleanScope::UnitVersion { unit_id, version } => (
             "AND __scope_sn.unit_id = ? AND __scope_sn.version = ?".to_string(),
             vec![unit_id, version],
+        ),
+        CleanScope::WholeKeepingResumable => (
+            format!("AND NOT {}", resumable_sql("stage_sets.id")),
+            Vec::new(),
         ),
         CleanScope::Sets([]) => ("AND 0".to_string(), Vec::new()),
         CleanScope::Sets(ids) => (
@@ -762,6 +826,10 @@ pub(crate) fn staged_sets_holding_a_range(
         ),
         // A set holding a range is never one of these (`dead_rows_only_sql`).
         CleanScope::Sets(_) => return Ok(Vec::new()),
+        CleanScope::WholeKeepingResumable => (
+            format!("AND NOT {}", resumable_sql("ss.id")),
+            Vec::new(),
+        ),
     };
     let sql = format!(
         "SELECT ss.id, sn.unit_id FROM stage_sets ss
@@ -3791,6 +3859,90 @@ mod tests {
             params![write_id, stage_set_id, written.start(), written.end()],
         )
         .unwrap();
+    }
+
+    /// Review 15 Q16 (B2-2, UX1-8; ADR-0012 item 365): an unscoped
+    /// `--force` keeps a set an interrupted session revalidates against,
+    /// and one a span in progress continues from, and names both; the
+    /// positive control, `Whole` (what `--unit` reaches), releases both.
+    #[test]
+    fn an_unscoped_force_keeps_interrupted_and_spanning_sets() {
+        for scope in [CleanScope::WholeKeepingResumable, CleanScope::Whole] {
+            let (conn, interrupted, first, dir) = seed_stage_set();
+            seed_write(&conn, interrupted, "V-INT", "interrupted");
+            // A second unit's spanning set: slices 1-2 on a sealed tape,
+            // slice 3 owed.
+            let tenant: i64 = conn
+                .query_row("SELECT id FROM tenants", [], |r| r.get(0))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO units (uuid, name, tenant_id, current_path, status)
+                 VALUES ('s-uuid', 's', ?1, '/tmp/s', 'active')",
+                params![tenant],
+            )
+            .unwrap();
+            let unit_s = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO snapshots (unit_id, version, status, source_path, file_count,
+                                        total_size)
+                 VALUES (?1, 1, 'staged', '/tmp/s', 1, 10)",
+                params![unit_s],
+            )
+            .unwrap();
+            let snap = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO stage_sets (snapshot_id, status, slice_size, num_slices)
+                 VALUES (?1, 'staged', 524288, 3)",
+                params![snap],
+            )
+            .unwrap();
+            let span = conn.last_insert_rowid();
+            let mut span_files = Vec::new();
+            for k in 1..=3 {
+                let path = dir.path().join(format!("span_{k}.age"));
+                std::fs::write(&path, b"x").unwrap();
+                conn.execute(
+                    "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes,
+                                                encrypted_bytes, sha256_plain,
+                                                sha256_encrypted, staging_path)
+                     VALUES (?1, ?2, 1, 1, 'p', ?3, ?4)",
+                    params![span, k, format!("s{k}"), path.to_string_lossy()],
+                )
+                .unwrap();
+                span_files.push(path);
+            }
+            seed_range_on(&conn, span, "V-SPAN", 1..=2);
+
+            if matches!(scope, CleanScope::WholeKeepingResumable) {
+                let kept = kept_from_whole_force(&conn).unwrap();
+                assert_eq!(
+                    kept,
+                    vec![
+                        KeptResumable {
+                            stage_set_id: interrupted,
+                            unit: "u".into(),
+                            version: 1,
+                            interrupted_on: Some("V-INT".into()),
+                        },
+                        KeptResumable {
+                            stage_set_id: span,
+                            unit: "s".into(),
+                            version: 1,
+                            interrupted_on: None,
+                        },
+                    ]
+                );
+            }
+            let report = clean_staging(&conn, &config_for(dir.path()), true, scope).unwrap();
+            let keeps = matches!(scope, CleanScope::WholeKeepingResumable);
+            assert_eq!(report.sets_cleaned, if keeps { 0 } else { 2 });
+            assert_eq!(first.exists(), keeps);
+            assert_eq!(span_files[2].exists(), keeps);
+            assert_eq!(
+                set_status(&conn, interrupted),
+                if keeps { "staged" } else { "cleaned" }
+            );
+        }
     }
 
     /// A `completed` write of the whole set on a new sealed volume `label`.

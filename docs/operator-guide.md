@@ -1388,7 +1388,16 @@ discard the cheap route to a copy your own policy requires — while everything
 already safely on tape is freed. `--unit` (and `--version`) narrow what is
 considered. `--force` releases the retained ones too, and is wider than the
 gate it overrides: it also drops staged data for sets never written to any
-tape.
+tape. Without `--unit`, `--force` keeps a set an interrupted write session
+still needs (`volume resume` continues from it) and one a span in progress
+continues from, and names each with the scoped command that releases it
+(`tapectl stage clean --unit <UNIT> --version <N> --force`).
+
+A unit already at its copy floor whose set is held only by writes that
+ended for good (an `aborted` write on a cartridge that hit the end of its
+medium, a `failed` one) is released by the write's own release, so later
+writes do not write it again. A sealed tape whose aborted session `volume
+resume` can still re-confirm after a full verify keeps that set until then.
 
 It also clears what a killed run left behind (#465, #474): the partial slices
 of a set that never finished staging, `<home>/tmp` entries whose newest
