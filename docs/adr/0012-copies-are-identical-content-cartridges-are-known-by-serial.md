@@ -5805,3 +5805,38 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
      - **Q26 (PR1-7, PR1-8):** the two journals stay; the cartridge-health verdicts merge after the drill.
      - **Q27 (X1-3):** recipient-stanza counts join v3 §2's accepted disclosures, in the docs now.
      - **Q-364:** `config check` keeps exit 2 for a catalog archive-set row over the slice cap.
+
+366. **Item 365 built (merged #748, #750, #751, #752; design text #749).** (2026-12-21)
+     - **Pins moved, each in its own commit:** RESTORE.sh 2b637e9a (254,682 bytes) to 25076859
+       (265,093 bytes), File 0 6bae1e1a to bbe51077, File 1 (LTO-8) 2b2cb814 to aaedf028 and (LTO-6)
+       2240ff2e to 50994ba3, in 3614d5d8 (Q11, Q27); the `catalog_budget` audit pin from 16 + 8·LARGE
+       to 17 + 8·LARGE statements, in b808acac (Q5's B7-2). The recorded tapes are unchanged and pass.
+       Proven in u26 as uid 1000 with the pinned age 1.3.2 and in each PR's CI; the mhvtl gate's heir
+       legs are still owed before the release.
+     - **Interface added:** `db backup DIR --keep N`; `cartridge edit --capacity SIZE`;
+       `restore raw-volume --label` (alias of `--from`); JSON keys `units_disagreeing` (`catalog
+       rebuild`), `affected_staged_sets` (`key rotate`, `tenant reassign`), `would_ask` (the retire
+       family's and `mark-erased`'s dry runs), `cartridge_freed` (`volume retire`); audit checks
+       `released_unwritten`, `source_missing`, `last_verify_failed`; the event
+       `catalog_rebuild_unchanged`; the MAM journal hook `write_blank_recheck` (ADR-0013's journal).
+       Removed: `collection run --full-confirm-first`, an ordinary clap error.
+     - **Amended:** a bound cartridge row learns its chip serial only once the contact proves it
+       (File 0's label and uuid match) or at a write's seal (Q8; it was learned at any contact).
+       Item 287's level inheritance, by Q18.
+     - **Read this way when built:** Q22 asks one question after a printed paper note ("Paper ready?
+       Mint a new escrow identity now ... [y/N]"), not two; Q2 builds the refusal only, recording
+       nothing against the serial-less row; Q13's `unit discover` keeps exit 0 for a skipped watch root
+       (the ruling names folders); Q1 applies to the post-write release, not a bare `stage clean`;
+       Q5's checks are audit's only (`status` and `report dirty` unchanged); UX3-5 writes `copies_at`
+       only when setup's step 5 adds the places.
+     - **The delta review of waves 1 and 2** (six finders, each finding verified adversarially): 22
+       findings built without a ruling (#748's w1-tape-1, #751), one filed: `first-run.sh`'s kit check
+       counts a folder holding only `COVER.txt` as an earlier kit, where its tidy wants more.
+     - **Filed, not built:** RESTORE.sh's `unseal` needs `find`, without which a sealed folder is not
+       opened; `Opened` under `--overwrite` also reseals folders already in the destination (end mode
+       unchanged); `db backup --keep` names what it pruned in text only; StageSetLacksEscrow's remedy
+       prints `--version <snapshot version>`, not the number; one lib test
+       (`an_inconclusive_confirm_after_an_lbp_refusal_names_the_file_it_may_have_torn`) failed once
+       in three runs; `scheduled_backup`'s ETXTBSY under load.
+     - **Waiting on the CTO:** quick-archive's removal (Q23 (c), recorded in item 365, asked again
+       because it is used in the lifecycle suite and six operator docs).

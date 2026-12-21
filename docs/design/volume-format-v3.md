@@ -35,8 +35,8 @@ filemark, in this fixed order:
 │                                     marker; a [media] block describing the    │
 │                                     cartridge it was written on (ADR-0010).   │
 │ File 1  System guide    plaintext   heir manual (mt/dd/age/tar/sha256sum).    │
-│ File 2  RESTORE.sh      plaintext   heir tool, one file, the same bytes on    │
-│                                     every tape (D10).                         │
+│ File 2  RESTORE.sh      plaintext   heir tool, one file: its release's script,│
+│                                     which reads every older Layout 3 tape.    │
 │ File 3  FRONT INDEX     plaintext   for EVERY file 0..M: position, type,      │
 │                                     size_bytes; and sha256_encrypted for      │
 │                                     every file EXCEPT File 3 and the seal     │
@@ -1442,9 +1442,10 @@ RESTORE.sh says which tar it found.
 
 ### 7.4 RESTORE.sh (D10)
 
-One file in the tree, `src/volume/heir/RESTORE.sh`, put on tape byte for byte as File 2,
-the same bytes on every tape: what differs between tapes is read from File 0 and the
-MANIFEST when it runs. Its awk programs are in the same file. It exports `LC_ALL=C` and
+One file in the tree, `src/volume/heir/RESTORE.sh`, put on tape byte for byte as File 2.
+Each tape carries the script of the release that wrote it, and each script reads every
+older Layout 3 tape (ADR-0012 item 365, Q11 ruling (a); ADR-0017): what differs between
+tapes is read from File 0 and the MANIFEST when it runs. Its awk programs are in the same file. It exports `LC_ALL=C` and
 clears a `TAR_OPTIONS` in the heir's environment.
 
 | Mode | What it does |
