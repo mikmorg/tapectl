@@ -230,18 +230,16 @@ fn plan_parsed(original: &str, path: &Path, edit: &Edit, segs: Vec<Seg>) -> Resu
             }
             _ => false,
         };
-        planned
-            .warnings
-            .push(if whole_key_removed {
-                "note: an archive set's policy in force is the catalog's row; `tapectl \
+        planned.warnings.push(if whole_key_removed {
+            "note: an archive set's policy in force is the catalog's row; `tapectl \
              archive-set sync` leaves the catalog row's value as it is, so this removal \
              does not change it: change the row with `tapectl archive-set edit`"
-                    .to_string()
-            } else {
-                "note: an archive set's policy in force is the catalog's row; this edit takes \
+                .to_string()
+        } else {
+            "note: an archive set's policy in force is the catalog's row; this edit takes \
              effect at `tapectl archive-set sync`"
-                    .to_string()
-            });
+                .to_string()
+        });
     }
     Ok(planned)
 }

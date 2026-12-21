@@ -1045,7 +1045,11 @@ fn step_10_arms_the_profiles_two_places_as_setup_does() {
         ]))
     };
     let copies_at = |rig: &Rig, home: &Path| {
-        tapectl_at(rig, home, &["config", "get", "defaults.copies_at", "--json"])
+        tapectl_at(
+            rig,
+            home,
+            &["config", "get", "defaults.copies_at", "--json"],
+        )
     };
 
     let rig = Rig::new();

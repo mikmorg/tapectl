@@ -4272,7 +4272,9 @@ fn db_backup_keep_reports_the_backup_before_a_prune_that_fails() {
                 .unwrap_or_else(|e| panic!("one JSON document: {e}: {stdout}"));
             assert_eq!(doc["check"], "ok", "{doc}");
             assert!(
-                doc["backup"].as_str().is_some_and(|b| b.contains("tapectl-")),
+                doc["backup"]
+                    .as_str()
+                    .is_some_and(|b| b.contains("tapectl-")),
                 "{doc}"
             );
         } else {

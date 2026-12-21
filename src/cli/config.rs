@@ -913,7 +913,8 @@ fn table_breaches_the_cap(
         .as_deref()
         .unwrap_or(&cfg.defaults.compression);
     let packed = matches!(algorithm, "gzip" | "xz" | "zstd").then_some(algorithm);
-    cfg.slice_cap_problem_for("", bytes as u64, packed).is_some()
+    cfg.slice_cap_problem_for("", bytes as u64, packed)
+        .is_some()
 }
 
 /// `config check`'s notes on a config that loads (ADR-0012 item 214): each

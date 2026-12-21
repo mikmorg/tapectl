@@ -2364,10 +2364,7 @@ mod tests {
             refused_units: vec![refused],
             ..Default::default()
         };
-        assert_eq!(
-            super::rebuild_exit_code(&both),
-            crate::error::EXIT_ERROR
-        );
+        assert_eq!(super::rebuild_exit_code(&both), crate::error::EXIT_ERROR);
     }
 
     /// #418 R4: the rebuild lists the volumes the tape's cross-volume index

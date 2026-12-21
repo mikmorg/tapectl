@@ -2094,7 +2094,6 @@ pub fn cartridge_retire(
     let (status, volume_labels) = (&retire.status, &retire.volume_labels);
     let (merged, at_risk) = (&retire.merged, &retire.at_risk);
 
-
     let action = &retire.action;
 
     // ADR-0008 TIER 3, the absolute floor (ADR-0012, issue #147). Before
