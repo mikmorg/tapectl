@@ -51,6 +51,13 @@ pub(super) struct Extracted {
     pub lost: BTreeMap<String, String>,
     /// The slices this restore had holes in, or could not prove.
     pub holes: Vec<Damage>,
+    /// `restore file`: the directory the operator named. `root` is then a
+    /// scratch directory that is removed when the restore fails, so the
+    /// verdict names this one, where nothing was placed (review 15 #45).
+    pub placed_in: Option<PathBuf>,
+    /// tar ran with `--overwrite`: a member never fed leaves whatever was at
+    /// its path before (review 15 #45).
+    pub overwrite: bool,
 }
 
 /// Everything [`finish`] needs that the restore already knows.
@@ -399,6 +406,7 @@ fn fill_from(
         identities: ctx.identities,
         tar_binary: &ctx.config.tar.binary,
         dest: &out,
+        placed_in: None,
         overwrite: false,
         // The copy's own root member is kept, for a lost `.` of the
         // destination (item 306: the root is a member, so it can be lost).
@@ -740,7 +748,7 @@ fn incomplete(
         "restore of unit \"{}\" v{} into {} is INCOMPLETE",
         ctx.unit_name,
         ctx.version,
-        ex.root.display()
+        ex.placed_in.as_deref().unwrap_or(&ex.root).display()
     )];
     for h in &ex.holes {
         lines.push(format!("  {}", h.describe()));
@@ -772,9 +780,24 @@ fn incomplete(
             notes.filled.len()
         ));
     }
+    let what_stays = match &ex.placed_in {
+        Some(dir) => format!(
+            "Nothing was placed in {}: the file did not pass, and the scratch directory it was \
+             extracted into is removed.",
+            dir.display()
+        ),
+        None if ex.overwrite => "Everything else was restored and stays; a file that failed \
+             its check is left as it was written, so do not trust it, and under --overwrite, a \
+             path left out may still hold the file that was there before, which is not this \
+             version's."
+            .to_string(),
+        None => "Everything else was restored and stays; a file that failed its check is left \
+             as it was written, so do not trust it, and the files left out are not in the \
+             destination."
+            .to_string(),
+    };
     lines.push(format!(
-        "  Everything else was restored and stays; a file that failed its check is left as it \
-         was written, so do not trust it, and the files left out are not in the destination. \
+        "  {what_stays} \
          tapectl has no command that repairs a restore from a list: a file comes from another \
          copy of this version with `tapectl restore file {unit} <path> --from <volume> \
          --version {version} --to <dir>` (one path at a time; the file is placed by its own \

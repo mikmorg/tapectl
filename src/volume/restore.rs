@@ -552,6 +552,42 @@ fn refuse_loaded_contact<T>(
 /// the order an operator would want them named: a leftover scratch
 /// directory, the destination. (The requested file is checked against the
 /// file table by [`plan_restore`], and the space after it.)
+/// The refusal of a scratch directory that is already there: at the
+/// preflight, and again where it is made, inside the contact (review 15 #45,
+/// X1-1: an entry made in between, a symlink included, is never used).
+fn scratch_exists(scratch: &Path) -> TapectlError {
+    TapectlError::Other(format!(
+        "refusing to restore: the scratch directory {} already exists. A restore that was \
+         killed (or lost power) leaves it behind, and it may hold the restored file. \
+         Remove it (`rm -rf {}`) and run the restore again. Nothing was read from tape.",
+        scratch.display(),
+        scratch.display()
+    ))
+}
+
+/// Make `restore file`'s scratch directory, which holds decrypted plaintext:
+/// mode 0700, and only a new one (review 15 #45, X1-1). Its parent is made
+/// as needed; the directory itself is never taken over, so a symlink or a
+/// directory planted at the name since the preflight is refused, not
+/// extracted through.
+fn make_scratch(scratch: &Path) -> Result<RestoreScratch> {
+    use std::os::unix::fs::DirBuilderExt;
+    let cannot = |e: std::io::Error| {
+        TapectlError::Other(format!(
+            "cannot create the restore scratch directory {}: {e}",
+            scratch.display()
+        ))
+    };
+    if let Some(parent) = scratch.parent() {
+        fs::create_dir_all(parent).map_err(cannot)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(scratch) {
+        Ok(()) => Ok(RestoreScratch(scratch.to_path_buf())),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(scratch_exists(scratch)),
+        Err(e) => Err(cannot(e)),
+    }
+}
+
 fn preflight_checks(
     target: RestoreTarget<'_>,
     scratch: &Path,
@@ -564,13 +600,7 @@ fn preflight_checks(
     // hold a restored file. Never mixed with a new one, never silently
     // removed. (A restore of a unit makes none.)
     if matches!(target, RestoreTarget::File { .. }) && fs::symlink_metadata(scratch).is_ok() {
-        return Err(TapectlError::Other(format!(
-            "refusing to restore: the scratch directory {} already exists. A restore that was \
-             killed (or lost power) leaves it behind, and it may hold the restored file. \
-             Remove it (`rm -rf {}`) and run the restore again. Nothing was read from tape.",
-            scratch.display(),
-            scratch.display()
-        )));
+        return Err(scratch_exists(scratch));
     }
 
     // The destination. `restore unit` wants an empty (or new) directory: tar
@@ -1673,13 +1703,7 @@ fn restore_planned(
     let (extract, _scratch) = match target {
         RestoreTarget::Unit { dest_dir } => (PathBuf::from(dest_dir), None),
         RestoreTarget::File { .. } => {
-            fs::create_dir_all(scratch).map_err(|e| {
-                TapectlError::Other(format!(
-                    "cannot create the restore scratch directory {}: {e}",
-                    scratch.display()
-                ))
-            })?;
-            let guard = RestoreScratch(scratch.to_path_buf());
+            let guard = make_scratch(scratch)?;
             let extract = scratch.join("extract");
             info!(scratch = %scratch.display(), "the file is extracted here, then placed");
             (extract, Some(guard))
@@ -1701,6 +1725,8 @@ fn restore_planned(
         identities,
         tar_binary: &config.tar.binary,
         dest: &extract,
+        placed_in: matches!(target, RestoreTarget::File { .. })
+            .then(|| Path::new(target.destination())),
         overwrite: options.overwrite,
         // `restore unit` without `--overwrite` is refused unless the
         // destination was empty (the preflight), so here it was: tar keeps
@@ -1796,6 +1822,9 @@ fn restore_planned(
         root: extract.clone(),
         lost: outcome.lost,
         holes,
+        placed_in: matches!(target, RestoreTarget::File { .. })
+            .then(|| PathBuf::from(target.destination())),
+        overwrite: options.overwrite,
     };
     let ctx = fill::Finish {
         conn,
@@ -2601,8 +2630,26 @@ fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Resu
             fs::remove_file(dest)?;
         }
         std::os::unix::fs::symlink(&target, dest)?;
-    } else {
+    } else if meta.is_file() {
+        // Review 15 #45 (B4a-4): `fs::copy` opens `dest` and follows a
+        // symlink there; remove what is at the name first, as the symlink arm
+        // does and as tar's `--overwrite` does (the preflight lets `dest`
+        // exist only under `--overwrite`).
+        if fs::symlink_metadata(dest).is_ok() {
+            fs::remove_file(dest)?;
+        }
         fs::copy(source, dest)?;
+    } else if meta.is_dir() {
+        fs::copy(source, dest)?;
+    } else {
+        // A FIFO, a device or a socket: `fs::copy` would open it, and a
+        // FIFO's open waits for a writer for ever. Refused before any open.
+        return Err(TapectlError::Other(format!(
+            "cannot place {}: the restored entry is not a regular file or a symlink, and it \
+             could not be moved into place (the scratch directory is on another filesystem). \
+             Restore it with --scratch on the destination's filesystem, or without --scratch.",
+            crate::volume::index::escape_os(dest.as_os_str())
+        )));
     }
     Ok(())
 }
@@ -3557,6 +3604,62 @@ mod tests {
         let lmeta = std::fs::symlink_metadata(&link).unwrap();
         place_restored_entry(&link, &lmeta, &dest).unwrap();
         assert!(std::fs::symlink_metadata(&dest).unwrap().is_symlink());
+    }
+
+    /// Review 15 #45 (X1-1): `restore file`'s scratch directory is made
+    /// 0700 and new; one planted at its name after the preflight (a symlink
+    /// to another account's directory, say) is refused with the preflight's
+    /// own words, and what it points at is left alone.
+    #[test]
+    fn the_scratch_directory_is_made_private_and_never_taken_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("big").join(SCRATCH_NAME);
+        let guard = make_scratch(&scratch).unwrap();
+        let mode = std::fs::metadata(&scratch).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        drop(guard);
+        assert!(!scratch.exists(), "the guard removes it");
+
+        let theirs = dir.path().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        std::os::unix::fs::symlink(&theirs, &scratch).unwrap();
+        let err = make_scratch(&scratch).err().expect("refused").to_string();
+        assert!(err.contains("the scratch directory"), "{err}");
+        assert!(err.contains("already exists"), "{err}");
+        assert!(std::fs::symlink_metadata(&scratch).unwrap().is_symlink());
+        assert!(theirs.is_dir());
+    }
+
+    /// Review 15 #45 (B4a-4): the copy across filesystems writes a new file
+    /// at the destination name, never through a symlink there (`fs::copy`
+    /// opens `dest` and follows it), as tar's `--overwrite` replaces the
+    /// link; and an entry that is not a regular file is refused before it is
+    /// opened (a FIFO's open would wait for a writer for ever).
+    #[test]
+    fn a_copy_replaces_a_symlink_at_the_destination_and_refuses_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("notes.txt");
+        std::fs::write(&src, b"archived").unwrap();
+        let victim = dir.path().join("bashrc");
+        std::fs::write(&victim, b"the operator's own").unwrap();
+        let dest = dir.path().join("dest");
+        std::os::unix::fs::symlink(&victim, &dest).unwrap();
+
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        place_restored_entry(&src, &meta, &dest).unwrap();
+        assert!(!std::fs::symlink_metadata(&dest).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"archived");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"the operator's own");
+
+        let fifo = dir.path().join("pipe");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let meta = std::fs::symlink_metadata(&fifo).unwrap();
+        let err = place_restored_entry(&fifo, &meta, &dir.path().join("pipe-out"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(!dir.path().join("pipe-out").exists());
     }
 
     /// Issue #315: one volume can carry the SAME unit in several snapshot
