@@ -2699,11 +2699,11 @@ pub fn run(
                      before anything changes.",
                 ));
             }
-            let seal = write::volume_abort(conn, label, yes)?;
+            let outcome = write::volume_abort(conn, label, yes)?;
             if json_output {
-                crate::render::print_json(&abort_json(label, &seal));
+                crate::render::print_json(&abort_json(label, &outcome.seal));
             } else {
-                println!("{}", write::abort_done_message(label, &seal));
+                println!("{}", write::abort_done_message(label, &outcome));
             }
         }
 
