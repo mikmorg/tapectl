@@ -405,10 +405,12 @@ and the rule that chose it: `--home`, `TAPECTL_HOME`, the directory of
 the default `~/.tapectl` ([configuration.md](configuration.md#where-the-configuration-lives)).
 Its last sentence says what to do:
 
-- **`To start a new archive there: tapectl init, which mints a NEW escrow
-  identity …`** Nothing named a home and the host has no home pointer, so this
-  looks like a new machine: run [`tapectl init`](cli/init.md#tapectl-init) if it
-  is one. If you are reading tapes of an archive that already exists (an heir, or
+- **`To start a new archive there: tapectl setup (…), or tapectl init (…),
+  which mints a NEW escrow identity …`** Nothing named a home and the host has
+  no home pointer, so this looks like a new machine: if it is one, run
+  [`tapectl setup`](cli/setup.md#tapectl-setup), which takes a one-drive install
+  on your own account through every step, or
+  [`tapectl init`](cli/init.md#tapectl-init) for the catalog and keys alone. If you are reading tapes of an archive that already exists (an heir, or
   a rebuilt host), do not: run the form the message names next,
   `tapectl init --operator NAME --escrow-public-key KEY`, so the home adopts the
   identity the tapes know. KEY is best a file, `escrow.pub`, derived from the
@@ -648,12 +650,13 @@ with --device /dev/tape/by-id/<drive>-nst, or add it with `tapectl drive add`
 ### Several drives: `pass --device to select one`
 
 ```text
-error: configuration error: multiple LTO drives configured (<name>, <name>); pass --device to select one
+error: configuration error: multiple LTO drives configured (<name> = <path>, <name> = <path>); pass --device to select one: it takes the drive's tape device path, not its name
 ```
 
 When exactly one drive is configured, `--device` defaults to it. When there
 are several, no default exists. Name the drive every time, by the same path
-its `device_tape` uses:
+its `device_tape` uses (the refusal lists each drive's): a drive's name is
+not accepted there.
 
 ```bash
 tapectl volume write L6-0002 --device "$TAPE"
@@ -868,6 +871,18 @@ home (for reading its Layout 2 tapes), or start a new home with `tapectl setup` 
 `tapectl init`, with new keys and new units: the way is [install.md](install.md) §10.
 Every command that opens a catalog refuses, so move the old home aside first; `first-run.sh`
 runs `init` only when the home has no catalog.
+
+### `it is a catalog of schema version N, newer than this tapectl's`
+
+```text
+error: failed to open database: cannot open <home>/tapectl.db: it is a catalog of schema version <N>, newer than this tapectl's <M>: a newer tapectl wrote it, and this one cannot open it. Run that tapectl, or `tapectl db import` the backup taken before the upgrade with this one (`tapectl --version` names this one)
+```
+
+A newer tapectl migrated this catalog, and this one is older: a binary rolled
+back after an upgrade, or a second install on the PATH. Nothing was written. Run
+the newer tapectl again; or, to stay on this one, `tapectl db import` the
+catalog backup taken before the upgrade (anything recorded since is not in it).
+`db import` refuses a newer backup in the same words.
 
 ### `is an X25519 recipient`
 
@@ -1138,18 +1153,30 @@ the record.
 
 `stage create` checks every file against the snapshot. A file missing or at
 another size is refused before tar starts; the content is hashed as it passes in
-tar's stream, so a file whose content changed at the same size (BITROT suspected)
-is refused when the stream reaches it:
+tar's stream, so a file whose content changed at the same size is refused when
+the stream reaches it. Like `unit check-integrity`, it tells an edit from damage
+by the file's modified time (to the second): moved since the snapshot is an
+edit (DIRTY), unmoved is possible damage:
 
 ```text
 error: DIRTY: source file size changed: <path> (expected <n> bytes, found <n> bytes) — a real edit (size and
 content both differ) since the snapshot was taken. Take a new snapshot (`tapectl snapshot create <unit>`) and
 stage that instead.
+error: source file size changed at its recorded mtime: <path> (expected <n> bytes, found <n> bytes). An edit
+moves the mtime and this one did not, so this may be damage: investigate before staging (`tapectl unit
+check-integrity <unit>` checks every file against the snapshot).
 error: source file missing: <path>
+error: DIRTY: source file edited since the snapshot: <path> — its sha256 differs at the same size (<n> bytes)
+and its mtime moved, as an edit moves it. Take a new snapshot (`tapectl snapshot create <unit>`) and stage
+that instead.
 error: BITROT suspected: <path> — sha256 differs at an unchanged size (<n> bytes): baseline=<sha>,
 current=<sha>. Refusing to stage; investigate before re-staging (`tapectl unit check-integrity <unit>` checks
 every file against its recorded baseline).
 ```
+
+An edit made within the same second as the snapshot leaves the modified time
+where the snapshot recorded it, and is called possible damage; `unit
+check-integrity` judges it the same way.
 
 A file that changes while staging reads it refuses the stage too. Each file is
 read once from disk, by tar. Before tar starts, tapectl notes each file's device,
@@ -1188,8 +1215,9 @@ tapectl snapshot create <unit>
 tapectl stage create <unit>
 ```
 
-`BITROT suspected` is different. The file has the same size as before but
-different contents, which is what silent disk corruption looks like. Check
+`BITROT suspected`, and a size change at the recorded modified time, are
+different. The file changed and its modified time did not, which is what silent
+disk corruption looks like. Check
 the rest of the unit with `tapectl unit check-integrity <unit>`, and before
 you archive the new contents, compare the file against a copy you trust.
 `check-integrity` compares against the checksums of the newest staged version
@@ -1455,9 +1483,10 @@ it, `volume init` and `volume write` take `--force`.
 
 `--force` is not accepted when the catalog binds this cartridge (by its chip
 serial) to a live volume: then the unreadable File 0 is that volume's, and the
-message names it. If those bytes really are gone, say so first with
-`tapectl volume retire <label>` or `tapectl cartridge mark-erased <barcode>`;
-to reuse the cartridge, erase it in the drive.
+message names it. If those bytes really are gone and the cartridge is to be
+reused, retire its volume first (`tapectl volume retire <label>`, which
+refuses while the volume holds the only copy of a unit), then erase it:
+`tapectl cartridge erase <barcode>`, or in the drive.
 
 `volume resume` has no `--force`; it refuses, writes nothing, and leaves the
 session `interrupted`, so the same `volume resume` can run again once the
@@ -2727,6 +2756,25 @@ error: refusing to restore "<file>": <dest>/<name> already exists. Choose anothe
 pass --overwrite to replace it. Nothing was read from tape.
 ```
 
+### A name is not found, before the drive is reached
+
+```text
+error: volume not found: <label>
+error: unit not found: <unit>
+error: location "<name>" not found (known locations: <name>, <name>)
+error: location "<name>" not found (no locations are defined yet — add one with `tapectl location add <NAME>`)
+error: volume "<label>" was erased; its bytes are gone. Restore from another copy (`tapectl catalog locate <unit>` lists them). Nothing was read from tape.
+```
+
+`restore unit` and `restore file` (`--from`), `restore volume`, `volume
+read-slices`, `volume compact-read` and `volume compact` look up every name they
+were given before they open the drive, so a typo is refused at once and nothing
+is read. Check the spelling with `tapectl volume list`, `tapectl unit list` or
+`tapectl location list`. A location name is matched as `location add` stored it,
+with spaces at its ends trimmed; `stage for-location` adds "Nothing was staged or
+written.". An erased volume's bytes are gone: `tapectl catalog locate <unit>`
+names the other volumes that hold the unit.
+
 ### The restore is INCOMPLETE: the destination was not empty
 
 A destination that is not empty is refused before the tape is read (above), so a
@@ -2899,6 +2947,20 @@ including an error. A `kill -9` or a power cut skips that. The directory can
 hold decrypted data, so treat it as you would the restored files, remove it,
 and restore again.
 
+### `restore file --scratch`: an entry that is not a regular file
+
+```text
+error: cannot place <path>: the restored entry is not a regular file or a symlink, and it could not be moved
+into place (the scratch directory is on another filesystem). Restore it with --scratch on the destination's
+filesystem, or without --scratch.
+```
+
+A file restored into a scratch directory on another filesystem cannot be
+renamed into `--to`; it is copied. A FIFO, a device or a socket cannot be
+copied (opening a FIFO would wait for ever), so it is refused before it is
+opened. Give `--scratch` a directory on the destination's filesystem, or leave
+`--scratch` out (the scratch directory is then made inside `--to`).
+
 ### Restoring as a non-root user
 
 As anyone but root, `tar` cannot set the owners the stream recorded, so the
@@ -3003,6 +3065,19 @@ that copy's file table; the lines "does not match the version's recorded checksu
 kept" and "another copy could not be used" say what happened. Restore the lost paths
 from another cartridge, or replace the file from the source. All lost paths are in the
 session log and in `.tapectl-damaged-files.txt` in the restored directory.
+
+The report's last lines say what stays on disk:
+
+```text
+  Everything else was restored and stays; a file that failed its check is left as it was written, so do not trust it, and the files left out are not in the destination.
+  Everything else was restored and stays; a file that failed its check is left as it was written, so do not trust it, and under --overwrite, a path left out may still hold the file that was there before, which is not this version's.
+  Nothing was placed in <dir>: the file did not pass, and the scratch directory it was extracted into is removed.
+```
+
+The second is a restore with `--overwrite`: a path the restore left out was not
+written, so whatever an earlier restore or the operator left there is still
+there. The third is `restore file`, which extracts into a scratch directory
+and moves the file into `--to` only once it passed: nothing was placed.
 
 ### A slice is "unproven"
 

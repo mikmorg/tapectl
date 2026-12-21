@@ -367,7 +367,8 @@ Which commands read which keys:
   Without `--device`, both kinds use the only block. With no block and no
   `--device`, both refuse. With several blocks and no `--device`, both
   refuse at once with exit 2, and nothing is asked:
-  `configuration error: multiple LTO drives configured (lto6, second); pass --device to select one`.
+  `configuration error: multiple LTO drives configured (lto6 = /dev/nst0, second = /dev/nst1);
+  pass --device to select one: it takes the drive's tape device path, not its name`.
 - **`generation`** is what every write, and every read path named above, checks the
   loaded cartridge against. Every write refuses a cartridge this drive cannot write:
   `volume init`, `volume write`, `volume resume`, and through `volume write` also
@@ -409,7 +410,12 @@ database, and [policy resolution](#policy-resolution) reads them from there.
 [`archive-set sync`](cli/archive-set.md#tapectl-archive-set-sync). The other way is
 [`archive-set create`](cli/archive-set.md#tapectl-archive-set-create) /
 [`edit`](cli/archive-set.md#tapectl-archive-set-edit). A `config.toml` entry does
-nothing until you run `sync`.
+nothing until you run `sync`. `config set`, `add` and `remove` under `archive_sets`
+say so after the edit, and `config check` notes a table whose keys differ from the
+set's row, or that has no row yet. `config check` also holds the rows to the slice
+cap (`post_warning_bytes`, below) as it holds the tables, and notes a set whose
+`compression_level` and `compression` meet only after `[defaults]` fills one in and
+are not a pair `stage create` packs with.
 
 Every key except `name` is optional. When `sync` creates a set, a key you leave out
 stays empty, which means "defer to `[defaults]`". Every key the table accepts is
@@ -931,7 +937,11 @@ detection, and the archive itself (tar is given the exact list of what is left, 
 nothing excluded is written to tape).
 An excluded directory is archived as an empty directory. A pattern that is not a
 valid glob, a plain pattern containing `/`, and a directory pattern with a `/` inside
-its name (`a/b/`) match nothing.
+its name (`a/b/`) match nothing. In `[defaults] global_excludes` and a collection's
+`exclude`, such a pattern is named, with the spelling that works (`"Downloads/"`
+for a folder, `"*.iso"` for a name), by `config check` and by a warning each time a
+command loads the file; it is never refused (a config that holds one loads as
+before).
 
 There is no command for this table. Edit it by hand. A unit with its own policy and
 excludes looks like this:
