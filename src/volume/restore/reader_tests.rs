@@ -813,12 +813,14 @@ fn the_check_on_disk_names_each_way_a_restored_path_can_be_wrong() {
             .filter(|p| *p != path && !p.starts_with(&format!("{path}/")))
             .collect();
         assert!(others.is_empty(), "{path}: only it is named: {err}");
-        // Let the temp dir go.
-        let _ = std::process::Command::new("chmod")
-            .arg("-R")
-            .arg("u+rwX")
-            .arg(dest.path())
-            .status();
+        // Let the temp dir go: give back the one file made unreadable.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let spoiled = dest.path().join(path);
+            if fs::symlink_metadata(&spoiled).is_ok_and(|m| m.is_file()) {
+                let _ = fs::set_permissions(&spoiled, fs::Permissions::from_mode(0o644));
+            }
+        }
     }
 }
 
