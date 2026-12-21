@@ -154,8 +154,11 @@ pub fn snapshot_create_detailed_reading(
     // "latest" lookup `collection::fingerprint::classify` uses, so the two
     // can never pick different rows and disagree about what "latest" means
     // (the drift this predicate exists to prevent).
+    // Review 15 Q7 (X4-3, ADR-0012 item 365): the newest LIVE version, as
+    // the Dirty scan compares against; a released or purged newest row is
+    // not compared at all.
     if let Some((latest_id, latest_version, latest_status)) =
-        crate::unit::content_match::latest_snapshot(conn, unit.id)?
+        crate::unit::content_match::latest_live_snapshot(conn, unit.id)?
     {
         let mut fresh_stamps: Vec<crate::unit::content_match::FileStamp> = walked
             .iter()
@@ -196,9 +199,7 @@ pub fn snapshot_create_detailed_reading(
                         walk_left_out: left_out,
                     });
                 }
-                // reclaimable/purged: a dead row. Content
-                // happening to match it is coincidence, not identity —
-                // mint fresh rather than resurrect it.
+                // Never reached: only a live row is compared.
                 _ => {}
             }
         }

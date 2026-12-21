@@ -264,7 +264,9 @@ fn classify_from_walk(
 ) -> Result<Option<PendingUnit>> {
     let estimated_bytes: u64 = fresh.iter().map(|f| f.size_bytes.max(0) as u64).sum();
 
-    let Some((snapshot_id, _version, status)) = content_match::latest_snapshot(conn, unit.id)?
+    // Review 15 Q7 (X4-3): the newest LIVE version, as `snapshot create`
+    // compares against; a unit with none is not archived.
+    let Some((snapshot_id, _version, status)) = content_match::latest_live_snapshot(conn, unit.id)?
     else {
         return Ok(Some(PendingUnit {
             unit: unit.clone(),
@@ -287,7 +289,8 @@ fn classify_from_walk(
         // snapshot is not waiting to be staged (#529): a `created` row has no
         // stage set, so a `stage create` that failed or never ran left the
         // newest content on no tape. (`staged` holds its slices, awaiting a
-        // write; `current` is written; a dead row is not newest content.)
+        // write; `current` is written. A dead row is never compared: the
+        // newest live one is.)
         if status == "created" {
             return Ok(Some(PendingUnit {
                 unit: unit.clone(),
@@ -1823,5 +1826,75 @@ pattern = ["*.tmp"]
         )
         .unwrap();
         assert!(classify(&conn, &unit, &[]).unwrap().is_none());
+    }
+
+    /// Review 15 Q7 (X4-3, ADR-0012 item 365): the dirty scan and `snapshot
+    /// create` both compare against the newest LIVE version. With the newest
+    /// released (`reclaimable`) or purged, an unchanged source is clean and
+    /// mints nothing, before the purge and after it; a changed one is dirty
+    /// and mints a new version.
+    #[test]
+    fn a_dead_newest_version_is_judged_by_the_newest_live_one() {
+        let conn = db::open_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("f.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let unit_id = seed_unit(&conn, tmp.path());
+        let name: String = conn
+            .query_row("SELECT name FROM units WHERE id = ?1", params![unit_id], |r| r.get(0))
+            .unwrap();
+        let config = Config::default();
+        crate::staging::snapshot_create(&conn, &name, &config).unwrap();
+        conn.execute("UPDATE snapshots SET status = 'current'", [])
+            .unwrap();
+        // v2: the same content under another mtime, released.
+        std::fs::write(&file, b"hello, a longer edit").unwrap();
+        crate::staging::snapshot_create(&conn, &name, &config).unwrap();
+        conn.execute(
+            "UPDATE snapshots SET status = 'reclaimable' WHERE version = 2",
+            [],
+        )
+        .unwrap();
+        // Back to v1's content (size and mtime).
+        let v1_mtime: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT fv.mtime_ns FROM {} WHERE fv.snapshot_id = 1 AND p.path = 'f.txt'",
+                    crate::db::files::VERSION_FILES
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        std::fs::write(&file, b"hello").unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(v1_mtime as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let unit = crate::db::queries::get_unit_by_name(&conn, &name)
+            .unwrap()
+            .unwrap();
+
+        for stage in ["reclaimable", "purged"] {
+            if stage == "purged" {
+                crate::db::files::delete_version(&conn, 2).unwrap();
+                conn.execute("UPDATE snapshots SET status = 'purged' WHERE version = 2", [])
+                    .unwrap();
+            }
+            assert!(
+                classify(&conn, &unit, &[]).unwrap().is_none(),
+                "{stage}: the source equals v1, the newest live version"
+            );
+            let out = crate::staging::snapshot_create_detailed(&conn, &name, &config).unwrap();
+            assert_eq!((out.version, out.minted), (1, false), "{stage}");
+        }
+        // A changed source still makes a new version, above every row.
+        std::fs::write(&file, b"changed again").unwrap();
+        assert!(classify(&conn, &unit, &[]).unwrap().is_some());
+        let out = crate::staging::snapshot_create_detailed(&conn, &name, &config).unwrap();
+        assert_eq!((out.version, out.minted), (3, true));
     }
 }

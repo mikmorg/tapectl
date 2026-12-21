@@ -329,7 +329,10 @@ unit "films/heat-1995" is unchanged since v1; no snapshot created
 ```
 
 So two versions of a unit never hold identical content, and "v2" always means
-"something changed".
+"something changed". The latest snapshot here is the newest live one: a version
+released (`reclaimable`) or purged is never compared, so an unchanged directory
+matches the newest version still kept, and releasing or purging a version above
+it changes nothing.
 
 Two related words appear in reports:
 

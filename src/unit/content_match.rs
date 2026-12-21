@@ -167,6 +167,30 @@ pub(crate) fn latest_snapshot(
         .optional()?)
 }
 
+/// The unit's newest LIVE snapshot (`created`, `staged` or `current`), if
+/// any: `(id, version, status)`. What the Dirty scan
+/// (`collection::fingerprint::classify`) and the minting short-circuit
+/// (`staging::snapshot_create`) both compare a walk against (review 15 Q7,
+/// X4-3, ADR-0012 item 365): a released (`reclaimable`) or `purged` newest
+/// row is not the unit's content, so an unchanged source matches the newest
+/// live version whatever was released above it, and a purge (which deletes
+/// the released version's file rows) changes no verdict. A new version is
+/// still numbered above every row, dead ones included.
+pub(crate) fn latest_live_snapshot(
+    conn: &Connection,
+    unit_id: i64,
+) -> Result<Option<(i64, i64, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, version, status FROM snapshots
+             WHERE unit_id = ?1 AND status IN ('created', 'staged', 'current')
+             ORDER BY version DESC LIMIT 1",
+            params![unit_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?)
+}
+
 /// `snapshot_id`'s recorded `(path, size_bytes, mtime_ns)` for every
 /// non-directory row, sorted by path.
 fn recorded_stamps(conn: &Connection, snapshot_id: i64) -> Result<Vec<FileStamp>> {

@@ -1632,7 +1632,7 @@ fn check_dirty(ctx: &Ctx<'_>, unit: &Unit, _policy: Option<&ResolvedPolicy>) -> 
             // staged, and an older version is on tape, so `copy_count` is
             // satisfied and nothing else names it. A unit with no current
             // version is `copy_count`'s (or `no_archive`'s), as `new` is.
-            let version = crate::unit::content_match::latest_snapshot(ctx.conn, unit.id)?
+            let version = crate::unit::content_match::latest_live_snapshot(ctx.conn, unit.id)?
                 .map(|(_, v, _)| v)
                 .unwrap_or_default();
             f.warnings.push(AuditFinding {
