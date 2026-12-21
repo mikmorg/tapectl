@@ -135,7 +135,7 @@ Exit status: 0 = done; 2 = an error, a usage error included; 75 = the catalog wa
 done: the command did what it was asked, or what it checks is clean (every command)
 .TP
 \fB1\fR
-done, with warnings: the work stands and something deserves a look (`audit` (warnings only); `host check` (something tripped); `db fsck` (problems found, repaired or not); `collection sync`, `status`, `plan` and `run` (an entry outside any unit, a folder refused, a unit marked missing or refused); `drive poll` (a TapeAlert or an unrecovered error); `drive cleaned` (the cleaning cartridge at or past its rated life); `unit check\-integrity` (a damaged or missing file); `restore raw\-volume` (a damaged tape, every file named dumped and checked))
+done, with warnings: the work stands and something deserves a look (`audit` (warnings only); `host check` (something tripped); `db fsck` (problems found, repaired or not); `collection sync`, `status`, `plan` and `run` (an entry outside any unit, a folder refused, a unit marked missing or refused); `drive poll` (a TapeAlert or an unrecovered error); `drive cleaned` (the cleaning cartridge at or past its rated life); `unit check\-integrity` (a damaged or missing file); `unit init\-bulk` and `unit discover` (a folder refused or failed); `restore raw\-volume` (a damaged tape, every file named dumped and checked); `catalog rebuild` (a unit's name or owner disagrees with the catalog's, left as it is))
 .TP
 \fB2\fR
 an error, a usage error included: nothing was decided (every command, except the meanings below)

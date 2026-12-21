@@ -19,7 +19,7 @@ Into a directory beside the backup named for it with its extension replaced by `
 \fB\-\-keep\fR \fI<N>\fR
 After the copy, keep only the newest N dated backups in PATH
 
-PATH must be a directory. The copy just written counts first and is always kept; the older `tapectl\-YYYYmmddTHHMMSSZ.db` copies beyond N are removed, each with its `.keys` directory, and named. Other files in the directory are never touched. Nothing is removed when the new copy fails its integrity check. `tapectl setup`\*(Aqs backup timer runs it with `\-\-keep 14`.
+PATH must be a directory. The copy just written counts first and is always kept; the older `tapectl\-YYYYmmddTHHMMSSZ.db` copies beyond N are removed, each with its `.keys` directory, and named in the text output (`\-\-json` does not list them). Other files in the directory are never touched. Nothing is removed when the new copy fails its integrity check. A copy that cannot be removed is reported after the backup\*(Aqs own report, and the command exits 2. `tapectl setup`\*(Aqs backup timer runs it with `\-\-keep 14`.
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
