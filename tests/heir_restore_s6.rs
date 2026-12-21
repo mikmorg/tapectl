@@ -4609,3 +4609,35 @@ fn a_term_to_the_script_removes_the_partial_file_from_a_sealed_folder() {
         o.all()
     );
 }
+
+/// r24-delta heir-sh-7: an age with no execute bit (or on a noexec mount)
+/// ends 126 "Permission denied": that is said, with chmod and noexec, never
+/// "an age built for another computer".
+#[test]
+fn an_age_that_may_not_run_names_the_execute_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = two();
+    let h = Heir::of(t);
+    h.put_tool("age", "#!/bin/sh\nexit 0\n");
+    std::fs::set_permissions(h.bin().join("age"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let dest = h.dest("out");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains("chmod +x") && o.stderr.contains("noexec"),
+        "{}",
+        o.stderr
+    );
+    assert!(
+        !o.stderr.contains("Use an age built for this computer"),
+        "{}",
+        o.stderr
+    );
+    assert!(!o.stderr.contains("DAMAGED"), "{}", o.stderr);
+}
