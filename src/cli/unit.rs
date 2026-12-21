@@ -2103,7 +2103,11 @@ mod checksum_mode_tests {
         let code = run(&conn, &paths, &config, &bulk(), Globals::default()).unwrap();
         assert_eq!(code, crate::error::EXIT_SUCCESS, "both registered");
         let code = run(&conn, &paths, &config, &bulk(), Globals::default()).unwrap();
-        assert_eq!(code, crate::error::EXIT_SUCCESS, "a re-run: both are units already");
+        assert_eq!(
+            code,
+            crate::error::EXIT_SUCCESS,
+            "a re-run: both are units already"
+        );
         // A third folder that carries a dotfile the catalog never saw is
         // refused by name.
         std::fs::create_dir_all(parent.join("three")).unwrap();
@@ -2122,15 +2126,27 @@ mod checksum_mode_tests {
         std::fs::create_dir_all(&roots).unwrap();
         let mut config = Config::default();
         config.discovery.watch_roots = vec![roots.to_string_lossy().to_string()];
-        let code = run(&conn, &paths, &config, &UnitCommands::Discover, Globals::default())
-            .unwrap();
+        let code = run(
+            &conn,
+            &paths,
+            &config,
+            &UnitCommands::Discover,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(code, crate::error::EXIT_SUCCESS, "a clean scan");
         config
             .discovery
             .watch_roots
             .push(tmp.path().join("unmounted").to_string_lossy().to_string());
-        let code = run(&conn, &paths, &config, &UnitCommands::Discover, Globals::default())
-            .unwrap();
+        let code = run(
+            &conn,
+            &paths,
+            &config,
+            &UnitCommands::Discover,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(code, crate::error::EXIT_WARNING, "a root skipped");
     }
 

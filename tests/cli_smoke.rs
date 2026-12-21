@@ -4177,15 +4177,26 @@ fn init_refuses_a_config_toml_it_finds_that_does_not_load() {
 fn db_backup_keep_prunes_the_directory_and_refuses_a_file() {
     let home = TempDir::new().expect("tempdir");
     let out = run_tapectl(home.path(), &["init"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let dir = home.path().join("backups");
     std::fs::create_dir(&dir).unwrap();
     for st in ["20200101T000000Z", "20200102T000000Z", "20200103T000000Z"] {
         std::fs::write(dir.join(format!("tapectl-{st}.db")), b"old").unwrap();
     }
-    let out = run_tapectl(home.path(), &["db", "backup", dir.to_str().unwrap(), "--keep", "2"]);
+    let out = run_tapectl(
+        home.path(),
+        &["db", "backup", dir.to_str().unwrap(), "--keep", "2"],
+    );
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let mut left: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -4199,7 +4210,10 @@ fn db_backup_keep_prunes_the_directory_and_refuses_a_file() {
     );
 
     let file = home.path().join("one.db");
-    let out = run_tapectl(home.path(), &["db", "backup", file.to_str().unwrap(), "--keep", "2"]);
+    let out = run_tapectl(
+        home.path(),
+        &["db", "backup", file.to_str().unwrap(), "--keep", "2"],
+    );
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -4209,6 +4223,9 @@ fn db_backup_keep_prunes_the_directory_and_refuses_a_file() {
     assert!(!file.exists(), "nothing was written");
 
     // `--keep 0` is a usage error: the copy just written is always kept.
-    let out = run_tapectl(home.path(), &["db", "backup", dir.to_str().unwrap(), "--keep", "0"]);
+    let out = run_tapectl(
+        home.path(),
+        &["db", "backup", dir.to_str().unwrap(), "--keep", "0"],
+    );
     assert_eq!(out.status.code(), Some(2));
 }

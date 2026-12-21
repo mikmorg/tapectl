@@ -994,9 +994,7 @@ fn backup_service(env: &str, exe: &str, backup: &str, keep: &str) -> String {
 /// Q14), for the home `env` names; `None` for any other text, which is the
 /// operator's and is left as it is.
 fn backup_service_with_keep(old: &str, env: &str) -> Option<String> {
-    let line = old
-        .lines()
-        .find_map(|l| l.strip_prefix("ExecStart="))?;
+    let line = old.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
     let (exe, backup) = line.split_once(" db backup ")?;
     (backup_service(env, exe, backup, "") == old)
         .then(|| backup_service(env, exe, backup, BACKUP_KEEP))
@@ -1908,8 +1906,7 @@ impl Setup<'_> {
                 .ok()
                 .and_then(|old| backup_service_with_keep(&old, &env));
             let timer = dir.join(UNIT_FILES[1]);
-            let weekly =
-                std::fs::read_to_string(&timer).is_ok_and(|t| t == WEEKLY_BACKUP_TIMER);
+            let weekly = std::fs::read_to_string(&timer).is_ok_and(|t| t == WEEKLY_BACKUP_TIMER);
             let mut replaced = Vec::new();
             if let Some(text) = &new_service {
                 replaced.push((

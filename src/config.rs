@@ -4237,7 +4237,12 @@ mod tests {
             "{by_name}"
         );
         // The control: the path itself resolves.
-        assert_eq!(resolve_lto_backend(&config, Some("/dev/zero")).unwrap().name, "lto8");
+        assert_eq!(
+            resolve_lto_backend(&config, Some("/dev/zero"))
+                .unwrap()
+                .name,
+            "lto8"
+        );
     }
 
     /// Issue #272: the #261 leniency invariant was purely positional — a

@@ -421,9 +421,11 @@ mod tests {
             }
         }
         let id = |name: &str| -> i64 {
-            conn.query_row("SELECT id FROM tenants WHERE name = ?1", params![name], |r| {
-                r.get(0)
-            })
+            conn.query_row(
+                "SELECT id FROM tenants WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
             .unwrap()
         };
         conn.execute(
@@ -465,8 +467,16 @@ mod tests {
         assert_eq!(
             rotated,
             [
-                StagedSet { unit: "photos".into(), version: 1, stage_set_id: v1 },
-                StagedSet { unit: "photos".into(), version: 4, stage_set_id: v4 },
+                StagedSet {
+                    unit: "photos".into(),
+                    version: 1,
+                    stage_set_id: v1
+                },
+                StagedSet {
+                    unit: "photos".into(),
+                    version: 4,
+                    stage_set_id: v4
+                },
             ]
         );
         assert!(staged_sets_sealed_to(&conn, &["age1gone".to_string()])
@@ -477,7 +487,11 @@ mod tests {
             staged_sets_unreadable_after_reassign(&conn, id("acme"), id("other")).unwrap();
         assert_eq!(
             reassigned,
-            Some(vec![StagedSet { unit: "photos".into(), version: 1, stage_set_id: v1 }]),
+            Some(vec![StagedSet {
+                unit: "photos".into(),
+                version: 1,
+                stage_set_id: v1
+            }]),
             "only the set none of other's keys opens"
         );
         assert_eq!(

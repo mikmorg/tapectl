@@ -80,10 +80,7 @@ pub fn prune_backups(
         .collect();
     // The stamp sorts as the time: newest first.
     dated.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-    let doomed: Vec<std::path::PathBuf> = dated
-        .into_iter()
-        .skip(keep.saturating_sub(1))
-        .collect();
+    let doomed: Vec<std::path::PathBuf> = dated.into_iter().skip(keep.saturating_sub(1)).collect();
     if !dry_run {
         for file in &doomed {
             fs::remove_file(file).map_err(|e| {

@@ -988,7 +988,10 @@ fn setup_again_replaces_a_backup_service_that_kept_every_copy() {
         )),
         "{stdout}"
     );
-    assert!(stdout.contains("systemctl --user daemon-reload"), "{stdout}");
+    assert!(
+        stdout.contains("systemctl --user daemon-reload"),
+        "{stdout}"
+    );
     for (p, bytes) in &others {
         assert_eq!(&std::fs::read(p).unwrap(), bytes, "{}", p.display());
     }

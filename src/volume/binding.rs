@@ -4812,7 +4812,10 @@ mod tests {
             let (conn, vol, cart) = bound("BC001", None, Some("operator"));
             let matching = this_volumes_file0(&conn, vol);
             for (what, medium) in [
-                ("a bare chip read", MediumFacts::from_serial(Some("SER-9".into()))),
+                (
+                    "a bare chip read",
+                    MediumFacts::from_serial(Some("SER-9".into())),
+                ),
                 (
                     "a blank or unreadable File 0",
                     MediumFacts::new(Some("SER-9".into()), File0Facts::default()),
@@ -4828,8 +4831,8 @@ mod tests {
                     ),
                 ),
             ] {
-                let out = corroborate_contact(&conn, Some(&claim(&conn, vol)), &medium, None)
-                    .unwrap();
+                let out =
+                    corroborate_contact(&conn, Some(&claim(&conn, vol)), &medium, None).unwrap();
                 assert_eq!(out, Corroboration::Agreed, "{what}");
                 assert_eq!(row_serial(&conn, cart), None, "{what}: nothing learnt");
             }
@@ -4840,7 +4843,10 @@ mod tests {
                 None,
             )
             .unwrap();
-            assert!(matches!(out, Corroboration::SerialLearned { .. }), "{out:?}");
+            assert!(
+                matches!(out, Corroboration::SerialLearned { .. }),
+                "{out:?}"
+            );
             assert_eq!(row_serial(&conn, cart).as_deref(), Some("SER-1"));
         }
 

@@ -258,8 +258,9 @@ pub fn run(
             // ADR-0012 item 365 (Q20, review 15 B8-2): the staged sets the
             // destination's keys cannot open, read before the move. Named,
             // never refused: a write puts them on tape as staged.
-            let affected =
-                crate::policy::tenancy::staged_sets_unreadable_after_reassign(conn, src.id, dst.id)?;
+            let affected = crate::policy::tenancy::staged_sets_unreadable_after_reassign(
+                conn, src.id, dst.id,
+            )?;
             let affected_json = affected
                 .as_deref()
                 .map(crate::policy::tenancy::staged_sets_json);

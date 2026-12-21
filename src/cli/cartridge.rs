@@ -4355,7 +4355,13 @@ pub(crate) mod command_tests {
                 &db_file,
                 "UPDATE cartridges SET status = 'pending_erase' WHERE barcode = 'BC-RET'",
             );
-            let run = cartridge_mark_erased(&conn, &crate::config::Config::default(), "BC-RET", true, Globals::default());
+            let run = cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC-RET",
+                true,
+                Globals::default(),
+            );
             take_the_hook();
             let err = run.expect_err("BC-RET changed: the write matches nothing");
             assert_the_row_changed(
@@ -4390,7 +4396,13 @@ pub(crate) mod command_tests {
                 &db_file,
                 "UPDATE volumes SET status = 'active' WHERE label = 'L6-A'",
             );
-            let run = cartridge_mark_erased(&conn, &crate::config::Config::default(), "BC-RET", true, Globals::default());
+            let run = cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC-RET",
+                true,
+                Globals::default(),
+            );
             take_the_hook();
             let msg = run.expect_err("L6-A changed").to_string();
             assert_the_row_changed(
@@ -5596,8 +5608,14 @@ pub(crate) mod command_tests {
             // erase -> mark-erased lifecycle), so the gate is never
             // reached.
             let (conn, cart_id, vol_id) = setup_cartridge("pending_erase", true);
-            cartridge_mark_erased(&conn, &crate::config::Config::default(), "BC001", false, Globals::default())
-                .expect("pending_erase must mark-erased without any consent gate");
+            cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC001",
+                false,
+                Globals::default(),
+            )
+            .expect("pending_erase must mark-erased without any consent gate");
 
             assert_eq!(cartridge_status(&conn, cart_id), "available");
             assert_eq!(
@@ -5617,8 +5635,14 @@ pub(crate) mod command_tests {
         fn mark_erased_logs_each_volume_with_its_old_status() {
             let (conn, cart_id, vol_id) = setup_cartridge("in_use", true);
             let vol_id = vol_id.unwrap();
-            cartridge_mark_erased(&conn, &crate::config::Config::default(), "BC001", true, Globals::default())
-                .expect("--force passes the lifecycle gate; the volume holds nothing live");
+            cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC001",
+                true,
+                Globals::default(),
+            )
+            .expect("--force passes the lifecycle gate; the volume holds nothing live");
             assert_eq!(volume_status(&conn, vol_id), "erased");
             let rows: Vec<(String, Option<String>, String, String, String, String)> = conn
                 .prepare(
@@ -5662,8 +5686,14 @@ pub(crate) mod command_tests {
         #[test]
         fn force_overrides_a_cartridge_not_in_pending_erase() {
             let (conn, cart_id, _vol_id) = setup_cartridge("in_use", false);
-            cartridge_mark_erased(&conn, &crate::config::Config::default(), "BC001", true, Globals::default())
-                .expect("--force must override the pending_erase precondition");
+            cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC001",
+                true,
+                Globals::default(),
+            )
+            .expect("--force must override the pending_erase precondition");
             assert_eq!(cartridge_status(&conn, cart_id), "available");
         }
 
@@ -5770,8 +5800,14 @@ pub(crate) mod command_tests {
         #[test]
         fn refusal_message_names_the_cartridge_being_marked_erased() {
             let (conn, _cart_id, _vol_id) = setup_cartridge("in_use", true);
-            let err = cartridge_mark_erased(&conn, &crate::config::Config::default(), "BC001", false, Globals::default())
-                .expect_err("non-interactive with no consent must refuse");
+            let err = cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC001",
+                false,
+                Globals::default(),
+            )
+            .expect_err("non-interactive with no consent must refuse");
             assert!(err.to_string().contains("BC001"));
         }
 
@@ -5790,8 +5826,14 @@ pub(crate) mod command_tests {
         #[test]
         fn retired_permanent_is_refused_and_never_becomes_available() {
             let (conn, cart_id, vol_id) = setup_cartridge("retired_permanent", true);
-            let err = cartridge_mark_erased(&conn, &crate::config::Config::default(), "BC001", false, Globals::default())
-                .expect_err("a retired_permanent cartridge must refuse mark-erased outright");
+            let err = cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC001",
+                false,
+                Globals::default(),
+            )
+            .expect_err("a retired_permanent cartridge must refuse mark-erased outright");
             assert_eq!(
                 cartridge_status(&conn, cart_id),
                 "retired_permanent",
@@ -5865,8 +5907,14 @@ pub(crate) mod command_tests {
         #[test]
         fn mark_erased_refuses_at_tier3_when_force_would_discard_a_last_copy() {
             let (conn, cart_id, vol_id) = setup_sealed_for_mark_erased(false);
-            let err = cartridge_mark_erased(&conn, &crate::config::Config::default(), "BC-RET", true, Globals::default())
-                .expect_err("--force must not defeat ADR-0008 Tier 3 (issue #289)");
+            let err = cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC-RET",
+                true,
+                Globals::default(),
+            )
+            .expect_err("--force must not defeat ADR-0008 Tier 3 (issue #289)");
             let msg = err.to_string();
             assert!(msg.contains("LAST eligible copy"), "got: {msg}");
             assert!(
@@ -5965,8 +6013,14 @@ pub(crate) mod command_tests {
         #[test]
         fn mark_erased_succeeds_when_another_eligible_copy_exists() {
             let (conn, cart_id, vol_id) = setup_sealed_for_mark_erased(true);
-            cartridge_mark_erased(&conn, &crate::config::Config::default(), "BC-RET", true, Globals::default())
-                .expect("a real other copy must let the floor pass through (issue #289)");
+            cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC-RET",
+                true,
+                Globals::default(),
+            )
+            .expect("a real other copy must let the floor pass through (issue #289)");
             assert_eq!(cartridge_status(&conn, cart_id), "available");
             assert_eq!(volume_status(&conn, vol_id), "erased");
         }

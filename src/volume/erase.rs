@@ -902,7 +902,10 @@ fn cross_check(
 /// with no serial at all, neither the chip's nor an operator's claim, holds
 /// a volume the catalog has not given up: the unidentified tape in the drive
 /// may be that cartridge.
-fn refuse_while_a_serial_less_row_holds_a_live_volume(conn: &Connection, serial: &str) -> Result<()> {
+fn refuse_while_a_serial_less_row_holds_a_live_volume(
+    conn: &Connection,
+    serial: &str,
+) -> Result<()> {
     let mut stmt = conn.prepare(
         "SELECT id, barcode FROM cartridges
          WHERE serial_number IS NULL AND operator_serial IS NULL ORDER BY barcode",
@@ -2537,8 +2540,11 @@ mod tests {
         assert_eq!(status_of(&conn, "volumes", v), "sealed");
 
         // The control: the volume given up, the same tape is erased.
-        conn.execute("UPDATE volumes SET status = 'retired' WHERE id = ?1", params![v])
-            .unwrap();
+        conn.execute(
+            "UPDATE volumes SET status = 'retired' WHERE id = ?1",
+            params![v],
+        )
+        .unwrap();
         run(
             &conn,
             &fake,

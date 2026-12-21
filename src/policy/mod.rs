@@ -997,7 +997,10 @@ slice_size = "500M"
         let fast = conn.last_insert_rowid();
         let p = resolve(&conn, &config, &make_unit(Some(fast), None)).unwrap();
         assert_eq!(p.compression, "gzip");
-        assert_eq!(p.compression_level, None, "the set's algorithm, at its default");
+        assert_eq!(
+            p.compression_level, None,
+            "the set's algorithm, at its default"
+        );
 
         // The control: a set that names both keeps its level, and one that
         // names only a level keeps [defaults]' algorithm with it.
@@ -1009,7 +1012,10 @@ slice_size = "500M"
         .unwrap();
         let both = conn.last_insert_rowid();
         let p = resolve(&conn, &config, &make_unit(Some(both), None)).unwrap();
-        assert_eq!((p.compression.as_str(), p.compression_level), ("xz", Some(9)));
+        assert_eq!(
+            (p.compression.as_str(), p.compression_level),
+            ("xz", Some(9))
+        );
         conn.execute(
             "INSERT INTO archive_sets (name, compression_level) VALUES ('level', 5)",
             [],
@@ -1017,7 +1023,10 @@ slice_size = "500M"
         .unwrap();
         let level = conn.last_insert_rowid();
         let p = resolve(&conn, &config, &make_unit(Some(level), None)).unwrap();
-        assert_eq!((p.compression.as_str(), p.compression_level), ("zstd", Some(5)));
+        assert_eq!(
+            (p.compression.as_str(), p.compression_level),
+            ("zstd", Some(5))
+        );
 
         // The dotfile layer the same: gzip alone under the set's xz 9.
         let tmp = TempDir::new().unwrap();
@@ -1028,7 +1037,10 @@ slice_size = "500M"
         .unwrap();
         let unit = make_unit(Some(both), Some(tmp.path().to_str().unwrap().to_string()));
         let p = resolve(&conn, &config, &unit).unwrap();
-        assert_eq!((p.compression.as_str(), p.compression_level), ("gzip", None));
+        assert_eq!(
+            (p.compression.as_str(), p.compression_level),
+            ("gzip", None)
+        );
     }
 
     /// ADR-0006 / issue #73: `warehouse_copies` resolves through the same

@@ -1434,11 +1434,7 @@ mod tests {
             RunConfirm::FullEvery
         );
         let err = run(&["--full-confirm-first"]).expect_err("the flag is removed");
-        assert_eq!(
-            err.kind(),
-            clap::error::ErrorKind::UnknownArgument,
-            "{err}"
-        );
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{err}");
     }
 
     /// ADR-0012 item 210: `collection run [NAME]` takes one `--label`. The

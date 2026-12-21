@@ -13069,7 +13069,11 @@ mod tests {
                 .unwrap()
             };
             binding::corroborate_volume(&conn, vol, "L6-0001", &mam(Some("SER-2"))).unwrap();
-            assert_eq!(recorded(), None, "the contact's first chip read teaches nothing");
+            assert_eq!(
+                recorded(),
+                None,
+                "the contact's first chip read teaches nothing"
+            );
             learn_serial_after_seal(&conn, vol, "L6-0001", Some("SER-2"));
             assert_eq!(recorded().as_deref(), Some("SER-2"));
         }
@@ -16819,7 +16823,12 @@ mod tests {
             let other = blank_recheck_refusal("L6-0001", Some("SER-1"), Some("SER-9"))
                 .expect("another serial refuses")
                 .to_string();
-            for part in ["volume \"L6-0001\"", "SER-1", "serial SER-9", "Nothing was written"] {
+            for part in [
+                "volume \"L6-0001\"",
+                "SER-1",
+                "serial SER-9",
+                "Nothing was written",
+            ] {
                 assert!(other.contains(part), "{part}: {other}");
             }
             let none = blank_recheck_refusal("L6-0001", Some("SER-1"), None)
@@ -16835,16 +16844,22 @@ mod tests {
         fn write_and_resume_read_the_chip_again_on_a_blank_tape() {
             let src: &str = &crate::source_walk::production_text(include_str!("write.rs"));
             for (f, before) in [
-                ("fn volume_write_in_contact", "store.reposition_for_resume(0)?;"),
+                (
+                    "fn volume_write_in_contact",
+                    "store.reposition_for_resume(0)?;",
+                ),
                 ("fn volume_resume_in_contact", "finish_session("),
             ] {
                 let start = src.find(f).unwrap_or_else(|| panic!("no fn {f}"));
                 let end = src[start..].find("\n}\n").unwrap() + start;
                 let body = &src[start..end];
-                let recheck = body
-                    .find("recheck_chip_on_blank(")
-                    .unwrap_or_else(|| panic!("{f} no longer reads the chip again on a blank tape"));
-                assert!(recheck < body.find(before).unwrap(), "{f}: before it writes");
+                let recheck = body.find("recheck_chip_on_blank(").unwrap_or_else(|| {
+                    panic!("{f} no longer reads the chip again on a blank tape")
+                });
+                assert!(
+                    recheck < body.find(before).unwrap(),
+                    "{f}: before it writes"
+                );
             }
             let start = src.find("fn recheck_chip_on_blank(").unwrap();
             let end = src[start..].find("\n}\n").unwrap() + start;
@@ -16918,9 +16933,9 @@ mod tests {
                 ("check_loaded_generation(", "the wrong-medium refusal"),
                 ("check_drive_can_write(", "the drive-cannot-write refusal"),
             ] {
-                let found = checks[at..]
-                    .find(needle)
-                    .unwrap_or_else(|| panic!("check_write_medium no longer runs {what}, in order"));
+                let found = checks[at..].find(needle).unwrap_or_else(|| {
+                    panic!("check_write_medium no longer runs {what}, in order")
+                });
                 at += found + needle.len();
             }
         }
