@@ -149,9 +149,13 @@ fn sync_discovered_unit(
             if let Some(refusal) = super::identity::copy_refusal(&existing, dir_path) {
                 return Err(crate::error::TapectlError::Other(refusal));
             }
-            queries::update_unit_path(conn, existing.id, dir_path)?;
+            // The path, and for a `missing` unit its return to `active`
+            // (review 15 #47, B8-7: its folder is plainly here, and no
+            // collection walks it to reactivate it), commit together.
+            let tx = crate::db::busy::immediate_tx(conn)?;
+            queries::update_unit_path(&tx, existing.id, dir_path)?;
             events::log_field_change(
-                conn,
+                &tx,
                 "unit",
                 existing.id,
                 &existing.name,
@@ -161,6 +165,24 @@ fn sync_discovered_unit(
                 dir_path,
                 Some(existing.tenant_id),
             )?;
+            if existing.status == "missing" {
+                tx.execute(
+                    "UPDATE units SET status = 'active' WHERE id = ?1",
+                    rusqlite::params![existing.id],
+                )?;
+                events::log_field_change(
+                    &tx,
+                    "unit",
+                    existing.id,
+                    &existing.name,
+                    "discover_reactivated",
+                    "status",
+                    Some("missing"),
+                    "active",
+                    Some(existing.tenant_id),
+                )?;
+            }
+            tx.commit()?;
             return Ok(SyncAction::Updated);
         }
         return Ok(SyncAction::Unchanged);
@@ -168,8 +190,7 @@ fn sync_discovered_unit(
 
     // Item 356 Q74: a dotfile's name and place are judged as `unit init`
     // judges them (a hand-edited or older dotfile can carry what init refuses).
-    crate::naming::validate_unit_name(&df.name)?;
-    super::nesting::check_nesting(conn, dir_path)?;
+    super::check_adoption(conn, &df.name, dir_path)?;
 
     // Unit not in DB — resolve tenant and register
     // Item 356 Q73: a deleted tenant is not a target.
@@ -305,6 +326,83 @@ mod tests {
         std::fs::remove_dir_all(&original).unwrap();
         let report = discover(&conn, &watching(tmp.path())).unwrap();
         assert_eq!(report.updated, 1, "errors: {:?}", report.errors);
+    }
+
+    /// Review 15 #47 (B8-6, item 105's rule): a recorded directory that
+    /// cannot be looked at is unreadable, never vanished, so a copy found
+    /// elsewhere is refused, not followed as a move.
+    #[test]
+    fn discover_refuses_a_copy_while_the_recorded_directory_cannot_be_looked_at() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("skipping: permission bits do not bind root");
+            return;
+        }
+        let conn = fresh_conn();
+        seed_alice(&conn);
+        let tmp = TempDir::new().unwrap();
+        let locked = tmp.path().join("locked");
+        let original = locked.join("original");
+        std::fs::create_dir_all(&original).unwrap();
+        let df = write_test_dotfile(&original, None);
+        let report = discover(&conn, &watching(&locked)).unwrap();
+        assert_eq!(report.created, 1, "errors: {:?}", report.errors);
+
+        let scanned = tmp.path().join("scanned");
+        let copy = scanned.join("restored");
+        std::fs::create_dir_all(&copy).unwrap();
+        dotfile::write_dotfile(&copy.join(".tapectl-unit.toml"), &df).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let report = discover(&conn, &watching(&scanned));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let report = report.unwrap();
+        assert_eq!(report.updated, 0, "{:?}", report.errors);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].contains("cannot be looked at"),
+            "{:?}",
+            report.errors
+        );
+        let unit = queries::get_unit_by_uuid(&conn, &df.uuid).unwrap().unwrap();
+        assert_eq!(
+            unit.current_path.as_deref(),
+            Some(original.to_string_lossy().as_ref()),
+            "never repointed while the recorded folder cannot be read"
+        );
+    }
+
+    /// Review 15 #47 (B8-7): a `missing` unit discover follows to its new
+    /// folder is `active` again, with a `discover_reactivated` event.
+    #[test]
+    fn discover_reactivates_a_missing_unit_it_follows() {
+        let conn = fresh_conn();
+        seed_alice(&conn);
+        let tmp = TempDir::new().unwrap();
+        let original = tmp.path().join("original");
+        std::fs::create_dir_all(&original).unwrap();
+        let df = write_test_dotfile(&original, None);
+        let report = discover(&conn, &watching(tmp.path())).unwrap();
+        assert_eq!(report.created, 1, "errors: {:?}", report.errors);
+        conn.execute(
+            "UPDATE units SET status = 'missing' WHERE uuid = ?1",
+            rusqlite::params![df.uuid],
+        )
+        .unwrap();
+        std::fs::rename(&original, tmp.path().join("moved")).unwrap();
+
+        let report = discover(&conn, &watching(tmp.path())).unwrap();
+        assert_eq!(report.updated, 1, "errors: {:?}", report.errors);
+        let unit = queries::get_unit_by_uuid(&conn, &df.uuid).unwrap().unwrap();
+        assert_eq!(unit.status, "active");
+        assert!(unit.current_path.unwrap().ends_with("/moved"));
+        let events: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE action = 'discover_reactivated'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 1);
     }
 
     /// Two directories in one scan carrying one uuid are both refused.

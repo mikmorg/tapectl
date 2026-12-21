@@ -578,24 +578,25 @@ fn dispatch(
                     })?;
                 // Q77 (U5): a purged version's file list was removed; it
                 // would read as an empty version.
-                if status == "purged" {
-                    return Err(TapectlError::Other(format!(
-                        "snapshot {unit} v{v} is purged: its file list was removed, so \
-                         there is nothing to list"
-                    )));
-                }
+                refuse_a_purged_listing(unit, *v, &status)?;
                 id
             } else {
-                conn.query_row(
-                    "SELECT id FROM snapshots WHERE unit_id = ?1 ORDER BY version DESC LIMIT 1",
-                    params![unit_row.id],
-                    |row| row.get(0),
-                )
-                .map_err(|e| {
-                    crate::cli::not_found_or_db_error(e, || {
-                        TapectlError::Other("no snapshots found".into())
-                    })
-                })?
+                let (id, v, status): (i64, i64, String) = conn
+                    .query_row(
+                        "SELECT id, version, status FROM snapshots WHERE unit_id = ?1
+                         ORDER BY version DESC LIMIT 1",
+                        params![unit_row.id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(|e| {
+                        crate::cli::not_found_or_db_error(e, || {
+                            TapectlError::Other("no snapshots found".into())
+                        })
+                    })?;
+                // Review 15 #40 (X4-4): the newest version, picked by
+                // default, is refused as Q77 refuses it by `--version`.
+                refuse_a_purged_listing(unit, v, &status)?;
+                id
             };
 
             let mut stmt = conn.prepare(&format!(
@@ -640,7 +641,7 @@ fn dispatch(
         } => {
             // The query is a name's bytes as typed; the catalog keeps a path
             // escaped (§1.5; ADR-0012 item 297), so it is searched so.
-            let rows = search_typed(conn, pattern, *limit, *all_versions)?;
+            let (rows, cut) = search_page(conn, pattern, *limit, *all_versions)?;
             let pattern = crate::volume::index::escape_os(pattern);
 
             if json_output {
@@ -651,7 +652,7 @@ fn dispatch(
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&json).unwrap());
-            } else if rows.is_empty() {
+            } else if rows.is_empty() && !cut {
                 println!("no files matching \"{pattern}\"");
             } else {
                 for h in &rows {
@@ -663,10 +664,7 @@ fn dispatch(
                         crate::util::format_bytes_binary(h.size)
                     );
                 }
-                println!(
-                    "{}",
-                    crate::render::plural(rows.len() as i64, "result", "results")
-                );
+                println!("{}", search_count_line(rows.len(), cut));
             }
         }
 
@@ -1086,7 +1084,9 @@ fn dispatch(
                              copy, and `tapectl volume resume {}` will refuse it (it adopts no \
                              aborted session whose seal was never recorded). Do NOT run `volume \
                              write` on it: the tape carries a sealed volume. What works today: \
-                             `tapectl restore unit` or RESTORE.sh (tape file 2) restore what it holds, \
+                             RESTORE.sh at tape file 2, with a tenant key or the escrow key, \
+                             restores what it holds (`tapectl restore unit` finds nothing on \
+                             it while its writes are \"aborted\"), \
                              `tapectl volume verify {}` checks it, and a rebuild into a catalog \
                              with no row for \"{}\" records it as sealed",
                             report.label, report.label, report.label, report.label
@@ -1259,6 +1259,46 @@ fn search_typed(
         limit,
         all_versions,
     )
+}
+
+/// Q77 (U5, item 355): a purged version's file list was removed, so it
+/// would list as an empty version; `catalog list` refuses it, named, with
+/// `--version` or without (review 15 #40, X4-4).
+fn refuse_a_purged_listing(unit: &str, version: i64, status: &str) -> Result<()> {
+    if status == "purged" {
+        return Err(TapectlError::Other(format!(
+            "snapshot {unit} v{version} is purged: its file list was removed, so there is \
+             nothing to list"
+        )));
+    }
+    Ok(())
+}
+
+/// [`search_typed`] cut at `limit` rows, and whether more matched (review 15
+/// #24, UX1-4): one statement asking for `limit + 1`, so a cut list is never
+/// read as the whole answer. A negative `limit` is SQLite's "no limit".
+fn search_page(
+    conn: &Connection,
+    typed: &std::ffi::OsStr,
+    limit: i64,
+    all_versions: bool,
+) -> Result<(Vec<SearchHit>, bool)> {
+    if limit < 0 {
+        return Ok((search_typed(conn, typed, limit, all_versions)?, false));
+    }
+    let mut rows = search_typed(conn, typed, limit.saturating_add(1), all_versions)?;
+    let cut = rows.len() as u64 > limit as u64;
+    rows.truncate(limit as usize);
+    Ok((rows, cut))
+}
+
+/// `catalog search`'s closing line: the count, or that the list was cut.
+fn search_count_line(shown: usize, cut: bool) -> String {
+    if cut {
+        format!("first {shown} shown; --limit for more")
+    } else {
+        crate::render::plural(shown as i64, "result", "results")
+    }
 }
 
 /// `catalog search` (issue #380). By default only each unit's NEWEST version
@@ -1659,8 +1699,9 @@ fn seal_unreadable_lines(report: &RebuildReport, why: &str) -> Vec<String> {
          volume `sealed`, its writes and positions a sealed tape's) while nothing has changed the \
          row since (ADR-0012 item 302). `tapectl volume verify {label}` checks \
          the tape against its own front index; it neither clears the quarantine nor seals the \
-         row, in either order with the rebuild. What the tape holds restores with `tapectl restore unit` or \
-         RESTORE.sh at its file 2. Only to give the tape up: `tapectl volume retire {label}`, \
+         row, in either order with the rebuild. What the tape holds restores now with RESTORE.sh at \
+         tape file 2 and a tenant key or the escrow key; `tapectl restore unit` finds nothing on it \
+         until a rebuild has read the seal cleanly. Only to give the tape up: `tapectl volume retire {label}`, \
          then `tapectl cartridge erase`, which asks for the tape's label."
     ));
     lines
@@ -3510,6 +3551,38 @@ mod tests {
         );
         assert_eq!(search_rows(&conn, "report", 2, true).unwrap().len(), 2);
         assert!(search_rows(&conn, "  //  ", 50, true).unwrap().is_empty());
+    }
+
+    /// Review 15 #24 (UX1-4): a search cut at `--limit` says so, and one
+    /// that is not keeps its count.
+    #[test]
+    fn a_search_cut_at_its_limit_says_first_n_shown() {
+        let conn = db::open_memory().unwrap();
+        seed_versions(
+            &conn,
+            "u",
+            &[
+                (1, "current", 2, 15, REPORT_V1),
+                (2, "current", 1, 10, REPORT_V2),
+            ],
+        );
+        seed_versions(
+            &conn,
+            "a-unit",
+            &[(1, "current", 1, 3, &[("report/zz.txt", 3, "regular")])],
+        );
+        let typed = std::ffi::OsStr::new("report");
+        let (rows, cut) = search_page(&conn, typed, 2, true).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(cut, "three hits matched and two were shown");
+        assert_eq!(
+            search_count_line(rows.len(), cut),
+            "first 2 shown; --limit for more"
+        );
+        // Positive control: the whole answer fits, so it is a count.
+        let (rows, cut) = search_page(&conn, typed, 3, true).unwrap();
+        assert_eq!((rows.len(), cut), (3, false));
+        assert_eq!(search_count_line(rows.len(), cut), "3 results");
     }
 
     /// `catalog stats` sums each version's own totals instead of scanning

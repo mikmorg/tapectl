@@ -710,8 +710,9 @@ struct Adoption {
 }
 
 /// Every check adopting `df` makes (a dry run's as well as the real run's):
-/// its tenant and archive set must exist (errors), its name must be free
-/// and its policy resolvable (warnings).
+/// its name and place as `unit init` judges them (warnings), its tenant and
+/// archive set must exist (errors), its name must be free and its policy
+/// resolvable (warnings).
 fn plan_adoption(
     conn: &Connection,
     config: &Config,
@@ -719,6 +720,15 @@ fn plan_adoption(
     dir_path: &str,
 ) -> std::result::Result<Adoption, (Severity, String)> {
     let catalog = |e: TapectlError| (severity_of(&e), e.to_string());
+    // Review 15 #17 (B8-1): the name and nesting checks `unit discover`
+    // runs on an adopted dotfile (item 356 Q74), one shared check; a name
+    // or a nesting is a Warning, as `severity_of` grades it.
+    crate::unit::check_adoption(conn, &df.name, dir_path).map_err(|e| {
+        (
+            severity_of(&e),
+            format!("its {}: {e}", dotfile::UNIT_DOTFILE),
+        )
+    })?;
     let tenant = queries::get_tenant_by_name(conn, &df.tenant)
         .map_err(catalog)?
         .ok_or_else(|| {
@@ -1378,6 +1388,54 @@ mod tests {
         assert!(queries::get_unit_by_name(&conn, "testlib/beta")
             .unwrap()
             .is_none());
+    }
+
+    /// Review 15 #17 (B8-1): adoption runs the name and nesting checks
+    /// item 356 Q74 gave `unit discover`. A dotfile whose name `unit init`
+    /// would refuse ("Home Videos/1998", a space) is refused by name, and the
+    /// rest of the collection still syncs.
+    #[test]
+    fn adopting_a_dotfile_whose_name_unit_init_refuses_is_refused() {
+        let conn = db::open_memory().unwrap();
+        seed_tenant(&conn, "media");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("alpha")).unwrap();
+        let bad = root.path().join("beta");
+        std::fs::create_dir_all(&bad).unwrap();
+        dotfile::write_dotfile(
+            &bad.join(".tapectl-unit.toml"),
+            &dotfile::UnitDotfile {
+                uuid: uuid::Uuid::new_v4().to_string(),
+                name: "Home Videos/1998".to_string(),
+                created: "2026-01-01T00:00:00Z".to_string(),
+                tags: vec![],
+                tenant: "media".to_string(),
+                archive_set: None,
+                checksum_mode: None,
+                compression: None,
+                compression_level: None,
+                slice_size: None,
+                warehouse_copies: None,
+                copies_at: None,
+                exclude_patterns: vec![],
+            },
+        )
+        .unwrap();
+
+        let lib = test_lib(root.path(), "media");
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
+        assert_eq!(report.created, 1, "alpha still registers: {errors:?}");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains(".tapectl-unit.toml") && errors[0].contains("Home Videos/1998"),
+            "the refusal names the dotfile and the name: {}",
+            errors[0]
+        );
+        assert!(queries::get_unit_by_name(&conn, "Home Videos/1998")
+            .unwrap()
+            .is_none());
+        // Positive control: the same name passes nothing else either.
+        assert!(crate::naming::validate_unit_name("Home Videos/1998").is_err());
     }
 
     #[test]

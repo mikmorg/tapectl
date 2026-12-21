@@ -3476,7 +3476,7 @@ fn adopt_lost_in_contact(
 /// lock (issue #376): a live writer, resume, confirm or verify. That is an
 /// ADR-0008 Tier-3 fact, so `--yes` does not reach it. The abort then holds
 /// the lock itself, so no session can start on the volume under it.
-pub fn volume_abort(conn: &Connection, label: &str, assume_yes: bool) -> Result<AbortSeal> {
+pub fn volume_abort(conn: &Connection, label: &str, assume_yes: bool) -> Result<AbortOutcome> {
     let volume_id: i64 = queries::volume_id(conn, label)?
         .ok_or_else(|| TapectlError::VolumeNotFound(label.to_string()))?;
     let _volume_lock = crate::staging::lock::acquire_volume(conn, volume_id, label)?;
@@ -3512,6 +3512,7 @@ pub fn volume_abort(conn: &Connection, label: &str, assume_yes: bool) -> Result<
         slice_count += n;
     }
     let statuses: Vec<&str> = rows.iter().map(|(_, s)| s.as_str()).collect();
+    let pinned = pinned_stage_sets(conn, volume_id)?;
     // Issue #280: an Inconclusive confirm leaves `interrupted` rows on a
     // tape whose seal IS recorded, so "left unsealed" is not always true.
     // Issue #331: and a recorded seal alone does not make the session
@@ -3529,7 +3530,7 @@ pub fn volume_abort(conn: &Connection, label: &str, assume_yes: bool) -> Result<
         dry_run.rollback()?;
         seal
     };
-    let facts = abort_consent_facts(label, &statuses, slice_count, &seal);
+    let facts = abort_consent_facts(label, &statuses, slice_count, &seal, &pinned);
     crate::cli::consent::confirm(
         &format!("abandon the unfinished write session on volume \"{label}\""),
         &facts,
@@ -3546,7 +3547,70 @@ pub fn volume_abort(conn: &Connection, label: &str, assume_yes: bool) -> Result<
         sessions = write_ids.len(),
         "operator aborted unfinished write session"
     );
-    Ok(seal)
+    Ok(AbortOutcome { seal, pinned })
+}
+
+/// What `volume abort` did: the volume's seal shape, and the stage sets its
+/// aborted rows pin (review 15 #6), which its closing text names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbortOutcome {
+    pub seal: AbortSeal,
+    pub pinned: Vec<PinnedSet>,
+}
+
+/// A stage set an aborted session pins: its unit and version, the scope of
+/// the `stage clean --force` that releases it alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedSet {
+    pub unit: String,
+    pub version: i64,
+}
+
+/// The stage sets the volume's unfinished rows (the ones `volume abort`
+/// aborts) were writing, by unit and version.
+fn pinned_stage_sets(conn: &Connection, volume_id: i64) -> Result<Vec<PinnedSet>> {
+    Ok(conn
+        .prepare(
+            "SELECT DISTINCT u.name, s.version
+               FROM writes w
+               JOIN stage_sets ss ON ss.id = w.stage_set_id
+               JOIN snapshots s ON s.id = ss.snapshot_id
+               JOIN units u ON u.id = s.unit_id
+              WHERE w.volume_id = ?1 AND w.status IN ('planned', 'in_progress', 'interrupted')
+              ORDER BY u.name, s.version",
+        )?
+        .query_map(params![volume_id], |r| {
+            Ok(PinnedSet {
+                unit: r.get(0)?,
+                version: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The release of exactly the sets the abort pins (review 15 #6, B2-2):
+/// one scoped `stage clean --unit U --version V --force` per set. A bare
+/// `--force` releases every staged set, other volumes' interrupted
+/// sessions and owed span slices included.
+fn scoped_force(pinned: &[PinnedSet]) -> String {
+    if pinned.is_empty() {
+        return "`tapectl stage clean --unit <UNIT> --version <V> --force`".to_string();
+    }
+    let commands: Vec<String> = pinned
+        .iter()
+        .map(|p| {
+            format!(
+                "`tapectl stage clean --unit {} --version {} --force`",
+                crate::unit::shell_word(&p.unit),
+                p.version
+            )
+        })
+        .collect();
+    if commands.len() == 1 {
+        commands[0].clone()
+    } else {
+        format!("{} (one per set it pins)", commands.join(", "))
+    }
 }
 
 /// The catalog change `volume abort` makes: the session's rows become
@@ -3631,42 +3695,46 @@ fn abort_seal(conn: &Connection, volume_id: i64) -> Result<AbortSeal> {
 
 /// The staged slices of an aborted session, pinned by its row (issue #325):
 /// [`abort_consent_facts`]' staging fact for both shapes with no re-confirm.
-const STAGING_PINNED_BY_THE_ABORT: &str =
-    "The staged slices stay pinned on disk; because this session's `writes` row becomes \
-     ABORTED, plain `tapectl stage clean` will not release them — use `tapectl stage \
-     clean --force`. Writing them to another volume does not change that: the aborted row \
-     still blocks a plain clean.";
+fn staging_pinned_by_the_abort(pinned: &[PinnedSet]) -> String {
+    format!(
+        "The staged slices stay pinned on disk; because this session's `writes` row becomes \
+         ABORTED, plain `tapectl stage clean` will not release them — use {}. Writing them to \
+         another volume does not change that: the aborted row still blocks a plain clean.",
+        scoped_force(pinned)
+    )
+}
 
 /// What `volume abort` prints once the session is aborted (issues #324,
-/// #331): `seal` is [`volume_abort`]'s return value. The three shapes say
+/// #331): `outcome` is [`volume_abort`]'s return value. The three shapes say
 /// the same thing [`abort_consent_facts`] does.
-pub fn abort_done_message(label: &str, seal: &AbortSeal) -> String {
-    match seal {
+pub fn abort_done_message(label: &str, outcome: &AbortOutcome) -> String {
+    let force = scoped_force(&outcome.pinned);
+    match &outcome.seal {
         AbortSeal::SealedReconfirmable => format!(
             "volume \"{label}\" write session aborted. Its seal is recorded, so the cartridge \
              stays sealed and unharmed: after a clean full verify (`tapectl volume verify \
              {label}`), `tapectl volume resume {label}` re-confirms it. The staged slices stay \
              pinned — keep staging if you intend to verify and resume; releasing it \
-             (`tapectl stage clean --force`) forfeits that."
+             ({force}) forfeits that."
         ),
         AbortSeal::SealedNotReconfirmable { status } => format!(
             "volume \"{label}\" write session aborted. Its seal was recorded, so this volume is \
              never written again (ADR-0003), but it is `{status}` in the catalog, so `tapectl \
-             volume resume` cannot re-confirm it. The staged slices stay pinned until `tapectl \
-             stage clean --force`; releasing them forfeits nothing."
+             volume resume` cannot re-confirm it. The staged slices stay pinned until \
+             {force}; releasing them forfeits nothing."
         ),
         AbortSeal::UnsealedNotWritable { held_as } => format!(
             "volume \"{label}\" write session aborted — the session can no longer be \
              resumed. The cartridge is unsealed and unharmed, but the catalog holds this \
              volume as `{held_as}`, so `tapectl volume write {label}` refuses it. {} The \
-             staged slices stay pinned until `tapectl stage clean --force`.",
+             staged slices stay pinned until {force}.",
             not_writable_way_on(label, held_as)
         ),
         AbortSeal::Unsealed => format!(
             "volume \"{label}\" write session aborted — the session can no longer be \
              resumed. The cartridge is unsealed and unharmed: `tapectl volume write {label}` \
              writes this volume again from the beginning, replacing the aborted attempt. The \
-             staged slices stay pinned until that write or `tapectl stage clean --force`."
+             staged slices stay pinned until that write or {force}."
         ),
     }
 }
@@ -3701,6 +3769,7 @@ pub(crate) fn abort_consent_facts(
     statuses: &[&str],
     slice_count: i64,
     seal: &AbortSeal,
+    pinned: &[PinnedSet],
 ) -> Vec<String> {
     // Issue #331: "every byte on it" only for a volume the catalog still
     // holds as `initialized` -- an `erased` one was displaced by a
@@ -3737,21 +3806,23 @@ pub(crate) fn abort_consent_facts(
             "The staged slices stay pinned on disk — keep staging if you intend to verify and \
              resume: after a clean full verify (`tapectl volume verify {label}`), `tapectl \
              volume resume {label}` re-confirms this sealed tape against those frozen staged \
-             files. Releasing them (`tapectl stage clean --force`; plain `tapectl stage \
-             clean` will not) forfeits that re-confirmation."
+             files. Releasing them ({}; plain `tapectl stage clean` will not) forfeits that \
+             re-confirmation.",
+            scoped_force(pinned)
         ),
         // Issue #325: writing the slices to another volume adds a
         // `completed` row but leaves this ABORTED one, which still blocks a
         // plain clean (`staging::clean`'s default guard) — so it is not a
         // way to release them, and must not read like one.
         AbortSeal::SealedNotReconfirmable { .. } | AbortSeal::UnsealedNotWritable { .. } => {
-            STAGING_PINNED_BY_THE_ABORT.to_string()
+            staging_pinned_by_the_abort(pinned)
         }
         // #401: writing THIS volume again deletes the aborted rows, so that
         // write lifts the pin; writing them elsewhere does not.
         AbortSeal::Unsealed => format!(
-            "{STAGING_PINNED_BY_THE_ABORT} Writing this volume again (`tapectl volume write \
-             {label}`) replaces this session's rows, which lifts that block."
+            "{} Writing this volume again (`tapectl volume write {label}`) replaces this \
+             session's rows, which lifts that block.",
+            staging_pinned_by_the_abort(pinned)
         ),
     };
 
@@ -20747,6 +20818,25 @@ mod tests {
     /// against (ADR-0012, 2026-09-23).
     const UNQUALIFIED_FORCE_ADVICE: &str = "use `tapectl stage clean --force`";
 
+    /// Review 15 #6 (B2-2): the release advice, scoped to the set the abort
+    /// pins ([`pinned`]). A bare `--force` releases every staged set.
+    const SCOPED_FORCE_ADVICE: &str = "use `tapectl stage clean --unit photos --version 3 --force`";
+
+    /// A [`volume_abort`] outcome of `seal` pinning [`pinned`]'s one set.
+    fn outcome(seal: &AbortSeal) -> AbortOutcome {
+        AbortOutcome {
+            seal: seal.clone(),
+            pinned: pinned().to_vec(),
+        }
+    }
+
+    fn pinned() -> Vec<PinnedSet> {
+        vec![PinnedSet {
+            unit: "photos".into(),
+            version: 3,
+        }]
+    }
+
     #[test]
     fn abort_consent_for_a_sealed_session_says_keep_staging_and_that_releasing_forfeits_resume() {
         let facts = abort_consent_facts(
@@ -20754,6 +20844,7 @@ mod tests {
             &["interrupted"],
             3,
             &AbortSeal::SealedReconfirmable,
+            &pinned(),
         )
         .join("\n");
         assert!(
@@ -20771,9 +20862,16 @@ mod tests {
 
     #[test]
     fn abort_consent_for_an_unsealed_session_keeps_the_release_advice() {
-        let facts =
-            abort_consent_facts("L6-0001", &["interrupted"], 3, &AbortSeal::Unsealed).join("\n");
-        assert!(facts.contains(UNQUALIFIED_FORCE_ADVICE), "{facts}");
+        let facts = abort_consent_facts(
+            "L6-0001",
+            &["interrupted"],
+            3,
+            &AbortSeal::Unsealed,
+            &pinned(),
+        )
+        .join("\n");
+        assert!(facts.contains(SCOPED_FORCE_ADVICE), "{facts}");
+        assert!(!facts.contains(UNQUALIFIED_FORCE_ADVICE), "{facts}");
         assert!(
             !facts.contains("keep staging if you intend to verify and resume"),
             "an unsealed session can never be resumed, so nothing is forfeited:\n{facts}"
@@ -20800,9 +20898,15 @@ mod tests {
     /// sealed shape names a write: a sealed volume is never written again.
     #[test]
     fn abort_texts_for_an_unsealed_session_name_volume_write_of_the_label() {
-        let facts =
-            abort_consent_facts("L6-0001", &["interrupted"], 3, &AbortSeal::Unsealed).join("\n");
-        let done = abort_done_message("L6-0001", &AbortSeal::Unsealed);
+        let facts = abort_consent_facts(
+            "L6-0001",
+            &["interrupted"],
+            3,
+            &AbortSeal::Unsealed,
+            &pinned(),
+        )
+        .join("\n");
+        let done = abort_done_message("L6-0001", &outcome(&AbortSeal::Unsealed));
         for text in [&facts, &done] {
             assert!(text.contains("`tapectl volume write L6-0001`"), "{text}");
         }
@@ -20820,8 +20924,9 @@ mod tests {
                 status: "retired".into(),
             },
         ] {
-            let facts = abort_consent_facts("L6-0001", &["interrupted"], 3, &seal).join("\n");
-            let done = abort_done_message("L6-0001", &seal);
+            let facts =
+                abort_consent_facts("L6-0001", &["interrupted"], 3, &seal, &pinned()).join("\n");
+            let done = abort_done_message("L6-0001", &outcome(&seal));
             for text in [&facts, &done] {
                 assert!(!text.contains("volume write"), "{seal:?}: {text}");
             }
@@ -20842,8 +20947,9 @@ mod tests {
                 held_as: held_as.into(),
             };
             assert!(!seal.seal_recorded());
-            let facts = abort_consent_facts("L6-0001", &["interrupted"], 3, &seal).join("\n");
-            let done = abort_done_message("L6-0001", &seal);
+            let facts =
+                abort_consent_facts("L6-0001", &["interrupted"], 3, &seal, &pinned()).join("\n");
+            let done = abort_done_message("L6-0001", &outcome(&seal));
             for text in [&facts, &done] {
                 assert!(
                     !text.contains("writes this volume again"),
@@ -20858,7 +20964,7 @@ mod tests {
 
     #[test]
     fn abort_done_message_for_a_sealed_session_names_resume_and_never_says_unsealed() {
-        let msg = abort_done_message("L6-0001", &AbortSeal::SealedReconfirmable);
+        let msg = abort_done_message("L6-0001", &outcome(&AbortSeal::SealedReconfirmable));
         assert!(!msg.contains("can no longer be resumed"), "{msg}");
         assert!(!msg.contains("unsealed"), "{msg}");
         assert!(msg.contains("tapectl volume resume L6-0001"), "{msg}");
@@ -20871,13 +20977,18 @@ mod tests {
 
     #[test]
     fn abort_done_message_for_an_unsealed_session_says_not_resumable_and_force_releases() {
-        let msg = abort_done_message("L6-0001", &AbortSeal::Unsealed);
+        let msg = abort_done_message("L6-0001", &outcome(&AbortSeal::Unsealed));
         assert!(msg.contains("can no longer be resumed"), "{msg}");
         assert!(msg.contains("unsealed"), "{msg}");
         // Plain `stage clean` does not release an aborted session's slices
         // (`staging::clean::ReleaseBlocker::Abandoned`); the message must
-        // name the flag that does.
-        assert!(msg.contains("`tapectl stage clean --force`"), "{msg}");
+        // name the flag that does, scoped to the set the abort pins (review
+        // 15 #6): a bare `--force` releases every staged set.
+        assert!(
+            msg.contains("`tapectl stage clean --unit photos --version 3 --force`"),
+            "{msg}"
+        );
+        assert!(!msg.contains("`tapectl stage clean --force`"), "{msg}");
         assert!(!msg.contains("forfeits"), "{msg}");
     }
 
@@ -21167,7 +21278,7 @@ mod tests {
         for (status, sealed, want) in cases {
             let conn = abortable_fixture(status, sealed);
             let got = volume_abort(&conn, "L6-ABORT", true).unwrap();
-            assert_eq!(got, want, "{status} sealed={sealed}");
+            assert_eq!(got.seal, want, "{status} sealed={sealed}");
             let (aborted, events): (i64, i64) = (
                 conn.query_row(
                     "SELECT COUNT(*) FROM writes WHERE status = 'aborted'",
@@ -21190,6 +21301,44 @@ mod tests {
         }
     }
 
+    /// Review 15 #6 (B2-2): `volume abort` reads the stage sets its rows
+    /// pin, and its closing text names the scoped release for each, never
+    /// a bare `stage clean --force` (which releases every staged set).
+    #[test]
+    fn volume_abort_names_the_scoped_release_of_the_sets_it_pins() {
+        for sealed in [false, true] {
+            let conn = abortable_fixture("initialized", sealed);
+            let (unit, version): (String, i64) = conn
+                .query_row(
+                    "SELECT u.name, s.version FROM writes w
+                       JOIN stage_sets ss ON ss.id = w.stage_set_id
+                       JOIN snapshots s ON s.id = ss.snapshot_id
+                       JOIN units u ON u.id = s.unit_id",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let got = volume_abort(&conn, "L6-ABORT", true).unwrap();
+            assert_eq!(
+                got.pinned,
+                [PinnedSet {
+                    unit: unit.clone(),
+                    version
+                }]
+            );
+            let done = abort_done_message("L6-ABORT", &got);
+            let scoped = format!(
+                "`tapectl stage clean --unit {} --version {version} --force`",
+                crate::unit::shell_word(&unit)
+            );
+            assert!(done.contains(&scoped), "sealed={sealed}: {done}");
+            assert!(
+                !done.contains("`tapectl stage clean --force`"),
+                "sealed={sealed}: {done}"
+            );
+        }
+    }
+
     /// Review round 10 T4: an unsealed `initialized` volume held as
     /// `quarantined` is `UnsealedNotWritable { held_as: "quarantined" }`, and
     /// its way on is the quarantine one (never the retired or erased text).
@@ -21203,7 +21352,7 @@ mod tests {
         .unwrap();
         let got = volume_abort(&conn, "L6-ABORT", true).unwrap();
         assert_eq!(
-            got,
+            got.seal,
             AbortSeal::UnsealedNotWritable {
                 held_as: "quarantined".into()
             }
@@ -21222,8 +21371,8 @@ mod tests {
         let not = AbortSeal::SealedNotReconfirmable {
             status: "erased".into(),
         };
-        let facts = abort_consent_facts("L6-0001", &["interrupted"], 3, &not).join("\n");
-        let done = abort_done_message("L6-0001", &not);
+        let facts = abort_consent_facts("L6-0001", &["interrupted"], 3, &not, &pinned()).join("\n");
+        let done = abort_done_message("L6-0001", &outcome(&not));
         for text in [&facts, &done] {
             assert!(!text.contains("volume verify"), "{text}");
             assert!(!text.contains("re-confirms"), "{text}");
@@ -21232,15 +21381,18 @@ mod tests {
             assert!(text.contains("`erased`"), "{text}");
             assert!(text.contains("ADR-0003"), "{text}");
         }
-        assert!(facts.contains("`tapectl stage clean --force`"), "{facts}");
+        assert!(
+            facts.contains("`tapectl stage clean --unit photos --version 3 --force`"),
+            "{facts}"
+        );
         assert!(done.contains("cannot re-confirm"), "{done}");
 
         let yes = AbortSeal::SealedReconfirmable;
-        let done = abort_done_message("L6-0001", &yes);
+        let done = abort_done_message("L6-0001", &outcome(&yes));
         let v = done.find("`tapectl volume verify L6-0001`").expect(&done);
         let r = done.find("`tapectl volume resume L6-0001`").expect(&done);
         assert!(v < r, "{done}");
-        let facts = abort_consent_facts("L6-0001", &["interrupted"], 3, &yes).join("\n");
+        let facts = abort_consent_facts("L6-0001", &["interrupted"], 3, &yes, &pinned()).join("\n");
         assert!(facts.contains("every byte"), "{facts}");
     }
 

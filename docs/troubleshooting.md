@@ -3418,8 +3418,9 @@ over the tape. What works:
   does not clear this quarantine and does not seal the row, in either order with
   the rebuild: the tape may be sealed, and a row a verify returned to service
   would be a write target. It says so when it leaves the quarantine;
-- restore what it holds: `tapectl restore unit`, or RESTORE.sh at tape file 2 with a
-  tenant key or the escrow key;
+- restore what it holds: RESTORE.sh at tape file 2, with a tenant key or the
+  escrow key. `tapectl restore unit` finds nothing on this tape (its writes are
+  `aborted`) until a rebuild has read the seal cleanly;
 - only if the tape is to be given up: `tapectl volume retire <label>`, then
   `tapectl cartridge erase`, which asks for the tape's label.
 

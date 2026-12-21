@@ -903,6 +903,12 @@ pub fn create_escrow_recipient(
     paths: &TapectlPaths,
     description: Option<&str>,
 ) -> Result<CreatedEscrow> {
+    // Review 15 #38 (B6-1): the row, its event and the `.pub` commit
+    // together (as item 354 Q65 and 356 Q77 do for tenant add and key
+    // import). A failure after the row used to leave an escrow registered
+    // whose secret was never shown, and every retry refused.
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    let conn: &Connection = &tx;
     if queries::escrow_key_exists(conn)? {
         return Err(escrow_already_registered_error());
     }
@@ -937,6 +943,7 @@ pub fn create_escrow_recipient(
 
     let pub_path = paths.keys_dir.join(format!("{full_alias}.age.pub"));
     keys::save_public_key(&pub_path, &kp.public_key)?;
+    commit_escrow(tx, &pub_path)?;
 
     Ok(CreatedEscrow {
         keypair: kp,
@@ -986,6 +993,9 @@ pub fn adopt_escrow_recipient(
     paths: &TapectlPaths,
     value: &str,
 ) -> Result<String> {
+    // Review 15 #38 (B6-1): one transaction, as `create_escrow_recipient`.
+    let tx = crate::db::busy::immediate_tx(conn)?;
+    let conn: &Connection = &tx;
     if queries::escrow_key_exists(conn)? {
         return Err(escrow_already_registered_error());
     }
@@ -1029,8 +1039,21 @@ pub fn adopt_escrow_recipient(
 
     let pub_path = paths.keys_dir.join(format!("{full_alias}.age.pub"));
     keys::save_public_key(&pub_path, &pub_key)?;
+    commit_escrow(tx, &pub_path)?;
 
     Ok(pub_key)
+}
+
+/// Commit an escrow registration whose `.pub` is already written; a commit
+/// that fails takes the `.pub` with it, so nothing is left half-registered
+/// (review 15 #38, B6-1). An error before this drops the transaction, which
+/// rolls the row and its event back.
+fn commit_escrow(tx: rusqlite::Transaction<'_>, pub_path: &std::path::Path) -> Result<()> {
+    if let Err(e) = tx.commit() {
+        let _ = std::fs::remove_file(pub_path);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// `key import --escrow <pubkey>`: adopt an existing public key as the
@@ -1894,6 +1917,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(left, orphan.public_key, "the orphan is left as it was");
+    }
+
+    /// Review 15 #38 (B6-1): a `.pub` that cannot be written leaves no
+    /// escrow row behind (its secret was never shown), so a retry is not
+    /// refused as "already registered" and succeeds.
+    #[test]
+    fn a_failed_escrow_registration_leaves_nothing_and_can_be_retried() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = TapectlPaths::new(tmp.path().join("h"));
+        paths.ensure_dirs().unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        crate::tenant::add_tenant(&conn, &paths, "op", None, true).unwrap();
+        let pub_path = paths.keys_dir.join("op-escrow.age.pub");
+        std::fs::create_dir_all(pub_path.join("in-the-way")).unwrap();
+        assert!(create_escrow_recipient(&conn, &paths, None).is_err());
+        assert!(
+            !queries::escrow_key_exists(&conn).unwrap(),
+            "no escrow row may outlive a registration that failed"
+        );
+        std::fs::remove_dir_all(&pub_path).unwrap();
+        let created =
+            create_escrow_recipient(&conn, &paths, None).expect("the retry registers the escrow");
+        assert!(queries::escrow_key_exists(&conn).unwrap());
+        assert_eq!(
+            crate::crypto::keys::read_public_key(&pub_path).unwrap(),
+            created.keypair.public_key
+        );
     }
 
     /// #424, the reverse order of adoption's escrow refusal: a public key
