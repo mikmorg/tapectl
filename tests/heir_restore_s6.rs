@@ -4164,6 +4164,7 @@ fn under_sudo_the_age_refusals_say_how_to_keep_path() {
     let o = h.run_with(&args, &[("SUDO_USER", "heir")]);
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(o.stderr.contains("sudo env PATH=\"$PATH\""), "{}", o.stderr);
+    assert_sudo_runs_bash(&o.stderr);
     // Without sudo, no word of it.
     let o = h.run(&args);
     assert!(!o.stderr.contains("sudo env PATH"), "{}", o.stderr);
@@ -4382,7 +4383,9 @@ fn a_decompressor_verdict_counts_only_its_own_paths() {
     );
 }
 
-/// The UX4-3 text: the user's access, never the tape.
+/// The UX4-3 text: the user's access, never the tape. Its sudo line runs the
+/// script with `bash`, so it works when the script was started as `bash
+/// RESTORE.sh` (r25-delta heir-res-2).
 fn assert_tape_group_text(o: &heir::Out) {
     assert!(
         o.stderr.contains("group")
@@ -4391,6 +4394,7 @@ fn assert_tape_group_text(o: &heir::Out) {
         "{}",
         o.stderr
     );
+    assert_sudo_runs_bash(&o.stderr);
     assert!(
         !o.stderr.contains("both ends of the tape are damaged")
             && !o.stderr.contains("the device is the problem"),
@@ -4660,4 +4664,42 @@ fn an_age_that_may_not_run_names_the_execute_bit() {
         o.stderr
     );
     assert!(!o.stderr.contains("DAMAGED"), "{}", o.stderr);
+}
+
+/// r25-delta heir-res-2: every `sudo env PATH="$PATH" ...` the script prints
+/// runs it as `bash SCRIPT`, which works however the script was started (as
+/// `bash RESTORE.sh`, with no execute bit, `sudo ... RESTORE.sh` is not found).
+fn assert_sudo_runs_bash(stderr: &str) {
+    let hints: Vec<&str> = stderr
+        .match_indices("sudo env PATH=")
+        .map(|(at, _)| stderr[at..].lines().next().unwrap())
+        .collect();
+    assert!(!hints.is_empty(), "{stderr}");
+    for hint in hints {
+        let after = hint
+            .split_once("TAPE_DEVICE=")
+            .map(|(_, rest)| rest)
+            .unwrap_or_else(|| panic!("{hint}"));
+        let words: Vec<&str> = after.split_whitespace().collect();
+        assert!(
+            words.len() > 2 && words[1] == "bash" && words[2].ends_with("RESTORE.sh"),
+            "{hint}"
+        );
+    }
+}
+
+/// A permission-denied mt (UX4-3) under the heir's usual start, `bash
+/// RESTORE.sh` from the script's own folder: the sudo line names `bash
+/// RESTORE.sh` (r25-delta heir-res-2).
+#[test]
+fn the_tape_group_hint_runs_the_script_with_bash() {
+    let t = two();
+    let h = Heir::of(t);
+    h.put_tool(
+        "mt",
+        "#!/bin/sh\ncase \"$*\" in *--version*) echo 'mt-st v. 1.7'; exit 0 ;; esac\necho '/dev/nst0: Permission denied' >&2\nexit 1\n",
+    );
+    let o = h.run(&["--info"]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_tape_group_text(&o);
 }
