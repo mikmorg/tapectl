@@ -33,13 +33,29 @@
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
+use std::sync::OnceLock;
 
 /// `print!`/`println!`: `args` (and a newline when `newline`) to stdout, a
 /// closed pipe ignored.
 pub fn stdout(args: fmt::Arguments<'_>, newline: bool) {
+    let terminal = stdout_is_terminal();
     let mut out = io::stdout().lock();
-    let terminal = out.is_terminal();
     finish("stdout", write(&mut out, args, newline), terminal);
+}
+
+/// Whether stdout is a terminal, decided once, before the first write
+/// (`main` asks at start; the first print asks otherwise) and kept for the
+/// process (review 15 delta w2-core-1). Asked again after a hangup, the
+/// answer would be no: a hung-up tty answers TCGETS with EIO, so isatty()
+/// is false just when the EIO it explains has to be forgiven.
+pub fn stdout_is_terminal() -> bool {
+    static STDOUT_TERMINAL: OnceLock<bool> = OnceLock::new();
+    decided_once(&STDOUT_TERMINAL, || io::stdout().is_terminal())
+}
+
+/// `cell`'s answer, `probe` asked only the first time.
+fn decided_once(cell: &OnceLock<bool>, probe: impl FnOnce() -> bool) -> bool {
+    *cell.get_or_init(probe)
 }
 
 /// `eprint!`/`eprintln!`: the same, to stderr, where EVERY write error is
@@ -55,8 +71,8 @@ pub fn stderr(args: fmt::Arguments<'_>, newline: bool) {
 /// 101) once `head` had gone; the script is generated into memory and
 /// written here instead.
 pub fn stdout_bytes(bytes: &[u8]) {
+    let terminal = stdout_is_terminal();
     let mut out = io::stdout().lock();
-    let terminal = out.is_terminal();
     finish("stdout", write_all_flushed(&mut out, bytes), terminal);
 }
 
@@ -179,6 +195,27 @@ mod tests {
     #[test]
     fn eio_on_a_terminal_stdout_is_dropped() {
         finish("stdout", write(&mut HungUp, format_args!("x"), true), true);
+    }
+
+    /// Review 15 delta w2-core-1: whether stdout is a terminal is decided
+    /// once, before any write. A tty that has hung up answers isatty() with
+    /// no, so a second asking after the hangup would refuse to forgive the
+    /// very EIO the hangup causes; the first answer stands.
+    #[test]
+    fn whether_stdout_is_a_terminal_is_decided_once() {
+        let cell = OnceLock::new();
+        assert!(decided_once(&cell, || true), "the first answer");
+        let terminal = decided_once(&cell, || panic!("asked again after the hangup"));
+        assert!(terminal, "kept for the process");
+        finish(
+            "stdout",
+            write(&mut HungUp, format_args!("x"), true),
+            terminal,
+        );
+        // Control: a stream first found not to be a terminal stays so.
+        let file = OnceLock::new();
+        assert!(!decided_once(&file, || false));
+        assert!(!decided_once(&file, || true));
     }
 
     /// The control: EIO on a stdout that is a file is a failing disk.
