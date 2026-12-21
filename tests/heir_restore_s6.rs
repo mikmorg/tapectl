@@ -3818,3 +3818,410 @@ fn a_lost_append_to_the_slices_left_out_ends_the_run() {
         );
     }
 }
+
+// ---- review 15, ADR-0012 item 365 (Q11): the heir's faults that are not the tape's ----
+
+/// Two tenants' units, each root recorded read-only (0555), as a copied CD or
+/// a `chmod -R a-w` tree is (review 15 B10-1).
+fn sealed_root() -> &'static Tape {
+    static T: OnceLock<Tape> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut shape = Shape::two();
+        shape.root_mode = 0o555;
+        Tape::build(&shape)
+    })
+}
+
+fn running_as_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
+/// Gives a tree back owner write when it goes, so its temporary directory can
+/// be removed whatever a run left its folders at.
+struct Writable(std::path::PathBuf);
+
+impl Drop for Writable {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("chmod")
+            .args(["-R", "u+rwx"])
+            .arg(&self.0)
+            .status();
+    }
+}
+
+/// The tape positions of the three slices of unit B's long member (150 kB
+/// over 64 kB slices), found by `--list`'s slice column.
+fn large_run(t: &Tape, h: &Heir, key_file: &str) -> Vec<usize> {
+    let o = h.run(&["--list", "--key", key_file, "--unit", heir::UNIT_B]);
+    let first: usize = o
+        .stdout
+        .lines()
+        .find(|l| l.contains(&format!("{}-large.bin", heir::UNIT_B)))
+        .map(|l| l.split_whitespace().nth(1).unwrap().parse().unwrap())
+        .unwrap_or_else(|| panic!("{}", o.all()));
+    let positions = t.slice_positions();
+    let a = t
+        .units
+        .iter()
+        .find(|u| u.name == heir::UNIT_A)
+        .unwrap()
+        .slices;
+    (0..3).map(|i| positions[a] + first - 1 + i).collect()
+}
+
+/// Review 15 B10-1: as a user who is not root, a unit root recorded 0555 is
+/// sealed by tar at the end of each run. The run after a long member's cut
+/// still makes the files after it, the partial file is removed as the NOTE
+/// says, the damaged-file list is written, and the root ends at its recorded
+/// mode.
+#[test]
+fn a_root_recorded_read_only_does_not_stop_the_run_after_a_cut() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = sealed_root();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let run = large_run(t, &h, &kb);
+    h.flip(run[1], 4000);
+    let dest = h.dest("sealed");
+    let _w = Writable(dest.clone());
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&dest)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let large = format!("{}-large.bin", heir::UNIT_B);
+    assert!(
+        o.stderr.contains("its partial file was removed"),
+        "{}",
+        o.stderr
+    );
+    assert!(!dest.join(&large).exists(), "the partial file was removed");
+    let got = heir::tree(&dest);
+    for name in ["notes.txt", "inner/mid-7.dat"] {
+        let (_, bytes) = unit_files(t, heir::UNIT_B)
+            .iter()
+            .find(|(p, _)| p == name)
+            .unwrap();
+        assert_eq!(
+            got.get(name),
+            Some(bytes),
+            "{name} after the cut: {}",
+            o.all()
+        );
+    }
+    assert_eq!(damaged_list(&dest), [large], "{}", o.all());
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o7777,
+        0o555,
+        "the root ends at its recorded mode"
+    );
+}
+
+/// Review 15 B10-2: a run killed outright leaves its work directory, with the
+/// decrypted envelopes, in --to. The next run removes it (its process is
+/// gone), says so, and does not count it as something in --to; a work
+/// directory whose run is still going is left alone.
+#[test]
+fn a_killed_runs_work_directory_is_removed_by_the_next_run() {
+    let t = two();
+    let h = Heir::of(t);
+    let dest = h.dest("killed");
+    let dead = dest.join(".tapectl-work.AbCdEf");
+    std::fs::create_dir_all(dead.join("env.4")).unwrap();
+    std::fs::write(dead.join("env.4/MANIFEST.toml"), "decrypted\n").unwrap();
+    // A process id no process has (above the kernel's limit).
+    std::fs::write(dead.join(".pid"), "99999999\n").unwrap();
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(!dead.exists(), "the dead run's work directory: {}", o.all());
+    assert!(
+        o.stderr.contains("the work directory of an earlier run"),
+        "{}",
+        o.stderr
+    );
+
+    // One whose run is alive (this test's own process) stays.
+    let dest = h.dest("alive");
+    let live = dest.join(".tapectl-work.LiVeOn");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join(".pid"), format!("{}\n", std::process::id())).unwrap();
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(live.exists(), "a live run's work directory is left alone");
+}
+
+/// Review 15 B10-3: an age that cannot run on this computer (a build for
+/// another machine) is named as that, never as DAMAGED envelopes.
+#[test]
+fn an_age_that_cannot_run_is_not_called_damage() {
+    let t = two();
+    let h = Heir::of(t);
+    h.put_tool(
+        "age",
+        "\u{7f}ELF\u{2}\u{1}\u{1}\u{0}\u{0}\u{0}not a program\n",
+    );
+    let dest = h.dest("out");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains("cannot run on this computer"),
+        "{}",
+        o.stderr
+    );
+    assert!(!o.stderr.contains("DAMAGED"), "{}", o.stderr);
+}
+
+/// Review 15 B10-4: the script's umask 077 keeps its decrypted work files
+/// private; the folders it makes in the destination get the caller's umask.
+#[test]
+fn the_destination_folders_the_script_makes_follow_the_callers_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    // The script inherits this process's umask (the harness gives it no
+    // other); it is not 077, or the test would prove nothing.
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let umask = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Umask:"))
+        .map(|v| u32::from_str_radix(v.trim(), 8).unwrap())
+        .unwrap();
+    assert_ne!(
+        umask & 0o077,
+        0o077,
+        "this test needs a umask that is not 077"
+    );
+    let t = two();
+    let h = Heir::of(t);
+    // `made` is a folder the script makes on the way; `new`, the unit's own
+    // folder (one unit opens), takes the unit root's recorded mode.
+    let made = h.dest("parent").join("made");
+    let to = made.join("new");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--all",
+        "--to",
+        dstr(&to),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_eq!(
+        std::fs::metadata(&made).unwrap().permissions().mode() & 0o777,
+        0o777 & !umask,
+        "a folder of --to's path, made by the script"
+    );
+    assert_eq!(
+        std::fs::metadata(&to).unwrap().permissions().mode() & 0o7777,
+        heir::ROOT_MODE,
+        "the unit's root keeps its recorded mode"
+    );
+}
+
+fn compressed(alg: &'static str) -> &'static Tape {
+    static XZ: OnceLock<Tape> = OnceLock::new();
+    static ZSTD: OnceLock<Tape> = OnceLock::new();
+    let cell = match alg {
+        "xz" => &XZ,
+        "zstd" => &ZSTD,
+        other => panic!("no such algorithm: {other}"),
+    };
+    cell.get_or_init(|| Tape::build(&Shape::one(alg)))
+}
+
+/// Review 15 B10-5: XZ_DEFAULTS and XZ_OPT (a site's memory limit) are not
+/// let into the script's xz.
+#[test]
+fn xz_defaults_do_not_reach_the_decompressor() {
+    let t = compressed("xz");
+    let h = Heir::of(t);
+    let dest = h.dest("out");
+    let o = h.run_with(
+        &[
+            "--restore",
+            "--key",
+            &key(&h, Who::TenantA),
+            "--to",
+            dstr(&dest),
+        ],
+        &[
+            ("XZ_DEFAULTS", "--memlimit-decompress=1KiB"),
+            ("XZ_OPT", "--memlimit-decompress=1KiB"),
+        ],
+    );
+    assert_eq!(o.code, 0, "{}", o.all());
+}
+
+/// Review 15 B10-5: a decompressor that fails on this computer is named as
+/// that, with its words, never as the slice's damage or age's.
+#[test]
+fn a_decompressor_that_fails_here_is_not_called_damage() {
+    let t = compressed("zstd");
+    let h = Heir::of(t);
+    h.put_tool(
+        "zstd",
+        "#!/bin/sh\necho 'zstd: error while loading shared libraries: libzstd.so.1' >&2\nexit 127\n",
+    );
+    let dest = h.dest("out");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.all()
+            .contains("the decompressor (zstd) failed on this computer")
+            && o.all().contains("libzstd.so.1")
+            && o.all().contains("another copy will not help"),
+        "{}",
+        o.all()
+    );
+    assert!(!o.all().contains("age could not decrypt"), "{}", o.all());
+    // The closing verdict too: never "restore them from another copy".
+    let verdict = o
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("RESTORE INCOMPLETE"))
+        .unwrap_or_else(|| panic!("{}", o.all()));
+    assert!(
+        verdict.contains("the decompressor (zstd) failed on this computer")
+            && !verdict.contains("restore them from another copy"),
+        "{verdict}"
+    );
+}
+
+/// Review 15 UX4-3: "Permission denied" on the device is the user's access,
+/// named as the group `tape`, never "the device is the problem".
+#[test]
+fn permission_denied_on_the_device_names_the_tape_group() {
+    let t = two();
+    let h = Heir::of(t);
+    h.put_tool(
+        "mt",
+        "#!/bin/sh\ncase \"$*\" in *--version*) echo 'mt-st v. 1.7'; exit 0 ;; esac\necho '/dev/nst0: Permission denied' >&2\nexit 1\n",
+    );
+    let o = h.run(&["--info"]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains("group") && o.stderr.contains("usermod -aG tape"),
+        "{}",
+        o.stderr
+    );
+    assert!(o.stderr.contains("sudo env PATH="), "{}", o.stderr);
+    assert!(
+        !o.stderr.contains("the device is the problem"),
+        "{}",
+        o.stderr
+    );
+}
+
+/// Review 15 UX4-4: under sudo, PATH is the system's: the age refusal and the
+/// missing-tool refusal say how to keep the caller's.
+#[test]
+fn under_sudo_the_age_refusals_say_how_to_keep_path() {
+    let t = two();
+    let h = Heir::of(t);
+    let real = heir::heir_age_binary();
+    h.put_tool(
+        "age",
+        &format!(
+            "#!/bin/bash\nif [ \"${{1:-}}\" = --version ]; then echo 1.2.1; exit 0; fi\nexec {} \"$@\"\n",
+            real.display()
+        ),
+    );
+    let dest = h.dest("out");
+    let args = [
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dstr(&dest),
+    ];
+    let o = h.run_with(&args, &[("SUDO_USER", "heir")]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(o.stderr.contains("sudo env PATH=\"$PATH\""), "{}", o.stderr);
+    // Without sudo, no word of it.
+    let o = h.run(&args);
+    assert!(!o.stderr.contains("sudo env PATH"), "{}", o.stderr);
+    h.remove_tool("age");
+    let o = h.run_with(&args, &[("SUDO_USER", "heir")]);
+    assert!(
+        o.stderr.contains("missing required tool(s): age")
+            && o.stderr.contains("sudo env PATH=\"$PATH\""),
+        "{}",
+        o.stderr
+    );
+}
+
+/// Review 15 UX4-5: a rewinding device (/dev/stN) undoes every positioning;
+/// it is refused before the tape is touched, naming /dev/nstN.
+#[test]
+fn a_rewinding_device_is_refused_by_name() {
+    let t = two();
+    let h = Heir::of(t);
+    let o = h.run_with(&["--info"], &[("TAPE_DEVICE", "/dev/st0")]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains("REWINDING")
+            && o.stderr.contains("/dev/nst0")
+            && o.stderr.contains("-nst"),
+        "{}",
+        o.stderr
+    );
+    assert!(
+        h.ops().is_empty(),
+        "nothing was asked of the drive: {:?}",
+        h.ops()
+    );
+}
+
+/// Review 15 UX4-10: "no envelope opens" says what to try next.
+#[test]
+fn no_envelope_opens_says_what_to_try() {
+    use age::secrecy::ExposeSecret;
+    let t = two();
+    let h = Heir::of(t);
+    let dir = tempfile::tempdir().unwrap();
+    let other = dir.path().join("other.key");
+    std::fs::write(
+        &other,
+        format!(
+            "{}\n",
+            age::pq::Identity::generate().to_string().expose_secret()
+        ),
+    )
+    .unwrap();
+    let o = h.run(&["--find-envelope", "--key", dstr(&other)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains("opens with the key given")
+            && o.stderr.contains("Which file is your key")
+            && o.stderr.contains("--key may be given more than once"),
+        "{}",
+        o.stderr
+    );
+}

@@ -83,6 +83,11 @@ pub(super) struct Job<'a> {
     /// scratch directory removed on failure (review 15 #45). A failure's
     /// text names this one, where nothing was placed.
     pub placed_in: Option<&'a Path>,
+    /// The repair's read of another copy (`fill`): `dest` is its own scratch
+    /// directory, removed on failure, and this is the destination the first
+    /// pass restored into. A failure's text names this one (review 15 delta
+    /// w1-tape-1).
+    pub repair_of: Option<&'a Path>,
     pub overwrite: bool,
     /// The destination was empty at the preflight and tar keeps old files
     /// (no `--overwrite`): tar skips the `./` member's own metadata because
@@ -151,6 +156,10 @@ struct Reading<'j, 'a> {
     /// The `./` member's bytes as fed to tar (its extension headers and its
     /// header), kept for [`apply_root`].
     root: Option<Vec<u8>>,
+    /// Folders an earlier run sealed (a recorded mode without owner write),
+    /// opened for the next run and a cut member's removal, given their mode
+    /// back when the read ends (review 15 B4a-2).
+    opened: super::opened::Opened,
 }
 
 /// A long member's run, in progress.
@@ -326,6 +335,12 @@ impl<'j, 'a> Reading<'j, 'a> {
     /// known to stand.
     fn put(&mut self, bytes: &[u8]) -> Result<bool> {
         if self.tar.is_none() {
+            // An earlier run gave each folder it made its recorded mode as it
+            // ended: one without owner write is opened, or this run cannot
+            // make the members after it (review 15 B4a-2).
+            if !self.runs.is_empty() {
+                self.opened.open_tree(self.job.dest);
+            }
             self.tar = Some(TarRun::spawn(self.job)?);
         }
         let tar = self.tar.as_mut().expect("just started");
@@ -387,6 +402,8 @@ impl<'j, 'a> Reading<'j, 'a> {
         }
         if let Ok(meta) = std::fs::symlink_metadata(&at) {
             if meta.is_file() {
+                // tar sealed its folder as the run ended (review 15 B4a-2).
+                self.opened.open_parents(self.job.dest, &at);
                 if let Err(e) = std::fs::remove_file(&at) {
                     warn!(path = %at.display(), error = %e, "could not remove a partial file");
                 }
@@ -651,6 +668,7 @@ pub(super) fn run(
         deaths: 0,
         cut_runs: Vec::new(),
         root: None,
+        opened: super::opened::Opened::default(),
     };
     supply.set_route(job.positions);
     let total: u64 = job
@@ -748,13 +766,20 @@ pub(super) fn run(
     }
     trace.tar = reading.runs.last().cloned();
     if let Some(e) = failure {
-        let partial = |what: String| match job.placed_in {
-            Some(dir) => format!(
+        let partial = |what: String| match (job.placed_in, job.repair_of) {
+            (Some(dir), _) => format!(
                 "{what}. Nothing was placed in {}: the file was being extracted into a scratch \
                  directory, which is removed",
                 dir.display()
             ),
-            None => format!(
+            (None, Some(dest)) => format!(
+                "{what}. The repair was reading the files the restore lost from another copy \
+                 into a scratch directory, which is removed: {} holds what the restore placed \
+                 before the repair, without those files, so restore the unit again (with \
+                 --overwrite) before trusting what is there",
+                dest.display()
+            ),
+            (None, None) => format!(
                 "{what}. tar was extracting the unit into {} as its slices arrived, so that \
                  directory may now hold a partial restore: empty it (or restore again with \
                  --overwrite) before trusting what is there",

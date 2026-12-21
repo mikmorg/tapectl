@@ -805,8 +805,9 @@ next one at a prompt (see step 5).
    **Disk space.** `--to` needs the sum of the sizes of the units restored (`--find-envelope`
    and `--list` print each unit's "bytes of stream", which is what the restored files take,
    compressed or not), and the work directory needs about twice the largest slice of the
-   unit. The work directory is made INSIDE `--to` (`.tapectl-work.` and some letters), or
-   under `$TMPDIR` for the modes that only read; `--work DIR` puts it on another disk. It
+   unit. The work directory is made INSIDE `--to` (`.tapectl-work.` and some letters; one
+   left by a run that was killed outright is removed by the next restore there, with a
+   NOTE), or under `$TMPDIR` for the modes that only read; `--work DIR` puts it on another disk. It
    holds the decrypted envelopes too, the unit's file table among them: a unit of millions
    of files has a table of hundreds of MiB. The script measures this before it reads any
    slice and stops with `FATAL: … <dir> has N bytes free and this needs about M. Nothing has
@@ -1361,7 +1362,13 @@ tapectl, needs to know this:
   wherever those commands say `/dev/nst0` (non-rewinding; a rewinding entry restarts
   at File 0 after every command). RESTORE.sh takes the device as an environment
   prefix: `TAPE_DEVICE=/dev/nst1 ./RESTORE.sh --info`. A wrong device reads a
-  different tape, or fails.
+  different tape, or fails. RESTORE.sh refuses a rewinding device (`/dev/stN`, or a
+  link to one) by name before it reads anything, and names the `-nst` one to use. A
+  `Permission denied` on the device is this user's access, not the drive: add the
+  user to the device's group (usually `tape`, `sudo usermod -aG tape $USER`, then log
+  in again), or run it under sudo with `sudo env PATH="$PATH" TAPE_DEVICE=/dev/nst0
+  ./RESTORE.sh …`: sudo replaces `PATH` with the system's, which drops a newer `age`
+  put first on it (the Heir Kit's).
 - **Every read fails with an I/O error?** If tapectl crashed or was killed on that machine just
   before, it can leave the drive's Logical Block Protection check on (1.7.2 and later): switch
   the drive off and on, then try again. Nothing on the tape is harmed, and no read returns wrong

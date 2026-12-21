@@ -177,6 +177,10 @@ pub struct Shape {
     /// Edit each unit as the build is given it (its name in the manifest, for
     /// one), to give a tape a manifest no writer makes (a crafted envelope's).
     pub unit_edit: Option<fn(&mut build::BuildUnit)>,
+    /// The mode of each unit's root as staged ([`ROOT_MODE`] unless a test
+    /// asks for another: a root recorded read-only, review 15 B10-1). The
+    /// source is made writable again once it is staged.
+    pub root_mode: u32,
 }
 
 /// A name holding a terminal escape sequence: ESC ] 0 ; ... BEL.
@@ -250,6 +254,7 @@ impl Shape {
             control_names: false,
             table_edit: None,
             unit_edit: None,
+            root_mode: ROOT_MODE,
         }
     }
     /// One big unit of tenant A, compressed.
@@ -270,6 +275,7 @@ impl Shape {
             control_names: false,
             table_edit: None,
             unit_edit: None,
+            root_mode: ROOT_MODE,
         }
     }
 }
@@ -472,7 +478,7 @@ fn make_unit(
     // The unit's root is a member (ADR-0012 item 306): give it a mode and a
     // time of its own, so a restore that gives it back is told from one that
     // leaves it as it made it.
-    fs::set_permissions(&dir, fs::Permissions::from_mode(ROOT_MODE)).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(shape.root_mode)).unwrap();
     fs::File::open(&dir)
         .unwrap()
         .set_modified(
@@ -482,6 +488,11 @@ fn make_unit(
     let snapshot = tapectl::staging::snapshot_create(&h.conn, name, &h.config).unwrap();
     let stage_set_id = tapectl::staging::stage_create(&h.conn, &h.paths, &h.config, snapshot, true)
         .unwrap_or_else(|e| panic!("stage create {name}: {e}"));
+    if shape.root_mode & 0o200 == 0 {
+        // Staged: give the source back a mode its temporary directory can be
+        // removed under.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let slices: i64 = h
         .conn
         .query_row(
