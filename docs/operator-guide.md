@@ -1257,9 +1257,13 @@ take the same flag.
 default (`fill_ceiling` in the drive's `[[backends.lto]]` block; ADR-0012,
 2026-10-06). A real end of tape is a clean abort that costs the whole session,
 and usable capacity is not fixed: a worn cartridge loses some to the drive's
-rewrites, an uneven feed loses more. A batch above the ceiling is refused before
-the tape moves, with the overage named. `--fill-ceiling 0.99` (or `99%`) lifts it
-for one write; `volume plan`, `collection plan` and `collection run` take the
+rewrites, an uneven feed loses more. A write plans up to the ceiling and stops
+there: what does not fit stays staged for the next cartridge, and nothing is
+refused for it (ADR-0012 item 289; on a drive that declares
+`post_warning_bytes`, up to the warning instead). Only a layout whose fixed files
+or owed run do not fit is refused before the tape moves, with the overage named
+([Over-full plan](troubleshooting.md#over-full-plan-the-pre-flight-capacity-gate)). `--fill-ceiling 0.99` (or
+`99%`) raises the ceiling for one write; `volume plan`, `collection plan` and `collection run` take the
 same flag. Each completed write records how much of the capacity it used, as a
 `write_capacity_used` event (`tapectl report events`): the data and the native
 tape the drive used (page 0x0c), each as a share of the capacity. Those figures
@@ -2404,13 +2408,15 @@ The write family goes past 3 (ADR-0012, 2026-10-07; the full table is in
 | 2 | untouched: refused before anything was written, or a usage error | fix the error, run it again |
 | 3 | sealed; the confirm reached no verdict | `volume resume <label>` |
 | 4 | interrupted part-way (a signal, a drive or disk error) | `volume resume <label>` |
-| 5 | aborted: cannot resume (end of tape, a slice changed) | `volume write <label>` again |
+| 5 | aborted: cannot resume. The medium's end, or a staged slice that changed | a slice that changed: once it is right, `volume write <label>` again. The medium's end: that cartridge cannot take this write (written again it meets the same end), so `volume write <NEW-LABEL> --init` on another cartridge |
 | 6 | the medium proven bad, quarantined | another cartridge |
 | 75 | the catalog was busy, nothing written | run it again |
 
 `collection run` exits with the worst outcome among its copies, in the order
 6, 5, 4, 3, 2, 0. A wrapper that retries can therefore act on the code alone:
-resume on 3 or 4, write again on 5, page someone on 6. Older builds exited 2
+resume on 3 or 4, page someone on 6. On 5 it cannot act on the code
+alone: the message says which cause, and an end of the medium wants another
+cartridge, never the same label again. Older builds exited 2
 for all of these. `volume rewrite` resumes with its own command: once the
 source is retired or its cartridge erased, a stop exits 4 and `tapectl volume
 rewrite --resume <NEW>` finishes it
@@ -3485,7 +3491,7 @@ It writes eight files (five with `--without-age`), and one more with
 | `escrow-kit.html` | Same content with the identity as a QR (byte mode, version 37, printed 110 mm wide), captioned as the identity. Open it and use the browser's print dialog. Self-contained: it renders with no network. |
 | `catalog.db.age` | The whole catalog, encrypted to the escrow recipient. Put it on the media that travels with the paper. |
 | `RESTORE.sh` | From 2.1.0: the heir's restore script, the same bytes this tapectl writes as File 2 of every tape (mode 0755). The cover sheet names it with its size and sha256. It reads every Layout 3 tape written by this release or an earlier one, so when a tape's own RESTORE.sh does not read that tape, the heir runs the kit's in its place. Put it on the same media as `catalog.db.age`. |
-| `tapectl-<version>` | A copy of the tapectl binary that ran the command (mode 0755), from 1.5.0. The cover sheet names it with its size and sha256 and says it is for Linux on one machine type; File 1 on every tape sends an heir there first. Put it on the same media as `catalog.db.age`. Run the installed production binary to make the kit, since the copy is whatever binary ran; after an upgrade, delete the older `tapectl-<oldversion>` the new kit leaves beside it. |
+| `tapectl-<version>` | A copy of the tapectl binary that ran the command (mode 0755), from 1.5.0. The cover sheet names it with its size and sha256 and says it is for Linux on one machine type; File 1 on every tape sends an heir there first. Put it on the same media as `catalog.db.age`. Run the installed production binary to make the kit, since the copy is whatever binary ran; after an upgrade, a regeneration removes the older `tapectl-<oldversion>` and says so. |
 | `age`, `age-keygen`, `age-LICENSE` | From 2.2.0: the pinned static age v1.3.2 and its licence. Every tape 2.2.0 writes is sealed to post-quantum keys, which only age 1.3 or later reads; Ubuntu 26.04's and Debian 13's age (1.2.1) cannot. The kit copies the pair from `--age-dir DIR` (the unpacked release tarball's `age` directory) or as `command -v` finds them on the PATH tapectl runs with, and only when each one's sha256 is the pinned one: any other build is refused before anything is written. The cover sheet names each with its size and sha256. `--without-age` leaves them out (the sheet then names the release tarball by URL and sha256) and removes an earlier kit's three age files from the folder. Put them on the same media. |
 | `tapectl-<version>-x86_64-linux-musl` | From 1.9.1, only with `--static-binary FILE`: the release's static build of the same version, which runs on any Linux on x86_64 machines (the copy above runs only where its C library does). The release builds up to 2.2.0 die on a CPU without AVX, at the first command that opens a catalog (ADR-0012 item 339). The kit refuses a file that is not a static x86_64 program, whose `--version` is not the running tapectl's, or that does not open a catalog on this machine (it runs `--home <a new temporary folder> init --operator probe --no-escrow` with it). A later regeneration without `--static-binary` keeps the one already in the folder when it passes the same check, and removes it, saying why, when it does not. The cover sheet names it first, with its size and sha256. Put it on the same media. |
 

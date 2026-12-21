@@ -858,7 +858,7 @@ are not kept.
 `unit init` never writes this table. Add it by hand to give one unit its own
 policy. It is read from disk every time the unit's policy is resolved, which happens
 at `stage create`, `audit`, `collection status/plan/run` and elsewhere. So a change
-takes effect straight away. It accepts exactly seven keys:
+takes effect straight away. It accepts exactly six keys:
 
 | Key | Type | Overrides |
 |---|---|---|

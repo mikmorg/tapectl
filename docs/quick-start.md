@@ -147,11 +147,28 @@ verify it with: tapectl config check
   a config file, not in any file on this machine. Close this terminal without
   transcribing it and it is gone forever -- the escrow recipient becomes
   useless for every future encryption it was meant to protect.
-  …
-  SECRET -- transcribe this line:
 
-    AGE-SECRET-KEY-PQ-1…
-  …
+  Per ADR-0005: copy the secret below onto paper NOW. Store that paper in at
+  least two independent physical locations. Verify the transcription
+  character-by-character before doing anything else.
+
+  SECRET -- transcribe it, one character a cell, as the Heir Kit's box has it:
+
+    AGE-SECRET-KEY-PQ-1 X X X X X X X X X X X X X X X X X X X X
+                        X X X X X X X X X X X X X X X X X X X X
+                        X X X X X X X X X X X X X X X X X X
+
+  FINGERPRINT of its public key (the Heir Kit prints the same):
+
+    <64 hexadecimal digits>
+
+  Check the paper copy without putting it in a file: run (age 1.3 or later)
+
+    age-keygen -y | sha256sum
+
+  type the secret from the paper, without the spaces, press Enter, then
+  Ctrl-D. It must print this FINGERPRINT.
+
 ================================================================================
 
   escrow:   age1pq1r6mm0yx9…

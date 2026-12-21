@@ -1965,10 +1965,12 @@ again.
   session is not left open ends ``has no write session left open, so there is
   nothing to resume: run `tapectl volume write <label>` again`` instead of
   naming `volume resume` (1.9.0).
-- ``has an `in_progress` write session … ANOTHER PROCESS IS WRITING THIS TAPE
-  RIGHT NOW``: tapectl turns crashed sessions into `interrupted` whenever it
-  opens the database, so a row still `in_progress` means a writer is live.
-  Find it and do not start a second one.
+- ``has a write session still recorded `in_progress`, but no process holds its
+  lock: the session ended after this command opened the catalog``: a writer
+  ended between this command's opening of the catalog and its look at the
+  session. Run the same command again: opening the catalog marks the session
+  `interrupted`. A writer that is still running is refused another way, by its
+  session lock (`has a live session (held by pid N: ...)`, exit 75, above).
 - `has no write sessions at all` / `its write sessions are all resolved`: use
   `volume write`.
 

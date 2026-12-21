@@ -1151,10 +1151,6 @@ What a catalog rebuilt from tapes alone (step 7 without step 6) **does not have*
   tapectl key import --tenant family --alias rotated-primary-2 <home>/keys/family-rotated-primary-2.age.pub
   tapectl key import --tenant family --alias rotated-backup-2 --key-type backup <home>/keys/family-rotated-backup-2.age.pub
   ```
-  Registering only some of them can make a later `key rotate --tenant family`
-  refuse. It does when the count of rows lands on an N whose
-  `family-rotated-primary-<N>` file is already in `<home>/keys/` (with the four
-  files above, registering just the first two does it; step 9 says why).
   Every imported key is active, including ones the old catalog had
   deactivated, so all of them become recipients of everything staged from then
   on. If any should not be (a key rotated out because it leaked, or a
