@@ -1653,7 +1653,7 @@ WHAT TO DO FIRST
    it) and the device after it:
 
        sudo env PATH=\"$PATH\" TAPE_DEVICE=/dev/nst0 \\
-           ./RESTORE.sh ...
+           {restore_cmd} ...
 
 THE ESCROW SECRET -- WRITE IT HERE
 ----------------------------------
