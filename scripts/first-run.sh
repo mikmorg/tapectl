@@ -778,6 +778,28 @@ kit_prepare() {
   sudo chown -R "$SVC_USER" "$1"
 }
 kit_finish()  { [ "$SVC_MODE" = 1 ] && sudo chown -R "$USER" "$1"; return 0; }
+# kit_dir_check DIR (review 15 #35, B9-4): kit_prepare hands DIR's whole tree
+# to the service user and kit_finish hands it back to you, each by a root
+# `chown -R`. Refused, before either: your home or a directory above it; a
+# directory that is or holds the tapectl home, the service user's home or this
+# checkout; and an existing directory that is not empty and holds no kit (no
+# COVER.txt). A new or empty directory, or an earlier kit, is the kit's.
+kit_dir_check() {
+  local k q
+  k="$(realpath -m "$1")"
+  [ "$k" != / ] || die "the kit directory $1 is /: name a directory of its own, e.g. $HOME/heir-kit"
+  q="$(realpath -m "$HOME")"
+  case "$q/" in "$k/"*) die "the kit directory $1 is your home or a directory above it: the kit is written by a root \`chown -R\` of the whole tree, to $SVC_USER and back to you. Name a directory of its own, e.g. $HOME/heir-kit" ;; esac
+  for q in "$EFFECTIVE_HOME" "$(svc_home)" "$REPO"; do
+    [ -n "$q" ] || continue
+    q="$(realpath -m "$q")"
+    case "$q/" in "$k/"*) die "the kit directory $1 is or holds $q: the kit is written by a root \`chown -R\` of the whole tree, to $SVC_USER and back to you, which would hand $q's files to you. Name a directory of its own, e.g. $HOME/heir-kit" ;; esac
+  done
+  if [ -d "$k" ] && [ ! -f "$k/COVER.txt" ] && [ -n "$(ls -A "$k" 2>/dev/null)" ]; then
+    die "the kit directory $1 is not empty and holds no Heir Kit (no COVER.txt): the kit is written by a root \`chown -R\` of the whole tree. Name a new or empty directory, e.g. $HOME/heir-kit, or the one an earlier kit is in"
+  fi
+  return 0
+}
 # adopt_key_for NAME: with ADOPT_KEYS_FROM set, the identity file NAME adopts
 # ($ADOPT_KEYS_FROM/NAME.key) in ADOPT_FILE, after checking that the user
 # tapectl runs as can read it; dies naming the file otherwise — a missing
@@ -1220,6 +1242,25 @@ KEEP="$(dirname "$INSTALL_BIN")/tapectl-$OLD_VER"
 MIG_TOP="$(find "$REPO/src/db/migrations" -maxdepth 1 -name '[0-9]*.sql' -printf '%f\n' | sed 's/_.*//' | sort -n | tail -n 1)"
 MIG_TOP=$((10#${MIG_TOP:-0}))
 if [ -x /usr/local/bin/tapectl-op ] && [ -z "$HOME_DIR" ]; then U_OP=tapectl-op; else U_OP="${SUDO_PREFIX}$INSTALL_BIN${HOME_DIR:+ --home $HOME_DIR}"; fi
+# Review 15 #35 (B9-6): a write session that was interrupted (a crash, a
+# Ctrl-C) and is owed a `volume resume` has no process for the check above to
+# see. Finished first, by the binary that began it: an upgrade before it would
+# back up and migrate a catalog that holds the open session, and the tape
+# would be finished by another build. Asked of the old binary, before step 4
+# replaces it.
+if [ "$INST_VER" = "$OLD_VER" ]; then
+  U_STATUS="$(tc --json status 2>/dev/null || true)"
+  U_INTERRUPTED="$(printf '%s' "$U_STATUS" | python3 -c 'import json, sys
+try:
+    print(" ".join(json.load(sys.stdin).get("interrupted") or []))
+except Exception:
+    print("?")')"
+  case "$U_INTERRUPTED" in
+    "") ;;
+    "?") note "could not read \`tapectl status --json\` with $INSTALL_BIN: check that \`$U_OP status\` names no interrupted write before going on" ;;
+    *) die "a write session is interrupted on $U_INTERRUPTED: finish it first with the installed $OLD_VER, \`$U_OP volume resume <label>\` (or end it with \`$U_OP volume abort <label>\`), then run --upgrade again. An upgrade now would migrate a catalog that holds the open session, and the tape would be finished by another build" ;;
+  esac
+fi
 ok "installed: $INST_LINE ($INSTALL_BIN)"
 ok "new: $TAG, the checkout $REPO (clean); its migrations end at $MIG_TOP"
 ok "catalog: $CATALOG; backups: $U_BDIR"
@@ -2158,6 +2199,7 @@ if [ -n "${FIRST_RUN_UPGRADE_CHILD:-}" ] && [ -f "$KIT_OUT/COVER.txt" ]; then
   fi
 fi
 if [ "$_kit_stale" = 0 ] && [ -f "$KIT_OUT/COVER.txt" ] && ! confirm "A kit already exists in $KIT_OUT — regenerate?"; then ok "keeping the existing kit"; else
+  kit_dir_check "$KIT_OUT"
   kit_prepare "$KIT_OUT"
   # kit_finish runs whatever the kit command did, so a failure never leaves
   # the kit directory owned by the service user (#469).
@@ -2999,6 +3041,7 @@ EOF
 EOF
   run tc audit || true
   ask KIT_OUT "regenerate the heir kit into" "${KIT_OUT:-$HOME/heir-kit}"
+  kit_dir_check "$KIT_OUT"
   kit_prepare "$KIT_OUT"
   run tc key escrow-kit "$KIT_OUT" && note "Reprint $KIT_OUT/COVER.txt — the catalog inside it now knows this tape."
   kit_finish "$KIT_OUT"
