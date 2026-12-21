@@ -1000,7 +1000,13 @@ pub fn render_overview(overview: &Overview) -> String {
     }
     let next = screen.next_commands();
     if next.is_empty() {
-        out.push_str("next: nothing to do\n");
+        // Review 15 #11 (B7-5): the home screen judges writes and verifies
+        // only; "nothing to do" read as "safe" while `audit` found places,
+        // keys, drills or tapes short.
+        out.push_str(
+            "next: nothing to write or verify; `tapectl audit` judges places, keys, drills \
+             and tapes\n",
+        );
     } else {
         out.push_str("next:\n");
         for n in next {
