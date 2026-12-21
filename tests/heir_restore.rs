@@ -14638,9 +14638,7 @@ fn a_full_destination_after_a_damaged_unit_still_names_that_units_damage() {
     h.assert_fired(&fault, "the destination fills on the last unit");
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(
-        to.join(UNIT_A)
-            .join(".tapectl-damaged-files.txt")
-            .is_file(),
+        to.join(UNIT_A).join(".tapectl-damaged-files.txt").is_file(),
         "control: {UNIT_A} left a list: {}",
         o.all()
     );
@@ -14731,7 +14729,11 @@ fn quit_in_a_restore_of_several_names_the_units_not_begun_and_the_command_that_g
     h.load(&t[1].label);
     let o = run_printed(&h, &line, &ke);
     assert_eq!(o.code, 0, "{line}\n{}", o.all());
-    assert!(!o.all().contains(&format!(">>> Unit {UNIT_A} ")), "{}", o.all());
+    assert!(
+        !o.all().contains(&format!(">>> Unit {UNIT_A} ")),
+        "{}",
+        o.all()
+    );
     assert_restored(&t[1], UNIT_B, &to.join(UNIT_B));
     assert_restored(&t[1], UNIT_C, &to.join(UNIT_C));
 }
@@ -14813,7 +14815,11 @@ fn a_fatal_in_a_restore_of_several_names_the_command_that_goes_on() {
     h.link_tool("tee", &real);
     let o = run_printed(&h, &line, &ke);
     assert_eq!(o.code, 0, "{line}\n{}", o.all());
-    assert!(!o.all().contains(&format!(">>> Unit {UNIT_A} ")), "{}", o.all());
+    assert!(
+        !o.all().contains(&format!(">>> Unit {UNIT_A} ")),
+        "{}",
+        o.all()
+    );
     assert_restored(full, UNIT_B, &to.join(UNIT_B));
     assert_restored(full, UNIT_C, &to.join(UNIT_C));
 }
