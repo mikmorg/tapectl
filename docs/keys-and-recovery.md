@@ -1126,8 +1126,14 @@ is the same procedure for a service-user host.
    tapectl key rotate --tenant mike
    ```
 
-10. **Destroy the typed secret**: `shred -u escrow.key`. The escrow secret must not
-    stay on a machine.
+10. **Destroy the typed secret**, and the decrypted catalog of step 6 if it is
+    still there:
+    ```bash
+    shred -u escrow.key
+    shred -u catalog.db
+    ```
+    The escrow secret must not stay on a machine, and `catalog.db` is the whole
+    catalog in the clear. Keep `escrow.pub`: it is the public half.
 
 What a catalog rebuilt from tapes alone (step 7 without step 6) **does not have**:
 

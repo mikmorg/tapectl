@@ -4126,10 +4126,13 @@ checkpoint, so it can fall before the window although it was written today.
 
 Every tape is self-describing, so the database being gone costs you convenience,
 not data. There are two ways back, and which one you take depends on what you
-hold — not on how bad the loss is. This section is the procedure;
-[keys-and-recovery.md](keys-and-recovery.md) explains which key opens what,
-and [install.md §8](install.md#8-getting-the-catalog-back) covers the cheapest
-case, restoring a catalog from a `db backup` copy.
+hold — not on how bad the loss is. The procedure, in full, is
+[Keys and recovery](keys-and-recovery.md#recovery-runbooks): runbook B for a
+tenant key and a tape, runbook C when the catalog is gone and you hold the
+operator or escrow key, runbook D for a `db backup` copy. Where this section and
+those runbooks differ, the runbooks hold. This section is their short form, and
+[install.md §8](install.md#8-getting-the-catalog-back) is the same for a host run
+by a service user.
 
 What a power cut costs at each point of a write, why a write host wants a UPS
 and a catalog backup after every write session, and what the on-tape hashes
@@ -4216,18 +4219,18 @@ There are two sources — the heir kit's catalog bundle, and the tapes themselve
 `db import` replaces the *entire* live database, so importing the bundle after
 rebuilding tapes would silently discard everything you just rebuilt.
 
-Run these five steps in sequence on the rebuilt machine. (On a fresh
+Run these six steps in sequence on the rebuilt machine. (On a fresh
 production host, `scripts/first-run.sh` step 7 asks for the original escrow
 public key and does step 1 for you.)
 
 **1. Register the original escrow identity.** Make the key file first: the
 escrow *secret* (`AGE-SECRET-KEY-PQ-1…`, 77 characters, CAPITALS) typed alone on
-one line of `escrow.age.key`, from the hand-filled box on the kit's cover sheet
+one line of `escrow.key`, from the hand-filled box on the kit's cover sheet
 (the kit prints only the public half). Derive its public key with an `age-keygen`
 of 1.3 or later (the kit carries one) and check it against the sheet:
 
 ```bash
-age-keygen -y escrow.age.key > escrow.pub
+age-keygen -y escrow.key > escrow.pub
 sha256sum escrow.pub          # the 64 digits must be the sheet's FINGERPRINT
 tapectl init --operator mike --escrow-public-key escrow.pub   # the ORIGINAL identity
 ```
@@ -4294,12 +4297,12 @@ with the tenants' own keys (the escrow secret still opens every tape).
 as `catalog.db.age`, encrypted to the escrow key. Decrypt it, then import:
 
 ```bash
-age -d -i escrow.age.key -o catalog.db catalog.db.age
+age -d -i escrow.key -o catalog.db catalog.db.age
 tapectl db import catalog.db
 tapectl db fsck
 ```
 
-`escrow.age.key` is the file made in step 1, checked against the sheet's
+`escrow.key` is the file made in step 1, checked against the sheet's
 FINGERPRINT. The same file is the `--key` for `catalog rebuild` and for
 `RESTORE.sh`. `age` must be 1.3 or later (the kit's): an older one refuses the
 file as `unknown identity type`.
@@ -4320,7 +4323,7 @@ rebuild does to rows it finds is below the example).
 ```bash
 tapectl catalog rebuild --from-volume \
     --device "$TAPE" \
-    --key escrow.age.key \
+    --key escrow.key \
     --label L8-0002            # optional wrong-tape guard
 ```
 
@@ -4452,6 +4455,16 @@ step 3 (no kit), rotate the operator even though its key files came back: `init`
 gave it fresh rows, and step 2 put different private files under those names.
 Rebuilt tenants have no key rows until you rotate or `key import` them. The full
 check is [Keys and recovery](keys-and-recovery.md), runbook C, step 9.
+
+**6. Destroy the typed secret,** and the catalog step 3 decrypted, once the
+rebuilds are done:
+
+```bash
+shred -u escrow.key catalog.db
+```
+
+The escrow secret must not stay on a machine, and `catalog.db` is the whole
+catalog in the clear. Keep `escrow.pub`, the public half. Runbook C, step 10.
 
 ## Multi-Tenant Setup
 

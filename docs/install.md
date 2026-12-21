@@ -733,9 +733,10 @@ a plain `ls` as you is refused).
 ## 8. Getting the catalog back
 
 Three sources, from cheapest to last resort. Which one you take depends on
-what you hold, not on how bad the loss is. [Keys and recovery](keys-and-recovery.md)
-(runbooks C and D) is the authority; this is the short form with the ordering
-trap spelled out.
+what you hold, not on how bad the loss is. [Keys and recovery](keys-and-recovery.md#recovery-runbooks)
+(runbook C, the catalog gone, and runbook D, a `db backup` copy) is the
+procedure; where they differ, the runbooks hold. This is the short form for a
+host run by a service user, with the ordering trap spelled out.
 
 **Rule for all three: the home first, then the keys, then the rows.** `db
 import` replaces the *entire* live database, so anything you rebuilt or
@@ -778,7 +779,7 @@ hand-written secret) and the kit's `catalog.db.age`. In this order:
    interactively (under `--auto` there is no adoption prompt, and step 7 refuses
    without `ESCROW_PUBLIC_KEY` or `--escrow-public-key`, §6), and answer step 7's
    adoption prompt with `escrow.pub`, derived from the hand-written secret
-   (`age-keygen -y escrow.age.key > escrow.pub`; its `sha256sum` is the sheet's
+   (`age-keygen -y escrow.key > escrow.pub`; its `sha256sum` is the sheet's
    FINGERPRINT) — or by hand, `init --operator <name> --escrow-public-key
    escrow.pub` (§6; as the service user `init` refuses without `--operator`). Stop after step 8. Step 9 writes a new kit, by
    default into `~/heir-kit`, and overwrites the `catalog.db.age` you are
@@ -800,11 +801,12 @@ hand-written secret) and the kit's `catalog.db.age`. In this order:
    `db import` reports a file it cannot reach as `import source not found`,
    so the decrypted copy goes to it through its own home:
    ```bash
-   age -d -i escrow.age.key -o catalog.db catalog.db.age      # escrow.age.key: the secret, alone on one line
+   age -d -i escrow.key -o catalog.db catalog.db.age      # escrow.key: the secret, alone on one line
    sudo install -o tapectl -m 0600 catalog.db /var/lib/tapectl/catalog-import.db
    sudo -u tapectl -H tapectl db import /var/lib/tapectl/catalog-import.db
    sudo -u tapectl -H tapectl db fsck
    sudo rm /var/lib/tapectl/catalog-import.db
+   shred -u catalog.db                                          # the whole catalog, in the clear
    ```
 4. Rebuild the tapes sealed after the kit was made. The imported catalog has
    no row for them, so neither `volume list` nor `audit` can name them; the
@@ -831,6 +833,8 @@ hand-written secret) and the kit's `catalog.db.age`. In this order:
    recorded its own generation, so the imported catalog measures against the
    kit *before* this one (or, for a first kit, against none), and its stale
    count can include tapes it already lists.
+6. Destroy the typed secret: `shred -u escrow.key`. The escrow secret must not
+   stay on a machine; keep `escrow.pub`, its public half (runbook C, step 10).
 
 ### 8c. From the tapes alone
 
@@ -840,7 +844,7 @@ escrow *identity* from the tape; it compares what it finds against the one
 the catalog has registered, so register it first:
 
 - you hold the escrow **secret**: its public half is
-  `age-keygen -y escrow.age.key > escrow.pub` (age 1.3 or later);
+  `age-keygen -y escrow.key > escrow.pub` (age 1.3 or later);
   `init --operator <name> --escrow-public-key escrow.pub`, as in 8b;
 - you hold only the operator key and do not know the escrow public key:
   `init --operator <name> --no-escrow` now, and `key import --escrow escrow.pub`
@@ -854,6 +858,9 @@ Then `catalog rebuild --from-volume --device <by-id> --key <key>` per
 cartridge. A tenant with only their tenant key needs no catalog at all:
 `tapectl volume identify --device <by-id>` and the tape's own `RESTORE.sh`
 (operator guide, "If you hold a tenant key").
+
+When the rebuilds are done, `shred -u escrow.key` if you typed the escrow secret
+into one: it must not stay on a machine.
 
 ---
 
