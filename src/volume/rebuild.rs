@@ -1161,6 +1161,16 @@ fn rebuild_contacted(
         &media,
         &mut report,
     )?;
+    // Review 15 Q4 (G2-3, ADR-0012 item 365): the provenance event is
+    // written in the transaction that commits the rows, so a run killed
+    // during the slice-header reads below (or a catalog busy at the second
+    // transaction) never leaves rows with no `catalog_rebuild` event, the
+    // anchor a lost write's adoption reads (#360). The second transaction
+    // writes the event's full text once attestation and the to-do lists are
+    // known. A run that recorded no row logs `catalog_rebuild_unchanged`
+    // instead (B4b-5): it attached nothing, so it does not move the
+    // adoption's verify anchor.
+    let event_id = record_event(&tx, &report, volume_id, device_label)?;
     tx.commit()?;
 
     // #478 (item 128): a snapshot this run found `staged` and made `current`
@@ -1224,7 +1234,10 @@ fn rebuild_contacted(
         params![volume_id],
         |r| r.get(0),
     )?;
-    record_event(&tx, &report, volume_id, device_label)?;
+    tx.execute(
+        "UPDATE events SET details = ?1 WHERE id = ?2",
+        params![event_detail(&report, device_label), event_id],
+    )?;
     tx.commit()?;
 
     attested?;
@@ -2100,7 +2113,8 @@ fn unreadable_seal_row_unchanged(
     Ok(conn.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM events
                            WHERE entity_type = 'volume' AND entity_id = ?1 AND id > ?2
-                             AND action NOT IN ('catalog_rebuild', 'verify_quarantined'))
+                             AND action NOT IN ('catalog_rebuild', 'catalog_rebuild_unchanged',
+                                                'verify_quarantined'))
             AND NOT EXISTS(SELECT 1 FROM writes WHERE volume_id = ?1 AND status <> 'aborted')
             AND NOT EXISTS(SELECT 1 FROM write_positions wp
                            JOIN writes w ON w.id = wp.write_id
@@ -3320,15 +3334,44 @@ fn ensure_files(
     Ok(())
 }
 
+/// The action of a rebuild that recorded no row (review 15 Q4, B4b-5,
+/// ADR-0012 item 365): its own, so a re-run that attached nothing never
+/// moves a lost write's verify anchor (`adopt_lost::recorded_evidence` reads
+/// `catalog_rebuild` alone). The ledger still holds the run.
+pub const REBUILD_UNCHANGED_EVENT: &str = "catalog_rebuild_unchanged";
+
 /// Provenance as an `events` row, per ADR-0001 — the catalog is a ledger of
 /// claims, and this records which claims came from a tape rather than from
-/// having done the work.
+/// having done the work. `catalog_rebuild`, or [`REBUILD_UNCHANGED_EVENT`]
+/// when the run recorded no row; returns the event's id, whose text the
+/// rebuild's second transaction completes.
 fn record_event(
     tx: &Connection,
     report: &RebuildReport,
     volume_id: i64,
     device: &str,
-) -> Result<()> {
+) -> Result<i64> {
+    let action = if report.is_noop() {
+        REBUILD_UNCHANGED_EVENT
+    } else {
+        "catalog_rebuild"
+    };
+    crate::db::events::log_event(
+        tx,
+        "volume",
+        volume_id,
+        Some(&report.label),
+        action,
+        None,
+        None,
+        None,
+        Some(&event_detail(report, device)),
+        None,
+    )
+}
+
+/// The `catalog_rebuild` event's text.
+fn event_detail(report: &RebuildReport, device: &str) -> String {
     // The cartridge clause (issue #165): names what File 0's identity
     // resolved to, so the events row — a ledger of claims, ADR-0001 — records
     // WHICH cartridge this rebuild bound as plainly as it already records
@@ -3504,19 +3547,7 @@ fn record_event(
         // A tape without one is refused before anything is recorded.
         "present",
     );
-    crate::db::events::log_event(
-        tx,
-        "volume",
-        volume_id,
-        Some(&report.label),
-        "catalog_rebuild",
-        None,
-        None,
-        None,
-        Some(&detail),
-        None,
-    )?;
-    Ok(())
+    detail
 }
 
 // ── Cartridge identity (issue #165) ──────────────────────────────────────
