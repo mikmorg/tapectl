@@ -146,6 +146,45 @@ fn init_bulk_json_names_each_folder() {
     );
 }
 
+/// Review 15 #23 (UX2-1, ADR-0012 item 212): a mistyped `--tenant` is an
+/// error (exit 2) before the walk, not one skip per folder and exit 0.
+#[test]
+fn init_bulk_refuses_an_unknown_tenant_before_the_walk() {
+    let home = TempDir::new().unwrap();
+    ok(home.path(), &["init"]);
+    ok(home.path(), &["tenant", "add", "acme"]);
+    let root = tempfile::Builder::new().prefix("bulk").tempdir().unwrap();
+    for n in ["one", "two"] {
+        std::fs::create_dir_all(root.path().join(n)).unwrap();
+    }
+    let out = run(
+        home.path(),
+        &[
+            "unit",
+            "init-bulk",
+            root.path().to_str().unwrap(),
+            "--tenant",
+            "acmee",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", shown(&out));
+    assert!(stderr(&out).contains("acmee"), "{}", shown(&out));
+    assert!(!stdout(&out).contains("skip:"), "{}", shown(&out));
+    // Positive control: the right tenant registers both.
+    let good = ok(
+        home.path(),
+        &[
+            "unit",
+            "init-bulk",
+            root.path().to_str().unwrap(),
+            "--tenant",
+            "acme",
+            "--json",
+        ],
+    );
+    assert_eq!(json(&good)["success"], 2, "{}", shown(&good));
+}
+
 /// U5: `unit discover --json` says a watch root was skipped.
 #[test]
 fn discover_json_names_a_skipped_root() {

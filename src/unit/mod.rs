@@ -634,6 +634,10 @@ pub fn init_bulk(
     tenant_name: &str,
     tags: &[String],
 ) -> Result<Vec<(String, std::result::Result<i64, TapectlError>)>> {
+    // Review 15 #23 (UX2-1): the tenant is checked once, before the walk
+    // (ADR-0012 item 212: an unknown `--tenant` is an error everywhere), not
+    // once per folder as a skip.
+    crate::tenant::require_active_tenant(conn, tenant_name)?;
     let parent = std::fs::canonicalize(parent_dir)
         .map_err(|_| TapectlError::UnitPathNotFound(parent_dir.to_string()))?;
 
