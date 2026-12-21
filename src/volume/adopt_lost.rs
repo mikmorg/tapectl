@@ -169,6 +169,27 @@ pub fn recorded_evidence(conn: &Connection, volume_id: i64) -> Result<Option<Los
     Ok(None)
 }
 
+/// [`adopt`] at the drive contact of `volume resume`, whose chip read
+/// `serial`. An adoption checked File 0's uuid against the row, which proves
+/// the loaded cartridge is the volume's, so a serial-less cartridge row
+/// learns the chip's serial once it is adopted (review 15 Q8, ADR-0012 item
+/// 365; r24-delta cartridge-cli-8), and never before. A refusal proves
+/// nothing and teaches nothing.
+pub(crate) fn adopt_at_contact(
+    conn: &Connection,
+    store: &mut dyn Store,
+    volume_id: i64,
+    label: &str,
+    block_size: u64,
+    serial: Option<&str>,
+) -> Result<LostAdoption> {
+    let verdict = adopt(conn, store, volume_id, label, block_size)?;
+    if matches!(verdict, LostAdoption::Adopted { .. }) {
+        super::write::learn_serial_after_seal(conn, volume_id, label, serial);
+    }
+    Ok(verdict)
+}
+
 /// Adopt `volume_id` — see the module doc. Reads File 0, the front index and
 /// the seal marker from `store` (condition 1 and 3's tape half), then the
 /// catalog. Returns the first unmet condition as a refusal, or `Adopted`
@@ -1629,6 +1650,82 @@ mod tests {
             "{verdict:?}"
         );
         assert_refused_untouched(&lost, &verdict);
+    }
+
+    /// A serial-less cartridge row bound to the lost volume, as a volume
+    /// bound by barcode alone has; its id.
+    fn bind_serial_less_cartridge(lost: &Lost) -> i64 {
+        lost.conn
+            .execute(
+                "INSERT INTO cartridges (barcode, media_type, nominal_capacity, status)
+                 VALUES ('BC-LOST', 'LTO-6', 2500000000000, 'in_use')",
+                [],
+            )
+            .unwrap();
+        let cartridge = lost.conn.last_insert_rowid();
+        lost.conn
+            .execute(
+                "INSERT OR REPLACE INTO cartridge_volumes (cartridge_id, volume_id) VALUES (?1, ?2)",
+                params![cartridge, lost.volume_id],
+            )
+            .unwrap();
+        cartridge
+    }
+
+    fn serial_of(lost: &Lost, cartridge: i64) -> Option<String> {
+        lost.conn
+            .query_row(
+                "SELECT serial_number FROM cartridges WHERE id = ?1",
+                params![cartridge],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Review 15 Q8 (ADR-0012 item 365; r24-delta cartridge-cli-8): an
+    /// adoption checked File 0's uuid against the row, which proves the
+    /// loaded cartridge is the volume's, so a serial-less row learns the
+    /// chip's serial at it, as it did before Q8. A refused adoption proves
+    /// nothing and teaches nothing (the control).
+    #[test]
+    fn an_adoption_teaches_a_serial_less_row_its_serial() {
+        let mut refused = Lost::ready();
+        let cartridge = bind_serial_less_cartridge(&refused);
+        refused
+            .conn
+            .execute("UPDATE volumes SET uuid = 'another-uuid'", [])
+            .unwrap();
+        let verdict = adopt_at_contact(
+            &refused.conn,
+            &mut refused.store,
+            refused.volume_id,
+            LABEL,
+            BS,
+            Some("CHIP-0001"),
+        )
+        .unwrap();
+        assert!(
+            matches!(verdict, LostAdoption::IdentityMismatch { .. }),
+            "{verdict:?}"
+        );
+        assert_eq!(serial_of(&refused, cartridge), None);
+
+        let mut lost = Lost::ready();
+        let cartridge = bind_serial_less_cartridge(&lost);
+        let verdict = adopt_at_contact(
+            &lost.conn,
+            &mut lost.store,
+            lost.volume_id,
+            LABEL,
+            BS,
+            Some("CHIP-0001"),
+        )
+        .unwrap();
+        assert!(
+            matches!(verdict, LostAdoption::Adopted { .. }),
+            "{verdict:?}"
+        );
+        assert_eq!(serial_of(&lost, cartridge).as_deref(), Some("CHIP-0001"));
     }
 
     /// Review 15 Q4 (B4b-5, ADR-0012 item 365): a re-run of the rebuild that
