@@ -963,7 +963,11 @@ is the same procedure for a service-user host.
    list, or listed but not `sealed`, needs the rebuild (for one listed as
    `initialized`, see runbook D's last bullet). When in doubt, rebuild every
    cartridge: rebuilding a tape the catalog already has is safe. One cartridge
-   at a time, in any order. `--label` is a wrong-tape guard:
+   at a time, in any order, with one exception: a unit's name and owner are
+   the first tape's, so a later tape written before or after a `unit rename` or
+   `tenant reassign` that disagrees is reported (`disagrees:`, `--json`
+   `units_disagreeing`) and the rebuild exits 1, the catalog left as it is.
+   Settle each by hand, by the newer tape. `--label` is a wrong-tape guard:
    ```bash
    tapectl catalog rebuild --from-volume --key escrow.key --device "$TAPE" --label L8-0002
    ```

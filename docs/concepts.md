@@ -1002,7 +1002,9 @@ A sealed volume promises two things and withholds a third:
    reconstructs what the catalog knew about that write at staging time: volume
    identity, units, snapshots, the slice map and plaintext hashes, tenant
    ownership, and each stage set's recipient list (on tapes written since
-   2026-09-11).
+   2026-09-11). A unit's name and owner are those of the first tape rebuilt
+   that holds it; a later tape that gives another (one written before or after
+   a `unit rename` or `tenant reassign`) is reported, never applied.
 3. **Never on the tape:** where the cartridge is kept, whether and when it was
    verified, what policy applies to a unit, warehouse deposits, and anything
    else the catalog learned because you did something after the write. Those

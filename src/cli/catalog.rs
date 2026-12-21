@@ -786,7 +786,7 @@ fn dispatch(
             // and committed; the run reports it whole, then ends non-zero, as
             // a batch that skipped something does (#539), so a script that
             // rebuilds tape after tape cannot read the refusal as success.
-            let refused_error = refused_error(&report);
+            let refused_error = refused_error(&report).or_else(|| disagreeing_error(&report));
 
             if json_output {
                 let mut obj = serde_json::json!({
@@ -923,6 +923,9 @@ fn dispatch(
                 // #527 (ADR-0012 item 249): additive. The tape's units refused
                 // as other units of a name the catalog already gives.
                 obj["refused_units"] = refused_units_json(&report);
+                // Review 15 Q12 (SC2-1, ADR-0012 item 365): the units whose
+                // catalog name or owner this tape disagrees with.
+                obj["units_disagreeing"] = units_disagreeing_json(&report);
                 if let Some(err) = refused_error {
                     return Err(TapectlError::with_json(obj, err));
                 }
@@ -1044,6 +1047,9 @@ fn dispatch(
                 // #527, outside the is_noop() branch for the same reason: a
                 // re-run refuses the same unit again and says so every time.
                 for line in refused_lines(&report) {
+                    println!("{line}");
+                }
+                for line in disagreeing_lines(&report) {
                     println!("{line}");
                 }
                 // #478, outside the is_noop() branch for the same reason: a
@@ -1797,6 +1803,66 @@ fn refused_units_json(report: &RebuildReport) -> serde_json::Value {
             "reason": r.describe(),
         }))
         .collect::<Vec<_>>())
+}
+
+/// What `catalog rebuild` says of the tape's units whose catalog name or
+/// owner it disagrees with (review 15 Q12, SC2-1, ADR-0012 item 365).
+fn disagreeing_lines(report: &RebuildReport) -> Vec<String> {
+    if report.units_disagreeing.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "  disagrees: {} on this tape {} another name or owner than the catalog gives; the \
+         catalog was left as it is",
+        crate::render::plural(report.units_disagreeing.len() as i64, "unit", "units"),
+        if report.units_disagreeing.len() == 1 {
+            "has"
+        } else {
+            "have"
+        }
+    )];
+    for d in &report.units_disagreeing {
+        lines.push(format!("    {}", d.describe()));
+    }
+    lines
+}
+
+/// [`disagreeing_lines`] for `--json`: one object per unit, both sides.
+fn units_disagreeing_json(report: &RebuildReport) -> serde_json::Value {
+    serde_json::json!(report
+        .units_disagreeing
+        .iter()
+        .map(|d| serde_json::json!({
+            "unit_uuid": d.uuid,
+            "version": d.version,
+            "catalog_name": d.catalog_name,
+            "tape_name": d.tape_name,
+            "catalog_tenant": d.catalog_tenant,
+            "tape_tenant": d.tape_tenant,
+            "reason": d.describe(),
+        }))
+        .collect::<Vec<_>>())
+}
+
+/// The error a rebuild ends with when a unit disagrees and none was refused
+/// (review 15 Q12): exit 1, after the report.
+fn disagreeing_error(report: &RebuildReport) -> Option<TapectlError> {
+    if report.units_disagreeing.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = report
+        .units_disagreeing
+        .iter()
+        .map(|d| d.catalog_name.as_str())
+        .collect();
+    Some(TapectlError::Other(format!(
+        "{} on this tape {} another name or owner than the catalog gives, and the catalog \
+         was left as it is: {}; settle each by hand (`tapectl unit rename`, `tapectl tenant \
+         reassign`) once you know which tape is newer",
+        crate::render::plural(names.len() as i64, "unit", "units"),
+        if names.len() == 1 { "has" } else { "have" },
+        names.join(", ")
+    )))
 }
 
 /// The error a rebuild that refused a unit ends with (#527): it names each

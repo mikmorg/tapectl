@@ -57,9 +57,13 @@
 //! `pending`, and nothing after K is read. A full seal rebuilds as before.
 //!
 //! **It inserts only what is missing, and never edits what it finds.** Run it
-//! over ten cartridges in any order, twice, and the result is the same
-//! catalog. This is what makes a rebuild safe to run against a catalog that
-//! is damaged rather than absent: it can only ever add.
+//! over ten cartridges twice and it adds nothing the second time. This is
+//! what makes a rebuild safe to run against a catalog that is damaged rather
+//! than absent: it can only ever add. The order matters in one way: a unit's
+//! name and owner are the first tape's. Tapes written before and after a
+//! `unit rename` or a `tenant reassign` disagree; a later tape that does is
+//! reported ([`RebuildReport::units_disagreeing`], review 15 Q12, ADR-0012
+//! item 365) and the rebuild exits 1, and the operator settles it by hand.
 //!
 //! **A unit is its uuid** (ADR-0012 item 249, #527). A tape's unit is found
 //! in the catalog by its uuid, under whatever name the catalog now gives it
@@ -176,6 +180,14 @@ pub struct RebuildReport {
     /// the rest of the tape rebuilt. Listed on every run, a re-run that
     /// changes nothing included, until the name is free.
     pub refused_units: Vec<RefusedUnit>,
+    /// The tape's units the catalog already holds (by uuid) under another
+    /// name or owner than this tape gives (review 15 Q12, SC2-1, ADR-0012
+    /// item 365): tapes written before and after a `unit rename` or a
+    /// `tenant reassign` disagree, and a rebuild keeps what it finds (#158),
+    /// so the catalog holds the first tape's. Reported, never edited; the
+    /// operator settles each by hand. Listed on every run, a re-run that
+    /// changes nothing included.
+    pub units_disagreeing: Vec<DisagreeingUnit>,
     /// Tenant envelopes no copy of which could be read (issue #451), one
     /// description each (kind, position, the backup's position, why). The
     /// rebuild went on without them only because the operator envelope's
@@ -513,6 +525,53 @@ impl RefusedUnit {
              rename the catalog's unit (`tapectl unit rename {} <new name>`) and run this \
              rebuild again",
             self.unit, self.version, self.tape_uuid, self.unit, self.catalog_uuid, self.unit
+        )
+    }
+}
+
+/// A unit the catalog holds by the tape's uuid, whose catalog name or owner
+/// is not the one this tape gives (review 15 Q12, SC2-1, ADR-0012 item 365).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisagreeingUnit {
+    pub uuid: String,
+    /// The version of the tape's first block of this unit.
+    pub version: i64,
+    pub catalog_name: String,
+    pub tape_name: String,
+    pub catalog_tenant: String,
+    /// The owner this tape names; `None` when no envelope or `catalog.db`
+    /// on it names one (then only the name is compared).
+    pub tape_tenant: Option<String>,
+}
+
+impl DisagreeingUnit {
+    /// What disagrees, both sides, and the way to settle it.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.catalog_name != self.tape_name {
+            parts.push(format!(
+                "this tape names it \"{}\", the catalog \"{}\"",
+                self.tape_name, self.catalog_name
+            ));
+        }
+        if let Some(t) = self
+            .tape_tenant
+            .as_ref()
+            .filter(|t| **t != self.catalog_tenant)
+        {
+            parts.push(format!(
+                "this tape gives it to tenant \"{t}\", the catalog to \"{}\"",
+                self.catalog_tenant
+            ));
+        }
+        format!(
+            "unit \"{}\" (uuid {}, v{} on this tape): {}; the catalog kept its own (a rebuild \
+             never edits what it finds). Whichever tape is newer holds the later ruling: settle \
+             it by hand with `tapectl unit rename` or `tapectl tenant reassign`",
+            self.catalog_name,
+            self.uuid,
+            self.version,
+            parts.join(", and ")
         )
     }
 }
@@ -2413,7 +2472,29 @@ fn insert_all(
         // here, before anything of it is written, and no copy is counted for
         // it. Only this block: the rest of the tape rebuilds.
         let unit_id = match existing_unit(tx, unit)? {
-            UnitMatch::Uuid(id) => id,
+            UnitMatch::Uuid(id) => {
+                // Review 15 Q12 (SC2-1): compared, reported, never edited.
+                let (catalog_name, catalog_tenant): (String, String) = tx.query_row(
+                    "SELECT u.name, t.name FROM units u JOIN tenants t ON t.id = u.tenant_id
+                     WHERE u.id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let tape_tenant = tenant_of.get(&unit.uuid).cloned();
+                let differs = catalog_name != unit.name
+                    || tape_tenant.as_ref().is_some_and(|t| *t != catalog_tenant);
+                if differs && !report.units_disagreeing.iter().any(|d| d.uuid == unit.uuid) {
+                    report.units_disagreeing.push(DisagreeingUnit {
+                        uuid: unit.uuid.clone(),
+                        version: unit.snapshot_version,
+                        catalog_name,
+                        tape_name: unit.name.clone(),
+                        catalog_tenant,
+                        tape_tenant,
+                    });
+                }
+                id
+            }
             UnitMatch::NameOfAnother { catalog_uuid } => {
                 report.refused_units.push(RefusedUnit {
                     unit: unit.name.clone(),
@@ -3524,6 +3605,21 @@ fn event_detail(report: &RebuildReport, device: &str) -> String {
             "; REFUSED, another unit of a name the catalog already gives (nothing recorded, \
              not a copy): {}",
             each.join(", ")
+        )
+    };
+    // Review 15 Q12 (SC2-1): the units whose catalog name or owner this
+    // tape disagrees with, kept as the catalog has them.
+    let refused_clause = if report.units_disagreeing.is_empty() {
+        refused_clause
+    } else {
+        let each: Vec<String> = report
+            .units_disagreeing
+            .iter()
+            .map(|d| d.describe())
+            .collect();
+        format!(
+            "{refused_clause}; DISAGREES with the catalog, which was left as it is: {}",
+            each.join(" | ")
         )
     };
     let detail = format!(
