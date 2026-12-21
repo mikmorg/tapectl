@@ -82,6 +82,11 @@ pub enum Hook {
     /// the drive, read to see whether it is a registered cleaning cartridge.
     /// Contact-less — a cleaning is no contact.
     DriveCleaned,
+    /// `volume write`'s and `volume resume`'s second read, with the drive
+    /// open, when the tape reads blank (ADR-0012 item 365, Q9, review 15
+    /// G3-2): a blank tape has no File 0 to say whose cartridge it is, so
+    /// the serial must still be the one the contact was corroborated by.
+    WriteBlankRecheck,
 }
 
 impl Hook {
@@ -98,6 +103,7 @@ impl Hook {
             Hook::CartridgeEraseVerify => "cartridge_erase_verify",
             Hook::DriveEject => "drive_eject",
             Hook::DriveCleaned => "drive_cleaned",
+            Hook::WriteBlankRecheck => "write_blank_recheck",
         }
     }
 
@@ -114,6 +120,7 @@ impl Hook {
         Hook::CartridgeEraseVerify,
         Hook::DriveEject,
         Hook::DriveCleaned,
+        Hook::WriteBlankRecheck,
     ];
 }
 
@@ -658,6 +665,7 @@ mod tests {
                 "cartridge_erase_verify",
                 "drive_eject",
                 "drive_cleaned",
+                "write_blank_recheck",
             ]
         );
     }

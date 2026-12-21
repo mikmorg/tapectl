@@ -250,7 +250,7 @@ pub enum CartridgeCommands {
         #[arg(long)]
         force: bool,
     },
-    /// Correct a registered cartridge's generation and/or its claimed serial
+    /// Correct a registered cartridge's generation, capacity or claimed serial
     ///
     /// ADR-0012, *Rulings recorded as consequences*: "`cartridge edit
     /// --generation` corrects a wrong generation (Tier 1: it is a fact
@@ -267,8 +267,10 @@ pub enum CartridgeCommands {
     /// while `--serial` is a claim about IDENTITY (Tier 2: it asks for
     /// consent). It writes only the claimed serial, never the chip-confirmed
     /// `serial_number`, which no operator command may ever touch. At least
-    /// one of `--generation`/`--serial` must be given; both may be given in
-    /// one call, and each is gated independently.
+    /// one of `--generation`/`--capacity`/`--serial` must be given; each is
+    /// gated independently. `--capacity` (Tier 1) corrects the recorded
+    /// nominal capacity alone; it cannot be given with `--generation`, which
+    /// re-defaults it.
     ///
     /// Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy.
     Edit {
@@ -284,6 +286,13 @@ pub enum CartridgeCommands {
         /// gives it), unlike `--generation` above.
         #[arg(long)]
         serial: Option<String>,
+        /// Correct the cartridge's recorded nominal capacity (e.g. 2500G, 2.5T)
+        ///
+        /// Tier 1, a row-only fact correction (ADR-0012 item 365, Q8): the
+        /// cartridge's record alone. It never changes the capacity of a
+        /// volume on it, which was decided at its `volume init` (ADR-0010).
+        #[arg(long, value_name = "SIZE", conflicts_with = "generation")]
+        capacity: Option<String>,
     },
     /// Correct a cartridge's barcode label
     ///
@@ -636,17 +645,16 @@ pub fn run(
             // (`volume init`) is a plain string match.
             let parsed = crate::media::parse_generation_or_error(generation)?;
             let canonical_generation = parsed.as_str();
+            // ADR-0012 item 365 (Q8, review 15 G3-3): the size as parsed,
+            // in bytes, always, so a typo shows before it is relied on.
             let (cap, capacity_display) = match capacity {
-                Some(c) => (crate::media::parse_capacity_to_bytes(c)?, c.clone()),
+                Some(c) => {
+                    let bytes = crate::media::parse_capacity_to_bytes(c)?;
+                    (bytes, capacity_echo(bytes, None))
+                }
                 None => {
-                    let bytes = parsed.native_capacity_bytes();
-                    (
-                        bytes as i64,
-                        format!(
-                            "{}, the {canonical_generation} default",
-                            crate::util::format_bytes_decimal(bytes as i64)
-                        ),
-                    )
+                    let bytes = parsed.native_capacity_bytes() as i64;
+                    (bytes, capacity_echo(bytes, Some(canonical_generation)))
                 }
             };
             // `total_load_count` is bound explicitly as NULL rather than
@@ -961,12 +969,13 @@ pub fn run(
             // ADR-0012 item 208: a barcode or the chip serial.
             let barcode = named(conn, barcode)?;
             let barcode = barcode.as_str();
-            cartridge_mark_erased(conn, barcode, *force, globals)?;
+            cartridge_mark_erased(conn, config, barcode, *force, globals)?;
         }
         CartridgeCommands::Edit {
             barcode,
             generation,
             serial,
+            capacity,
         } => {
             // ADR-0012 item 208: a barcode or the chip serial.
             let barcode = named(conn, barcode)?;
@@ -978,12 +987,18 @@ pub fn run(
             // `db import` does: a plain identity-claim change with no
             // computed coverage risk to show). Each is independently
             // optional, but at least one must be given.
-            if generation.is_none() && serial.is_none() {
+            if generation.is_none() && serial.is_none() && capacity.is_none() {
                 return Err(TapectlError::Other(
-                    "cartridge edit: nothing to do -- give --generation, --serial, or both"
+                    "cartridge edit: nothing to do -- give --generation, --capacity or --serial"
                         .to_string(),
                 ));
             }
+            // ADR-0012 item 365 (Q8): parsed before the serial's consent, so
+            // a bad size refuses with nothing applied.
+            let capacity_bytes = capacity
+                .as_deref()
+                .map(crate::media::parse_capacity_to_bytes)
+                .transpose()?;
 
             // Q70: the serial's refusals and consent come BEFORE the
             // generation commits, so a refused prompt leaves nothing applied.
@@ -999,6 +1014,9 @@ pub fn run(
             let generation_outcome = generation
                 .as_deref()
                 .map(|g| cartridge_edit(conn, barcode, g, dry_run))
+                .transpose()?;
+            let capacity_outcome = capacity_bytes
+                .map(|bytes| cartridge_edit_capacity(conn, barcode, bytes, dry_run))
                 .transpose()?;
             let serial_outcome = serial_plan
                 .map(|p| apply_serial_edit(conn, barcode, p))
@@ -1031,6 +1049,17 @@ pub fn run(
                     // alone as "this was a real run" — the opposite of the
                     // truth. `Relabel` already reports a plain `true`; this
                     // matches it.
+                    map.insert("changed".to_string(), serde_json::json!(outcome.changed));
+                }
+                if let Some(outcome) = &capacity_outcome {
+                    map.insert(
+                        "nominal_capacity".to_string(),
+                        serde_json::json!({
+                            "old": outcome.old,
+                            "new": outcome.new,
+                            "redefaulted": false,
+                        }),
+                    );
                     map.insert("changed".to_string(), serde_json::json!(outcome.changed));
                 }
                 if let Some(outcome) = &serial_outcome {
@@ -1072,6 +1101,9 @@ pub fn run(
                             );
                         }
                     }
+                }
+                if let Some(outcome) = &capacity_outcome {
+                    println!("{}", outcome.line(barcode, dry_run));
                 }
                 if let Some(outcome) = &serial_outcome {
                     if !outcome.changed {
@@ -1490,6 +1522,92 @@ struct EditOutcome {
 /// this file follows (`Retire`/`MarkErased`/`Relabel`/`Unretire`): the
 /// computed outcome is returned for display, but the transaction in step 7
 /// is skipped, so the row and the events table are untouched.
+/// A capacity as `register` and `edit --capacity` echo it: decimal, then
+/// the exact bytes parsed, and whose default it is when it is one (ADR-0012
+/// item 365, Q8, review 15 G3-3).
+fn capacity_echo(bytes: i64, default_of: Option<&str>) -> String {
+    let shown = format!(
+        "{} ({bytes} bytes)",
+        crate::util::format_bytes_decimal(bytes)
+    );
+    match default_of {
+        Some(generation) => format!("{shown}, the {generation} default"),
+        None => shown,
+    }
+}
+
+/// What `cartridge edit --capacity` did, or would.
+struct CapacityOutcome {
+    old: i64,
+    new: i64,
+    changed: bool,
+}
+
+impl CapacityOutcome {
+    fn line(&self, barcode: &str, dry_run: bool) -> String {
+        if !self.changed {
+            return format!(
+                "cartridge \"{barcode}\"'s nominal capacity is already {}; nothing changed",
+                capacity_echo(self.new, None)
+            );
+        }
+        format!(
+            "cartridge \"{barcode}\" nominal_capacity: {} -> {}{}; no volume's capacity \
+             changes (ADR-0010)",
+            capacity_echo(self.old, None),
+            capacity_echo(self.new, None),
+            if dry_run {
+                " (DRY RUN — no changes made)"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// `cartridge edit --capacity` (ADR-0012 item 365, Q8): the cartridge row's
+/// `nominal_capacity` and its audit row, nothing else; the same value is a
+/// no-op, and a dry run writes nothing.
+fn cartridge_edit_capacity(
+    conn: &Connection,
+    barcode: &str,
+    new: i64,
+    dry_run: bool,
+) -> Result<CapacityOutcome> {
+    let (id, old): (i64, i64) = conn
+        .query_row(
+            "SELECT id, nominal_capacity FROM cartridges WHERE barcode = ?1",
+            params![barcode],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| {
+            crate::cli::not_found_or_db_error(e, || {
+                TapectlError::Other(format!("cartridge \"{barcode}\" not found"))
+            })
+        })?;
+    let changed = old != new;
+    if changed && !dry_run {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE cartridges SET nominal_capacity = ?1 WHERE id = ?2 AND nominal_capacity = ?3",
+            params![new, id, old],
+        )?;
+        events::log_field_change(
+            &tx,
+            "cartridge",
+            id,
+            barcode,
+            "updated",
+            "nominal_capacity",
+            Some(&old.to_string()),
+            &new.to_string(),
+            None,
+        )?;
+        tx.commit()?;
+    }
+    Ok(CapacityOutcome { old, new, changed })
+}
+
 fn cartridge_edit(
     conn: &Connection,
     barcode: &str,
@@ -1977,6 +2095,14 @@ pub fn cartridge_retire(
     let (merged, at_risk) = (&retire.merged, &retire.at_risk);
 
     if dry_run {
+        // ADR-0012 item 365 (Q21, review 15 G1-4): the below-policy facts
+        // the real run asks with, and whether it would ask (always, unless
+        // `--force` or `--yes` answers it).
+        let below_policy = match retire.tier(conn, config)? {
+            Tier::Two { below_policy } => below_policy,
+            Tier::One => Vec::new(),
+        };
+        let would_ask = !(force || assume_yes);
         if json_output {
             crate::render::print_json(&serde_json::json!({
                 "barcode": barcode,
@@ -1984,10 +2110,17 @@ pub fn cartridge_retire(
                 "volumes_to_retire": volume_labels,
                 "affected_units": retire_impacts_json(merged),
                 "at_risk_units": at_risk,
+                "would_ask": would_ask,
                 "dry_run": true,
             }));
         } else {
             print_cartridge_retire_impact(barcode, status, volume_labels, merged, at_risk);
+            for fact in &below_policy {
+                println!("  {fact}");
+            }
+            if would_ask {
+                println!("  (the real run asks first: --force or --yes answers it)");
+            }
             println!("\n  DRY RUN — no changes made.");
         }
         return Ok(());
@@ -2150,11 +2283,25 @@ fn print_cartridge_retire_impact(
 /// and the facts must say so BY NAME, not just by count -- each line reads
 /// true alone (the #91 lesson: `cli::consent::confirm` prints facts as
 /// standalone lines).
-fn mark_erased_consent_facts(barcode: &str, status: &str, volume_labels: &[String]) -> Vec<String> {
+fn mark_erased_consent_facts(
+    barcode: &str,
+    status: &str,
+    volume_labels: &[String],
+    at_risk: &[String],
+    below_policy: &[String],
+) -> Vec<String> {
     let mut facts = vec![format!(
         "cartridge \"{barcode}\" is in status \"{status}\", not \"pending_erase\" -- \
          marking it erased skips the normal retire-then-erase lifecycle checkpoint"
     )];
+    // ADR-0012 item 365 (Q21, review 15 G1-3): what `cartridge retire` and
+    // `volume retire` show before they ask, shown here too.
+    facts.extend(
+        at_risk
+            .iter()
+            .map(|name| format!("unit \"{name}\" would have ZERO copies remaining after this")),
+    );
+    facts.extend(below_policy.iter().cloned());
     for label in volume_labels {
         facts.push(format!(
             "volume \"{label}\" is mounted on cartridge \"{barcode}\" and will be recorded \
@@ -2259,6 +2406,7 @@ fn print_mark_erased_impact(
 /// `destructive::retire_refusal_json` pattern).
 pub fn cartridge_mark_erased(
     conn: &Connection,
+    config: &Config,
     barcode: &str,
     force: bool,
     globals: Globals,
@@ -2272,7 +2420,15 @@ pub fn cartridge_mark_erased(
     let (status, volume_labels) = (&erase.status, &erase.volume_labels);
     let (merged, at_risk) = (&erase.merged, &erase.at_risk);
 
+    // ADR-0012 item 365 (Q21, review 15 G1-3, G1-4): the tier, with the
+    // below-policy facts, read once for the dry run and the consent alike.
+    let tier = erase.tier(conn, config)?;
     if dry_run {
+        let below_policy: &[String] = match &tier {
+            Tier::Two { below_policy } => below_policy,
+            Tier::One => &[],
+        };
+        let would_ask = matches!(tier, Tier::Two { .. }) && !(force || assume_yes);
         if json_output {
             let mut obj = serde_json::json!({
                 "barcode": barcode,
@@ -2280,6 +2436,7 @@ pub fn cartridge_mark_erased(
                 "volumes_to_erase": volume_labels,
                 "affected_units": retire_impacts_json(merged),
                 "at_risk_units": at_risk,
+                "would_ask": would_ask,
             });
             obj["dry_run"] = serde_json::json!(true);
             crate::render::print_json(&obj);
@@ -2289,6 +2446,12 @@ pub fn cartridge_mark_erased(
                 println!("  would move volume \"{label}\" to \"erased\"");
             }
             print_mark_erased_impact(barcode, status, volume_labels, merged, at_risk);
+            for fact in below_policy {
+                println!("  {fact}");
+            }
+            if would_ask {
+                println!("  (the real run asks first: --force or --yes answers it)");
+            }
             println!("DRY RUN — no changes made.");
         }
         return Ok(());
@@ -2340,8 +2503,9 @@ pub fn cartridge_mark_erased(
     // needs no consent at all -- it's the expected end of the retire ->
     // erase -> mark-erased lifecycle. Any OTHER status is a
     // precondition violation and needs an explicit override.
-    if let Tier::Two { .. } = erase.tier() {
-        let facts = mark_erased_consent_facts(barcode, status, volume_labels);
+    if let Tier::Two { below_policy } = &tier {
+        let facts =
+            mark_erased_consent_facts(barcode, status, volume_labels, at_risk, below_policy);
         if let Err(e) = crate::cli::consent::confirm(action, &facts, force || assume_yes) {
             let reason = e.to_string();
             if json_output {
@@ -3381,6 +3545,7 @@ mod tests {
                 barcode: barcode.to_string(),
                 generation: Some(generation.to_string()),
                 serial: None,
+                capacity: None,
             },
             Globals {
                 yes: true,
@@ -3400,12 +3565,95 @@ mod tests {
                 barcode: barcode.to_string(),
                 generation: None,
                 serial: Some(serial.to_string()),
+                capacity: None,
             },
             Globals {
                 yes,
                 ..Globals::default()
             },
         )
+    }
+
+    /// ADR-0012 item 365 (Q8, review 15 G3-3): `register` echoes the
+    /// capacity as parsed, in bytes, given or defaulted.
+    #[test]
+    fn register_echoes_the_parsed_capacity_in_bytes() {
+        assert!(
+            capacity_echo(2_500_000_000_000, None).ends_with("(2500000000000 bytes)"),
+            "{}",
+            capacity_echo(2_500_000_000_000, None)
+        );
+        let defaulted = capacity_echo(2_500_000_000_000, Some("LTO-6"));
+        assert!(
+            defaulted.ends_with("(2500000000000 bytes), the LTO-6 default"),
+            "{defaulted}"
+        );
+    }
+
+    /// ADR-0012 item 365 (Q8, review 15 G3-3): `cartridge edit --capacity`
+    /// corrects the row's nominal capacity alone, with its audit row; a dry
+    /// run and the same value write nothing; a volume's capacity is never
+    /// touched; and it cannot be given with `--generation`.
+    #[test]
+    fn edit_capacity_corrects_the_row_only() {
+        let conn = crate::db::open_memory().unwrap();
+        register(&conn, "B001", "LTO-6", None, None).unwrap();
+        let edit_capacity = |size: &str, dry_run: bool| {
+            run(
+                &conn,
+                &crate::config::Config::default(),
+                &CartridgeCommands::Edit {
+                    barcode: "B001".to_string(),
+                    generation: None,
+                    serial: None,
+                    capacity: Some(size.to_string()),
+                },
+                Globals {
+                    dry_run,
+                    ..Globals::default()
+                },
+            )
+        };
+        let capacity = || -> i64 {
+            conn.query_row(
+                "SELECT nominal_capacity FROM cartridges WHERE barcode = 'B001'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let events = || -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE field = 'nominal_capacity'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        edit_capacity("2000G", true).unwrap();
+        assert_eq!(capacity(), 2_500_000_000_000, "a dry run writes nothing");
+        edit_capacity("2000G", false).unwrap();
+        assert_eq!(capacity(), 2_000_000_000_000);
+        assert_eq!(events(), 1);
+        edit_capacity("2000G", false).unwrap();
+        assert_eq!(events(), 1, "the same value is a no-op");
+        assert!(edit_capacity("not a size", false).is_err());
+
+        use clap::Parser;
+        let both = crate::cli::Cli::try_parse_from([
+            "tapectl",
+            "cartridge",
+            "edit",
+            "B001",
+            "--generation",
+            "LTO-6",
+            "--capacity",
+            "2000G",
+        ]);
+        assert_eq!(
+            both.unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
     }
 
     /// `--dry-run` was not in issue #167's twelve steps; it was added because
@@ -3429,6 +3677,7 @@ mod tests {
                 barcode: "B001".to_string(),
                 generation: Some("LTO-5".to_string()),
                 serial: None,
+                capacity: None,
             },
             Globals {
                 dry_run: true,
@@ -3464,6 +3713,7 @@ mod tests {
                 barcode: "B001".to_string(),
                 generation: Some("LTO-99".to_string()),
                 serial: Some("S-NEW".to_string()),
+                capacity: None,
             },
             Globals::default(),
         )
@@ -3678,6 +3928,7 @@ mod tests {
                 barcode: "B001".to_string(),
                 generation: None,
                 serial: None,
+                capacity: None,
             },
             Globals {
                 yes: true,
@@ -3784,6 +4035,7 @@ mod tests {
                 barcode: "B001".to_string(),
                 generation: None,
                 serial: Some("SER-1".to_string()),
+                capacity: None,
             },
             Globals {
                 dry_run: true,
@@ -3811,6 +4063,7 @@ mod tests {
                 barcode: "B001".to_string(),
                 generation: Some("LTO-5".to_string()),
                 serial: Some("SER-1".to_string()),
+                capacity: None,
             },
             Globals {
                 yes: true,
@@ -4102,7 +4355,13 @@ pub(crate) mod command_tests {
                 &db_file,
                 "UPDATE cartridges SET status = 'pending_erase' WHERE barcode = 'BC-RET'",
             );
-            let run = cartridge_mark_erased(&conn, "BC-RET", true, Globals::default());
+            let run = cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC-RET",
+                true,
+                Globals::default(),
+            );
             take_the_hook();
             let err = run.expect_err("BC-RET changed: the write matches nothing");
             assert_the_row_changed(
@@ -4137,7 +4396,13 @@ pub(crate) mod command_tests {
                 &db_file,
                 "UPDATE volumes SET status = 'active' WHERE label = 'L6-A'",
             );
-            let run = cartridge_mark_erased(&conn, "BC-RET", true, Globals::default());
+            let run = cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC-RET",
+                true,
+                Globals::default(),
+            );
             take_the_hook();
             let msg = run.expect_err("L6-A changed").to_string();
             assert_the_row_changed(
@@ -5343,8 +5608,14 @@ pub(crate) mod command_tests {
             // erase -> mark-erased lifecycle), so the gate is never
             // reached.
             let (conn, cart_id, vol_id) = setup_cartridge("pending_erase", true);
-            cartridge_mark_erased(&conn, "BC001", false, Globals::default())
-                .expect("pending_erase must mark-erased without any consent gate");
+            cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC001",
+                false,
+                Globals::default(),
+            )
+            .expect("pending_erase must mark-erased without any consent gate");
 
             assert_eq!(cartridge_status(&conn, cart_id), "available");
             assert_eq!(
@@ -5364,8 +5635,14 @@ pub(crate) mod command_tests {
         fn mark_erased_logs_each_volume_with_its_old_status() {
             let (conn, cart_id, vol_id) = setup_cartridge("in_use", true);
             let vol_id = vol_id.unwrap();
-            cartridge_mark_erased(&conn, "BC001", true, Globals::default())
-                .expect("--force passes the lifecycle gate; the volume holds nothing live");
+            cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC001",
+                true,
+                Globals::default(),
+            )
+            .expect("--force passes the lifecycle gate; the volume holds nothing live");
             assert_eq!(volume_status(&conn, vol_id), "erased");
             let rows: Vec<(String, Option<String>, String, String, String, String)> = conn
                 .prepare(
@@ -5409,8 +5686,14 @@ pub(crate) mod command_tests {
         #[test]
         fn force_overrides_a_cartridge_not_in_pending_erase() {
             let (conn, cart_id, _vol_id) = setup_cartridge("in_use", false);
-            cartridge_mark_erased(&conn, "BC001", true, Globals::default())
-                .expect("--force must override the pending_erase precondition");
+            cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC001",
+                true,
+                Globals::default(),
+            )
+            .expect("--force must override the pending_erase precondition");
             assert_eq!(cartridge_status(&conn, cart_id), "available");
         }
 
@@ -5421,6 +5704,7 @@ pub(crate) mod command_tests {
             let (conn, cart_id, _vol_id) = setup_cartridge("in_use", false);
             cartridge_mark_erased(
                 &conn,
+                &crate::config::Config::default(),
                 "BC001",
                 false,
                 Globals {
@@ -5437,6 +5721,7 @@ pub(crate) mod command_tests {
             let (conn, cart_id, vol_id) = setup_cartridge("in_use", true);
             cartridge_mark_erased(
                 &conn,
+                &crate::config::Config::default(),
                 "BC001",
                 false,
                 Globals {
@@ -5469,6 +5754,8 @@ pub(crate) mod command_tests {
                 "BC001",
                 "retired_permanent",
                 &["L6-0001".to_string(), "L6-0002".to_string()],
+                &[],
+                &[],
             );
             assert_eq!(facts.len(), 3, "the status line plus one per volume");
             assert!(facts[0].contains("retired_permanent"));
@@ -5498,7 +5785,7 @@ pub(crate) mod command_tests {
         /// moved on -- is just the status line, not a phantom entry.
         #[test]
         fn mark_erased_consent_facts_with_no_volumes_is_just_the_status_line() {
-            let facts = mark_erased_consent_facts("BC001", "in_use", &[]);
+            let facts = mark_erased_consent_facts("BC001", "in_use", &[], &[], &[]);
             assert_eq!(facts.len(), 1);
         }
 
@@ -5513,8 +5800,14 @@ pub(crate) mod command_tests {
         #[test]
         fn refusal_message_names_the_cartridge_being_marked_erased() {
             let (conn, _cart_id, _vol_id) = setup_cartridge("in_use", true);
-            let err = cartridge_mark_erased(&conn, "BC001", false, Globals::default())
-                .expect_err("non-interactive with no consent must refuse");
+            let err = cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC001",
+                false,
+                Globals::default(),
+            )
+            .expect_err("non-interactive with no consent must refuse");
             assert!(err.to_string().contains("BC001"));
         }
 
@@ -5533,8 +5826,14 @@ pub(crate) mod command_tests {
         #[test]
         fn retired_permanent_is_refused_and_never_becomes_available() {
             let (conn, cart_id, vol_id) = setup_cartridge("retired_permanent", true);
-            let err = cartridge_mark_erased(&conn, "BC001", false, Globals::default())
-                .expect_err("a retired_permanent cartridge must refuse mark-erased outright");
+            let err = cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC001",
+                false,
+                Globals::default(),
+            )
+            .expect_err("a retired_permanent cartridge must refuse mark-erased outright");
             assert_eq!(
                 cartridge_status(&conn, cart_id),
                 "retired_permanent",
@@ -5561,6 +5860,7 @@ pub(crate) mod command_tests {
             let (conn, cart_id, _vol_id) = setup_cartridge("retired_permanent", false);
             let err = cartridge_mark_erased(
                 &conn,
+                &crate::config::Config::default(),
                 "BC001",
                 true,
                 Globals {
@@ -5607,8 +5907,14 @@ pub(crate) mod command_tests {
         #[test]
         fn mark_erased_refuses_at_tier3_when_force_would_discard_a_last_copy() {
             let (conn, cart_id, vol_id) = setup_sealed_for_mark_erased(false);
-            let err = cartridge_mark_erased(&conn, "BC-RET", true, Globals::default())
-                .expect_err("--force must not defeat ADR-0008 Tier 3 (issue #289)");
+            let err = cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC-RET",
+                true,
+                Globals::default(),
+            )
+            .expect_err("--force must not defeat ADR-0008 Tier 3 (issue #289)");
             let msg = err.to_string();
             assert!(msg.contains("LAST eligible copy"), "got: {msg}");
             assert!(
@@ -5638,6 +5944,7 @@ pub(crate) mod command_tests {
             let (conn, cart_id, vol_id) = setup_sealed_for_mark_erased(false);
             let err = cartridge_mark_erased(
                 &conn,
+                &crate::config::Config::default(),
                 "BC-RET",
                 false,
                 Globals {
@@ -5656,6 +5963,46 @@ pub(crate) mod command_tests {
             assert_eq!(volume_status(&conn, vol_id), "sealed");
         }
 
+        /// ADR-0012 item 365 (Q21, review 15 G1-3): `mark-erased` of a
+        /// cartridge that is not `pending_erase` asks with the below-policy
+        /// facts `cartridge retire` and `volume retire` show: the unit left
+        /// with one copy against a floor of two is named in the tier, and in
+        /// the consent's facts.
+        #[test]
+        fn mark_erased_tier_two_carries_the_below_policy_facts() {
+            let (conn, _cart_id, _vol_id) = setup_sealed_for_mark_erased(true);
+            let mut config = Config::default();
+            config.defaults.min_copies = 2;
+            let erase =
+                crate::destructive::cartridge::plan_mark_erased(&conn, "BC-RET", false).unwrap();
+            let Tier::Two { below_policy } = erase.tier(&conn, &config).unwrap() else {
+                panic!("an in_use cartridge asks");
+            };
+            assert!(
+                below_policy
+                    .iter()
+                    .any(|f| f.contains("unit \"unitA\"") && f.contains("below its policy of 2")),
+                "{below_policy:?}"
+            );
+            let facts = mark_erased_consent_facts(
+                "BC-RET",
+                &erase.status,
+                &erase.volume_labels,
+                &erase.at_risk,
+                &below_policy,
+            );
+            assert!(
+                facts.iter().any(|f| f.contains("below its policy of 2")),
+                "{facts:?}"
+            );
+            // The control: a floor of one is met, and nothing is below it.
+            config.defaults.min_copies = 1;
+            let Tier::Two { below_policy } = erase.tier(&conn, &config).unwrap() else {
+                panic!("an in_use cartridge asks");
+            };
+            assert!(below_policy.is_empty(), "{below_policy:?}");
+        }
+
         /// The positive control for the refusal itself (issue #289):
         /// without a second eligible copy, (a)/(b) above cannot distinguish
         /// "the floor fired correctly" from "this command now refuses
@@ -5666,8 +6013,14 @@ pub(crate) mod command_tests {
         #[test]
         fn mark_erased_succeeds_when_another_eligible_copy_exists() {
             let (conn, cart_id, vol_id) = setup_sealed_for_mark_erased(true);
-            cartridge_mark_erased(&conn, "BC-RET", true, Globals::default())
-                .expect("a real other copy must let the floor pass through (issue #289)");
+            cartridge_mark_erased(
+                &conn,
+                &crate::config::Config::default(),
+                "BC-RET",
+                true,
+                Globals::default(),
+            )
+            .expect("a real other copy must let the floor pass through (issue #289)");
             assert_eq!(cartridge_status(&conn, cart_id), "available");
             assert_eq!(volume_status(&conn, vol_id), "erased");
         }

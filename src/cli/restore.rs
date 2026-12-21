@@ -322,7 +322,7 @@ pub enum RestoreCommands {
         ///
         /// Refuse unless the tape's own reported label matches (wrong-tape
         /// guard) — not a database lookup
-        #[arg(long = "from")]
+        #[arg(long = "from", visible_alias = "label")]
         from: Option<String>,
         /// Dump only the files at these tape positions (comma-separated or repeated).
         ///

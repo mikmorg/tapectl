@@ -987,6 +987,13 @@ does not invent new units; it finds directories that already carry a dotfile,
 registering any the catalog does not know and updating the path of any that
 moved (for example after the catalog was lost, or on a new host).
 
+Both exit 1 when something was left out, so a script sees it (2.5.0): `init-bulk`
+when a folder was refused or failed (a folder already registered as the unit at
+its path, as on a re-run, is not a refusal), `discover` when a folder was refused
+or failed. A watch root `discover` skips (not a directory, as when its disk is
+unmounted) is named but does not change the exit status. Each is named in the
+output; the rest are registered either way.
+
 **Leaving files out.** Exclude patterns come from `[defaults] global_excludes`
 in config.toml (`init` writes an empty list: nothing is left out by default, ADR-0012 item 252)
 plus the `[excludes] patterns` list in a unit's dotfile. Matching ignores case.
@@ -1116,10 +1123,8 @@ rewritten from another copy (`volume read-slices`), not from staging. When the
 data matters, have every copy read back in full before its release: pass
 `--full-confirm` to the run and to each `volume write` after it. Each full
 readback takes about as long as its write (~2.3 h on a full LTO-6).
-`--full-confirm-first` reads the run's first copy back in full and the others
-quickly; a run writes one copy today, so it reads back the same copy
-`--full-confirm` does, and the two cannot be given together (ADR-0012,
-2026-10-07).
+(`--full-confirm-first`, which read back the same one copy, is removed in
+2.5.0, ADR-0012 item 365: it is now an unknown argument.)
 
 **Taking a collection out.** `collection remove movies` takes its table out of
 `config.toml`. Its units stay registered and untouched, with their versions,
@@ -3618,6 +3623,13 @@ tells you what you're trusting. `report verify-status` before the fact remains
 the right way to check coverage across the fleet, not just at the one volume
 you're about to retire.
 
+A version the retirement would leave below its policy is named in the prompt,
+and, since 2.5.0, in `--dry-run` too, whose `--json` says whether the real run
+would ask (`would_ask`); `cartridge retire --dry-run` does the same, and
+`cartridge mark-erased` of a cartridge that is not `pending_erase` names those
+versions in its prompt and its dry run. A retirement's `--json` names the
+cartridge it freed for erasing as `cartridge_freed` (null when none).
+
 A `volume retire` can be taken back while the cartridge is not yet erased:
 
 ```bash
@@ -3917,7 +3929,14 @@ hands. In order, it:
    version in service has another copy. For a tapectl tape whose volume the catalog
    does not hold, it says so, and names `tapectl catalog rebuild --from-volume`:
    after a `db import` of an older backup, that is this catalog's own newest
-   tape. `--dry-run` stops here and prints the label to confirm with.
+   tape. A tape whose File 0 gives no uuid and whose chip serial no cartridge
+   carries is refused, untouched, while a cartridge the catalog knows by
+   barcode alone (no serial recorded or claimed) holds a volume it has not
+   given up: the tape may be that cartridge. The refusal names each such
+   cartridge and `tapectl cartridge edit <barcode> --serial <chip>` to record
+   which it is (2.5.0). The blank-tape check of step 1 finds a cartridge by an
+   operator's claimed serial too. `--dry-run` stops here and prints the label
+   to confirm with.
 3. **asks for the volume's label** to be typed: the one File 0 names, or, when
    File 0 is damaged, the one its seal names (for a tape tapectl did not write,
    its chip serial). The question names whose volume
@@ -3964,6 +3983,7 @@ tapectl location add offsite-vault -d "the bank's safe deposit box"   # a place 
 tapectl cartridge list --location offsite-vault
 tapectl cartridge info L6-0001
 tapectl cartridge edit L6-0001 --generation LTO-5  # the registration was wrong about the medium
+tapectl cartridge edit L6-0001 --capacity 2500G    # the registration was wrong about its capacity
 tapectl cartridge move L6-0001 --to offsite-vault   # the cartridge and every volume on it
 tapectl cartridge retire L6-0001            # worn out or too many errors: never write it again
 tapectl cartridge unretire L6-0001          # you were wrong about the medium; undo the retire
@@ -4022,6 +4042,12 @@ and gets re-defaulted to the new generation's; if it differs — you passed
 `--capacity`, or a virtual drive's `capacity_override` was baked in — it is left
 alone. Either way the command tells you which happened and why, so you never
 have to infer it.
+
+`cartridge edit --capacity <SIZE>` corrects the recorded nominal capacity by
+itself (2.5.0): a Tier-1 row-only correction with its audit row, never a
+volume's capacity, and not given with `--generation`. `cartridge register`
+echoes the capacity it parsed, in bytes, given or defaulted
+(`2.5 TB (2500000000000 bytes), the LTO-6 default`), so a typo shows at once.
 
 If the catalog was rebuilt since the retirement, the events rows that recorded
 the prior statuses may be gone. `unretire` then restores the cartridge to

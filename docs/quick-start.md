@@ -136,8 +136,8 @@ verify it with: tapectl config check
 4. Keys: the operator's keys and the escrow identity
   The operator's name [alice]:
   made the operator "alice", with a primary and a backup key pair in ~/.tapectl/keys
-  the escrow identity is the one key that reads every tape if everything else is lost; setup mints a new one unless you already have one to adopt
-  Mint a new escrow identity? [Y/n]:
+  the escrow identity is the one key that reads every tape if everything else is lost. Minting one shows its secret once, to copy onto paper by hand: have paper and a pen ready before you say yes. Or adopt the public key of one you already hold
+  Paper ready? Mint a new escrow identity now (its secret is shown once) [y/N]: y
 
 ================================================================================
   ESCROW IDENTITY GENERATED -- THIS SECRET IS SHOWN EXACTLY ONCE, RIGHT NOW

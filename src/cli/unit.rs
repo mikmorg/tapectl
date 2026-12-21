@@ -38,6 +38,9 @@ pub enum UnitCommands {
     ///
     /// Each is registered as `unit init` registers it; one that cannot be is
     /// skipped and named, and the others are registered.
+    ///
+    /// Exit status: 0 = every folder registered, or already the unit at its
+    /// path; 1 = a folder was refused or failed (each is named).
     InitBulk {
         /// The directory whose subdirectories become units
         path: String,
@@ -116,6 +119,10 @@ pub enum UnitCommands {
     ///
     /// Scans `[discovery] watch_roots` for unit dotfiles: a new one is
     /// registered, a moved one updated, and the rest left unchanged.
+    ///
+    /// Exit status: 0 = a clean scan; 1 = a unit's folder was refused or
+    /// failed (each is named). A watch root that is skipped (not a
+    /// directory, as when unmounted) is named and is not a refusal.
     Discover,
 
     /// Check a unit's files against the newest staged version's checksums
@@ -329,6 +336,7 @@ pub fn run(
             let results = crate::unit::init_bulk(conn, config, path, tenant, tag)?;
             let mut success = 0;
             let mut failed = 0;
+            let mut refused = false;
             // Q71: the text's per-folder lines, as a new `units` key.
             let mut listed = Vec::new();
             for (dir, result) in &results {
@@ -350,6 +358,12 @@ pub fn run(
                             println!("  skip: {dir}: {e}");
                         }
                         failed += 1;
+                        // ADR-0012 item 365 (Q13, review 15 UX2-1): a folder
+                        // that is already the unit at its path is a re-run's
+                        // skip, not a refusal.
+                        if queries::get_unit_by_path(conn, dir)?.is_none() {
+                            refused = true;
+                        }
                     }
                 }
             }
@@ -362,6 +376,9 @@ pub fn run(
                     "{} created, {failed} skipped",
                     crate::render::plural(success, "unit", "units")
                 );
+            }
+            if refused {
+                return Ok(crate::error::EXIT_WARNING);
             }
         }
 
@@ -577,6 +594,11 @@ pub fn run(
                 for err in &report.errors {
                     println!("  error: {err}");
                 }
+            }
+            // ADR-0012 item 365 (Q13, review 15 UX2-1): a folder refused or
+            // failed is not a clean scan. A skipped watch root stays advisory.
+            if !report.errors.is_empty() {
+                return Ok(crate::error::EXIT_WARNING);
             }
         }
 
@@ -2057,6 +2079,87 @@ mod checksum_mode_tests {
         for u in units {
             assert_eq!(u.checksum_mode, "sha256", "unit {}", u.name);
         }
+    }
+
+    /// ADR-0012 item 365 (Q13, review 15 UX2-1): `unit init-bulk` exits 1
+    /// when a folder was refused or errored, and 0 when every folder was
+    /// registered or already is the unit at its path (a re-run).
+    #[test]
+    fn unit_init_bulk_exits_1_when_a_folder_is_refused() {
+        let (conn, _tmp, paths) = harness();
+        // Not under TempDir's dot-led `.tmpXXX`: a unit name may not have one.
+        let tmp = tempfile::Builder::new().prefix("bulk").tempdir().unwrap();
+        let parent = tmp.path().join("bulk");
+        for d in ["one", "two"] {
+            std::fs::create_dir_all(parent.join(d)).unwrap();
+        }
+        let mut config = Config::default();
+        config.defaults.checksum_mode = "sha256".into();
+        let bulk = || UnitCommands::InitBulk {
+            path: parent.to_string_lossy().to_string(),
+            tenant: "alice".into(),
+            tag: vec![],
+        };
+        let code = run(&conn, &paths, &config, &bulk(), Globals::default()).unwrap();
+        assert_eq!(code, crate::error::EXIT_SUCCESS, "both registered");
+        let code = run(&conn, &paths, &config, &bulk(), Globals::default()).unwrap();
+        assert_eq!(
+            code,
+            crate::error::EXIT_SUCCESS,
+            "a re-run: both are units already"
+        );
+        // A third folder that carries a dotfile the catalog never saw is
+        // refused by name.
+        std::fs::create_dir_all(parent.join("three")).unwrap();
+        std::fs::write(parent.join("three/.tapectl-unit.toml"), "not toml [").unwrap();
+        let code = run(&conn, &paths, &config, &bulk(), Globals::default()).unwrap();
+        assert_eq!(code, crate::error::EXIT_WARNING, "a folder refused");
+    }
+
+    /// ADR-0012 item 365 (Q13, review 15 UX2-1): `unit discover` exits 1
+    /// when a folder was refused or errored, and 0 on a clean scan; a
+    /// skipped watch root alone stays advisory (exit 0).
+    #[test]
+    fn unit_discover_exits_1_when_a_folder_is_refused() {
+        let (conn, tmp, paths) = harness();
+        let roots = tmp.path().join("roots");
+        std::fs::create_dir_all(&roots).unwrap();
+        let mut config = Config::default();
+        config.discovery.watch_roots = vec![roots.to_string_lossy().to_string()];
+        let code = run(
+            &conn,
+            &paths,
+            &config,
+            &UnitCommands::Discover,
+            Globals::default(),
+        )
+        .unwrap();
+        assert_eq!(code, crate::error::EXIT_SUCCESS, "a clean scan");
+        config
+            .discovery
+            .watch_roots
+            .push(tmp.path().join("unmounted").to_string_lossy().to_string());
+        let code = run(
+            &conn,
+            &paths,
+            &config,
+            &UnitCommands::Discover,
+            Globals::default(),
+        )
+        .unwrap();
+        assert_eq!(code, crate::error::EXIT_SUCCESS, "a root skipped alone");
+        let bad = roots.join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join(".tapectl-unit.toml"), "not = [valid toml").unwrap();
+        let code = run(
+            &conn,
+            &paths,
+            &config,
+            &UnitCommands::Discover,
+            Globals::default(),
+        )
+        .unwrap();
+        assert_eq!(code, crate::error::EXIT_WARNING, "a folder refused");
     }
 
     /// Adoption by `unit discover`: a dotfile with no `[policy]

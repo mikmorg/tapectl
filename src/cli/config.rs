@@ -1007,7 +1007,13 @@ fn inherited_level_note(
         return None;
     }
     let algorithm = compression.unwrap_or(&cfg.defaults.compression);
-    let level = level.or(cfg.defaults.compression_level);
+    // Item 365 (Q18): a set that names its algorithm takes its own level or
+    // that algorithm's default, never `[defaults]`'s level.
+    let level = if compression.is_some() {
+        level
+    } else {
+        level.or(cfg.defaults.compression_level)
+    };
     let problem = crate::config::level_problem(algorithm, level)?;
     Some(format!(
         "{what}: {problem} (one of the two is [defaults]'s); `stage create` refuses a unit of \
@@ -1235,34 +1241,55 @@ mod tests {
 
     /// Review 15 SC3-4: a level inherited from another layer is judged
     /// against the algorithm it ends up with, as `stage create` judges it,
-    /// in the file's tables and in the catalog's rows.
+    /// in the file's tables and in the catalog's rows. Since ADR-0012 item
+    /// 365 (Q18) a set that names its own algorithm and no level packs at
+    /// that algorithm's default, so only a level a set names under
+    /// `[defaults]`' algorithm can still disagree.
     #[test]
     fn config_check_notes_a_level_another_layer_set_for_another_algorithm() {
+        let mut cfg = crate::config::Config::default();
+        cfg.defaults.compression = "gzip".into();
+        cfg.defaults.compression_level = None;
+        cfg.archive_sets
+            .push(set_table("name = \"high\"\ncompression_level = 15"));
+        cfg.archive_sets
+            .push(set_table("name = \"low\"\ncompression_level = 5"));
+        let conn = catalog_with_set("rowset", ", compression_level", ", 12");
+        let notes = check_notes(Some(&conn), &cfg);
+        let high = notes
+            .iter()
+            .find(|n| n.contains("\"high\"") && n.contains("compression_level"))
+            .unwrap_or_else(|| panic!("{notes:?}"));
+        assert!(high.contains("outside gzip's levels"), "{high}");
+        assert!(high.contains("stage create"), "{high}");
+        let row = notes
+            .iter()
+            .find(|n| n.contains("\"rowset\"") && n.contains("compression_level"))
+            .unwrap_or_else(|| panic!("{notes:?}"));
+        assert!(row.contains("outside gzip's levels"), "{row}");
+        assert!(
+            !notes
+                .iter()
+                .any(|n| n.contains("\"low\"") && n.contains("compression_level")),
+            "gzip at 5 packs: {notes:?}"
+        );
+    }
+
+    /// ADR-0012 item 365 (Q18): `[defaults]` zstd 19 under a set that names
+    /// gzip alone (a table or a row) is gzip at its default, which packs:
+    /// nothing to note.
+    #[test]
+    fn config_check_does_not_note_an_algorithm_named_without_a_level() {
         let mut cfg = crate::config::Config::default();
         cfg.defaults.compression = "zstd".into();
         cfg.defaults.compression_level = Some(19);
         cfg.archive_sets
             .push(set_table("name = \"fast\"\ncompression = \"gzip\""));
-        cfg.archive_sets
-            .push(set_table("name = \"same\"\ncompression = \"zstd\""));
         let conn = catalog_with_set("rowset", ", compression", ", 'xz'");
         let notes = check_notes(Some(&conn), &cfg);
-        let fast = notes
-            .iter()
-            .find(|n| n.contains("\"fast\"") && n.contains("compression_level"))
-            .unwrap_or_else(|| panic!("{notes:?}"));
-        assert!(fast.contains("outside gzip's levels"), "{fast}");
-        assert!(fast.contains("stage create"), "{fast}");
-        let row = notes
-            .iter()
-            .find(|n| n.contains("\"rowset\"") && n.contains("compression_level"))
-            .unwrap_or_else(|| panic!("{notes:?}"));
-        assert!(row.contains("outside xz's levels"), "{row}");
         assert!(
-            !notes
-                .iter()
-                .any(|n| n.contains("\"same\"") && n.contains("compression_level")),
-            "zstd at 19 packs: {notes:?}"
+            !notes.iter().any(|n| n.contains("compression_level")),
+            "{notes:?}"
         );
     }
 

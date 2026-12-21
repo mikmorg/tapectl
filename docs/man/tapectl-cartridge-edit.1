@@ -2,15 +2,15 @@
 .el .ds Aq '
 .TH tapectl-cartridge-edit 1  "tapectl-cartridge-edit " 
 .SH NAME
-tapectl\-cartridge\-edit \- Correct a registered cartridge\*(Aqs generation and/or its claimed serial
+tapectl\-cartridge\-edit \- Correct a registered cartridge\*(Aqs generation, capacity or claimed serial
 .SH SYNOPSIS
-\fBtapectl cartridge edit\fR [\fB\-\-generation\fR] [\fB\-\-json\fR] [\fB\-n\fR|\fB\-\-dry\-run\fR] [\fB\-\-serial\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-config\fR] [\fB\-\-home\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fICARTRIDGE\fR> 
+\fBtapectl cartridge edit\fR [\fB\-\-generation\fR] [\fB\-\-json\fR] [\fB\-n\fR|\fB\-\-dry\-run\fR] [\fB\-\-serial\fR] [\fB\-\-capacity\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-config\fR] [\fB\-\-home\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fICARTRIDGE\fR> 
 .SH DESCRIPTION
-Correct a registered cartridge\*(Aqs generation and/or its claimed serial
+Correct a registered cartridge\*(Aqs generation, capacity or claimed serial
 .PP
 ADR\-0012, *Rulings recorded as consequences*: "`cartridge edit \-\-generation` corrects a wrong generation (Tier 1: it is a fact correction, and the wrong\-medium check at the next init still applies)." Tier 1 under ADR\-0008 — no prompt, no `\-\-force`, no `\-\-yes`, and it applies to every status, `retired_permanent` included. This edits only the cartridge\*(Aqs record: it never changes the generation or capacity of a volume on it (ADR\-0010 decision 3: capacity is decided once at init and stored on the volume).
 .PP
-`\-\-serial` is a SEPARATE, independently gated correction (ADR\-0012 amendment, 2026\-09\-16): gating is per\-flag, not per\-command, because `\-\-generation` is a fact correction (Tier 1) while `\-\-serial` is a claim about IDENTITY (Tier 2: it asks for consent). It writes only the claimed serial, never the chip\-confirmed `serial_number`, which no operator command may ever touch. At least one of `\-\-generation`/`\-\-serial` must be given; both may be given in one call, and each is gated independently.
+`\-\-serial` is a SEPARATE, independently gated correction (ADR\-0012 amendment, 2026\-09\-16): gating is per\-flag, not per\-command, because `\-\-generation` is a fact correction (Tier 1) while `\-\-serial` is a claim about IDENTITY (Tier 2: it asks for consent). It writes only the claimed serial, never the chip\-confirmed `serial_number`, which no operator command may ever touch. At least one of `\-\-generation`/`\-\-capacity`/`\-\-serial` must be given; each is gated independently. `\-\-capacity` (Tier 1) corrects the recorded nominal capacity alone; it cannot be given with `\-\-generation`, which re\-defaults it.
 .PP
 Exit status: 0 = done; 2 = an error or a refusal; 75 = the catalog was busy.
 .SH OPTIONS
@@ -22,6 +22,11 @@ The cartridge\*(Aqs corrected generation (e.g. LTO\-5, LTO\-6, LTO\-7\-M8)
 Correct the OPERATOR\-claimed serial (never the chip\-confirmed one).
 
 Tier 2 under ADR\-0008: it asks for consent (the global `\-\-yes` gives it), unlike `\-\-generation` above.
+.TP
+\fB\-\-capacity\fR \fI<SIZE>\fR
+Correct the cartridge\*(Aqs recorded nominal capacity (e.g. 2500G, 2.5T)
+
+Tier 1, a row\-only fact correction (ADR\-0012 item 365, Q8): the cartridge\*(Aqs record alone. It never changes the capacity of a volume on it, which was decided at its `volume init` (ADR\-0010).
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)

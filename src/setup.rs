@@ -526,6 +526,17 @@ impl Ask<'_> {
     }
 }
 
+/// What step 4's question settled (ADR-0012 item 365, Q22).
+#[derive(Debug, PartialEq, Eq)]
+enum EscrowChoice {
+    /// Mint a new escrow identity.
+    Mint,
+    /// Adopt this public key (or `.pub` file).
+    Adopt(String),
+    /// Neither, this run.
+    NotNow,
+}
+
 struct Setup<'a> {
     startup: &'a Startup,
     paths: &'a TapectlPaths,
@@ -957,6 +968,38 @@ const WEEKLY_BACKUP_TIMER: &str = "# Written by `tapectl setup`.\n\
      [Install]\n\
      WantedBy=timers.target\n";
 
+/// How many dated copies the backup service keeps (`db backup DIR --keep
+/// 14`; ADR-0012 item 365, Q14): two weeks of the daily timer.
+const BACKUP_KEEP: &str = " --keep 14";
+
+/// The backup service's text, from its rendered words; `keep` is
+/// [`BACKUP_KEEP`], or empty for the text setup wrote before item 365.
+fn backup_service(env: &str, exe: &str, backup: &str, keep: &str) -> String {
+    format!(
+        "# Written by `tapectl setup`.\n\
+         [Unit]\n\
+         Description=tapectl catalog backup (db backup to {backup}, no tape)\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         {env}\
+         ExecStart={exe} db backup {backup}{keep}\n\
+         # 75: the catalog was busy; the next run backs it up.\n\
+         SuccessExitStatus=75\n"
+    )
+}
+
+/// The service text with `--keep 14`, when `old` is, byte for byte, the
+/// backup service an earlier setup wrote without it (ADR-0012 item 365,
+/// Q14), for the home `env` names; `None` for any other text, which is the
+/// operator's and is left as it is.
+fn backup_service_with_keep(old: &str, env: &str) -> Option<String> {
+    let line = old.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+    let (exe, backup) = line.split_once(" db backup ")?;
+    (backup_service(env, exe, backup, "") == old)
+        .then(|| backup_service(env, exe, backup, BACKUP_KEEP))
+}
+
 /// The four user unit files: name and text.
 pub fn unit_files(
     exe: &Path,
@@ -969,18 +1012,7 @@ pub fn unit_files(
     vec![
         (
             UNIT_FILES[0],
-            format!(
-                "# Written by `tapectl setup`.\n\
-                 [Unit]\n\
-                 Description=tapectl catalog backup (db backup to {backup}, no tape)\n\
-                 \n\
-                 [Service]\n\
-                 Type=oneshot\n\
-                 {env}\
-                 ExecStart={exe} db backup {backup}\n\
-                 # 75: the catalog was busy; the next run backs it up.\n\
-                 SuccessExitStatus=75\n"
-            ),
+            backup_service(&env, &exe, &backup, BACKUP_KEEP),
         ),
         (UNIT_FILES[1], BACKUP_TIMER.to_string()),
         (
@@ -1439,24 +1471,18 @@ impl Setup<'_> {
                         .to_string(),
                 ));
             }
-            None => {
-                println!(
-                    "  the escrow identity is the one key that reads every tape if everything \
-                     else is lost; setup mints a new one unless you already have one to adopt"
-                );
-                if self.ask.confirm("Mint a new escrow identity?", true)? {
-                    None
-                } else {
-                    self.ask
-                        .text(
-                            "The escrow public key to adopt (age1pq1…, or a .pub file)",
-                            None,
-                            "--escrow-public-key KEY_OR_FILE",
-                        )?
-                        .map(|v| crate::crypto::keys::read_or_parse_public_key(&v))
-                        .transpose()?
+            None => match self.ask_escrow()? {
+                EscrowChoice::Mint => None,
+                EscrowChoice::Adopt(v) => Some(crate::crypto::keys::read_or_parse_public_key(&v)?),
+                EscrowChoice::NotNow => {
+                    println!(
+                        "  not done: no escrow identity yet; run `tapectl setup` again when \
+                         you have paper ready, or with --escrow-public-key KEY_OR_FILE"
+                    );
+                    self.not_done.push("escrow identity not made (step 4)");
+                    return Ok(());
                 }
-            }
+            },
         };
         if self.dry() {
             match adopt {
@@ -1511,6 +1537,39 @@ impl Setup<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Step 4's question (ADR-0012 item 365, Q22, review 15 G5-4): the
+    /// escrow identity is minted only on a typed yes once paper is ready;
+    /// Enter is no, then the offer to adopt one already held, whose Enter is
+    /// no too: nothing is made, and a later run asks again. A dry run takes
+    /// the mint, to show it.
+    fn ask_escrow(&mut self) -> Result<EscrowChoice> {
+        println!(
+            "  the escrow identity is the one key that reads every tape if everything else is \
+             lost. Minting one shows its secret once, to copy onto paper by hand: have paper \
+             and a pen ready before you say yes. Or adopt the public key of one you already hold"
+        );
+        if self.ask.confirm(
+            "Paper ready? Mint a new escrow identity now (its secret is shown once)",
+            self.mode != Mode::Ask,
+        )? {
+            return Ok(EscrowChoice::Mint);
+        }
+        if !self.ask.confirm(
+            "Adopt the public key of an escrow identity you already hold?",
+            false,
+        )? {
+            return Ok(EscrowChoice::NotNow);
+        }
+        Ok(self
+            .ask
+            .text(
+                "The escrow public key to adopt (age1pq1…, or a .pub file)",
+                None,
+                "--escrow-public-key KEY_OR_FILE",
+            )?
+            .map_or(EscrowChoice::NotNow, EscrowChoice::Adopt))
     }
 
     // ── 5. Locations ─────────────────────────────────────────────────────
@@ -1888,38 +1947,66 @@ impl Setup<'_> {
         }
         if UNIT_FILES.iter().all(|f| dir.join(f).exists()) {
             self.timers_written = true;
+            // ADR-0012 item 365 (Q14): the backup service an earlier setup
+            // wrote, which kept every copy, keeps the newest 14; and (item
+            // 349, Q41) the weekly backup timer becomes the daily one. Each
+            // is replaced only when it is that setup's text byte for byte;
+            // the audit units are left.
+            let service = dir.join(UNIT_FILES[0]);
+            let env = tapectl_home.map(environment_line).unwrap_or_default();
+            let new_service = std::fs::read_to_string(&service)
+                .ok()
+                .and_then(|old| backup_service_with_keep(&old, &env));
             let timer = dir.join(UNIT_FILES[1]);
-            // ADR-0012 item 349 (Q41): the weekly backup timer an earlier
-            // setup wrote becomes the daily one; the other three are left.
-            if std::fs::read_to_string(&timer).is_ok_and(|t| t == WEEKLY_BACKUP_TIMER) {
-                if self.dry() {
-                    println!(
-                        "  would replace {}: the catalog backup runs weekly and would run daily",
-                        timer.display()
-                    );
-                    return Ok(());
-                }
-                std::fs::write(&timer, BACKUP_TIMER).map_err(|e| {
-                    TapectlError::Other(format!("could not write {}: {e}", timer.display()))
-                })?;
-                self.changed = true;
+            let weekly = std::fs::read_to_string(&timer).is_ok_and(|t| t == WEEKLY_BACKUP_TIMER);
+            let mut replaced = Vec::new();
+            if let Some(text) = &new_service {
+                replaced.push((
+                    service,
+                    text.as_str(),
+                    "the catalog backup kept every copy and now keeps the newest 14",
+                    "the catalog backup keeps every copy and would keep the newest 14",
+                ));
+            }
+            if weekly {
+                replaced.push((
+                    timer,
+                    BACKUP_TIMER,
+                    "the catalog backup ran weekly and now runs daily",
+                    "the catalog backup runs weekly and would run daily",
+                ));
+            }
+            if replaced.is_empty() {
                 println!(
-                    "  replaced {}: the catalog backup ran weekly and now runs daily",
-                    timer.display()
-                );
-                println!("  load it:");
-                println!(
-                    "    systemctl --user daemon-reload && systemctl --user restart \
-                     tapectl-backup.timer"
+                    "  already done: {} and {} in {}",
+                    UNIT_FILES[1],
+                    UNIT_FILES[3],
+                    dir.display()
                 );
                 return Ok(());
             }
-            println!(
-                "  already done: {} and {} in {}",
-                UNIT_FILES[1],
-                UNIT_FILES[3],
-                dir.display()
-            );
+            for (path, text, done, would) in &replaced {
+                if self.dry() {
+                    println!("  would replace {}: {would}", path.display());
+                    continue;
+                }
+                std::fs::write(path, text).map_err(|e| {
+                    TapectlError::Other(format!("could not write {}: {e}", path.display()))
+                })?;
+                self.changed = true;
+                println!("  replaced {}: {done}", path.display());
+            }
+            if !self.dry() {
+                println!("  load it:");
+                if weekly {
+                    println!(
+                        "    systemctl --user daemon-reload && systemctl --user restart \
+                         tapectl-backup.timer"
+                    );
+                } else {
+                    println!("    systemctl --user daemon-reload");
+                }
+            }
             return Ok(());
         }
         println!(
@@ -2424,9 +2511,10 @@ mod tests {
         );
         let names: Vec<&str> = files.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, UNIT_FILES);
+        // ADR-0012 item 365 (Q14): the daily copy keeps the newest 14.
         assert!(files[0]
             .1
-            .contains("ExecStart=/usr/local/bin/tapectl db backup /mnt/b\n"));
+            .contains("ExecStart=/usr/local/bin/tapectl db backup /mnt/b --keep 14\n"));
         assert!(files[2]
             .1
             .contains("ExecStart=/usr/local/bin/tapectl audit\n"));
@@ -2522,6 +2610,60 @@ mod tests {
             choose("n\n3\n/dev/tape/by-id/d-nst\n", &two[..1]),
             "/dev/tape/by-id/d-nst",
             "one drive declined: a relative answer is asked again"
+        );
+    }
+
+    /// ADR-0012 item 365 (Q22, review 15 G5-4): asked, Enter at the
+    /// escrow question means no, after "Paper ready?"; Enter again at the
+    /// adopt question leaves the identity for a later run, minted by nothing.
+    #[test]
+    fn enter_at_the_escrow_question_mints_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let startup =
+            crate::startup::resolve_from(Some(home.to_str().unwrap()), None, None, None, None)
+                .unwrap();
+        let args = SetupArgs::default();
+        let facts = Facts {
+            user: "friend".into(),
+            euid: 1000,
+            user_home: tmp.path().to_path_buf(),
+            groups: vec!["friend".into()],
+            path_var: std::ffi::OsString::new(),
+            unit_dir: tmp.path().join("units"),
+            by_id_dir: tmp.path().join("by-id"),
+            tapectl_exe: PathBuf::from("/usr/local/bin/tapectl"),
+            stdin_is_terminal: true,
+            linger: false,
+        };
+        let choose = |answers: &str| -> EscrowChoice {
+            let mut input = std::io::Cursor::new(answers.as_bytes().to_vec());
+            let mut setup = Setup {
+                escrow_key: None,
+                startup: &startup,
+                paths: &startup.paths,
+                args: &args,
+                mode: Mode::Ask,
+                facts: &facts,
+                ask: Ask {
+                    mode: Mode::Ask,
+                    input: &mut input,
+                },
+                conn: None,
+                changed: false,
+                check_failed: false,
+                sync_failed: false,
+                timers_written: false,
+                not_done: Vec::new(),
+            };
+            setup.ask_escrow().unwrap()
+        };
+        assert_eq!(choose("\n\n"), EscrowChoice::NotNow, "Enter, Enter");
+        assert_eq!(choose("n\nn\n"), EscrowChoice::NotNow);
+        assert_eq!(choose("y\n"), EscrowChoice::Mint, "typed y");
+        assert_eq!(
+            choose("\ny\n/some/escrow.pub\n"),
+            EscrowChoice::Adopt("/some/escrow.pub".into())
         );
     }
 

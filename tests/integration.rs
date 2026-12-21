@@ -406,6 +406,7 @@ fn test_cartridge_edit_generation_round_trip() {
             barcode: "L6-0001".to_string(),
             generation: Some("LTO-5".to_string()),
             serial: None,
+            capacity: None,
         },
         Globals {
             yes: true,
@@ -512,6 +513,7 @@ fn test_cartridge_edit_serial_round_trip() {
             barcode: "L6-0002".to_string(),
             generation: None,
             serial: Some("EW7VWMVKF6".to_string()),
+            capacity: None,
         },
         Globals::default(),
     );
@@ -528,6 +530,7 @@ fn test_cartridge_edit_serial_round_trip() {
             barcode: "L6-0002".to_string(),
             generation: None,
             serial: Some("EW7VWMVKF6".to_string()),
+            capacity: None,
         },
         Globals {
             yes: true,

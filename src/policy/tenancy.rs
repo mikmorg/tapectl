@@ -177,6 +177,124 @@ pub fn copies_unreadable_after_reassign(
     Ok(Some(n))
 }
 
+/// A staged set with slices still to write (ADR-0012 item 365, Q20): what
+/// `key rotate` and `tenant reassign` name, since a later write puts its
+/// slices on tape encrypted to the recipients it was staged for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedSet {
+    pub unit: String,
+    pub version: i64,
+    pub stage_set_id: i64,
+}
+
+/// The encrypted stage sets of `tenant_id`'s units (every tenant's when
+/// `None`) that are staging or staged with a slice not yet released, with
+/// their recipient lists.
+fn staged_sets_of(
+    conn: &Connection,
+    tenant_id: Option<i64>,
+) -> Result<Vec<(StagedSet, Option<String>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT u.name, sn.version, ss.id, ss.key_fingerprints
+         FROM stage_sets ss
+         JOIN snapshots sn ON sn.id = ss.snapshot_id
+         JOIN units u ON u.id = sn.unit_id
+         WHERE (?1 IS NULL OR u.tenant_id = ?1)
+           AND ss.status IN ('staging', 'staged')
+           AND ss.encrypted = 1
+           AND EXISTS (SELECT 1 FROM stage_slices sl
+                       WHERE sl.stage_set_id = ss.id AND sl.released_at IS NULL)
+         ORDER BY u.name, sn.version, ss.id",
+    )?;
+    let rows = stmt
+        .query_map(params![tenant_id], |r| {
+            Ok((
+                StagedSet {
+                    unit: r.get(0)?,
+                    version: r.get(1)?,
+                    stage_set_id: r.get(2)?,
+                },
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// `key rotate` (ADR-0012 item 365, Q20, review 15 B6-3): the staged sets
+/// whose recipients include one of `keys`, the keys being retired, of any
+/// tenant's units (the operator's keys are every set's recipients).
+/// Rotating does not re-encrypt them: written later, their slices still
+/// open with those keys.
+pub fn staged_sets_sealed_to(conn: &Connection, keys: &[String]) -> Result<Vec<StagedSet>> {
+    Ok(staged_sets_of(conn, None)?
+        .into_iter()
+        .filter(|(_, fps)| {
+            fps.as_deref()
+                .and_then(|f| serde_json::from_str::<Vec<String>>(f).ok())
+                .is_some_and(|list| list.iter().any(|k| keys.contains(k)))
+        })
+        .map(|(set, _)| set)
+        .collect())
+}
+
+/// `tenant reassign` (ADR-0012 item 365, Q20, review 15 B8-2): the staged
+/// sets of `from_tenant`'s units none of `to_tenant`'s keys opens, as
+/// [`copies_unreadable_after_reassign`] judges written copies; `None` when
+/// the catalog holds no key for `to_tenant` (not judged).
+pub fn staged_sets_unreadable_after_reassign(
+    conn: &Connection,
+    from_tenant: i64,
+    to_tenant: i64,
+) -> Result<Option<Vec<StagedSet>>> {
+    let keys = tenant_public_keys(conn, to_tenant)?;
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        staged_sets_of(conn, Some(from_tenant))?
+            .into_iter()
+            .filter(|(_, fps)| readable_by(fps.as_deref(), &keys) == Some(false))
+            .map(|(set, _)| set)
+            .collect(),
+    ))
+}
+
+/// The JSON of [`StagedSet`]s: `affected_staged_sets` in `key rotate` and
+/// `tenant reassign` (ADR-0012 item 365, Q20).
+pub fn staged_sets_json(sets: &[StagedSet]) -> serde_json::Value {
+    serde_json::Value::Array(
+        sets.iter()
+            .map(|s| {
+                serde_json::json!({"unit": s.unit, "version": s.version,
+                                   "stage_set_id": s.stage_set_id})
+            })
+            .collect(),
+    )
+}
+
+/// The text lines naming [`StagedSet`]s and how to re-stage each to the
+/// recipients a write would use now: `why` says what the old recipients are.
+pub fn staged_sets_lines(sets: &[StagedSet], why: &str) -> Vec<String> {
+    if sets.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "{} still staged {why}; a write puts {} on tape as staged. To re-stage one to the \
+         recipients a write would use now:",
+        crate::render::plural(sets.len() as i64, "set", "sets"),
+        if sets.len() == 1 { "it" } else { "them" }
+    )];
+    for s in sets {
+        lines.push(format!(
+            "  {} v{}: `tapectl stage clean --unit {} --version {} --force`, then `tapectl \
+             stage create {} --version {}`",
+            s.unit, s.version, s.unit, s.version, s.unit, s.version
+        ));
+    }
+    lines
+}
+
 /// The tenant the unit's dotfile names, with the dotfile's path, when the
 /// unit has a directory and a dotfile that reads. A unit with no dotfile
 /// (`dotfiles = false` collections) or an unreadable one has nothing to
@@ -276,6 +394,110 @@ mod tests {
             readable_by(Some(r#"["age1old"]"#), &[]),
             None,
             "a tenant the catalog holds no key for (a rebuilt catalog): not judged"
+        );
+    }
+
+    /// ADR-0012 item 365 (Q20, review 15 B6-3, B8-2): the staged sets with
+    /// slices still to write, of a tenant's units, that name a key (`key
+    /// rotate`'s retired keys), and those none of another tenant's keys
+    /// opens (`tenant reassign`'s destination). A set whose slices were all
+    /// released, a written copy's set and a cleaned one are not listed.
+    #[test]
+    fn the_staged_sets_a_rotate_or_a_reassign_leaves_behind_are_listed() {
+        let conn = crate::db::open_memory().unwrap();
+        for (name, key) in [("acme", "age1acme"), ("other", "age1other"), ("bare", "")] {
+            conn.execute(
+                "INSERT INTO tenants (name, is_operator, status) VALUES (?1, 0, 'active')",
+                params![name],
+            )
+            .unwrap();
+            if !key.is_empty() {
+                conn.execute(
+                    "INSERT INTO encryption_keys (tenant_id, alias, fingerprint, public_key)
+                     VALUES (last_insert_rowid(), ?1, ?1, ?2)",
+                    params![name, key],
+                )
+                .unwrap();
+            }
+        }
+        let id = |name: &str| -> i64 {
+            conn.query_row(
+                "SELECT id FROM tenants WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        conn.execute(
+            "INSERT INTO units (uuid, name, tenant_id, status) VALUES ('u', 'photos', ?1, 'active')",
+            params![id("acme")],
+        )
+        .unwrap();
+        let unit = conn.last_insert_rowid();
+        let set = |version: i64, status: &str, list: &str, released: bool| -> i64 {
+            conn.execute(
+                "INSERT INTO snapshots (unit_id, version, snapshot_type, status, source_path)
+                 VALUES (?1, ?2, 'full', 'current', '/src')",
+                params![unit, version],
+            )
+            .unwrap();
+            let snap = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO stage_sets (snapshot_id, status, slice_size, encrypted, key_fingerprints)
+                 VALUES (?1, ?2, 524288, 1, ?3)",
+                params![snap, status, list],
+            )
+            .unwrap();
+            let ss = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO stage_slices (stage_set_id, slice_number, size_bytes, encrypted_bytes,
+                    sha256_plain, sha256_encrypted, released_at)
+                 VALUES (?1, 1, 1, 1, 'p', 'e', CASE WHEN ?2 THEN datetime('now') END)",
+                params![ss, released],
+            )
+            .unwrap();
+            ss
+        };
+        let v1 = set(1, "staged", r#"["age1acme","age1op"]"#, false);
+        let _released = set(2, "staged", r#"["age1acme","age1op"]"#, true);
+        let _cleaned = set(3, "cleaned", r#"["age1acme","age1op"]"#, false);
+        let v4 = set(4, "staged", r#"["age1acme","age1other","age1op"]"#, false);
+
+        let rotated = staged_sets_sealed_to(&conn, &["age1acme".to_string()]).unwrap();
+        assert_eq!(
+            rotated,
+            [
+                StagedSet {
+                    unit: "photos".into(),
+                    version: 1,
+                    stage_set_id: v1
+                },
+                StagedSet {
+                    unit: "photos".into(),
+                    version: 4,
+                    stage_set_id: v4
+                },
+            ]
+        );
+        assert!(staged_sets_sealed_to(&conn, &["age1gone".to_string()])
+            .unwrap()
+            .is_empty());
+
+        let reassigned =
+            staged_sets_unreadable_after_reassign(&conn, id("acme"), id("other")).unwrap();
+        assert_eq!(
+            reassigned,
+            Some(vec![StagedSet {
+                unit: "photos".into(),
+                version: 1,
+                stage_set_id: v1
+            }]),
+            "only the set none of other's keys opens"
+        );
+        assert_eq!(
+            staged_sets_unreadable_after_reassign(&conn, id("acme"), id("bare")).unwrap(),
+            None,
+            "a destination the catalog holds no key for is not judged"
         );
     }
 

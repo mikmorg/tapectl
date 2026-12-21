@@ -666,11 +666,13 @@ If `--device` names a drive config.toml does not list, write paths refuse and
 show the paths they do know:
 
 ```text
-error: configuration error: no [[backends.lto]] entry has device_tape = <device> (configured: <path>, <path>)
+error: configuration error: no [[backends.lto]] entry has device_tape = <device> (configured: <name> = <path>, <name> = <path>)
 ```
 
 Name the drive by one of the listed paths, or add a backend for the one you
-meant. If the list reads `configured: none`, no drive is configured at all
+meant. A drive's name given to `--device` is not taken (2.5.0 says so, and
+names the path to give instead): `. "lto8" is a drive's name; --device takes
+its tape device path: --device <path>`. If the list reads `configured: none`, no drive is configured at all
 ([No drive configured](#no-drive-configured)).
 
 ### `device_sg` is not the drive `device_tape` names
@@ -1374,7 +1376,10 @@ error: unit "<unit>" is <size> bytes (<size, binary>), larger than the staging a
 The staging area is the staging filesystem's total size, not its free space
 (free space is the [staging-space check](#staging-space-asked-about)'s).
 `collection plan` and `collection run` refuse the same unit in the same words,
-saying it "can never be batched" where `stage create` says "nothing was staged".
+saying it "can never be batched" where `stage create` says "nothing was staged". Since
+2.5.0 they refuse that unit alone, on a `REFUSED (not archived)` line that begins "too
+large to stage", plan and write the collection's other units, and exit 1, as for a unit
+whose dotfile is refused; before, the whole plan failed with exit 2.
 
 ### `policy sets encrypt = false, which tapectl never honours`
 

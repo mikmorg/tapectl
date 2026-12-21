@@ -637,15 +637,16 @@ impl MarkErased {
     }
 
     /// ADR-0008 Tier 2 for a cartridge that is not `pending_erase` (the
-    /// lifecycle's checkpoint skipped); none for one that is, the expected
-    /// end of retire -> erase -> mark-erased.
-    pub(crate) fn tier(&self) -> Tier {
+    /// lifecycle's checkpoint skipped), with the below-policy facts `cartridge
+    /// retire` shows (ADR-0012 item 365, Q21, review 15 G1-3); none for one
+    /// that is, the expected end of retire -> erase -> mark-erased.
+    pub(crate) fn tier(&self, conn: &Connection, config: &Config) -> Result<Tier> {
         if self.status != "pending_erase" {
-            Tier::Two {
-                below_policy: Vec::new(),
-            }
+            Ok(Tier::Two {
+                below_policy: below_policy_facts(conn, config, &self.merged)?,
+            })
         } else {
-            Tier::One
+            Ok(Tier::One)
         }
     }
 }

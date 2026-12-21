@@ -237,6 +237,7 @@ fn cartridge_mark_erased_is_refused_while_a_session_holds_a_volume_on_it() {
 
     let err = cartridge_mark_erased(
         &f.conn,
+        &tapectl::config::Config::default(),
         BARCODE,
         true,
         Globals {
@@ -253,6 +254,7 @@ fn cartridge_mark_erased_is_refused_while_a_session_holds_a_volume_on_it() {
     drop(held);
     cartridge_mark_erased(
         &f.conn,
+        &tapectl::config::Config::default(),
         BARCODE,
         true,
         Globals {

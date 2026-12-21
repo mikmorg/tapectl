@@ -388,7 +388,13 @@ pub(crate) mod floor_read_again {
         retire_the_other_copy_before_the_commit(&db_file);
         // `--force`: the cartridge is `in_use`, so the Tier-2 prompt is
         // asked and answered.
-        let run = cartridge_mark_erased(&conn, "BC-RET", true, Globals::default());
+        let run = cartridge_mark_erased(
+            &conn,
+            &crate::config::Config::default(),
+            "BC-RET",
+            true,
+            Globals::default(),
+        );
         BEFORE_THE_COMMIT.with(|hook| hook.borrow_mut().take());
         let msg = run
             .expect_err("both last copies gone: the floor must be read again")
@@ -499,6 +505,7 @@ pub(crate) mod floor_read_again {
         // asked and answered.
         let run = cartridge_mark_erased(
             &conn,
+            &crate::config::Config::default(),
             "BC-RET",
             true,
             Globals {
@@ -593,7 +600,14 @@ pub(crate) mod floor_read_again {
         assert_eq!(status_of(&conn, "cartridges", cart), "retired_permanent");
 
         let (conn, _db, a, _, cart, _tmp) = world();
-        cartridge_mark_erased(&conn, "BC-RET", true, Globals::default()).unwrap();
+        cartridge_mark_erased(
+            &conn,
+            &crate::config::Config::default(),
+            "BC-RET",
+            true,
+            Globals::default(),
+        )
+        .unwrap();
         assert_eq!(status_of(&conn, "volumes", a), "erased");
         assert_eq!(status_of(&conn, "cartridges", cart), "available");
 
@@ -768,7 +782,14 @@ pub(crate) mod every_write_restates_the_status_it_read {
 
         let (conn, db_file, a, _, cart, _tmp) = world();
         before_the_commit_run(&db_file, unrelated);
-        cartridge_mark_erased(&conn, "BC-RET", true, Globals::default()).unwrap();
+        cartridge_mark_erased(
+            &conn,
+            &crate::config::Config::default(),
+            "BC-RET",
+            true,
+            Globals::default(),
+        )
+        .unwrap();
         take_the_hook();
         assert_eq!(status_of(&conn, "cartridges", cart), "available");
         assert_eq!(status_of(&conn, "volumes", a), "erased");
@@ -842,7 +863,14 @@ mod cartridge_mark_erased_consent {
              `free_cartridge_if_last_live`"
         );
 
-        cartridge_mark_erased(&conn, "BC-RET", false, Globals::default()).expect(
+        cartridge_mark_erased(
+            &conn,
+            &crate::config::Config::default(),
+            "BC-RET",
+            false,
+            Globals::default(),
+        )
+        .expect(
             "the ordinary pending_erase lifecycle must still complete after the Tier-3 \
              floor was made unconditional (issue #289)",
         );
@@ -866,7 +894,14 @@ pub(crate) mod volume_unretire_inverse {
     fn a_volume_whose_cartridge_was_marked_erased_is_refused() {
         let (conn, _, _) = setup("sealed");
         retire(&conn);
-        cartridge_mark_erased(&conn, BARCODE, true, Globals::default()).unwrap();
+        cartridge_mark_erased(
+            &conn,
+            &crate::config::Config::default(),
+            BARCODE,
+            true,
+            Globals::default(),
+        )
+        .unwrap();
         refused(&conn, "is erased");
     }
 

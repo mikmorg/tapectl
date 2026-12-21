@@ -39,6 +39,9 @@ tapectl db backup [OPTIONS] <PATH>
 - `--include-keys` — Also copy the private key directory, beside the backup
   
     Into a directory beside the backup named for it with its extension replaced by `.keys` (`db backup /mnt/usb/tapectl.db` copies the keys to `/mnt/usb/tapectl.keys/`). Off by default — the database alone is the common backup case. Private key material copied this way must be treated as secret wherever the destination ends up (USB stick, network share, cloud-synced folder, ...).
+- `--keep <N>` — After the copy, keep only the newest N dated backups in PATH
+  
+    PATH must be a directory. The copy just written counts first and is always kept; the older `tapectl-YYYYmmddTHHMMSSZ.db` copies beyond N are removed, each with its `.keys` directory, and named. Other files in the directory are never touched. Nothing is removed when the new copy fails its integrity check. `tapectl setup`'s backup timer runs it with `--keep 14`.
 
 **Examples**
 
@@ -47,6 +50,8 @@ tapectl db backup [OPTIONS] <PATH>
 tapectl db backup /mnt/backup/
 # A file of your naming, and the private keys beside it (secret)
 tapectl db backup /mnt/usb/tapectl.db --include-keys
+# A dated file, keeping the newest 14 dated copies in the directory
+tapectl db backup /mnt/backup/ --keep 14
 ```
 
 ### tapectl db fsck

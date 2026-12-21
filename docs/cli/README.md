@@ -166,7 +166,7 @@ definitions it parses. For what to *do* with them, start at the
 | &nbsp;&nbsp;[`cartridge retire`](cartridge.md#tapectl-cartridge-retire) | Retire a cartridge permanently — it must never be written again |
 | &nbsp;&nbsp;[`cartridge erase`](cartridge.md#tapectl-cartridge-erase) | Erase the tape in the drive, then read it back to prove it |
 | &nbsp;&nbsp;[`cartridge mark-erased`](cartridge.md#tapectl-cartridge-mark-erased) | Mark a cartridge as erased (available for reuse) |
-| &nbsp;&nbsp;[`cartridge edit`](cartridge.md#tapectl-cartridge-edit) | Correct a registered cartridge's generation and/or its claimed serial |
+| &nbsp;&nbsp;[`cartridge edit`](cartridge.md#tapectl-cartridge-edit) | Correct a registered cartridge's generation, capacity or claimed serial |
 | &nbsp;&nbsp;[`cartridge relabel`](cartridge.md#tapectl-cartridge-relabel) | Correct a cartridge's barcode label |
 | &nbsp;&nbsp;[`cartridge unretire`](cartridge.md#tapectl-cartridge-unretire) | Reverse a `cartridge retire`: the medium is fit after all |
 | &nbsp;&nbsp;[`cartridge journal`](cartridge.md#tapectl-cartridge-journal) | Show the MAM journal: every MAM read taken of a cartridge, verbatim |

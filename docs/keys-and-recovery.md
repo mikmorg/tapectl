@@ -136,6 +136,22 @@ rotated keys for "family": 2 deactivated, 2 new keys generated
 ```
 
 The new pair is named `<tenant>-rotated-primary-<N>` / `<tenant>-rotated-backup-<N>`.
+
+A rotation does not re-encrypt what is already staged. A staged set still holding
+slices to write keeps the recipients it was staged for, so a later `volume write`
+puts it on tape encrypted to the keys just retired. `key rotate` names each such
+set (and `--json` lists them as `affected_staged_sets`, each with its `unit`,
+`version` and `stage_set_id`); it does not refuse. If the rotation was because a
+key leaked, re-stage each one before it is written:
+
+```bash
+tapectl stage clean --unit photos --version 3 --force
+tapectl stage create photos --version 3
+```
+
+`tenant reassign` names the same way the staged sets none of the new tenant's
+keys opens, with the same JSON key.
+
 The old key files are **not deleted**. Old tapes stay encrypted to the old keys,
 and tapectl's own `restore` trial-decrypts with every `.age.key` file in `keys/`
 that belongs to the tenant or to the operator, active or deactivated. So after a
@@ -306,7 +322,19 @@ database backed up to /tmp/tour/backup/tapectl.db (520.0 KiB); private keys copi
 
 Given a directory, `db backup` writes a dated file in it,
 `tapectl-YYYYmmddTHHMMSSZ.db`, the name the daily backup timer uses, so the same
-command run after every write session keeps every backup. Given a file name, it
+command run after every write session keeps every backup. `--keep N` then keeps
+only the newest N dated copies in that directory: the copy just written counts
+first, each older one beyond N is removed with its `.keys` directory and named,
+other files are never touched, and nothing is removed when the new copy fails its
+integrity check. `--keep` needs a directory. The timer `tapectl setup` writes runs
+`db backup DIR --keep 14` (2.5.0; a setup run again replaces the unit an earlier
+setup wrote without it, and leaves one you edited):
+
+```text
+$ tapectl db backup /tmp/tour/backup --keep 2
+database backed up to /tmp/tour/backup/tapectl-20261122T020000Z.db (520.0 KiB); private keys not included — pass --include-keys to copy them
+--keep 2: removed 1 older backup (tapectl-20261121T020000Z.db)
+``` Given a file name, it
 writes that file. Either way it never overwrites: a file that is already there is
 refused, and nothing is written (1.9.0):
 

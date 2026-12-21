@@ -420,31 +420,25 @@ impl clap::Args for RunLabel {
     }
 }
 
-/// `collection run`'s readback choice (ADR-0012 2026-10-07 item 31).
+/// `collection run`'s readback choice (ADR-0012 2026-10-07 item 31; item
+/// 365 removed `--full-confirm-first`, which read back the same one copy).
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct RunConfirmArgs {
     /// Read every copy this run writes back in full after sealing it
     ///
     /// As `volume write --full-confirm`.
-    #[arg(long, conflicts_with = "full_confirm_first")]
-    pub full_confirm: bool,
-    /// Read the run's first copy back in full, the others quickly
-    ///
-    /// The one full readback to have before the run releases staging. A run
-    /// writes one copy today, so this reads back the same copy
-    /// `--full-confirm` does.
     #[arg(long)]
-    pub full_confirm_first: bool,
+    pub full_confirm: bool,
 }
 
 impl RunConfirmArgs {
     /// Which copies get the full readback.
     pub fn confirm(&self) -> collection::batch::RunConfirm {
         use collection::batch::RunConfirm;
-        match (self.full_confirm, self.full_confirm_first) {
-            (true, _) => RunConfirm::FullEvery,
-            (false, true) => RunConfirm::FullFirst,
-            (false, false) => RunConfirm::Quick,
+        if self.full_confirm {
+            RunConfirm::FullEvery
+        } else {
+            RunConfirm::Quick
         }
     }
 }
@@ -669,7 +663,11 @@ fn print_refused_plain(refused: &[RefusedUnit]) {
 /// One refused unit's line. A walk error's reason starts "unreadable: " and is
 /// not the dotfile's (item 358, Q88).
 fn refused_line(r: &RefusedUnit) -> String {
-    let why = if r.reason.starts_with("unreadable: ") {
+    // Item 365 (Q13): a unit too large to stage says so itself.
+    let why = if r.reason.starts_with("unreadable: ")
+        || r.reason
+            .starts_with(crate::collection::plan::TOO_LARGE_TO_STAGE)
+    {
         ""
     } else {
         "its dotfile was refused: "

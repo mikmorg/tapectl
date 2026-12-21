@@ -255,6 +255,24 @@ pub fn run(
                      `tapectl audit` judges them"
                 )),
             };
+            // ADR-0012 item 365 (Q20, review 15 B8-2): the staged sets the
+            // destination's keys cannot open, read before the move. Named,
+            // never refused: a write puts them on tape as staged.
+            let affected = crate::policy::tenancy::staged_sets_unreadable_after_reassign(
+                conn, src.id, dst.id,
+            )?;
+            let affected_json = affected
+                .as_deref()
+                .map(crate::policy::tenancy::staged_sets_json);
+            let affected_lines = affected
+                .as_deref()
+                .map(|sets| {
+                    crate::policy::tenancy::staged_sets_lines(
+                        sets,
+                        &format!("encrypted without any of \"{to}\"'s keys"),
+                    )
+                })
+                .unwrap_or_default();
             if dry_run {
                 let would_move: i64 = conn.query_row(
                     "SELECT COUNT(*) FROM units WHERE tenant_id = ?1",
@@ -264,7 +282,8 @@ pub fn run(
                 if json_output {
                     crate::render::print_json(&serde_json::json!({"from": source, "to": to,
                                            "units_moved": would_move, "dry_run": true,
-                                           "copies_unreadable_by_destination": unreadable}));
+                                           "copies_unreadable_by_destination": unreadable,
+                                           "affected_staged_sets": affected_json}));
                 } else {
                     println!(
                         "would reassign {} from \"{source}\" to \"{to}\" \
@@ -273,6 +292,9 @@ pub fn run(
                     );
                     if let Some(note) = &unreadable_note {
                         println!("  {note}");
+                    }
+                    for line in &affected_lines {
+                        println!("  {line}");
                     }
                 }
                 return Ok(());
@@ -314,7 +336,8 @@ pub fn run(
             if json_output {
                 crate::render::print_json(
                     &serde_json::json!({"from": source, "to": to, "units_moved": moved,
-                                       "copies_unreadable_by_destination": unreadable}),
+                                       "copies_unreadable_by_destination": unreadable,
+                                       "affected_staged_sets": affected_json}),
                 );
             } else {
                 println!(
@@ -323,6 +346,9 @@ pub fn run(
                 );
                 if let Some(note) = &unreadable_note {
                     println!("  {note}");
+                }
+                for line in &affected_lines {
+                    println!("  {line}");
                 }
             }
         }

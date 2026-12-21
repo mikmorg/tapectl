@@ -190,7 +190,7 @@ fn yes_with_the_needed_flags_finishes_a_working_home() {
     let backup = std::fs::read_to_string(w.units().join("tapectl-backup.service")).unwrap();
     assert!(
         backup.contains(&format!(
-            "ExecStart={} db backup {}\n",
+            "ExecStart={} db backup {} --keep 14\n",
             exe.display(),
             w.p("backups").display()
         )),
@@ -990,6 +990,81 @@ fn setup_again_replaces_a_weekly_backup_timer_with_the_daily_one() {
     );
     assert!(!again.contains("replaced "), "{again}");
     assert_eq!(std::fs::read_to_string(&timer).unwrap(), daily);
+}
+
+/// ADR-0012 item 365 (Q14, review 15 B9-1): the backup service setup writes
+/// keeps the newest 14 (`db backup DIR --keep 14`). A setup run again over
+/// the service an earlier setup wrote, byte for byte without `--keep`,
+/// replaces exactly that text and says so; a service edited by hand is left
+/// as it is; and the other unit files are untouched.
+#[test]
+fn setup_again_replaces_a_backup_service_that_kept_every_copy() {
+    let w = World::new();
+    assert_ok(&w.setup(&[]), "the first setup");
+    let service = w.units().join("tapectl-backup.service");
+    let new = std::fs::read_to_string(&service).unwrap();
+    assert!(new.contains(" --keep 14\n"), "{new}");
+    let old = new.replace(" --keep 14\n", "\n");
+    assert_ne!(old, new);
+    std::fs::write(&service, &old).unwrap();
+    let others: Vec<(PathBuf, Vec<u8>)> = [
+        "tapectl-backup.timer",
+        "tapectl-audit.service",
+        "tapectl-audit.timer",
+    ]
+    .iter()
+    .map(|f| {
+        let p = w.units().join(f);
+        let bytes = std::fs::read(&p).unwrap();
+        (p, bytes)
+    })
+    .collect();
+
+    let (stdout, _) = assert_ok(&w.setup(&[]), "setup over the old service");
+    assert_eq!(std::fs::read_to_string(&service).unwrap(), new);
+    assert!(
+        stdout.contains(&format!(
+            "replaced {}: the catalog backup kept every copy and now keeps the newest 14",
+            service.display()
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("systemctl --user daemon-reload"),
+        "{stdout}"
+    );
+    for (p, bytes) in &others {
+        assert_eq!(&std::fs::read(p).unwrap(), bytes, "{}", p.display());
+    }
+
+    // A service edited by hand is the operator's: left as it is.
+    let edited = format!("{old}# mine\n");
+    std::fs::write(&service, &edited).unwrap();
+    let (again, _) = assert_ok(&w.setup(&[]), "setup over an edited service");
+    assert_eq!(std::fs::read_to_string(&service).unwrap(), edited);
+    assert!(
+        again.contains("already done: tapectl-backup.timer"),
+        "{again}"
+    );
+}
+
+/// ADR-0012 item 365 (Q14): a weekly timer and a service without `--keep`,
+/// both an earlier setup's, are both replaced by one run.
+#[test]
+fn setup_again_replaces_the_weekly_timer_and_the_old_service_together() {
+    let w = World::new();
+    assert_ok(&w.setup(&[]), "the first setup");
+    let service = w.units().join("tapectl-backup.service");
+    let timer = w.units().join("tapectl-backup.timer");
+    let new_service = std::fs::read_to_string(&service).unwrap();
+    let daily = std::fs::read_to_string(&timer).unwrap();
+    std::fs::write(&service, new_service.replace(" --keep 14\n", "\n")).unwrap();
+    std::fs::write(&timer, WEEKLY_BACKUP_TIMER).unwrap();
+    let (stdout, _) = assert_ok(&w.setup(&[]), "setup over both");
+    assert_eq!(std::fs::read_to_string(&service).unwrap(), new_service);
+    assert_eq!(std::fs::read_to_string(&timer).unwrap(), daily);
+    assert!(stdout.contains("now keeps the newest 14"), "{stdout}");
+    assert!(stdout.contains("now runs daily"), "{stdout}");
 }
 
 /// #599 9-6: first-run step 12's eject hint is built from `OP_CMD`, which

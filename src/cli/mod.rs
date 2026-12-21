@@ -595,7 +595,9 @@ Examples:
   # A dated file in a directory on another disk
   tapectl db backup /mnt/backup/
   # A file of your naming, and the private keys beside it (secret)
-  tapectl db backup /mnt/usb/tapectl.db --include-keys")]
+  tapectl db backup /mnt/usb/tapectl.db --include-keys
+  # A dated file, keeping the newest 14 dated copies in the directory
+  tapectl db backup /mnt/backup/ --keep 14")]
     Backup {
         /// The backup file to write, or a directory for a dated one
         ///
@@ -615,6 +617,16 @@ Examples:
         /// stick, network share, cloud-synced folder, ...).
         #[arg(long)]
         include_keys: bool,
+        /// After the copy, keep only the newest N dated backups in PATH
+        ///
+        /// PATH must be a directory. The copy just written counts first and
+        /// is always kept; the older `tapectl-YYYYmmddTHHMMSSZ.db` copies
+        /// beyond N are removed, each with its `.keys` directory, and named.
+        /// Other files in the directory are never touched. Nothing is removed
+        /// when the new copy fails its integrity check. `tapectl setup`'s
+        /// backup timer runs it with `--keep 14`.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        keep: Option<u32>,
     },
     /// Check database integrity
     ///
@@ -1375,12 +1387,35 @@ mod tests {
         result.expect("omitting --capacity must still parse");
     }
 
-    /// ADR-0012 2026-10-07 item 31: `collection run --full-confirm-first`
-    /// reads the first copy back in full and the others quickly, and
-    /// `--full-confirm` reads every copy; asking for both is a usage error,
-    /// not a silent pick of one.
+    /// ADR-0012 item 365 (Q23, review 15 UX1-6): `restore raw-volume
+    /// --label` is `--from`, the label the tape must carry, spelled as the
+    /// other commands that name a volume spell it.
     #[test]
-    fn collection_run_full_confirm_first_parses_and_conflicts_with_full_confirm() {
+    fn raw_volume_takes_label_as_from() {
+        for flag in ["--from", "--label"] {
+            let cli = Cli::try_parse_from([
+                "tapectl",
+                "restore",
+                "raw-volume",
+                "--device",
+                "/dev/nst0",
+                "--to",
+                "/tmp/out",
+                flag,
+                "L6-0001",
+            ])
+            .unwrap_or_else(|e| panic!("{flag}: {e}"));
+            let text = format!("{:?}", cli.command);
+            assert!(text.contains("from: Some(\"L6-0001\")"), "{flag}: {text}");
+        }
+    }
+
+    /// ADR-0012 item 365 (Q23, review 15 UX1-6): `collection run
+    /// --full-confirm` reads every copy back in full; `--full-confirm-first`,
+    /// which read back the same one copy, is removed, and a removed spelling
+    /// is an ordinary clap error (item 258(d)), not a named refusal.
+    #[test]
+    fn collection_run_full_confirm_parses_and_full_confirm_first_is_gone() {
         let run = |extra: &[&str]| {
             let mut argv = vec!["tapectl", "collection", "run", "lib", "--label", "L1"];
             argv.extend_from_slice(extra);
@@ -1398,17 +1433,8 @@ mod tests {
             confirm_of(run(&["--full-confirm"]).unwrap()).confirm(),
             RunConfirm::FullEvery
         );
-        assert_eq!(
-            confirm_of(run(&["--full-confirm-first"]).unwrap()).confirm(),
-            RunConfirm::FullFirst
-        );
-        let err =
-            run(&["--full-confirm", "--full-confirm-first"]).expect_err("the two flags conflict");
-        assert_eq!(
-            err.kind(),
-            clap::error::ErrorKind::ArgumentConflict,
-            "{err}"
-        );
+        let err = run(&["--full-confirm-first"]).expect_err("the flag is removed");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{err}");
     }
 
     /// ADR-0012 item 210: `collection run [NAME]` takes one `--label`. The

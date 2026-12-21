@@ -855,6 +855,14 @@ fn cross_check(
     for v in &volumes {
         refuse_unless_given_up(conn, device, v)?;
     }
+    // ADR-0012 item 365 (Q2, review 15 G1-1): a tape no cartridge row knows
+    // by its serial, whose File 0 gives no uuid, may be a cartridge the
+    // catalog holds by barcode alone. Erasing it while such a row holds a
+    // volume not given up could destroy that volume unseen: refused, naming
+    // how to give the row its serial.
+    if let (None, None, Some(s)) = (&cartridge, &file0_uuid, serial) {
+        refuse_while_a_serial_less_row_holds_a_live_volume(conn, s)?;
+    }
     before_the_locks();
     // A live session on one of them refuses here (issue #376): nothing may
     // erase a tape under its writer, or under a verify.
@@ -888,6 +896,47 @@ fn cross_check(
         volumes,
         _locks: locks,
     })
+}
+
+/// The cross-check's refusal (ADR-0012 item 365, Q2) when a cartridge row
+/// with no serial at all, neither the chip's nor an operator's claim, holds
+/// a volume the catalog has not given up: the unidentified tape in the drive
+/// may be that cartridge.
+fn refuse_while_a_serial_less_row_holds_a_live_volume(
+    conn: &Connection,
+    serial: &str,
+) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT id, barcode FROM cartridges
+         WHERE serial_number IS NULL AND operator_serial IS NULL ORDER BY barcode",
+    )?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut held = Vec::new();
+    for (id, barcode) in rows {
+        for v in mounted_on(conn, id)? {
+            if !coverage::is_given_up(conn, v.id)? {
+                held.push(format!(
+                    "cartridge \"{barcode}\" (volume \"{}\", {}): `tapectl cartridge edit \
+                     {barcode} --serial {serial}` if it is this one",
+                    v.label, v.status
+                ));
+            }
+        }
+    }
+    if held.is_empty() {
+        return Ok(());
+    }
+    Err(TapectlError::Other(format!(
+        "cartridge erase refused: the chip reports serial {serial}, which no cartridge carries, \
+         and File 0 gives no uuid to say which volume this tape is. A cartridge the catalog \
+         knows by barcode alone, with no serial recorded, holds a volume it has not given up, \
+         and this tape may be that cartridge: {}. Once each such cartridge has its serial \
+         (`tapectl cartridge edit <barcode> --serial <chip>`, the chip's serial read when it is \
+         loaded), the erase knows which cartridge it holds. Nothing was written.",
+        held.join("; ")
+    )))
 }
 
 /// The cross-check's refusal of a volume the catalog has not given up
@@ -969,7 +1018,9 @@ fn owed_on_a_tape_with_nothing_on_it(
     let Some(serial) = serial else {
         return Ok(Vec::new());
     };
-    let Some(cartridge) = binding::select_cartridge(conn, "serial_number", serial)? else {
+    // ADR-0012 item 365 (Q2, review 15 G1-2): by the serial or an
+    // operator's claim of it, the one lookup the cross-check uses.
+    let Some(cartridge) = binding::lookup_cartridge(conn, Some(serial), None)?.row else {
         return Ok(Vec::new());
     };
     report.catalog_cartridge = Some(CatalogCartridge {
@@ -2454,6 +2505,85 @@ mod tests {
             .contains("not provably blank"));
     }
 
+    /// ADR-0012 item 365 (Q2, review 15 G1-1): a tape whose File 0 gives no
+    /// uuid, whose chip serial no cartridge row carries, while a cartridge
+    /// row with no serial at all (bound by barcode) holds a volume the
+    /// catalog has not given up, is refused, untouched: that tape may be it.
+    /// The refusal names the row and `cartridge edit <barcode> --serial
+    /// <chip>`. A given-up volume on such a row refuses nothing (the
+    /// control), and nor does a row that carries a claimed serial.
+    #[test]
+    fn an_unreadable_tape_is_refused_while_a_serial_less_row_holds_a_live_volume() {
+        let conn = crate::db::open_memory().unwrap();
+        let c = add_cartridge_without_serial(&conn, "L6-0003", "in_use");
+        let v = add_volume(&conn, "L6-0003", UUID, "sealed");
+        mount(&conn, c, v);
+        let fake = FakeTape::with_files(vec![pad(vec![1u8; 10]), pad(vec![2u8; 10])], BS);
+        fake.state().unreadable = vec![0];
+        let err = run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some(SERIAL), false),
+            &[Some(SERIAL)],
+        )
+        .expect_err("a serial-less row with a live volume refuses");
+        let msg = err.to_string();
+        assert!(msg.contains("cartridge erase refused"), "{msg}");
+        assert!(msg.contains("\"L6-0003\""), "{msg}");
+        assert!(
+            msg.contains(&format!("tapectl cartridge edit L6-0003 --serial {SERIAL}")),
+            "{msg}"
+        );
+        assert!(msg.contains("Nothing was written"), "{msg}");
+        assert_eq!(exit_code(err), 2);
+        assert!(writes(&fake).is_empty());
+        assert_eq!(status_of(&conn, "volumes", v), "sealed");
+
+        // The control: the volume given up, the same tape is erased.
+        conn.execute(
+            "UPDATE volumes SET status = 'retired' WHERE id = ?1",
+            params![v],
+        )
+        .unwrap();
+        run(
+            &conn,
+            &fake,
+            opts(EraseMode::Short, Some(SERIAL), true),
+            &[Some(SERIAL)],
+        )
+        .expect("nothing live on a serial-less row: no refusal");
+    }
+
+    /// ADR-0012 item 365 (Q2, review 15 G1-2): the blank/EMPTY "owed" check
+    /// finds the cartridge by the operator's serial claim too, as the
+    /// cross-check does, so a claimed cartridge's live volume is refused
+    /// (#536) rather than "nothing to erase".
+    #[test]
+    fn a_claimed_cartridge_that_reads_blank_with_a_live_volume_is_refused() {
+        for (what, fake) in nothing_on_it() {
+            let conn = crate::db::open_memory().unwrap();
+            let c = add_cartridge_without_serial(&conn, "L6-0009", "in_use");
+            conn.execute(
+                "UPDATE cartridges SET operator_serial = ?1 WHERE id = ?2",
+                params![SERIAL, c],
+            )
+            .unwrap();
+            let v = add_volume(&conn, "L6-0009", UUID, "sealed");
+            mount(&conn, c, v);
+            let msg = run(
+                &conn,
+                &fake,
+                opts(EraseMode::Short, None, false),
+                &[Some(SERIAL)],
+            )
+            .expect_err("a live volume on the claimed cartridge is refused")
+            .to_string();
+            assert!(msg.contains("volume \"L6-0009\""), "{what}: {msg}");
+            assert!(msg.contains("mark-erased L6-0009 --force"), "{what}: {msg}");
+            assert!(writes(&fake).is_empty(), "{what}");
+        }
+    }
+
     /// Issue #434: the same unreadable File 0, on a chip that reads zero MiB
     /// ever written, is a cartridge nobody has written -- reported as that,
     /// not as another block size or a medium error, and still `Unreadable`
@@ -3256,6 +3386,7 @@ mod tests {
 
         let unforced = crate::cli::cartridge::cartridge_mark_erased(
             &conn,
+            &crate::config::Config::default(),
             "L6-0009",
             false,
             crate::cli::Globals::default(),
@@ -3263,6 +3394,7 @@ mod tests {
         assert!(unforced.is_err(), "the flag is needed from in_use");
         crate::cli::cartridge::cartridge_mark_erased(
             &conn,
+            &crate::config::Config::default(),
             "L6-0009",
             true,
             crate::cli::Globals::default(),
@@ -3322,6 +3454,7 @@ mod tests {
 
         let floor = crate::cli::cartridge::cartridge_mark_erased(
             &conn,
+            &crate::config::Config::default(),
             "L6-0009",
             true,
             crate::cli::Globals::default(),

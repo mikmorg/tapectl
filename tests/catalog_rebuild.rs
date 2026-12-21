@@ -2758,6 +2758,7 @@ fn the_already_sealed_recipe_reaches_a_rebuilt_tape_and_completes_once_coverage_
     // stops the erase -- with `force = true`, which reaches nothing here.
     let err = tapectl::cli::cartridge::cartridge_mark_erased(
         &conn,
+        &tapectl::config::Config::default(),
         LABEL,
         true,
         Globals::default(),
@@ -2790,8 +2791,14 @@ fn the_already_sealed_recipe_reaches_a_rebuilt_tape_and_completes_once_coverage_
         .unwrap();
 
     // Half 2: with nothing live at stake, the recipe completes.
-    tapectl::cli::cartridge::cartridge_mark_erased(&conn, LABEL, true, Globals::default())
-        .expect("once no live version is at stake the rebuilt cartridge must be erasable");
+    tapectl::cli::cartridge::cartridge_mark_erased(
+        &conn,
+        &tapectl::config::Config::default(),
+        LABEL,
+        true,
+        Globals::default(),
+    )
+    .expect("once no live version is at stake the rebuilt cartridge must be erasable");
     let status: String = conn
         .query_row(
             "SELECT status FROM cartridges WHERE serial_number = 'REBUILDSERIAL'",

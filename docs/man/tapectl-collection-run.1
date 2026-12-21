@@ -4,7 +4,7 @@
 .SH NAME
 tapectl\-collection\-run \- Stage one batch of a collection and write it to one tape
 .SH SYNOPSIS
-\fBtapectl collection run\fR [\fB\-\-batch\fR] [\fB\-\-json\fR] <\fB\-\-label\fR> [\fB\-n\fR|\fB\-\-dry\-run\fR] [\fB\-\-init\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-\-move\-to\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-device\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-config\fR] [\fB\-\-prewrite\-hash\fR] [\fB\-\-fill\-ceiling\fR] [\fB\-\-home\fR] [\fB\-\-jobs\fR] [\fB\-\-full\-confirm\fR] [\fB\-\-full\-confirm\-first\fR] [\fB\-\-policy\-aware\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fINAME\fR] 
+\fBtapectl collection run\fR [\fB\-\-batch\fR] [\fB\-\-json\fR] <\fB\-\-label\fR> [\fB\-n\fR|\fB\-\-dry\-run\fR] [\fB\-\-init\fR] [\fB\-v\fR|\fB\-\-verbose\fR] [\fB\-\-move\-to\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-\-device\fR] [\fB\-y\fR|\fB\-\-yes\fR] [\fB\-\-config\fR] [\fB\-\-prewrite\-hash\fR] [\fB\-\-fill\-ceiling\fR] [\fB\-\-home\fR] [\fB\-\-jobs\fR] [\fB\-\-full\-confirm\fR] [\fB\-\-policy\-aware\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fINAME\fR] 
 .SH DESCRIPTION
 Stage one batch of a collection and write it to one tape
 .PP
@@ -59,11 +59,6 @@ As `stage create \-\-jobs`; `[staging] jobs` is itself 1 by default.
 Read every copy this run writes back in full after sealing it
 
 As `volume write \-\-full\-confirm`.
-.TP
-\fB\-\-full\-confirm\-first\fR
-Read the run\*(Aqs first copy back in full, the others quickly
-
-The one full readback to have before the run releases staging. A run writes one copy today, so this reads back the same copy `\-\-full\-confirm` does.
 .TP
 \fB\-\-policy\-aware\fR
 Number the batches as `collection plan \-\-policy\-aware` does
