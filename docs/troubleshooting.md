@@ -1376,7 +1376,10 @@ error: unit "<unit>" is <size> bytes (<size, binary>), larger than the staging a
 The staging area is the staging filesystem's total size, not its free space
 (free space is the [staging-space check](#staging-space-asked-about)'s).
 `collection plan` and `collection run` refuse the same unit in the same words,
-saying it "can never be batched" where `stage create` says "nothing was staged".
+saying it "can never be batched" where `stage create` says "nothing was staged". Since
+2.5.0 they refuse that unit alone, on a `REFUSED (not archived)` line that begins "too
+large to stage", plan and write the collection's other units, and exit 1, as for a unit
+whose dotfile is refused; before, the whole plan failed with exit 2.
 
 ### `policy sets encrypt = false, which tapectl never honours`
 

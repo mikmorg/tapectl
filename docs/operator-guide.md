@@ -987,6 +987,12 @@ does not invent new units; it finds directories that already carry a dotfile,
 registering any the catalog does not know and updating the path of any that
 moved (for example after the catalog was lost, or on a new host).
 
+Both exit 1 when something was left out, so a script sees it (2.5.0): `init-bulk`
+when a folder was refused or failed (a folder already registered as the unit at
+its path, as on a re-run, is not a refusal), `discover` when a watch root was
+skipped (not a directory, as when its disk is unmounted) or a folder refused. Each
+is named in the output; the rest are registered either way.
+
 **Leaving files out.** Exclude patterns come from `[defaults] global_excludes`
 in config.toml (`init` writes an empty list: nothing is left out by default, ADR-0012 item 252)
 plus the `[excludes] patterns` list in a unit's dotfile. Matching ignores case.

@@ -663,7 +663,11 @@ fn print_refused_plain(refused: &[RefusedUnit]) {
 /// One refused unit's line. A walk error's reason starts "unreadable: " and is
 /// not the dotfile's (item 358, Q88).
 fn refused_line(r: &RefusedUnit) -> String {
-    let why = if r.reason.starts_with("unreadable: ") {
+    // Item 365 (Q13): a unit too large to stage says so itself.
+    let why = if r.reason.starts_with("unreadable: ")
+        || r.reason
+            .starts_with(crate::collection::plan::TOO_LARGE_TO_STAGE)
+    {
         ""
     } else {
         "its dotfile was refused: "

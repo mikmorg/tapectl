@@ -139,6 +139,29 @@ fn batches_for_budget(
         }
         kept.push(p);
     }
+    // ADR-0012 item 365 (Q13, review 15 B8-3): a unit larger than the
+    // staging area is refused by name, as a dotfile fault is, and the rest
+    // of the collection is still planned; it used to fail the whole plan.
+    let total = staging_total(config);
+    if let Some(total) = total {
+        let (fits, larger): (Vec<_>, Vec<_>) =
+            kept.into_iter().partition(|p| p.estimated_bytes <= total);
+        for p in larger {
+            scan.refused.push(RefusedUnit {
+                unit_name: p.unit.name.clone(),
+                path: p.unit.current_path.clone().unwrap_or_default(),
+                reason: too_large_to_stage(
+                    config,
+                    &selector::LargerThanStaging {
+                        name: p.unit.name.clone(),
+                        size_bytes: p.estimated_bytes,
+                        staging_total: total,
+                    },
+                ),
+            });
+        }
+        kept = fits;
+    }
     let synthetic: Vec<selector::PendingUnit> = kept
         .iter()
         .map(|p| selector::PendingUnit {
@@ -151,7 +174,7 @@ fn batches_for_budget(
         fill: packing.fill,
         bound: packing.bound,
     };
-    let batches = selector::plan_batches(synthetic, first, staging_total(config), room, BLOCK_SIZE)
+    let batches = selector::plan_batches(synthetic, first, total, room, BLOCK_SIZE)
         .map_err(|larger| staging_refusal(&lib.name, config, &larger))?;
     Ok(Packed {
         batches,
@@ -273,29 +296,35 @@ fn staging_refusal(
     config: &Config,
     larger: &[selector::LargerThanStaging],
 ) -> TapectlError {
-    let bin = |b: u64| crate::util::format_bytes_binary(i64::try_from(b).unwrap_or(i64::MAX));
     let units = larger
         .iter()
-        .map(|u| {
-            format!(
-                "unit \"{}\" is {} bytes ({}), larger than the staging area: the filesystem \
-                 of staging directory {} is {} bytes ({}) in all. A unit is staged whole \
-                 before its first tape is written, and its slices are released only as each \
-                 tape gives them their copies (ADR-0012 items 85 and 129), so it cannot be \
-                 staged here and can never be batched. It can be once the staging area is \
-                 larger than the unit: grow that filesystem, or point `[staging] directory` \
-                 in config.toml at a larger one.",
-                u.name,
-                u.size_bytes,
-                bin(u.size_bytes),
-                config.staging.directory,
-                u.staging_total,
-                bin(u.staging_total),
-            )
-        })
+        .map(|u| too_large_to_stage(config, u))
         .collect::<Vec<_>>()
         .join(" ");
     TapectlError::Other(format!("collection \"{collection}\": {units}"))
+}
+
+/// How a [`RefusedUnit`]'s reason begins when the unit is larger than the
+/// staging area (ADR-0012 item 365, Q13): it is not a dotfile's fault.
+pub const TOO_LARGE_TO_STAGE: &str = "too large to stage: ";
+
+/// The refusal of one unit larger than the staging area.
+fn too_large_to_stage(config: &Config, u: &selector::LargerThanStaging) -> String {
+    let bin = |b: u64| crate::util::format_bytes_binary(i64::try_from(b).unwrap_or(i64::MAX));
+    format!(
+        "{TOO_LARGE_TO_STAGE}unit \"{}\" is {} bytes ({}), larger than the staging area: the \
+         filesystem of staging directory {} is {} bytes ({}) in all. A unit is staged whole \
+         before its first tape is written, and its slices are released only as each tape gives \
+         them their copies (ADR-0012 items 85 and 129), so it cannot be staged here and can \
+         never be batched. It can be once the staging area is larger than the unit: grow that \
+         filesystem, or point `[staging] directory` in config.toml at a larger one.",
+        u.name,
+        u.size_bytes,
+        bin(u.size_bytes),
+        config.staging.directory,
+        u.staging_total,
+        bin(u.staging_total),
+    )
 }
 
 /// [`plan_for_collection_with_budget`]'s batches and refusals alone, without
@@ -2929,11 +2958,16 @@ compression = "bogus"
         );
         let mut config = config_with_half_ceiling(Some("3G"));
         config.staging.directory = "/srv/staging".into();
-        let msg = plan_for_collection(&conn, &config, &lib, None, None, false)
-            .unwrap_err()
-            .to_string();
+        // ADR-0012 item 365 (Q13, review 15 B8-3): the unit is refused, by
+        // name, and its neighbours are still planned.
+        let (batches, refused) =
+            plan_for_collection(&conn, &config, &lib, None, None, false).unwrap();
+        assert_eq!(batch_names(&batches), [vec!["testlib/alpha"]]);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].unit_name, "testlib/huge");
+        let msg = &refused[0].reason;
         for part in [
-            "collection \"testlib\": unit \"testlib/huge\" is",
+            "unit \"testlib/huge\" is",
             "larger than the staging area: the filesystem of staging directory /srv/staging is \
              8388608 bytes (8.0 MiB) in all",
             "is staged whole before its first tape is written",
@@ -2943,11 +2977,12 @@ compression = "bogus"
         ] {
             assert!(msg.contains(part), "{part}: {msg}");
         }
-        assert!(!msg.contains("testlib/alpha"), "{msg}");
+        assert!(msg.starts_with(TOO_LARGE_TO_STAGE), "{msg}");
 
         // The control: a staging area the unit fits.
         let _total = crate::staging::TotalSpaceOverride::set(16 * MIB as u64);
-        plan_for_collection(&conn, &config, &lib, None, None, false).unwrap();
+        let (_, refused) = plan_for_collection(&conn, &config, &lib, None, None, false).unwrap();
+        assert!(refused.is_empty(), "{refused:?}");
     }
 
     /// Item 289: on a drive with no `post_warning_bytes` a unit over the room
