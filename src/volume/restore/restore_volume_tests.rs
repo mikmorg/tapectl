@@ -552,6 +552,77 @@ fn a_signal_ends_the_set_and_the_rest_are_not_attempted() {
     );
 }
 
+/// A store that is the medium it wraps, and raises the signal flag (on this
+/// thread, as a signal handler would) once tape file `at` has been read.
+struct SignalAfter {
+    inner: MemStore,
+    at: u32,
+}
+
+impl Store for SignalAfter {
+    crate::delegate_store!(inner: capacity, execute, reposition_for_resume, blank_at_bot, eod_at_or_before, files_on_medium);
+    fn read_file(&mut self, position: u32, sink: &mut dyn Write) -> Result<u64> {
+        let r = self.inner.read_file(position, sink);
+        if position == self.at {
+            crate::signal::interrupt_this_thread(true);
+        }
+        r
+    }
+}
+
+/// r24-delta heir-rust-1 (review 15 Q10): a signal that comes after a
+/// unit's last check (its last slice is read; tar ends, the disk check runs)
+/// lets that unit finish, and the set stops before the next one: no later
+/// unit is begun, none gets a failed row or the false "may now hold a
+/// partial restore" text, and the report names the unit it stopped at.
+#[test]
+fn a_signal_after_a_units_last_read_stops_the_set_before_the_next_unit() {
+    let h = three("SB-1");
+    let root = TempDir::new().unwrap();
+    let mut bay = h.bay("SB-1", &[]);
+    let last_of_ua = h.position("SB-1", "ua", h.num_slices("ua")) as u32;
+    bay.carts.insert(
+        "SB-1".to_string(),
+        Box::new(SignalAfter {
+            inner: copy_of(&h.tapes["SB-1"]),
+            at: last_of_ua,
+        }),
+    );
+    let report = run_set(
+        &h,
+        "SB-1",
+        &requests(&["ua", "ub", "uc"], root.path()),
+        false,
+        &mut bay,
+    );
+    crate::signal::interrupt_this_thread(false);
+    let report = report.unwrap();
+    assert!(report.units[0].error.is_none(), "ua finished: {report:?}");
+    for u in &report.units[1..] {
+        assert!(!u.attempted && u.error.is_none(), "{report:?}");
+        assert!(
+            !root.path().join(&u.unit_name).exists(),
+            "{} was not begun",
+            u.unit_name
+        );
+    }
+    let outcomes: Vec<String> = rows(&h.conn)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.outcome)
+        .collect();
+    assert_eq!(outcomes, ["ok"]);
+    let lines = units_report_lines(&report);
+    let not = lines
+        .iter()
+        .find(|l| l.starts_with("not attempted \"ub\""))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert!(
+        not.contains("the restore was stopped at unit \"ua\""),
+        "{not}"
+    );
+}
+
 /// Everything that can be refused without the tape is refused for the WHOLE
 /// set before the drive opens: an unknown unit, a unit asked for twice, two
 /// units into one directory, a destination that is not empty, and a set that

@@ -2452,6 +2452,19 @@ fn restore_units_in_contact(
             units.push(p.outcome(None, false));
             continue;
         }
+        // r24-delta heir-rust-1 (review 15 Q10): a signal that came after the
+        // last unit's last check (tar ending, the disk check, the root's
+        // metadata) let that unit finish; the set stops here, before this
+        // unit is begun, and the report names the unit it stopped at. (A
+        // signal before the first unit is that unit's to report.)
+        if crate::signal::is_interrupted() {
+            if let Some(last) = units.iter_mut().rev().find(|u| u.attempted) {
+                last.halted = true;
+                stopped = true;
+                units.push(p.outcome(None, false));
+                continue;
+            }
+        }
         // Planned to a refusal (#573): listed, never read.
         if p.refusal.is_some() {
             warn!(unit = %p.unit, "unit not restored: it could not be planned");
