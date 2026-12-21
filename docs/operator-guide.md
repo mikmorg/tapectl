@@ -2135,6 +2135,59 @@ tapectl volume retire L6-0001
 See [Before moving a tape](#before-moving-a-tape) for what the impact analysis
 shows.
 
+### A tape failed or is lost
+
+A tape that failed (`volume verify` or a write's confirm quarantined it, exit 2
+or 6) no longer counts as a copy. A tape that is lost or destroyed (the box
+burned, the courier lost it) still does until you say so. Either way the copy it
+held is rebuilt on a new cartridge from what survives: the units' sources, or
+another tape of the same units. Here the failed or lost tape is `L6-0003`, its
+place `offsite`, and the new cartridge `L6-0009`.
+
+1. **A lost tape only: say the copy is gone.** `volume retire` shows which units
+   lose a copy and asks; it refuses outright if `L6-0003` holds the last copy of
+   any version (then that data is gone with the tape, and nothing here brings it
+   back). A quarantined tape skips this step until step 5: it is no longer a copy,
+   and what still reads off it may be needed.
+   ```bash
+   tapectl volume retire L6-0003
+   ```
+2. **See what is short.** `audit` names every unit below its copy floor or its
+   place's target, and the commands that fix it:
+   ```bash
+   tapectl audit --action-plan
+   ```
+3. **Stage the copy for the place the old tape was.** Initialise the new
+   cartridge, then let `stage for-location` work out what that place needs and
+   stage it: a unit whose source is on disk is staged from it, and a unit whose
+   source is gone is read back from a surviving tape. For those it prints the
+   `volume read-slices <UNIT> --from <LABEL>` lines, grouped by tape: load each
+   tape it names (never the failed one) and run them before the write.
+   ```bash
+   tapectl volume init L6-0009
+   tapectl stage for-location offsite --volume L6-0009 --dry-run
+   tapectl stage for-location offsite --volume L6-0009
+   ```
+4. **Write it.** `--for-location` writes only what that place still needs, and
+   records the tape there once it is sealed and confirmed:
+   ```bash
+   tapectl volume write L6-0009 --for-location offsite --full-confirm
+   ```
+5. **Retire the old tape and its cartridge.** A failed tape's volume is retired
+   now, once the new copy is confirmed (a lost one was in step 1). Then the
+   cartridge, so nothing writes to it again; it asks every time:
+   ```bash
+   tapectl volume retire L6-0003
+   tapectl cartridge retire L6-0003 --reason "failed verify 2026-12-21"
+   ```
+   For a lost cartridge, give the reason that says so (`--reason "lost in
+   transit"`). A failed cartridge goes to the bin, or is kept for the forensics
+   of [Troubleshooting](troubleshooting.md).
+
+Then `tapectl audit` again: it should be clean of the units the old tape held.
+[Copies by location](#copies-by-location) says how `stage for-location` chooses
+and packs the units, and why it stages from the source rather than from a tape.
+
 ## Policy and Compliance
 
 ### Archive Sets
@@ -3253,7 +3306,7 @@ The exit status says which of three things happened, so a script needs no
 | exit | meaning | what to do |
 |---|---|---|
 | 0 | every checked file matched | nothing |
-| 2 | the verify **proved the medium bad**: the volume is quarantined and no longer counts as a copy | write its content to another cartridge |
+| 2 | the verify **proved the medium bad**: the volume is quarantined and no longer counts as a copy | write its content to another cartridge: [A tape failed or is lost](#a-tape-failed-or-is-lost) |
 | 3 | **inconclusive**: a drive or transport failure, or an error before any verdict (no cartridge loaded, the wrong tape, an unknown label, a File 0 saying this tapectl cannot read the tape, a mistyped command line); the volume is untouched | check the drive, then verify again |
 
 An empty drive is refused at once with `no cartridge loaded in <device>`, by
