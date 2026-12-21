@@ -999,7 +999,10 @@ is the same procedure for a service-user host.
    at a time, in any order, with one exception: a unit's name and owner are
    the first tape's, so a later tape written before or after a `unit rename` or
    `tenant reassign` that disagrees is reported (`disagrees:`, `--json`
-   `units_disagreeing`) and the rebuild exits 1, the catalog left as it is.
+   `units_disagreeing`) and the rebuild exits 1, the catalog left as it is
+   (done, with warnings: under `--json` it prints its report, with no `error`
+   key, as every exit-1 command does; a refused unit's exit 2 is the error
+   document).
    Settle each by hand, by the newer tape. `--label` is a wrong-tape guard:
    ```bash
    tapectl catalog rebuild --from-volume --key escrow.key --device "$TAPE" --label L8-0002
