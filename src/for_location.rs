@@ -43,7 +43,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 
 use crate::collection::fingerprint::{self, PendingReason};
 use crate::collection::selector::BatchRoom;
@@ -66,22 +66,14 @@ const BLOCK_SIZE: u64 = 512 * 1024;
 /// never a tape written for it.
 pub fn check_location(conn: &Connection, config: &Config, location: &str) -> Result<String> {
     let name = location.trim();
-    let kind: Option<String> = conn
-        .query_row("SELECT kind FROM locations WHERE name = ?1", [name], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    match kind.as_deref() {
-        Some("warehouse") => Err(TapectlError::Other(warehouse_refusal(conn, config, name)?)),
-        Some(_) => Ok(name.to_string()),
-        None => {
-            let known = crate::location::known_location_names(conn)?;
-            let list = crate::location::known_locations_hint(&known);
-            Err(TapectlError::Other(format!(
-                "location \"{name}\" not found ({list}). Nothing was staged or written."
-            )))
-        }
+    // Review 15: the one lookup `location::find` (its refusal lists the
+    // known locations); this command adds that nothing was done.
+    let (_, kind) = crate::location::find(conn, name)
+        .map_err(|e| TapectlError::Other(format!("{e}. Nothing was staged or written.")))?;
+    if kind == "warehouse" {
+        return Err(TapectlError::Other(warehouse_refusal(conn, config, name)?));
     }
+    Ok(name.to_string())
 }
 
 /// Item 157's refusal of the warehouse `name`: what a copy there is, the

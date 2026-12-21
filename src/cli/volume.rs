@@ -424,8 +424,9 @@ pub enum VolumeCommands {
     /// you, which is why resume never decides this on its own.
     ///
     /// The tape is never contacted (hence no --device): the cartridge is left
-    /// exactly as the session left it, and the staged files stay pinned
-    /// until `stage clean --force` runs. The session becomes ABORTED:
+    /// exactly as the session left it, and the staged files stay until you
+    /// release them: the abort prints the `tapectl stage clean --unit U
+    /// --version V --force` of each set it leaves. The session becomes ABORTED:
     /// `volume resume` will not pick it up again unless its seal is recorded
     /// AND a clean full verify is recorded after the abort (ADR-0012,
     /// 2026-09-23), and a session aborted before its seal is never

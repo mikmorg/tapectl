@@ -13,8 +13,8 @@
 //! |---|---|---|
 //! | label, uuid, media, capacity | ID thunk (File 0) | the tape's own claim |
 //! | envelope positions | front index (File 3) | the plaintext map |
-//! | unit name/uuid, version, slice map, `sha256_plain` | envelope `MANIFEST.toml` | the front index may carry none of it (sacred invariant), and the on-tape `catalog.db` omits `sha256_plain` |
-//! | tenant name per unit | each tenant envelope's manifest | the operator manifest files every unit under the placeholder tenant `"operator"` |
+//! | unit name/uuid, version, slice map, each slice's sizes and hashes | envelope `MANIFEST.toml`, the slice authority | the front index may carry none of it (sacred invariant); the on-tape `catalog.db`'s `stage_slices` carries the same facts for a `sqlite3` reader, and a rebuild does not read them (review 15 SC2-2) |
+//! | tenant name per unit | the operator envelope's `catalog.db` (`tenants`), else each tenant envelope's manifest | the operator manifest files every unit under the placeholder tenant `"operator"` |
 //! | per-file index, `source_path`, sizes | operator envelope's `catalog.db` (#83), via `db::ontape_catalog` | no manifest carries files |
 //! | each staging's file table and id map | operator envelope's `catalog.db` (`stage_files`, `stage_ids`; `volume-format-v3.md` §1.4), and nowhere else | a tenant envelope's text is for the heir and for a restore given a tenant's key; a second source would give two answers (T4.9, ADR-0012 items 265, 276) |
 //! | a staging's stream length, compression and writer's tar | the same `catalog.db`'s `stage_sets` (item 295), the manifest block as the fallback | a copy's file table and MANIFEST state them |

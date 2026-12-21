@@ -2304,8 +2304,8 @@ fn drill_age_findings(conn: &Connection, interval_days: i64) -> Result<Vec<Audit
         unit: "archive".into(),
         check: "drill_age".into(),
         message,
-        action: "run RESTORE.sh from a sealed tape as an heir would (docs/handoff.md), then \
-                 tapectl drill record LABEL"
+        action: "run RESTORE.sh from a sealed tape as an heir would (the operator guide's \
+                 \"Annually — the heir-path restore drill\"), then tapectl drill record LABEL"
             .into(),
     }])
 }

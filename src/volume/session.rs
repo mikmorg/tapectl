@@ -681,7 +681,9 @@ impl WriteIntent {
         let json = serde_json::to_vec_pretty(self).map_err(|e| unwritten(&e))?;
         let mut file = std::fs::File::create(&path).map_err(|e| unwritten(&e))?;
         file.write_all(&json).map_err(|e| unwritten(&e))?;
-        file.sync_all().map_err(|e| unwritten(&e))?;
+        // Review 15 X2-3: the directory entry too, or a crash can keep the
+        // file's bytes and lose its name, and a resume finds no intent.
+        crate::staging::make_durable(&file, &path).map_err(|e| unwritten(&e))?;
         Ok(())
     }
 
@@ -6021,6 +6023,22 @@ mod tests {
             ..WriteIntent::default()
         };
         assert_eq!(intent.flags(), ["--for-location 'safe at home'"]);
+    }
+
+    /// Review 15 X2-3: the intent is made durable whole, its directory
+    /// entry with its bytes (`staging::make_durable`), or a crash could
+    /// lose the file and a resume read "no intent" for it.
+    #[test]
+    fn the_write_intent_is_made_durable_with_its_directory_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        crate::staging::durability::take();
+        WriteIntent::default().record(dir.path()).unwrap();
+        assert_eq!(
+            crate::staging::durability::take(),
+            [crate::staging::durability::Event::Synced(
+                dir.path().join(WRITE_INTENT_FILE)
+            )]
+        );
     }
 
     use crate::volume::build::{self, BuildInputs, BuildSlice, TenantInfo};

@@ -33,7 +33,9 @@
 PRAGMA application_id = 1414546260;
 
 -- ---------------------------------------------------------------------------
--- The catalog's own key-value table. Nothing reads or writes it today.
+-- The catalog's own key-value table. `stage create` keeps one row in it:
+-- `stage_set_id_high_water`, the highest stage set id ever made, so an id
+-- is never handed out twice (#465; `staging::STAGE_SET_HIGH_WATER`).
 -- ---------------------------------------------------------------------------
 
 CREATE TABLE meta (
@@ -188,7 +190,7 @@ CREATE TABLE paths (
     UNIQUE(unit_id, path)
 );
 
--- `kind`: 0 a regular file, 1 a directory, 2 a symbolic link, 3 anything
+-- `kind`: 0 a directory, 1 a regular file, 2 a symbolic link, 3 anything
 -- else. `mtime_ns`: nanoseconds since the epoch, NULL where none was
 -- recorded. `sha256`: 32 raw bytes or NULL.
 CREATE TABLE file_versions (
