@@ -2616,4 +2616,134 @@ pub(crate) mod tests {
             "the repair's hidden directory is gone"
         );
     }
+
+    /// A tar that extracts what the stream holds, then takes `gone` back out
+    /// of the destination and says what tar says when a disk fills (`said`,
+    /// none for a short file with no word from tar), exiting 2: a full
+    /// destination, as tapectl's reader sees one. A repair's own extract
+    /// (in its hidden directory) is left whole.
+    fn filling_tar(h: &mut Home, dir: &Path, gone: &str, said: Option<&str>) {
+        let say = said
+            .map(|l| format!("echo '{l}' >&2\nexit 2"))
+            .unwrap_or_else(|| "exit 0".to_string());
+        let tar = crate::tar::stand_in(
+            dir,
+            "filling-tar",
+            &format!(
+                "{} \"$@\" || exit $?\nfor a in \"$@\"; do case $a in --directory=*) d=${{a#--directory=}};; esac; done\ncase $d in *.tapectl-repair-tmp*) exit 0;; esac\nrm -f \"$d/{gone}\"\n{say}",
+                h.config.tar.binary
+            ),
+        );
+        h.config.tar.binary = tar.to_string_lossy().into_owned();
+    }
+
+    /// Review 14 C1 (Q113): a destination that fills is not damage. tar's
+    /// own words for a full disk (the ones RESTORE.sh's `dest_full_check`
+    /// matches; tar runs under LC_ALL=C) end the restore INCOMPLETE naming
+    /// the full destination, and no other copy's cartridge is asked for: it
+    /// would find no more room. The positive control: the same short file
+    /// with no such word from tar is a loss, and the copy on B is asked for.
+    #[test]
+    fn a_destination_that_fills_is_named_and_no_other_copy_is_asked_for() {
+        let (mut h, _one, _two) = two_stagings();
+        let dir = TempDir::new().unwrap();
+        // The control first: a short file and no word of a full disk.
+        filling_tar(&mut h, dir.path(), "alpha-01.bin", None);
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, _dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        r.unwrap_or_else(|e| panic!("the copy on B fills it: {e}"));
+        assert_eq!(bay.asked_labels(), [B], "a loss asks for the other copy");
+
+        for said in [
+            "tar: alpha-01.bin: Cannot write: No space left on device",
+            "tar: alpha-01.bin: Wrote only 4096 of 10240 bytes",
+            "tar: alpha-01.bin: Cannot open: Disk quota exceeded",
+        ] {
+            filling_tar(&mut h, dir.path(), "alpha-01.bin", Some(said));
+            let mut bay = h.bay(A, &[Reply::Load(B)]);
+            let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+            let err = r.expect_err("the destination filled").to_string();
+            assert!(bay.asked_labels().is_empty(), "no cartridge asked: {err}");
+            assert!(err.contains("INCOMPLETE"), "{err}");
+            assert!(
+                err.contains(&format!(
+                    "the destination {} is full (tar: {said})",
+                    dest.path().display()
+                )),
+                "{err}"
+            );
+            assert!(err.contains("Nothing on the tape is wrong"), "{err}");
+            assert!(err.contains("alpha-01.bin"), "the file not restored: {err}");
+            assert!(err.contains("4 KiB more for each file"), "{err}");
+            assert!(err.contains("again with --overwrite"), "{err}");
+            assert!(!err.contains("damaged or missing"), "{err}");
+        }
+
+        // `restore file`: the same, and its remedy is the same command again.
+        filling_tar(
+            &mut h,
+            dir.path(),
+            "alpha-01.bin",
+            Some("tar: alpha-01.bin: Cannot write: No space left on device"),
+        );
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, _dest) = h.restore(
+            UNIT,
+            What::File("alpha-01.bin"),
+            A,
+            &RestoreOptions::default(),
+            &mut bay,
+        );
+        let err = r.expect_err("the scratch's disk filled").to_string();
+        assert!(bay.asked_labels().is_empty(), "no cartridge asked: {err}");
+        assert!(err.contains("is full"), "{err}");
+        assert!(err.contains("run the same command again"), "{err}");
+
+        // Under --no-file-check, the full disk is named, not "run again
+        // without --no-file-check".
+        let skip = RestoreOptions {
+            no_file_check: true,
+            ..RestoreOptions::default()
+        };
+        let mut bay = h.bay(A, &[]);
+        let (r, _dest) = restore_unit(&h, A, &skip, &mut bay);
+        let err = r.expect_err("the destination filled").to_string();
+        assert!(err.contains("is full"), "{err}");
+        assert!(!err.contains("Run again without --no-file-check"), "{err}");
+
+        // tar's words are never the verdict alone (invariant 6): a full-disk
+        // line with every file whole on disk is a whole restore.
+        filling_tar(
+            &mut h,
+            dir.path(),
+            "no-such-file",
+            Some("tar: x: Cannot write: No space left on device"),
+        );
+        let mut bay = h.bay(A, &[]);
+        let (r, _dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        r.unwrap_or_else(|e| panic!("every file is whole: {e}"));
+    }
+
+    /// Review 14 C1, the Q2 lesson: when the unit had tape damage too, the
+    /// verdict names both, and never says nothing on the tape is wrong. No
+    /// cartridge is asked for: the destination has no room for its files.
+    #[test]
+    fn a_full_destination_with_tape_damage_names_both() {
+        let (mut h, one, _two) = two_stagings();
+        damage_in(&mut h, A, one, 3, 1);
+        let dir = TempDir::new().unwrap();
+        filling_tar(
+            &mut h,
+            dir.path(),
+            "alpha-01.bin",
+            Some("tar: alpha-01.bin: Cannot write: No space left on device"),
+        );
+        let mut bay = h.bay(A, &[Reply::Load(B)]);
+        let (r, _dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        let err = r.expect_err("full, and damaged").to_string();
+        assert!(bay.asked_labels().is_empty(), "no cartridge asked: {err}");
+        assert!(err.contains("is full"), "{err}");
+        assert!(!err.contains("Nothing on the tape is wrong"), "{err}");
+        assert!(err.contains(&format!("slice 3 on {A}")), "the damage: {err}");
+    }
 }

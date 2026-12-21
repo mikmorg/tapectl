@@ -2735,6 +2735,7 @@ empty directory, or pass `--overwrite`.
 ```text
 restored "family/letters" v1 (1 slice) to /srv/restore/family/letters
 FAILED "family/photos" v2 (12 slices) to /srv/restore/family/photos: slice 3 checksum mismatch on tape: expected <sha>..., got <sha>...
+  restore it alone: tapectl restore volume L8-0002 --unit family/photos --to /srv/restore --overwrite
 restored "mike/notes" v4 (1 slice) to /srv/restore/mike/notes
 2 of 3 units restored from L8-0002
 error: 1 of 3 units not restored from L8-0002
@@ -2745,11 +2746,19 @@ does not stop the others. The report lists the units in the order they lie on
 the tape, and the command exits 2, as for any error, when any unit failed.
 Each unit has its own `restores` row. The units that were restored are
 complete. For each failed one, read its error in the matching section on this
-page, empty its directory, and restore it with `restore unit` (from another
-copy if the tape is damaged; `catalog locate` lists them).
+page, then restore that unit alone with the command printed under it (add the
+`--device` and `--key` you gave the set): `restore volume <label> --unit <name>
+--to <dir> --overwrite` reads only that unit and restores it again over what is
+there. Do not run the whole set again with `--overwrite`: that reads and
+extracts every unit again, the whole ones included, and without `--overwrite`
+each whole unit is refused as not empty. If the tape itself is damaged, restore
+the unit from another copy (`catalog locate` lists them).
 
 With `--fail-fast` the first failure ends the pass, and the units after it
-are reported `not attempted`.
+are reported `not attempted (--fail-fast)`. A destination that fills ends the
+pass the same way without `--fail-fast` (see "The restore is INCOMPLETE: the
+destination is full" below): the units after it are reported `not attempted
+(the destination filled at unit "<name>")`.
 
 A unit that cannot be planned at all (see the sections above) is known before the
 drive is opened. It is listed `FAILED` with its reason, first in the report, and
@@ -2822,6 +2831,51 @@ the heir's path, asks for the units' size plus about two slices in its work dire
 (`--work DIR`).
 
 `restore volume` checks the whole set at once: every unit it restores stays.
+
+### The restore is INCOMPLETE: the destination is full
+
+```text
+error: restore of unit "<unit>" v<v> into <dest> is INCOMPLETE: the destination <dest> is full (tar: <unit>/<file>: Cannot
+write: No space left on device). Nothing on the tape is wrong: the files not restored are not damaged on the tape, they
+found no room.
+  <n> file(s) not restored:
+    <path> (<why>)
+  Free space there: a unit of many small files takes more room than its bytes (allow at least 4 KiB more for each
+file). Then run the same command again with --overwrite: the unit is restored again over what is there. No other copy's
+cartridge was asked for: it would find no more room.
+```
+
+The check before the tape counts the unit's bytes in the stream, so a unit of
+many small files, or a disk another program is filling, can pass it and still
+fill. tapectl knows the disk filled from `tar`'s own words (`No space left on
+device`, `Disk quota exceeded`, `Read-only file system`, `Wrote only <n> of
+<m> bytes`), as RESTORE.sh does, and only when the check on disk also finds
+files short (or `--no-file-check` ran none). It is not damage: no cartridge of
+another copy is asked for, and the tape needs no audit or `read-slices`. Free
+space, or choose a larger disk, and do what the last line says.
+
+`restore file` says the disk of its scratch directory is full (the file is
+extracted there first, inside `--to` unless `--scratch` names another place),
+and its way on is the same command again.
+
+When the unit also met damage on the tape, the first line says so instead of
+"Nothing on the tape is wrong", and lists the damaged slices as "The restore
+is INCOMPLETE: holes and damaged files" does; once there is room, the same
+command reads them again and fills what they lose from another copy.
+
+In `restore volume` the pass stops at the unit that filled, as RESTORE.sh's
+run of several units does: the units after it are `not attempted`, and the
+unit's error ends with the command that continues, for that unit and the
+ones after it only:
+
+```text
+  ... Then continue with `tapectl restore volume <label> --unit <unit> --unit <next> --to <dir> --overwrite` (add the
+--device and --key this run was given): it restores unit "<unit>" again over what is there, and the unit(s) after it,
+which this run did not begin.
+```
+
+The units restored before it are complete and are not read again. The
+command exits 2, as for any unit not restored.
 
 ### A scratch directory already exists
 
