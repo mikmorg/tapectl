@@ -3900,7 +3900,14 @@ hands. In order, it:
    version in service has another copy. For a tapectl tape whose volume the catalog
    does not hold, it says so, and names `tapectl catalog rebuild --from-volume`:
    after a `db import` of an older backup, that is this catalog's own newest
-   tape. `--dry-run` stops here and prints the label to confirm with.
+   tape. A tape whose File 0 gives no uuid and whose chip serial no cartridge
+   carries is refused, untouched, while a cartridge the catalog knows by
+   barcode alone (no serial recorded or claimed) holds a volume it has not
+   given up: the tape may be that cartridge. The refusal names each such
+   cartridge and `tapectl cartridge edit <barcode> --serial <chip>` to record
+   which it is (2.5.0). The blank-tape check of step 1 finds a cartridge by an
+   operator's claimed serial too. `--dry-run` stops here and prints the label
+   to confirm with.
 3. **asks for the volume's label** to be typed: the one File 0 names, or, when
    File 0 is damaged, the one its seal names (for a tape tapectl did not write,
    its chip serial). The question names whose volume
