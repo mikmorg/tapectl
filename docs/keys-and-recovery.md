@@ -778,7 +778,8 @@ next one at a prompt (see step 5).
    ```
    Without `--version N` the newest version on the tape is restored. Without
    `--unit` or `--all` the script restores the unit only if the envelopes your key
-   opened list exactly one. An escrow or operator key opens every tenant's envelope,
+   opened list exactly one (a unit they list whose file table did not open on this copy
+   counts). An escrow or operator key opens every tenant's envelope,
    so look first (`--list`) before you assume the tape held one unit. With several, it
    lists them and stops with `FATAL: multiple units found; specify one with --unit NAME,
    or --all. Units:` (exit 1). Run it again with `--unit`, or with `--all`.
@@ -801,7 +802,8 @@ next one at a prompt (see step 5).
    list and restores only what it names. If the full destination left no list, the script
    says so and `--overwrite` restores the unit again over what is there; with several units
    in one run, `--overwrite` would restore the finished ones again too, so follow the
-   command the script prints.
+   command the script prints: the unit it stopped in and the units after it, quoted for
+   the shell, with `--overwrite` only where that unit left no list.
 
    **Several units, or one file.** `--all` restores every unit of the envelope, and
    `--unit` may repeat; each goes to `--to/UNIT`, in one pass along the tape. `--list --key

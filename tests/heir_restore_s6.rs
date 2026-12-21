@@ -616,7 +616,8 @@ fn the_walk_under_a_non_empty_to_is_find_and_still_finds_a_list_at_any_depth() {
     let o = h.run(&["--restore", "--key", &ka, "--to", dstr(&dest)]);
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(
-        o.stderr.contains("is not empty. Restore into"),
+        o.stderr
+            .contains("is not empty, and no damaged-file list is in it. Restore into"),
         "{}",
         o.all()
     );

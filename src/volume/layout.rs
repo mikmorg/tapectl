@@ -1274,8 +1274,9 @@ Then, with `YOUR_KEY.age.key` your own key file:
     # /destination/UNIT (a lone unit goes straight into /destination).
     # Each slice is read from the tape, checked, decrypted and given to
     # tar, so /destination needs about those units' size free; the script
-    # checks first. A restore that stopped part way is finished by
-    # running it again with --overwrite, never over an older version.
+    # checks first. A restore that stopped part way is finished by the
+    # command its last lines print (for one unit, the same command: it
+    # continues from the list it left), never over an older version.
     ./RESTORE.sh --restore --key YOUR_KEY.age.key --all --to /destination
 
     # One unit, into a directory of its own (name it for the unit: two

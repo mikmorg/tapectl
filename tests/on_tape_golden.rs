@@ -2081,8 +2081,9 @@ Then, with `YOUR_KEY.age.key` your own key file:
     # /destination/UNIT (a lone unit goes straight into /destination).
     # Each slice is read from the tape, checked, decrypted and given to
     # tar, so /destination needs about those units' size free; the script
-    # checks first. A restore that stopped part way is finished by
-    # running it again with --overwrite, never over an older version.
+    # checks first. A restore that stopped part way is finished by the
+    # command its last lines print (for one unit, the same command: it
+    # continues from the list it left), never over an older version.
     ./RESTORE.sh --restore --key YOUR_KEY.age.key --all --to /destination
 
     # One unit, into a directory of its own (name it for the unit: two
@@ -4022,8 +4023,9 @@ Then, with `YOUR_KEY.age.key` your own key file:
     # /destination/UNIT (a lone unit goes straight into /destination).
     # Each slice is read from the tape, checked, decrypted and given to
     # tar, so /destination needs about those units' size free; the script
-    # checks first. A restore that stopped part way is finished by
-    # running it again with --overwrite, never over an older version.
+    # checks first. A restore that stopped part way is finished by the
+    # command its last lines print (for one unit, the same command: it
+    # continues from the list it left), never over an older version.
     ./RESTORE.sh --restore --key YOUR_KEY.age.key --all --to /destination
 
     # One unit, into a directory of its own (name it for the unit: two
@@ -6111,7 +6113,7 @@ fn layout3_recovery_md_operator_catalog_db_section() {
 /// by its hash, not its text (it is long, and the file in the tree is the text): a change to
 /// it is a change to every tape's heir path, a CTO decision, and proved in the `tapectl-u26`
 /// container as uid 1000 and by the gate's heir legs before this moves.
-const RESTORE_SH_SHA256: &str = "964b1aea8c94c456ef9b9377a012ecf0eb66a8bc54e517c10c07737e51b2fb87";
+const RESTORE_SH_SHA256: &str = "2b637e9a0e30f01148c68163788d21130835c305102886bbae5d5d1d32fafd4b";
 
 #[test]
 fn layout3_restore_sh_sha256() {

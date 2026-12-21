@@ -6747,7 +6747,7 @@ fn prompt_driver(dir: &Path) -> std::path::PathBuf {
              recheck_drive() {{ :; }}\n\
              accept_cartridge() {{ return 1; }}\n\
              {functions}\
-             DEVICE=/dev/null U_NAME=unit U_VER=1 NSL=2 GAVE_UP=0 WORK=/nonexistent U_POS=0\n\
+             DEVICE=/dev/null SELF=./RESTORE.sh U_NAME=unit U_VER=1 NSL=2 GAVE_UP=0 WORK=/nonexistent U_POS=0\n\
              SL_ENC=(0 10 20)\nSL_SHAE=(- aa bb)\n\
              swap_for 2 || exit 7\nexit 0\n"
         ),
@@ -13805,8 +13805,10 @@ fn all_with_the_escrow_key_names_the_units_of_a_tenant_envelope_that_did_not_ope
         .find(|l| l.starts_with("RESTORE INCOMPLETE") && l.contains(UNIT_B))
         .unwrap_or_else(|| panic!("no verdict names {UNIT_B}: {}", o.all()));
     assert!(!verdict.contains(UNIT_A), "{verdict}");
-    // The one unit chosen is restored into --to itself, as one unit is.
-    assert_restored(t, UNIT_A, &dest);
+    // The envelopes list two units, the lost one too, so the one chosen goes
+    // into DIR/NAME, as on a copy where both open (item 363, Q108): never
+    // into --to itself, where a good copy's --all would not continue it.
+    assert_restored(t, UNIT_A, &dest.join(UNIT_A));
     assert!(!dest.join(UNIT_B).exists(), "{}", o.all());
 }
 
@@ -14184,12 +14186,14 @@ fn all_with_a_slice_of_each_unit_damaged(t: &'static Tape, dest: &Path) {
     }
 }
 
-/// Item 361 (R2's scenario, resolved by R1): `--all` on a second copy where
-/// one unit is lost is refused at `--to`, which holds both units' lists, and
-/// the refusal names `--unit A --unit B --to DIR`. That command now runs: it
-/// continues A in `DIR/A` and names B as lost (exit 1, B is not on this copy).
-/// Before item 361 it reached the same `--to` and the same refusal. And
-/// `--unit A --to DIR/A` alone, on a fresh run of the same shape, ends 0.
+/// Item 361 (R2's scenario, resolved by R1), and item 363 (Q108): `--all` on
+/// a second copy where one unit is lost counts the lost unit with the one that
+/// opens, so it is a run of two units, each in `DIR/NAME`, as on a copy where
+/// both open: it continues A in `DIR/A` and names B as lost (exit 1, B is not
+/// on this copy). Before item 363 the one unit that opened went into `--to`
+/// itself, which holds both units' lists, and the run was refused there,
+/// naming `--unit A --unit B --to DIR`. And `--unit A --to DIR/A` alone, on a
+/// fresh run of the same shape, ends 0.
 #[test]
 fn the_command_a_refused_continuation_names_runs_when_a_unit_is_lost() {
     let t = two();
@@ -14200,24 +14204,6 @@ fn the_command_a_refused_continuation_names_runs_when_a_unit_is_lost() {
     let copy2 = with_envelope_pair_flipped(t, tenant_b_envelope(t));
     let ke = key(&copy2, Who::Escrow);
     let o = copy2.run(&["--restore", "--key", &ke, "--to", dest_str(&dest), "--all"]);
-    assert_eq!(o.code, 1, "{}", o.all());
-    let named = format!("--unit {UNIT_A} --unit {UNIT_B} --to {}", dest.display());
-    assert!(
-        o.stderr.contains(&named),
-        "the refusal names {named}: {}",
-        o.all()
-    );
-    let o = copy2.run(&[
-        "--restore",
-        "--key",
-        &ke,
-        "--unit",
-        UNIT_A,
-        "--unit",
-        UNIT_B,
-        "--to",
-        dest_str(&dest),
-    ]);
     assert_eq!(o.code, 1, "{UNIT_B} is lost on this copy: {}", o.all());
     assert!(
         !o.stderr.contains("is not empty"),
@@ -14403,5 +14389,499 @@ fn a_list_that_names_a_lost_unit_says_it_cannot_be_listed_here() {
         o.stdout.contains(&format!("Unit {UNIT_A} ")),
         "control: {}",
         o.all()
+    );
+}
+
+// ---- review round 14's RESTORE.sh fixes (ADR-0012 item 363: Q108, Q110) ----
+
+/// Item 363 (Q108): a run counts the distinct units the envelopes it opened
+/// list, the lost ones too, never only those it can restore. A copy where one
+/// of two units is lost, given neither `--unit` nor `--all`, is refused
+/// "multiple units found" as a copy where both open is, and the refusal names
+/// the lost unit as one with no file table here; before, the damaged copy
+/// restored the unit that opened into `--to` itself. The control against a
+/// double count: a one-unit tape opened with the escrow key (its unit listed
+/// in two envelopes) still goes into `--to` itself.
+#[test]
+fn a_copy_with_a_lost_unit_counts_it_as_a_copy_where_it_opens_does() {
+    let t = two();
+    let damaged = with_envelope_pair_flipped(t, tenant_b_envelope(t));
+    let good = Heir::of(t);
+    for (what, h) in [("damaged copy", &damaged), ("good copy", &good)] {
+        let dest = h.dest("noflag");
+        let o = h.run(&[
+            "--restore",
+            "--key",
+            &key(h, Who::Escrow),
+            "--to",
+            dest_str(&dest),
+        ]);
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        assert!(
+            o.stderr.contains(
+                "FATAL: multiple units found; specify one with --unit NAME, or --all. Units:"
+            ),
+            "{what}: {}",
+            o.all()
+        );
+        for u in [UNIT_A, UNIT_B] {
+            assert!(
+                o.stderr.lines().any(|l| l.trim_start().starts_with(u)),
+                "{what}: {u} is named: {}",
+                o.all()
+            );
+        }
+        assert!(
+            std::fs::read_dir(&dest).unwrap().next().is_none(),
+            "{what}: nothing is restored: {}",
+            o.all()
+        );
+    }
+    let dest = damaged.dest("noflag2");
+    let o = damaged.run(&[
+        "--restore",
+        "--key",
+        &key(&damaged, Who::Escrow),
+        "--to",
+        dest_str(&dest),
+    ]);
+    assert!(
+        o.stderr
+            .contains(&format!("{UNIT_B}  (no file table on this tape)")),
+        "the lost unit is marked: {}",
+        o.all()
+    );
+    // Control: one unit, listed in two envelopes, is one unit.
+    let one = compressed("gzip");
+    let h = Heir::of(one);
+    let dest = h.dest("one");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::Escrow),
+        "--to",
+        dest_str(&dest),
+        "--all",
+    ]);
+    assert_eq!(o.code, 0, "control: {}", o.all());
+    assert_restored(one, UNIT_A, &dest);
+    assert!(!dest.join(UNIT_A).exists(), "control: {}", o.all());
+}
+
+/// The command RESTORE.sh printed for the heir to run next: the first line of
+/// `text` that holds `--restore --key KEY`, from the script's path on.
+fn printed_command(text: &str) -> String {
+    let line = text
+        .lines()
+        .find(|l| l.contains(" --restore --key KEY "))
+        .unwrap_or_else(|| panic!("no command is printed: {text}"));
+    line.trim().to_string()
+}
+
+/// Run a command RESTORE.sh printed as an heir pastes it into a shell: the
+/// line as it stands, read by bash (its quotes, its spaces), with `KEY` the
+/// key file, in the harness's environment (item 363: every printed command
+/// has a test that runs it).
+fn run_printed(h: &Heir, line: &str, key_file: &str) -> heir::Out {
+    assert!(line.contains(" --key KEY "), "{line}");
+    let line = line.replacen(" --key KEY ", &format!(" --key {key_file} "), 1);
+    let o = std::process::Command::new("timeout")
+        .arg("240")
+        .arg("bash")
+        .arg("-c")
+        .arg(format!("bash {line}"))
+        .env_clear()
+        .env("PATH", h.bin())
+        .env("HOME", h.root.path())
+        .env("TMPDIR", h.root.path().join("tmp"))
+        .env("FAKE_TAPE", h.root.path().join("state"))
+        .env("FAKE_FILES", h.root.path().join("files"))
+        .env("TAPE_DEVICE", "/dev/nst0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    heir::Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    }
+}
+
+/// Item 363 (Q110 R1): a destination that fills on the LAST unit of a restore
+/// of several names `--unit LAST --to DIR/LAST`, which continues it, where it
+/// named `--unit LAST --to DIR`, which is refused (or, with no list, restores
+/// the unit into DIR itself). The printed command, run once there is room,
+/// finishes the unit.
+#[test]
+fn a_full_destination_on_the_last_unit_of_several_names_its_own_directory() {
+    let t = two();
+    let h = Heir::of(t);
+    let real = heir::host_tool("tar").unwrap();
+    let to = h.dest("box");
+    let ke = key(&h, Who::Escrow);
+    let fault = faults::destination_full(&to.join(UNIT_B));
+    h.inject(&fault);
+    let o = h.run(&["--restore", "--key", &ke, "--to", dest_str(&to), "--all"]);
+    h.assert_fired(&fault, "the destination fills on the last unit");
+    assert_full_named(&o, &to.join(UNIT_B), "the last unit");
+    assert_restored(t, UNIT_A, &to.join(UNIT_A));
+    let line = printed_command(&o.stdout);
+    let want = format!(
+        " --restore --key KEY --unit {UNIT_B} --to {}",
+        to.join(UNIT_B).display()
+    );
+    assert!(line.ends_with(&want), "{want}\n{line}\n{}", o.stdout);
+    h.link_tool("tar", &real);
+    let o = run_printed(&h, &line, &ke);
+    assert_eq!(o.code, 0, "{line}\n{}", o.all());
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+    assert_restored(t, UNIT_B, &to.join(UNIT_B));
+    assert!(
+        !to.join(UNIT_B).join(".tapectl-damaged-files.txt").exists(),
+        "{}",
+        o.all()
+    );
+}
+
+/// Item 363 (Q4): the command a full destination prints is one a shell runs
+/// as printed: `--to` and `--work` with a space are quoted, never cut or
+/// turned to `?`, and the run's `--version`, `--work`, `--no-space-check` and
+/// `--any-filesystem` are carried (a command without `--version` picks the
+/// highest version, which the list in the directory refuses). Run as printed
+/// once there is room, it restores both units.
+#[test]
+fn a_printed_command_runs_as_printed_with_a_space_in_to_and_carries_the_runs_options() {
+    let t = two();
+    let h = Heir::of(t);
+    let real = heir::host_tool("tar").unwrap();
+    let to = h.dest("Backup Disk");
+    let work = h.dest("work area");
+    let ke = key(&h, Who::Escrow);
+    let fault = faults::destination_full(&to);
+    h.inject(&fault);
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ke,
+        "--to",
+        dest_str(&to),
+        "--all",
+        "--version",
+        "1",
+        "--work",
+        dest_str(&work),
+        "--no-space-check",
+        "--any-filesystem",
+    ]);
+    h.assert_fired(&fault, "the destination fills");
+    assert_eq!(o.code, 1, "{}", o.all());
+    let line = printed_command(&o.stdout);
+    for needle in [
+        format!(" --to '{}'", to.display()),
+        " --version 1".to_string(),
+        format!(" --work '{}'", work.display()),
+        " --no-space-check".to_string(),
+        " --any-filesystem".to_string(),
+    ] {
+        assert!(line.contains(&needle), "{needle:?}\n{line}");
+    }
+    assert!(!line.contains('?'), "{line}");
+    h.link_tool("tar", &real);
+    let o = run_printed(&h, &line, &ke);
+    assert_eq!(o.code, 0, "{line}\n{}", o.all());
+    assert_restored(t, UNIT_A, &to.join(UNIT_A));
+    assert_restored(t, UNIT_B, &to.join(UNIT_B));
+}
+
+/// Item 363 (Q4): a `--to` that holds a control byte (which no terminal shows
+/// as it is typed) is not printed as a command: the run says so, and names
+/// the units, rather than print a command that would not run.
+#[test]
+fn a_command_that_cannot_be_printed_safely_is_said_so() {
+    let t = two();
+    let h = Heir::of(t);
+    let to = h.dest("ctl\u{1}box");
+    let ke = key(&h, Who::Escrow);
+    let fault = faults::destination_full(&to);
+    h.inject(&fault);
+    let o = h.run(&["--restore", "--key", &ke, "--to", dest_str(&to), "--all"]);
+    h.assert_fired(&fault, "the destination fills");
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        !o.all().contains(" --restore --key KEY "),
+        "no command is printed: {}",
+        o.all()
+    );
+    assert!(
+        o.stdout.contains("no command is printed: ")
+            && o.stdout.contains("holds a control byte")
+            && o.stdout.contains(&format!("{UNIT_A}, {UNIT_B}")),
+        "{}",
+        o.all()
+    );
+}
+
+/// Item 363 (Q2): a destination that fills on a later unit does not hide the
+/// damage an earlier unit of the run left on its list: the end names that
+/// unit and `--paths-from`, and "Nothing on the tape is wrong" is said of the
+/// unit that filled alone.
+#[test]
+fn a_full_destination_after_a_damaged_unit_still_names_that_units_damage() {
+    let t = two();
+    let h = Heir::of(t);
+    h.flip(slice_pos(t, UNIT_A, 1), 300);
+    let to = h.dest("r");
+    let ke = key(&h, Who::Escrow);
+    let fault = faults::destination_full(&to.join(UNIT_B));
+    h.inject(&fault);
+    let o = h.run(&["--restore", "--key", &ke, "--to", dest_str(&to), "--all"]);
+    h.assert_fired(&fault, "the destination fills on the last unit");
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        to.join(UNIT_A).join(".tapectl-damaged-files.txt").is_file(),
+        "control: {UNIT_A} left a list: {}",
+        o.all()
+    );
+    let full = format!(
+        "RESTORE INCOMPLETE: the destination {} is full",
+        to.join(UNIT_B).display()
+    );
+    let at = o
+        .stdout
+        .find(&full)
+        .unwrap_or_else(|| panic!("{full}\n{}", o.all()));
+    let after = &o.stdout[at..];
+    assert!(
+        after.contains(&format!("Nothing on the tape is wrong for unit {UNIT_B}")),
+        "{}",
+        o.all()
+    );
+    assert!(
+        after.lines().any(|l| l.starts_with("RESTORE INCOMPLETE: ")
+            && l.contains(UNIT_A)
+            && l.contains("--paths-from")),
+        "the end names {UNIT_A}'s damage: {}",
+        o.all()
+    );
+}
+
+/// Two copies of one staging of three units: HEIR01 ends inside the big
+/// unit's first slice (alpha whole, bravo its first slice, charlie none),
+/// HEIR02 holds them all.
+fn three_copies() -> &'static [Tape] {
+    static T: OnceLock<Vec<Tape>> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut shape = Shape::two();
+        shape.units.push((UNIT_C.into(), TENANT_A, false));
+        shape.copies = 2;
+        shape.warning_in_slice = Some(1);
+        shape.warn_tape = 0;
+        Tape::build_series(&shape)
+    })
+}
+
+const UNIT_C: &str = "charlie-unit";
+
+/// `quit` at the prompt of bravo, the second of three units, on the short
+/// copy, with the whole copy on the shelf.
+fn quit_in_the_second_of_three(h: &Heir, ke: &str, to: &Path) -> heir::Out {
+    let o = h.run_prompted(
+        &["--restore", "--key", ke, "--to", dest_str(to), "--all"],
+        |_, _| Some("quit".to_string()),
+    );
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_restored(&three_copies()[0], UNIT_A, &to.join(UNIT_A));
+    assert!(
+        to.join(UNIT_B).join(".tapectl-damaged-files.txt").is_file(),
+        "control: {UNIT_B} stopped with its list: {}",
+        o.all()
+    );
+    assert!(!to.join(UNIT_C).exists(), "{}", o.all());
+    o
+}
+
+/// Item 363 (Q110 R2): `quit` in a restore of several names the unit it
+/// stopped in, the units it did not begin and the command that goes on, after
+/// the verdict's first sentence; that command, run on the whole copy,
+/// continues bravo and restores charlie, and leaves alpha alone.
+#[test]
+fn quit_in_a_restore_of_several_names_the_units_not_begun_and_the_command_that_goes_on() {
+    let t = three_copies();
+    let h = Heir::of_series(&[&t[0], &t[1]]);
+    let to = h.dest("r");
+    let ke = key(&h, Who::Escrow);
+    let o = quit_in_the_second_of_three(&h, &ke, &to);
+    let verdict = o
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("RESTORE STOPPED at your request: "))
+        .unwrap_or_else(|| panic!("{}", o.all()));
+    assert!(
+        verdict.contains(&format!("did not begin unit(s) {UNIT_C}")),
+        "{verdict}"
+    );
+    let line = printed_command(&o.stdout);
+    let want = format!(
+        " --restore --key KEY --unit {UNIT_B} --unit {UNIT_C} --to {}",
+        to.display()
+    );
+    assert!(line.ends_with(&want), "{want}\n{line}");
+    h.load(&t[1].label);
+    let o = run_printed(&h, &line, &ke);
+    assert_eq!(o.code, 0, "{line}\n{}", o.all());
+    assert!(
+        !o.all().contains(&format!(">>> Unit {UNIT_A} ")),
+        "{}",
+        o.all()
+    );
+    assert_restored(&t[1], UNIT_B, &to.join(UNIT_B));
+    assert_restored(&t[1], UNIT_C, &to.join(UNIT_C));
+}
+
+/// Item 363 (Q110, C's gap): after a quit, the original `--all` run again is
+/// refused at the unit it finished, and the refusal names the unit that
+/// stopped short AND the unit not begun (it named only the units whose
+/// directory holds a list, and charlie was never named again); the command
+/// it names runs.
+#[test]
+fn a_refused_rerun_of_several_names_the_units_not_begun_as_well() {
+    let t = three_copies();
+    let h = Heir::of_series(&[&t[0], &t[1]]);
+    let to = h.dest("r");
+    let ke = key(&h, Who::Escrow);
+    quit_in_the_second_of_three(&h, &ke, &to);
+    h.load(&t[1].label);
+    let o = h.run(&["--restore", "--key", &ke, "--to", dest_str(&to), "--all"]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains(&format!(
+            "{} is not empty and holds no damaged-file list",
+            to.join(UNIT_A).display()
+        )),
+        "{}",
+        o.all()
+    );
+    let line = printed_command(&o.stderr);
+    let want = format!(
+        " --restore --key KEY --unit {UNIT_B} --unit {UNIT_C} --to {}",
+        to.display()
+    );
+    assert!(line.ends_with(&want), "{want}\n{line}");
+    let o = run_printed(&h, &line, &ke);
+    assert_eq!(o.code, 0, "{line}\n{}", o.all());
+    assert_restored(&t[1], UNIT_B, &to.join(UNIT_B));
+    assert_restored(&t[1], UNIT_C, &to.join(UNIT_C));
+}
+
+/// Item 363 (Q1): a FATAL in the middle of the second of three units (the
+/// work directory, on the destination's disk, cannot take a slice) names the
+/// command that goes on from that unit, with `--overwrite` (its directory
+/// holds no list yet), never "the same command", which is refused, with
+/// `--overwrite`, which restores alpha again. Run once there is room, it
+/// restores bravo and charlie and leaves alpha alone.
+#[test]
+fn a_fatal_in_a_restore_of_several_names_the_command_that_goes_on() {
+    let t = three_copies();
+    let full = &t[1];
+    let h = Heir::of(full);
+    let to = h.dest("r");
+    let ke = key(&h, Who::Escrow);
+    let real = heir::host_tool("tee").unwrap();
+    h.put_tool(
+        "tee",
+        &format!(
+            "#!/bin/bash\ncase \"$1\" in\n  *{plain})\n    if [ -d {b} ]; then\n      echo x >>\"$FAKE_TAPE/fired.q1-tee\"\n      cat >/dev/null\n      echo \"tee: $1: No space left on device\" >&2\n      exit 1\n    fi ;;\nesac\nexec {real} \"$@\"\n",
+            plain = work::PLAIN_CUT,
+            b = to.join(UNIT_B).display(),
+            real = real.display()
+        ),
+    );
+    let o = h.run(&["--restore", "--key", &ke, "--to", dest_str(&to), "--all"]);
+    assert!(h.fired("q1-tee") > 0, "the fault never acted: {}", o.all());
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(o.stderr.contains("FATAL: "), "{}", o.all());
+    assert!(
+        !o.stderr.contains("run the same command again"),
+        "{}",
+        o.all()
+    );
+    assert_restored(full, UNIT_A, &to.join(UNIT_A));
+    let line = printed_command(&o.stderr);
+    let want = format!(
+        " --restore --key KEY --unit {UNIT_B} --unit {UNIT_C} --to {} --overwrite",
+        to.display()
+    );
+    assert!(line.ends_with(&want), "{want}\n{line}");
+    h.link_tool("tee", &real);
+    let o = run_printed(&h, &line, &ke);
+    assert_eq!(o.code, 0, "{line}\n{}", o.all());
+    assert!(
+        !o.all().contains(&format!(">>> Unit {UNIT_A} ")),
+        "{}",
+        o.all()
+    );
+    assert_restored(full, UNIT_B, &to.join(UNIT_B));
+    assert_restored(full, UNIT_C, &to.join(UNIT_C));
+}
+
+/// Item 363 (Q110 R3): a lost unit's WARNING and verdict allow the directory
+/// where an earlier run of it stopped short, beside a new or empty one, and
+/// keep the literal `--unit NAME --to DIR/NAME`; that command, run on a good
+/// copy into the directory where bravo stopped, continues it.
+#[test]
+fn a_lost_units_words_allow_the_directory_where_it_stopped_short() {
+    let t = two();
+    let copy1 = Heir::of(t);
+    let dest = copy1.dest("r");
+    all_with_a_slice_of_each_unit_damaged(t, &dest);
+    let copy2 = with_envelope_pair_flipped(t, tenant_b_envelope(t));
+    let ke = key(&copy2, Who::Escrow);
+    let o = copy2.run(&["--restore", "--key", &ke, "--to", dest_str(&dest), "--all"]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let allows = "or the one where an earlier run of it stopped short";
+    assert!(
+        o.stderr
+            .lines()
+            .any(|l| l.contains(LOST_WORDS) && l.contains(allows) && l.contains(LOST_INTO_DIR)),
+        "the WARNING: {}",
+        o.all()
+    );
+    assert!(
+        o.stdout.lines().any(|l| l.starts_with("RESTORE INCOMPLETE")
+            && l.contains(UNIT_B)
+            && l.contains(allows)
+            && l.contains(LOST_INTO_DIR)),
+        "the verdict: {}",
+        o.all()
+    );
+    let copy3 = Heir::of(t);
+    let into = dest.join(UNIT_B);
+    let o = copy3.run(&[
+        "--restore",
+        "--key",
+        &key(&copy3, Who::Escrow),
+        "--unit",
+        UNIT_B,
+        "--to",
+        dest_str(&into),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_B, &into);
+}
+
+/// Item 363 (Q111): File 1 tells the heir that a restore that stopped part
+/// way is finished by the command its last lines print (for one unit, the
+/// same command), never by running it again with `--overwrite`, which for a
+/// restore of several restores the finished units again.
+#[test]
+fn file_1_finishes_a_stopped_restore_by_the_command_it_printed() {
+    let text = String::from_utf8_lossy(&two().files[1]).into_owned();
+    assert!(
+        !text.contains("running it again with --overwrite"),
+        "File 1 still says --overwrite"
+    );
+    assert!(
+        text.contains("finished by the") && text.contains("command its last lines print"),
+        "File 1 names the printed command"
     );
 }
