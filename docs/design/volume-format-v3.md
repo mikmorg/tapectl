@@ -1347,11 +1347,15 @@ reader zero-fills a lost slice, and none passes `--ignore-zeros`** (item 264).
   every restored regular file is hashed on disk** against the table, unless
   `--no-file-check` (D16).
 - **tar's command line** (T4.8, determined): `--extract --file=- --directory=<destination>
-  --numeric-owner --preserve-permissions --xattrs --acls`, and `--keep-old-files`, or
-  `--overwrite` when the restore was given `--overwrite`; never `--ignore-zeros`, never
+  --numeric-owner --preserve-permissions --xattrs --acls --delay-directory-restore`, and
+  `--keep-old-files`, or `--overwrite` when the restore was given `--overwrite`; never `--ignore-zeros`, never
   `--absolute-names`; with `LC_ALL=C` and without `TAR_OPTIONS` or `POSIXLY_CORRECT`. What
   tar could not set it says, and tapectl repeats it. The reader's tar is not held to the
-  writer's floor.
+  writer's floor. `--delay-directory-restore` makes GNU tar set every folder's mode and
+  time as it ends. The stream is in byte order, so a sibling can stand between a folder
+  and its contents (`z`, `z.txt`, `z/h`); without the flag GNU tar sets `z` at `z.txt`,
+  and `z/h` then moves its time, or, for an ordinary user and a `z` recorded without
+  owner write, cannot be made.
 - **The root's own metadata** (ADR-0012 items 303, 306): `--keep-old-files` leaves an
   existing destination's root as it is, so after tar exits 0 tapectl gives the destination
   root the root member's recorded mode, owner, times, extended attributes and ACL when the
