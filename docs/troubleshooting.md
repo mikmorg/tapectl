@@ -3511,8 +3511,26 @@ envelope or slice, in every mode that runs age; `--info` and `--verify` do not.
 
 When it cannot read the version (`(devel)`, nothing), it warns and goes on. If that
 age is older than 1.3, the run then fails in a way that is not the tape's fault: an
-age older than 1.3 refuses a post-quantum key file as `unknown identity type`, and
-RESTORE.sh may call an envelope `DAMAGED` that is not. By hand, `age -d -i KEY` with
+age older than 1.3 refuses a post-quantum key file as `unknown identity type`. What
+the script then says depends on which release wrote the tape, since each tape
+carries its own RESTORE.sh:
+
+- **A tape written by 2.3.0 or later** stops at once and names the key file:
+
+  ```text
+  FATAL: age cannot read the key file '<file>'. age says: <age's words>
+         This is about the key file, not the tape: nothing on the tape has been called damaged.
+  ```
+
+  followed by the two things to check: `age --version` must say 1.3 or later, and
+  the key line must be typed exactly as the paper shows it. The same stop names a
+  key file that is mistyped or is not a key at all, under any age.
+- **A tape written by 2.2.0** has no such check: its RESTORE.sh calls every envelope
+  `DAMAGED` ("a key matched the envelope at file N, but the envelope is DAMAGED") and
+  ends "no envelope opened with the key given". The tape is not damaged; the age is
+  too old.
+
+By hand, `age -d -i KEY` with
 an old age prints `error at line 3: unknown identity type`. Age 1.3 or later prints the same
 for a key line not typed as the paper shows it (in capitals, starting
 `AGE-SECRET-KEY-PQ-1`): check `age --version` first, then the line.
@@ -3521,9 +3539,11 @@ for a key line not typed as the paper shows it (in capitals, starting
 
 A key matched the envelope (age got past its header) but the payload would
 not decrypt, or the envelope's bytes do not match the front index. That is
-damage, not a wrong key: another key will not help. On a tape of 2.2.0 or later,
+damage, not a wrong key: another key will not help. On a tape written by 2.2.0,
 first rule out an `age` older than 1.3 (`age --version`; the section above):
-it refuses the key file, and RESTORE.sh can take that for damage. (A RESTORE.sh says
+it refuses the key file, and that tape's RESTORE.sh takes that for damage. (The
+script of a tape written by 2.3.0 or later stops with `age cannot read the key
+file` instead and calls nothing damaged.) (A RESTORE.sh says
 "a key matched" only when one did. When the envelopes
 could not be read or failed their hash and no key opened any of them, it says so
 and suggests other keys: it is then damage, a key that is not a recipient, or
