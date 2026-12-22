@@ -89,12 +89,18 @@ fn a_kill_while_a_slice_is_read_ahead_ends_at_once_where_nothing_reaps_orphans()
     let args = ["--restore", "--key", &kb, "--to", dest.to_str().unwrap()];
     let mut r = h.spawn(&args, &held.env());
     held.wait(&h, &mut r);
-    // Positive control: slice 2 is being read ahead, slowly.
-    assert!(
-        live_of_run(&h).iter().any(|(_, c)| c == "sleep"),
-        "{:?}",
-        live_of_run(&h)
-    );
+    // Positive control: slice 2 is being read ahead, slowly. The held read
+    // says it has begun just before it runs its `sleep`, so one look can come
+    // before the `sleep` is there (#712): look again for a moment.
+    let until = Instant::now() + Duration::from_secs(10);
+    let live = loop {
+        let live = live_of_run(&h);
+        if live.iter().any(|(_, c)| c == "sleep") || Instant::now() > until {
+            break live;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(live.iter().any(|(_, c)| c == "sleep"), "{live:?}");
     r.signal("TERM");
     let started = Instant::now();
     let code = loop {
