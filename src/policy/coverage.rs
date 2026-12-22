@@ -547,6 +547,73 @@ pub fn is_given_up(conn: &Connection, volume_id: i64) -> crate::error::Result<bo
     )?)
 }
 
+/// A volume an older catalog would put back in service (review 16 CP-2,
+/// the CTO's ruling of 2026-12-22): what the live catalog says of it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReturnedToService {
+    pub label: String,
+    /// The live catalog's `status` (`retired`, `erased`, or the status of a
+    /// quarantined volume).
+    pub status: String,
+    /// The live catalog's `observed_condition`.
+    pub condition: String,
+    /// What the live catalog says in one word: the status of a volume given
+    /// up (`retired`, `erased`), else `quarantined`.
+    pub now: String,
+}
+
+/// The volumes `older` (a backup about to replace `live`) holds as a copy
+/// ([`eligible`]: sealed and ok) that `live` has since given up
+/// ([`given_up`]) or quarantined ([`quarantined`]): `db import` would make
+/// each count as a copy again, of a tape that was retired, erased or proven
+/// bad. In label order.
+///
+/// A volume is matched by its uuid when both catalogs record one, else by
+/// its label. A volume the two agree on, one only `live` holds and one
+/// `older` does not count as a copy are not listed.
+pub fn returned_to_service_by(
+    live: &Connection,
+    older: &Connection,
+) -> crate::error::Result<Vec<ReturnedToService>> {
+    let mut stmt = older.prepare(&format!(
+        "SELECT label, uuid FROM volumes WHERE {}",
+        eligible("volumes")
+    ))?;
+    let counted: Vec<(String, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut stmt = live.prepare(&format!(
+        "SELECT label, uuid, status, observed_condition,
+                CASE WHEN {given_up} THEN status ELSE 'quarantined' END
+         FROM volumes WHERE {given_up} OR {quarantined} ORDER BY label",
+        given_up = given_up("volumes"),
+        quarantined = quarantined("volumes"),
+    ))?;
+    let gone: Vec<(Option<String>, ReturnedToService)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(1)?,
+                ReturnedToService {
+                    label: r.get(0)?,
+                    status: r.get(2)?,
+                    condition: r.get(3)?,
+                    now: r.get(4)?,
+                },
+            ))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(gone
+        .into_iter()
+        .filter(|(uuid, v)| {
+            counted.iter().any(|(label, theirs)| match (uuid, theirs) {
+                (Some(a), Some(b)) => a == b,
+                _ => *label == v.label,
+            })
+        })
+        .map(|(_, v)| v)
+        .collect())
+}
+
 /// True when `volume_label` counts as a Copy RIGHT NOW (issue #280) —
 /// exactly [`eligible`], evaluated for one volume by label rather than
 /// embedded in a larger `JOIN`/aggregate. Built directly from `eligible`'s

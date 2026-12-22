@@ -12,6 +12,7 @@ use tracing::{info, warn};
 
 use crate::config::TapectlPaths;
 use crate::db::events;
+pub use crate::policy::coverage::ReturnedToService;
 use crate::error::{Result, TapectlError};
 
 /// The tracing target these events carried in `cli/operations.rs`, kept so a
@@ -383,6 +384,10 @@ pub enum Import {
         kept_fact: String,
         /// Where the replaced catalog would be kept; `None` with no catalog.
         kept: Option<String>,
+        /// The volumes the import would return to service
+        /// ([`returned_to_service`]); `None` when the live catalog is there
+        /// and the two could not be compared.
+        returned_to_service: Option<Vec<ReturnedToService>>,
     },
     /// The source is the live catalog now.
     Imported {
@@ -390,6 +395,9 @@ pub enum Import {
         source_schema_version: i64,
         /// Where the replaced catalog is kept; `None` when there was none.
         kept: Option<String>,
+        /// The volumes the import returned to service, as the consent
+        /// listed them; `None` when the two could not be compared.
+        returned_to_service: Option<Vec<ReturnedToService>>,
     },
 }
 
@@ -548,12 +556,17 @@ fn db_import_stepping(
     };
 
     if dry_run {
+        // No lock is held here, so the live catalog is read as an immutable
+        // file (nothing is made beside it): a change still only in its
+        // `-wal` is missed, and the real run reads it under the locks.
+        let returned = returned_to_service(live, source, live_exists, LiveRead::Immutable);
         return Ok(Import::Previewed {
             destination: dest_display,
             source_schema_version: checked.schema_version,
             version_fact,
             kept_fact,
             kept: live_exists.then_some(kept_display),
+            returned_to_service: returned,
         });
     }
 
@@ -565,14 +578,20 @@ fn db_import_stepping(
     // a probe alone would let a session start between it and the rename.
     let _session_locks = take_the_session_locks(live)?;
 
+    // Review 16 CP-2: what the live catalog knows that the backup does not,
+    // where it makes a copy count again. Read under the session locks, so
+    // nothing is recording into the live catalog while it is read.
+    let returned = returned_to_service(live, source, live_exists, LiveRead::UnderTheLocks);
+
     let action = format!("import \"{import_path}\" over the live database");
-    let facts = vec![
+    let mut facts = vec![
         format!(
             "this OVERWRITES the entire live database at {dest_display} with the contents of {import_path}"
         ),
         version_fact,
         kept_fact,
     ];
+    facts.extend(db_import_returned_facts(import_path, returned.as_deref()));
 
     consent(&action, &facts)?;
 
@@ -633,7 +652,99 @@ fn db_import_stepping(
     Ok(Import::Imported {
         source_schema_version: checked.schema_version,
         kept: live_exists.then_some(kept_display),
+        returned_to_service: returned,
     })
+}
+
+/// How [`returned_to_service`] opens the live catalog.
+#[derive(Clone, Copy)]
+enum LiveRead {
+    /// The dry run, which holds no lock: `immutable=1`, nothing made beside
+    /// the file ([`open_immutable`]).
+    Immutable,
+    /// The real run, holding every session lock: an ordinary read-only
+    /// open, which reads the `-wal` too.
+    UnderTheLocks,
+}
+
+/// The volumes this import returns to service (review 16 CP-2, Q-IMP (a)):
+/// the backup at `source` holds each sealed and ok, and the live catalog has
+/// since retired, erased or quarantined it
+/// ([`crate::policy::coverage::returned_to_service_by`]). Empty when there
+/// is no live catalog. `None` when there is one and the two could not be
+/// compared (the live catalog will not read: the state it is replaced in; or
+/// the backup is of a schema too old to hold the columns): then nothing can
+/// be listed, and the consent says so.
+fn returned_to_service(
+    live: &Path,
+    source: &Path,
+    live_exists: bool,
+    read: LiveRead,
+) -> Option<Vec<ReturnedToService>> {
+    if !live_exists {
+        return Some(Vec::new());
+    }
+    let compare = |live_conn: &Connection| {
+        crate::db::with_read_only(source, |older| {
+            crate::policy::coverage::returned_to_service_by(live_conn, older)
+        })
+    };
+    let compared = match read {
+        LiveRead::Immutable => open_immutable(live)
+            .map_err(TapectlError::from)
+            .and_then(|conn| compare(&conn)),
+        LiveRead::UnderTheLocks => crate::db::with_read_only(live, compare),
+    };
+    match compared {
+        Ok(list) => Some(list),
+        Err(e) => {
+            warn!("db import: the live catalog and the backup could not be compared: {e}");
+            None
+        }
+    }
+}
+
+/// The consent facts for [`returned_to_service`]'s answer: one for each
+/// volume, or one that says the list could not be made.
+pub fn db_import_returned_facts(
+    import_path: &str,
+    returned: Option<&[ReturnedToService]>,
+) -> Vec<String> {
+    match returned {
+        None => vec![format!(
+            "the live catalog could not be compared with {import_path}: a volume retired, \
+             erased or quarantined since that backup was made counts as a copy again after \
+             the import, and tapectl cannot list them"
+        )],
+        Some(list) => list
+            .iter()
+            .map(|v| {
+                format!(
+                    "volume \"{}\" is {} in the live catalog and sealed in {import_path}: the \
+                     import returns it to service, and it counts as a copy again",
+                    v.label, v.now
+                )
+            })
+            .collect(),
+    }
+}
+
+/// The live catalog at `live` opened as an IMMUTABLE file (`immutable=1`):
+/// no lock taken, and no `-wal` or `-shm` made beside it. The main file
+/// alone is read.
+fn open_immutable(live: &Path) -> rusqlite::Result<Connection> {
+    use rusqlite::OpenFlags;
+    let path = live.to_string_lossy();
+    let escaped = path
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    Connection::open_with_flags(
+        format!("file:{escaped}?immutable=1"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
 }
 
 /// Take every session lock of the catalog at `live` for `db import`
@@ -668,22 +779,11 @@ fn take_the_session_locks(live: &Path) -> Result<crate::staging::lock::SessionLo
 /// still only in a live `-wal` is missed, and is found by its lockfile. Any
 /// failure (no file, not a database, a page torn by a writer) reads as none.
 fn volumes_the_live_catalog_names(live: &Path) -> Vec<(i64, String)> {
-    use rusqlite::OpenFlags;
     if !live.is_file() {
         return Vec::new();
     }
-    let path = live.to_string_lossy();
-    let escaped = path
-        .replace('%', "%25")
-        .replace('?', "%3f")
-        .replace('#', "%23");
     let read = || -> rusqlite::Result<Vec<(i64, String)>> {
-        let conn = Connection::open_with_flags(
-            format!("file:{escaped}?immutable=1"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let conn = open_immutable(live)?;
         let mut stmt = conn.prepare("SELECT id, label FROM volumes ORDER BY id")?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -694,9 +794,16 @@ fn volumes_the_live_catalog_names(live: &Path) -> Vec<(i64, String)> {
 }
 
 /// What `db import` says when it has put `import_path` in the catalog's
-/// place, `kept` naming where the catalog it replaced is kept, and (ADR-0012
-/// item 316) how a tape written after the backup comes back.
-pub fn db_import_closing_lines(import_path: &str, kept: Option<&str>) -> Vec<String> {
+/// place, `kept` naming where the catalog it replaced is kept, (ADR-0012
+/// item 316) how a tape written after the backup comes back, and (review 16
+/// CP-1 and CP-2) what an older backup undoes: each volume it returned to
+/// service again, by name, with the command that says so again, and the
+/// order to work in.
+pub fn db_import_closing_lines(
+    import_path: &str,
+    kept: Option<&str>,
+    returned: Option<&[ReturnedToService]>,
+) -> Vec<String> {
     let mut lines = vec![format!("database imported from {import_path}")];
     if let Some(kept) = kept {
         lines.push(format!("the catalog it replaced is kept at {kept}"));
@@ -708,6 +815,46 @@ pub fn db_import_closing_lines(import_path: &str, kept: Option<&str>) -> Vec<Str
          rebuild --from-volume --device <DEVICE> --key <KEY>` puts its volume back from the tape"
             .to_string(),
     );
+    // Review 16 CP-1 and CP-2: the order, before anything is listed.
+    lines.push(
+        "this catalog is as old as the backup: a volume retired, erased or quarantined since \
+         then counts as a copy again, and a version made now can take a number a later tape \
+         already holds. Rebuild from every tape written or changed since the backup BEFORE any \
+         `snapshot create`, `stage create`, `volume retire` or `cartridge erase`"
+            .to_string(),
+    );
+    match returned {
+        None => lines.push(
+            "the catalog it replaced could not be compared with this one: check each volume \
+             retired, erased or quarantined since the backup was made (`tapectl volume list`)"
+                .to_string(),
+        ),
+        Some(list) => {
+            for v in list {
+                let again = match v.now.as_str() {
+                    "quarantined" => format!(
+                        "it is trusted again until a verify proves it bad: `tapectl volume \
+                         verify {} --device <DEVICE>`",
+                        v.label
+                    ),
+                    "erased" => format!(
+                        "its tape was erased, so say so again: `tapectl volume retire {}`, \
+                         then `tapectl cartridge mark-erased <CARTRIDGE>`",
+                        v.label
+                    ),
+                    _ => format!(
+                        "if its tape is still given up, say so again: `tapectl volume retire {}`",
+                        v.label
+                    ),
+                };
+                lines.push(format!(
+                    "volume \"{}\" was {} in the catalog this import replaced, and is sealed \
+                     and counts as a copy again; {again}",
+                    v.label, v.now
+                ));
+            }
+        }
+    }
     lines
 }
 
@@ -1229,6 +1376,195 @@ mod tests {
             );
         }
 
+        fn add_volume(
+            paths: &crate::config::TapectlPaths,
+            label: &str,
+            status: &str,
+            condition: &str,
+        ) {
+            let conn = crate::db::open(&paths.db_file).unwrap();
+            conn.execute(
+                "INSERT INTO volumes (label, uuid, backend_type, backend_name, media_type,
+                                      capacity_bytes, status, observed_condition)
+                 VALUES (?1, ?2, 'lto', 'lto0', 'LTO-6', 2500000000000, ?3, ?4)",
+                params![label, format!("uuid-of-{label}"), status, condition],
+            )
+            .unwrap();
+        }
+
+        /// The two catalogs of review 16 CP-2: the backup holds A2, E2, Q2,
+        /// B2 sealed and R0 retired; the live catalog has since retired A2,
+        /// erased E2 and quarantined Q2, and holds X9, retired, which the
+        /// backup never knew.
+        fn an_older_backup_and_a_live_catalog() -> (
+            (tempfile::TempDir, crate::config::TapectlPaths),
+            (tempfile::TempDir, crate::config::TapectlPaths),
+        ) {
+            let dest = temp_home_with_marker_tenant("dest-original");
+            let src = temp_home_with_marker_tenant("source-marker");
+            for (label, status) in [
+                ("A2", "sealed"),
+                ("E2", "sealed"),
+                ("Q2", "sealed"),
+                ("B2", "sealed"),
+                ("R0", "retired"),
+            ] {
+                add_volume(&src.1, label, status, "ok");
+            }
+            for (label, status, condition) in [
+                ("A2", "retired", "ok"),
+                ("E2", "erased", "ok"),
+                ("Q2", "sealed", "quarantined"),
+                ("B2", "sealed", "ok"),
+                ("R0", "retired", "ok"),
+                ("X9", "retired", "ok"),
+            ] {
+                add_volume(&dest.1, label, status, condition);
+            }
+            (dest, src)
+        }
+
+        /// The facts that name `label` as a volume.
+        fn naming<'a>(facts: &'a [String], label: &str) -> Vec<&'a String> {
+            facts
+                .iter()
+                .filter(|f| f.contains(&format!("volume \"{label}\"")))
+                .collect()
+        }
+
+        /// Review 16 CP-2 (Q-IMP (a), the CTO's ruling of 2026-12-22): an
+        /// older backup holds as sealed a volume the live catalog has since
+        /// retired, erased or quarantined, and the import makes it count as
+        /// a copy again. Each such volume is a consent fact, with what the
+        /// live catalog says of it; a volume the two agree on, and one the
+        /// backup never held, are not.
+        #[test]
+        fn the_consent_lists_every_volume_the_import_returns_to_service() {
+            let ((_dt, dest), (_st, src)) = an_older_backup_and_a_live_catalog();
+            let mut asked: Vec<String> = Vec::new();
+            let mut consent = |_: &str, facts: &[String]| -> Result<()> {
+                asked = facts.to_vec();
+                Ok(())
+            };
+            db_import(&dest, src.db_file.to_str().unwrap(), false, &mut consent)
+                .expect("the import");
+            for (label, word) in [("A2", "retired"), ("E2", "erased"), ("Q2", "quarantined")] {
+                let facts = naming(&asked, label);
+                assert_eq!(facts.len(), 1, "{label}: {asked:?}");
+                assert!(facts[0].contains(word), "{label}: {}", facts[0]);
+                assert!(facts[0].contains("counts as a copy again"), "{}", facts[0]);
+            }
+            for label in ["B2", "R0", "X9"] {
+                assert!(naming(&asked, label).is_empty(), "{label}: {asked:?}");
+            }
+        }
+
+        /// The same list comes back with the result, for the closing lines
+        /// and `--json`, and the closing lines name each volume again with
+        /// the command that says again what the replaced catalog said. A dry
+        /// run lists the same volumes and replaces nothing.
+        #[test]
+        fn the_list_is_repeated_after_the_import_and_shown_by_a_dry_run() {
+            let labels = |list: &Option<Vec<ReturnedToService>>| -> Vec<(String, String)> {
+                list.as_ref()
+                    .expect("the two catalogs were compared")
+                    .iter()
+                    .map(|v| (v.label.clone(), v.now.clone()))
+                    .collect()
+            };
+            let expected = vec![
+                ("A2".to_string(), "retired".to_string()),
+                ("E2".to_string(), "erased".to_string()),
+                ("Q2".to_string(), "quarantined".to_string()),
+            ];
+
+            let ((_dt, dest), (_st, src)) = an_older_backup_and_a_live_catalog();
+            let source = src.db_file.to_str().unwrap();
+            match db_import(&dest, source, true, &mut not_given).expect("the dry run") {
+                Import::Previewed {
+                    returned_to_service,
+                    ..
+                } => assert_eq!(labels(&returned_to_service), expected),
+                other => panic!("a dry run previews: {other:?}"),
+            }
+            let kept_any = fs::read_dir(&dest.home).unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("tapectl-replaced-")
+            });
+            assert!(!kept_any, "the dry run replaced nothing");
+
+            let returned = match db_import(&dest, source, false, &mut yes).expect("the import") {
+                Import::Imported {
+                    returned_to_service,
+                    ..
+                } => returned_to_service,
+                other => panic!("an import imports: {other:?}"),
+            };
+            assert_eq!(labels(&returned), expected);
+            let q2 = &returned.as_ref().unwrap()[2];
+            assert_eq!(
+                (q2.status.as_str(), q2.condition.as_str()),
+                ("sealed", "quarantined"),
+                "the status and the condition are the replaced catalog's own"
+            );
+
+            let lines = db_import_closing_lines(source, None, returned.as_deref());
+            for (label, command) in [
+                ("A2", "`tapectl volume retire A2`"),
+                ("E2", "`tapectl volume retire E2`"),
+                ("Q2", "`tapectl volume verify Q2 --device <DEVICE>`"),
+            ] {
+                let named = naming(&lines, label);
+                assert_eq!(named.len(), 1, "{label}: {lines:?}");
+                assert!(named[0].contains(command), "{}", named[0]);
+                assert!(named[0].contains("counts as a copy again"), "{}", named[0]);
+            }
+            let text = lines.join("\n");
+            assert!(
+                text.contains("BEFORE any `snapshot create`, `stage create`, `volume retire`"),
+                "the order of work is said: {text}"
+            );
+        }
+
+        /// A live catalog that cannot be read is the state `db import` is
+        /// for, and nothing can be listed from it: the consent and the
+        /// closing lines say so, and name nothing.
+        #[test]
+        fn a_live_catalog_that_cannot_be_read_says_the_list_could_not_be_made() {
+            let ((_dt, dest), (_st, src)) = an_older_backup_and_a_live_catalog();
+            fs::write(&dest.db_file, b"not a database at all, whatever its name").unwrap();
+            let mut asked: Vec<String> = Vec::new();
+            let mut consent = |_: &str, facts: &[String]| -> Result<()> {
+                asked = facts.to_vec();
+                Ok(())
+            };
+            let source = src.db_file.to_str().unwrap();
+            let returned = match db_import(&dest, source, false, &mut consent).expect("the import")
+            {
+                Import::Imported {
+                    returned_to_service,
+                    ..
+                } => returned_to_service,
+                other => panic!("an import imports: {other:?}"),
+            };
+            assert_eq!(returned, None);
+            assert_eq!(
+                asked
+                    .iter()
+                    .filter(|f| f.contains("could not be compared"))
+                    .count(),
+                1,
+                "{asked:?}"
+            );
+            let lines = db_import_closing_lines(source, None, returned.as_deref());
+            assert!(
+                lines.iter().any(|l| l.contains("could not be compared")),
+                "{lines:?}"
+            );
+        }
+
         /// Issue #530: the copy of what `db import` replaces is made and
         /// synced BEFORE the replacement. Stopped between the two, as a
         /// killed process stops there, the live catalog is as it was and
@@ -1543,7 +1879,7 @@ mod tests {
         /// --from-volume`, for the tapes written after the imported backup.
         #[test]
         fn the_closing_lines_name_catalog_rebuild_for_later_tapes() {
-            let lines = db_import_closing_lines("old.db", Some("/h/tapectl-replaced-x.db"));
+            let lines = db_import_closing_lines("old.db", Some("/h/tapectl-replaced-x.db"), Some(&[]));
             let text = lines.join("\n");
             assert!(text.contains("database imported from old.db"), "{text}");
             assert!(text.contains("/h/tapectl-replaced-x.db"), "{text}");
@@ -1552,7 +1888,7 @@ mod tests {
                 "{text}"
             );
             assert!(text.contains("written after"), "{text}");
-            let lines = db_import_closing_lines("old.db", None);
+            let lines = db_import_closing_lines("old.db", None, Some(&[]));
             assert!(
                 lines.join("\n").contains("catalog rebuild --from-volume"),
                 "{lines:?}"
