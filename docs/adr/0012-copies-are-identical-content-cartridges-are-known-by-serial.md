@@ -5862,13 +5862,15 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        started as `bash RESTORE.sh`; a live run on another host sharing `--to` is judged dead by its
        pid; a stopped run's finished units keep the single damage wording; File 1's GNU tar summary does
        not yet say only `user.*` attributes come back (for the next ruled File 1 move).
-368. **Review round 15's last heir batch; Q-PIN4.** (2026-12-22; the CTO ratified Q-PIN4. DRAFT until
-     the batch is proven: the final pins and the proof are filled in before this merges.)
+368. **Review round 15's last heir batch; Q-PIN4.** (2026-12-22; the CTO ratified Q-PIN4.)
      - **Q-PIN4:** yes. The final move item 367's Q-PIN3 promised, carried by #759 with
        Q-PIN3's own: RESTORE.sh, File 1 (LTO-8 and LTO-6) and, new here, RECOVERY.md (tenant and
        operator). File 0 and the recorded tapes do not move. Final pins: RESTORE.sh eabe1268…
        (294,718 B); File 1 LTO-8 334600bb… (115,756 B), LTO-6 96dab070… (115,757 B); RECOVERY.md
-       tenant b3f4da92… (26,167 B), operator 0a42bab6… (16,715 B). PROOF-TO-FILL
+       tenant b3f4da92… (26,167 B), operator 0a42bab6… (16,715 B). Proven at c6902ee9, merged 9eb8e8a1: CI; the full suite (5,887 passed; 5 tests with a stand-in
+       `rm` failed only under an `rm` wrapper of that shell and pass in CI and u26); u26 as uid 1000; on
+       mhvtl the gate 85 of 85 (run-20261222-130158), first-run re-entry, the upgrade from v2.4.0 and
+       the lifecycle suite, all GREEN.
      - **quick-archive is gone (#758, 67d43d10),** and `cartridge mark-erased --dry-run` refuses at the
        Tier-3 floor as its real run does (exit 0 to 2 there). The gate's two retire dry-run readers,
        and later `span-acceptance.sh`'s, take that refusal.
