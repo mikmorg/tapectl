@@ -4014,14 +4014,22 @@ fn aborted_not_adoptable(
         session::aborted_session_layout_on_disk(conn, volume_id),
         Ok(false)
     ) {
+        // The path looked at, not a guess at what removed it (review 16
+        // nit): a forced `stage clean` is one way a session directory goes.
+        let missing = match session::aborted_session_layout_file(conn, volume_id) {
+            Ok(Some(file)) => format!(
+                "{} is missing (a forced `stage clean` removes a session directory)",
+                file.display()
+            ),
+            _ => "no session directory is recorded for it".to_string(),
+        };
         return TapectlError::Other(format!(
             "volume \"{label}\": its write session was aborted after its seal was recorded, so \
-             the tape is physically sealed, but the session's frozen layout is no longer on \
-             disk (its session directory was reclaimed, as a forced `stage clean` does), and \
-             `volume resume` re-confirms an aborted session only against that layout. No \
-             verify changes that: this aborted session cannot be re-confirmed, and the volume \
-             does not count as a copy; copy its data to another volume if it must count as \
-             one. Nothing was written."
+             the tape is physically sealed, but the session's frozen layout is not on disk: \
+             {missing}. `volume resume` re-confirms an aborted session only against that \
+             layout, and no verify brings it back: this aborted session cannot be \
+             re-confirmed, and the volume does not count as a copy; copy its data to another \
+             volume if it must count as one. Nothing was written."
         ));
     }
     match verdict {
@@ -10567,7 +10575,7 @@ mod tests {
         ] {
             let (conn, _tenant_id, stage_set_id) = escrow_check_fixture();
             seed_aborted_session(&conn, stage_set_id, label, true, condition, true);
-            let _dir = session_dir.then(|| freeze_layout_of_aborted_session(&conn, label, false));
+            let dir = session_dir.then(|| freeze_layout_of_aborted_session(&conn, label, false));
 
             let msg = resume_err(&conn, label).to_string();
             assert!(
@@ -10575,6 +10583,20 @@ mod tests {
                 "{label}: the verdict is said at once: {msg}"
             );
             assert!(msg.contains("frozen layout"), "{label}: and why: {msg}");
+            // The path it looked at, when the session records a directory.
+            match &dir {
+                Some(dir) => {
+                    let file = dir.path().join(crate::volume::build::LAYOUT_SIDECAR);
+                    assert!(
+                        msg.contains(&format!("{} is missing", file.display())),
+                        "{label}: {msg}"
+                    );
+                }
+                None => assert!(
+                    msg.contains("no session directory is recorded"),
+                    "{label}: {msg}"
+                ),
+            }
             assert!(
                 !msg.contains("tapectl volume verify") && !msg.contains("` again"),
                 "{label}: no verify-then-resume, which would refuse after hours: {msg}"

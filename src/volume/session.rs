@@ -1959,6 +1959,16 @@ pub fn aborted_session_reconfirmable_after_verify(
 /// resume" asks this first (issue #330; review 16 WP-8). A session with no
 /// recorded directory has none.
 pub(crate) fn aborted_session_layout_on_disk(conn: &Connection, volume_id: i64) -> Result<bool> {
+    Ok(aborted_session_layout_file(conn, volume_id)?.is_some_and(|file| file.is_file()))
+}
+
+/// Where the frozen layout of this volume's `aborted` session is, or was:
+/// `layout.json` in its recorded session directory, so a text that finds it
+/// gone names the path it looked at. `None` when no directory is recorded.
+pub(crate) fn aborted_session_layout_file(
+    conn: &Connection,
+    volume_id: i64,
+) -> Result<Option<std::path::PathBuf>> {
     let dir: Option<String> = conn
         .query_row(
             "SELECT session_dir FROM writes WHERE volume_id = ?1 AND status = 'aborted' \
@@ -1967,11 +1977,7 @@ pub(crate) fn aborted_session_layout_on_disk(conn: &Connection, volume_id: i64) 
             |r| r.get(0),
         )
         .optional()?;
-    Ok(dir.is_some_and(|d| {
-        std::path::Path::new(&d)
-            .join(crate::volume::build::LAYOUT_SIDECAR)
-            .is_file()
-    }))
+    Ok(dir.map(|d| std::path::Path::new(&d).join(crate::volume::build::LAYOUT_SIDECAR)))
 }
 
 impl PlannedSession {
