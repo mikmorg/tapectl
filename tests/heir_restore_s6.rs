@@ -4255,24 +4255,33 @@ fn zstd_failing_after(h: &Heir, pass: usize) {
     );
 }
 
-/// The words of the command a verdict prints after `--restore`, with KEY
-/// given as `key`.
-fn printed_command(line: &str, key: &str) -> Vec<String> {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    let at = words
-        .iter()
-        .position(|w| *w == "--restore")
-        .unwrap_or_else(|| panic!("no command in {line:?}"));
-    words[at..]
-        .iter()
-        .map(|w| {
-            if *w == "KEY" {
-                key.to_string()
-            } else {
-                w.to_string()
-            }
-        })
-        .collect()
+/// Run a command RESTORE.sh printed as an heir pastes it, in the folder the
+/// script is in: the line exactly as printed, read by a shell, with `KEY` the
+/// key file and nothing else changed or added (r27-delta heir-verdict-3: a
+/// helper that put `bash` in front hid that the script did not).
+fn run_printed(h: &Heir, line: &str, key: &str) -> heir::Out {
+    std::fs::create_dir_all(h.root.path().join("tmp")).unwrap();
+    let line = line
+        .trim()
+        .replacen(" --key KEY", &format!(" --key {key}"), 1);
+    let o = std::process::Command::new("timeout")
+        .args(["240", "bash", "-c", &line])
+        .current_dir(h.root.path())
+        .env_clear()
+        .env("PATH", h.bin())
+        .env("HOME", h.root.path())
+        .env("TMPDIR", h.root.path().join("tmp"))
+        .env("FAKE_TAPE", h.root.path().join("state"))
+        .env("FAKE_FILES", h.root.path().join("files"))
+        .env("TAPE_DEVICE", "/dev/nst0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    heir::Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    }
 }
 
 /// r24-delta heir-sh-1: a restore of several units (`--all`) whose second
@@ -4325,9 +4334,7 @@ fn a_decompressor_verdict_in_a_restore_of_several_names_the_unit_and_its_way_on(
     );
     // The command it printed, with a zstd that works.
     h.link_tool("zstd", &heir::host_tool("zstd").unwrap());
-    let args = printed_command(command, &ko);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let o = h.run(&args);
+    let o = run_printed(&h, command, &ko);
     assert_eq!(o.code, 0, "the printed command: {}", o.all());
     assert!(
         !dest
@@ -4797,9 +4804,7 @@ fn a_full_destination_after_a_decompressor_unit_keeps_its_verdict_and_way_on() {
     let command = assert_finished_decompressor_verdict(&o.stdout, &dest, &o.all());
     h.link_tool("zstd", &heir::host_tool("zstd").unwrap());
     h.link_tool("tar", &heir::host_tool("tar").unwrap());
-    let args = printed_command(&command, &ko);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let o = h.run(&args);
+    let o = run_printed(&h, &command, &ko);
     assert_eq!(o.code, 0, "the printed command: {}", o.all());
     assert!(
         !dest
@@ -5146,4 +5151,64 @@ fn folders_tar_was_given_end_at_their_recorded_modes_and_others_keep_theirs() {
     assert_eq!(mode_of(&dest), heir::ROOT_MODE, "the root");
     assert_eq!(mode_of(&inner), recorded, "a folder of the unit");
     assert_eq!(mode_of(&mine), 0o555, "a folder that is not the unit's");
+}
+
+/// r27-delta heir-verdict-3: started as `bash RESTORE.sh` in its own folder
+/// (no execute bit, the folder not on PATH), every command the script prints
+/// for the heir starts `bash RESTORE.sh`, and one pasted as printed runs.
+#[test]
+fn a_script_started_by_its_bare_name_prints_commands_that_run() {
+    let t = two();
+    let h = Heir::of(t);
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("bare");
+    let bare = |args: &str| run_printed(&h, &format!("bash RESTORE.sh {args}"), &ko);
+    let o = bare("--find-envelope --key KEY");
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout
+            .contains("run: bash RESTORE.sh --restore --key KEY --to DIR"),
+        "{}",
+        o.all()
+    );
+    // The paths are in the tenants' envelopes alone.
+    let kb = key(&h, Who::TenantB);
+    let o = run_printed(&h, "bash RESTORE.sh --find notes --key KEY", &kb);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout
+            .contains("  bash RESTORE.sh --restore --key KEY --unit UNIT --path PATH"),
+        "{}",
+        o.all()
+    );
+    let o = bare("--no-such-option");
+    assert_eq!(o.code, 2, "{}", o.all());
+    let help = o
+        .stderr
+        .lines()
+        .find_map(|l| l.split_once("run: "))
+        .unwrap_or_else(|| panic!("no command is printed: {}", o.all()))
+        .1;
+    let o = run_printed(&h, help, &ko);
+    assert_eq!(o.code, 0, "{help}: {}", o.all());
+    assert!(o.stdout.contains("Usage:"), "{help}: {}", o.all());
+    // A run of several stopped by a full destination, and its way on.
+    let fault = faults::destination_full(&dest.join(heir::UNIT_B));
+    h.inject(&fault);
+    let o = bare(&format!("--restore --key KEY --all --to {}", dstr(&dest)));
+    h.assert_fired(&fault, "the destination fills in the second unit");
+    assert_eq!(o.code, 1, "{}", o.all());
+    let line = o
+        .stdout
+        .lines()
+        .find(|l| l.contains(" --restore --key KEY "))
+        .unwrap_or_else(|| panic!("no command is printed: {}", o.all()));
+    assert!(
+        line.trim().starts_with("bash RESTORE.sh --restore "),
+        "{line}"
+    );
+    h.link_tool("tar", &heir::host_tool("tar").unwrap());
+    let o = run_printed(&h, line, &ko);
+    assert_eq!(o.code, 0, "{line}\n{}", o.all());
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
 }

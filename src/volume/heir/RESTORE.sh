@@ -208,7 +208,7 @@ say() {
 # age put first on PATH (the Heir Kit's) is not the one found (review 15 UX4-4).
 sudo_path_hint() {
   [ -n "${SUDO_USER:-}" ] || return 0
-  printf ' %s' "Under sudo, PATH is the system's (sudo replaces yours), so an age you put first on PATH is not the one found: give your PATH after sudo, with sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE bash $SELF ..."
+  printf ' %s' "Under sudo, PATH is the system's (sudo replaces yours), so an age you put first on PATH is not the one found: give your PATH after sudo, with sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE $SELF ..."
 }
 
 # A folder of the destination is made with the caller's umask, never the
@@ -398,7 +398,7 @@ usage() {
 
 die_usage() {
   echo "FATAL: $*" >&2
-  echo "       Run '$0 --help' for the modes." >&2
+  echo "       For the modes, run: $SELF --help" >&2
   exit 2
 }
 
@@ -436,8 +436,10 @@ qword() { # <word>
   *) REPLY=$1 ;;
   esac
 }
-# The script, as the commands it prints name it.
-if qword "$0"; then SELF=$REPLY; else SELF=RESTORE.sh; fi
+# The script, as every command it prints starts: run by bash, which works
+# however it was started (as `bash RESTORE.sh`, or with no execute bit, the
+# bare name is not found or not allowed: r27-delta heir-verdict-3).
+if qword "$0"; then SELF="bash $REPLY"; else SELF="bash RESTORE.sh"; fi
 
 # ---- arguments ----
 
@@ -820,7 +822,7 @@ die_tape_group() { # <what opening it said>
   die "cannot open $DEVICE: $1
        This user may not use the drive: the tape device belongs to a group, usually tape (ls -l $DEVICE shows it). Nothing is wrong with the tape or the drive.
        Add yourself to that group, then log out and in again: sudo usermod -aG tape \$USER
-       Or run this under sudo, giving your PATH (sudo replaces it) and the device after it: sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE bash $SELF ..."
+       Or run this under sudo, giving your PATH (sudo replaces it) and the device after it: sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE $SELF ..."
 }
 
 # mt-st can set the block size; GNU cpio's mt (plain `mt` on Debian without
@@ -5208,7 +5210,7 @@ continue_command() { # <listed 0|1> <unit>...
   local listed=$1 cmd u
   shift
   qword "$0" || { continue_unprintable "$@"; return 1; }
-  cmd="$REPLY --restore --key KEY"
+  cmd="$SELF --restore --key KEY"
   for u; do
     qword "$u" || { continue_unprintable "$@"; return 1; }
     cmd="$cmd --unit $REPLY"

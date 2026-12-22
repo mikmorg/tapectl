@@ -14481,8 +14481,8 @@ fn printed_command(text: &str) -> String {
 
 /// Run a command RESTORE.sh printed as an heir pastes it into a shell: the
 /// line as it stands, read by bash (its quotes, its spaces), with `KEY` the
-/// key file, in the harness's environment (item 363: every printed command
-/// has a test that runs it).
+/// key file and nothing put in front, in the harness's environment (item 363:
+/// every printed command has a test that runs it).
 fn run_printed(h: &Heir, line: &str, key_file: &str) -> heir::Out {
     assert!(line.contains(" --key KEY "), "{line}");
     let line = line.replacen(" --key KEY ", &format!(" --key {key_file} "), 1);
@@ -14490,7 +14490,7 @@ fn run_printed(h: &Heir, line: &str, key_file: &str) -> heir::Out {
         .arg("240")
         .arg("bash")
         .arg("-c")
-        .arg(format!("bash {line}"))
+        .arg(line)
         .env_clear()
         .env("PATH", h.bin())
         .env("HOME", h.root.path())

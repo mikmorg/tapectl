@@ -3210,7 +3210,7 @@ follow the command the verdict prints for the units that did not come out whole.
 ```text
 FATAL: <dir> is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. Restore into an empty or new directory, or give --overwrite to replace files that are there.
        The unit(s) left to restore here: <unit> (its directory holds a damaged-file list), <unit> (not begun). To go on with them:
-       ./RESTORE.sh --restore --key KEY --unit <unit> --unit <unit> --to <dir>
+       bash ./RESTORE.sh --restore --key KEY --unit <unit> --unit <unit> --to <dir>
 FATAL: <dir> is not empty, and the damaged-file list in it is not this unit's and version's. Restore into an empty or new directory, or give --overwrite to replace files that are there.
 ```
 
