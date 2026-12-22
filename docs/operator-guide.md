@@ -2617,8 +2617,9 @@ the result.
 > small volume, before you rely on a deposit.
 
 **1. Dump the sealed volume to a directory.** `restore raw-volume` reads a
-tape using only what is on the tape itself, verifies every file against the
-front index as it goes, and needs no database:
+tape using only what is on the tape itself and verifies every file against the
+front index as it goes. The catalog need not know the tape; the command only
+needs an initialized home, any one:
 
 ```bash
 tapectl restore raw-volume --to /staging/MHVTLR3 \
