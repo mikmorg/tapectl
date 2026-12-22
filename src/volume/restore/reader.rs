@@ -385,8 +385,8 @@ impl<'j, 'a> Reading<'j, 'a> {
     /// the restore succeed over folders left at 0700.
     fn ended(&mut self, report: TarReport) {
         if was_killed(&report) {
-            for i in self.fed[self.run_from..].to_vec() {
-                let m = self.members()[i];
+            for k in self.run_from..self.fed.len() {
+                let m = self.members()[self.fed[k]];
                 if m.kind == Kind::Folder {
                     self.lose(m, FOLDER_NOT_SET);
                 }
