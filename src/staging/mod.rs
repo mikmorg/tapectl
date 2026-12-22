@@ -970,17 +970,21 @@ pub(crate) fn stage_create_admitting(
             // Staging resumes by starting the unit over; everything this
             // run had written for it was just removed.
             if let TapectlError::Interrupted(at) = e {
-                let unit: String = conn
+                // Review 16 WP-10: the version is always named. A bare
+                // `stage create UNIT` takes only a version never staged, so
+                // after a stopped re-stage it refused; `--version N` stages
+                // this version again in both cases.
+                let (unit, version): (String, String) = conn
                     .query_row(
-                        "SELECT u.name FROM snapshots s JOIN units u ON u.id = s.unit_id
+                        "SELECT u.name, s.version FROM snapshots s JOIN units u ON u.id = s.unit_id
                          WHERE s.id = ?1",
                         params![snapshot_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.to_string())),
                     )
-                    .unwrap_or_else(|_| "<unit>".to_string());
+                    .unwrap_or_else(|_| ("<unit>".to_string(), "<N>".to_string()));
                 return Err(TapectlError::Interrupted(format!(
                     "stage create {unit}: {at}. The unfinished stage set was discarded; run \
-                     `tapectl stage create {unit}` to stage it again."
+                     `tapectl stage create {unit} --version {version}` to stage it again."
                 )));
             }
             Err(older_snapshot_note(conn, snapshot_id, e))
