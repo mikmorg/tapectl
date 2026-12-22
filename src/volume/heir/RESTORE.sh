@@ -85,7 +85,8 @@ set -euo pipefail
 export LC_ALL=C
 unset TAR_OPTIONS POSIXLY_CORRECT XZ_DEFAULTS XZ_OPT || true
 
-DEVICE="${TAPE_DEVICE:-/dev/nst0}"
+DEVICE_DEFAULT=/dev/nst0
+DEVICE="${TAPE_DEVICE:-$DEVICE_DEFAULT}"
 BLOCK=524288 # 512 KiB, the fixed block size of the tape
 
 # ---- the tool table: the one list the tool checks are drawn from ----
@@ -208,7 +209,7 @@ say() {
 # age put first on PATH (the Heir Kit's) is not the one found (review 15 UX4-4).
 sudo_path_hint() {
   [ -n "${SUDO_USER:-}" ] || return 0
-  printf ' %s' "Under sudo, PATH is the system's (sudo replaces yours), so an age you put first on PATH is not the one found: give your PATH after sudo, with sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE $SELF ..."
+  printf ' %s' "Under sudo, PATH is the system's (sudo replaces yours), so an age you put first on PATH is not the one found: give your PATH after sudo, with sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE_WORD $SCRIPT ..."
 }
 
 # A folder of the destination is made with the caller's umask, never the
@@ -403,7 +404,7 @@ usage() {
 
 die_usage() {
   echo "FATAL: $*" >&2
-  echo "       For the modes, run: $SELF --help" >&2
+  echo "       For the modes, run: $SCRIPT --help" >&2
   exit 2
 }
 
@@ -443,8 +444,14 @@ qword() { # <word>
 }
 # The script, as every command it prints starts: run by bash, which works
 # however it was started (as `bash RESTORE.sh`, or with no execute bit, the
-# bare name is not found or not allowed: r27-delta heir-verdict-3).
-if qword "$0"; then SELF="bash $REPLY"; else SELF="bash RESTORE.sh"; fi
+# bare name is not found or not allowed: r27-delta heir-verdict-3). SCRIPT is
+# that alone (--help, and the sudo lines, which put the device themselves);
+# SELF is the start of a command that reads the tape, with the device in front
+# when it is not the default one, which such a command would read without it.
+if qword "$0"; then SCRIPT="bash $REPLY"; else SCRIPT="bash RESTORE.sh"; fi
+if qword "$DEVICE"; then DEVICE_WORD=$REPLY; else DEVICE_WORD=/dev/nstN; fi
+SELF=$SCRIPT
+[ "$DEVICE" = "$DEVICE_DEFAULT" ] || SELF="TAPE_DEVICE=$DEVICE_WORD $SCRIPT"
 
 # ---- arguments ----
 
@@ -827,7 +834,7 @@ die_tape_group() { # <what opening it said>
   die "cannot open $DEVICE: $1
        This user may not use the drive: the tape device belongs to a group, usually tape (ls -l $DEVICE shows it). Nothing is wrong with the tape or the drive.
        Add yourself to that group, then log out and in again: sudo usermod -aG tape \$USER
-       Or run this under sudo, giving your PATH (sudo replaces it) and the device after it: sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE $SELF ..."
+       Or run this under sudo, giving your PATH (sudo replaces it) and the device after it: sudo env PATH=\"\$PATH\" TAPE_DEVICE=$DEVICE_WORD $SCRIPT ..."
 }
 
 # mt-st can set the block size; GNU cpio's mt (plain `mt` on Debian without
@@ -5208,8 +5215,8 @@ continue_lines() { # <indent>
 
 # The command that restores units $2... of a restore of several, each in
 # DIR/NAME, in REPLY: --unit NAME --to DIR/NAME for one, --unit A --unit B
-# --to DIR for more (item 363, Q110). It carries every option of this run
-# that shapes the next (--version, --work, --no-space-check,
+# --to DIR for more (item 363, Q110). It carries the device (SELF) and
+# every option of this run that shapes the next (--version, --work, --no-space-check,
 # --any-filesystem, --no-file-check), and --overwrite when $1 is 0 (the first
 # unit's directory holds no damaged-file list of it: it is restored again over
 # what is there) or this run was given it. Each word is quoted as a shell reads
@@ -5218,7 +5225,7 @@ continue_lines() { # <indent>
 continue_command() { # <listed 0|1> <unit>...
   local listed=$1 cmd u
   shift
-  qword "$0" || { continue_unprintable "$@"; return 1; }
+  { qword "$0" && qword "$DEVICE"; } || { continue_unprintable "$@"; return 1; }
   cmd="$SELF --restore --key KEY"
   for u; do
     qword "$u" || { continue_unprintable "$@"; return 1; }
@@ -5243,7 +5250,7 @@ continue_unprintable() { # <unit>...
   local u them="" to="--to as you gave it"
   for u; do them="${them:+$them, }$(safe_str "$u")"; done
   if [ $# -eq 1 ]; then to="--to as you gave it, followed by /$(safe_str "$1")"; fi
-  REPLY="(no command is printed: the path of this script, --to, --work or a unit's name holds a control byte, which a terminal does not show as it was typed. Run this script with --restore --key KEY, --unit for each of $them, $to, and the other options of this run.)"
+  REPLY="(no command is printed: the path of this script, TAPE_DEVICE, --to, --work or a unit's name holds a control byte, which a terminal does not show as it was typed. Run this script with --restore --key KEY, --unit for each of $them, $to, and the other options of this run.)"
 }
 
 # A --to that is the root of a unit an earlier run of this script restored
