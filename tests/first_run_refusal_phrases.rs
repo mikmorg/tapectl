@@ -352,11 +352,24 @@ fn step_14_says_no_tape_is_owed_only_when_no_unit_is_below_its_floor() {
         below.contains("${OP_CMD} status") && below.contains("${OP_CMD} audit"),
         "{below}"
     );
-    // The key is one `status --json` has: the script and the binary agree.
-    assert!(
-        read("src/cli/status.rs").contains("\"under_copied\": s.under_copied"),
-        "status --json carries units.under_copied"
-    );
+    // The key is one `status --json` has: asked of the binary.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let tapectl = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_tapectl"))
+            .arg("--home")
+            .arg(&home)
+            .args(args)
+            .env("HOME", tmp.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        out.stdout
+    };
+    tapectl(&["init", "--operator", "op", "--no-escrow"]);
+    let status: serde_json::Value =
+        serde_json::from_slice(&tapectl(&["status", "--json"])).unwrap();
+    assert!(status["units"]["under_copied"].is_array(), "{status}");
 }
 
 /// Review 16 S7: while a copy is owed, the write by hand is named first: it
