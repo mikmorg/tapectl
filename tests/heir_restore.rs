@@ -15297,6 +15297,30 @@ fn a_repair_into_the_folder_above_the_list_says_so_before_the_tape_and_at_the_en
     assert_restored(t, UNIT_B, &own);
 }
 
+/// A repair whose list is a copy in a folder under its own `--to` is right: it
+/// is not said to go into the folder above the list.
+#[test]
+fn a_repair_from_a_copy_of_the_list_under_its_folder_is_not_called_wrong() {
+    let t = two();
+    let h = walker(t);
+    h.flip(slice_pos(t, UNIT_B, 2), 300);
+    let to = h.dest("r");
+    let kb = key(&h, Who::TenantB);
+    let args = ["--restore", "--key", &kb, "--to", dest_str(&to)];
+    assert_eq!(walk(&h, &args).code, 1);
+    let copy = to.join("lists/.tapectl-damaged-files.txt");
+    std::fs::create_dir(to.join("lists")).unwrap();
+    std::fs::copy(to.join(".tapectl-damaged-files.txt"), &copy).unwrap();
+    mend(t, &h);
+    let o = walk(
+        &h,
+        &[&args[..], &["--paths-from", dest_str(&copy)]].concat(),
+    );
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(!o.all().contains("NOT repair"), "{}", o.all());
+    assert_restored(t, UNIT_B, &to);
+}
+
 /// A regular file of `UNIT_B` and a slice that does not hold it.
 fn a_file_and_another_slice(t: &Tape, h: &Heir, key_file: &str) -> (&'static str, usize) {
     let victim = "inner/mid-3.dat";

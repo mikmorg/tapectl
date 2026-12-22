@@ -5101,28 +5101,18 @@ choose_repair_unit() {
 # After a restore of several units each unit's list lies in its own folder,
 # DIR/NAME. Given with --to DIR, the folder above, the repair writes the listed
 # paths into DIR itself, and DIR/NAME stays as it was: said before the tape is
-# read, and again with the verdict. The folder is the one the list lies in, or,
-# for a copy of it, the one of its unit's name that holds the same list.
+# read, and again with the verdict. The folder is known by its name, the unit's,
+# and by the list in it, that unit's too: the list given may be a copy.
 look_above_list() {
   [ -d "$TO" ] || return 0
-  local first name top dir
+  local first name
   first=$(head -n 1 "$PATHS_FROM" 2>/dev/null || true)
   case $first in "#tapectl-damaged-files"$'\t'*) ;; *) return 0 ;; esac
-  if [ "${PATHS_FROM##*/}" = .tapectl-damaged-files.txt ]; then
-    case $PATHS_FROM in */*) dir=${PATHS_FROM%/*}/ ;; *) dir=. ;; esac
-    dir=$(cd -P -- "$dir" 2>/dev/null && pwd -P) || dir=""
-    top=$(cd -P -- "$TO" 2>/dev/null && pwd -P) || top=""
-    if [ -n "$dir" ] && [ -n "$top" ] && [ "$dir" != "$top" ]; then
-      case $dir in "${top%/}"/*) MISDIRECTED="${TO%/}/${dir#"${top%/}"/}" ;; esac
-    fi
-  fi
   name=${first#*$'\t'unit=}
   name=${name%%$'\t'*}
-  if [ -z "$MISDIRECTED" ] && ! unit_name_refused "$name" &&
-    [ "$(head -n 1 "${TO%/}/$name/.tapectl-damaged-files.txt" 2>/dev/null || true)" = "$first" ]; then
-    MISDIRECTED="${TO%/}/$name"
-  fi
-  [ -n "$MISDIRECTED" ] || return 0
+  ! unit_name_refused "$name" &&
+    [ "$(head -n 1 "${TO%/}/$name/.tapectl-damaged-files.txt" 2>/dev/null || true)" = "$first" ] || return 0
+  MISDIRECTED="${TO%/}/$name"
   repair_command "$MISDIRECTED" || true
   warn "the list given is the one of the folder $MISDIRECTED, and --to is $TO, the folder above it. This run writes the listed paths into $TO itself, and does NOT repair $MISDIRECTED. To repair it, stop this run (Ctrl-C) and run this instead:
        $REPLY"
