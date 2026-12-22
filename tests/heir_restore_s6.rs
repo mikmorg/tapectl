@@ -5699,8 +5699,7 @@ fn each_command_the_script_gives_runs_over_a_read_only_root_with_no_list() {
             what: "tar failed, no check",
             first: [&b[..], &["--no-file-check"]].concat(),
             fails: Some(OTHER),
-            says:
-                "Run the same command again without --no-file-check and with --overwrite to learn",
+            says: "Run the same command again without --no-file-check and with --overwrite: it",
             again: [&b[..], &["--overwrite"]].concat(),
         },
         Row {
@@ -5990,18 +5989,20 @@ fn a_tar_killed_in_a_first_run_leaves_its_folders_on_the_list() {
         assert_eq!(folders_of(&dest), want, "{check}: {}", two.all());
         assert_restored_files(t, &dest);
         assert_eq!(one.code, 1, "{check}: {}", one.all());
-        let way = if check {
-            "run the same command again: it gives tar"
+        // One way on: without the check it is the run tar's failure names.
+        let ways = if check {
+            [
+                "To set them:\n  run the same command again: it gives tar",
+                "Run the same command again",
+            ]
         } else {
-            "run the same command again without --no-file-check: it gives tar"
+            [
+                "will not help. The run above sets them.",
+                "run the same command again",
+            ]
         };
-        assert!(one.stdout.contains(way), "{check}: {}", one.all());
-        assert_eq!(
-            one.stdout.contains("With --no-file-check nothing says which files are whole: the command below, without it, does. To set them:"),
-            !check,
-            "{check}: {}",
-            one.all()
-        );
+        assert!(one.stdout.contains(ways[0]), "{check}: {}", one.all());
+        assert!(!one.stdout.contains(ways[1]), "{check}: {}", one.all());
     }
 }
 
