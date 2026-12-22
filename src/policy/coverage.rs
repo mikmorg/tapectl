@@ -560,6 +560,13 @@ pub struct ReturnedToService {
     /// What the live catalog says in one word: the status of a volume given
     /// up (`retired`, `erased`), else `quarantined`.
     pub now: String,
+    /// The barcode of the cartridge the live catalog has the volume's mount
+    /// on (open or closed), when it has one.
+    pub cartridge: Option<String>,
+    /// That cartridge is `retired_permanent` in the live catalog, and the
+    /// older one holds it under that barcode as anything else: the import
+    /// puts a medium declared unfit back among the usable ones.
+    pub cartridge_unretired: bool,
 }
 
 /// The volumes `older` (a backup about to replace `live`) holds as a copy
@@ -575,6 +582,7 @@ pub fn returned_to_service_by(
     live: &Connection,
     older: &Connection,
 ) -> crate::error::Result<Vec<ReturnedToService>> {
+    use rusqlite::OptionalExtension;
     let mut stmt = older.prepare(&format!(
         "SELECT label, uuid FROM volumes WHERE {}",
         eligible("volumes")
@@ -582,36 +590,61 @@ pub fn returned_to_service_by(
     let counted: Vec<(String, Option<String>)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
+    // A volume has one mount row in its life (`UNIQUE(volume_id)`), so the
+    // cartridge it is, or was, on is one row.
     let mut stmt = live.prepare(&format!(
         "SELECT label, uuid, status, observed_condition,
-                CASE WHEN {given_up} THEN status ELSE 'quarantined' END
+                CASE WHEN {given_up} THEN status ELSE 'quarantined' END,
+                (SELECT c.barcode FROM cartridge_volumes cv
+                   JOIN cartridges c ON c.id = cv.cartridge_id
+                  WHERE cv.volume_id = volumes.id),
+                (SELECT c.status FROM cartridge_volumes cv
+                   JOIN cartridges c ON c.id = cv.cartridge_id
+                  WHERE cv.volume_id = volumes.id)
          FROM volumes WHERE {given_up} OR {quarantined} ORDER BY label",
         given_up = given_up("volumes"),
         quarantined = quarantined("volumes"),
     ))?;
-    let gone: Vec<(Option<String>, ReturnedToService)> = stmt
+    let gone: Vec<(Option<String>, Option<String>, ReturnedToService)> = stmt
         .query_map([], |r| {
             Ok((
                 r.get(1)?,
+                r.get(6)?,
                 ReturnedToService {
                     label: r.get(0)?,
                     status: r.get(2)?,
                     condition: r.get(3)?,
                     now: r.get(4)?,
+                    cartridge: r.get(5)?,
+                    cartridge_unretired: false,
                 },
             ))
         })?
         .collect::<std::result::Result<_, _>>()?;
-    Ok(gone
-        .into_iter()
-        .filter(|(uuid, v)| {
-            counted.iter().any(|(label, theirs)| match (uuid, theirs) {
-                (Some(a), Some(b)) => a == b,
-                _ => *label == v.label,
-            })
-        })
-        .map(|(_, v)| v)
-        .collect())
+    let mut returned = Vec::new();
+    for (uuid, cartridge_status, mut v) in gone {
+        let counted_there = counted.iter().any(|(label, theirs)| match (&uuid, theirs) {
+            (Some(a), Some(b)) => a == b,
+            _ => *label == v.label,
+        });
+        if !counted_there {
+            continue;
+        }
+        if let (Some(barcode), Some("retired_permanent")) =
+            (&v.cartridge, cartridge_status.as_deref())
+        {
+            let there: Option<String> = older
+                .query_row(
+                    "SELECT status FROM cartridges WHERE barcode = ?1",
+                    params![barcode],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            v.cartridge_unretired = there.is_some_and(|status| status != "retired_permanent");
+        }
+        returned.push(v);
+    }
+    Ok(returned)
 }
 
 /// True when `volume_label` counts as a Copy RIGHT NOW (issue #280) —
