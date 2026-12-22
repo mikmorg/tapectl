@@ -191,6 +191,19 @@ impl Startup {
     /// [`Self::command_word`] spells it: the word `tapectl` followed by a
     /// space, at the start or after a space, a backtick or a bracket.
     pub fn commands_for_this_home(&self, text: &str) -> String {
+        self.respell(text, &[None, Some(' '), Some('`'), Some('('), Some('\n')])
+    }
+
+    /// [`Self::commands_for_this_home`] for a sentence, an error's say: only
+    /// a `tapectl ` that opens a backtick is a command there, and the one in
+    /// "tapectl writes with GNU tar" is the program's name.
+    pub fn quoted_commands_for_this_home(&self, text: &str) -> String {
+        self.respell(text, &[Some('`')])
+    }
+
+    /// `text` with each `tapectl ` that follows one of `after` spelled as
+    /// [`Self::command_word`] spells it (`None`: the text's own start).
+    fn respell(&self, text: &str, after: &[Option<char>]) -> String {
         let word = self.command_word();
         if word == "tapectl" {
             return text.to_string();
@@ -202,7 +215,7 @@ impl Startup {
             // followed it, so only the text's own start has nothing before.
             let prev = rest[..at].chars().next_back();
             out.push_str(&rest[..at]);
-            if matches!(prev, None | Some(' ' | '`' | '(' | '\n')) {
+            if after.contains(&prev) {
                 out.push_str(&word);
             } else {
                 out.push_str("tapectl");
@@ -780,6 +793,15 @@ mod tests {
         assert_eq!(again.paths.home, config.paths.home);
         assert_eq!(again.paths.config_file, config.paths.config_file);
         assert_eq!(again.paths.db_file, config.paths.db_file);
+
+        // In a sentence only a command in backticks is one (review of r31-a, F3).
+        assert_eq!(
+            flag.quoted_commands_for_this_home(
+                "tapectl writes with GNU tar; tapectl 2.2.0 too. Then run `tapectl setup` again"
+            ),
+            "tapectl writes with GNU tar; tapectl 2.2.0 too. Then run `tapectl --home \
+             '/mnt/my archive' setup` again"
+        );
 
         let env = std::ffi::OsString::from("/mnt/from-env");
         let by_env = resolve_from(None, None, Some(&env), None, None).expect("TAPECTL_HOME");

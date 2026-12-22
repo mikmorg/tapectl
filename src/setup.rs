@@ -295,7 +295,7 @@ pub fn make_home(paths: &TapectlPaths, create_staging: bool) -> Result<MadeHome>
 ///
 /// What a stop says to run next (`tapectl setup` again, `tapectl collection
 /// sync`) is spelled for this home, as step 10's commands are
-/// ([`Startup::commands_for_this_home`], review 16 CSD-4): a home named by
+/// ([`Startup::quoted_commands_for_this_home`], review 16 CSD-4): a home named by
 /// `--home` is not the one a bare `tapectl setup` finishes.
 pub fn run(
     startup: &Startup,
@@ -306,9 +306,11 @@ pub fn run(
     input: &mut dyn BufRead,
 ) -> Result<()> {
     run_steps(startup, args, json_output, mode, facts, input).map_err(|e| match e {
-        TapectlError::Other(msg) => TapectlError::Other(startup.commands_for_this_home(&msg)),
+        TapectlError::Other(msg) => {
+            TapectlError::Other(startup.quoted_commands_for_this_home(&msg))
+        }
         TapectlError::Interrupted(msg) => {
-            TapectlError::Interrupted(startup.commands_for_this_home(&msg))
+            TapectlError::Interrupted(startup.quoted_commands_for_this_home(&msg))
         }
         other => other,
     })
