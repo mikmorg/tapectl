@@ -400,7 +400,7 @@ cleanup() {
   # A second signal must not stop the cleanup halfway (the work directory,
   # with the decrypted envelopes, left in --to): the three are ignored, not
   # handled, so that what the cleanup runs (rm, chmod) ignores a terminal's
-  # Ctrl-C too. What runs already (a read ahead, tar) keeps its own.
+  # Ctrl-C too. A read ahead that runs already keeps its own.
   trap '' INT HUP TERM
   trap - EXIT
   full_at_exit "$rc" || true
@@ -3649,11 +3649,20 @@ n < 40 { print; n++; next }
 !f { l = tolower($0); if (l ~ /no space left|disk quota|read-only file system|wrote only/) { print; f = 1 } }
 END { print "@tar-status " st }
 '
+# A signal of the terminal's (Ctrl-C to the whole group, a hang-up) is not
+# tar's to die of: it sets the folders it was given as it ends, and killed it
+# would leave them at 0700 (r29-3). tar and its awk ignore the three. The way
+# out closes tar's input, and tar then ends by itself, in the middle of a
+# member too ("Unexpected EOF"), the folders set; no other program holds that
+# input then (the read ahead closes its copy, and every other tool is waited
+# for before the way out runs).
 tar_extract() { # <destination>
   local rc=0 out=""
   umask "$CALLER_UMASK"
-  trap 'echo 143 >"$WORK/tar.rc"; exit 143' TERM HUP INT
-  out=$({
+  trap '' TERM HUP INT
+  # Said again inside: bash 5.3 gives the tools of a process substitution
+  # SIGINT's default back, whatever the substitution itself ignores.
+  out=$(trap '' TERM HUP INT; {
     tar -x -f - -C "$1" ${TAR_FLAGS[@]+"${TAR_FLAGS[@]}"} 2>&1 >/dev/null || rc=$?
     echo "@tar-status $rc"
   } | awk "$AWK_TAR_WORDS") || true
@@ -3715,7 +3724,7 @@ tar_close() { # [tenths of a second to wait for tar]
 # file that is whole stays, so a file an earlier run restored and checked is
 # never lost. The one before it too: slice k's cat has returned when slice k+1
 # is being prepared, but tar may still hold the last 64 KiB (1 MiB under
-# uutils) of k in its pipe, and a signal kills it inside a member of k.
+# uutils) of k in its pipe, and its input ends inside a member of k.
 # Only a member this run wrote is looked at: one whose first slice it began to
 # give tar (SENT_K). A file in the destination the run never gave tar (not
 # asked for, or in a slice not yet reached: Ctrl-C at a cartridge prompt) is

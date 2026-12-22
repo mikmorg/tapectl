@@ -5976,3 +5976,62 @@ fn a_tar_killed_in_one_unit_of_several_gives_that_units_command() {
     assert_eq!(folders_of(&at), folders_of(&clean.join(heir::UNIT_B)));
     assert_restored_files(t, &at);
 }
+
+/// Start a run that goes on from the list, and stop it by `sig` to its whole
+/// group while it reads a later slice, the folder made and files in it.
+/// Returns the folder's mode as the run left it.
+fn continued_and_stopped(t: &Tape, h: &Heir, dest: &std::path::Path, sig: &str) -> u32 {
+    let kb = key(h, Who::TenantB);
+    let (_, slices) = restored_short(t, h, dest);
+    let held = faults::held_read(slices[slices.len() - 2]);
+    let args = ["--restore", "--key", &kb, "--to", dstr(dest)];
+    let mut r = h.spawn_group(&args, &held.env());
+    held.wait(h, &mut r);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !dest.join("inner/mid-0.dat").exists() {
+        assert!(std::time::Instant::now() < until, "{sig}: {}", r.text());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(mode_of(&dest.join("inner")), 0o700, "{sig}, control");
+    if sig == "KILL" {
+        r.signal_group(sig);
+    } else {
+        r.send(sig, true);
+    }
+    held.release(h);
+    r.finish();
+    mode_of(&dest.join("inner"))
+}
+
+/// r29-2, r29-3: a run that goes on from the list, stopped by Ctrl-C, a
+/// hang-up or a TERM to the whole group: tar is not killed by it, and sets the
+/// folders it was given as its input ends. Killed whole (KILL to the group: no
+/// way out runs), it leaves the folder at 0700, but on the list. Either way
+/// the next run is complete with every folder as recorded.
+#[test]
+fn a_continuing_run_that_is_stopped_loses_no_folders_mode() {
+    let t = sealed_root();
+    for sig in ["INT", "HUP", "TERM", "KILL"] {
+        let h = Heir::of(t);
+        let kb = key(&h, Who::TenantB);
+        let dest = h.dest("stopped");
+        let _w = (Writable(dest.clone()), Writable(h.dest("clean")));
+        let left = continued_and_stopped(t, &h, &dest, sig);
+        let want = folders_of(&h.dest("clean"));
+        let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&dest)]);
+        assert_eq!(o.code, 0, "{sig}: {}", o.all());
+        assert!(o.stdout.contains("RESTORE COMPLETE"), "{sig}: {}", o.all());
+        let got = folders_of(&dest);
+        for d in ["inner", "dir\\one"] {
+            assert_eq!(got[d], want[d], "{sig}: {d}: {}", o.all());
+        }
+        assert_eq!(got["."].0, 0o555, "{sig}: the root");
+        assert_restored_files(t, &dest);
+        let set = if sig == "KILL" {
+            0o700
+        } else {
+            want["inner"].0
+        };
+        assert_eq!(left, set, "{sig}: as the stopped run left it");
+    }
+}
