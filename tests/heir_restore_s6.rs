@@ -5438,3 +5438,111 @@ fn busybox_tar_does_what_the_script_says_of_it() {
     );
     assert!(!dir.path().join("ro-out/shut/in").exists());
 }
+
+// ---- r28-delta: a mode is dropped only when tar has set it ----
+
+/// Unit B of [`sealed_root`] restored whole into `dest` (its root ends at the
+/// recorded 0555), and the arguments that restore it again over that, the work
+/// directory elsewhere.
+fn restored_sealed(h: &Heir, name: &str) -> (std::path::PathBuf, Vec<String>) {
+    let kb = key(h, Who::TenantB);
+    let dest = h.dest(name);
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&dest)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_eq!(mode_of(&dest), 0o555, "control: the root is sealed");
+    let work = h.dest(&format!("{name}-work"));
+    let args = [
+        "--restore",
+        "--key",
+        &kb,
+        "--overwrite",
+        "--work",
+        dstr(&work),
+        "--to",
+        dstr(&dest),
+    ];
+    (dest.clone(), args.iter().map(|a| a.to_string()).collect())
+}
+
+/// r28-delta modes-1, traps-1: a run stopped while tar is inside a member
+/// (Ctrl-C, a closed terminal or a TERM to the whole group, which kill tar
+/// before it sets the root's mode; a TERM to the script alone) leaves a root
+/// that was, and is recorded, read-only at that mode, never opened.
+#[test]
+fn a_signal_in_a_restore_over_a_read_only_root_leaves_it_read_only() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = sealed_root();
+    for (sig, group, status) in [
+        ("INT", true, 130),
+        ("HUP", true, 129),
+        ("TERM", true, 143),
+        ("TERM", false, 143),
+    ] {
+        let what = format!("{sig}, group {group}");
+        let h = Heir::of(t);
+        let (dest, args) = restored_sealed(&h, "signalled");
+        let _w = Writable(dest.clone());
+        let kb = key(&h, Who::TenantB);
+        let run = large_run(t, &h, &kb);
+        h.reset_ops();
+        let large = dest.join(format!("{}-large.bin", heir::UNIT_B));
+        set_mode(&dest, 0o755);
+        std::fs::remove_file(&large).unwrap();
+        set_mode(&dest, 0o555);
+        let held = faults::held_read(run[1]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut r = h.spawn_group(&args, &held.env());
+        held.wait(&h, &mut r);
+        // tar has the root's member and has begun the long one.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !large.exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "{what}: tar began nothing: {}",
+                r.text()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(mode_of(&dest), 0o755, "{what}, control: opened for the run");
+        r.send(sig, group);
+        held.release(&h);
+        let o = r.finish();
+        assert_eq!(o.code, status, "{what}: {}", o.all());
+        assert_eq!(mode_of(&dest), 0o555, "{what}: {}", o.all());
+    }
+}
+
+/// r28-delta modes-1: the same when tar alone dies (killed for memory) and the
+/// run goes on to its verdict: the unit's later look at the folders finds the
+/// root open, and the mode kept for it is not lost.
+#[test]
+fn a_tar_that_dies_over_a_read_only_root_leaves_it_read_only() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let h = Heir::of(sealed_root());
+    let (dest, args) = restored_sealed(&h, "tar-died");
+    let _w = Writable(dest.clone());
+    h.reset_ops();
+    let real = heir::host_tool("tar").unwrap();
+    h.put_tool(
+        "tar",
+        &format!(
+            "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to} \"*)\n    head -c 40000 >/dev/null\n    echo x >>\"$FAKE_TAPE/fired.tar-died\"\n    kill -KILL $$ ;;\nesac\nexec {real} \"$@\"\n",
+            to = dest.display(),
+            real = real.display()
+        ),
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = h.run(&args);
+    assert!(
+        h.fired("tar-died") > 0,
+        "the fault never acted: {}",
+        o.all()
+    );
+    assert_eq!(mode_of(&dest), 0o555, "{}", o.all());
+}

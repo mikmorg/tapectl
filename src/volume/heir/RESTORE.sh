@@ -174,6 +174,7 @@ ABSENT_DEST=""
 RUN_UNITS=1      # how many units this run restores
 TAR_OPEN=0       # 1 while tar's input (fd 4) is open
 TAR_FROM=""      # the byte of the unit's stream the tar run is fed from
+FED_TO=0         # the byte up to which that run was given all it was fed
 FEEDING=0        # the slice being prepared or fed
 SENT_K=()        # the slices of the unit open whose bytes this run began to give tar
 INFLIGHT_DEST="" # where, and from which table, a signal's cleanup looks for a partial member
@@ -256,26 +257,39 @@ reseal() {
   SEALED_MODE=()
 }
 
-# A folder tar was given has the mode the archive records, set by tar as it
-# ends (a run cut short too). The mode kept for it above is an older one, of
-# another version restored there before or of --to itself, and is dropped, so
-# that reseal never lays it over the recorded one (r27-delta heir-perm-2).
-# The folders are the table's from the byte this tar run was fed from. A tar
-# with no -p here (BusyBox: TAR_FLAGS is empty) leaves the mode of a folder
-# that is there alone, as an ordinary user: the modes kept stand.
+# A folder tar has set has the mode the archive records. The mode kept for it
+# above is an older one, of another version restored there before or of --to
+# itself, and is dropped, so that reseal never lays it over the recorded one
+# (r27-delta heir-perm-2). tar sets a folder's mode late, for some as it ends:
+# a tar that was killed, or did not get a folder's bytes whole, may not have
+# set it, and the kept mode stands, or the folder would stay open (r28-delta
+# modes-1). So a mode is dropped only for a folder of the table that this run
+# was fed (from the byte TAR_FROM), and only when its last byte was given and
+# tar ended by itself (a status of its own: at most 128), or when the folder no
+# longer has the mode it was opened to, which only tar changes. A tar with no
+# -p here (BusyBox: TAR_FLAGS is empty) leaves the mode of a folder that is
+# there alone, as an ordinary user: the modes kept stand.
 tar_set_modes() {
   [ ${#SEALED[@]} -gt 0 ] && [ ${#TAR_FLAGS[@]} -gt 0 ] && [ ${#SENT_K[@]} -gt 0 ] || return 0
-  is_uint "$TAR_FROM" && [ -n "$INFLIGHT_TABLE" ] && [ -f "$INFLIGHT_TABLE" ] && [ -e "$WORK/tar.rc" ] || return 0
-  local i esc d IFS=' '
+  is_uint "$TAR_FROM" && [ -n "$INFLIGHT_TABLE" ] && [ -f "$INFLIGHT_TABLE" ] || return 0
+  local i esc d rc="" to=0 whole now IFS=' '
   local -A kept=()
+  { IFS= read -r rc <"$WORK/tar.rc"; } 2>/dev/null || rc=""
+  if is_uint "$rc" && [ "${#rc}" -le 3 ] && [ "$rc" -le 128 ]; then to=$FED_TO; fi
   for i in "${!SEALED[@]}"; do kept["=${SEALED[$i]}"]="${kept["=${SEALED[$i]}"]-} $i"; done
-  while IFS= read -r esc; do
+  while IFS=$'\t' read -r whole esc; do
     case $esc in *\\*) unesc "$esc" ;; *) REPLY=$esc ;; esac
     if [ "$REPLY" = . ]; then d=$INFLIGHT_DEST; else d=${INFLIGHT_DEST%/}/$REPLY; fi
-    for i in ${kept["=$d"]-}; do unset "SEALED[$i]" "SEALED_MODE[$i]"; done
-  done < <(awk -F'\t' -v from="$TAR_FROM" -v sent="${!SENT_K[*]}" '
+    for i in ${kept["=$d"]-}; do
+      if [ "$whole" = 0 ]; then
+        now=$(stat -L -c %a -- "$d" 2>/dev/null) || continue
+        [ $((8#$now)) -ne $((8#${SEALED_MODE[$i]} | 8#300)) ] || continue
+      fi
+      unset "SEALED[$i]" "SEALED_MODE[$i]"
+    done
+  done < <(awk -F'\t' -v from="$TAR_FROM" -v to="$to" -v sent="${!SENT_K[*]}" '
     BEGIN { ns = split(sent, s, " "); for (i = 1; i <= ns; i++) given[s[i] + 0] = 1 }
-    $1 == "d" && $3 + 0 >= from + 0 && (($2 + 0) in given) { print $7 }
+    $1 == "d" && $3 + 0 >= from + 0 && (($2 + 0) in given) { print ($4 + 0 <= to + 0) "\t" $7 }
   ' "$INFLIGHT_TABLE" || true)
   return 0
 }
@@ -3123,6 +3137,7 @@ send_slice() { # <slice number>
   local rc=0
   SENT_K[$1]=1
   cat "$WORK/slice.plain" >&4 || rc=$?
+  [ "$rc" != 0 ] || FED_TO=$((SL_OFF[$1] + SL_SIZE[$1]))
   rm -f "$WORK/slice.plain"
   return "$rc"
 }
@@ -3593,6 +3608,7 @@ wait_tar() { # [tenths of a second to wait]
 tar_open() { # <destination> <the byte of the stream it is fed from, or nothing past the last slice>
   rm -f "$WORK/tar.rc" "$WORK/tar.err"
   TAR_FROM=$2
+  FED_TO=0
   unseal "$1"
   # 64 KiB kept for tar's words and status, given back when tar ends
   # (tar_extract): bash's own printf, so no tool's failure stops the run. A
@@ -4363,6 +4379,7 @@ emit_part() { # <member> <slice>
   [ "$to" -le $((off + SL_SIZE[k])) ] || to=$((off + SL_SIZE[k]))
   SENT_K[$k]=1
   { tail -c +$((from - off + 1)) "$WORK/slice.plain" || true; } | head -c $((to - from)) >&4 || rc=$?
+  [ "$rc" != 0 ] || FED_TO=$to
   return "$rc"
 }
 
