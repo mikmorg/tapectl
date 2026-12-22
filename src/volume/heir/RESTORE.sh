@@ -6447,6 +6447,15 @@ find_in_envelope() { # <position>
   fi
 }
 
+# An envelope no copy of which is whole was not searched, so what was found, or
+# not found, is not the whole answer. Whose it is is not known: it may be one
+# the key given would not have opened.
+note_unsearched() {
+  [ "$DAMAGED_ENVELOPES" -gt 0 ] || return 0
+  say "$DAMAGED_ENVELOPES envelope(s) on this tape are DAMAGED (see the NOTE lines above), and the paths listed in them were"
+  say "NOT searched. If one of them may hold the unit you look for, run this again on another copy of this tape."
+}
+
 do_find() {
   local pos
   : >"$WORK/find.out"
@@ -6462,6 +6471,7 @@ do_find() {
     say ""
     say "No path in this index contains '$(visible_text "$FIND_TEXT")'. (The text is matched as it stands, not as a"
     say "pattern, and capitals matter. A path is relative to its unit's root.)"
+    note_unsearched
     exit 1
   fi
   say ""
@@ -6476,6 +6486,7 @@ do_find() {
     say "$((FIND_TOTAL - FIND_SHOWN)) more match(es) are not shown: this prints the first $FIND_SHOWN. Give more of"
     say "the path to narrow it."
   fi
+  note_unsearched
   note_range_holders
   say "To restore one of these from the tape that holds it:"
   say "  $SELF --restore --key KEY --unit UNIT --path PATH --to /your/destination"

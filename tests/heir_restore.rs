@@ -15737,3 +15737,42 @@ fn a_special_file_is_there_only_as_its_own_kind() {
     let (listed, _) = others_missing_run(dir.path(), Path::new("/dev"), &[("c", "null".into())]);
     assert!(listed.is_empty(), "{listed:?}");
 }
+
+/// HMT-2: `--find` says when an envelope no copy of which reads was not
+/// searched, whether or not it found something, and names no owner: with a
+/// tenant's key it cannot know whose it is. The exit is what it was.
+#[test]
+fn find_says_that_a_damaged_envelope_was_not_searched() {
+    let t = two();
+    let ka_opens = {
+        let h = Heir::of(t);
+        let o = h.run(&["--find-envelope", "--key", &key(&h, Who::TenantA)]);
+        let of = |p: &usize| o.stdout.contains(&format!("envelope at file {p} "));
+        t.positions_of("tenant_envelope")
+            .into_iter()
+            .position(|p| of(&p))
+            .unwrap()
+    };
+    let h = walker(t);
+    let ka = key(&h, Who::TenantA);
+    for (text, code) in [("deep", 0), ("no such path", 1)] {
+        let o = walk(&h, &["--find", text, "--key", &ka]);
+        assert_eq!(o.code, code, "{}", o.all());
+        assert!(!o.all().contains("NOT searched"), "control: {}", o.all());
+    }
+    let other = 1 - ka_opens;
+    for kind in ["tenant_envelope", "tenant_envelope_backup"] {
+        h.flip(t.positions_of(kind)[other], 300);
+    }
+    for (text, code) in [("deep", 0), ("no such path", 1)] {
+        let o = walk(&h, &["--find", text, "--key", &ka]);
+        assert_eq!(o.code, code, "{}", o.all());
+        assert!(
+            o.stdout.contains("1 envelope(s) on this tape are DAMAGED")
+                && o.stdout.contains("NOT searched")
+                && o.stdout.contains("on another copy of this tape"),
+            "{}",
+            o.all()
+        );
+    }
+}
