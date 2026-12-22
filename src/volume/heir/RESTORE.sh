@@ -237,9 +237,10 @@ SEALED=()
 SEALED_MODE=()
 open_dir() { # <folder>: opened to its owner, its mode kept for reseal
   local m
-  m=$(stat -L -c %a -- "$1" 2>/dev/null) && chmod u+wx -- "$1" 2>/dev/null || return 1
-  SEALED+=("$1")
-  SEALED_MODE+=("$m")
+  m=$(stat -L -c %a -- "$1" 2>/dev/null) || return 1
+  # Kept before the change, both at once: a signal between finds the mode.
+  SEALED+=("$1") SEALED_MODE+=("$m")
+  chmod u+wx -- "$1" 2>/dev/null
 }
 unseal() { # <destination>
   [ "$EUID" != 0 ] || return 0
