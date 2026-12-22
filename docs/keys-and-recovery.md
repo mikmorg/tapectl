@@ -909,7 +909,9 @@ is the same procedure for a service-user host.
 3. **Create the home with the ORIGINAL escrow identity.** Never run a plain
    `init` here. It would mint a new identity that none of your tapes know, and
    no command can undo that (you would have to delete the new home and start
-   again).
+   again). If the home is there and only its catalog is gone, first move its
+   `keys/` out and keep it (`catalog rebuild --key` takes the operator's file
+   from there): `init` refuses over the operator's old key files.
    ```bash
    tapectl init --operator alice --escrow-public-key escrow.pub
    ```
@@ -1227,7 +1229,8 @@ What a catalog rebuilt from tapes alone (step 7 without step 6) **does not have*
 
 ### D. Restore the catalog from a `db backup` copy
 
-The home and its `keys/` survive, but the database is damaged or lost. Its
+The home and its `keys/` survive, but the database is damaged or lost (a command
+then says the home's `catalog is missing` and names this way back). Its
 `config.toml` is still there, and `db import` leaves it alone. Use the
 newest copy (on a service-user install, the daily timer writes them to
 `/var/backups/tapectl/`):

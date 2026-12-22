@@ -409,6 +409,11 @@ pub fn root_refusal_now(home_flag: Option<&str>) -> Option<String> {
 /// archive — no home pointer on the host and no `TAPECTL_HOME`. Where one
 /// is set, the archive is meant to exist already, and an `init` would make a
 /// second one beside it.
+///
+/// A home with no catalog that still holds an archive's keys or its
+/// `config.toml` is not a new one, whatever named it: its catalog is lost
+/// (review 17 P-3). The message then gives the ways back in order, and
+/// `init` and `setup` only as what a new archive needs.
 pub fn not_initialized_message(startup: &Startup) -> String {
     let home = &startup.paths.home;
     let db = &startup.paths.db_file;
@@ -426,6 +431,7 @@ pub fn not_initialized_message(startup: &Startup) -> String {
             );
         }
     }
+    let remains = archive_remains(&startup.paths);
     let rule = match &startup.source {
         HomeSource::HomeFlag => "--home named it".to_string(),
         HomeSource::TapectlHomeEnv => "TAPECTL_HOME named it".to_string(),
@@ -435,6 +441,8 @@ pub fn not_initialized_message(startup: &Startup) -> String {
         HomeSource::OwnHome => format!(
             "it is this account's ~/.tapectl, which exists{}",
             match &startup.pointer_file {
+                Some(p) if remains.is_some() =>
+                    format!(" and so outranks the home pointer {}", p.display()),
                 Some(p) => format!(
                     " and so outranks the home pointer {}: remove the empty ~/.tapectl to use \
                      the home the pointer names",
@@ -450,6 +458,37 @@ pub fn not_initialized_message(startup: &Startup) -> String {
                 .to_string()
         }
     };
+    if let Some((remains, keys)) = remains {
+        // The home a pointer names is the service user's, reached through
+        // `tapectl-op`; any other is reached as this command reached it.
+        let tapectl = match &startup.source {
+            HomeSource::Pointer(_) => "tapectl-op".to_string(),
+            _ => startup.command_word(),
+        };
+        // `init` refuses over the operator's old key files.
+        let (aside, key) = if keys {
+            (
+                "move keys/ out of the home and keep it, ",
+                "the *-escrow.age.pub file of that keys/, or the one on the Heir Kit's sheet",
+            )
+        } else {
+            ("", "it is on the Heir Kit's sheet")
+        };
+        return format!(
+            "tapectl is not initialized at {}: there is no catalog {} there, but the home holds \
+             {remains}, so it is an archive's home whose catalog is missing, not a new one. The \
+             home was chosen because {rule}. If that is the right home, put the catalog back. \
+             With a `db backup` copy: `{tapectl} db import BACKUP` (the newest one), then \
+             `{tapectl} status` (docs/keys-and-recovery.md, runbook D). With none, it comes \
+             back from the Heir Kit and the tapes (runbook C there): {aside}make the \
+             catalog with this archive's own escrow public key, `{tapectl} init --operator NAME \
+             --escrow-public-key KEY` (KEY: {key}), then `{tapectl} catalog rebuild --from-volume --key \
+             OPERATOR-KEY --device DEVICE` for each tape. `init` without that KEY, and `setup`, \
+             are for a NEW archive: they mint an escrow identity that no tape of this one knows.",
+            home.display(),
+            db.display()
+        );
+    }
     let mut msg = format!(
         "tapectl is not initialized at {}: there is no catalog {} there. The home was chosen \
          because {rule}.",
@@ -491,6 +530,23 @@ pub fn not_initialized_message(startup: &Startup) -> String {
         ));
     }
     msg
+}
+
+/// What an archive left in a home that has no catalog: its keys, its
+/// `config.toml`, or both; `None` in a home that holds neither. A `keys/`
+/// this account may not list counts as one that holds keys. With it, whether
+/// there are keys.
+fn archive_remains(paths: &TapectlPaths) -> Option<(&'static str, bool)> {
+    let keys = match std::fs::read_dir(&paths.keys_dir) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    };
+    match (keys, paths.config_file.is_file()) {
+        (true, true) => Some(("keys (keys/) and a config.toml", true)),
+        (true, false) => Some(("keys (keys/)", true)),
+        (false, true) => Some(("a config.toml", false)),
+        (false, false) => None,
+    }
 }
 
 /// Whether something is at `path`. Only a definite "not there" is false: a
@@ -1916,6 +1972,74 @@ mod tests {
         let msg = not_initialized(None, None, &own, Some(&ptr));
         assert!(msg.contains("outranks the home pointer"), "{msg}");
         assert!(!msg.contains("init`"), "{msg}");
+    }
+
+    /// Review 17 P-3: a home with no catalog that still holds keys or a
+    /// `config.toml` has lost it. The message names `db import` first, the
+    /// rebuild from the tapes after it, and `init`/`setup` last, as a new
+    /// archive's, whatever rule chose the home; an empty `keys/` is no
+    /// archive's remains.
+    #[test]
+    fn a_home_whose_catalog_is_missing_names_the_way_back_before_init() {
+        let fx = Pointer::new();
+        let none = fx.home_without_own();
+        let absent = fx.absent(1000);
+        let home = fx.dir.path().join("lost home");
+        std::fs::create_dir_all(home.join("keys")).unwrap();
+        let flag = home.to_str().unwrap();
+        let word = format!("tapectl --home '{flag}'");
+
+        // Nothing in it: a new archive's.
+        let msg = not_initialized(Some(flag), None, &none, Some(&absent));
+        assert!(msg.contains("To start a new archive there"), "{msg}");
+
+        for (left, holds) in [
+            ("config.toml", "holds a config.toml,"),
+            (
+                "keys/op-primary.age.key",
+                "holds keys (keys/) and a config.toml,",
+            ),
+        ] {
+            std::fs::write(home.join(left), "x").unwrap();
+            let msg = not_initialized(Some(flag), None, &none, Some(&absent));
+            assert!(msg.contains("is not initialized at"), "{msg}");
+            assert!(msg.contains(holds), "{msg}");
+            assert!(!msg.contains("To start a new archive there"), "{msg}");
+            assert_eq!(
+                msg.contains("move keys/ out of the home"),
+                left.starts_with("keys"),
+                "{msg}"
+            );
+            let order = [
+                format!("`{word} db import BACKUP`"),
+                format!("`{word} status`"),
+                format!("`{word} init --operator NAME --escrow-public-key KEY`"),
+                format!(
+                    "`{word} catalog rebuild --from-volume --key OPERATOR-KEY --device DEVICE`"
+                ),
+                "`init` without that KEY, and `setup`, are for a NEW archive".to_string(),
+            ]
+            .map(|named| {
+                msg.find(&named)
+                    .unwrap_or_else(|| panic!("{named}\nin: {msg}"))
+            });
+            assert!(order.is_sorted(), "{order:?}: {msg}");
+        }
+
+        // The home the pointer names, and TAPECTL_HOME's: the same.
+        let ptr = fx.file(flag, 1000);
+        let msg = not_initialized(None, None, &none, Some(&ptr));
+        assert!(msg.contains("`tapectl-op db import BACKUP`"), "{msg}");
+        let env = os(flag);
+        let msg = not_initialized(None, Some(&env), &none, Some(&absent));
+        assert!(msg.contains("`tapectl db import BACKUP`"), "{msg}");
+
+        // An own home beside a pointer is not called empty when it is not.
+        let own = fx.home_with_own();
+        std::fs::write(std::path::Path::new(&own).join(".tapectl/config.toml"), "x").unwrap();
+        let msg = not_initialized(None, None, &own, Some(&ptr));
+        assert!(msg.contains("outranks the home pointer"), "{msg}");
+        assert!(!msg.contains("remove the empty"), "{msg}");
     }
 
     /// #524 criterion 2: where `init` is offered, the message says what a

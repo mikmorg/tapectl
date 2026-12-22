@@ -405,9 +405,18 @@ and the rule that chose it: `--home`, `TAPECTL_HOME`, the directory of
 the default `~/.tapectl` ([configuration.md](configuration.md#where-the-configuration-lives)).
 Its last sentence says what to do:
 
+- **`… but the home holds keys (keys/) and a config.toml, so it is an archive's home
+  whose catalog is missing, not a new one`**: the catalog was lost or moved. Put it
+  back: `tapectl db import` of the newest `db backup` copy, then `tapectl status`
+  ([runbook D](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy)).
+  With no backup it comes back from the Heir Kit and the tapes
+  ([runbook C](keys-and-recovery.md#c-the-catalog-is-gone-and-you-hold-the-operator-or-escrow-key)):
+  move `keys/` out of the home and keep it, make the catalog with
+  `tapectl init --operator NAME --escrow-public-key KEY` (this archive's own escrow
+  public key), and rebuild each tape. Do not answer it with a plain `init` or `setup`.
 - **`To start a new archive there: tapectl setup (…), or tapectl init (…),
   which mints a NEW escrow identity …`** Nothing named a home and the host has
-  no home pointer, so this looks like a new machine: if it is one, run
+  no home pointer, and the home holds neither keys nor a `config.toml`, so this looks like a new machine: if it is one, run
   [`tapectl setup`](cli/setup.md#tapectl-setup), which takes a one-drive install
   on your own account through every step, or
   [`tapectl init`](cli/init.md#tapectl-init) for the catalog and keys alone. If you are reading tapes of an archive that already exists (an heir, or
