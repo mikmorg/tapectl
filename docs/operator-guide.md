@@ -2407,8 +2407,9 @@ The full list of reports is in the [command reference](cli/report.md).
 ### Scripting against tapectl
 
 The global `--json` flag makes a command print machine-readable output on
-stdout; log lines always go to stderr. Only the commands in the first
-thirteen rows put a finding in their exit status:
+stdout; log lines always go to stderr. Only the commands in the rows above
+"every other command" put a finding in their exit status (the whole list, by
+code, is in the [command reference](cli/README.md#exit-codes)):
 
 | command | 0 | 1 | 2 | 3 |
 |---|---|---|---|---|
@@ -2424,8 +2425,13 @@ thirteen rows put a finding in their exit status:
 | `drive poll` | recorded, the drive reported nothing | recorded, and the drive raised a TapeAlert or reported an unrecovered error (named) | no reading, or a reading the catalog could not record, or an error | — |
 | `drive cleaned` | recorded | recorded, and the cleaning cartridge is at or past its rated life (replace it) | not recorded: the drive gave no serial, or the cartridge named is not registered; or an error | — |
 | `cartridge erase` | erased and verified, nothing to erase, or `--dry-run` | — | refused, the tape untouched, or an error | erased, the read-back reached no verdict; also 4 (the erase failed part-way) and 6 (the read-back contradicts the erase), nothing recorded for any of the three: run it again on 3 or 4 |
-| `status` | shown | — | the catalog could not be read (not initialized, or damaged) | — |
+| `unit init-bulk`, `unit discover` | every folder registered, or already the unit at its path | a folder was refused or failed; the rest were registered | an error | — |
+| `catalog rebuild` | rebuilt | rebuilt, and a unit's name or owner on the tape disagrees with the catalog's, which is left as it is (`units_disagreeing` under `--json`) | an error | — |
+| `status` | shown | — | the catalog could not be read (not initialized, or damaged); 75, not 2, when it was only busy | — |
 | every other command | it ran, whatever it found | — | an error, including a usage error | — |
+
+Any command that opens the catalog exits 75 when another tapectl process held
+it too long: nothing changed, run it again (`volume verify` exits 3 there).
 
 The write family goes past 3 (ADR-0012, 2026-10-07; the full table is in
 [Troubleshooting](troubleshooting.md#the-write-family-0-2-3-4-5-6-or-75)):
