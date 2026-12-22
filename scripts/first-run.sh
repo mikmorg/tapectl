@@ -2406,7 +2406,7 @@ for c in json.load(sys.stdin).get("collections") or []:
   sync_outcome() {
     case "$1" in
       0) ;;
-      1) note "$2 reported warnings (exit 1, above): they stop nothing; read them, and move or exclude what they name when you can" ;;
+      1) note "$2 reported warnings (exit 1, above): they stop nothing; act on what each line names (a refusal says its own way out)" ;;
       *) die "$2 failed (exit $1, above): fix what it names, then re-run with --from 11" ;;
     esac
   }
