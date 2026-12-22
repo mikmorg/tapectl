@@ -7685,7 +7685,7 @@ mod tests {
             let err = attempt().expect_err("nothing staged: the pre-flight refuses");
             assert!(err.to_string().contains(NOTHING_STAGED), "{err}");
             let alpha = unit(&conn, tenant(&conn), "testlib/alpha");
-            staged_version(&conn, alpha, 1, "current", dir.path(), 2);
+            staged_version(&conn, alpha, 1, "current", dir.path(), 0);
 
             let err = attempt().expect_err("no cartridge: the init is refused");
 
