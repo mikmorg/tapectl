@@ -292,7 +292,7 @@ tar_set_modes() {
   if tar_ended; then to=$FED_TO; fi
   for i in "${!SEALED[@]}"; do kept["=${SEALED[$i]}"]="${kept["=${SEALED[$i]}"]-} $i"; done
   while IFS=$'\t' read -r whole esc; do
-    case $esc in *\\*) unesc "$esc" ;; *) REPLY=$esc ;; esac
+    unesc "$esc"
     if [ "$REPLY" = . ]; then d=$INFLIGHT_DEST; else d=${INFLIGHT_DEST%/}/$REPLY; fi
     for i in ${kept["=$d"]-}; do
       if [ "$whole" = 0 ]; then
@@ -3324,8 +3324,11 @@ BEGIN { hex = "0123456789abcdef" }
 
 # The name on disk of an escaped path: unesc <escaped text>; the result is in
 # REPLY. A sentinel byte is written after the bytes and taken off again, so a
-# name that ends in a newline survives the command substitution.
+# name that ends in a newline survives the command substitution. A path with no
+# backslash is its own bytes, and is given back with no process started: a unit
+# may have as many folders as it likes, and each is asked for.
 unesc() {
+  case $1 in *\\*) ;; *) REPLY=$1; return 0 ;; esac
   REPLY=$(
     printf '%s' "$1" | awk "$AWK_UNESC"
     printf x

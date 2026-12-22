@@ -15635,3 +15635,63 @@ fn the_units_left_are_gone_on_with_from_their_lists_with_the_check() {
     assert_eq!(o.code, 0, "{}\n{}", cmds[0], o.all());
     assert_restored(t, UNIT_B, &to.join(UNIT_B));
 }
+
+/// The functions `others_missing` needs, over `rows` (kind, path) in `dest`,
+/// with `awk` counted: what it lists, and how often awk was started.
+fn others_missing_run(dir: &Path, dest: &Path, rows: &[(&str, String)]) -> (Vec<String>, usize) {
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let zero = "0".repeat(64);
+    let table: String = rows
+        .iter()
+        .map(|(k, p)| format!("{k}\t1\t0\t512\t1\t{zero}\t{p}\t\n"))
+        .collect();
+    std::fs::write(work.join("rows"), table).unwrap();
+    let out = with_parts(
+        &[
+            "AWK_UNESC",
+            "unesc",
+            "fresh_list",
+            "write_held",
+            "others_missing",
+        ],
+        &format!(
+            "die_io() {{ echo \"die_io: $*\" >&2; exit 3; }}\n\
+             WORK={w}; : >\"$WORK/awks\"\n\
+             awk() {{ echo x >>\"$WORK/awks\"; command awk \"$@\"; }}\n\
+             others_missing \"$WORK/rows\" {d} \"$WORK/out\" named\n\
+             cat \"$WORK/awks\"",
+            w = work.display(),
+            d = dest.display()
+        ),
+    );
+    let listed = std::fs::read_to_string(work.join("out")).unwrap();
+    (
+        listed.lines().map(str::to_string).collect(),
+        out.lines().count(),
+    )
+}
+
+/// H7: a name with no backslash is its own bytes, so no awk is started for it:
+/// 300 folders cost what one does. The control: a name with one costs one.
+#[test]
+fn a_folder_whose_name_holds_no_backslash_starts_no_awk() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("dest");
+    let plain: Vec<(&str, String)> = (0..300).map(|i| ("d", format!("d{i}"))).collect();
+    for (_, p) in &plain {
+        std::fs::create_dir_all(dest.join(p)).unwrap();
+    }
+    std::fs::create_dir_all(dest.join("back\\slash")).unwrap();
+    let (listed, one) = others_missing_run(dir.path(), &dest, &plain[..1]);
+    assert!(listed.is_empty(), "{listed:?}");
+    let (listed, all) = others_missing_run(dir.path(), &dest, &plain);
+    assert!(listed.is_empty(), "{listed:?}");
+    assert_eq!(all, one, "awk runs for 300 folders and for one");
+    let mut odd = plain.clone();
+    odd.push(("d", "back\\\\slash".into()));
+    odd.push(("d", "gone\\\\slash".into()));
+    let (listed, with) = others_missing_run(dir.path(), &dest, &odd);
+    assert_eq!(listed, ["gone\\\\slash"]);
+    assert_eq!(with, one + 2, "control: a backslash is unescaped by awk");
+}
