@@ -904,12 +904,13 @@ pub(super) fn run(
                 None => "a signal".to_string(),
             })
             .unwrap_or_else(|| "a status other than 0".to_string());
-        let line = format!(
-            "the destination's own mode, owner and times were not set: tar ended with {status}"
-        );
-        warn!("{line}");
-        progress::log(&line);
-        tar_said.push(line);
+        // tapectl's own sentence, so said as one (stderr and the session
+        // log, once each) and never among tar's lines, which are repeated
+        // under `tar:`.
+        progress::say(&format!(
+            "warning: the destination's own mode, owner and times were not set: tar ended \
+             with {status}"
+        ));
     }
     Ok(Outcome {
         lost,

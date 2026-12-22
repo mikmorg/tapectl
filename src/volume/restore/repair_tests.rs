@@ -2958,11 +2958,6 @@ pub(crate) mod tests {
             "the recorded mode"
         );
         assert_eq!(meta.mtime(), 981_173_106, "the recorded mtime");
-        assert!(
-            !report.tar_said.iter().any(|l| l.contains(ROOT_NOT_SET)),
-            "{:?}",
-            report.tar_said
-        );
     }
 
     const ROOT_NOT_SET: &str = "the destination's own mode, owner and times were not set";
@@ -2973,6 +2968,10 @@ pub(crate) mod tests {
     /// check. One line says the destination's own mode, owner and times
     /// were not set. A clean restore says no such thing (the control).
     ///
+    /// It is tapectl's own sentence: said once on stderr and once in the
+    /// session log, as a warning, and never among tar's lines, which the
+    /// command repeats under `tar:`.
+    ///
     /// The real command reaches this state: `restore unit` into an empty
     /// destination where tar exits 2 for something the check on disk does
     /// not see (an owner or a time it could not set).
@@ -2981,13 +2980,11 @@ pub(crate) mod tests {
         let mut h = copies("256K", None, &[A]);
         // The control: nothing failed, nothing withheld, nothing said.
         let mut bay = h.bay(A, &[]);
-        let (r, _dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
-        let clean = r.unwrap_or_else(|e| panic!("{e}"));
-        assert!(
-            !clean.tar_said.iter().any(|l| l.contains(ROOT_NOT_SET)),
-            "{:?}",
-            clean.tar_said
-        );
+        let ((r, _dest), heard) = crate::progress::heard::during(|| {
+            restore_unit(&h, A, &RestoreOptions::default(), &mut bay)
+        });
+        r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(heard.count(ROOT_NOT_SET), (0, 0), "{:?}", heard.stderr);
 
         let dir = TempDir::new().unwrap();
         let tar = crate::tar::stand_in(
@@ -3000,16 +2997,35 @@ pub(crate) mod tests {
         );
         h.config.tar.binary = tar.to_string_lossy().into_owned();
         let mut bay = h.bay(A, &[]);
-        let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        let ((r, dest), heard) = crate::progress::heard::during(|| {
+            restore_unit(&h, A, &RestoreOptions::default(), &mut bay)
+        });
         let report = r.unwrap_or_else(|e| panic!("{e}"));
         assert_restored(&h, UNIT, dest.path(), &[]);
-        let said: Vec<&String> = report
-            .tar_said
+        assert_eq!(
+            heard.count(ROOT_NOT_SET),
+            (1, 1),
+            "once on stderr, once in the session log: {:?} / {:?}",
+            heard.stderr,
+            heard.log
+        );
+        let said = heard
+            .stderr
             .iter()
-            .filter(|l| l.contains(ROOT_NOT_SET))
-            .collect();
-        assert_eq!(said.len(), 1, "{:?}", report.tar_said);
-        assert!(said[0].contains("tar ended with status 2"), "{}", said[0]);
+            .find(|l| l.contains(ROOT_NOT_SET))
+            .unwrap();
+        assert!(said.starts_with("warning: the destination's own"), "{said}");
+        assert!(said.contains("tar ended with status 2"), "{said}");
+        assert!(
+            !report.tar_said.iter().any(|l| l.contains(ROOT_NOT_SET)),
+            "not one of tar's lines: {:?}",
+            report.tar_said
+        );
+        assert!(
+            report.tar_said.iter().any(|l| l.contains("something went wrong")),
+            "positive control: tar's own line is among them: {:?}",
+            report.tar_said
+        );
     }
 
     /// A tar that extracts what the stream holds, then takes `gone` back out
