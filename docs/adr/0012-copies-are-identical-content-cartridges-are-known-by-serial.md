@@ -5866,8 +5866,9 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
      the batch is proven: the final pins and the proof are filled in before this merges.)
      - **Q-PIN4:** yes. The final move item 367's Q-PIN3 promised, carried by #759 with
        Q-PIN3's own: RESTORE.sh, File 1 (LTO-8 and LTO-6) and, new here, RECOVERY.md (tenant and
-       operator). File 0 and the recorded tapes do not move. (Final pins and the proof: filled in after
-       the gate.)
+       operator). File 0 and the recorded tapes do not move. Final pins: RESTORE.sh eabe1268…
+       (294,718 B); File 1 LTO-8 334600bb… (115,756 B), LTO-6 96dab070… (115,757 B); RECOVERY.md
+       tenant b3f4da92… (26,167 B), operator 0a42bab6… (16,715 B). PROOF-TO-FILL
      - **quick-archive is gone (#758, 67d43d10),** and `cartridge mark-erased --dry-run` refuses at the
        Tier-3 floor as its real run does (exit 0 to 2 there). The gate's two retire dry-run readers,
        and later `span-acceptance.sh`'s, take that refusal.
@@ -5887,9 +5888,30 @@ clean (one medium, the rest low or nit). The coordinator put six questions to th
        every printed command starts `bash SCRIPT`, is quoted whole and carries a non-default
        `TAPE_DEVICE`; an early exit prints nothing of the cleanup's.
      - **File 1 and the closing line say what each tar restores,** GNU tar with and without the newer
-       flags, bsdtar and BusyBox tar each on its own.
+       flags, bsdtar and BusyBox tar each on its own, as measured as root and as an ordinary user
+       (`volume-format-v3.md` §7.3): bsdtar does not keep the time of a folder that already exists;
+       BusyBox tar as root leaves a symbolic link root's. File 1's one-file commands now pass
+       `--xattrs --acls`: without them a file lost its ACL silently and its group bits came back as the
+       ACL's mask, which can be wider.
+     - **A killed tar never ends in success.** tar sets a folder's mode, owner and time only as it ends,
+       and writes a link with an absolute or `..` target as an empty file until then; killed before, it
+       left folders at 0700 and empty files, and success was reported over them. In RESTORE.sh those
+       folders, links and special files go on the damaged-file list, a link counts only as a link, and
+       the next run of the same command gives them to tar again; INT, HUP and TERM no longer reach tar.
+       In tapectl's own restore the folders are lost paths and the restore is INCOMPLETE, by the exit
+       code and JSON shape that verdict already had (it said success, in the first run too).
+     - **RESTORE.sh opens a read-only `--to` its user owns** when the run writes straight into it
+       (`--path`, `--paths-from`, one unit with `--overwrite`), so the commands it prints run there; the
+       mode is given back.
      - **Filed, not built:** `tv` restored after `tv/s01` in an earlier run is refused as not empty
        (`--overwrite` or another folder gets past it); making `tv/s01` moves `tv`'s root time;
        `restore unit --overwrite` as an ordinary user may be refused where a file is missing from a
-       read-only folder (from reading only); File 1's one-file commands pass no `--xattrs --acls`;
-       item 367's live run on another host sharing `--to`.
+       read-only folder (from reading only); item 367's live run on another host sharing `--to`; a
+       SIGKILL or power loss in a continuing RESTORE.sh run can leave an already whole read-only folder
+       open to its owner, and a `.tapectl-damaged-files.txt.new`; the second name of a link can keep
+       another version's target after `--overwrite` when the first name's slice is bad (the file table
+       does not name the first); a special file counts as there when anything stands at its path; a file
+       tar was inside when killed is called damaged though the next run restores it, and so is a listed
+       path under `--no-file-check` again; the script of an older tape, going on from this one's list,
+       judges a folder or link by its being there; tapectl's own root step only warns when its tar is
+       killed, and its "Run again without --no-file-check" does not name `--overwrite`.
