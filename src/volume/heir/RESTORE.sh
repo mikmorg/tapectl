@@ -2841,6 +2841,17 @@ tar_init() {
 # cannot be told (no .pid, or one this user cannot read: another user's run,
 # or one between its mktemp and its .pid) is never removed: it is said, with
 # the way to remove it by hand (heir-sh-6).
+# Did an archive bring the work directory $1? A folder that a killed run left
+# and that was archived with the rest is a folder of the unit, and tar gives its
+# .pid the time it had: the change of the file on this disk is later. A run
+# writes its own once, both times at once. Without stat it is not known (1).
+brought_work() { # <work directory>
+  local m c
+  m=$(stat -c %Y -- "$1/.pid" 2>/dev/null || true)
+  c=$(stat -c %Z -- "$1/.pid" 2>/dev/null || true)
+  is_uint "$m" && is_uint "$c" && [ "$c" -gt $((m + 5)) ]
+}
+
 sweep_dead_work() { # <directory>
   [ -d "$1" ] || return 0
   local d pid
@@ -2850,6 +2861,10 @@ sweep_dead_work() { # <directory>
     if ! is_uint "$pid"; then
       if qword "$d"; then pid="rm -rf -- $REPLY"; else pid="rm -rf -- with the directory's name"; fi
       warn "$(safe_str "$d") is a work directory of this script whose run cannot be told: it holds no process id this user can read (.pid), so it is left alone. It may be a run still going, or one that ended without its cleanup and holds what it decrypted. Once no run is using it, remove it by hand: $pid"
+      continue
+    fi
+    if brought_work "$d"; then
+      note "$(safe_str "$d") is named as a work directory of this script, but its .pid is older than its place on this disk, as in a folder a restore brought back: it is left alone. If the unit restored here holds no such folder, it is the work directory of a run that was killed, with what that run decrypted: remove it by hand."
       continue
     fi
     if [ "${#pid}" -le 9 ] && { kill -0 "$pid" 2>/dev/null || [ -d "/proc/$pid" ]; }; then
@@ -3970,9 +3985,12 @@ unit_open() { # <chosen row>
   # holds that run's list, and may hold its work directory: files of the unit
   # like any other. No list of this run is written over such a file, none is
   # read from it, and it is not removed.
-  U_LIST_MEMBER=$(awk -F'\t' '!/^#/ && ($7 "") == ".tapectl-damaged-files.txt" { f = 1 } END { print f + 0 }' "$U_TABLE") &&
-  U_WORK_MEMBER=$(awk -F'\t' '!/^#/ && $1 == "d" && $7 ~ /^\.tapectl-work\.[^\/]*$/ && !f { f = 1; print $7 }' "$U_TABLE") ||
-    die "awk could not read the file table of unit $(safe_str "$U_NAME"). This is the awk of this computer, not the tape: put another awk (gawk, mawk or BusyBox awk) first on PATH and run the same command again."
+  if ! { U_LIST_MEMBER=$(awk -F'\t' '!/^#/ && ($7 "") == ".tapectl-damaged-files.txt" { f = 1 } END { print f + 0 }' "$U_TABLE") &&
+    U_WORK_MEMBER=$(awk -F'\t' '!/^#/ && $1 == "d" && $7 ~ /^\.tapectl-work\.[^\/]*$/ && !f { f = 1; print $7 }' "$U_TABLE"); }; then
+    U_REFUSED="awk could not read the file table of unit $(safe_str "$U_NAME"). Nothing of this unit was written. This is the awk of this computer, not the tape: put another awk (gawk, mawk or BusyBox awk) first on PATH and restore the unit again (--unit NAME --to DIR)."
+    U_REFUSED_AWK=1
+    return 0
+  fi
   if [ "$U_LIST_MEMBER" != 0 ]; then
     note "unit $(safe_str "$U_NAME") holds a file of its own named .tapectl-damaged-files.txt (the list of an earlier restore, archived with the rest). It is restored as the archive has it and left alone: this run writes no damaged-file list for this unit, and any path left out or damaged is printed here, all of them, and only here."
   fi
@@ -4380,7 +4398,7 @@ restore_one() { # <chosen row> <destination>
     if [ "$NO_FILE_CHECK" = 0 ]; then DEST_FULL=""; fi
   fi
   if [ -n "$U_WORK_MEMBER" ]; then
-    note "the unit holds a folder named $(visible_text "$U_WORK_MEMBER"), which is how this script names its own work directory. A later run of this script straight into $dest may take it for the work directory of a run that was killed, and remove it (it says so when it does): give it another name before such a run."
+    note "the unit holds a folder named $(visible_text "$U_WORK_MEMBER"), which is how this script names its own work directories (one a killed run left, archived with the rest). It is restored as the archive has it and left alone. The RESTORE.sh of an older tape, run into $dest, may take it for its own and remove it."
   fi
   reseal
   print_id_map "$pos" "$idm"
