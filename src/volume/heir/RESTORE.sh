@@ -5510,7 +5510,16 @@ NOT_WRITABLE="the folder is not writable by this user, so give another --to, or 
 
 make_work_for_restore() {
   local m
-  dest_mkdir "$TO" 2>/dev/null || die "cannot create --to $(safe_str "$TO")"
+  if ! dest_mkdir "$TO" 2>/dev/null; then
+    # A --to not there yet, below a folder this user cannot write: one unit
+    # alone into its place in a restore of several, for one, under a unit
+    # whose root is recorded read-only (r29-5).
+    m=${TO%/*}
+    while [ -n "$m" ] && [ ! -e "$m" ]; do m=${m%/*}; done
+    m=${m:-/}
+    if [ -d "$m" ] && { [ ! -w "$m" ] || [ ! -x "$m" ]; }; then die "cannot create --to $(safe_str "$TO") in $(safe_str "$m"): $NOT_WRITABLE"; fi
+    die "cannot create --to $(safe_str "$TO")"
+  fi
   # Refused before anything is read from the tape: a --to this user cannot
   # write, unless an earlier run left it so (open_to). With --work on another
   # directory the work directory needs no room here, and a --to this user owns

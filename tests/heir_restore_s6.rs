@@ -6035,3 +6035,35 @@ fn a_continuing_run_that_is_stopped_loses_no_folders_mode() {
         assert_eq!(left, set, "{sig}: as the stopped run left it");
     }
 }
+
+/// r29-5: one unit restored alone into its place under a unit whose root is
+/// recorded read-only (tv/s01 under tv): the folder that cannot be written is
+/// named, with the way out.
+#[test]
+fn a_to_that_cannot_be_made_names_the_folder_that_is_read_only() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let h = Heir::of(two());
+    let kb = key(&h, Who::TenantB);
+    let tv = h.dest("tv");
+    let _w = Writable(tv.clone());
+    set_mode(&tv, 0o555);
+    for below in ["s01", "s01/disc1"] {
+        let to = tv.join(below);
+        let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&to)]);
+        assert_eq!(o.code, 1, "{}", o.all());
+        assert!(
+            o.stderr.contains(&format!(
+                "FATAL: cannot create --to {} in {}: the folder is not writable by this user, so give another --to, or make it writable first (chmod u+wx, by its owner).",
+                to.display(),
+                tv.display()
+            )),
+            "{}",
+            o.all()
+        );
+        assert_eq!(h.dd_reads(), Vec::<usize>::new(), "{}", o.all());
+        assert_eq!(mode_of(&tv), 0o555);
+    }
+}
