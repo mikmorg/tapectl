@@ -855,6 +855,12 @@ fn plan_path_keyed_unit(
     if queries::get_unit_by_name(conn, name)?.is_some() {
         return Err(TapectlError::UnitAlreadyExists(name.to_string()));
     }
+    // Review 16 WP-2: the nesting check the dotfile branch makes
+    // (`unit::init_unit`). A folder inside a registered unit, or holding
+    // one, is refused: neither could ever be snapshotted, and no command
+    // removes a unit. A `unit_depth` raised on a synced collection is how
+    // such a folder is walked.
+    crate::unit::nesting::check_nesting(conn, abs_str)?;
     // Path-keyed units have no dotfile to read an archive set from, but the
     // `CollectionConfig` itself carries one — and the dotfile-backed branch
     // of the same `collection sync` already passes `lib.archive_set` through
@@ -1458,6 +1464,43 @@ mod tests {
         assert!(queries::get_unit_by_name(&conn, "testlib/alpha")
             .unwrap()
             .is_some());
+    }
+
+    /// Review 16 WP-2: a path-keyed collection (`dotfiles = false`) whose
+    /// `unit_depth` was raised after a sync walks folders INSIDE the units
+    /// it already registered. Each is refused as nested, as the dotfile
+    /// branch refuses it, in the dry run and the real run alike: a unit
+    /// nested in another can never be snapshotted, and no command removes
+    /// one.
+    #[test]
+    fn a_path_keyed_folder_inside_a_registered_unit_is_refused_as_nested() {
+        let conn = db::open_memory().unwrap();
+        seed_tenant(&conn, "media");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("showA/s01")).unwrap();
+        std::fs::create_dir_all(root.path().join("showA/s02")).unwrap();
+
+        let mut lib = test_lib(root.path(), "media");
+        lib.dotfiles = false;
+        let (report, _) = sync_collection(&conn, &lib, false, &[]).unwrap();
+        assert_eq!(report.created, 1, "the control: showA registers at depth 1");
+
+        lib.unit_depth = 2;
+        for dry_run in [true, false] {
+            let (report, errors) = sync_collection(&conn, &lib, dry_run, &[]).unwrap();
+            assert_eq!(report.created, 0, "dry_run={dry_run}");
+            assert_eq!(report.refused_folders(), 2, "dry_run={dry_run}: {errors:?}");
+            assert!(
+                report
+                    .problems
+                    .iter()
+                    .all(|p| p.severity == Severity::Warning
+                        && p.message.contains("nested unit")
+                        && p.message.contains("testlib/showA")),
+                "dry_run={dry_run}: {errors:?}"
+            );
+            assert_eq!(unit_count(&conn), 1, "dry_run={dry_run}");
+        }
     }
 
     /// Seed an archive set and return its id.
