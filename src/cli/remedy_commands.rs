@@ -81,6 +81,6 @@ pub(crate) fn run_stage_command(
         crate::cli::Commands::Stage { command } => {
             crate::cli::stage::run(conn, paths, config, command, globals)
         }
-        _ => panic!("{command:?} is not a `tapectl stage` command"),
+        _ => panic!("{command:?} does not begin `tapectl stage`"),
     }
 }
