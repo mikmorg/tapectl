@@ -3780,7 +3780,8 @@ import json, sys
 d = json.load(open(sys.argv[1])); rc = int(sys.argv[2])
 v = [u["last_copy_versions"] for u in d["affected_units"] if u["unit"] == "sf-span"]
 assert v == [[1]], f"the dry run reads {d} -- want sf-span v1 as a last copy"
-assert rc == 2 and d.get("consent") == "refused", f"the dry run exits {rc}, consent {d.get(\"consent\")!r}: want 2, refused"
+c = d.get("consent")
+assert rc == 2 and c == "refused", f"the dry run exits {rc}, consent {c!r}: want 2, refused"
 assert "Finish the span first" in d.get("error", ""), "the dry run does not say to finish the span first"' "$SP/f/retire-dry.json" "$rc" || return 1
     SPF --yes volume retire SPF-0001 >"$SP/f/retire.out" 2>&1
     rc=$?
