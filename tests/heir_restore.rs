@@ -15029,6 +15029,29 @@ fn the_printed_chmod_quotes_the_path_of_the_age() {
     );
 }
 
+/// What a bsdtar and a BusyBox tar lose, as measured as root in a container:
+/// the time of a folder that already exists (bsdtar), the owner of a symbolic
+/// link (BusyBox).
+#[test]
+fn what_bsdtar_and_busybox_lose_is_said_as_measured() {
+    for (version, lost) in [
+        (
+            "bsdtar 3.8.5 - libarchive 3.8.5",
+            "the time of a folder that already exists, silently, so the unit's top folder gets the time of the restore",
+        ),
+        (
+            "tar (busybox) 1.37.0",
+            "as root a symbolic link is left owned by root, silently",
+        ),
+    ] {
+        let out = with_parts(
+            &["tar_init"],
+            &format!("tar() {{ echo '{version}'; }}\ntar_init\nprintf '%s' \"$TAR_LOSES\""),
+        );
+        assert!(out.contains(lost), "{version}: {out}");
+    }
+}
+
 /// The stream is in byte order, so `z.txt` stands between the folder `z` and
 /// `z/h`. With the flags `tar_init` picks for the host's GNU tar, an ordinary
 /// user gets `z/h` in a folder recorded 0555, and each folder's recorded mode

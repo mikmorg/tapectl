@@ -260,10 +260,11 @@ reseal() {
 # above is an older one, of another version restored there before or of --to
 # itself, and is dropped, so that reseal never lays it over the recorded one
 # (r27-delta heir-perm-2). tar sets a folder's mode late, all of them as it ends
-# (GNU tar by --delay-directory-restore, bsdtar by itself): a tar that was killed, or did not get a folder's bytes whole, may not have
-# set it, and the kept mode stands, or the folder would stay open (r28-delta
-# modes-1). So a mode is dropped only for a folder of the table that this run
-# was fed (from the byte TAR_FROM), and only when its last byte was given and
+# (GNU tar by --delay-directory-restore, bsdtar by itself): a tar that was
+# killed, or did not get a folder's bytes whole, may not have set it, and the
+# kept mode stands, or the folder would stay open (r28-delta modes-1). So a
+# mode is dropped only for a folder of the table that this run was fed (from
+# the byte TAR_FROM), and only when its last byte was given and
 # tar ended by itself (a status of its own: at most 128), or when the folder no
 # longer has the mode it was opened to, which only tar changes. A tar with no
 # -p here (BusyBox: TAR_FLAGS is empty) leaves the mode of a folder that is
@@ -2739,7 +2740,8 @@ tar_init() {
     # what is in it (z, z.txt, z/h). GNU tar is then done with z at z.txt,
     # and z/h moves its time, or cannot be made in it (z recorded without
     # owner write, an ordinary user), unless it is told to set every folder's
-    # mode and time as it ends. bsdtar does so by itself.
+    # mode and time as it ends. bsdtar does so by itself, but not for the
+    # time of a folder that already exists.
     if tar --delay-directory-restore --version >/dev/null 2>&1; then
       TAR_FLAGS+=(--delay-directory-restore)
     else
@@ -2748,10 +2750,10 @@ tar_init() {
     ;;
   *bsdtar* | *libarchive*)
     TAR_FLAGS=(-p)
-    TAR_LOSES="owner and group, and the extended attributes other than user.*, only when this script runs as root; an ACL or extended attribute it cannot set is reported by tar and not restored; for an ordinary user a setuid or setgid bit too, silently, where the recorded owner or group is not theirs"
+    TAR_LOSES="owner and group, and the extended attributes other than user.*, only when this script runs as root; an ACL or extended attribute it cannot set is reported by tar and not restored; the time of a folder that already exists, silently, so the unit's top folder gets the time of the restore; for an ordinary user a setuid or setgid bit too, silently, where the recorded owner or group is not theirs"
     ;;
   *[Bb]usy[Bb]ox*)
-    TAR_LOSES="no ACL, no extended attribute, no sub-second time, and no time of a folder that something is put in afterwards, silently; owner, group and the whole permission bits only when this script runs as root (as an ordinary user a new file or folder gets its recorded permission bits less your umask, and not setuid or setgid, and a folder that was there keeps its own; this tar also stops at a file in a folder recorded without write permission)"
+    TAR_LOSES="no ACL, no extended attribute, no sub-second time, and no time of a folder that something is put in afterwards, silently; as root a symbolic link is left owned by root, silently; owner, group and the whole permission bits only when this script runs as root (as an ordinary user a new file or folder gets its recorded permission bits less your umask, and not setuid or setgid, and a folder that was there keeps its own; this tar also stops at a file in a folder recorded without write permission)"
     ;;
   *)
     TAR_NAME="${v:-a tar that does not say its version (BusyBox?)}"

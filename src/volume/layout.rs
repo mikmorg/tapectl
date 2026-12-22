@@ -1460,16 +1460,19 @@ where the tape is restored:
   `--delay-directory-restore` can lose a folder's time, and for an ordinary
   user the files of a folder recorded without write permission.
 
-  `bsdtar`: the same, and as root every extended attribute. An ordinary
-  user gives it `-p` (RESTORE.sh does), or it restores no ACL and no
-  extended attribute; and it drops a setuid or setgid bit, silently, where
-  the file's owner or group is not theirs.
+  `bsdtar`: the same, and as root every extended attribute. But it does
+  not keep the time of a folder that already exists, so the unit's top
+  folder gets the time of the restore. An ordinary user gives it `-p`
+  (RESTORE.sh does), or it restores no ACL and no extended attribute; and
+  it drops a setuid or setgid bit, silently, where the file's owner or
+  group is not theirs.
 
   BusyBox `tar`: owner, group and permission bits as root; for an ordinary
   user a new file's or folder's permission bits less the umask, without
   setuid or setgid, and it stops at a file in a folder recorded without
   write permission. Times to the whole second; a folder's is lost when
-  something is put in it afterwards. No ACL, no extended attribute.
+  something is put in it afterwards. As root it leaves a symbolic link
+  owned by root. No ACL, no extended attribute.
 
 The extra things a restore may lose are named at its end: "The tar used"
 and "What it does not restore". A restore is judged by the per-file check
@@ -5489,15 +5492,16 @@ verify any entry by hashing the file it describes.
     /// the owner or group is not the recorded one, without a word. BusyBox
     /// measured with 1.37.0 as an ordinary user, and archival/tar.c and
     /// data_extract_all.c of 1.30.1 and 1.36.1 (root gets the owner and the
-    /// whole mode). An old GNU tar as RESTORE.sh's own tar_init says.
+    /// whole mode; a symbolic link stays root's). As root both were also run in
+    /// a container: bsdtar 3.8.5 and 3.8.11, BusyBox 1.37.0 and 1.38.0. An old GNU tar as RESTORE.sh's own tar_init says.
     #[test]
     fn r28_the_reader_table_says_what_each_tar_restores() {
         let g = flat_text(&guide17());
         for needle in [
             "A GNU tar (any version) or `bsdtar` restores nearly all a tape holds; a BusyBox `tar` restores file CONTENT and less of the rest, and says nothing about what it left out",
             "GNU tar: permission bits, times (a folder's too when the unit is read in one run), owner and group by number as root, ACLs, and of the extended attributes those named `user.*` only. One too old for `--xattrs` and `--acls` restores no ACL and no extended attribute; one without `--delay-directory-restore` can lose a folder's time, and for an ordinary user the files of a folder recorded without write permission.",
-            "`bsdtar`: the same, and as root every extended attribute. An ordinary user gives it `-p` (RESTORE.sh does), or it restores no ACL and no extended attribute; and it drops a setuid or setgid bit, silently, where the file's owner or group is not theirs.",
-            "BusyBox `tar`: owner, group and permission bits as root; for an ordinary user a new file's or folder's permission bits less the umask, without setuid or setgid, and it stops at a file in a folder recorded without write permission. Times to the whole second; a folder's is lost when something is put in it afterwards. No ACL, no extended attribute.",
+            "`bsdtar`: the same, and as root every extended attribute. But it does not keep the time of a folder that already exists, so the unit's top folder gets the time of the restore. An ordinary user gives it `-p` (RESTORE.sh does), or it restores no ACL and no extended attribute; and it drops a setuid or setgid bit, silently, where the file's owner or group is not theirs.",
+            "BusyBox `tar`: owner, group and permission bits as root; for an ordinary user a new file's or folder's permission bits less the umask, without setuid or setgid, and it stops at a file in a folder recorded without write permission. Times to the whole second; a folder's is lost when something is put in it afterwards. As root it leaves a symbolic link owned by root. No ACL, no extended attribute.",
             "(numbers, not names, for owner and group; with another tar, or an old one, drop the flags it refuses: \"What a restore on another computer does\")",
         ] {
             assert!(g.contains(needle), "{needle:?}: {g}");
