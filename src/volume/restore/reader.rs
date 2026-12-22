@@ -121,11 +121,12 @@ pub(super) struct Outcome {
     /// said nothing but the cut's own lines ([`cut_says_only_the_cut`]): its
     /// lost member stays in `lost`, and the restore stays INCOMPLETE when no
     /// copy can fill it (ADR-0012 item 352, Q55). Only this flag gates the
-    /// `--no-file-check` verdict; the local `tar_failed` (any run non-zero)
-    /// still gates the root member (item 303).
+    /// `--no-file-check` verdict, and the root member too (item 303 as the
+    /// CTO read it on 2026-12-22, review 16 RR-3).
     pub tar_failed_uncut: bool,
     /// The root member's bytes as they were fed to tar, when the job asked
-    /// for them (`root_metadata`), the root stands and tar ended clean:
+    /// for them (`root_metadata`), the root stands and no tar run failed
+    /// for a reason of its own:
     /// [`apply_root`] gives them to the destination once everything else,
     /// a repair included, is in (ADR-0012 item 303).
     pub root: Option<Vec<u8>>,
@@ -845,13 +846,23 @@ pub(super) fn run(
     }
     let restored = fed.iter().filter(|m| !lost.contains_key(&m.path)).count();
     // The root member's bytes go back to the caller, which applies them last
-    // (after any repair, whose own writes move the root's times): only when
-    // tar ended clean (ADR-0012 item 303).
-    let tar_failed = reading.runs.iter().any(|r| r.exit_code != Some(0));
-    let tar_failed_uncut = reading.runs.iter().enumerate().any(|(i, r)| {
+    // (after any repair, whose own writes move the root's times) and only
+    // when the restore ends whole: unless tar failed for a reason of its
+    // own (ADR-0012 item 303). A run tapectl cut itself at a damaged slice
+    // is not tar failing (item 352 Q55's reading, review 16 RR-3, the CTO's
+    // ruling of 2026-12-22): its lost member is in `lost`, and the caller
+    // reaches the root step only once the repair has filled it.
+    let failed_uncut = |(i, r): (usize, &TarReport)| {
         r.exit_code != Some(0) && !(reading.cut_runs.contains(&i) && cut_says_only_the_cut(r))
-    });
-    let root = if !tar_failed && !lost.contains_key(".") {
+    };
+    let failed_run = reading
+        .runs
+        .iter()
+        .enumerate()
+        .find(|(i, r)| failed_uncut((*i, r)))
+        .map(|(_, r)| r.exit_code);
+    let tar_failed_uncut = failed_run.is_some();
+    let root = if !tar_failed_uncut && !lost.contains_key(".") {
         reading.root.take()
     } else {
         None
@@ -859,15 +870,12 @@ pub(super) fn run(
     // Review 16 RR-3: a root withheld while it stands is said, never
     // silent. tar skipped `./` under --keep-old-files without a word, so
     // "what tar could not set it says" does not cover it, and the restore
-    // can still end whole (the repair fills what a cut run lost).
+    // can still end whole (every file passing its check).
     if job.repair_of.is_none() && reading.root.is_some() && !lost.contains_key(".") {
-        let status = reading
-            .runs
-            .iter()
-            .find_map(|r| match r.exit_code {
-                Some(0) => None,
-                Some(c) => Some(format!("status {c}")),
-                None => Some("a signal".to_string()),
+        let status = failed_run
+            .map(|code| match code {
+                Some(c) => format!("status {c}"),
+                None => "a signal".to_string(),
             })
             .unwrap_or_else(|| "a status other than 0".to_string());
         let line = format!(

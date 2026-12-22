@@ -2815,32 +2815,34 @@ pub(crate) mod tests {
         );
     }
 
-    /// Review 16 RR-3: a tar run that ended with a status other than 0 (here
-    /// one tapectl cut at a damaged slice) withholds the root's recorded
-    /// metadata (item 303's "after tar exits 0"), and the restore can still
-    /// end whole once the repair fills the cut member. It no longer does so
-    /// without a word: one line says the destination's own mode, owner and
-    /// times were not set. A clean restore says no such thing (the control).
+    /// Review 16 RR-3 (the CTO's ruling of 2026-12-22): the root's recorded
+    /// metadata is applied whenever the restore ends whole. A tar run that
+    /// tapectl cut itself at a damaged slice exits 2, and that is not tar
+    /// failing (item 352 Q55): once the repair has filled the cut member the
+    /// destination's root gets its recorded mode and time, and no notice
+    /// says otherwise.
     ///
     /// The real command reaches this state: `restore unit` into an empty
     /// destination, a damaged slice inside a member longer than a slice, and
     /// a second staging of the version.
     #[test]
-    fn a_root_withheld_after_a_failed_tar_run_is_said() {
-        const NOT_SET: &str = "the destination's own mode, owner and times were not set";
+    fn a_cut_run_the_repair_fills_still_gives_the_root_its_recorded_metadata() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let mut items = files("alpha", 3, 30_000, 1);
         items.push(Item::file("big.bin", unlike(700_000, 55)));
-        let (mut h, one, _two) = two_stagings_of(&items);
-        // The control: nothing damaged, nothing withheld, nothing said.
-        let mut bay = h.bay(A, &[]);
-        let (r, _dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
-        let clean = r.unwrap_or_else(|e| panic!("{e}"));
-        assert!(
-            !clean.tar_said.iter().any(|l| l.contains(NOT_SET)),
-            "{:?}",
-            clean.tar_said
-        );
-
+        let mut h = Home::new("256K", None, 2);
+        h.unit(TENANT, UNIT, &items);
+        let src = h.source(UNIT);
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106);
+        fs::File::open(&src).unwrap().set_modified(when).unwrap();
+        h.stage(UNIT);
+        h.volume(A);
+        h.volume(B);
+        h.write(A);
+        let one = h.stage_set(UNIT, 1);
+        restage(&mut h, "192K");
+        h.write(B);
         let big = stage_files::load(&h.conn, one)
             .unwrap()
             .into_iter()
@@ -2856,10 +2858,67 @@ pub(crate) mod tests {
             "positive control: the cut member was filled: {:?}",
             report.filled
         );
+        assert!(
+            report.tar_said.iter().any(|l| l == "tar exited 2"),
+            "positive control: the cut run exited 2: {:?}",
+            report.tar_said
+        );
+        let meta = fs::metadata(dest.path()).unwrap();
+        assert_eq!(
+            meta.permissions().mode() & 0o7777,
+            0o750,
+            "the recorded mode"
+        );
+        assert_eq!(meta.mtime(), 981_173_106, "the recorded mtime");
+        assert!(
+            !report.tar_said.iter().any(|l| l.contains(ROOT_NOT_SET)),
+            "{:?}",
+            report.tar_said
+        );
+    }
+
+    const ROOT_NOT_SET: &str = "the destination's own mode, owner and times were not set";
+
+    /// Review 16 RR-3, the notice: a tar that fails for a reason of its own
+    /// (not a run tapectl cut) still withholds the root's recorded metadata
+    /// (item 303), and the restore can end whole, every file passing its
+    /// check. One line says the destination's own mode, owner and times
+    /// were not set. A clean restore says no such thing (the control).
+    ///
+    /// The real command reaches this state: `restore unit` into an empty
+    /// destination where tar exits 2 for something the check on disk does
+    /// not see (an owner or a time it could not set).
+    #[test]
+    fn a_root_withheld_after_a_failed_tar_run_is_said() {
+        let mut h = copies("256K", None, &[A]);
+        // The control: nothing failed, nothing withheld, nothing said.
+        let mut bay = h.bay(A, &[]);
+        let (r, _dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        let clean = r.unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            !clean.tar_said.iter().any(|l| l.contains(ROOT_NOT_SET)),
+            "{:?}",
+            clean.tar_said
+        );
+
+        let dir = TempDir::new().unwrap();
+        let tar = crate::tar::stand_in(
+            dir.path(),
+            "complaining-tar",
+            &format!(
+                "{} \"$@\"\necho 'tar: something went wrong' >&2\nexit 2",
+                h.config.tar.binary
+            ),
+        );
+        h.config.tar.binary = tar.to_string_lossy().into_owned();
+        let mut bay = h.bay(A, &[]);
+        let (r, dest) = restore_unit(&h, A, &RestoreOptions::default(), &mut bay);
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_restored(&h, UNIT, dest.path(), &[]);
         let said: Vec<&String> = report
             .tar_said
             .iter()
-            .filter(|l| l.contains(NOT_SET))
+            .filter(|l| l.contains(ROOT_NOT_SET))
             .collect();
         assert_eq!(said.len(), 1, "{:?}", report.tar_said);
         assert!(said[0].contains("tar ended with status 2"), "{}", said[0]);
