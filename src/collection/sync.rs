@@ -411,7 +411,9 @@ pub(crate) fn candidate_unit_dirs(
 
 /// The folders `collection sync` would register under `lib`'s root: the
 /// walk's own candidates ([`candidate_unit_dirs`], never a second walk) that
-/// no unit holds. A folder is a unit's when a unit's recorded path is it, or,
+/// no unit holds. A folder is a unit's when a unit's recorded path is it or
+/// is above it (the folder is inside that unit, and its content is the
+/// unit's: review 16 WP-2), or,
 /// for a collection with dotfiles, when its dotfile names a unit the catalog
 /// knows (a moved unit is `sync`'s to resolve, not a new folder). A root that
 /// cannot be read or a folder the user may not enter is `sync`'s to name;
@@ -429,6 +431,18 @@ pub fn unregistered_folders(conn: &Connection, lib: &CollectionConfig) -> Result
     let mut out = Vec::new();
     for dir in dirs {
         if held.contains(dir.to_string_lossy().as_ref()) {
+            continue;
+        }
+        // Review 16 WP-2: a folder INSIDE a registered unit is that unit's
+        // content, not a folder no unit holds, and `sync` refuses it as
+        // nested (a `unit_depth` raised after a sync walks such folders).
+        // `sync` itself says so, with the way back.
+        if dir
+            .ancestors()
+            .skip(1)
+            .take_while(|above| above.starts_with(&root))
+            .any(|above| held.contains(above.to_string_lossy().as_ref()))
+        {
             continue;
         }
         if lib.dotfiles {
@@ -839,6 +853,44 @@ struct PathKeyedUnit {
     checksum_mode: String,
 }
 
+/// The way out of a nested path-keyed folder that a changed `unit_depth`
+/// made (review 16 WP-2): the collection's registered units that hold
+/// `abs_str`, or that it holds, sit at another depth below the root than the
+/// one the collection now walks, so the depth goes back to theirs. `None`
+/// when that is not what happened (the unit in the way is not this
+/// collection's, or its units are at more depths than one): the refusal then
+/// says what it found and offers nothing.
+///
+/// Never "exclude the folder": a folder inside a unit is that unit's
+/// content, and an exclusion would take it out of the archive.
+fn depth_way_out(conn: &Connection, lib: &CollectionConfig, abs_str: &str) -> Option<String> {
+    let root = super::canonical_root(lib).ok()?;
+    let folder = Path::new(abs_str);
+    let mut depths: Vec<usize> = super::units_under_root(conn, &root)
+        .ok()?
+        .into_iter()
+        .filter_map(|u| u.current_path)
+        .filter(|p| folder.starts_with(p) || Path::new(p).starts_with(folder))
+        .filter_map(|p| {
+            Path::new(&p)
+                .strip_prefix(&root)
+                .ok()
+                .map(|below| below.components().count())
+        })
+        .collect();
+    depths.sort_unstable();
+    depths.dedup();
+    match depths[..] {
+        [registered] if registered != lib.unit_depth && registered > 0 => Some(format!(
+            "The collection's `unit_depth` is {} and its units were registered at {registered}: \
+             set it back with `tapectl config set 'collections[{}].unit_depth' {registered}`, \
+             then `tapectl collection sync`",
+            lib.unit_depth, lib.name
+        )),
+        _ => None,
+    }
+}
+
 /// Every check registering a unit with no dotfile at all (`dotfiles =
 /// false`, path-keyed identity) makes. Skips with a clear error on a name
 /// collision rather than a raw `UNIQUE` violation, mirroring
@@ -860,7 +912,17 @@ fn plan_path_keyed_unit(
     // one, is refused: neither could ever be snapshotted, and no command
     // removes a unit. A `unit_depth` raised on a synced collection is how
     // such a folder is walked.
-    crate::unit::nesting::check_nesting(conn, abs_str)?;
+    if let Err(e) = crate::unit::nesting::check_nesting(conn, abs_str) {
+        return Err(match e {
+            TapectlError::NestedUnit(conflict) => {
+                TapectlError::NestedUnit(match depth_way_out(conn, lib, abs_str) {
+                    Some(way_out) => format!("{conflict}. {way_out}"),
+                    None => conflict,
+                })
+            }
+            other => other,
+        });
+    }
     // Path-keyed units have no dotfile to read an archive set from, but the
     // `CollectionConfig` itself carries one — and the dotfile-backed branch
     // of the same `collection sync` already passes `lib.archive_set` through
@@ -1500,7 +1562,36 @@ mod tests {
                 "dry_run={dry_run}: {errors:?}"
             );
             assert_eq!(unit_count(&conn), 1, "dry_run={dry_run}");
+            // The way out is named: the depth the units were registered at.
+            assert!(
+                report.problems.iter().all(|p| p.message.contains(
+                    "`tapectl config set 'collections[testlib].unit_depth' 1`, then `tapectl \
+                     collection sync`"
+                )),
+                "dry_run={dry_run}: {errors:?}"
+            );
+            // And never an exclusion: the folder is the unit's content.
+            assert!(
+                report.problems.iter().all(|p| !p.message.contains("exclude")),
+                "dry_run={dry_run}: {errors:?}"
+            );
         }
+        // `status` and `audit` read this list for "in no unit, `collection
+        // sync` registers them": a folder inside a unit is neither.
+        assert_eq!(
+            unregistered_folders(&conn, &lib).unwrap(),
+            Vec::<PathBuf>::new(),
+            "a folder inside a registered unit is not one no unit holds"
+        );
+        // The way out, taken: the depth set back, the sync is clean.
+        lib.unit_depth = 1;
+        let (report, errors) = sync_collection(&conn, &lib, false, &[]).unwrap();
+        assert_eq!(
+            (report.created, report.refused_folders()),
+            (0, 0),
+            "{errors:?}"
+        );
+        assert!(report.problems.is_empty(), "{errors:?}");
     }
 
     /// Seed an archive set and return its id.
