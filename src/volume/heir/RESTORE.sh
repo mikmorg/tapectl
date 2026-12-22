@@ -172,6 +172,7 @@ ABSENT_HOW=fresh # which restore says what to do about slices not in the drive: 
 ABSENT_DEST=""
 RUN_UNITS=1      # how many units this run restores
 TAR_OPEN=0       # 1 while tar's input (fd 4) is open
+TAR_FROM=""      # the byte of the unit's stream the tar run is fed from
 FEEDING=0        # the slice being prepared or fed
 SENT_K=()        # the slices of the unit open whose bytes this run began to give tar
 INFLIGHT_DEST="" # where, and from which table, a signal's cleanup looks for a partial member
@@ -243,12 +244,36 @@ unseal() { # <destination>
   done < <(find -H "$root" -type d ! -perm -300 -print0 2>/dev/null || true)
 }
 reseal() {
-  local i
-  for ((i = ${#SEALED[@]} - 1; i >= 0; i--)); do
-    chmod -- "${SEALED_MODE[$i]}" "${SEALED[$i]}" 2>/dev/null || true
+  local i idx=("${!SEALED[@]}") # tar_set_modes leaves gaps
+  for ((i = ${#idx[@]} - 1; i >= 0; i--)); do
+    chmod -- "${SEALED_MODE[${idx[$i]}]}" "${SEALED[${idx[$i]}]}" 2>/dev/null || true
   done
   SEALED=()
   SEALED_MODE=()
+}
+
+# A folder tar was given has the mode the archive records, set by tar as it
+# ends (a run cut short too). The mode kept for it above is an older one, of
+# another version restored there before or of --to itself, and is dropped, so
+# that reseal never lays it over the recorded one (r27-delta heir-perm-2).
+# The folders are the table's from the byte this tar run was fed from. A tar
+# that restores no permission (BusyBox: TAR_FLAGS is empty) set none: the
+# modes kept stand.
+tar_set_modes() {
+  [ ${#SEALED[@]} -gt 0 ] && [ ${#TAR_FLAGS[@]} -gt 0 ] && [ ${#SENT_K[@]} -gt 0 ] || return 0
+  is_uint "$TAR_FROM" && [ -n "$INFLIGHT_TABLE" ] && [ -f "$INFLIGHT_TABLE" ] && [ -e "$WORK/tar.rc" ] || return 0
+  local i esc d IFS=' '
+  local -A kept=()
+  for i in "${!SEALED[@]}"; do kept["=${SEALED[$i]}"]="${kept["=${SEALED[$i]}"]-} $i"; done
+  while IFS= read -r esc; do
+    case $esc in *\\*) unesc "$esc" ;; *) REPLY=$esc ;; esac
+    if [ "$REPLY" = . ]; then d=$INFLIGHT_DEST; else d=${INFLIGHT_DEST%/}/$REPLY; fi
+    for i in ${kept["=$d"]-}; do unset "SEALED[$i]" "SEALED_MODE[$i]"; done
+  done < <(awk -F'\t' -v from="$TAR_FROM" -v sent="${!SENT_K[*]}" '
+    BEGIN { ns = split(sent, s, " "); for (i = 1; i <= ns; i++) given[s[i] + 0] = 1 }
+    $1 == "d" && $3 + 0 >= from + 0 && (($2 + 0) in given) { print $7 }
+  ' "$INFLIGHT_TABLE" || true)
+  return 0
 }
 
 # A run that ends with a status other than 0 having said no verdict and named
@@ -3548,8 +3573,9 @@ wait_tar() { # [tenths of a second to wait]
   done
 }
 
-tar_open() { # <destination>
+tar_open() { # <destination> <the byte of the stream it is fed from, or nothing past the last slice>
   rm -f "$WORK/tar.rc" "$WORK/tar.err"
+  TAR_FROM=$2
   unseal "$1"
   # 64 KiB kept for tar's words and status, given back when tar ends
   # (tar_extract): bash's own printf, so no tool's failure stops the run. A
@@ -3564,6 +3590,7 @@ tar_close() { # [tenths of a second to wait for tar]
   exec 4>&-
   TAR_OPEN=0
   wait_tar "${1:-6000}"
+  tar_set_modes
 }
 
 # A signal, or a failure, while a unit is being fed: the member tar was
@@ -4000,6 +4027,7 @@ restore_one() { # <chosen row> <destination>
     return 0
   fi
   table=$U_TABLE pos=$U_POS name=$U_NAME ver=$U_VER uuid=$U_UUID idm=$U_IDM ns=$U_NS sb=$U_SB
+  if [ "$dest" != "$TO" ]; then open_to || true; fi
   dest_mkdir "$dest" || die "cannot create $(safe_str "$dest")"
   local earlier="$dest/.tapectl-damaged-files.txt"
   if [ -f "$earlier" ] && [ "$(head -n 1 "$earlier" 2>/dev/null || true)" = "$(list_header)" ]; then
@@ -4030,7 +4058,7 @@ restore_one() { # <chosen row> <destination>
   local resume=1 state="" tarrc partial_first
   while :; do
     rm -f "$WORK/feed.state" "$WORK/tar.rc" "$WORK/feed.cur"
-    tar_open "$dest"
+    tar_open "$dest" "${SL_OFF[$resume]-}"
     feed_from "$resume" || true
     tar_close
     if [ -e "$WORK/fatal.flag" ]; then exit 1; fi
@@ -4566,7 +4594,7 @@ restore_paths() { # <destination> <how>
   local resume=1 state="" tarrc
   while [ "$resume" -le "$NM" ]; do
     rm -f "$WORK/feed.state" "$WORK/tar.rc" "$WORK/feed.cur"
-    tar_open "$dest"
+    tar_open "$dest" "${M_START[$resume]}"
     feed_members "$resume" || true
     tar_close
     if [ -e "$WORK/fatal.flag" ]; then exit 1; fi
@@ -5207,19 +5235,38 @@ continue_unprintable() { # <unit>...
   REPLY="(no command is printed: the path of this script, --to, --work or a unit's name holds a control byte, which a terminal does not show as it was typed. Run this script with --restore --key KEY, --unit for each of $them, $to, and the other options of this run.)"
 }
 
+# A --to that is the root of a unit an earlier run of this script restored
+# short (its damaged-file list is in it) may have been given a recorded mode
+# without owner write: it is opened to its owner, for the work directory and
+# the sweep, and given that mode back (reseal) at the unit's end, or by the
+# cleanup (r25-delta heir-res-1). No other --to is opened (r27-delta
+# heir-verdict-1). A run of several units into such a folder opens it again
+# for each, since each unit's end gives the mode back. Returns 1 when --to
+# cannot be written.
+open_to() {
+  [ ! -w "$TO" ] || [ ! -x "$TO" ] || return 0
+  local m f there=0
+  # The name is looked for by a glob too: a folder that may be read and not
+  # searched shows it, and nothing in it can be tested.
+  for f in "${TO%/}"/.tapectl-damaged-files.tx[t]; do
+    [ "$f" = "${TO%/}/.tapectl-damaged-files.tx[t]" ] || there=1
+  done
+  [ "$there" = 1 ] || [ -f "$TO/.tapectl-damaged-files.txt" ] || return 1
+  m=$(stat -L -c %a -- "$TO" 2>/dev/null) && chmod u+wx -- "$TO" 2>/dev/null || return 1
+  SEALED+=("$TO")
+  SEALED_MODE+=("$m")
+}
+
 make_work_for_restore() {
-  dest_mkdir "$TO" 2>/dev/null || die "cannot create --to $(safe_str "$TO")"
-  # A --to that is a unit's root an earlier run gave its recorded mode
-  # without owner write (a run that continues it, r25-delta heir-res-1): the
-  # work directory is made in it, and a dead run's is swept from it, so it
-  # alone is opened to its owner now, and given that mode back (reseal) when
-  # the unit is done, or by the cleanup.
   local m
-  if [ "$EUID" != 0 ] && [ -d "$TO" ] && { [ ! -w "$TO" ] || [ ! -x "$TO" ]; }; then
-    if m=$(stat -L -c %a -- "$TO" 2>/dev/null) && chmod u+wx -- "$TO" 2>/dev/null; then
-      SEALED+=("$TO")
-      SEALED_MODE+=("$m")
-    fi
+  dest_mkdir "$TO" 2>/dev/null || die "cannot create --to $(safe_str "$TO")"
+  # Refused before anything is read from the tape: a --to this user cannot
+  # write, unless an earlier run left it so (open_to). With --work on another
+  # directory the work directory needs no room here, and a --to this user owns
+  # is opened by the unit's restore (unseal).
+  if ! open_to && { [ "${WORK_ARG:-$TO}" = "$TO" ] || [ ! -O "$TO" ]; }; then
+    if [ "${WORK_ARG:-$TO}" = "$TO" ]; then m="cannot make a work directory in"; else m="cannot restore into"; fi
+    die "$m $(safe_str "$TO"): the folder is not writable by this user, so give another --to, or make it writable first (chmod u+wx, by its owner)."
   fi
   sweep_dead_work "$TO"
   if [ -n "$WORK_ARG" ] && [ "$WORK_ARG" != "$TO" ]; then sweep_dead_work "$WORK_ARG"; fi

@@ -4979,3 +4979,171 @@ fn a_rerun_into_a_root_recorded_read_only_continues_and_reseals() {
         .collect();
     assert!(left.is_empty(), "no work directory is left: {}", o.all());
 }
+
+// ---- review 15 r27-delta: the last heir fixes before 2.5.0 ----
+
+fn mode_of(p: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+}
+
+fn set_mode(p: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// r27-delta heir-verdict-1: a `--to` this user cannot write, which no earlier
+/// run of a unit left, is refused before anything is read from the tape and is
+/// not opened: empty, or holding files and given `--overwrite`. (It was
+/// opened, and the first unit's end closed it on the second.)
+#[test]
+fn a_to_this_user_cannot_write_is_refused_before_the_tape_is_read() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = two();
+    for (name, held) in [("ro-empty", false), ("ro-held", true)] {
+        let h = Heir::of(t);
+        let ko = key(&h, Who::Operator);
+        let dest = h.dest(name);
+        let _w = Writable(dest.clone());
+        let mut args = vec!["--restore", "--key", &ko, "--all", "--to", dstr(&dest)];
+        if held {
+            std::fs::write(dest.join("mine.txt"), "mine").unwrap();
+            args.push("--overwrite");
+        }
+        set_mode(&dest, 0o555);
+        let o = h.run(&args);
+        assert_eq!(o.code, 1, "{name}: {}", o.all());
+        assert!(
+            o.stderr.contains(&format!(
+                "FATAL: cannot make a work directory in {}: the folder is not writable by this user",
+                dest.display()
+            )),
+            "{name}: {}",
+            o.all()
+        );
+        assert_eq!(h.dd_reads(), Vec::<usize>::new(), "{name}: {}", o.all());
+        assert_eq!(mode_of(&dest), 0o555, "{name}: not opened");
+        let left = std::fs::read_dir(&dest).unwrap().count();
+        assert_eq!(left, usize::from(held), "{name}: nothing is made in it");
+    }
+}
+
+/// r27-delta heir-verdict-1: the damaged-file list of a unit restored short
+/// into a read-only root is evidence for that folder as the parent of several
+/// units too. It is opened for each of them, and ends at the mode it had.
+#[test]
+fn several_units_into_a_read_only_root_with_a_list_are_all_restored() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = sealed_root();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let run = large_run(t, &h, &kb);
+    h.flip(run[1], 4000);
+    let dest = h.dest("sealed-parent");
+    let _w = Writable(dest.clone());
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&dest)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_eq!(mode_of(&dest), 0o555, "control: the root is sealed");
+    assert!(!damaged_list(&dest).is_empty(), "control: a list is in it");
+    h.flip(run[1], 4000);
+    let ko = key(&h, Who::Operator);
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE: 2 unit(s)"),
+        "{}",
+        o.all()
+    );
+    for unit in [heir::UNIT_A, heir::UNIT_B] {
+        let got = heir::tree(&dest.join(unit));
+        for (path, bytes) in unit_files(t, unit) {
+            assert_eq!(got.get(path), Some(bytes), "{unit}/{path}: {}", o.all());
+        }
+        assert_eq!(mode_of(&dest.join(unit)), 0o555, "{unit}'s recorded mode");
+    }
+    assert_eq!(mode_of(&dest), 0o555, "the parent ends at the mode it had");
+}
+
+/// r27-delta heir-perm-2: `--overwrite` of another unit version (its root
+/// recorded writable) over one restored short with a read-only root: the root
+/// ends at the mode tar just set, the recorded one, never at the mode it had
+/// before the run.
+#[test]
+fn a_root_mode_tar_has_set_is_not_laid_over_by_the_one_before_the_run() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let old = sealed_root();
+    let h = Heir::of(old);
+    let kb = key(&h, Who::TenantB);
+    let run = large_run(old, &h, &kb);
+    h.flip(run[1], 4000);
+    let dest = h.dest("overwritten");
+    let _w = Writable(dest.clone());
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&dest)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_eq!(mode_of(&dest), 0o555, "control: the root is sealed");
+    assert!(!damaged_list(&dest).is_empty(), "control: a list is in it");
+    let new = Heir::of(two());
+    let o = new.run(&[
+        "--restore",
+        "--key",
+        &key(&new, Who::TenantB),
+        "--overwrite",
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+    assert_eq!(mode_of(&dest), heir::ROOT_MODE, "{}", o.all());
+}
+
+/// r27-delta heir-perm-2, the older sibling: with `--work` on another
+/// directory and `--overwrite`, the root and a folder of the unit that were
+/// read-only before the run end at their recorded modes; a folder the unit
+/// does not hold keeps the one it had.
+#[test]
+fn folders_tar_was_given_end_at_their_recorded_modes_and_others_keep_theirs() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = two();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let dest = h.dest("over");
+    let work = h.dest("over-work");
+    let _w = Writable(dest.clone());
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&dest)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let inner = dest.join("inner");
+    let recorded = mode_of(&inner);
+    assert_ne!(recorded, 0o555, "control: the folder is recorded writable");
+    let mine = dest.join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    for p in [&mine, &inner, &dest] {
+        set_mode(p, 0o555);
+    }
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &kb,
+        "--overwrite",
+        "--work",
+        dstr(&work),
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+    assert_eq!(mode_of(&dest), heir::ROOT_MODE, "the root");
+    assert_eq!(mode_of(&inner), recorded, "a folder of the unit");
+    assert_eq!(mode_of(&mine), 0o555, "a folder that is not the unit's");
+}

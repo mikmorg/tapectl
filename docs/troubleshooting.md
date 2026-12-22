@@ -3284,6 +3284,19 @@ against the file table) fails the run as `INCOMPLETE` and names any file that is
 wrong. The repair, `--paths-from LIST`, refuses a directory whose damaged-file list is
 not that unit's and version's.
 
+### RESTORE.sh: `cannot make a work directory in …: the folder is not writable by this user`
+
+```text
+FATAL: cannot make a work directory in /restore: the folder is not writable by this user, so give another --to, or make it writable first (chmod u+wx, by its owner).
+```
+
+Said before anything is read from the tape, when `--to` is a folder you may not write
+(with `--work DIR`, only when it is another user's: `cannot restore into …`). Give
+another `--to`, or make it writable; a folder of the unit ends at the mode the archive
+records all the same. The one folder without owner write that the script opens itself is
+the root of a unit it restored short, with the damaged-file list still in it: it gives
+that folder its mode back at the end.
+
 ### RESTORE.sh: `--path`: `… is already in <dest>`
 
 ```text
