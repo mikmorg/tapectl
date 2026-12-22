@@ -1816,6 +1816,10 @@ pub(crate) mod tests {
             ],
         );
         let sub = h.source(UNIT).join("sub");
+        // Review 16 RR-2: and an old time, which the run that is cut sets
+        // and the run after it, making `z-after.txt` in the folder, moves.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::open(&sub).unwrap().set_modified(old).unwrap();
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
         h.stage(UNIT);
         h.volume(A);
@@ -1860,6 +1864,11 @@ pub(crate) mod tests {
             fs::metadata(&made).unwrap().permissions().mode() & 0o7777,
             0o555,
             "the recorded mode"
+        );
+        assert_eq!(
+            fs::metadata(&made).unwrap().modified().unwrap(),
+            old,
+            "the recorded time: neither the run after the cut nor the repair moved it"
         );
     }
 

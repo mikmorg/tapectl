@@ -170,6 +170,10 @@ struct Reading<'j, 'a> {
     /// opened for the next run and a cut member's removal, given their mode
     /// back when the read ends (review 15 B4a-2).
     opened: super::opened::Opened,
+    /// The folders the runs that ended gave their recorded time, with that
+    /// time as it was when the run in progress began: put back when it ends
+    /// (review 16 RR-2, [`Self::keep_set_folder_times`]).
+    set_folder_times: Vec<(PathBuf, std::time::SystemTime)>,
 }
 
 /// A long member's run, in progress.
@@ -350,6 +354,7 @@ impl<'j, 'a> Reading<'j, 'a> {
             // make the members after it (review 15 B4a-2).
             if !self.runs.is_empty() {
                 self.opened.open_tree(self.job.dest);
+                self.keep_set_folder_times();
             }
             self.tar = Some(TarRun::spawn(self.job)?);
             self.run_from = self.fed.len();
@@ -394,6 +399,32 @@ impl<'j, 'a> Reading<'j, 'a> {
             }
         }
         self.runs.push(report);
+        for (folder, time) in self.set_folder_times.drain(..) {
+            super::opened::put_folder_time_back(&folder, time);
+        }
+    }
+
+    /// Before a run that is not the first: the time of every folder an
+    /// earlier run was given and that stands, as it is now (review 16 RR-2).
+    /// tar gave each its recorded time as that run ended, a run tapectl cut
+    /// included; the run about to begin makes the members after it in those
+    /// folders, which moves the time, and does not hold their members, so
+    /// sets none again. [`Self::ended`] puts each back.
+    ///
+    /// Only folders an ended run was GIVEN: a folder whose member the next
+    /// run holds gets its time from that run, and one a killed run was given
+    /// is lost. Never the root, whose member is applied last of all.
+    fn keep_set_folder_times(&mut self) {
+        self.set_folder_times = self
+            .fed
+            .iter()
+            .map(|k| self.members()[*k])
+            .filter(|m| m.kind == Kind::Folder && m.path != "." && !self.lost.contains_key(&m.path))
+            .filter(|m| crate::volume::filetable::check_member_path(&m.path).is_ok())
+            .map(|m| self.job.dest.join(crate::volume::index::on_disk(&m.path)))
+            .filter(|at| !under_a_link(self.job.dest, at))
+            .filter_map(|at| super::opened::folder_time(&at).map(|time| (at, time)))
+            .collect();
     }
 
     /// End the tar run in progress with its two end-of-archive blocks.
@@ -436,18 +467,12 @@ impl<'j, 'a> Reading<'j, 'a> {
                 // The removal moves the folder's time, which the run that
                 // just ended set: kept, and put back (review 16 RR-2).
                 let folder = at.parent().map(Path::to_path_buf);
-                let time = folder
-                    .as_ref()
-                    .and_then(|f| std::fs::metadata(f).ok())
-                    .and_then(|m| m.modified().ok());
+                let time = folder.as_deref().and_then(super::opened::folder_time);
                 if let Err(e) = std::fs::remove_file(&at) {
                     warn!(path = %at.display(), error = %e, "could not remove a partial file");
                 }
                 if let (Some(folder), Some(time)) = (folder, time) {
-                    if let Err(e) = std::fs::File::open(&folder).and_then(|f| f.set_modified(time))
-                    {
-                        warn!(folder = %folder.display(), "its recorded time could not be put back: {e}");
-                    }
+                    super::opened::put_folder_time_back(&folder, time);
                 }
             }
         }
@@ -712,6 +737,7 @@ pub(super) fn run(
         cut_runs: Vec::new(),
         root: None,
         opened: super::opened::Opened::default(),
+        set_folder_times: Vec::new(),
     };
     supply.set_route(job.positions);
     let total: u64 = job

@@ -32,6 +32,43 @@ fn is_root() -> bool {
     nix::unistd::geteuid().is_root()
 }
 
+/// The modification time of `dir` when it is a folder (never through a
+/// symbolic link).
+pub(super) fn folder_time(dir: &Path) -> Option<std::time::SystemTime> {
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    meta.is_dir().then(|| meta.modified().ok()).flatten()
+}
+
+/// Give the folder `dir` the modification time `time` again, when it is
+/// still a folder and its time moved; a warning where it cannot be. By path
+/// (`utimensat`), which the folder's owner may whatever its mode: opening a
+/// folder to set its time needs a mode that lets its owner read it.
+pub(super) fn put_folder_time_back(dir: &Path, time: std::time::SystemTime) {
+    if folder_time(dir).is_none_or(|now| now == time) {
+        return;
+    }
+    let (secs, nanos) = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+        // Before 1970: whole seconds back, and the nanoseconds forward.
+        Err(e) => {
+            let d = e.duration();
+            match d.subsec_nanos() {
+                0 => (-(d.as_secs() as i64), 0),
+                n => (-(d.as_secs() as i64) - 1, 1_000_000_000 - n as i64),
+            }
+        }
+    };
+    if let Err(e) = nix::sys::stat::utimensat(
+        None,
+        dir,
+        &nix::sys::time::TimeSpec::UTIME_OMIT,
+        &nix::sys::time::TimeSpec::new(secs, nanos),
+        nix::sys::stat::UtimensatFlags::NoFollowSymlink,
+    ) {
+        tracing::warn!(folder = %dir.display(), "its recorded time could not be put back: {e}");
+    }
+}
+
 impl Opened {
     /// An [`Opened`] that also keeps each folder's modification time and
     /// puts it back (review 16 RR-2). For the repair, which writes into
@@ -118,19 +155,10 @@ impl Opened {
     }
 
     /// Give every folder its kept time back, then every folder opened its
-    /// mode, the last opened first. The times first: a folder is read to be
-    /// given one, and its own mode may not let its owner.
+    /// mode, the last opened first.
     pub(super) fn close(&mut self) {
         for (dir, time) in self.times.iter_mut().flat_map(|t| t.drain(..)) {
-            // Only a folder that is still one, and whose time moved.
-            let moved = std::fs::symlink_metadata(&dir)
-                .is_ok_and(|m| m.is_dir() && m.modified().is_ok_and(|now| now != time));
-            if !moved {
-                continue;
-            }
-            if let Err(e) = std::fs::File::open(&dir).and_then(|f| f.set_modified(time)) {
-                tracing::warn!(folder = %dir.display(), "its recorded time could not be put back: {e}");
-            }
+            put_folder_time_back(&dir, time);
         }
         while let Some((dir, mode)) = self.dirs.pop() {
             if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)) {
