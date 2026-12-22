@@ -3444,7 +3444,14 @@ pm_op_stage() {
     # walk failed to meet. Do what a real operator does: re-snapshot and stage
     # again. Retried ONCE, and a second failure still FAILs, so this cannot
     # paper over a genuine staging defect.
-    if [ "$rc" -ne 0 ] && grep -q 'source file missing' <<<"$out"; then
+    #
+    # The same holds for a mutate:modify between the snapshot and its FIRST
+    # stage: the edit keeps the size, and since review 16 WP-12 the moved
+    # mtime alone refuses it ("DIRTY: source file changed since the snapshot",
+    # or "DIRTY: source file size changed" for the empty fixture file that
+    # modify grows). Before, a same-size edit was staged under the snapshot's
+    # version with the edited bytes, and this op passed on it.
+    if [ "$rc" -ne 0 ] && grep -e 'source file missing' -e 'DIRTY: source file' <<<"$out" >/dev/null; then
         echo "pm_op_stage: snapshot went stale (source drifted) — re-running snapshot create and retrying"
         # Via pm_op_snapshot, not `TCTL snapshot create` directly: it also bumps
         # PM_SNAPSHOT_COUNT, which mark-reclaimable-oldest gates on. Calling

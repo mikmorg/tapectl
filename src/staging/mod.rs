@@ -6786,17 +6786,29 @@ mod tests {
         let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
 
         // Touch the file without changing its size or content, as fast as
-        // possible, for as long as the stage runs.
+        // possible, for as long as the stage runs. The mtime stays inside
+        // the second the snapshot recorded: moved to another second it is
+        // refused before tar starts (review 16 WP-12, a version's first
+        // stage), and this test is about a change WHILE tar reads. Every
+        // touch still moves the change time, and the milliseconds.
+        let recorded = fs::metadata(&busy).unwrap().modified().unwrap();
+        let second = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(
+                recorded
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            );
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let toucher = {
             let stop = stop.clone();
             let busy = busy.clone();
             std::thread::spawn(move || {
                 let f = fs::File::options().write(true).open(&busy).unwrap();
-                let mut t = std::time::SystemTime::now();
+                let mut ms = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    t += std::time::Duration::from_millis(1);
-                    let _ = f.set_modified(t);
+                    ms = ms % 998 + 1;
+                    let _ = f.set_modified(second + std::time::Duration::from_millis(ms));
                 }
             })
         };
@@ -7470,6 +7482,77 @@ mod tests {
             &[],
             &["tapectl snapshot delete unit1 --version 1"],
         );
+    }
+
+    /// Review 16 WP-12, with WP-7 (ruled together): a file edited at the
+    /// same size after the snapshot is DIRTY on the version's FIRST stage
+    /// too. No hash is recorded yet to tell an edit from a touch, so the
+    /// moved mtime alone refuses, before tar runs. Each command the refusal
+    /// names works in the state it is printed in: alone, `snapshot create`
+    /// mints the next version; below a newer version, where `snapshot
+    /// create` would answer "unchanged", it names the delete of the older
+    /// snapshot, and that delete goes through.
+    #[test]
+    fn a_same_size_edit_is_dirty_on_a_first_stage_and_its_remedies_work() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        let real_tar = config.tar.binary.clone();
+        config.tar.binary = never_archiving_tar();
+        fs::write(src.join("f.txt"), b"hello").unwrap();
+        fs::write(src.join("same.txt"), b"untouched").unwrap();
+        let v1 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+
+        edit_later(&src.join("f.txt"), b"WORLD", 10);
+        let alone = stage_create(&conn, &paths, &config, v1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(alone.starts_with("DIRTY"), "{alone}");
+        assert!(
+            alone.contains("f.txt") && alone.contains("mtime"),
+            "{alone}"
+        );
+        assert!(!alone.contains("same.txt"), "{alone}");
+        assert!(
+            alone.contains("`tapectl snapshot create <unit>`"),
+            "{alone}"
+        );
+        assert!(
+            !alone.contains("snapshot delete"),
+            "nothing is newer: {alone}"
+        );
+        // Refused before tar: the stand-in tar fails any run of it under
+        // another message, and nothing is left staged.
+        assert!(!alone.contains("tar exited"), "{alone}");
+        let staged: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM stage_sets WHERE status = 'staged'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(staged, 0, "nothing was staged");
+
+        // The remedy it names works: the edit is a new version.
+        let v2 = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        assert_ne!(v1, v2, "`snapshot create` minted the next version");
+
+        // WP-7's state: v1 never staged, below v2, the source matching v2.
+        let msg = stage_create(&conn, &paths, &config, v1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.starts_with("DIRTY") && msg.contains("v2"), "{msg}");
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &msg,
+            &[],
+            &["tapectl snapshot delete unit1 --version 1"],
+        );
+        crate::cli::snapshot::snapshot_delete(&conn, "unit1", 1, false, true)
+            .expect("the delete the refusal names goes through");
+
+        // Positive control: the newest version, whose recorded mtimes the
+        // source still has, stages on its first stage with the real tar.
+        config.tar.binary = real_tar;
+        stage_create(&conn, &paths, &config, v2, false).expect("an unchanged source stages");
     }
 
     /// `stage create` refuses a snapshot whose `files` rows are fewer than
