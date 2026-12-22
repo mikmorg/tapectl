@@ -2501,8 +2501,15 @@ seal marker at position <n> (ADR-0003: sealed volumes are immutable)`.
   to resume. A sealed tape is never written again, so the rewrite cannot finish on that
   cartridge, and `--resume` alone will say the same each time. The staged slices stay held.
   Load another blank cartridge and write them with a full readback, `tapectl volume write
-  <LABEL> --init --full-confirm` (it writes everything staged); once that tape is sealed and
-  read back, `tapectl volume rewrite --resume NEW` closes the record.
+  <LABEL> --init --full-confirm` (it writes everything staged). Once that tape is sealed and
+  read back in full, and not before, release the staging of each set the message names,
+  `tapectl stage clean --unit <UNIT> --version <N> --force` (the message prints one line per
+  set, filled in), then `tapectl volume rewrite --resume NEW` closes the record. A bare
+  `stage clean` keeps those sets and says nothing of them, because NEW still has an unfinished
+  write of them on record, so `--resume` would only repeat itself. `--force` cannot release
+  them early: until another volume holds every slice read back in full, the rewrite's hold
+  keeps them. It does release a set that is still below its copy floor, so write a copy that
+  is still owed before it.
 - **"sealed but was not fully read back"**: run `tapectl volume verify NEW --full`, then
   `--resume`.
 - **The cartridge is unusable after the erase**: `volume init OTHER` on a blank cartridge, then

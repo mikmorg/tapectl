@@ -2197,7 +2197,9 @@ fn destination_facts(
 /// onto another cartridge by an ordinary write read back in full, as
 /// [`short_at_the_destination`] names it, and `--resume` then closes the
 /// record. When every staged slice already has such a copy, the write is
-/// done and only the release is left. Exit 4, as every stop past the
+/// done and only the release is left; the release is `stage clean --unit U
+/// --version N --force` for each set, since the destination's `aborted` rows
+/// keep them from a bare `stage clean`. Exit 4, as every stop past the
 /// retirement (item 358 Q86).
 fn destination_cannot_be_written(
     conn: &Connection,
@@ -2220,12 +2222,38 @@ fn destination_cannot_be_written(
         )?;
         copied &= elsewhere;
     }
+    // Review 16 M1: the destination's own rows for these sets are `aborted`,
+    // which a bare `stage clean` reads as an unfinished write and keeps
+    // without a word, so the release is named set by set with `--force`.
+    // It is named only behind a copy read back in full on another volume:
+    // until then the rewrite's hold keeps the slices, `--force` or not.
+    let mut releases = Vec::new();
+    for ss in stage_sets {
+        let (unit, version): (String, i64) = conn.query_row(
+            "SELECT u.name, s.version FROM stage_sets ss
+               JOIN snapshots s ON s.id = ss.snapshot_id
+               JOIN units u ON u.id = s.unit_id
+              WHERE ss.id = ?1",
+            params![ss],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        releases.push(format!(
+            "`tapectl stage clean --unit {} --version {version} --force`",
+            crate::unit::shell_word(&unit)
+        ));
+    }
+    let releases = releases.join(", ");
+    let named = format!(
+        "by name (a bare `stage clean` keeps them, because \"{destination}\" still has an \
+         unfinished write of them on record)"
+    );
     let way_on = if copied {
         format!(
             "Every staged slice of the rewrite now has a copy read back in full on another \
-             volume, so the hold is lifted: once their staging is released (`tapectl stage \
-             clean`, which says what it keeps and why), `tapectl volume rewrite --resume \
-             {destination}` closes the rewrite's record."
+             volume, so the hold is lifted and nothing is left to write. Release each set's \
+             staging {named}: {releases}. `--force` also releases a set that is still below \
+             its copy floor, so write a copy that is still owed first. `tapectl volume rewrite \
+             --resume {destination}` then closes the rewrite's record."
         )
     } else {
         format!(
@@ -2233,8 +2261,9 @@ fn destination_cannot_be_written(
              held (nothing releases them, `--force` included). Write them onto another \
              cartridge with a full readback: load a blank one and run `tapectl volume write \
              <LABEL> --init --full-confirm` (it writes everything staged, these slices among \
-             them); once that tape is sealed and read back, `tapectl volume rewrite --resume \
-             {destination}` closes the rewrite's record."
+             them). Once that tape is sealed and read back in full, and not before, release \
+             each set's staging {named}: {releases}. `tapectl volume rewrite --resume \
+             {destination}` then closes the rewrite's record."
         )
     };
     Ok(TapectlError::WriteInterrupted(format!(
@@ -5551,6 +5580,139 @@ mod tests {
             let state: String = scalar(&s.w.conn, "SELECT state FROM pending_rewrites");
             assert_eq!(state, "initialized");
         }
+    }
+
+    /// The confirm mismatch's catalog: the destination's rows for the
+    /// rewrite's sets are `aborted`, its seal is recorded, and it is
+    /// quarantined or not.
+    fn destination_aborted_after_its_seal(s: &Scene, quarantined: bool) {
+        let new: i64 = scalar(&s.w.conn, "SELECT id FROM volumes WHERE label = 'NEW'");
+        for v in [&s.keepsake, &s.docs] {
+            s.w.conn
+                .execute(
+                    "INSERT INTO writes (stage_set_id, snapshot_id, volume_id, status,
+                                         write_verified)
+                     VALUES (?1, ?2, ?3, 'aborted', 0)",
+                    params![v.stage_set_id, v.snapshot_id, new],
+                )
+                .unwrap();
+        }
+        s.w.conn
+            .execute(
+                "UPDATE volumes SET sealed_at = datetime('now'), observed_condition = ?1
+                  WHERE label = 'NEW'",
+                params![if quarantined { "quarantined" } else { "ok" }],
+            )
+            .unwrap();
+    }
+
+    /// Review 16 M1: the way out of a destination that cannot be written is
+    /// FOLLOWED, not read. The destination's rows are `aborted`, so the bare
+    /// `stage clean` the text once named releases nothing and `--resume`
+    /// says the same again; each `stage clean --unit U --version N --force`
+    /// the text names now is run as printed, through the CLI's own parser
+    /// and command, and the `--resume` after them closes the record. Before
+    /// the copies elsewhere are read back, the same commands release
+    /// nothing: the hold is the rewrite's, and `--force` does not lift it.
+    #[test]
+    fn the_way_out_of_an_unwritable_destination_runs_to_a_closed_record() {
+        use crate::cli::remedy_commands::{assert_parses, named_commands, run_stage_command};
+        let s = scene(1);
+        let paths = crate::config::TapectlPaths::new(s.w._tmp.path().join("home"));
+        let fake = Fake::new(&s);
+        fake.fail_write.set(true);
+        let mut o = opts("SRC", "NEW");
+        o.only_copy_on_staging = Some("SRC");
+        rewrite(&s.w.conn, &s.w.config, &fake, &o).unwrap_err();
+        destination_aborted_after_its_seal(&s, true);
+        let staged = |c: &Connection| -> i64 {
+            scalar(
+                c,
+                "SELECT COUNT(*) FROM stage_sets ss
+                   JOIN pending_rewrite_sets p ON p.stage_set_id = ss.id
+                  WHERE ss.status = 'staged'",
+            )
+        };
+        let releases = |msg: &str| -> Vec<String> {
+            named_commands(msg, &[])
+                .into_iter()
+                .filter(|c| c.starts_with("tapectl stage clean"))
+                .collect()
+        };
+        let expected = [
+            "tapectl stage clean --unit keepsake --version 1 --force",
+            "tapectl stage clean --unit docs --version 1 --force",
+        ];
+
+        // No copy elsewhere yet: the write onto another cartridge comes
+        // first, and the release it names for afterwards does nothing now.
+        let msg = resume(&s.w.conn, &s.w.config, &fake, "NEW", false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(releases(&msg), expected, "{msg}");
+        let write = msg.find("tapectl volume write <LABEL> --init --full-confirm");
+        let release = msg.find("tapectl stage clean --unit");
+        assert!(
+            write.is_some() && write < release,
+            "the write and its readback, then the release: {msg}"
+        );
+        assert!(msg.contains("and not before"), "{msg}");
+        for command in releases(&msg) {
+            run_stage_command(&command, &s.w.conn, &paths, &s.w.config).unwrap();
+        }
+        assert_eq!(staged(&s.w.conn), 2, "held: `--force` releases nothing");
+        assert_eq!(holds(&s.w.conn).unwrap().len(), 2);
+
+        // The write onto another cartridge, read back in full.
+        copy_elsewhere(&s, &s.keepsake, &[1, 2], true, "OTHER-A");
+        copy_elsewhere(&s, &s.docs, &[3], true, "OTHER-B");
+        let err = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, TapectlError::WriteInterrupted(_)), "{msg}");
+        assert!(
+            !msg.contains("which says what it keeps and why"),
+            "a bare `stage clean` says nothing of these sets: {msg}"
+        );
+        assert_eq!(releases(&msg), expected, "{msg}");
+        for named in named_commands(&msg, &[]) {
+            assert_parses(&named);
+        }
+
+        // The defect: the bare release, scoped or not, keeps both sets, and
+        // `--resume` is where it was.
+        run_stage_command("tapectl stage clean", &s.w.conn, &paths, &s.w.config).unwrap();
+        run_stage_command(
+            "tapectl stage clean --unit keepsake --unit docs",
+            &s.w.conn,
+            &paths,
+            &s.w.config,
+        )
+        .unwrap();
+        assert_eq!(staged(&s.w.conn), 2, "a bare `stage clean` keeps them");
+        assert_eq!(
+            resume(&s.w.conn, &s.w.config, &fake, "NEW", false)
+                .unwrap_err()
+                .to_string(),
+            msg
+        );
+
+        // What is printed, run as printed, ends where the text says.
+        for command in releases(&msg) {
+            run_stage_command(&command, &s.w.conn, &paths, &s.w.config).unwrap();
+        }
+        assert_eq!(staged(&s.w.conn), 0, "each named release released its set");
+        assert!(staged_files(&s.w.config).is_empty());
+        let close = named_commands(&msg, &[])
+            .into_iter()
+            .find(|c| c.starts_with("tapectl volume rewrite --resume"))
+            .expect(&msg);
+        assert_eq!(close, "tapectl volume rewrite --resume NEW");
+        let before = fake.calls().len();
+        let report = resume(&s.w.conn, &s.w.config, &fake, "NEW", false).unwrap();
+        assert!(report.closed_without_writing.is_some(), "{report:?}");
+        assert_eq!(fake.calls().len(), before, "no drive step ran");
+        let outcome: String = scalar(&s.w.conn, "SELECT outcome FROM pending_rewrites");
+        assert_eq!(outcome, "abandoned");
     }
 
     /// The hold lifted elsewhere: `--resume` has nothing to write and says
