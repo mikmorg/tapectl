@@ -6332,9 +6332,10 @@ fn a_second_name_of_a_link_named_alone_says_to_name_the_first() {
 }
 
 /// r30-1: a signal that comes while the script already waits for a slow tar to
-/// end: the way out waits for it too. The tar here is given its whole input
-/// and sees the end of it two seconds late; until then the work directory is
-/// there and the root is open, and the folders end as recorded.
+/// end: the way out waits for it too. The tar here is given most of its input
+/// two seconds after the script gave the last of it; until then the work
+/// directory is there and the root is open, and the folders and files end as
+/// recorded.
 #[test]
 fn a_signal_while_tar_is_waited_for_does_not_run_the_way_out_before_it() {
     if running_as_root() {
@@ -6345,17 +6346,18 @@ fn a_signal_while_tar_is_waited_for_does_not_run_the_way_out_before_it() {
         let h = Heir::of(sealed_root());
         let (dest, args) = restored_sealed(&h, "waited");
         let _w = Writable(dest.clone());
-        let want = folders_of(&dest);
+        let (want, files) = (folders_of(&dest), heir::tree(&dest));
         h.reset_ops();
         let tool = |n: &str| heir::host_tool(n).unwrap().display().to_string();
         h.put_tool(
             "tar",
             &format!(
-                "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to} \"*)\n    {{\n      {cat}\n      echo x >\"$FAKE_TAPE/tar.input-ended\"\n      {sleep} 2\n      for w in \"{to}-work\"/.tapectl-work.*; do [ ! -d \"$w\" ] || {stat} -c %a \"{to}\" >\"$FAKE_TAPE/tar.saw\"; done\n    }} | {tar} \"$@\"\n    exit ;;\nesac\nexec {tar} \"$@\"\n",
+                "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to} \"*)\n    {{\n      {head} -c 100000\n      {cat} >\"$FAKE_TAPE/tar.rest\"\n      echo x >\"$FAKE_TAPE/tar.input-ended\"\n      {sleep} 2\n      for w in \"{to}-work\"/.tapectl-work.*; do [ ! -d \"$w\" ] || {stat} -c %a \"{to}\" >\"$FAKE_TAPE/tar.saw\"; done\n      {cat} \"$FAKE_TAPE/tar.rest\"\n    }} | {tar} \"$@\"\n    exit ;;\nesac\nexec {tar} \"$@\"\n",
                 to = dest.display(),
                 cat = tool("cat"),
                 sleep = tool("sleep"),
                 stat = tool("stat"),
+                head = tool("head"),
                 tar = tool("tar"),
             ),
         );
@@ -6377,5 +6379,6 @@ fn a_signal_while_tar_is_waited_for_does_not_run_the_way_out_before_it() {
             "{sig}: the work directory there and the root open until tar ended: {}",
             o.all()
         );
+        assert!(heir::tree(&dest) == files, "{sig}: the files are whole");
     }
 }
