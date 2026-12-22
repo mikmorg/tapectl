@@ -1413,7 +1413,7 @@ tapectl, needs to know this:
   `Permission denied` on the device is this user's access, not the drive: add the
   user to the device's group (usually `tape`, `sudo usermod -aG tape $USER`, then log
   in again), or run it under sudo with `sudo env PATH="$PATH" TAPE_DEVICE=/dev/nst0
-  ./RESTORE.sh …`: sudo replaces `PATH` with the system's, which drops a newer `age`
+  bash RESTORE.sh …`: sudo replaces `PATH` with the system's, which drops a newer `age`
   put first on it (the Heir Kit's).
 - **Every read fails with an I/O error?** If tapectl crashed or was killed on that machine just
   before, it can leave the drive's Logical Block Protection check on (1.7.2 and later): switch

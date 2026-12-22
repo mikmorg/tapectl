@@ -3333,7 +3333,8 @@ it). The script checks that it may read the device before it runs `mt`, so the
 same words come whichever `mt` is installed (GNU cpio's refuses `setblk` before it
 opens the device, and would otherwise end in "nothing can be read"). Add the user to it (`sudo usermod -aG tape $USER`, then log out and in
 again), or run the script under sudo with your `PATH` kept:
-`sudo env PATH="$PATH" TAPE_DEVICE=/dev/nst0 ./RESTORE.sh …`. sudo replaces
+`sudo env PATH="$PATH" TAPE_DEVICE=/dev/nst0 bash RESTORE.sh …` (with `bash`, as
+the script prints it: a RESTORE.sh read off the tape has no execute bit). sudo replaces
 `PATH` with the system's, which drops a newer `age` put first on it (the Heir
 Kit's); every refusal about `age` under sudo says so.
 
