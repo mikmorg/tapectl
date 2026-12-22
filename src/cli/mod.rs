@@ -53,7 +53,10 @@ pub struct Cli {
     /// Output in JSON format, errors included
     ///
     /// Under it an error is one JSON document on stdout, `{"error": …,
-    /// "exit_code": N}`, and the exit code is the command's own.
+    /// "exit_code": N}`, and the exit code is the command's own. Two
+    /// commands print their payload as it is, with or without the flag:
+    /// `key export` (the public key, one line) and `completions` (the
+    /// script).
     #[arg(long, global = true, help_heading = GLOBAL_OPTIONS)]
     pub json: bool,
 
@@ -534,6 +537,7 @@ Examples:
     ///
     /// `tapectl completions bash` prints the script bash-completion loads;
     /// scripts/install-systemd.sh installs it for `tapectl` and `tapectl-op`.
+    /// The script is the whole of stdout: `--json` does not wrap it.
     Completions {
         /// Shell to generate completions for
         #[arg(value_enum)]

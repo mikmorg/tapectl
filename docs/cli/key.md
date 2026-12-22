@@ -59,6 +59,8 @@ tapectl key list [OPTIONS]
 
 Export a public key to stdout
 
+Prints the key and nothing else, one line, ready for a recipients file. `--json` does not wrap it: stdout is the same with the flag.
+
 ```text
 tapectl key export [OPTIONS] <ALIAS>
 ```

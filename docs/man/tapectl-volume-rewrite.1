@@ -70,7 +70,7 @@ Source volume label (not with \-\-resume)
 \fB\-\-json\fR
 Output in JSON format, errors included
 
-Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own.
+Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command\*(Aqs own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 .TP
 \fB\-n\fR, \fB\-\-dry\-run\fR
 Show what would be done without making changes

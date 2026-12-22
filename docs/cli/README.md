@@ -194,7 +194,7 @@ Accepted by every command, before or after the subcommand.
 
 - `--json` — Output in JSON format, errors included
   
-    Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command's own.
+    Under it an error is one JSON document on stdout, `{"error": …, "exit_code": N}`, and the exit code is the command's own. Two commands print their payload as it is, with or without the flag: `key export` (the public key, one line) and `completions` (the script).
 - `-n, --dry-run` — Show what would be done without making changes
   
     Commands that cannot preview refuse the flag rather than ignore it.

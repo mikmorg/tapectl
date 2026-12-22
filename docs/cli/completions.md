@@ -6,7 +6,7 @@
 
 Print a shell completion script
 
-`tapectl completions bash` prints the script bash-completion loads; scripts/install-systemd.sh installs it for `tapectl` and `tapectl-op`.
+`tapectl completions bash` prints the script bash-completion loads; scripts/install-systemd.sh installs it for `tapectl` and `tapectl-op`. The script is the whole of stdout: `--json` does not wrap it.
 
 ```text
 tapectl completions [OPTIONS] <SHELL>
