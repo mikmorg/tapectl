@@ -15776,3 +15776,45 @@ fn find_says_that_a_damaged_envelope_was_not_searched() {
         );
     }
 }
+
+/// A note of review 16: a text cut for display says so, and keeps its end
+/// (which names the file); one of 120 bytes is shown whole.
+#[test]
+fn a_text_cut_for_display_is_marked_and_keeps_its_end() {
+    let whole = format!("{}{}", "a".repeat(119), "z");
+    let long = format!("{}/the-unit.bin", "a".repeat(200));
+    let out = with_parts(
+        &["safe_str"],
+        &format!("safe_str {whole}; echo; safe_str {long}; echo"),
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], whole);
+    assert_eq!(lines[1].len(), 120, "{out}");
+    assert!(
+        lines[1].contains("a...a") && lines[1].ends_with("/the-unit.bin"),
+        "{out}"
+    );
+}
+
+/// A note of review 16: `tar.rc` appearing says tar has ended, so it appears
+/// with the status in it: written under another name and moved, never made
+/// first and filled after.
+#[test]
+fn tars_status_file_appears_with_the_status_in_it() {
+    let t = two();
+    let h = walker(t);
+    let real = heir::host_tool("mv").unwrap();
+    h.put_tool(
+        "mv",
+        &format!(
+            "#!/bin/bash\ncase \"$*\" in\n  *tar.rc.new*tar.rc)\n    [ -e \"${{@: -1}}\" ] || echo \"moved $(cat \"${{@: -2:1}}\")\" >>\"$FAKE_TAPE/tar-rc\" ;;\nesac\nexec {} \"$@\"\n",
+            real.display()
+        ),
+    );
+    let to = h.dest("r");
+    let ka = key(&h, Who::TenantA);
+    let o = walk(&h, &["--restore", "--key", &ka, "--to", dest_str(&to)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let moved = std::fs::read_to_string(h.root.path().join("state/tar-rc")).unwrap_or_default();
+    assert_eq!(moved, "moved 0\n");
+}

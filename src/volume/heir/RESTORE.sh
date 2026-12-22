@@ -505,8 +505,14 @@ tape_uint() { # <text>
   REPLY=$((10#$1))
 }
 
-# Text that came off a tape, made safe to show.
-safe_str() { printf '%s' "${1:0:120}" | tr -c 'A-Za-z0-9 ._/:=,+-' '?'; }
+# Text that came off a tape, made safe to show. One longer than 120 bytes is
+# shown by its two ends with ... between them: a path's end names the file or
+# the unit it is.
+safe_str() {
+  local t=$1
+  [ "${#t}" -le 120 ] || t="${t:0:57}...${t: -60}"
+  printf '%s' "$t" | tr -c 'A-Za-z0-9 ._/:=,+-' '?'
+}
 
 # A word of a command this script prints, in REPLY, as a shell reads it back
 # (item 363, Q4): the word itself when every byte of it is one no shell reads
@@ -3689,7 +3695,10 @@ tar_extract() { # <destination>
   esac
   rm -f "$WORK/tar.room"
   if [ -n "$out" ]; then { printf '%s\n' "$out" >"$WORK/tar.err"; } 2>/dev/null || true; fi
-  { echo "$rc" >"$WORK/tar.rc"; } 2>/dev/null || true
+  # Its appearing says tar has ended, so it appears with the status in it: made
+  # under another name and moved. An empty one says the disk refused two bytes.
+  { echo "$rc" >"$WORK/tar.rc.new"; } 2>/dev/null || true
+  mv -f -- "$WORK/tar.rc.new" "$WORK/tar.rc" 2>/dev/null || { echo "$rc" >"$WORK/tar.rc"; } 2>/dev/null || true
 }
 
 # One tar run takes its input on fd 4, written by this shell: the prompt for a

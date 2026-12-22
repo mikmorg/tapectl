@@ -420,9 +420,10 @@ pub fn destination_full(under: &Path) -> Fault {
 /// the work directory is too (the default: inside `--to`): it reads its
 /// input, writes nothing, says `words` and ends 2. `words_lost`: where its
 /// standard error is a FILE (on that disk) the words cannot be written (they
-/// go to `/dev/full`); a pipe takes them. `status_lost`: tar's status file in
-/// the work directory is left made, empty and read-only, so the status
-/// written after it is lost as a full disk loses it.
+/// go to `/dev/full`); a pipe takes them. `status_lost`: the file
+/// tar's status is written to in the work directory (`tar.rc.new`, moved to
+/// `tar.rc`) is left made, empty and read-only, so the status written after it
+/// is lost as a full disk loses it.
 pub fn destination_filling(
     under: &Path,
     words: &str,
@@ -436,7 +437,7 @@ pub fn destination_filling(
         ""
     };
     let lose = if status_lost {
-        "  : >\"$TMPDIR/tar.rc\"; chmod 444 \"$TMPDIR/tar.rc\"\n"
+        "  : >\"$TMPDIR/tar.rc.new\"; chmod 444 \"$TMPDIR/tar.rc.new\"\n"
     } else {
         ""
     };
