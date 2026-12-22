@@ -228,19 +228,22 @@ dest_mkdir() { # <directory>
 # cleanup. Root writes anywhere, and nothing is changed for it.
 SEALED=()
 SEALED_MODE=()
+open_dir() { # <folder>: opened to its owner, its mode kept for reseal
+  local m
+  m=$(stat -L -c %a -- "$1" 2>/dev/null) && chmod u+wx -- "$1" 2>/dev/null || return 1
+  SEALED+=("$1")
+  SEALED_MODE+=("$m")
+}
 unseal() { # <destination>
   [ "$EUID" != 0 ] || return 0
   [ -d "$1" ] || return 0
-  local d m root
+  local d root
   case $1 in -*) root=./$1 ;; *) root=$1 ;; esac
   # -H: a --to (or a unit's folder) that is a symbolic link to a folder is
   # followed, and its mode is the folder's (stat -L), never the link's 777
   # (review 15 r24-delta heir-sh-4). GNU, uutils and BusyBox find take -H.
   while IFS= read -r -d '' d; do
-    m=$(stat -L -c %a -- "$d" 2>/dev/null) || continue
-    chmod u+wx -- "$d" 2>/dev/null || continue
-    SEALED+=("$d")
-    SEALED_MODE+=("$m")
+    open_dir "$d" || continue
   done < <(find -H "$root" -type d ! -perm -300 -print0 2>/dev/null || true)
 }
 reseal() {
@@ -4029,7 +4032,11 @@ restore_one() { # <chosen row> <destination>
     return 0
   fi
   table=$U_TABLE pos=$U_POS name=$U_NAME ver=$U_VER uuid=$U_UUID idm=$U_IDM ns=$U_NS sb=$U_SB
-  if [ "$dest" != "$TO" ]; then open_to || true; fi
+  if [ "$dest" != "$TO" ]; then
+    # With --work elsewhere, --to may be one this user owns and cannot write.
+    open_to || [ -d "$dest" ] || die "cannot restore into $(safe_str "$TO"): $NOT_WRITABLE"
+    unseal_above "$dest"
+  fi
   dest_mkdir "$dest" || die "cannot create $(safe_str "$dest")"
   local earlier="$dest/.tapectl-damaged-files.txt"
   if [ -f "$earlier" ] && [ "$(head -n 1 "$earlier" 2>/dev/null || true)" = "$(list_header)" ]; then
@@ -5247,17 +5254,28 @@ continue_unprintable() { # <unit>...
 # cannot be written.
 open_to() {
   [ ! -w "$TO" ] || [ ! -x "$TO" ] || return 0
-  local m f there=0
+  local f there=0
   # The name is looked for by a glob too: a folder that may be read and not
   # searched shows it, and nothing in it can be tested.
   for f in "${TO%/}"/.tapectl-damaged-files.tx[t]; do
     [ "$f" = "${TO%/}/.tapectl-damaged-files.tx[t]" ] || there=1
   done
   [ "$there" = 1 ] || [ -f "$TO/.tapectl-damaged-files.txt" ] || return 1
-  m=$(stat -L -c %a -- "$TO" 2>/dev/null) && chmod u+wx -- "$TO" 2>/dev/null || return 1
-  SEALED+=("$TO")
-  SEALED_MODE+=("$m")
+  open_dir "$TO"
 }
+
+# A unit may be named under another (tv, then tv/s01), and is restored after
+# it (the names are sorted) into a folder of the first one's root. That root,
+# recorded without owner write, is opened to its owner for the new folder,
+# and given its mode back (reseal) at the unit's end. It is the nearest
+# folder above the unit's that is there, below --to: --to is open_to's.
+unseal_above() { # <the unit's folder, below --to>
+  local up=${1%/*}
+  while [ "$up" != "$TO" ] && [ ! -e "$up" ]; do up=${up%/*}; done
+  if [ "$up" != "$TO" ] && [ -d "$up" ] && { [ ! -w "$up" ] || [ ! -x "$up" ]; }; then open_dir "$up" || true; fi
+}
+
+NOT_WRITABLE="the folder is not writable by this user, so give another --to, or make it writable first (chmod u+wx, by its owner)."
 
 make_work_for_restore() {
   local m
@@ -5268,7 +5286,7 @@ make_work_for_restore() {
   # is opened by the unit's restore (unseal).
   if ! open_to && { [ "${WORK_ARG:-$TO}" = "$TO" ] || [ ! -O "$TO" ]; }; then
     if [ "${WORK_ARG:-$TO}" = "$TO" ]; then m="cannot make a work directory in"; else m="cannot restore into"; fi
-    die "$m $(safe_str "$TO"): the folder is not writable by this user, so give another --to, or make it writable first (chmod u+wx, by its owner)."
+    die "$m $(safe_str "$TO"): $NOT_WRITABLE"
   fi
   sweep_dead_work "$TO"
   if [ -n "$WORK_ARG" ] && [ "$WORK_ARG" != "$TO" ]; then sweep_dead_work "$WORK_ARG"; fi
