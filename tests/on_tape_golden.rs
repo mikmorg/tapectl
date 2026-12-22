@@ -2263,7 +2263,9 @@ where the tape is restored:
   GNU tar: permission bits, times (a folder's too when the unit is read in
   one run), owner and group by number as root, ACLs, and of the extended
   attributes those named `user.*` only. One too old for `--xattrs` and
-  `--acls` restores no ACL and no extended attribute.
+  `--acls` restores no ACL and no extended attribute; one without
+  `--delay-directory-restore` can lose a folder's time, and for an ordinary
+  user the files of a folder recorded without write permission.
 
   `bsdtar`: the same, and as root every extended attribute. An ordinary
   user gives it `-p` (RESTORE.sh does), or it restores no ACL and no
@@ -3044,7 +3046,7 @@ exact size with `truncate` instead, never with `tr`.
    another computer does"):
 
        mkdir -p /destination
-       cat $(ls slice.*.tar | sort -t. -k2,2n) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
+       cat $(ls slice.*.tar | sort -t. -k2,2n) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination
 
    With several units, give each its own directory (`/destination/UNIT`);
    two units of one name (different uuids) take `/destination/UNIT-` and the
@@ -4233,7 +4235,9 @@ where the tape is restored:
   GNU tar: permission bits, times (a folder's too when the unit is read in
   one run), owner and group by number as root, ACLs, and of the extended
   attributes those named `user.*` only. One too old for `--xattrs` and
-  `--acls` restores no ACL and no extended attribute.
+  `--acls` restores no ACL and no extended attribute; one without
+  `--delay-directory-restore` can lose a folder's time, and for an ordinary
+  user the files of a folder recorded without write permission.
 
   `bsdtar`: the same, and as root every extended attribute. An ordinary
   user gives it `-p` (RESTORE.sh does), or it restores no ACL and no
@@ -5014,7 +5018,7 @@ exact size with `truncate` instead, never with `tr`.
    another computer does"):
 
        mkdir -p /destination
-       cat $(ls slice.*.tar | sort -t. -k2,2n) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
+       cat $(ls slice.*.tar | sort -t. -k2,2n) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination
 
    With several units, give each its own directory (`/destination/UNIT`);
    two units of one name (different uuids) take `/destination/UNIT-` and the
@@ -5397,8 +5401,8 @@ test $(wc -c < work/11111111_v7_s42/slice.2.tar) -eq 20480 && echo "cccccccccccc
 
 # The slices, joined in order, are the unit's tar stream. One tar run, into the
 # directory made above (numbers, not names, for owner and group; with another
-# tar than GNU tar, leave out the flags it does not know):
-cat work/11111111_v7_s42/slice.1.tar work/11111111_v7_s42/slice.2.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination/11111111_v7_s42
+# tar, or an old GNU tar, leave out the flags it refuses):
+cat work/11111111_v7_s42/slice.1.tar work/11111111_v7_s42/slice.2.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/11111111_v7_s42
 rm -r work/11111111_v7_s42
 ```
 
@@ -5459,8 +5463,8 @@ test $(wc -c < work/66666666_v1_s43/slice.2.tar) -eq 11264 && echo "111111111111
 
 # The slices, joined in order, are the unit's tar stream. One tar run, into the
 # directory made above (numbers, not names, for owner and group; with another
-# tar than GNU tar, leave out the flags it does not know):
-cat work/66666666_v1_s43/slice.1.tar work/66666666_v1_s43/slice.2.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination/66666666_v1_s43
+# tar, or an old GNU tar, leave out the flags it refuses):
+cat work/66666666_v1_s43/slice.1.tar work/66666666_v1_s43/slice.2.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/66666666_v1_s43
 rm -r work/66666666_v1_s43
 ```
 
@@ -5575,8 +5579,8 @@ test $(wc -c < work/99999999_v2_s45/slice.1.tar) -eq 10240 && echo "777777777777
 
 # The slices, joined in order, are the unit's tar stream. One tar run, into the
 # directory made above (numbers, not names, for owner and group; with another
-# tar than GNU tar, leave out the flags it does not know):
-cat work/99999999_v2_s45/slice.1.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination/99999999_v2_s45
+# tar, or an old GNU tar, leave out the flags it refuses):
+cat work/99999999_v2_s45/slice.1.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/99999999_v2_s45
 rm -r work/99999999_v2_s45
 ```
 
@@ -5918,8 +5922,8 @@ test $(wc -c < work/11111111_v7_s42/slice.2.tar) -eq 20480 && echo "cccccccccccc
 
 # The slices, joined in order, are the unit's tar stream. One tar run, into the
 # directory made above (numbers, not names, for owner and group; with another
-# tar than GNU tar, leave out the flags it does not know):
-cat work/11111111_v7_s42/slice.1.tar work/11111111_v7_s42/slice.2.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination/11111111_v7_s42
+# tar, or an old GNU tar, leave out the flags it refuses):
+cat work/11111111_v7_s42/slice.1.tar work/11111111_v7_s42/slice.2.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/11111111_v7_s42
 rm -r work/11111111_v7_s42
 ```
 
@@ -5963,8 +5967,8 @@ test $(wc -c < work/66666666_v1_s43/slice.1.tar) -eq 10240 && echo "eeeeeeeeeeee
 
 # The slices, joined in order, are the unit's tar stream. One tar run, into the
 # directory made above (numbers, not names, for owner and group; with another
-# tar than GNU tar, leave out the flags it does not know):
-cat work/66666666_v1_s43/slice.1.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination/66666666_v1_s43
+# tar, or an old GNU tar, leave out the flags it refuses):
+cat work/66666666_v1_s43/slice.1.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/66666666_v1_s43
 rm -r work/66666666_v1_s43
 ```
 
@@ -6168,7 +6172,7 @@ fn layout3_recovery_md_operator_catalog_db_section() {
 /// by its hash, not its text (it is long, and the file in the tree is the text): a change to
 /// it is a change to every tape's heir path, a CTO decision, and proved in the `tapectl-u26`
 /// container as uid 1000 and by the gate's heir legs before this moves.
-const RESTORE_SH_SHA256: &str = "24234b29eb6316df1cf0edb21cc98f7c4268c29da98003488d16325a741d9d8a";
+const RESTORE_SH_SHA256: &str = "33ba8f8060d60492f0afeccd49bb4ffad90407ff1ffa259f78dfcd5367823d61";
 
 #[test]
 fn layout3_restore_sh_sha256() {
