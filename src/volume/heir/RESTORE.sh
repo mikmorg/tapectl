@@ -4347,6 +4347,9 @@ not_made() { # <others missing> <paths not read> <failed paths> <destination>
   say "NOT MADE: $n folder(s), link(s) or special file(s) were read whole from the tape, but tar did not make them in $(safe_str "$4") (see tar's words above: a file system that holds no symbolic link, or a device file, which only root can make):"
   awk "$AWK_INDEX_COMMON"' NR <= 10 { print "  " vis($0) }' "$WORK/notmade.paths"
   if [ "$n" -gt 10 ]; then say "  ... and $((n - 10)) more, in the damaged-file list."; fi
+  if [ ${#PATHS[@]} -gt 0 ]; then
+    say "  A second name of a symbolic link cannot be made alone while its first name is not here: tar's words name the first, so give that with --path too."
+  fi
 }
 
 # The folders and links tar was given and killed before it finished

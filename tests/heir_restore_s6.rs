@@ -6252,6 +6252,33 @@ fn a_link_is_present_when_it_is_a_link_whatever_its_target() {
     }
 }
 
+/// r30-6: the second name of a symbolic link, named alone, cannot be made: tar
+/// names the first, and the script says to give that too, which works.
+#[test]
+fn a_second_name_of_a_link_named_alone_says_to_name_the_first() {
+    let h = Heir::of(sealed_root_late_links());
+    let kb = key(&h, Who::TenantB);
+    let dest = h.dest("second");
+    let [first, again, _] = heir::LATE_LINKS;
+    let mut args = vec!["--restore", "--key", &kb, "--to", dstr(&dest)];
+    args.extend(["--unit", heir::UNIT_B, "--path", again.0]);
+    let o = h.run(&args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    for words in [
+        "inner/up'",
+        "A second name of a symbolic link cannot be made alone while its first name is not here: tar's words name the first, so give that with --path too.",
+    ] {
+        assert!(o.all().contains(words), "{words}\n{}", o.all());
+    }
+    args.extend(["--path", first.0, "--overwrite"]);
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    for (path, target) in [first, again] {
+        let got = std::fs::read_link(dest.join(path)).unwrap();
+        assert_eq!(got, std::path::Path::new(target), "{path}");
+    }
+}
+
 /// r30-1: a signal that comes while the script already waits for a slow tar to
 /// end: the way out waits for it too. The tar here is given its whole input
 /// and sees the end of it two seconds late; until then the work directory is
