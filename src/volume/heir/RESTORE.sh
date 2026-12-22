@@ -5265,27 +5265,33 @@ do_restore() {
     # any unit is touched, while the lists of its siblings are still there to
     # be named (a unit continued first would have removed its own). It is one
     # an earlier run restored whole, or was stopped in: that can be the last
-    # unit there alone, since they are restored in this order.
+    # unit there alone, since they are restored in this order. One whose tar
+    # failed under --no-file-check can be any: given again, that run is told
+    # of the check for each.
     if [ "$EACH_OWN" = 1 ] && [ "$OVERWRITE" = 0 ]; then
-      local first="" last=""
+      local bare=() last=""
       while IFS= read -r row; do
         IFS='|' read -r _ _ name _ <<<"$row"
         ! unit_name_refused "$name" || continue
         if has_list "$name"; then
           last=""
         elif [ -n "$(ls -A -- "$TO/$name" 2>/dev/null)" ]; then
-          first=${first:-$name}
+          bare+=("$name")
           last=$name
         fi
       done <"$WORK/chosen.txt"
-      if [ -n "$first" ]; then
+      if [ ${#bare[@]} -gt 0 ]; then
         REPLY="--unit NAME --to DIR/NAME --overwrite restores such a unit whole."
-        if [ -n "$last" ]; then
+        if [ "$NO_FILE_CHECK" = 1 ]; then
+          continue_command check "${bare[@]}" || true
+          REPLY="This, without --no-file-check, restores each such unit whole, over what is there:
+       $REPLY"
+        elif [ -n "$last" ]; then
           continue_command over "$last" || true
           REPLY="After a stop that is $(safe_str "$last"), the last unit there. This restores it whole, over what is there (for another unit, give its name in both places):
        $REPLY"
         fi
-        die "$(safe_str "$TO/$first") is not empty and holds no damaged-file list of this unit and version. $PART_RESTORED $REPLY$(units_left absent)"
+        die "$(safe_str "$TO/${bare[0]}") is not empty and holds no damaged-file list of this unit and version. $PART_RESTORED $REPLY$(units_left absent)"
       fi
     fi
     # fd 3, so that nothing a unit's restore runs can read the list from stdin.

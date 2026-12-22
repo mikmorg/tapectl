@@ -15363,6 +15363,54 @@ fn a_restore_of_several_stopped_by_a_signal_is_gone_on_with_as_printed() {
     }
 }
 
+/// The same refusal of a run given twice with `--no-file-check`: tar failed in
+/// the first of three units, which has no list and is not the last unit there.
+/// The command printed restores each such unit, without `--no-file-check`: one
+/// for the last unit alone, unchecked, ended RESTORE COMPLETE with the first
+/// one's file still missing.
+#[test]
+fn an_unchecked_restore_of_several_given_again_is_told_of_the_check_for_each() {
+    let t = &three_copies()[1];
+    let h = walker(t);
+    let ke = key(&h, Who::Escrow);
+    let to = h.dest("r");
+    let victim = "a-symlink";
+    losing_tar(&h, &to.join(UNIT_A), victim, "tar: x: Cannot open");
+    h.flip(slice_pos(t, UNIT_C, 1), 300);
+    let args = [
+        "--restore",
+        "--key",
+        &ke,
+        "--to",
+        dest_str(&to),
+        "--all",
+        "--no-file-check",
+    ];
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(std::fs::symlink_metadata(to.join(UNIT_A).join(victim)).is_err());
+    real_tar(&h);
+    mend(t, &h);
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let cmds = printed_commands(&o.stderr);
+    assert_eq!(cmds.len(), 2, "{}", o.all());
+    let want = format!(
+        " --unit {UNIT_A} --unit {UNIT_B} --to {} --overwrite",
+        to.display()
+    );
+    assert!(cmds[0].ends_with(&want), "{want}\n{}", cmds[0]);
+    for cmd in &cmds {
+        assert!(!cmd.contains("--no-file-check"), "{cmd}");
+        let o = run_printed(&h, cmd, &ke);
+        assert_eq!(o.code, 0, "{cmd}\n{}", o.all());
+    }
+    assert!(std::fs::symlink_metadata(to.join(UNIT_A).join(victim)).is_ok());
+    for unit in [UNIT_A, UNIT_B, UNIT_C] {
+        assert_restored(t, unit, &to.join(unit));
+    }
+}
+
 /// A repair whose list is a copy in a folder under its own `--to` is right: it
 /// is not said to go into the folder above the list.
 #[test]
