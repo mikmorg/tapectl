@@ -2530,6 +2530,85 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// Review 16 RR-4, through `restore file` itself: with `--scratch` on
+    /// another filesystem than `--to` the file cannot be renamed into place
+    /// and is copied. The copy keeps the recorded mode and modification
+    /// time, and one warning says what a copy does not carry and how to keep
+    /// it, in whole words (no gap where a line was folded). With the scratch
+    /// directory inside `--to` (the control) the file is renamed, and
+    /// nothing is said.
+    #[test]
+    fn restore_file_with_scratch_elsewhere_copies_keeps_mode_and_mtime_and_says_so() {
+        use std::os::unix::fs::MetadataExt;
+        let Some(other) = other_filesystem() else {
+            return;
+        };
+        let (h, _lost, _xattr) = marked_copies();
+        let file = tree()
+            .into_iter()
+            .find_map(|item| match item {
+                Item::File(path, _) if !path.contains('/') => Some(path),
+                _ => None,
+            })
+            .expect("a file at the top of the unit");
+        const COPIED: &str = "copied into place";
+
+        let mut bay = h.bay(B, &[]);
+        let ((r, _dest), heard) = crate::progress::heard::during(|| {
+            h.restore(
+                UNIT,
+                What::File(&file),
+                B,
+                &RestoreOptions::default(),
+                &mut bay,
+            )
+        });
+        r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(heard.count(COPIED), (0, 0), "a rename: {:?}", heard.stderr);
+
+        let options = RestoreOptions {
+            scratch: Some(other.path().to_path_buf()),
+            ..RestoreOptions::default()
+        };
+        let mut bay = h.bay(B, &[]);
+        let ((r, dest), heard) = crate::progress::heard::during(|| {
+            h.restore(UNIT, What::File(&file), B, &options, &mut bay)
+        });
+        r.unwrap_or_else(|e| panic!("{e}"));
+        let at = dest.path().join(&file);
+        assert_eq!(
+            fs::read(&at).unwrap(),
+            fs::read(h.source(UNIT).join(&file)).unwrap()
+        );
+        let m = fs::metadata(&at).unwrap();
+        assert_eq!(m.mtime(), 1_000_000_000, "the recorded mtime");
+        assert_eq!(m.mode() & 0o7777, 0o640, "the recorded mode");
+        assert_eq!(
+            heard.count(COPIED),
+            (1, 1),
+            "once on stderr, once in the session log: {:?}",
+            heard.stderr
+        );
+        let said = heard.stderr.iter().find(|l| l.contains(COPIED)).unwrap();
+        assert!(
+            said.starts_with(&format!("warning: {file}: ")),
+            "the file is named: {said}"
+        );
+        assert!(said.contains("another filesystem"), "{said}");
+        assert!(
+            said.contains("extended attributes") && said.contains("ACL"),
+            "{said}"
+        );
+        assert!(said.contains("without --scratch"), "{said}");
+        assert!(!said.contains("  "), "a lost line continuation: {said:?}");
+        assert_eq!(
+            heard.count("could not be set").0,
+            0,
+            "the copy took its mode and time: {:?}",
+            heard.stderr
+        );
+    }
+
     /// A repair given `--scratch` on another filesystem still installs by
     /// rename: the file keeps its recorded mode, mtime and extended attribute
     /// (a copy across filesystems drops times and attributes), and nothing

@@ -2642,22 +2642,55 @@ fn place_one_entry(extracted: &Path, file_path: &str, dest_dir: &Path) -> Result
 
     let dest = placed_path(dest_dir, file_path);
     fs::create_dir_all(dest_dir)?;
-    if meta.is_dir() || fs::rename(&source_file, &dest).is_err() {
-        place_restored_entry(&source_file, &meta, &dest)?;
-        // Review 16 RR-4: said once, on stderr and in the session log.
-        progress::say(&format!(
-            "warning: {file_path}: {COPIED_ACROSS_FILESYSTEMS}"
-        ));
+    // A folder is never renamed into place; anything else is, and copied
+    // where the rename is refused.
+    let renamed = if meta.is_dir() {
+        Err(None)
+    } else {
+        fs::rename(&source_file, &dest).map_err(Some)
+    };
+    if let Err(why) = renamed {
+        // Review 16 RR-4: each said once, on stderr and in the session log.
+        // What the copy could not be given, then what no copy carries. A
+        // symbolic link has neither an ACL nor a mode of its own to lose.
+        for line in place_restored_entry(&source_file, &meta, &dest)? {
+            progress::say(&format!("warning: {file_path}: {line}"));
+        }
+        if !meta.is_symlink() {
+            progress::say(&format!(
+                "warning: {file_path}: {}",
+                copied_into_place(why.as_ref())
+            ));
+        }
     }
 
     info!(file = file_path, dest = %crate::volume::index::escape_os(dest.as_os_str()), "file restored");
     Ok(())
 }
 
-/// What `restore file` says when the file was copied into place (review 16
-/// RR-4): the copy keeps the content, the mode, the time and, where the
-/// process may set one, the owner; nothing else tar restored crosses.
-const COPIED_ACROSS_FILESYSTEMS: &str = "the scratch directory is on another filesystem than the      destination, so the file was copied into place: its extended attributes and its ACL are not      carried across, and a file that had an ACL keeps the ACL's mask as its group permission.      Restore it without --scratch, or with --scratch on the destination's filesystem, to keep them.";
+/// What a copy does not carry (review 16 RR-4): it keeps the content, the
+/// mode, the time and, where the process may set one, the owner; nothing
+/// else tar restored crosses.
+const A_COPY_CARRIES_NO: &str = "its extended attributes and its ACL are not carried across, \
+     and a file that had an ACL keeps the ACL's mask as its group permission";
+
+/// What `restore file` says when the file was copied into place and not
+/// renamed (review 16 RR-4), by why the rename was refused: the scratch
+/// directory on another filesystem than the destination (`EXDEV`, with the
+/// way to keep what a copy loses), or whatever else the rename said.
+fn copied_into_place(why: Option<&std::io::Error>) -> String {
+    match why {
+        Some(e) if e.raw_os_error() == Some(nix::libc::EXDEV) => format!(
+            "the scratch directory is on another filesystem than the destination, so the \
+             file was copied into place: {A_COPY_CARRIES_NO}. Restore it without --scratch, \
+             or with --scratch on the destination's filesystem, to keep them."
+        ),
+        Some(e) => format!(
+            "it could not be moved into place ({e}), so it was copied: {A_COPY_CARRIES_NO}."
+        ),
+        None => format!("it was copied into place: {A_COPY_CARRIES_NO}."),
+    }
+}
 
 /// Put one restored entry at `dest`, preserving what it *is*.
 ///
@@ -2669,7 +2702,12 @@ const COPIED_ACROSS_FILESYSTEMS: &str = "the scratch directory is on another fil
 /// `restore file` turned a symlink into a plain file while `restore unit` —
 /// which lets tar do the extraction — preserved it. Same archive, same entry,
 /// two different results depending on which command the operator reached for.
-fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Result<()> {
+///
+/// Returns what the copy could not be given of the entry's owner, mode and
+/// time ([`keep_owner_and_time`]), for the caller to say: the entry is in
+/// place either way.
+fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Result<Vec<String>> {
+    let mut not_kept = Vec::new();
     if meta.is_symlink() {
         let target = fs::read_link(source)?;
         // `symlink()` refuses an existing path, and `fs::copy` (the non-symlink
@@ -2679,7 +2717,7 @@ fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Resu
             fs::remove_file(dest)?;
         }
         std::os::unix::fs::symlink(&target, dest)?;
-        keep_owner_and_time(meta, dest)?;
+        not_kept = keep_owner_and_time(meta, dest);
     } else if meta.is_file() {
         // Review 15 #45 (B4a-4): `fs::copy` opens `dest` and follows a
         // symlink there; remove what is at the name first, as the symlink arm
@@ -2689,7 +2727,7 @@ fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Resu
             fs::remove_file(dest)?;
         }
         fs::copy(source, dest)?;
-        keep_owner_and_time(meta, dest)?;
+        not_kept = keep_owner_and_time(meta, dest);
     } else if meta.is_dir() {
         fs::copy(source, dest)?;
     } else {
@@ -2702,34 +2740,58 @@ fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Resu
             crate::volume::index::escape_os(dest.as_os_str())
         )));
     }
-    Ok(())
+    Ok(not_kept)
 }
 
 /// Give the copy at `dest` the owner and the modification time of the entry
 /// tar restored, `meta` (review 16 RR-4): the owner where the process may set
-/// one, as tar does (a chown refused for want of permission is not an error),
-/// then the mode again, since a chown can clear bits, then the time. Never
-/// through a symbolic link: a link gets its own owner and time.
-fn keep_owner_and_time(meta: &fs::Metadata, dest: &Path) -> Result<()> {
+/// one, as tar does, then the mode again, since a chown can clear bits, then
+/// the time. Never through a symbolic link: a link gets its own owner and
+/// time.
+///
+/// Never an error: the entry is in place, and a restore whose file is there
+/// does not fail on what could not be set on it. Each thing that could not
+/// be set is returned, in words, for the caller to say as a warning. One
+/// case says nothing, as tar says nothing of it: a user who is not root
+/// cannot give a file away (`EPERM`), and its files come back as its own.
+fn keep_owner_and_time(meta: &fs::Metadata, dest: &Path) -> Vec<String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    match std::os::unix::fs::lchown(dest, Some(meta.uid()), Some(meta.gid())) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
-        Err(e) => return Err(e.into()),
+    let mut not_kept = Vec::new();
+    let owned_as_recorded = fs::symlink_metadata(dest)
+        .is_ok_and(|now| (now.uid(), now.gid()) == (meta.uid(), meta.gid()));
+    if !owned_as_recorded {
+        if let Err(e) = std::os::unix::fs::lchown(dest, Some(meta.uid()), Some(meta.gid())) {
+            let not_ours_to_give = e.raw_os_error() == Some(nix::libc::EPERM)
+                && !nix::unistd::geteuid().is_root();
+            if !not_ours_to_give {
+                not_kept.push(format!(
+                    "the copy's owner could not be set to {}:{}: {e}",
+                    meta.uid(),
+                    meta.gid()
+                ));
+            }
+        }
     }
     if !meta.is_symlink() {
-        fs::set_permissions(dest, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        let mode = meta.mode() & 0o7777;
+        if let Err(e) = fs::set_permissions(dest, fs::Permissions::from_mode(mode)) {
+            not_kept.push(format!("the copy's mode could not be set to {mode:o}: {e}"));
+        }
     }
     let time = |secs: i64, nanos: i64| nix::sys::time::TimeSpec::new(secs, nanos);
-    nix::sys::stat::utimensat(
+    if let Err(e) = nix::sys::stat::utimensat(
         None,
         dest,
         &time(meta.atime(), meta.atime_nsec()),
         &time(meta.mtime(), meta.mtime_nsec()),
         nix::sys::stat::UtimensatFlags::NoFollowSymlink,
-    )
-    .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
-    Ok(())
+    ) {
+        not_kept.push(format!(
+            "the copy's modification time could not be set: {}",
+            std::io::Error::from_raw_os_error(e as i32)
+        ));
+    }
+    not_kept
 }
 
 #[derive(Debug)]
@@ -3787,10 +3849,50 @@ mod tests {
         assert!(placed.is_symlink());
         assert_eq!(placed.mtime(), 981_173_106, "the link's own time");
 
-        // The one line: what the copy cannot carry, and the way to keep it.
-        assert!(COPIED_ACROSS_FILESYSTEMS.contains("extended attributes"));
-        assert!(COPIED_ACROSS_FILESYSTEMS.contains("ACL"));
-        assert!(COPIED_ACROSS_FILESYSTEMS.contains("without --scratch"));
+        // The one line: what the copy cannot carry, and, when the scratch
+        // directory being on another filesystem is why, the way to keep it.
+        let exdev = std::io::Error::from_raw_os_error(nix::libc::EXDEV);
+        let across = copied_into_place(Some(&exdev));
+        assert!(across.contains("another filesystem"), "{across}");
+        assert!(across.contains("extended attributes"), "{across}");
+        assert!(across.contains("ACL"), "{across}");
+        assert!(across.contains("without --scratch"), "{across}");
+        // Any other refusal of the rename is named as itself, never as
+        // another filesystem.
+        let busy = std::io::Error::from_raw_os_error(nix::libc::EBUSY);
+        let other = copied_into_place(Some(&busy));
+        assert!(!other.contains("another filesystem"), "{other}");
+        assert!(!other.contains("--scratch"), "{other}");
+        assert!(other.contains(&busy.to_string()), "{other}");
+        assert!(other.contains("ACL"), "{other}");
+        for line in [&across, &other] {
+            assert!(!line.contains("  "), "a lost line continuation: {line:?}");
+        }
+    }
+
+    /// Review 16 RR-4: a copy that is in place is never failed for what
+    /// could not be set on it. Each thing is a line for the caller to say.
+    /// (Here nothing is at the path at all, so the owner, the mode and the
+    /// time all fail: every errno is a warning, none an error.)
+    #[test]
+    fn what_cannot_be_set_on_a_copy_is_said_and_never_fails_the_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("notes.txt");
+        std::fs::write(&src, b"archived").unwrap();
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        let not_kept = keep_owner_and_time(&meta, &dir.path().join("not-there"));
+        let about = |what: &str| not_kept.iter().filter(|l| l.contains(what)).count();
+        assert_eq!(
+            (about("owner"), about("mode"), about("modification time")),
+            (1, 1, 1),
+            "{not_kept:?}"
+        );
+        // And nothing is said of a copy that took all three.
+        let dest = dir.path().join("placed.txt");
+        assert_eq!(
+            place_restored_entry(&src, &meta, &dest).unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     /// Issue #315: one volume can carry the SAME unit in several snapshot
