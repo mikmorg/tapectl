@@ -161,6 +161,54 @@ impl Startup {
             self.source.describe()
         )
     }
+
+    /// How a next command is spelled so that it reaches this home: `tapectl`,
+    /// or `tapectl --home <DIR>` when `--home` named the home (review 16
+    /// CSD-4). A home named only on the command line is not the one a bare
+    /// `tapectl` finds, so a printed next step that left the flag out went
+    /// to `~/.tapectl`, another archive or none. Every other source is found
+    /// again without a flag (the environment, the pointer, `~/.tapectl`).
+    /// The directory is printed absolute and as one shell word, so the line
+    /// works from another directory and with a space in the path.
+    pub fn command_word(&self) -> String {
+        match self.source {
+            HomeSource::HomeFlag => {
+                let home = std::path::absolute(&self.paths.home)
+                    .unwrap_or_else(|_| self.paths.home.clone());
+                format!(
+                    "tapectl --home {}",
+                    crate::unit::shell_word(&home.display().to_string())
+                )
+            }
+            _ => "tapectl".to_string(),
+        }
+    }
+
+    /// `text` with each `tapectl` command in it spelled as
+    /// [`Self::command_word`] spells it: the word `tapectl` followed by a
+    /// space, at the start or after a space, a backtick or a bracket.
+    pub fn commands_for_this_home(&self, text: &str) -> String {
+        let word = self.command_word();
+        if word == "tapectl" {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len() + word.len());
+        let mut rest = text;
+        while let Some(at) = rest.find("tapectl ") {
+            // After the first match `rest` begins with the space that
+            // followed it, so only the text's own start has nothing before.
+            let prev = rest[..at].chars().next_back();
+            out.push_str(&rest[..at]);
+            if matches!(prev, None | Some(' ' | '`' | '(' | '\n')) {
+                out.push_str(&word);
+            } else {
+                out.push_str("tapectl");
+            }
+            rest = &rest[at + "tapectl".len()..];
+        }
+        out.push_str(rest);
+        out
+    }
 }
 
 /// Where the system-wide home pointer lives unless `TAPECTL_HOME_POINTER`
@@ -695,6 +743,36 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStrExt;
+
+    /// Review 16 CSD-4: a home named by `--home` is carried by each command
+    /// printed for it, quoted where the shell needs it; a home any other rule
+    /// chose needs no flag and gets none.
+    #[test]
+    fn a_home_named_by_the_flag_is_carried_by_the_commands_printed_for_it() {
+        let flag = resolve_from(Some("/mnt/my archive"), None, None, None, None).expect("--home");
+        assert_eq!(flag.command_word(), "tapectl --home '/mnt/my archive'");
+        assert_eq!(
+            flag.commands_for_this_home(
+                "next:\n  tapectl volume resume L6-0001\n  tapectl key generate --escrow  \
+                 (or adopt one you hold: tapectl key import K)\n  see `tapectl audit`; the \
+                 tapectl-op wrapper and mytapectl are not it\n"
+            ),
+            "next:\n  tapectl --home '/mnt/my archive' volume resume L6-0001\n  tapectl --home \
+             '/mnt/my archive' key generate --escrow  (or adopt one you hold: tapectl --home \
+             '/mnt/my archive' key import K)\n  see `tapectl --home '/mnt/my archive' audit`; \
+             the tapectl-op wrapper and mytapectl are not it\n"
+        );
+        // The command as a shell reads it is one the CLI takes.
+        use clap::Parser;
+        crate::cli::Cli::try_parse_from(["tapectl", "--home", "/mnt/my archive", "status"])
+            .expect("--home before the subcommand");
+
+        let env = std::ffi::OsString::from("/mnt/from-env");
+        let by_env = resolve_from(None, None, Some(&env), None, None).expect("TAPECTL_HOME");
+        assert_eq!(by_env.command_word(), "tapectl");
+        let text = "next:\n  tapectl status\n";
+        assert_eq!(by_env.commands_for_this_home(text), text);
+    }
 
     /// A row of the precedence table (`--home`, `--config`, `TAPECTL_HOME`,
     /// `HOME` — exactly [`resolve_from`]'s parameters) plus the two outputs

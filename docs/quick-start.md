@@ -249,6 +249,12 @@ tapectl setup --yes --staging /srv/staging --collection-root /media/photos --min
 Setup is safe to run again. A step already done is skipped, so a run you stopped is
 finished by the next one, and a run on a finished home changes nothing and says so.
 
+A home put elsewhere with `tapectl --home DIR setup` is not the one a bare `tapectl`
+finds, so every later command needs it named too. Setup prints step 10's commands with
+`--home DIR` then, and `tapectl --home DIR status` prints its `next:` commands the same
+way. To leave the flag off, `export TAPECTL_HOME=DIR` in your shell's profile. (The
+timers setup installs name the home themselves.)
+
 ## 3. The escrow secret
 
 The escrow secret is the one key that reads every tape if this machine, its catalog

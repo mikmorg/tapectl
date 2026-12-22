@@ -287,17 +287,58 @@ fn yes_with_the_needed_flags_finishes_a_working_home() {
     }
     assert_eq!(tenant_keys, 2, "the operator's primary and backup keys");
 
-    // The next commands, in this release's spellings.
-    assert!(
-        stdout.contains(
-            "tapectl collection run photos --label L6-0001 --init --full-confirm --move-to home"
-        ),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("tapectl volume write L6-0002 --init --full-confirm --move-to offsite"),
-        "{stdout}"
-    );
+    // The next commands, in this release's spellings. The run was given
+    // --home, so each carries it (review 16 CSD-4): as printed before, a
+    // bare `tapectl collection plan` went to ~/.tapectl, found no archive
+    // there and offered to start a second one.
+    let home = w.home().display().to_string();
+    for next in [
+        "collection plan".to_string(),
+        "collection run photos --label L6-0001 --init --full-confirm --move-to home".to_string(),
+        "volume write L6-0002 --init --full-confirm --move-to offsite".to_string(),
+        "status".to_string(),
+    ] {
+        assert!(
+            stdout.contains(&format!("    tapectl --home {home} {next}\n")),
+            "{next:?} with --home:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains(&format!("    tapectl {next}\n")),
+            "{next:?} without --home:\n{stdout}"
+        );
+    }
+
+    // `status` names its next command the same way, and that command is one
+    // the binary takes as printed.
+    let (status, _) = assert_ok(&w.tapectl(&["status"]), "status");
+    let next: Vec<&str> = status
+        .lines()
+        .skip_while(|l| *l != "next:")
+        .skip(1)
+        .collect();
+    assert!(!next.is_empty(), "{status}");
+    for line in &next {
+        assert!(
+            line.starts_with(&format!("  tapectl --home {home} ")),
+            "{line:?} in:\n{status}"
+        );
+    }
+    // The JSON document's commands are unchanged: a script adds its own home.
+    let (json, _) = assert_ok(&w.tapectl(&["--json", "status"]), "status --json");
+    assert!(!json.contains("tapectl --home"), "{json}");
+
+    // Positive control: a home named by TAPECTL_HOME needs no flag on the
+    // next command, and none is printed.
+    let by_env = Command::new(env!("CARGO_BIN_EXE_tapectl"))
+        .arg("status")
+        .env("HOME", w.p("user"))
+        .env("TAPECTL_HOME", w.home())
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tapectl");
+    let (status, _) = assert_ok(&by_env, "status under TAPECTL_HOME");
+    assert!(status.contains("next:\n  tapectl "), "{status}");
+    assert!(!status.contains("tapectl --home"), "{status}");
 }
 
 /// A second run on a finished home changes nothing and says so, and never

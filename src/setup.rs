@@ -2179,35 +2179,38 @@ impl Setup<'_> {
         let first = places.first().cloned().unwrap_or_else(|| "home".into());
         // One place is not two: copy 2 is not shelved beside copy 1 (#599 9-2).
         let second = places.get(1).cloned();
+        // Review 16 CSD-4: a home named by `--home` is not the one a bare
+        // `tapectl` finds, so each next command carries the flag.
+        let tapectl = self.startup.command_word();
         println!("  see how the units pack into tapes:");
-        println!("    tapectl collection plan");
+        println!("    {tapectl} collection plan");
         println!("  copy 1: load a blank cartridge, then");
         println!(
-            "    tapectl collection run {collection} --label {prefix}-0001 --init \
+            "    {tapectl} collection run {collection} --label {prefix}-0001 --init \
              --full-confirm --move-to {first}"
         );
         println!("  copy 2: load the next blank cartridge, then");
         match &second {
             Some(second) => println!(
-                "    tapectl volume write {prefix}-0002 --init --full-confirm --move-to {second}"
+                "    {tapectl} volume write {prefix}-0002 --init --full-confirm --move-to {second}"
             ),
             None => {
                 println!(
-                    "    tapectl volume write {prefix}-0002 --init --full-confirm --move-to \
+                    "    {tapectl} volume write {prefix}-0002 --init --full-confirm --move-to \
                      <SECOND-PLACE>"
                 );
                 println!(
                     "  only one place is recorded, \"{first}\": copy 2 belongs in a second, \
-                     away from the first. Add it first: `tapectl location add <SECOND-PLACE>`"
+                     away from the first. Add it first: `{tapectl} location add <SECOND-PLACE>`"
                 );
             }
         }
         println!("  where things stand, and the next command, at any time:");
-        println!("    tapectl status");
+        println!("    {tapectl} status");
         println!(
             "  a collection that does not fit one cartridge continues on the next, so copy 2 \
-             also carries what copy 1 could not: more cartridges are owed, and `tapectl status` \
-             names each"
+             also carries what copy 1 could not: more cartridges are owed, and `{tapectl} \
+             status` names each"
         );
         println!();
         println!(
