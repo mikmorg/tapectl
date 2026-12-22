@@ -769,6 +769,19 @@ copy made with `TAPECTL_BACKUP_INCLUDE_KEYS=1` has a `tapectl-<stamp>.keys/`
 directory beside it; copy its files into `keys/` (owner `tapectl`, mode 0600)
 if the home's own `keys/` is what was lost.
 
+**An older backup forgets what happened after it, and the import does not ask.**
+A volume retired, erased or quarantined since the backup counts as a live copy
+again, and a tape written since is unknown to the catalog, so a snapshot made
+before that tape is rebuilt can take a version number the tape already holds for
+other content. Before any `snapshot create`, `stage create`, `collection run`,
+`volume retire` or `cartridge erase` (hold any scheduled `collection run`
+until it is done): rebuild from every tape written
+or changed since the backup (`catalog rebuild --from-volume`), and give up
+again every volume given up since (`volume retire <label>`; a full `volume
+verify <label>` for one that had been quarantined). The steps, and how the
+kept `tapectl-replaced-<UTC stamp>.db` lists those volumes, are in
+[Keys and recovery, runbook D](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy).
+
 ### 8b. From the heir kit
 
 The home is gone. You hold the printed cover sheet (escrow public key, the
@@ -1032,7 +1045,9 @@ opens the catalog before every command, its `db import` included, and refuses a
 catalog a newer one has migrated, so the old binary's own `db import` would be
 refused. (This one's `db import` runs whatever state the catalog is in, §8a.) Whatever
 the catalog recorded after step 2 is lost, and the old binary may refuse a tape
-the new one wrote in between.
+the new one wrote in between. If a tape was written, or a volume retired, erased or
+quarantined, in between, §8a's "An older backup forgets" applies before anything else
+is run.
 
 The binary alone is not the whole rollback. Step 6 installed `<new>`'s wrappers
 (`/usr/local/lib/tapectl/`, among them the daily backup's), and a wrapper may call

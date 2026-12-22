@@ -986,6 +986,15 @@ is the same procedure for a service-user host.
    step 3 made) beside it as `tapectl-replaced-<UTC stamp>.db`; runbook D says
    what it refuses.
 
+   The kit's catalog is as old as the kit. Until step 7 is done for every tape
+   written since, and every volume retired, erased or quarantined since has
+   been given up again, run no `snapshot create`, `stage create`, `collection
+   run`, `volume retire` or `cartridge erase`: a tape given up since the kit
+   counts as a live copy again, and a new snapshot can take a version number a
+   newer tape already holds
+   ([runbook D](#d-restore-the-catalog-from-a-db-backup-copy), "An older backup
+   forgets").
+
 7. **Rebuild from each tape.** Without the kit, that means every tape. With the
    kit imported, it means every tape sealed after the kit was made, and neither
    `volume list` nor `audit` can name those, because the kit's catalog has no
@@ -1250,6 +1259,35 @@ tapectl audit
   (`tapectl-20260924T030000Z.keys/` beside the file above, present only if keys
   were included) into `<home>/keys/`, keeping the private key files at mode 0600.
   The backup carries the key rows, so `restore` knows whose each file is.
+- **An older backup forgets what happened after it, in both directions. Put that
+  back before anything else: before any `snapshot create`, `stage create`,
+  `collection run`, `volume retire`, `cartridge retire`, `cartridge erase` or
+  `cartridge mark-erased`.** `db import` asks about none of this, and neither
+  `audit` nor `status` can show it, because the imported catalog does not know it.
+  1. *Tapes written since the backup are missing from it.* Rebuild each one
+     (next bullet). Until that is done the catalog is also behind on version
+     numbers: a unit snapshotted and written to tape after the backup has, on
+     that tape, a version the imported catalog has never heard of. A `snapshot
+     create` of that unit made before the tape is rebuilt gives whatever the
+     source holds now the same number, and the later rebuild then counts the
+     tape as a copy of a version whose content it does not hold. Rebuilt first,
+     the tape's version is known and the next snapshot gets the next number.
+  2. *What you gave up since the backup is back.* A volume retired, erased or
+     quarantined after the backup was taken reads `sealed` and `ok` again and
+     counts as a live copy: `report copies` and `audit` count it, and a `volume
+     retire` of another tape of the same units passes its copy floor on a copy
+     that is gone. Restate each: `tapectl volume retire <label>` for a volume
+     retired since (then `tapectl cartridge mark-erased <barcode>` if its tape
+     was erased as well), and a full `tapectl volume verify <label>` for a
+     volume quarantined since, which quarantines it again if the medium is bad.
+     The catalog the import replaced is kept as `tapectl-replaced-<UTC
+     stamp>.db`; when it still opens, it lists them (`sqlite3
+     tapectl-replaced-<UTC stamp>.db "SELECT label, status, observed_condition
+     FROM volumes"`). When it does not, go by your own records of what left the
+     shelf.
+
+  The daily backup makes that window hours. The Heir Kit's catalog (runbook C,
+  step 6) is as old as the last `key escrow-kit`, so both lists can be long.
 - **A backup is only as new as the last copy taken.** For each volume sealed
   after the backup was taken, run `catalog rebuild --from-volume` as in runbook C,
   step 7. When the backup still holds that write's staging (the version reads

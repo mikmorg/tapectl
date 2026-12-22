@@ -4191,7 +4191,21 @@ the new one. It refuses, changing nothing, while a tapectl command is running ag
 catalog: it takes the locks every session holds (the staging admission lock, every drive's
 lock, every volume's and every stage set's) and keeps them until the new catalog is in
 place, so a write cannot go on recording into the catalog it replaces. Its last line names
-`catalog rebuild --from-volume`, for each tape written after the backup was made. It validates no foreign keys of its own, so run `db fsck` on what it brought
+`catalog rebuild --from-volume`, for each tape written after the backup was made.
+
+An older backup forgets what happened after it was taken, and the import does not ask about
+it. A volume retired, erased or quarantined since then reads `sealed` and `ok` again and
+counts as a live copy, so a `volume retire` of another tape of the same units can pass its
+copy floor on a copy that is gone. A unit snapshotted and written to tape since then is
+behind its own tape: a `snapshot create` made before that tape is rebuilt reuses a version
+number the tape already holds for other content. So rebuild from every tape written since
+the backup, and give up again every volume given up since (`volume retire`, a full `volume
+verify` for a quarantined one), **before** any `snapshot create`, `stage create`,
+`collection run`, `volume retire` or `cartridge erase`
+([keys-and-recovery.md](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy),
+runbook D, has the steps).
+
+It validates no foreign keys of its own, so run `db fsck` on what it brought
 in before you use it. `db fsck --repair` refuses a database that fails the integrity
 check (item 249): that one is replaced from a backup with `db import`, never repaired in
 place. A repair names each row it deletes.
@@ -4459,8 +4473,18 @@ live database** with the file you name. That is what you want here and exactly
 why this step precedes the rebuild. It prints `database imported from
 catalog.db`.
 
-**4. Rebuild every tape sealed since the kit was made.** Those are the tapes
-the imported catalog does not list. `tapectl volume list` shows every volume
+**4. Rebuild every tape sealed since the kit was made, before anything else.**
+Those are the tapes the imported catalog does not list. Until each is rebuilt,
+and each volume you retired, erased or quarantined since the kit was made has
+been given up again (`tapectl volume retire <label>`; a full `tapectl volume
+verify <label>` for one that had been quarantined), run no `snapshot create`,
+`stage create`, `collection run`, `volume retire` or `cartridge erase`. The
+kit's catalog counts a tape given up since as a live copy again, so a retire
+of another tape of the same units can pass its copy floor wrongly; and a
+snapshot made before a newer tape is rebuilt can take a version number that
+tape already holds for other content
+([keys-and-recovery.md](keys-and-recovery.md#d-restore-the-catalog-from-a-db-backup-copy),
+runbook D). `tapectl volume list` shows every volume
 the kit's catalog knows, so each cartridge on your shelf whose label is
 missing from it needs a rebuild. `audit` cannot find them for you: the
 imported catalog has never heard of those tapes. If you are unsure about a
