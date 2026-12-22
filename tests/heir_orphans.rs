@@ -69,6 +69,21 @@ fn live_of_run(h: &Heir) -> Vec<(u32, String)> {
         .collect()
 }
 
+/// Waits until `n` of the run's processes are a `sleep`, and fails after 10 s
+/// without them. A stand-in says it has begun just before it runs its
+/// `sleep`, so one look can come before the `sleep` is there (#712).
+fn wait_for_sleeps(h: &Heir, n: usize) {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let live = live_of_run(h);
+        if live.iter().filter(|(_, c)| c == "sleep").count() >= n {
+            return;
+        }
+        assert!(Instant::now() < until, "{live:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// TERM while a slice is read ahead, where nothing reaps the read's tools once
 /// the kill has orphaned them: the run still ends at once (its wait for the
 /// read's process group ends when only zombies are left, which hold no
@@ -89,18 +104,8 @@ fn a_kill_while_a_slice_is_read_ahead_ends_at_once_where_nothing_reaps_orphans()
     let args = ["--restore", "--key", &kb, "--to", dest.to_str().unwrap()];
     let mut r = h.spawn(&args, &held.env());
     held.wait(&h, &mut r);
-    // Positive control: slice 2 is being read ahead, slowly. The held read
-    // says it has begun just before it runs its `sleep`, so one look can come
-    // before the `sleep` is there (#712): look again for a moment.
-    let until = Instant::now() + Duration::from_secs(10);
-    let live = loop {
-        let live = live_of_run(&h);
-        if live.iter().any(|(_, c)| c == "sleep") || Instant::now() > until {
-            break live;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert!(live.iter().any(|(_, c)| c == "sleep"), "{live:?}");
+    // Positive control: slice 2 is being read ahead, slowly.
+    wait_for_sleeps(&h, 1);
     r.signal("TERM");
     let started = Instant::now();
     let code = loop {
@@ -172,13 +177,8 @@ fn a_kill_while_the_check_runs_in_pieces_leaves_no_sha256sum_behind() {
         assert!(Instant::now() < until, "{}", r.text());
         std::thread::sleep(Duration::from_millis(20));
     }
-    std::thread::sleep(Duration::from_millis(300));
     // Positive control: the pieces are running, each asleep.
-    let live = live_of_run(&h);
-    assert!(
-        live.iter().filter(|(_, c)| c == "sleep").count() >= 2,
-        "{live:?}"
-    );
+    wait_for_sleeps(&h, 2);
     r.signal("TERM");
     let started = Instant::now();
     let code = loop {
