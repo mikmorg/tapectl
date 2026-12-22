@@ -540,7 +540,7 @@ pub(crate) mod tests {
         two_stagings_of(&tree())
     }
 
-    fn two_stagings_of(items: &[Item]) -> (Home, i64, i64) {
+    pub(crate) fn two_stagings_of(items: &[Item]) -> (Home, i64, i64) {
         let mut h = Home::new("256K", None, 2);
         h.unit(TENANT, UNIT, items);
         h.stage(UNIT);

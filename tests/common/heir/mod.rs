@@ -181,7 +181,22 @@ pub struct Shape {
     /// asks for another: a root recorded read-only, review 15 B10-1). The
     /// source is made writable again once it is staged.
     pub root_mode: u32,
+    /// Add to each BIG unit the links GNU tar makes only as it ends
+    /// ([`LATE_LINKS`]), and a second name (a hard link) of the first; and a
+    /// FIFO ([`LATE_PIPE`]).
+    pub late_links: bool,
 }
+
+/// The FIFO a `late_links` shape adds.
+pub const LATE_PIPE: &str = "inner/zz-pipe";
+
+/// The links a `late_links` shape adds, each with its target: one holding
+/// `..`, its second name, and an absolute one no host has.
+pub const LATE_LINKS: [(&str, &str); 3] = [
+    ("inner/up", "../notes.txt"),
+    ("inner/up-again", "../notes.txt"),
+    ("inner/zz-abs", "/tapectl-heir-test-no-such-root/gone"),
+];
 
 /// A name holding a terminal escape sequence: ESC ] 0 ; ... BEL.
 pub const CONTROL_NAME: &str = "bad\u{1b}]0;owned\u{7}name.txt";
@@ -255,6 +270,7 @@ impl Shape {
             table_edit: None,
             unit_edit: None,
             root_mode: ROOT_MODE,
+            late_links: false,
         }
     }
     /// One big unit of tenant A, compressed.
@@ -276,6 +292,7 @@ impl Shape {
             table_edit: None,
             unit_edit: None,
             root_mode: ROOT_MODE,
+            late_links: false,
         }
     }
 }
@@ -454,6 +471,15 @@ fn make_unit(
         raw_files.push((RAW_NAMES[0].to_vec(), first.clone()));
         raw_files.push((RAW_NAMES[1].to_vec(), inner));
         raw_files.push((RAW_NAMES[2].to_vec(), first));
+    }
+    if big && shape.late_links {
+        let [first, again, abs] = LATE_LINKS;
+        for (path, target) in [first, abs] {
+            std::os::unix::fs::symlink(target, dir.join(path)).unwrap();
+        }
+        fs::hard_link(dir.join(first.0), dir.join(again.0)).unwrap();
+        let made = Command::new("mkfifo").arg(dir.join(LATE_PIPE)).status();
+        assert!(made.unwrap().success(), "mkfifo");
     }
     std::os::unix::fs::symlink(format!("{name}-small.txt"), dir.join("a-symlink")).unwrap();
     fs::hard_link(

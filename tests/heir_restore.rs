@@ -1802,7 +1802,7 @@ fn a_tar_that_drops_a_file_at_exit_0_is_caught_by_the_file_check() {
     );
 }
 
-/// BusyBox tar restores content only; the script says which tar it found and
+/// BusyBox tar restores the content; the script says which tar it found and
 /// what it does not restore.
 #[test]
 fn busybox_tar_restores_the_content_and_the_script_says_what_it_does_not_restore() {
@@ -1823,7 +1823,12 @@ fn busybox_tar_restores_the_content_and_the_script_says_what_it_does_not_restore
         "--to",
         dest.to_str().unwrap(),
     ]);
-    assert!(o.stdout.contains("CONTENT ONLY"), "{}", o.all());
+    assert!(
+        o.stdout
+            .contains("no ACL, no extended attribute, no sub-second time"),
+        "{}",
+        o.all()
+    );
     assert_restored(t, UNIT_B, &dest);
     assert_eq!(o.code, 0, "{}", o.all());
     // And GNU tar's own words are what the host's tar said.
@@ -2232,7 +2237,7 @@ fn a_damaged_file_list_the_destination_cannot_take_names_the_destination() {
         "Is a directory".to_string(),
         format!("The destination {} cannot take it", dest.display()),
         "Nothing on the tape is wrong".to_string(),
-        "run the same command again".to_string(),
+        "run the same command again with --overwrite.".to_string(),
     ] {
         assert!(o.stderr.contains(&needle), "{needle:?}\n{}", o.all());
     }
@@ -5775,7 +5780,12 @@ fn busybox_tar_restores_named_paths_and_the_repair_from_members_given_whole() {
         "inner/mid-5.dat",
     ]);
     assert_eq!(o.code, 0, "{}", o.all());
-    assert!(o.stdout.contains("CONTENT ONLY"), "{}", o.stdout);
+    assert!(
+        o.stdout
+            .contains("no ACL, no extended attribute, no sub-second time"),
+        "{}",
+        o.stdout
+    );
     let got = heir::tree(&dest);
     for p in [large.as_str(), link.as_str(), "inner/mid-5.dat"] {
         let (_, bytes) = unit_files(t1, UNIT_B).iter().find(|(q, _)| q == p).unwrap();
@@ -6736,7 +6746,13 @@ fn prompt_driver(dir: &Path) -> std::path::PathBuf {
         tapectl::volume::heir::RESTORE_SH.contains(traps),
         "the script's own trap lines"
     );
-    let functions = shipped_functions(&["eject_first", "ask_cartridge", "swap_for"]);
+    let functions = shipped_functions(&[
+        "qword",
+        "where_command",
+        "eject_first",
+        "ask_cartridge",
+        "swap_for",
+    ]);
     assert!(functions.contains(PROMPT_LAST), "the prompt's last line");
     let driver = dir.join("prompt.sh");
     std::fs::write(
@@ -6748,7 +6764,7 @@ fn prompt_driver(dir: &Path) -> std::path::PathBuf {
              recheck_drive() {{ :; }}\n\
              accept_cartridge() {{ return 1; }}\n\
              {functions}\
-             DEVICE=/dev/null SELF=./RESTORE.sh U_NAME=unit U_VER=1 NSL=2 GAVE_UP=0 WORK=/nonexistent U_POS=0\n\
+             DEVICE=/dev/null DEVICE_WORD=/dev/null SELF=./RESTORE.sh U_NAME=unit U_VER=1 NSL=2 GAVE_UP=0 WORK=/nonexistent U_POS=0\n\
              SL_ENC=(0 10 20)\nSL_SHAE=(- aa bb)\n\
              swap_for 2 || exit 7\nexit 0\n"
         ),
@@ -7268,7 +7284,12 @@ fn busybox_tar_restores_across_the_swaps() {
         Some(String::new())
     });
     assert_eq!(o.code, 0, "{}", o.all());
-    assert!(o.stdout.contains("CONTENT ONLY"), "{}", o.stdout);
+    assert!(
+        o.stdout
+            .contains("no ACL, no extended attribute, no sub-second time"),
+        "{}",
+        o.stdout
+    );
     assert_restored(&t[0], UNIT_A, &dest);
 }
 
@@ -13617,7 +13638,7 @@ fn the_damaged_listing_prints_forty_paths_and_counts_the_rest() {
         let script = format!(
             "set -euo pipefail\nexport LC_ALL=C\n{parts}\n\
              say() {{ printf '%s\\n' \"$*\"; }}\n\
-             DEST_FULL=\"\" NOT_MADE_N=0\n\
+             DEST_FULL=\"\" NOT_MADE_N=0 UNSET_N=0\n\
              print_damaged {p} {n} LIST\n",
             p = paths.display()
         );
@@ -14481,8 +14502,8 @@ fn printed_command(text: &str) -> String {
 
 /// Run a command RESTORE.sh printed as an heir pastes it into a shell: the
 /// line as it stands, read by bash (its quotes, its spaces), with `KEY` the
-/// key file, in the harness's environment (item 363: every printed command
-/// has a test that runs it).
+/// key file and nothing put in front, in the harness's environment (item 363:
+/// every printed command has a test that runs it).
 fn run_printed(h: &Heir, line: &str, key_file: &str) -> heir::Out {
     assert!(line.contains(" --key KEY "), "{line}");
     let line = line.replacen(" --key KEY ", &format!(" --key {key_file} "), 1);
@@ -14490,7 +14511,7 @@ fn run_printed(h: &Heir, line: &str, key_file: &str) -> heir::Out {
         .arg("240")
         .arg("bash")
         .arg("-c")
-        .arg(format!("bash {line}"))
+        .arg(line)
         .env_clear()
         .env("PATH", h.bin())
         .env("HOME", h.root.path())
@@ -14701,6 +14722,57 @@ fn quit_in_the_second_of_three(h: &Heir, ke: &str, to: &Path) -> heir::Out {
     o
 }
 
+/// r27-delta heir-verdict-2: with `--no-file-check`, every finished unit whose
+/// tar ended non-zero is named when a later unit stops the run (only the first
+/// was, so the heir took the second for good). The exit status is unchanged.
+#[test]
+fn a_stopped_restore_names_every_finished_unit_whose_tar_failed() {
+    let t = &three_copies()[1];
+    let h = Heir::of(t);
+    let real = heir::host_tool("tar").unwrap();
+    let to = h.dest("r");
+    let ke = key(&h, Who::Escrow);
+    h.put_tool(
+        "tar",
+        &format!(
+            "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to}/{UNIT_A}\"* | *\"-C {to}/{UNIT_B}\"*)\n    {real} \"$@\"\n    exit 2 ;;\n  *\"-C {to}/{UNIT_C}\"*)\n    cat >/dev/null\n    echo 'tar: x: Cannot write: No space left on device' >&2\n    exit 2 ;;\nesac\nexec {real} \"$@\"\n",
+            to = to.display(),
+            real = real.display()
+        ),
+    );
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ke,
+        "--to",
+        dest_str(&to),
+        "--all",
+        "--no-file-check",
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stdout.contains(&format!(
+            "RESTORE INCOMPLETE: the destination {} is full",
+            to.join(UNIT_C).display()
+        )),
+        "control: the third unit stopped it: {}",
+        o.all()
+    );
+    let verdicts: Vec<&str> = o
+        .stdout
+        .lines()
+        .filter(|l| l.contains("tar ended with a status other than 0"))
+        .collect();
+    assert_eq!(verdicts.len(), 1, "{verdicts:#?}\n{}", o.all());
+    assert!(
+        verdicts[0].contains(&format!(
+            "for unit(s) {UNIT_A}, {UNIT_B}, which this run finished before it stopped"
+        )),
+        "{}",
+        verdicts[0]
+    );
+}
+
 /// Item 363 (Q110 R2): `quit` in a restore of several names the unit it
 /// stopped in, the units it did not begin and the command that goes on, after
 /// the verdict's first sentence; that command, run on the whole copy,
@@ -14885,4 +14957,173 @@ fn file_1_finishes_a_stopped_restore_by_the_command_it_printed() {
         text.contains("finished by the") && text.contains("command its last lines print"),
         "File 1 names the printed command"
     );
+}
+
+// ---- r28-delta: words of a printed command ----
+
+/// Run `body` after the named parts of the shipped script, under `LC_ALL=C`.
+fn with_parts(names: &[&str], body: &str) -> String {
+    let o = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "set -euo pipefail\nexport LC_ALL=C\n{}\n{body}",
+            script_parts(names)
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    );
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// r28-delta printed-3: the `--where` command names the unit whole (a name may
+/// be 200 bytes and `safe_str` cuts at 120), and one with a control byte is
+/// not printed as a command. Every `--where` of a unit comes from it.
+#[test]
+fn a_printed_where_command_names_a_long_unit_whole() {
+    let long = format!("{}/{}/{}", "a".repeat(60), "b".repeat(60), "c".repeat(60));
+    let names = ["safe_str", "qword", "where_command"];
+    let out = with_parts(
+        &names,
+        &format!("SELF='bash R.sh'; where_command {long}; printf '%s' \"$REPLY\""),
+    );
+    assert_eq!(out, format!("bash R.sh --where {long} --key KEY"));
+    let out = with_parts(
+        &names,
+        "SELF='bash R.sh'; where_command $'a\\001b'; printf '%s' \"$REPLY\"",
+    );
+    assert!(
+        out.contains("no command is printed: ") && out.contains("control byte"),
+        "{out}"
+    );
+    assert!(!out.contains("bash R.sh"), "{out}");
+    let text = tapectl::volume::heir::RESTORE_SH;
+    assert!(!text.contains("--where $(safe_str"), "a cut name");
+    assert!(
+        text.matches("where_command \"$U_NAME\"").count() == 2,
+        "the prompt and the end of a run"
+    );
+}
+
+/// r28-delta printed-2: the `chmod +x` for an age with no execute bit names
+/// its path as a shell reads it back (a kit on a stick named `HEIR KIT`).
+#[test]
+fn the_printed_chmod_quotes_the_path_of_the_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let kit = dir.path().join("HEIR KIT");
+    std::fs::create_dir(&kit).unwrap();
+    std::fs::write(kit.join("age"), "#!/bin/sh\n").unwrap();
+    let out = with_parts(
+        &["safe_str", "qword", "sudo_path_hint", "age_cannot_run"],
+        &format!(
+            "command() {{ printf '%s\\n' '{}'; }}\nSUDO_USER=\nage_cannot_run 126 'bash: age: Permission denied'\nprintf '%s' \"$AGE_CANNOT\"",
+            kit.join("age").display()
+        ),
+    );
+    assert!(
+        out.contains(&format!("(chmod +x '{}')", kit.join("age").display())),
+        "{out}"
+    );
+}
+
+/// What a bsdtar and a BusyBox tar lose, as measured as root in a container:
+/// the time of a folder that already exists (bsdtar), the owner of a symbolic
+/// link (BusyBox).
+#[test]
+fn what_bsdtar_and_busybox_lose_is_said_as_measured() {
+    for (version, lost) in [
+        (
+            "bsdtar 3.8.5 - libarchive 3.8.5",
+            "the time of a folder that already exists, silently, so the unit's top folder gets the time of the restore",
+        ),
+        (
+            "tar (busybox) 1.37.0",
+            "as root a symbolic link is left owned by root, silently",
+        ),
+    ] {
+        let out = with_parts(
+            &["tar_init"],
+            &format!("tar() {{ echo '{version}'; }}\ntar_init\nprintf '%s' \"$TAR_LOSES\""),
+        );
+        assert!(out.contains(lost), "{version}: {out}");
+    }
+}
+
+/// The stream is in byte order, so `z.txt` stands between the folder `z` and
+/// `z/h`. With the flags `tar_init` picks for the host's GNU tar, an ordinary
+/// user gets `z/h` in a folder recorded 0555, and each folder's recorded mode
+/// and time stand. A GNU tar that refuses `--delay-directory-restore` is
+/// given its other flags alone, and what that loses is said.
+#[test]
+fn tar_sets_every_folder_as_it_ends_and_an_old_gnu_tar_is_not_given_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = heir::host_tool("tar").unwrap();
+    let old = dir.path().join("old");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(
+        old.join("tar"),
+        format!(
+            "#!/bin/bash\nfor a; do [ \"$a\" != --delay-directory-restore ] || {{ echo 'tar: unrecognized option' >&2; exit 64; }}; done\nexec {} \"$@\"\n",
+            real.display()
+        ),
+    )
+    .unwrap();
+    let body = format!(
+        "cd '{d}'; chmod 755 old/tar; mkdir -p s/w s/z out\n\
+         for n in w z; do echo beside >s/$n.txt; echo inside >s/$n/h; done\n\
+         touch -d @1000000000 s/w s/z; chmod 755 s/w; chmod 555 s/z\n\
+         printf '%s\\n' ./ ./w ./w.txt ./w/h ./z ./z.txt ./z/h >list\n\
+         tar -cf a.tar --format=pax -C s --no-recursion -T list; chmod 755 s/z\n\
+         tar_init; echo \"flags ${{TAR_FLAGS[*]}}\"\n\
+         tar -x -f - -C out \"${{TAR_FLAGS[@]}}\" <a.tar; echo \"rc $?\"\n\
+         cat out/z/h; stat -c '%a %Y' out/w out/z; chmod 755 out/z\n\
+         case $TAR_LOSES in *delay-directory*) echo 'not the host tar' ;; esac\n\
+         PATH=\"$PWD/old:$PATH\"; hash -r; tar_init; echo \"flags ${{TAR_FLAGS[*]}}\"\n\
+         case $TAR_LOSES in *'no --delay-directory-restore, so where'*) echo said ;; esac",
+        d = dir.path().display()
+    );
+    let out = with_parts(&["tar_init"], &body);
+    let flags = "flags --numeric-owner -p --xattrs --acls";
+    assert_eq!(
+        out,
+        format!(
+            "{flags} --delay-directory-restore\nrc 0\ninside\n755 1000000000\n555 1000000000\n{flags}\nsaid\n"
+        )
+    );
+}
+
+/// The same through a whole restore: in a unit named `inner` the files
+/// `inner-hardlink.txt` and `inner-small.txt` stand between the folder `inner`
+/// and what is in it, and the folder's time is the recorded one, not the
+/// restore's.
+#[test]
+fn a_folder_with_a_sibling_sorted_before_its_contents_keeps_its_time() {
+    let mut shape = Shape::two();
+    shape.units[0].0 = "inner".into();
+    let t = Tape::build(&shape);
+    let h = Heir::of(&t);
+    let dest = h.dest("sibling");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let before = std::time::SystemTime::now();
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &key(&h, Who::TenantA),
+        "--to",
+        dest_str(&dest),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        dest.join("inner/inner-deep.dat").is_file() && dest.join("inner-small.txt").is_file(),
+        "control: the sibling and the contents: {}",
+        o.all()
+    );
+    let time = std::fs::metadata(dest.join("inner"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(time < before, "the time of the restore: {}", o.all());
 }

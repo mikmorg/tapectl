@@ -945,21 +945,9 @@ fn dispatch(
                 // Review 15 Q12 (SC2-1, ADR-0012 item 365): the units whose
                 // catalog name or owner this tape disagrees with.
                 obj["units_disagreeing"] = units_disagreeing_json(&report);
-                match end {
-                    RebuildEnd::Done => crate::render::print_json(&obj),
-                    RebuildEnd::Refused(err) => return Err(TapectlError::with_json(obj, err)),
-                    // The document an error carries (`error`, `exit_code`
-                    // beside the report), with exit 1.
-                    RebuildEnd::Disagreeing(text) => {
-                        crate::render::print_json(&crate::error::json_error_document(
-                            &text,
-                            crate::error::EXIT_WARNING,
-                            Some(&obj),
-                        ));
-                        eprintln!("warning: {text}");
-                        return Ok(crate::error::EXIT_WARNING);
-                    }
-                }
+                let (doc, code) = rebuild_json_end(obj, end)?;
+                crate::render::print_json(&doc);
+                return Ok(code);
             } else {
                 println!(
                     "rebuilt from volume \"{}\" (uuid {}), {} opened",
@@ -1900,13 +1888,20 @@ fn rebuild_end(report: &RebuildReport) -> RebuildEnd {
     }
 }
 
-/// The exit code a rebuild ends with once its report is out.
-#[cfg(test)]
-fn rebuild_exit_code(report: &RebuildReport) -> i32 {
-    match rebuild_end(report) {
-        RebuildEnd::Done => crate::error::EXIT_SUCCESS,
-        RebuildEnd::Refused(_) => crate::error::EXIT_ERROR,
-        RebuildEnd::Disagreeing(_) => crate::error::EXIT_WARNING,
+/// What `catalog rebuild --json` prints, and the code it exits with: the
+/// report and 0 when done; the report and 1 when a unit only disagrees, as
+/// every other exit-1 command ends (done, with warnings: the report carries
+/// `units_disagreeing`, and no `error` key, r25-delta catalog-staging-3),
+/// its text on stderr; a refusal is the error, its document carrying the
+/// report (exit 2).
+fn rebuild_json_end(obj: serde_json::Value, end: RebuildEnd) -> Result<(serde_json::Value, i32)> {
+    match end {
+        RebuildEnd::Done => Ok((obj, crate::error::EXIT_SUCCESS)),
+        RebuildEnd::Refused(err) => Err(TapectlError::with_json(obj, err)),
+        RebuildEnd::Disagreeing(text) => {
+            eprintln!("warning: {text}");
+            Ok((obj, crate::error::EXIT_WARNING))
+        }
     }
 }
 
@@ -2329,7 +2324,9 @@ mod tests {
     /// Review 15 Q12 (ADR-0012 item 365; r24-delta staging-audit-1): a
     /// rebuild whose only finding is a unit whose name or owner disagrees
     /// exits 1, the report out and the catalog left as it is; a refused unit
-    /// still exits 2, and a clean run 0.
+    /// still exits 2, and a clean run 0. Under `--json` the exit-1 document
+    /// is the plain report, `units_disagreeing` in it and no `error` key, as
+    /// every other exit-1 command prints (r25-delta catalog-staging-3).
     #[test]
     fn a_rebuild_that_only_disagrees_exits_1_and_a_refusal_2() {
         use crate::volume::rebuild::{DisagreeingUnit, RebuildReport, RefusedUnit};
@@ -2347,24 +2344,36 @@ mod tests {
             tape_uuid: "t".to_string(),
             catalog_uuid: "c".to_string(),
         };
-        assert_eq!(
-            super::rebuild_exit_code(&RebuildReport::default()),
-            crate::error::EXIT_SUCCESS
-        );
+        let json_end = |report: &RebuildReport| {
+            let obj = serde_json::json!({
+                "label": "L8-0002",
+                "units_disagreeing": super::units_disagreeing_json(report),
+            });
+            super::rebuild_json_end(obj, super::rebuild_end(report))
+        };
+        let (doc, code) = json_end(&RebuildReport::default()).unwrap();
+        assert_eq!(code, crate::error::EXIT_SUCCESS);
+        assert!(doc.get("error").is_none(), "{doc}");
         let only_disagrees = RebuildReport {
             units_disagreeing: vec![disagreeing.clone()],
             ..Default::default()
         };
-        assert_eq!(
-            super::rebuild_exit_code(&only_disagrees),
-            crate::error::EXIT_WARNING
+        let (doc, code) = json_end(&only_disagrees).unwrap();
+        assert_eq!(code, crate::error::EXIT_WARNING);
+        assert!(
+            doc.get("error").is_none() && doc.get("exit_code").is_none(),
+            "the plain report: {doc}"
         );
+        assert_eq!(doc["label"], "L8-0002", "{doc}");
+        assert_eq!(doc["units_disagreeing"][0]["unit_uuid"], "u-uuid", "{doc}");
         let both = RebuildReport {
             units_disagreeing: vec![disagreeing],
             refused_units: vec![refused],
             ..Default::default()
         };
-        assert_eq!(super::rebuild_exit_code(&both), crate::error::EXIT_ERROR);
+        // A refusal is the error (exit 2), its document carrying the report.
+        let err = json_end(&both).unwrap_err().to_string();
+        assert!(err.contains("music v1"), "{err}");
     }
 
     /// #418 R4: the rebuild lists the volumes the tape's cross-volume index

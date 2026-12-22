@@ -58,19 +58,28 @@ fn is_dated_backup_name(name: &str) -> bool {
         && b[9..15].iter().all(u8::is_ascii_digit)
 }
 
+/// What [`prune_backups`] removed (or, in a dry run, would), and the removal
+/// that failed, if one did: the copies removed before it stay named (r25-delta
+/// cli-db-1).
+#[derive(Debug)]
+pub struct Pruned {
+    /// The dated backups removed (or that would be), newest first; a copy
+    /// whose `.db` was removed is here even when its `.keys` directory then
+    /// could not be.
+    pub removed: Vec<std::path::PathBuf>,
+    /// The removal that failed, which ended the prune.
+    pub failed: Option<TapectlError>,
+}
+
 /// `db backup DIR --keep N` (ADR-0012 item 365, Q14, review 15 B9-1): the
 /// dated backups in `dir` beyond the newest `keep`, removed (each with its
 /// `.keys` directory beside it), newest first; a dry run removes nothing and
 /// returns what it would. `written`, the copy this run made, counts first
 /// and is never removed, whatever its name sorts as. Only dated names
 /// ([`is_dated_backup_name`]) are counted or touched: another file in the
-/// directory is not a backup this command made.
-pub fn prune_backups(
-    dir: &Path,
-    written: &Path,
-    keep: usize,
-    dry_run: bool,
-) -> Result<Vec<std::path::PathBuf>> {
+/// directory is not a backup this command made. A removal that fails ends
+/// the prune, and what was removed before it is still returned.
+pub fn prune_backups(dir: &Path, written: &Path, keep: usize, dry_run: bool) -> Result<Pruned> {
     let mut dated: Vec<std::path::PathBuf> = fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
@@ -81,26 +90,41 @@ pub fn prune_backups(
     // The stamp sorts as the time: newest first.
     dated.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
     let doomed: Vec<std::path::PathBuf> = dated.into_iter().skip(keep.saturating_sub(1)).collect();
-    if !dry_run {
-        for file in &doomed {
-            fs::remove_file(file).map_err(|e| {
-                TapectlError::Other(format!(
-                    "db backup --keep: could not remove {}: {e}",
-                    file.display()
-                ))
-            })?;
-            let keys = keys_backup_path(file);
-            if keys.is_dir() {
-                fs::remove_dir_all(&keys).map_err(|e| {
-                    TapectlError::Other(format!(
-                        "db backup --keep: could not remove {}: {e}",
-                        keys.display()
-                    ))
-                })?;
+    if dry_run {
+        return Ok(Pruned {
+            removed: doomed,
+            failed: None,
+        });
+    }
+    let mut removed = Vec::with_capacity(doomed.len());
+    let could_not = |what: &Path, e: std::io::Error| {
+        TapectlError::Other(format!(
+            "db backup --keep: could not remove {}: {e}",
+            what.display()
+        ))
+    };
+    for file in doomed {
+        if let Err(e) = fs::remove_file(&file) {
+            return Ok(Pruned {
+                removed,
+                failed: Some(could_not(&file, e)),
+            });
+        }
+        let keys = keys_backup_path(&file);
+        removed.push(file);
+        if keys.is_dir() {
+            if let Err(e) = fs::remove_dir_all(&keys) {
+                return Ok(Pruned {
+                    removed,
+                    failed: Some(could_not(&keys, e)),
+                });
             }
         }
     }
-    Ok(doomed)
+    Ok(Pruned {
+        removed,
+        failed: None,
+    })
 }
 
 /// The refusal of a backup over `path`, which exists: a backup is never
@@ -1780,7 +1804,7 @@ mod tests {
             fs::write(d.join("tapectl-notes.db"), b"x").unwrap();
             let written = d.join("tapectl-20261104T030000Z.db");
 
-            let would = prune_backups(d, &written, 2, true).unwrap();
+            let would = prune_backups(d, &written, 2, true).unwrap().removed;
             assert_eq!(
                 would,
                 [
@@ -1790,7 +1814,7 @@ mod tests {
             );
             assert!(d.join("tapectl-20261101T030000Z.db").exists(), "dry run");
 
-            let removed = prune_backups(d, &written, 2, false).unwrap();
+            let removed = prune_backups(d, &written, 2, false).unwrap().removed;
             assert_eq!(removed, would);
             for st in ["20261101T030000Z", "20261102T030000Z"] {
                 assert!(!d.join(format!("tapectl-{st}.db")).exists(), "{st}");
@@ -1807,7 +1831,7 @@ mod tests {
             // The copy just written is kept even when a later-named one
             // exists (a clock that was ahead): it counts first.
             fs::write(d.join("tapectl-20991231T000000Z.db"), b"x").unwrap();
-            let removed = prune_backups(d, &written, 1, false).unwrap();
+            let removed = prune_backups(d, &written, 1, false).unwrap().removed;
             assert!(written.exists());
             assert_eq!(
                 removed,

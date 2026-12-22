@@ -1831,7 +1831,7 @@ firm that tenant's data and no one else's.
   ld.so(8)). sudo also replaces your `PATH` with the system's, which
   drops a newer `age` you put first on it (the Heir Kit's). Give all
   three after sudo, with `env`: `sudo env PATH="$PATH"
-  TAPE_DEVICE=/dev/nst0 TMPDIR=/tmp ./RESTORE.sh --info`. (`sudo
+  TAPE_DEVICE=/dev/nst0 TMPDIR=/tmp bash ./RESTORE.sh --info`. (`sudo
   --preserve-env=TAPE_DEVICE` keeps the device alone; sudo 1.8.21 or
   later has it, and Debian 10 has 1.8.27.) What the script writes is
   then owned by root.
@@ -1869,10 +1869,10 @@ firm that tenant's data and no one else's.
   reads each slice after it is decrypted ("Compressed units"). RESTORE.sh
   checks for it before it reads a slice of such a unit
 - Which `tar`: the one your system has. A GNU tar (any version) or `bsdtar`
-  restores what a tape holds; a BusyBox `tar` restores file CONTENT only and
-  says nothing about what it left out ("What a restore on another computer
-  does"). RESTORE.sh says which tar it used and what that tar does not
-  restore, at the end of every restore
+  restores nearly all a tape holds; a BusyBox `tar` restores file CONTENT and
+  less of the rest, and says nothing about what it left out ("What a restore on
+  another computer does"). RESTORE.sh says which tar it used and what that
+  tar does not restore, at the end of every restore
 - Only for finding the drive and checking a key, never for the restore
   itself: `ls`, `lsscsi` (package lsscsi), `lspci` (pciutils), `dmesg`
   (util-linux), `lsmod` and `modprobe` (kmod), `sudo` (sudo) and `usermod`
@@ -2241,8 +2241,10 @@ where the tape is restored:
   number, as `--acls` does: the entry follows the number, and on another
   computer it names whoever has that number, or nobody. An ACL, or an
   extended attribute, that the destination file system will not take is
-  reported by tar and not restored; BusyBox's tar restores neither the
-  owner, the ACL nor any extended attribute, and does not say so.
+  reported by tar and not restored; BusyBox's tar restores no ACL and no
+  extended attribute, and does not say so. Where an ACL is not
+  restored, the file's group bits are the ACL's mask, so its group may get
+  more than it had.
 - Of the extended attributes, GNU tar restores only those named `user.*`,
   even as root: `security.*` (a program's file capabilities, an SELinux
   label) and `trusted.*` are on the tape and are not set, and nothing says
@@ -2257,13 +2259,29 @@ where the tape is restored:
   `nscd` answers for it. RESTORE.sh prints it after each unit it restores,
   headed "Who the ids were", and it is the file `tables/NAME.ids.tsv` in
   your envelope. It is information: a restore shows it and never acts on it.
-- A tar restores a file's contents, its times and its permission bits as
-  an ordinary user, whatever the tar; which tar restores what else:
+- Each of these tars restores a file's contents and time as an ordinary
+  user; which restores what else:
 
-  GNU tar, any version: content, permission bits, times (a folder's too
-  when the unit is read in one run), owner and group by number as root,
-  extended attributes and ACLs. `bsdtar` the same. BusyBox `tar`: content
-  only.
+  GNU tar: permission bits, times (a folder's too when the unit is read in
+  one run), owner and group by number as root, ACLs, and of the extended
+  attributes those named `user.*` only. One too old for `--xattrs` and
+  `--acls` restores no ACL and no extended attribute; one without
+  `--delay-directory-restore` can lose a folder's time, and for an ordinary
+  user the files of a folder recorded without write permission.
+
+  `bsdtar`: the same, and as root every extended attribute. But it does
+  not keep the time of a folder that already exists, so the unit's top
+  folder gets the time of the restore. An ordinary user gives it `-p`
+  (RESTORE.sh does), or it restores no ACL and no extended attribute; and
+  it drops a setuid or setgid bit, silently, where the file's owner or
+  group is not theirs.
+
+  BusyBox `tar`: owner, group and permission bits as root; for an ordinary
+  user a new file's or folder's permission bits less the umask, without
+  setuid or setgid, and it stops at a file in a folder recorded without
+  write permission. Times to the whole second; a folder's is lost when
+  something is put in it afterwards. As root it leaves a symbolic link
+  owned by root. No ACL, no extended attribute.
 
 The extra things a restore may lose are named at its end: "The tar used"
 and "What it does not restore". A restore is judged by the per-file check
@@ -3029,11 +3047,11 @@ exact size with `truncate` instead, never with `tr`.
    the tar stream, so tar needs nothing more). `LC_ALL=C` keeps file names as
    they are, and a `TAR_OPTIONS` in your environment must be empty. With GNU
    tar the flags are these (numbers, not names, for owner and group; with
-   another tar, drop the flags it refuses: "What a restore on another
-   computer does"):
+   another tar, or an old one, drop the flags it refuses: "What a restore on
+   another computer does"):
 
        mkdir -p /destination
-       cat $(ls slice.*.tar | sort -t. -k2,2n) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
+       cat $(ls slice.*.tar | sort -t. -k2,2n) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination
 
    With several units, give each its own directory (`/destination/UNIT`);
    two units of one name (different uuids) take `/destination/UNIT-` and the
@@ -3072,14 +3090,14 @@ Read that slice into `slice.SLICE.tar` as in step 7, then cut the file's bytes
 out of it and give them to tar (START and END are the row's, and SLICE_START
 is the second command's answer). Each cut is its own pipeline:
 
-    tail -c +$((START - SLICE_START + 1)) slice.SLICE.tar | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p -f - -C /destination
+    tail -c +$((START - SLICE_START + 1)) slice.SLICE.tar | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
 
 A file that runs on past the end of its slice (a long file: its `end` is
 beyond the end of its slice, which is its `start` plus the `size_bytes` of the
 slices from there) is a run of slices: read each slice of the run, and cut from
 them joined, FIRST_SLICE_TO_LAST being their names in order:
 
-    cat FIRST_SLICE_TO_LAST | tail -c +$((START - SLICE_START + 1)) | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p -f - -C /destination
+    cat FIRST_SLICE_TO_LAST | tail -c +$((START - SLICE_START + 1)) | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
 
 A hard link (kind `h`) needs the file it is a name for restored first (its
 row's last column names it): restore that file the same way, then the link.
@@ -3790,7 +3808,7 @@ firm that tenant's data and no one else's.
   ld.so(8)). sudo also replaces your `PATH` with the system's, which
   drops a newer `age` you put first on it (the Heir Kit's). Give all
   three after sudo, with `env`: `sudo env PATH="$PATH"
-  TAPE_DEVICE=/dev/nst0 TMPDIR=/tmp ./RESTORE.sh --info`. (`sudo
+  TAPE_DEVICE=/dev/nst0 TMPDIR=/tmp bash ./RESTORE.sh --info`. (`sudo
   --preserve-env=TAPE_DEVICE` keeps the device alone; sudo 1.8.21 or
   later has it, and Debian 10 has 1.8.27.) What the script writes is
   then owned by root.
@@ -3828,10 +3846,10 @@ firm that tenant's data and no one else's.
   reads each slice after it is decrypted ("Compressed units"). RESTORE.sh
   checks for it before it reads a slice of such a unit
 - Which `tar`: the one your system has. A GNU tar (any version) or `bsdtar`
-  restores what a tape holds; a BusyBox `tar` restores file CONTENT only and
-  says nothing about what it left out ("What a restore on another computer
-  does"). RESTORE.sh says which tar it used and what that tar does not
-  restore, at the end of every restore
+  restores nearly all a tape holds; a BusyBox `tar` restores file CONTENT and
+  less of the rest, and says nothing about what it left out ("What a restore on
+  another computer does"). RESTORE.sh says which tar it used and what that
+  tar does not restore, at the end of every restore
 - Only for finding the drive and checking a key, never for the restore
   itself: `ls`, `lsscsi` (package lsscsi), `lspci` (pciutils), `dmesg`
   (util-linux), `lsmod` and `modprobe` (kmod), `sudo` (sudo) and `usermod`
@@ -4200,8 +4218,10 @@ where the tape is restored:
   number, as `--acls` does: the entry follows the number, and on another
   computer it names whoever has that number, or nobody. An ACL, or an
   extended attribute, that the destination file system will not take is
-  reported by tar and not restored; BusyBox's tar restores neither the
-  owner, the ACL nor any extended attribute, and does not say so.
+  reported by tar and not restored; BusyBox's tar restores no ACL and no
+  extended attribute, and does not say so. Where an ACL is not
+  restored, the file's group bits are the ACL's mask, so its group may get
+  more than it had.
 - Of the extended attributes, GNU tar restores only those named `user.*`,
   even as root: `security.*` (a program's file capabilities, an SELinux
   label) and `trusted.*` are on the tape and are not set, and nothing says
@@ -4216,13 +4236,29 @@ where the tape is restored:
   `nscd` answers for it. RESTORE.sh prints it after each unit it restores,
   headed "Who the ids were", and it is the file `tables/NAME.ids.tsv` in
   your envelope. It is information: a restore shows it and never acts on it.
-- A tar restores a file's contents, its times and its permission bits as
-  an ordinary user, whatever the tar; which tar restores what else:
+- Each of these tars restores a file's contents and time as an ordinary
+  user; which restores what else:
 
-  GNU tar, any version: content, permission bits, times (a folder's too
-  when the unit is read in one run), owner and group by number as root,
-  extended attributes and ACLs. `bsdtar` the same. BusyBox `tar`: content
-  only.
+  GNU tar: permission bits, times (a folder's too when the unit is read in
+  one run), owner and group by number as root, ACLs, and of the extended
+  attributes those named `user.*` only. One too old for `--xattrs` and
+  `--acls` restores no ACL and no extended attribute; one without
+  `--delay-directory-restore` can lose a folder's time, and for an ordinary
+  user the files of a folder recorded without write permission.
+
+  `bsdtar`: the same, and as root every extended attribute. But it does
+  not keep the time of a folder that already exists, so the unit's top
+  folder gets the time of the restore. An ordinary user gives it `-p`
+  (RESTORE.sh does), or it restores no ACL and no extended attribute; and
+  it drops a setuid or setgid bit, silently, where the file's owner or
+  group is not theirs.
+
+  BusyBox `tar`: owner, group and permission bits as root; for an ordinary
+  user a new file's or folder's permission bits less the umask, without
+  setuid or setgid, and it stops at a file in a folder recorded without
+  write permission. Times to the whole second; a folder's is lost when
+  something is put in it afterwards. As root it leaves a symbolic link
+  owned by root. No ACL, no extended attribute.
 
 The extra things a restore may lose are named at its end: "The tar used"
 and "What it does not restore". A restore is judged by the per-file check
@@ -4988,11 +5024,11 @@ exact size with `truncate` instead, never with `tr`.
    the tar stream, so tar needs nothing more). `LC_ALL=C` keeps file names as
    they are, and a `TAR_OPTIONS` in your environment must be empty. With GNU
    tar the flags are these (numbers, not names, for owner and group; with
-   another tar, drop the flags it refuses: "What a restore on another
-   computer does"):
+   another tar, or an old one, drop the flags it refuses: "What a restore on
+   another computer does"):
 
        mkdir -p /destination
-       cat $(ls slice.*.tar | sort -t. -k2,2n) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
+       cat $(ls slice.*.tar | sort -t. -k2,2n) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination
 
    With several units, give each its own directory (`/destination/UNIT`);
    two units of one name (different uuids) take `/destination/UNIT-` and the
@@ -5031,14 +5067,14 @@ Read that slice into `slice.SLICE.tar` as in step 7, then cut the file's bytes
 out of it and give them to tar (START and END are the row's, and SLICE_START
 is the second command's answer). Each cut is its own pipeline:
 
-    tail -c +$((START - SLICE_START + 1)) slice.SLICE.tar | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p -f - -C /destination
+    tail -c +$((START - SLICE_START + 1)) slice.SLICE.tar | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
 
 A file that runs on past the end of its slice (a long file: its `end` is
 beyond the end of its slice, which is its `start` plus the `size_bytes` of the
 slices from there) is a run of slices: read each slice of the run, and cut from
 them joined, FIRST_SLICE_TO_LAST being their names in order:
 
-    cat FIRST_SLICE_TO_LAST | tail -c +$((START - SLICE_START + 1)) | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p -f - -C /destination
+    cat FIRST_SLICE_TO_LAST | tail -c +$((START - SLICE_START + 1)) | head -c $((END - START)) | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination
 
 A hard link (kind `h`) needs the file it is a name for restored first (its
 row's last column names it): restore that file the same way, then the link.
@@ -5375,8 +5411,8 @@ test $(wc -c < work/11111111_v7_s42/slice.2.tar) -eq 20480 && echo "cccccccccccc
 
 # The slices, joined in order, are the unit's tar stream. One tar run, into the
 # directory made above (numbers, not names, for owner and group; with another
-# tar than GNU tar, leave out the flags it does not know):
-cat work/11111111_v7_s42/slice.1.tar work/11111111_v7_s42/slice.2.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination/11111111_v7_s42
+# tar, or an old GNU tar, leave out the flags it refuses):
+cat work/11111111_v7_s42/slice.1.tar work/11111111_v7_s42/slice.2.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/11111111_v7_s42
 rm -r work/11111111_v7_s42
 ```
 
@@ -5437,8 +5473,8 @@ test $(wc -c < work/66666666_v1_s43/slice.2.tar) -eq 11264 && echo "111111111111
 
 # The slices, joined in order, are the unit's tar stream. One tar run, into the
 # directory made above (numbers, not names, for owner and group; with another
-# tar than GNU tar, leave out the flags it does not know):
-cat work/66666666_v1_s43/slice.1.tar work/66666666_v1_s43/slice.2.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination/66666666_v1_s43
+# tar, or an old GNU tar, leave out the flags it refuses):
+cat work/66666666_v1_s43/slice.1.tar work/66666666_v1_s43/slice.2.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/66666666_v1_s43
 rm -r work/66666666_v1_s43
 ```
 
@@ -5553,8 +5589,8 @@ test $(wc -c < work/99999999_v2_s45/slice.1.tar) -eq 10240 && echo "777777777777
 
 # The slices, joined in order, are the unit's tar stream. One tar run, into the
 # directory made above (numbers, not names, for owner and group; with another
-# tar than GNU tar, leave out the flags it does not know):
-cat work/99999999_v2_s45/slice.1.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination/99999999_v2_s45
+# tar, or an old GNU tar, leave out the flags it refuses):
+cat work/99999999_v2_s45/slice.1.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/99999999_v2_s45
 rm -r work/99999999_v2_s45
 ```
 
@@ -5896,8 +5932,8 @@ test $(wc -c < work/11111111_v7_s42/slice.2.tar) -eq 20480 && echo "cccccccccccc
 
 # The slices, joined in order, are the unit's tar stream. One tar run, into the
 # directory made above (numbers, not names, for owner and group; with another
-# tar than GNU tar, leave out the flags it does not know):
-cat work/11111111_v7_s42/slice.1.tar work/11111111_v7_s42/slice.2.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination/11111111_v7_s42
+# tar, or an old GNU tar, leave out the flags it refuses):
+cat work/11111111_v7_s42/slice.1.tar work/11111111_v7_s42/slice.2.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/11111111_v7_s42
 rm -r work/11111111_v7_s42
 ```
 
@@ -5941,8 +5977,8 @@ test $(wc -c < work/66666666_v1_s43/slice.1.tar) -eq 10240 && echo "eeeeeeeeeeee
 
 # The slices, joined in order, are the unit's tar stream. One tar run, into the
 # directory made above (numbers, not names, for owner and group; with another
-# tar than GNU tar, leave out the flags it does not know):
-cat work/66666666_v1_s43/slice.1.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls -f - -C /destination/66666666_v1_s43
+# tar, or an old GNU tar, leave out the flags it refuses):
+cat work/66666666_v1_s43/slice.1.tar | LC_ALL=C tar -x --numeric-owner -p --xattrs --acls --delay-directory-restore -f - -C /destination/66666666_v1_s43
 rm -r work/66666666_v1_s43
 ```
 
@@ -6146,7 +6182,7 @@ fn layout3_recovery_md_operator_catalog_db_section() {
 /// by its hash, not its text (it is long, and the file in the tree is the text): a change to
 /// it is a change to every tape's heir path, a CTO decision, and proved in the `tapectl-u26`
 /// container as uid 1000 and by the gate's heir legs before this moves.
-const RESTORE_SH_SHA256: &str = "a67110ca7bfe3bda161906f8cef547436c691b77d8248e8e0cf404a18e00a599";
+const RESTORE_SH_SHA256: &str = "eabe1268272238c5038dc7b73ab3553e63bbef04cf10bf6dc3bc891c33206ab5";
 
 #[test]
 fn layout3_restore_sh_sha256() {

@@ -199,7 +199,7 @@ pub mod site {
         args: "*'-f1 '*/bad.slices",
     };
     /// A continuation's other rows (folders, links, special files).
-    pub const OTHER_ROWS: Site = awk(r#"*'$1 != "f" && $1 != "h" { print $7 }'*"#);
+    pub const OTHER_ROWS: Site = awk(r#"*'$1 != "f" && $1 != "h" { print $1 "\t" $7 }'*"#);
     /// A continuation's listed paths that now pass.
     pub const PATHS_THAT_PASS: Site = awk(r#"*'no[$0 ""] = 1'*"#);
     /// The paths a damaged-file list keeps.

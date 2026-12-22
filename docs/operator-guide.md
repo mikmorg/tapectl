@@ -556,7 +556,7 @@ heir kit written to ~/heir-kit
   COVER.txt        the printable cover sheet (print this)
   escrow-kit.html  same content with a QR, for a browser's print dialog
   catalog.db.age   encrypted catalog, 776.5 KiB, covering 1 sealed volume
-  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 267.4 KiB, sha256 a67110ca7bfe3bda161906f8cef547436c691b77d8248e8e0cf404a18e00a599 (named on the sheet)
+  RESTORE.sh       this build's restore script, as file 2 of every tape it writes, 287.8 KiB, sha256 eabe1268272238c5038dc7b73ab3553e63bbef04cf10bf6dc3bc891c33206ab5 (named on the sheet)
   tapectl-2.4.0    the program that made this kit, <its size>, sha256 <its sha256> (named on the sheet)
   age              age v1.3.2, static, for the heir, 6.7 MiB, sha256 eb7dd1b518f0a307c99cd97782623c5321da049154b04acd2d98d21aa7bc9b2c (named on the sheet)
   age-keygen       age-keygen v1.3.2, static, 3.9 MiB, sha256 0a0009db842259d6717f7eeb30acb6b90d2a2eb924c6acd0a0db0ca1f1537899 (named on the sheet)
@@ -1698,7 +1698,9 @@ for, the set stops there (the units after it are `not attempted`), and the
 unit's error prints the command that continues with it and the units after it.
 "stop" at a cartridge prompt, or Ctrl-C, ends the set at that unit too: the
 drive was released for the prompt, so the units after it are `not attempted`
-(the restore was stopped at unit "<name>") and have no `restores` row.
+(the restore was stopped at unit "<name>") and have no `restores` row. A
+signal before the first unit is begun stops the set before any unit: each is
+`not attempted` (the restore was stopped before any unit was begun).
 `--dry-run` lists the set without opening the drive.
 
 **When a slice or a file comes back damaged.** Copies are written from one
@@ -2792,8 +2794,13 @@ tar needs no list and no key:
 mkdir -p /destination
 cat /recover/stream/slice.0001 /recover/stream/slice.0002 \
   | tar -x -f - -C /destination --numeric-owner --preserve-permissions \
-        --xattrs --acls
+        --xattrs --acls --delay-directory-restore
 ```
+
+`--delay-directory-restore` sets each folder's mode and time as tar ends: the stream is
+in byte order, so a file such as `z.txt` stands between the folder `z` and what is in it,
+and without the flag `z` loses its time, or, recorded read-only, refuses its files to a
+user who is not root. With another tar, or an old GNU tar, leave out the flags it refuses.
 
 **6. Check what you got.** tar's exit status is not the verdict (a BusyBox tar
 exits 0 with files missing). The proof is each regular file's sha256 against

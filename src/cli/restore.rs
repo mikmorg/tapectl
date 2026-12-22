@@ -1112,6 +1112,9 @@ pub(crate) fn units_report_lines(report: &volume::restore::UnitsReport) -> Vec<S
                 (None, Some(at)) => {
                     format!("not attempted {what} (the restore was stopped at unit \"{at}\")")
                 }
+                (None, None) if report.stopped_before_any => format!(
+                    "not attempted {what} (the restore was stopped before any unit was begun)"
+                ),
                 (None, None) => format!("not attempted {what} (--fail-fast)"),
             },
         });

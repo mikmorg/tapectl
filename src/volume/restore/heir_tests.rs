@@ -571,6 +571,81 @@ fn dispatch(home: &Heir, line: &[&str]) -> Result<()> {
     }
 }
 
+/// A parsed `catalog ...` line run as `main` runs it: through
+/// [`crate::cli::catalog::run_in_home`], whose code `main` exits with.
+fn catalog_code(home: &Heir, line: &[&str], json: bool) -> Result<i32> {
+    match parse(line) {
+        crate::cli::Commands::Catalog { command } => crate::cli::catalog::run_in_home(
+            &home.conn,
+            &home.paths,
+            cfg(),
+            &command,
+            crate::cli::Globals {
+                json,
+                ..crate::cli::Globals::default()
+            },
+        ),
+        other => panic!("not a catalog command: {other:?}"),
+    }
+}
+
+/// r25-delta catalog-staging-1 (review 15 Q12, ADR-0012 item 365): a rebuild
+/// whose only finding is a unit the catalog gives another name ends with exit
+/// 1 through the code the command runs (the clap tree, dispatch's arms and
+/// `run_in_home`), in text and under `--json`; the control, the same tape
+/// over a catalog that agrees, ends 0.
+#[test]
+fn a_rebuild_that_only_disagrees_exits_1_through_run_in_home() {
+    let tape = written_tape();
+    let home = heir_home(&tape.escrow_public);
+    let keydir = TempDir::new().unwrap();
+    let escrow = keydir.path().join("escrow.key");
+    std::fs::write(&escrow, format!("{}\n", tape.escrow_secret)).unwrap();
+    let escrow = escrow.to_string_lossy().into_owned();
+    let fake = FakeTape::with_files(tape.store.files.clone(), fixture::BS);
+    let _drive = InjectedDrive::install(&fake);
+    let line = [
+        "catalog",
+        "rebuild",
+        "--from-volume",
+        "--device",
+        DEVICE,
+        "--key",
+        &escrow,
+    ];
+    assert_eq!(
+        catalog_code(&home, &line, false).unwrap(),
+        0,
+        "the first rebuild"
+    );
+    assert_eq!(
+        catalog_code(&home, &line, false).unwrap(),
+        0,
+        "control: a catalog that agrees"
+    );
+    home.conn
+        .execute(
+            "UPDATE units SET name = 'renamed' WHERE name = ?1",
+            params![UNIT],
+        )
+        .unwrap();
+    for json in [false, true] {
+        assert_eq!(
+            catalog_code(&home, &line, json).unwrap(),
+            crate::error::EXIT_WARNING,
+            "json={json}"
+        );
+    }
+    // Left as the catalog has it.
+    assert_eq!(
+        count(
+            &home.conn,
+            "SELECT COUNT(*) FROM units WHERE name = 'renamed'"
+        ),
+        1
+    );
+}
+
 /// The heir's commands as the ADR types them, parsed by the real clap
 /// tree and dispatched as `main` does, over a fake drive holding the
 /// sealed tape: the flag, its spelling and its repetition reach the
