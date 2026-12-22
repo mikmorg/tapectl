@@ -1151,9 +1151,10 @@ is the same procedure for a service-user host.
    tapectl key rotate --tenant mike
    tapectl key rotate --tenant family
    ```
-   Old tapes are then readable only with the escrow secret, through
-   [runbook B](#b-a-tenant-holding-only-their-key-files-and-a-tape). tapectl's
-   `restore` cannot use it.
+   Old tapes are then readable only with the escrow secret: tapectl's
+   `restore unit`, `restore file` and `restore volume` take it with
+   `--key escrow.key` (step 8), and so does RESTORE.sh
+   ([runbook B](#b-a-tenant-holding-only-their-key-files-and-a-tape)).
 
    **If you skipped step 6** (no kit), rotate the operator even when its key
    files came back. `init` in step 3 gave the operator a new key pair with
