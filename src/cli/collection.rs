@@ -1808,6 +1808,7 @@ fn cmd_run(
             req.batch,
             packed.batches.len(),
             " Nothing was initialized.",
+            staged_write_when_nothing_is_pending(conn, req, true, packed.batches.len())?,
         ));
     };
     if dry_run {
@@ -1866,10 +1867,26 @@ fn cmd_run(
         globals,
     );
     match ran {
-        Err(e) => match run_left_initialized(conn, lib, req.label, &init, &e, json_output) {
-            Some(doc) => Err(TapectlError::with_json(doc, e)),
-            None => Err(e),
-        },
+        Err(e) => {
+            // Whether the run again would find its batch: planned as that
+            // run plans it. A plan that fails says nothing, and the run again
+            // is named as before.
+            let batch_pending = collection::plan::plan_for_run_moving_to(
+                conn,
+                config,
+                lib,
+                device,
+                &[req.label.to_string()],
+                req.policy_aware,
+                req.move_to,
+            )
+            .map(|(packed, _)| packed.batches.get(req.batch).is_some())
+            .unwrap_or(true);
+            match run_left_initialized(conn, lib, req, batch_pending, &init, &e, json_output) {
+                Some(doc) => Err(TapectlError::with_json(doc, e)),
+                None => Err(e),
+            }
+        }
         ok => ok,
     }
 }
@@ -1902,12 +1919,98 @@ fn refuse_existing_destination(conn: &Connection, label: &str) -> Result<()> {
 }
 
 /// A batch index past the batches a plan found.
-fn no_such_batch(collection: &str, batch: usize, batches: usize, nothing: &str) -> TapectlError {
+///
+/// `write_staged` (review 16 WP-5) is the write of what is staged, given when
+/// no batch is pending at all and stage sets are waiting: the state a run
+/// leaves that staged its whole batch and whose write then stopped, where
+/// "run it again" has nothing to stage.
+fn no_such_batch(
+    collection: &str,
+    batch: usize,
+    batches: usize,
+    nothing: &str,
+    write_staged: Option<String>,
+) -> TapectlError {
+    let staged = write_staged.map_or_else(String::new, |command| {
+        format!(
+            " Units are staged and waiting for their write, though (an earlier run staged \
+             them): `{command}` writes them, with the cartridge loaded."
+        )
+    });
     TapectlError::Other(format!(
         "collection \"{collection}\": batch {batch} does not exist ({} currently pending — \
-         run `collection plan` to see them).{nothing}",
+         run `collection plan` to see them).{nothing}{staged}",
         crate::render::plural(batches as i64, "batch", "batches")
     ))
+}
+
+/// Whether a stage set is staged with a slice on disk: what `volume write`
+/// would write now, whatever collection it came from.
+fn anything_staged(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM stage_sets ss
+           JOIN stage_slices sl ON sl.stage_set_id = ss.id
+          WHERE ss.status = 'staged' AND sl.staging_path IS NOT NULL)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// [`write_of_what_is_staged`] when no batch is pending and something is
+/// staged, for [`no_such_batch`]; `None` otherwise.
+fn staged_write_when_nothing_is_pending(
+    conn: &Connection,
+    req: &RunRequest<'_>,
+    init: bool,
+    batches: usize,
+) -> Result<Option<String>> {
+    Ok((batches == 0 && anything_staged(conn)?).then(|| write_of_what_is_staged(req, init)))
+}
+
+/// `tapectl volume write LABEL` with `--init` when asked and the flags of
+/// the run `req` that `volume write` shares: the write of what is staged
+/// (review 16 WP-5).
+fn write_of_what_is_staged(req: &RunRequest<'_>, init: bool) -> String {
+    let mut command = format!("tapectl volume write {}", req.label);
+    if init {
+        command.push_str(" --init");
+    }
+    if req.confirm == collection::batch::RunConfirm::FullEvery {
+        command.push_str(" --full-confirm");
+    }
+    if let Some(to) = req.move_to {
+        command.push_str(&format!(" --move-to {to}"));
+    }
+    command
+}
+
+/// The next command after a run that initialized its volume and stopped
+/// ([`run_left_initialized`]), by what the catalog holds of the volume
+/// (`stopped`), whether the run's batch is still pending (`batch_pending`)
+/// and whether anything is staged (`staged`).
+fn left_initialized_next(
+    collection: &str,
+    req: &RunRequest<'_>,
+    stopped: crate::volume::write::StoppedWrite,
+    batch_pending: bool,
+    staged: bool,
+) -> String {
+    let label = req.label;
+    match stopped {
+        // Review 16 WP-5: the batch is staged and nothing of it is pending,
+        // so the run again would find no batch to stage.
+        crate::volume::write::StoppedWrite::NothingOpen if staged && !batch_pending => format!(
+            "Next: `{}` (without --init, which would be refused: the volume exists). It \
+             writes what this run staged; the run again would find no batch, since a staged \
+             unit is no longer pending.",
+            write_of_what_is_staged(req, false)
+        ),
+        crate::volume::write::StoppedWrite::NothingOpen => format!(
+            "Next: `tapectl collection run {collection} --label {label}` (without --init, which \
+             would be refused: the volume exists)."
+        ),
+        _ => "The error says what to run next.".to_string(),
+    }
 }
 
 /// What a run whose `--init` succeeded says when the rest of it stopped
@@ -1919,25 +2022,28 @@ fn no_such_batch(collection: &str, batch: usize, batches: usize, nothing: &str) 
 fn run_left_initialized(
     conn: &Connection,
     lib: &crate::config::CollectionConfig,
-    label: &str,
+    req: &RunRequest<'_>,
+    batch_pending: bool,
     init: &crate::volume::write::Initialized,
     error: &TapectlError,
     json_output: bool,
 ) -> Option<serde_json::Value> {
+    let label = req.label;
     let fact = format!(
         "volume \"{label}\" was initialized by this run (id={}) and stays initialized, \
          whatever followed: the exit code describes the run, not the init.",
         init.volume_id
     );
-    let line = match crate::volume::write::stopped_write(conn, label) {
-        Ok(crate::volume::write::StoppedWrite::NothingOpen) => format!(
-            "{fact} Next: `tapectl collection run {} --label {label}` (without --init, which \
-             would be refused: the volume exists).",
-            lib.name
-        ),
-        _ => format!("{fact} The error says what to run next."),
-    };
-    eprintln!("{line}");
+    let stopped = crate::volume::write::stopped_write(conn, label)
+        .unwrap_or(crate::volume::write::StoppedWrite::Other);
+    let next = left_initialized_next(
+        &lib.name,
+        req,
+        stopped,
+        batch_pending,
+        anything_staged(conn).unwrap_or(false),
+    );
+    eprintln!("{fact} {next}");
     json_output.then(|| {
         let mut doc = crate::cli::volume::left_initialized_json(label, init, error);
         if let Some(obj) = doc.as_object_mut() {
@@ -2107,9 +2213,15 @@ fn run_batch(
         print_refused_plain(refused);
     }
 
-    let batch = batches
-        .get(batch_idx)
-        .ok_or_else(|| no_such_batch(collection_name, batch_idx, batches.len(), ""))?;
+    let Some(batch) = batches.get(batch_idx) else {
+        return Err(no_such_batch(
+            collection_name,
+            batch_idx,
+            batches.len(),
+            "",
+            staged_write_when_nothing_is_pending(conn, req, false, batches.len())?,
+        ));
+    };
     // ADR-0012 item 113: the units of this batch planned past the fill
     // ceiling, and (#478, items 83, 94, 95 and 123) the units that allow
     // spanning past it and the one that spans, named before anything is
@@ -3622,7 +3734,66 @@ mod run_tests {
         assert_eq!(
             write::stopped_write(&h.conn, "RUN1").unwrap(),
             write::StoppedWrite::NothingOpen,
-            "so the next command is the run again, without --init"
+            "no write session is open: the volume is still a write target"
         );
+        // Review 16 WP-5: the run staged its whole batch before the write
+        // stopped, so nothing is pending and the run again has no batch to
+        // stage. What it says names the write of what is staged, with the
+        // run's flags, and that command parses.
+        let again = run(&h, &drive, &request("RUN1", false, Some("vault")), false)
+            .unwrap_err()
+            .to_string();
+        assert!(again.contains("batch 0 does not exist"), "{again}");
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &again,
+            &[],
+            &["tapectl volume write RUN1 --move-to vault"],
+        );
+        // With --init on a label no volume has, the same, and --init with it.
+        let fresh = run(&h, &drive, &request("RUN2", true, None), false)
+            .unwrap_err()
+            .to_string();
+        assert!(fresh.contains("Nothing was initialized"), "{fresh}");
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &fresh,
+            &[],
+            &["tapectl volume write RUN2 --init"],
+        );
+        assert_eq!(drive.calls().len(), 2, "neither re-run touched the drive");
+    }
+
+    /// Review 16 WP-5: what a run that initialized its volume and then
+    /// stopped names next. While the batch is still pending, the run again
+    /// without --init; once the batch is staged and nothing is pending, that
+    /// run would find no batch, so the write of what is staged.
+    #[test]
+    fn a_stopped_run_names_the_write_once_its_batch_is_staged() {
+        use write::StoppedWrite;
+        let mut req = request("RUN1", true, Some("vault"));
+        req.confirm = RunConfirm::FullEvery;
+        let staged = left_initialized_next("keep", &req, StoppedWrite::NothingOpen, false, true);
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &staged,
+            &[],
+            &["tapectl volume write RUN1 --full-confirm --move-to vault"],
+        );
+        assert!(!staged.contains("tapectl collection run"), "{staged}");
+        for (pending, any_staged) in [(true, true), (true, false), (false, false)] {
+            let next =
+                left_initialized_next("keep", &req, StoppedWrite::NothingOpen, pending, any_staged);
+            crate::cli::remedy_commands::assert_names_parsing_commands(
+                &next,
+                &[],
+                &["tapectl collection run keep --label RUN1"],
+            );
+        }
+        let open = left_initialized_next(
+            "keep",
+            &req,
+            StoppedWrite::Open { sealed: false },
+            false,
+            true,
+        );
+        assert_eq!(open, "The error says what to run next.");
     }
 }
