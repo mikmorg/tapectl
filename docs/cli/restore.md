@@ -156,7 +156,7 @@ tapectl restore file [OPTIONS] --to <TO> <UNIT|--unit <UNIT>> <PATH|--file <PATH
     Defaults to the newest version of the unit on this volume (the same rule RESTORE.sh applies); a version the volume does not carry is refused, naming the ones it does
 - `--scratch <DIR>` — Where the file is extracted before it is placed (default: inside --to).
   
-    Where the file is extracted before it is placed: a scratch directory is made inside DIR and removed when the restore ends. Defaults to inside --to, never the system temp directory. Only the slices that hold the file (and a hard link's target) are read
+    Where the file is extracted before it is placed: a scratch directory is made inside DIR and removed when the restore ends. Defaults to inside --to, never the system temp directory. Only the slices that hold the file (and a hard link's target) are read. From a DIR on another filesystem than --to the file is copied into place: its extended attributes and its ACL are not carried across (a warning says so)
 - `--overwrite` — Replace a file of the same name already in --to.
   
     Without it one is refused before the tape is touched

@@ -2970,7 +2970,11 @@ filesystem, or without --scratch.
 ```
 
 A file restored into a scratch directory on another filesystem cannot be
-renamed into `--to`; it is copied. A FIFO, a device or a socket cannot be
+renamed into `--to`; it is copied. The copy keeps the content, the mode, the
+modification time and (where the user may set one) the owner; extended
+attributes and an ACL are not carried across filesystems, a file that had an
+ACL keeps the ACL's mask as its group permission, and `restore file` prints a
+warning that says so. A FIFO, a device or a socket cannot be
 copied (opening a FIFO would wait for ever), so it is refused before it is
 opened. Give `--scratch` a directory on the destination's filesystem, or leave
 `--scratch` out (the scratch directory is then made inside `--to`).

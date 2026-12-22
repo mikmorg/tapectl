@@ -2644,11 +2644,18 @@ fn place_one_entry(extracted: &Path, file_path: &str, dest_dir: &Path) -> Result
     fs::create_dir_all(dest_dir)?;
     if meta.is_dir() || fs::rename(&source_file, &dest).is_err() {
         place_restored_entry(&source_file, &meta, &dest)?;
+        // Review 16 RR-4: said once, on stderr and in the session log.
+        progress::say(&format!("warning: {file_path}: {COPIED_ACROSS_FILESYSTEMS}"));
     }
 
     info!(file = file_path, dest = %crate::volume::index::escape_os(dest.as_os_str()), "file restored");
     Ok(())
 }
+
+/// What `restore file` says when the file was copied into place (review 16
+/// RR-4): the copy keeps the content, the mode, the time and, where the
+/// process may set one, the owner; nothing else tar restored crosses.
+const COPIED_ACROSS_FILESYSTEMS: &str = "the scratch directory is on another filesystem than the      destination, so the file was copied into place: its extended attributes and its ACL are not      carried across, and a file that had an ACL keeps the ACL's mask as its group permission.      Restore it without --scratch, or with --scratch on the destination's filesystem, to keep them.";
 
 /// Put one restored entry at `dest`, preserving what it *is*.
 ///
@@ -2670,6 +2677,7 @@ fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Resu
             fs::remove_file(dest)?;
         }
         std::os::unix::fs::symlink(&target, dest)?;
+        keep_owner_and_time(meta, dest)?;
     } else if meta.is_file() {
         // Review 15 #45 (B4a-4): `fs::copy` opens `dest` and follows a
         // symlink there; remove what is at the name first, as the symlink arm
@@ -2679,6 +2687,7 @@ fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Resu
             fs::remove_file(dest)?;
         }
         fs::copy(source, dest)?;
+        keep_owner_and_time(meta, dest)?;
     } else if meta.is_dir() {
         fs::copy(source, dest)?;
     } else {
@@ -2691,6 +2700,33 @@ fn place_restored_entry(source: &Path, meta: &fs::Metadata, dest: &Path) -> Resu
             crate::volume::index::escape_os(dest.as_os_str())
         )));
     }
+    Ok(())
+}
+
+/// Give the copy at `dest` the owner and the modification time of the entry
+/// tar restored, `meta` (review 16 RR-4): the owner where the process may set
+/// one, as tar does (a chown refused for want of permission is not an error),
+/// then the mode again, since a chown can clear bits, then the time. Never
+/// through a symbolic link: a link gets its own owner and time.
+fn keep_owner_and_time(meta: &fs::Metadata, dest: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::os::unix::fs::lchown(dest, Some(meta.uid()), Some(meta.gid())) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+        Err(e) => return Err(e.into()),
+    }
+    if !meta.is_symlink() {
+        fs::set_permissions(dest, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+    }
+    let time = |secs: i64, nanos: i64| nix::sys::time::TimeSpec::new(secs, nanos);
+    nix::sys::stat::utimensat(
+        None,
+        dest,
+        &time(meta.atime(), meta.atime_nsec()),
+        &time(meta.mtime(), meta.mtime_nsec()),
+        nix::sys::stat::UtimensatFlags::NoFollowSymlink,
+    )
+    .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
     Ok(())
 }
 
@@ -3700,6 +3736,59 @@ mod tests {
             .to_string();
         assert!(err.contains("not a regular file"), "{err}");
         assert!(!dir.path().join("pipe-out").exists());
+    }
+
+    /// Review 16 RR-4: a file `restore file --scratch` could not rename into
+    /// place (the scratch directory is on another filesystem) is copied, and
+    /// the copy keeps the modification time and the mode tar gave the scratch
+    /// file (and its owner, where the process may set one); a symbolic link
+    /// keeps its own time. What a copy cannot carry is said in one line.
+    #[test]
+    fn a_copy_keeps_the_restored_files_time_and_mode_and_says_what_it_cannot_carry() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106);
+        let src = dir.path().join("notes.txt");
+        std::fs::write(&src, b"archived").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let meta = std::fs::symlink_metadata(&src).unwrap();
+        let dest = dir.path().join("placed.txt");
+        place_restored_entry(&src, &meta, &dest).unwrap();
+        let placed = std::fs::symlink_metadata(&dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"archived");
+        assert_eq!(placed.mtime(), 981_173_106, "the restored file's time");
+        assert_eq!(placed.permissions().mode() & 0o7777, 0o640);
+        assert_eq!((placed.uid(), placed.gid()), (meta.uid(), meta.gid()));
+
+        // A symbolic link: its own time, never its target's.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        let old = nix::sys::time::TimeSpec::new(981_173_106, 0);
+        nix::sys::stat::utimensat(
+            None,
+            &link,
+            &old,
+            &old,
+            nix::sys::stat::UtimensatFlags::NoFollowSymlink,
+        )
+        .unwrap();
+        let lmeta = std::fs::symlink_metadata(&link).unwrap();
+        let ldest = dir.path().join("link-placed");
+        place_restored_entry(&link, &lmeta, &ldest).unwrap();
+        let placed = std::fs::symlink_metadata(&ldest).unwrap();
+        assert!(placed.is_symlink());
+        assert_eq!(placed.mtime(), 981_173_106, "the link's own time");
+
+        // The one line: what the copy cannot carry, and the way to keep it.
+        assert!(COPIED_ACROSS_FILESYSTEMS.contains("extended attributes"));
+        assert!(COPIED_ACROSS_FILESYSTEMS.contains("ACL"));
+        assert!(COPIED_ACROSS_FILESYSTEMS.contains("without --scratch"));
     }
 
     /// Issue #315: one volume can carry the SAME unit in several snapshot
