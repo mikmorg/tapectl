@@ -2645,7 +2645,9 @@ fn place_one_entry(extracted: &Path, file_path: &str, dest_dir: &Path) -> Result
     if meta.is_dir() || fs::rename(&source_file, &dest).is_err() {
         place_restored_entry(&source_file, &meta, &dest)?;
         // Review 16 RR-4: said once, on stderr and in the session log.
-        progress::say(&format!("warning: {file_path}: {COPIED_ACROSS_FILESYSTEMS}"));
+        progress::say(&format!(
+            "warning: {file_path}: {COPIED_ACROSS_FILESYSTEMS}"
+        ));
     }
 
     info!(file = file_path, dest = %crate::volume::index::escape_os(dest.as_os_str()), "file restored");

@@ -13669,7 +13669,9 @@ mod tests {
                 "a drive error at a filemark interrupts"
             );
             assert!(
-                rows(&s).iter().all(|(_, w, _)| w != "aborted" && w != "completed"),
+                rows(&s)
+                    .iter()
+                    .all(|(_, w, _)| w != "aborted" && w != "completed"),
                 "{:?}",
                 rows(&s)
             );

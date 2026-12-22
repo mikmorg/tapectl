@@ -799,20 +799,18 @@ fn cross_check(
     // wears as its barcode (one name for two rows): refused the same, unless
     // it is that row itself.
     let barcode_collision = match serial {
-        Some(s) if !found_by_chip => {
-            match binding::select_cartridge(conn, "barcode", s)? {
-                Some(wearer) if cartridge.as_ref().is_none_or(|c| c.id != wearer.id) => {
-                    Some(TapectlError::Other(format!(
-                        "cartridge erase refused: the chip reports serial {s}, which no cartridge \
+        Some(s) if !found_by_chip => match binding::select_cartridge(conn, "barcode", s)? {
+            Some(wearer) if cartridge.as_ref().is_none_or(|c| c.id != wearer.id) => {
+                Some(TapectlError::Other(format!(
+                    "cartridge erase refused: the chip reports serial {s}, which no cartridge \
                          carries as its serial, but a cartridge is registered under the BARCODE \
                          \"{s}\". tapectl cannot tell whether it is this cartridge. If it is: \
                          `tapectl cartridge edit {s} --serial {s}`, then erase. If it is not: \
                          `tapectl cartridge relabel {s} <new-barcode>`. Nothing was written."
-                    )))
-                }
-                _ => None,
+                )))
             }
-        }
+            _ => None,
+        },
         _ => None,
     };
     report.catalog_cartridge = cartridge.as_ref().map(|c| CatalogCartridge {
@@ -2555,7 +2553,9 @@ mod tests {
         assert!(msg.contains("STICKER1"), "{msg}");
         assert!(msg.contains("CLAIMED9"), "{msg}");
         assert!(
-            msg.contains(&format!("tapectl cartridge edit STICKER1 --serial {SERIAL}")),
+            msg.contains(&format!(
+                "tapectl cartridge edit STICKER1 --serial {SERIAL}"
+            )),
             "{msg}"
         );
         assert!(msg.contains("Nothing was written"), "{msg}");

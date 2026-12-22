@@ -12,8 +12,8 @@ use tracing::{info, warn};
 
 use crate::config::TapectlPaths;
 use crate::db::events;
-pub use crate::policy::coverage::ReturnedToService;
 use crate::error::{Result, TapectlError};
+pub use crate::policy::coverage::ReturnedToService;
 
 /// The tracing target these events carried in `cli/operations.rs`, kept so a
 /// log filter or a reader of the log finds them where it always did: the
@@ -1879,7 +1879,8 @@ mod tests {
         /// --from-volume`, for the tapes written after the imported backup.
         #[test]
         fn the_closing_lines_name_catalog_rebuild_for_later_tapes() {
-            let lines = db_import_closing_lines("old.db", Some("/h/tapectl-replaced-x.db"), Some(&[]));
+            let lines =
+                db_import_closing_lines("old.db", Some("/h/tapectl-replaced-x.db"), Some(&[]));
             let text = lines.join("\n");
             assert!(text.contains("database imported from old.db"), "{text}");
             assert!(text.contains("/h/tapectl-replaced-x.db"), "{text}");
