@@ -1067,19 +1067,21 @@ fn a_flagged_whole_restore_whose_tar_exited_zero_is_complete() {
 // ---- #596 heir2-6: what to do about slices not in the drive ----
 
 /// `--path` has no continuation: "run the same command again" dies "already
-/// in DEST". The remedy named is `--paths-from` with the damaged-file list.
+/// in DEST". The remedy named is `--paths-from` with the damaged-file list,
+/// whole, and it restores the path once that tape is loaded. Under
+/// `--no-file-check` no repair is named: the same command with the check is.
 #[test]
 fn not_in_the_drive_for_a_path_run_names_paths_from_not_the_same_command() {
     let t = span2();
-    let h = Heir::of_series(&[&t[1], &t[0]]);
-    h.shelve_blank("BLANK");
-    let dest = h.dest("out");
-    let ka = key(&h, Who::TenantA);
-    // Slice 1 (the first name) is asked for first; the blank cartridge is
-    // loaded and refused, and `notes.txt`, in a slice of the start tape, is
-    // then not read from the drive.
-    let o = h.run_prompted(
-        &[
+    for check in [true, false] {
+        let h = Heir::of_series(&[&t[1], &t[0]]);
+        h.shelve_blank("BLANK");
+        let dest = h.dest("out");
+        let ka = key(&h, Who::TenantA);
+        // Slice 1 (the first name) is asked for first; the blank cartridge is
+        // loaded and refused, and `notes.txt`, in a slice of the start tape,
+        // is then not read from the drive.
+        let mut args = vec![
             "--restore",
             "--key",
             &ka,
@@ -1091,20 +1093,39 @@ fn not_in_the_drive_for_a_path_run_names_paths_from_not_the_same_command() {
             "notes.txt",
             "--to",
             dstr(&dest),
-        ],
-        |k, _| match k {
+        ];
+        if !check {
+            args.push("--no-file-check");
+        }
+        let o = h.run_prompted(&args, |k, _| match k {
             1 => {
                 h.load("BLANK");
                 Some("done".into())
             }
             _ => panic!("asked {k} times"),
-        },
-    );
-    let all = o.all();
-    assert!(all.contains("NOT IN THE DRIVE"), "{all}");
-    assert!(all.contains("--paths-from"), "{all}");
-    assert!(!all.contains("run the same command again"), "{all}");
-    assert!(all.contains("Load HEIR02"), "{all}");
+        });
+        let all = o.all();
+        assert!(all.contains("NOT IN THE DRIVE"), "{all}");
+        let said = all
+            .split_once("Load HEIR02 and ")
+            .unwrap_or_else(|| panic!("{all}"))
+            .1;
+        if check {
+            assert!(!all.contains("run the same command again"), "{all}");
+            let line = said
+                .strip_prefix("give the damaged-file list to --paths-from (")
+                .and_then(|l| l.split_once("): "))
+                .unwrap_or_else(|| panic!("{all}"))
+                .0;
+            h.load("HEIR02");
+            let o = run_printed(&h, line, &ka);
+            assert!(dest.join("notes.txt").is_file(), "{line}\n{}", o.all());
+        } else {
+            let way = "run the same command again without --no-file-check and with --overwrite: the named paths are restored again.";
+            assert!(said.starts_with(way), "{all}");
+            assert!(!all.contains("--paths-from "), "{all}");
+        }
+    }
 }
 
 /// `--all` with a unit that came out whole: the same command is refused for

@@ -15971,7 +15971,8 @@ fn a_full_destination_of_several_without_the_check_prints_the_command_with_it() 
 /// The filed item of ADR-0012 item 368: the command `units_left` names for
 /// units that hold a list carries no `--no-file-check`, and says why. Here the
 /// same command is given again after a run that left one of two units with a
-/// list; as printed it ends with the file tar lost, which is on no list.
+/// list; as printed it ends with the file tar lost, which is on no list. The
+/// other unit has no list and was not checked: its command comes first.
 #[test]
 fn the_units_left_are_gone_on_with_from_their_lists_with_the_check() {
     let t = two();
@@ -16001,8 +16002,9 @@ fn the_units_left_are_gone_on_with_from_their_lists_with_the_check() {
         o.all()
     );
     let cmds = printed_commands(&o.stderr);
-    assert_eq!(cmds.len(), 1, "{}", o.all());
-    assert!(!cmds[0].contains("--no-file-check"), "{}", cmds[0]);
+    assert_eq!(cmds.len(), 2, "{}", o.all());
+    let own = format!(" --unit {UNIT_B} --to {}", to.join(UNIT_B).display());
+    assert!(cmds[1].ends_with(&own), "{}", cmds[1]);
     assert!(
         o.stderr
             .contains("It is given without --no-file-check: it checks every file of the unit"),
@@ -16010,9 +16012,14 @@ fn the_units_left_are_gone_on_with_from_their_lists_with_the_check() {
         o.all()
     );
     mend(t, &h);
-    let o = run_printed(&h, &cmds[0], &ke);
-    assert_eq!(o.code, 0, "{}\n{}", cmds[0], o.all());
-    assert_restored(t, UNIT_B, &to.join(UNIT_B));
+    for cmd in &cmds {
+        assert!(!cmd.contains("--no-file-check"), "{cmd}");
+        let o = run_printed(&h, cmd, &ke);
+        assert_eq!(o.code, 0, "{cmd}\n{}", o.all());
+    }
+    for unit in [UNIT_A, UNIT_B] {
+        assert_restored(t, unit, &to.join(unit));
+    }
 }
 
 /// H5 where the unit a run stopped in has no list and one after it, not begun,
