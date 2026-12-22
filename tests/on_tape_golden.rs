@@ -1869,10 +1869,10 @@ firm that tenant's data and no one else's.
   reads each slice after it is decrypted ("Compressed units"). RESTORE.sh
   checks for it before it reads a slice of such a unit
 - Which `tar`: the one your system has. A GNU tar (any version) or `bsdtar`
-  restores what a tape holds; a BusyBox `tar` restores file CONTENT only and
-  says nothing about what it left out ("What a restore on another computer
-  does"). RESTORE.sh says which tar it used and what that tar does not
-  restore, at the end of every restore
+  restores what a tape holds; a BusyBox `tar` restores file CONTENT and less
+  of the rest, and says nothing about what it left out ("What a restore on
+  another computer does"). RESTORE.sh says which tar it used and what that
+  tar does not restore, at the end of every restore
 - Only for finding the drive and checking a key, never for the restore
   itself: `ls`, `lsscsi` (package lsscsi), `lspci` (pciutils), `dmesg`
   (util-linux), `lsmod` and `modprobe` (kmod), `sudo` (sudo) and `usermod`
@@ -2241,8 +2241,8 @@ where the tape is restored:
   number, as `--acls` does: the entry follows the number, and on another
   computer it names whoever has that number, or nobody. An ACL, or an
   extended attribute, that the destination file system will not take is
-  reported by tar and not restored; BusyBox's tar restores neither the
-  owner, the ACL nor any extended attribute, and does not say so.
+  reported by tar and not restored; BusyBox's tar restores no ACL and no
+  extended attribute, and does not say so.
 - Of the extended attributes, GNU tar restores only those named `user.*`,
   even as root: `security.*` (a program's file capabilities, an SELinux
   label) and `trusted.*` are on the tape and are not set, and nothing says
@@ -2257,15 +2257,21 @@ where the tape is restored:
   `nscd` answers for it. RESTORE.sh prints it after each unit it restores,
   headed "Who the ids were", and it is the file `tables/NAME.ids.tsv` in
   your envelope. It is information: a restore shows it and never acts on it.
-- A tar restores a file's contents, its times and its permission bits as
-  an ordinary user, whatever the tar; which tar restores what else:
+- Each of these tars restores a file's contents and its time as an ordinary
+  user (BusyBox's the time to the whole second); which restores what else:
 
   GNU tar, any version: content, permission bits, times (a folder's too
   when the unit is read in one run), owner and group by number as root,
   ACLs, and of the extended attributes those named `user.*` only.
   `bsdtar` the same, and as root the other extended attributes too; an
   ordinary user gives it `-p` (RESTORE.sh does), or it restores no ACL and
-  no extended attribute. BusyBox `tar`: content only.
+  no extended attribute.
+
+  BusyBox `tar`: owner, group and permission bits as root. As an ordinary
+  user a new file or folder gets its permission bits less your umask, and
+  not setuid or setgid; and it stops at a file in a folder recorded without
+  write permission. It restores no folder's time, no ACL and no extended
+  attribute.
 
 The extra things a restore may lose are named at its end: "The tar used"
 and "What it does not restore". A restore is judged by the per-file check
@@ -3830,10 +3836,10 @@ firm that tenant's data and no one else's.
   reads each slice after it is decrypted ("Compressed units"). RESTORE.sh
   checks for it before it reads a slice of such a unit
 - Which `tar`: the one your system has. A GNU tar (any version) or `bsdtar`
-  restores what a tape holds; a BusyBox `tar` restores file CONTENT only and
-  says nothing about what it left out ("What a restore on another computer
-  does"). RESTORE.sh says which tar it used and what that tar does not
-  restore, at the end of every restore
+  restores what a tape holds; a BusyBox `tar` restores file CONTENT and less
+  of the rest, and says nothing about what it left out ("What a restore on
+  another computer does"). RESTORE.sh says which tar it used and what that
+  tar does not restore, at the end of every restore
 - Only for finding the drive and checking a key, never for the restore
   itself: `ls`, `lsscsi` (package lsscsi), `lspci` (pciutils), `dmesg`
   (util-linux), `lsmod` and `modprobe` (kmod), `sudo` (sudo) and `usermod`
@@ -4202,8 +4208,8 @@ where the tape is restored:
   number, as `--acls` does: the entry follows the number, and on another
   computer it names whoever has that number, or nobody. An ACL, or an
   extended attribute, that the destination file system will not take is
-  reported by tar and not restored; BusyBox's tar restores neither the
-  owner, the ACL nor any extended attribute, and does not say so.
+  reported by tar and not restored; BusyBox's tar restores no ACL and no
+  extended attribute, and does not say so.
 - Of the extended attributes, GNU tar restores only those named `user.*`,
   even as root: `security.*` (a program's file capabilities, an SELinux
   label) and `trusted.*` are on the tape and are not set, and nothing says
@@ -4218,15 +4224,21 @@ where the tape is restored:
   `nscd` answers for it. RESTORE.sh prints it after each unit it restores,
   headed "Who the ids were", and it is the file `tables/NAME.ids.tsv` in
   your envelope. It is information: a restore shows it and never acts on it.
-- A tar restores a file's contents, its times and its permission bits as
-  an ordinary user, whatever the tar; which tar restores what else:
+- Each of these tars restores a file's contents and its time as an ordinary
+  user (BusyBox's the time to the whole second); which restores what else:
 
   GNU tar, any version: content, permission bits, times (a folder's too
   when the unit is read in one run), owner and group by number as root,
   ACLs, and of the extended attributes those named `user.*` only.
   `bsdtar` the same, and as root the other extended attributes too; an
   ordinary user gives it `-p` (RESTORE.sh does), or it restores no ACL and
-  no extended attribute. BusyBox `tar`: content only.
+  no extended attribute.
+
+  BusyBox `tar`: owner, group and permission bits as root. As an ordinary
+  user a new file or folder gets its permission bits less your umask, and
+  not setuid or setgid; and it stops at a file in a folder recorded without
+  write permission. It restores no folder's time, no ACL and no extended
+  attribute.
 
 The extra things a restore may lose are named at its end: "The tar used"
 and "What it does not restore". A restore is judged by the per-file check
@@ -6150,7 +6162,7 @@ fn layout3_recovery_md_operator_catalog_db_section() {
 /// by its hash, not its text (it is long, and the file in the tree is the text): a change to
 /// it is a change to every tape's heir path, a CTO decision, and proved in the `tapectl-u26`
 /// container as uid 1000 and by the gate's heir legs before this moves.
-const RESTORE_SH_SHA256: &str = "b5e4c0cce13cbe4414404cb7d7b3cb672a2ba83db5a6b997e3a028feb844666c";
+const RESTORE_SH_SHA256: &str = "9c8382bafa7828cc4930c9497532c0f06e5e6105cdbd34cd164009c476e8cdc4";
 
 #[test]
 fn layout3_restore_sh_sha256() {
