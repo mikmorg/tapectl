@@ -15738,6 +15738,68 @@ fn a_special_file_is_there_only_as_its_own_kind() {
     assert!(listed.is_empty(), "{listed:?}");
 }
 
+/// H6: a folder an incomplete restore left, archived as it stood, holds that
+/// run's `.tapectl-damaged-files.txt` and its work directory. They are files
+/// of the unit: restored, said, and neither removed at the end of a whole
+/// restore nor written over with this run's list. What is damaged is printed,
+/// every path, and the way on named: the same command with --overwrite.
+#[test]
+fn a_units_own_damaged_file_list_is_neither_removed_nor_written_over() {
+    let mut shape = Shape::two();
+    shape.list_member = true;
+    let t = &Tape::build(&shape);
+    let (name, text) = heir::LIST_MEMBER;
+    let h = walker(t);
+    let kb = key(&h, Who::TenantB);
+    let to = h.dest("whole");
+    let o = walk(&h, &["--restore", "--key", &kb, "--to", dest_str(&to)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_eq!(
+        std::fs::read_to_string(to.join(name)).ok().as_deref(),
+        Some(text),
+        "the unit's own file is there after a whole restore: {}",
+        o.all()
+    );
+    assert_restored(t, UNIT_B, &to);
+    for said in [
+        "holds a file of its own named .tapectl-damaged-files.txt",
+        heir::WORK_MEMBER.0,
+    ] {
+        assert!(o.stderr.contains(said), "{said:?}: {}", o.all());
+    }
+
+    let rows = list_rows(&h, &kb, UNIT_B);
+    let bad = if row(&rows, name).1 == 2 { 3 } else { 2 };
+    h.flip(slice_pos(t, UNIT_B, bad), 300);
+    let to = h.dest("damaged");
+    let args = ["--restore", "--key", &kb, "--to", dest_str(&to)];
+    let o = walk(&h, &args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_eq!(std::fs::read_to_string(to.join(name)).unwrap(), text);
+    let left: Vec<&Row> = rows.iter().filter(|r| r.0 == "f" && r.1 == bad).collect();
+    assert!(!left.is_empty(), "control: {rows:?}");
+    for r in left {
+        assert!(
+            o.stdout.lines().any(|l| l.trim() == r.3),
+            "{} is printed: {}",
+            r.3,
+            o.all()
+        );
+    }
+    assert!(
+        o.stdout.contains("no damaged-file list of them is written")
+            && o.stdout
+                .contains("run the same command again with --overwrite"),
+        "{}",
+        o.all()
+    );
+    assert!(!o.stdout.contains("--paths-from"), "{}", o.stdout);
+    mend(t, &h);
+    let o = walk(&h, &[&args[..], &["--overwrite"]].concat());
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_restored(t, UNIT_B, &to);
+}
+
 /// HMT-2: `--find` says when an envelope no copy of which reads was not
 /// searched, whether or not it found something, and names no owner: with a
 /// tenant's key it cannot know whose it is. The exit is what it was.

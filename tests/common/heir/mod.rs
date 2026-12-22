@@ -185,7 +185,20 @@ pub struct Shape {
     /// ([`LATE_LINKS`]), and a second name (a hard link) of the first; and a
     /// FIFO ([`LATE_PIPE`]).
     pub late_links: bool,
+    /// Add to each BIG unit what an incomplete restore leaves in a folder that
+    /// is then archived: a `.tapectl-damaged-files.txt` ([`LIST_MEMBER`]) and
+    /// a folder named as RESTORE.sh names its work directory
+    /// ([`WORK_MEMBER`]) in its root.
+    pub list_member: bool,
 }
+
+/// The list a `list_member` shape archives, and what it holds.
+pub const LIST_MEMBER: (&str, &str) = (
+    ".tapectl-damaged-files.txt",
+    "#tapectl-damaged-files\t1\tunit=older\tuuid=0b7c0f7e-2a39-4d0e-9a53-5d0f7f7f7f7f\tversion=3\nolder/file.bin\n",
+);
+/// The file in the work directory it archives.
+pub const WORK_MEMBER: (&str, &str) = (".tapectl-work.Ab12Cd", "slice.plain");
 
 /// The FIFO a `late_links` shape adds.
 pub const LATE_PIPE: &str = "inner/zz-pipe";
@@ -271,6 +284,7 @@ impl Shape {
             unit_edit: None,
             root_mode: ROOT_MODE,
             late_links: false,
+            list_member: false,
         }
     }
     /// One big unit of tenant A, compressed.
@@ -293,6 +307,7 @@ impl Shape {
             unit_edit: None,
             root_mode: ROOT_MODE,
             late_links: false,
+            list_member: false,
         }
     }
 }
@@ -428,6 +443,13 @@ fn make_unit(
         // A folder whose name holds a backslash.
         files.push(("dir\\one/leaf.txt".to_string(), text(700, seed + 33)));
         files.push(("notes.txt".to_string(), text(40_000, seed + 31)));
+        if shape.list_member {
+            files.push((LIST_MEMBER.0.to_string(), LIST_MEMBER.1.into()));
+            files.push((
+                format!("{}/{}", WORK_MEMBER.0, WORK_MEMBER.1),
+                text(600, seed + 80),
+            ));
+        }
         if control {
             files.push((CONTROL_NAME.to_string(), text(800, seed + 70)));
         }
