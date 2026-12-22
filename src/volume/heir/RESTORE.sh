@@ -261,8 +261,8 @@ reseal() {
 # another version restored there before or of --to itself, and is dropped, so
 # that reseal never lays it over the recorded one (r27-delta heir-perm-2).
 # The folders are the table's from the byte this tar run was fed from. A tar
-# that restores no permission (BusyBox: TAR_FLAGS is empty) set none: the
-# modes kept stand.
+# with no -p here (BusyBox: TAR_FLAGS is empty) leaves the mode of a folder
+# that is there alone, as an ordinary user: the modes kept stand.
 tar_set_modes() {
   [ ${#SEALED[@]} -gt 0 ] && [ ${#TAR_FLAGS[@]} -gt 0 ] && [ ${#SENT_K[@]} -gt 0 ] || return 0
   is_uint "$TAR_FROM" && [ -n "$INFLIGHT_TABLE" ] && [ -f "$INFLIGHT_TABLE" ] && [ -e "$WORK/tar.rc" ] || return 0
@@ -2710,11 +2710,14 @@ tar_init() {
     ;;
   *bsdtar* | *libarchive*)
     TAR_FLAGS=(-p)
-    TAR_LOSES="owner and group only as root; an ACL or extended attribute the file system will not take is reported and not restored"
+    TAR_LOSES="owner and group, and the extended attributes other than user.*, only when this script runs as root; an ACL or extended attribute it cannot set is reported by tar and not restored"
+    ;;
+  *[Bb]usy[Bb]ox*)
+    TAR_LOSES="no ACL, no extended attribute, no sub-second time and no folder's time, silently; owner, group and the whole permission bits only when this script runs as root (as an ordinary user a new file or folder gets its recorded permission bits less your umask, and not setuid or setgid, and a folder that was there keeps its own; this tar also stops at a file in a folder recorded without write permission)"
     ;;
   *)
     TAR_NAME="${v:-a tar that does not say its version (BusyBox?)}"
-    TAR_LOSES="CONTENT ONLY: no owner or group, no recorded permission (each file and folder gets your umask's), no ACL, no extended attribute and no sub-second time is restored, silently"
+    TAR_LOSES="not known for this tar: count on file CONTENT only, not on the owner, permission bits, times, ACLs or extended attributes"
     ;;
   esac
 }
@@ -4042,11 +4045,15 @@ restore_one() { # <chosen row> <destination>
   fi
   table=$U_TABLE pos=$U_POS name=$U_NAME ver=$U_VER uuid=$U_UUID idm=$U_IDM ns=$U_NS sb=$U_SB
   if [ "$dest" != "$TO" ]; then
-    # With --work elsewhere, --to may be one this user owns and cannot write.
-    open_to || [ -d "$dest" ] || die "cannot restore into $(safe_str "$TO"): $NOT_WRITABLE"
+    open_to || true
     unseal_above "$dest"
   fi
-  dest_mkdir "$dest" || die "cannot create $(safe_str "$dest")"
+  if ! dest_mkdir "$dest"; then
+    # With --work elsewhere, --to may be one this user owns and cannot write.
+    folder_above "$dest"
+    if [ ! -w "$REPLY" ] || [ ! -x "$REPLY" ]; then die "cannot create $(safe_str "$dest") in $(safe_str "$REPLY"): $NOT_WRITABLE"; fi
+    die "cannot create $(safe_str "$dest")"
+  fi
   local earlier="$dest/.tapectl-damaged-files.txt"
   if [ -f "$earlier" ] && [ "$(head -n 1 "$earlier" 2>/dev/null || true)" = "$(list_header)" ]; then
     continue_unit "$dest"
@@ -5215,9 +5222,9 @@ continue_lines() { # <indent>
 
 # The command that restores units $2... of a restore of several, each in
 # DIR/NAME, in REPLY: --unit NAME --to DIR/NAME for one, --unit A --unit B
-# --to DIR for more (item 363, Q110). It carries the device (SELF) and
-# every option of this run that shapes the next (--version, --work, --no-space-check,
-# --any-filesystem, --no-file-check), and --overwrite when $1 is 0 (the first
+# --to DIR for more (item 363, Q110). It carries the device (SELF),
+# every option of this run that shapes the next (--version, --work,
+# --no-space-check, --any-filesystem, --no-file-check), and --overwrite when $1 is 0 (the first
 # unit's directory holds no damaged-file list of it: it is restored again over
 # what is there) or this run was given it. Each word is quoted as a shell reads
 # it back (Q4). A word that holds a control byte is not printed: REPLY says
@@ -5273,15 +5280,20 @@ open_to() {
   open_dir "$TO"
 }
 
+# The nearest folder above $1 that is there, --to at the last, in REPLY.
+folder_above() { # <a path below --to>
+  REPLY=${1%/*}
+  while [ "$REPLY" != "$TO" ] && [ ! -e "$REPLY" ]; do REPLY=${REPLY%/*}; done
+}
+
 # A unit may be named under another (tv, then tv/s01), and is restored after
 # it (the names are sorted) into a folder of the first one's root. That root,
 # recorded without owner write, is opened to its owner for the new folder,
-# and given its mode back (reseal) at the unit's end. It is the nearest
-# folder above the unit's that is there, below --to: --to is open_to's.
+# and given its mode back (reseal) at the unit's end (r27-delta). --to itself
+# is open_to's.
 unseal_above() { # <the unit's folder, below --to>
-  local up=${1%/*}
-  while [ "$up" != "$TO" ] && [ ! -e "$up" ]; do up=${up%/*}; done
-  if [ "$up" != "$TO" ] && [ -d "$up" ] && { [ ! -w "$up" ] || [ ! -x "$up" ]; }; then open_dir "$up" || true; fi
+  folder_above "$1"
+  if [ "$REPLY" != "$TO" ] && [ -d "$REPLY" ] && { [ ! -w "$REPLY" ] || [ ! -x "$REPLY" ]; }; then open_dir "$REPLY" || true; fi
 }
 
 NOT_WRITABLE="the folder is not writable by this user, so give another --to, or make it writable first (chmod u+wx, by its owner)."

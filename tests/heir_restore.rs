@@ -1802,7 +1802,7 @@ fn a_tar_that_drops_a_file_at_exit_0_is_caught_by_the_file_check() {
     );
 }
 
-/// BusyBox tar restores content only; the script says which tar it found and
+/// BusyBox tar restores the content; the script says which tar it found and
 /// what it does not restore.
 #[test]
 fn busybox_tar_restores_the_content_and_the_script_says_what_it_does_not_restore() {
@@ -1823,7 +1823,12 @@ fn busybox_tar_restores_the_content_and_the_script_says_what_it_does_not_restore
         "--to",
         dest.to_str().unwrap(),
     ]);
-    assert!(o.stdout.contains("CONTENT ONLY"), "{}", o.all());
+    assert!(
+        o.stdout
+            .contains("no ACL, no extended attribute, no sub-second time"),
+        "{}",
+        o.all()
+    );
     assert_restored(t, UNIT_B, &dest);
     assert_eq!(o.code, 0, "{}", o.all());
     // And GNU tar's own words are what the host's tar said.
@@ -5775,7 +5780,12 @@ fn busybox_tar_restores_named_paths_and_the_repair_from_members_given_whole() {
         "inner/mid-5.dat",
     ]);
     assert_eq!(o.code, 0, "{}", o.all());
-    assert!(o.stdout.contains("CONTENT ONLY"), "{}", o.stdout);
+    assert!(
+        o.stdout
+            .contains("no ACL, no extended attribute, no sub-second time"),
+        "{}",
+        o.stdout
+    );
     let got = heir::tree(&dest);
     for p in [large.as_str(), link.as_str(), "inner/mid-5.dat"] {
         let (_, bytes) = unit_files(t1, UNIT_B).iter().find(|(q, _)| q == p).unwrap();
@@ -7268,7 +7278,12 @@ fn busybox_tar_restores_across_the_swaps() {
         Some(String::new())
     });
     assert_eq!(o.code, 0, "{}", o.all());
-    assert!(o.stdout.contains("CONTENT ONLY"), "{}", o.stdout);
+    assert!(
+        o.stdout
+            .contains("no ACL, no extended attribute, no sub-second time"),
+        "{}",
+        o.stdout
+    );
     assert_restored(&t[0], UNIT_A, &dest);
 }
 

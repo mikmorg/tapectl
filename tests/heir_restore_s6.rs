@@ -5212,3 +5212,229 @@ fn a_script_started_by_its_bare_name_prints_commands_that_run() {
     assert_eq!(o.code, 0, "{line}\n{}", o.all());
     assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
 }
+
+/// r27-delta, the same refusal later: with `--work` elsewhere, a `--to` of the
+/// user's own that cannot be written ends a restore of several at its first
+/// unit in the words of the refusal, not a bare "cannot create".
+#[test]
+fn several_units_with_work_elsewhere_name_a_to_that_cannot_be_written() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let h = Heir::of(two());
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("ro-several");
+    let work = h.dest("ro-several-work");
+    let _w = Writable(dest.clone());
+    set_mode(&dest, 0o555);
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ko,
+        "--all",
+        "--work",
+        dstr(&work),
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains(&format!(
+            "FATAL: cannot create {} in {}: the folder is not writable by this user",
+            dest.join(heir::UNIT_A).display(),
+            dest.display()
+        )),
+        "{}",
+        o.all()
+    );
+    assert_eq!(mode_of(&dest), 0o555, "not opened");
+}
+
+/// r27-delta: an exit before the main part (`--help`, a usage error, a
+/// missing tool) prints its own words alone, never those of a cleanup whose
+/// functions are not there yet, and its status is what it was.
+#[test]
+fn an_early_exit_prints_nothing_of_the_cleanups() {
+    let h = Heir::of(two());
+    let kb = key(&h, Who::TenantB);
+    let quiet = |o: &heir::Out, code: i32, what: &str| {
+        assert_eq!(o.code, code, "{what}: {}", o.all());
+        assert!(
+            !o.stderr.contains("command not found") && !o.stderr.contains("line "),
+            "{what}: {}",
+            o.stderr
+        );
+    };
+    let o = h.run(&["--help"]);
+    quiet(&o, 0, "--help");
+    assert_eq!(o.stderr, "", "--help");
+    let o = h.run(&["--no-such-option"]);
+    quiet(&o, 2, "a usage error");
+    assert_eq!(o.stderr.lines().count(), 2, "{}", o.stderr);
+    h.remove_tool("age");
+    let o = h.run(&["--list", "--key", &kb]);
+    quiet(&o, 1, "a missing tool");
+    assert!(
+        o.stderr.contains("FATAL: missing required tool(s): age"),
+        "{}",
+        o.stderr
+    );
+}
+
+/// r27-delta: a command printed by a run whose device is not the default one
+/// carries `TAPE_DEVICE`, quoted, once, in front; pasted with nothing set, it
+/// reads that device. The sudo lines have it already, and `--help` needs none.
+/// With the default device the lines have none.
+#[test]
+fn a_printed_command_carries_the_device_of_the_run() {
+    let t = two();
+    let h = Heir::of(t);
+    let ko = key(&h, Who::Operator);
+    let device = "/dev/my tape";
+    let env = [("TAPE_DEVICE", device)];
+    // The stand-in mt, noting the device it is given.
+    let mt = std::fs::read_to_string(h.bin().join("mt")).unwrap();
+    h.put_tool("mt-inner", &mt);
+    h.put_tool(
+        "mt",
+        "#!/bin/sh\n[ \"$1\" != -f ] || printf '%s\\n' \"$2\" >>\"$FAKE_TAPE/devices\"\nexec mt-inner \"$@\"\n",
+    );
+    let front = "TAPE_DEVICE='/dev/my tape' bash ";
+    let o = h.run_with(&["--find-envelope", "--key", &ko], &env);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(o.stdout.contains(&format!("run: {front}")), "{}", o.all());
+    let dest = h.dest("device");
+    let fault = faults::destination_full(&dest.join(heir::UNIT_B));
+    h.inject(&fault);
+    let o = h.run_with(
+        &["--restore", "--key", &ko, "--all", "--to", dstr(&dest)],
+        &env,
+    );
+    h.assert_fired(&fault, "the destination fills in the second unit");
+    assert_eq!(o.code, 1, "{}", o.all());
+    let line = o
+        .stdout
+        .lines()
+        .find(|l| l.contains(" --restore --key KEY "))
+        .unwrap_or_else(|| panic!("no command is printed: {}", o.all()));
+    assert!(line.trim().starts_with(front), "{line}");
+    assert_eq!(line.matches("TAPE_DEVICE").count(), 1, "{line}");
+    h.link_tool("tar", &heir::host_tool("tar").unwrap());
+    let devices = h.root.path().join("state/devices");
+    std::fs::write(&devices, "").unwrap();
+    // run_printed sets TAPE_DEVICE to the default: the line's own wins.
+    let o = run_printed(&h, line, &ko);
+    assert_eq!(o.code, 0, "{line}\n{}", o.all());
+    let read = std::fs::read_to_string(&devices).unwrap();
+    assert!(!read.is_empty(), "control: mt was run");
+    assert!(read.lines().all(|l| l == device), "{read}");
+    // --help reads no tape, and the sudo line names the device once.
+    let o = h.run_with(&["--no-such-option"], &env);
+    assert!(!o.stderr.contains("TAPE_DEVICE"), "{}", o.stderr);
+    h.remove_tool("age");
+    let o = h.run_with(
+        &["--list", "--key", &ko],
+        &[("TAPE_DEVICE", device), ("SUDO_USER", "heir")],
+    );
+    assert_eq!(
+        o.stderr.matches("TAPE_DEVICE").count(),
+        1,
+        "the sudo line: {}",
+        o.stderr
+    );
+    assert!(o.stderr.contains(front), "{}", o.stderr);
+    // The default device: nothing in front.
+    let h = Heir::of(t);
+    let o = h.run(&["--find-envelope", "--key", &key(&h, Who::Operator)]);
+    assert!(!o.stdout.contains("TAPE_DEVICE"), "{}", o.stdout);
+}
+
+fn tv_and_season(u: &mut tapectl::volume::build::BuildUnit) {
+    u.unit_name = match u.unit_name.as_str() {
+        heir::UNIT_A => "tv",
+        _ => "tv/s01",
+    }
+    .to_string();
+}
+
+/// r27-delta: a unit named under another (tv, then tv/s01), the first one's
+/// root recorded read-only: the second's folder is made in it all the same,
+/// and both roots end at their recorded mode.
+#[test]
+fn a_unit_named_under_one_with_a_read_only_root_is_restored() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let mut shape = Shape::two();
+    shape.root_mode = 0o555;
+    shape.unit_edit = Some(tv_and_season);
+    let t = Tape::build(&shape);
+    let h = Heir::of(&t);
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("named-under");
+    let _w = Writable(dest.clone());
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE: 2 unit(s)"),
+        "{}",
+        o.all()
+    );
+    for (unit, at) in [(heir::UNIT_A, "tv"), (heir::UNIT_B, "tv/s01")] {
+        let dir = dest.join(at);
+        assert_eq!(mode_of(&dir), 0o555, "{at}: its recorded mode");
+        let got = heir::tree(&dir);
+        for (path, bytes) in unit_files(&t, unit) {
+            assert_eq!(got.get(path), Some(bytes), "{at}/{path}: {}", o.all());
+        }
+    }
+}
+
+/// r27-delta: what the script (and File 1) say a BusyBox tar does as an
+/// ordinary user, of the host's BusyBox: a new file or folder gets its
+/// recorded permission bits less the umask, no setuid; a folder that is there
+/// keeps its mode; and it stops at a file in a folder recorded read-only.
+#[test]
+fn busybox_tar_does_what_the_script_says_of_it() {
+    if running_as_root() {
+        eprintln!("SKIPPED: this measures an ordinary user's tar");
+        return;
+    }
+    let Some(bb) = heir::host_tool("busybox") else {
+        eprintln!("SKIPPED: no busybox on this host");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let _w = Writable(dir.path().to_path_buf());
+    let sh = |script: &str| {
+        let o = std::process::Command::new("bash")
+            .args(["-euc", script, "bash"])
+            .arg(&bb)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{}",
+            String::from_utf8_lossy(&o.stderr).into_owned()
+        );
+    };
+    sh(
+        "mkdir -p src/new src/there out/there; echo x >src/wide; echo x >src/set\n\
+        chmod 666 src/wide; chmod 4711 src/set; chmod 777 src/new; chmod 700 src/there\n\
+        tar -C src --format=pax -cf a.tar ./; chmod 755 out/there\n\
+        umask 027; \"$1\" tar -x -f - -C out <a.tar",
+    );
+    let out = dir.path().join("out");
+    assert_eq!(mode_of(&out.join("wide")), 0o640, "a new file");
+    assert_eq!(mode_of(&out.join("set")), 0o710, "no setuid");
+    assert_eq!(mode_of(&out.join("new")), 0o750, "a new folder");
+    assert_eq!(mode_of(&out.join("there")), 0o755, "a folder that is there");
+    sh(
+        "mkdir -p ro/shut ro-out; echo x >ro/shut/in; chmod 555 ro/shut\n\
+        tar -C ro -cf ro.tar ./; ! \"$1\" tar -x -f - -C ro-out <ro.tar 2>/dev/null",
+    );
+    assert!(!dir.path().join("ro-out/shut/in").exists());
+}

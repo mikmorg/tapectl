@@ -3191,7 +3191,8 @@ of the three ends, and `quit` at a cartridge prompt, print instead the command t
 on: the unit the run stopped in and the units after it, which it did not begin, as
 `--unit NAME --unit NEXT … --to DIR` (`--unit NAME --to DIR/NAME` when no unit is left
 after it), with the options of the run (`--version`, `--work`, `--no-space-check`,
-`--any-filesystem`, `--no-file-check`) and with `--overwrite` only when the unit's
+`--any-filesystem`, `--no-file-check`), with `TAPE_DEVICE=…` in front when the run's
+device is not `/dev/nst0`, and with `--overwrite` only when the unit's
 directory holds no damaged-file list. It is quoted for the shell, so a `--to` with a space
 pastes as it is; a path that holds a control byte is not printed, and the script says so.
 Run it as printed, with your key for `KEY`. A unit the run finished whose files were
@@ -3291,8 +3292,9 @@ FATAL: cannot make a work directory in /restore: the folder is not writable by t
 ```
 
 Said before anything is read from the tape, when `--to` is a folder you may not write
-(with `--work DIR`, only when it is another user's: `cannot restore into …`). Give
-another `--to`, or make it writable; a folder of the unit ends at the mode the archive
+(with `--work DIR`, only when it is another user's: `cannot restore into …`; one of
+your own then ends a restore of several units at the first, `cannot create DIR/NAME in
+DIR: the folder is not writable by this user`). Give another `--to`, or make it writable; a folder of the unit ends at the mode the archive
 records all the same. The one folder without owner write that the script opens itself is
 the root of a unit it restored short, with the damaged-file list still in it: it gives
 that folder its mode back at the end.
