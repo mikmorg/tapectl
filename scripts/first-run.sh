@@ -3175,26 +3175,51 @@ except Exception: print(-1)')"
     # has nothing new, which is every unit already copied and released: the
     # command printed here before could not reach the write.
     NO_TAPE_OWED=1
-    NEXT_STEP="   • Every staged unit has its copies: no tape is owed now. New or changed units (${OP_CMD} status names them)
+    # Review 16 S6: nothing STAGED is owed a copy, which is not "no tape is
+    # owed": a unit whose staging was released below its copy floor owes one
+    # too, and only `status` counts it (`units.under_copied`). Unreadable
+    # reads as "may be": the claim that nothing is owed is made only on a
+    # count of none.
+    UNDER14="$( { tc status --json 2>/dev/null || true; } | python3 -c 'import json,sys
+try: print(len(json.load(sys.stdin)["units"]["under_copied"]))
+except Exception: print(-1)')"
+    if [ "$UNDER14" = 0 ]; then
+      NEXT_STEP="   • Every unit has its copies: no tape is owed now. New or changed units (${OP_CMD} status names them)
      go onto a new tape by hand, not through step 13 (it stages every unit, and refuses one with nothing new):"
+    else
+      UNDER_SAID="$UNDER14 unit(s) are"; [ "$UNDER14" != -1 ] || UNDER_SAID="units may be"
+      NEXT_STEP="   • Nothing staged is waiting for a copy, but ${UNDER_SAID} below their copy floor with their staging released:
+     ${OP_CMD} status names them, and ${OP_CMD} audit prints for each the command that puts its slices back in
+     staging. Do that first, then write. New or changed units go onto the same tape, by hand and not through
+     step 13 (it stages every unit, and refuses one with nothing new):"
+    fi
   else
-    NEXT_STEP="   • The next copy: load a blank cartridge and run step 13 again, with the next label and the place the tape goes:"
+    NEXT_STEP="   • The next copy: load a blank cartridge and write it, with the next label and the place the tape goes:"
   fi
 fi
 NEXT_PLACE="${LOCATIONS[1]:-}"; NEXT_PLACE="${NEXT_PLACE%%|*}"; NEXT_PLACE="${NEXT_PLACE:-<another place>}"
 if [ "${NO_TAPE_OWED:-0}" = 1 ]; then
   NEXT_HOW="       ${OP_CMD} snapshot create <unit> && ${OP_CMD} stage create <unit>      (each new or changed unit)
+       ${OP_CMD} volume read-slices <unit> --from <label>      (each unit below its copy floor whose staging was released: load a tape that holds it)
        ${OP_CMD} volume write ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}
      The write goes onto a blank cartridge, takes everything staged, reads every file back and records the
      tape at that place. For each further copy the units' floor asks for: another blank cartridge and the
      same write, with the label after that one and the place that copy goes.
-     With a collection configured, one command snapshots, stages and writes its pending units:
+     With a collection configured, one command snapshots, stages and writes its pending units (a new folder
+     is registered first: ${OP_CMD} collection sync):
        ${OP_CMD} collection run <collection> --label ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}"
 else
-  NEXT_HOW="       $FR_CMD --from 13 --label ${NEXT_LABEL} --location ${NEXT_PLACE}
-     It is the same loop: the write takes the units still owed a copy from staging, reads every file back,
-     records the tape at that place, and releases each unit's staging once it has its copy floor.
-     By hand, the same in one command: ${OP_CMD} volume write ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}
+  # Review 16 S7: the write by hand first. It works in every state this branch
+  # is printed in (a staged set owes a copy); step 13 again does not: it
+  # snapshots and stages EVERY unit and dies at one that is neither staged
+  # nor new, which is any unit already copied and released.
+  NEXT_HOW="       ${OP_CMD} volume write ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}
+     The write takes the units still owed a copy from staging, reads every file back, records the tape at that
+     place, and releases each unit's staging once it has its copy floor.
+     Step 13 again runs the same write with its checks around it (the quiet host, the audit, the Heir Kit), but
+     only while every unit is still staged or has something new: it snapshots and stages EVERY unit, and stops
+     at one that is neither (a unit already copied and released):
+       $FR_CMD --from 13 --label ${NEXT_LABEL} --location ${NEXT_PLACE}
      (Only if a unit's staging was released before its copies were all made: load tape 1 first and
      \`${OP_CMD} volume read-slices <unit> --from ${LABEL:-<label>}\` per unit.)"
 fi

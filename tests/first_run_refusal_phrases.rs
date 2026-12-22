@@ -251,6 +251,7 @@ fn assert_printed_command_parses(line: &str) {
         .replace("<unit>", "photos/2019")
         .replace("<collection>", "photos")
         .replace("<LABEL>", "L6-0001")
+        .replace("<label>", "L6-0001")
         .replace("<place>", "home");
     for command in filled.split("&&") {
         let argv: Vec<&str> = command.split_whitespace().collect();
@@ -284,27 +285,113 @@ fn step_14_names_no_step_13_run_when_no_tape_is_owed() {
         .filter(|l| l.starts_with("${OP_CMD} "))
         .map(|l| l.split("   ").next().unwrap().trim_end_matches('"'))
         .collect();
-    assert_eq!(commands.len(), 3, "{commands:?}");
+    // Review 16 S6: the line that brings released slices back is here too
+    // (a unit released below its copy floor is in this branch's state).
+    assert_eq!(commands.len(), 4, "{commands:?}");
     assert!(commands[0].contains("snapshot create") && commands[0].contains("stage create"));
-    assert!(commands[1].contains("volume write ${NEXT_LABEL} --init --full-confirm"));
-    assert!(commands[2].contains("collection run <collection> --label ${NEXT_LABEL} --init"));
+    assert!(commands[1].contains("volume read-slices <unit> --from <label>"));
+    assert!(commands[2].contains("volume write ${NEXT_LABEL} --init --full-confirm"));
+    assert!(commands[3].contains("collection run <collection> --label ${NEXT_LABEL} --init"));
     for command in commands {
         assert_printed_command_parses(command);
     }
-    // The words the re-entry harness reads (first-run-reentry-mhvtl.sh, E1)
-    // stay, and the branch that prints them sets the flag read above.
-    let said = script
-        .find("no tape is owed now")
-        .expect("the harness's words");
-    let flag = script.find("NO_TAPE_OWED=1").expect("the flag is set");
-    assert!(
-        flag < said && said - flag < 200,
-        "set beside the words it goes with"
-    );
-    // Positive control: while a copy is owed, step 13 is still the next step.
+    // A new folder is no unit until the sync registers it, so the sync is
+    // named before the run that would otherwise not see it.
+    let sync = branch.find("${OP_CMD} collection sync").expect(branch);
+    assert!(sync < branch.find("${OP_CMD} collection run").unwrap());
+    assert_printed_command_parses("${OP_CMD} collection sync");
+    // Positive control: while a copy is owed, step 13 is still named.
     let rest = &script[start + branch.len()..];
     let owed = &rest[..rest.find("\nfi\n").expect("the other branch ends")];
     assert!(owed.contains("--from 13 --label ${NEXT_LABEL}"), "{owed}");
+}
+
+/// Review 16 S6: "no tape is owed now" is said only on a count of no unit
+/// below its copy floor. With nothing staged owing a copy (`stage list
+/// --owing` empty) a unit whose staging was released below its floor still
+/// owes one, and only `status` counts it: the script reads that count, and
+/// the other wording names `status` and `audit` for the units and their
+/// commands. The words the re-entry harness reads (first-run-reentry-mhvtl.sh,
+/// E1: every unit at its floor) stay where that count is none.
+#[test]
+fn step_14_says_no_tape_is_owed_only_when_no_unit_is_below_its_floor() {
+    let script = read("scripts/first-run.sh");
+    let flag = script.find("NO_TAPE_OWED=1").expect("the flag is set");
+    let count = script[flag..]
+        .find("tc status --json")
+        .map(|at| flag + at)
+        .expect("the under-copied count is read from `status --json`");
+    assert!(
+        script[count..count + 300].contains("[\"units\"][\"under_copied\"]"),
+        "by the key `status --json` carries"
+    );
+    let none = script[count..]
+        .find("if [ \"$UNDER14\" = 0 ]; then")
+        .map(|at| count + at)
+        .expect("the claim is behind the count");
+    let other = script[none..]
+        .find("\n    else\n")
+        .map(|at| none + at)
+        .expect("the other wording");
+    let end = script[other..]
+        .find("\n    fi\n")
+        .map(|at| other + at)
+        .unwrap();
+    assert_eq!(
+        script.matches("no tape is owed now").count(),
+        1,
+        "said in one place"
+    );
+    assert!(
+        script[none..other].contains("no tape is owed now"),
+        "and that place is the count of none"
+    );
+    let below = &script[other..end];
+    assert!(below.contains("below their copy floor"), "{below}");
+    assert!(
+        below.contains("${OP_CMD} status") && below.contains("${OP_CMD} audit"),
+        "{below}"
+    );
+    // The key is one `status --json` has: the script and the binary agree.
+    assert!(
+        read("src/cli/status.rs").contains("\"under_copied\": s.under_copied"),
+        "status --json carries units.under_copied"
+    );
+}
+
+/// Review 16 S7: while a copy is owed, the write by hand is named first: it
+/// works in every state that branch is printed in. Step 13 again is named
+/// after it, with the condition under which it reaches the write (it
+/// snapshots and stages every unit, and stops at one already copied and
+/// released).
+#[test]
+fn step_14_names_the_write_by_hand_first_while_a_copy_is_owed() {
+    let script = read("scripts/first-run.sh");
+    let start = script
+        .find("if [ \"${NO_TAPE_OWED:-0}\" = 1 ]; then")
+        .unwrap();
+    let rest = &script[start..];
+    let rest = &rest[rest.find("\nelse\n").unwrap()..];
+    let owed = &rest[..rest.find("\nfi\n").expect("the branch ends")];
+    let how = &owed[owed.find("NEXT_HOW=\"").expect(owed) + "NEXT_HOW=\"".len()..];
+    let first = how.lines().next().unwrap().trim();
+    assert_eq!(
+        first,
+        "${OP_CMD} volume write ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}"
+    );
+    assert_printed_command_parses(first);
+    let again = how.find("--from 13 --label ${NEXT_LABEL}").expect(how);
+    let condition = how
+        .find("only while every unit is still staged or has something new")
+        .expect(how);
+    assert!(condition < again, "the condition, then the command: {how}");
+    // What step 13 does that makes the condition: every unit is passed to
+    // `stage create` unless it is already staged with nothing new.
+    assert!(script.contains("if ! has_unstaged \"$u\" && staged_already \"$u\"; then"));
+    // The heading no longer says "run step 13 again".
+    let heading = &script[script.find("The next copy:").expect("the harness's words")..];
+    let heading = &heading[..heading.find('\n').unwrap()];
+    assert!(!heading.contains("step 13"), "{heading}");
 }
 
 /// Review 16 CSD-2: step 13's subset advice names the write by hand. A

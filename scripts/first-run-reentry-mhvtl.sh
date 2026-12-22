@@ -1026,6 +1026,14 @@ check copy2_both_sealed_two_copies_two_places step_e1_two_copies
 step_e1_no_copy_owed() {
     grep -F "The next copy:" "$RUN/phase-C.out" >/dev/null \
         || { echo "phase C's step 14 did not ask for the next copy (the positive control)"; return 1; }
+    # While a copy is owed the write by hand is named first, and step 13 after
+    # it with its condition (review 16 S7).
+    local owed
+    owed="$(sed -n '/The next copy:/,$p' "$RUN/phase-C.out")"
+    case "$owed" in
+        *" volume write "*" --init --full-confirm --move-to "*"--from 13"*) ;;
+        *) echo "phase C's step 14 did not name the write by hand before step 13"; return 1 ;;
+    esac
     if grep -F "The next copy:" "$RUN/phase-E1.out" >/dev/null; then
         echo "step 14 asked for another copy after copy 2, with nothing owed"; return 1
     fi
