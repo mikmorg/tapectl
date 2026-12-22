@@ -292,7 +292,29 @@ pub fn make_home(paths: &TapectlPaths, create_staging: bool) -> Result<MadeHome>
 }
 
 /// Run every step for `startup`'s home, reading answers from `input`.
+///
+/// What a stop says to run next (`tapectl setup` again, `tapectl collection
+/// sync`) is spelled for this home, as step 10's commands are
+/// ([`Startup::commands_for_this_home`], review 16 CSD-4): a home named by
+/// `--home` is not the one a bare `tapectl setup` finishes.
 pub fn run(
+    startup: &Startup,
+    args: &SetupArgs,
+    json_output: bool,
+    mode: Mode,
+    facts: &Facts,
+    input: &mut dyn BufRead,
+) -> Result<()> {
+    run_steps(startup, args, json_output, mode, facts, input).map_err(|e| match e {
+        TapectlError::Other(msg) => TapectlError::Other(startup.commands_for_this_home(&msg)),
+        TapectlError::Interrupted(msg) => {
+            TapectlError::Interrupted(startup.commands_for_this_home(&msg))
+        }
+        other => other,
+    })
+}
+
+fn run_steps(
     startup: &Startup,
     args: &SetupArgs,
     json_output: bool,
@@ -1476,8 +1498,9 @@ impl Setup<'_> {
                 EscrowChoice::Adopt(v) => Some(crate::crypto::keys::read_or_parse_public_key(&v)?),
                 EscrowChoice::NotNow => {
                     println!(
-                        "  not done: no escrow identity yet; run `tapectl setup` again when \
-                         you have paper ready, or with --escrow-public-key KEY_OR_FILE"
+                        "  not done: no escrow identity yet; run `{} setup` again when you \
+                         have paper ready, or with --escrow-public-key KEY_OR_FILE",
+                        self.startup.command_word()
                     );
                     self.not_done.push("escrow identity not made (step 4)");
                     return Ok(());
@@ -1741,8 +1764,9 @@ impl Setup<'_> {
             }
             if refused {
                 println!(
-                    "  the last sync refused some of its folders: `tapectl collection sync` \
-                     says which, and why"
+                    "  the last sync refused some of its folders: `{} collection sync` says \
+                     which, and why",
+                    self.startup.command_word()
                 );
             }
             if unregistered > 0 || refused {
@@ -1861,7 +1885,10 @@ impl Setup<'_> {
             self.changed = true;
             self.register_units()?;
         } else {
-            println!("  would ask whether to register them (`tapectl collection sync`)");
+            println!(
+                "  would ask whether to register them (`{} collection sync`)",
+                self.startup.command_word()
+            );
         }
         Ok(())
     }
@@ -1869,11 +1896,17 @@ impl Setup<'_> {
     /// `collection sync`, on yes.
     fn register_units(&mut self) -> Result<()> {
         if self.dry() {
-            println!("  would ask whether to register them (`tapectl collection sync`)");
+            println!(
+                "  would ask whether to register them (`{} collection sync`)",
+                self.startup.command_word()
+            );
             return Ok(());
         }
         if !self.ask.confirm("Register these units now?", true)? {
-            println!("  not registered: `tapectl collection sync` registers them");
+            println!(
+                "  not registered: `{} collection sync` registers them",
+                self.startup.command_word()
+            );
             self.not_done.push("units not registered (step 6)");
             return Ok(());
         }

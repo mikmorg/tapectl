@@ -166,13 +166,16 @@ impl Startup {
     /// or `tapectl --home <DIR>` when `--home` named the home (review 16
     /// CSD-4). A home named only on the command line is not the one a bare
     /// `tapectl` finds, so a printed next step that left the flag out went
-    /// to `~/.tapectl`, another archive or none. Every other source is found
-    /// again without a flag (the environment, the pointer, `~/.tapectl`).
+    /// to `~/.tapectl`, another archive or none. `--config FILE` alone names
+    /// the home the same way, as its file's directory, and is spelled
+    /// `--home <that directory>`, which is the same home without the
+    /// ambiguous-`--config` notice. Every other source is found again
+    /// without a flag (the environment, the pointer, `~/.tapectl`).
     /// The directory is printed absolute and as one shell word, so the line
     /// works from another directory and with a space in the path.
     pub fn command_word(&self) -> String {
         match self.source {
-            HomeSource::HomeFlag => {
+            HomeSource::HomeFlag | HomeSource::ConfigFlag => {
                 let home = std::path::absolute(&self.paths.home)
                     .unwrap_or_else(|_| self.paths.home.clone());
                 format!(
@@ -766,6 +769,17 @@ mod tests {
         use clap::Parser;
         crate::cli::Cli::try_parse_from(["tapectl", "--home", "/mnt/my archive", "status"])
             .expect("--home before the subcommand");
+
+        // `--config FILE` alone makes its file's directory the home: the
+        // same home, spelled by `--home`, and what `--home` resolves it to.
+        let config = resolve_from(None, Some("/mnt/arc/config.toml"), None, None, None)
+            .expect("--config alone");
+        assert_eq!(config.source, HomeSource::ConfigFlag);
+        assert_eq!(config.command_word(), "tapectl --home /mnt/arc");
+        let again = resolve_from(Some("/mnt/arc"), None, None, None, None).expect("--home");
+        assert_eq!(again.paths.home, config.paths.home);
+        assert_eq!(again.paths.config_file, config.paths.config_file);
+        assert_eq!(again.paths.db_file, config.paths.db_file);
 
         let env = std::ffi::OsString::from("/mnt/from-env");
         let by_env = resolve_from(None, None, Some(&env), None, None).expect("TAPECTL_HOME");
