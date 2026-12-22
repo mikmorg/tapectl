@@ -4593,9 +4593,14 @@ keep_paths() { # <requested and brought paths file>
 # The paths on the destination's list $1, when it is this unit's, but for the
 # folders this run put there itself (list_ahead).
 old_paths() { # <damaged-file list>
-  [ "$LIST_EXISTED" = 0 ] || listed_lines "$1" | awk -v own="$WORK/ahead.folders" '
-    BEGIN { while ((getline l < own) > 0) mine[l ""] = 1 }
-    !(($0 "") in mine)'
+  [ "$LIST_EXISTED" = 1 ] || return 0
+  if [ ! -s "$WORK/ahead.folders" ]; then
+    listed_lines "$1"
+  else
+    listed_lines "$1" | OWN="$WORK/ahead.folders" awk '
+      BEGIN { while ((getline l < ENVIRON["OWN"]) > 0) mine[l ""] = 1 }
+      !(($0 "") in mine)'
+  fi
 }
 # The folders this run is about to give tar go on the damaged-file list of this
 # unit first, where there is one: tar makes each at 0700 and sets it only as it
@@ -4609,7 +4614,9 @@ list_ahead() { # <destination>
   write_held "$WORK/ahead.folders" "the list of the folders to give tar" \
     awk -F'\t' 'FILENAME == ARGV[1] { on[$0 ""] = 1; next } $1 == "d" && !(($7 "") in on) { print $7 }' "$list" "$WORK/wanted.rows"
   [ -s "$WORK/ahead.folders" ] || return 0
-  listed_lines "$list" | sort -u - "$WORK/ahead.folders" >"$WORK/list.new" || die_io "could not write the damaged-file list with the folders to give tar" "$WORK/list.new"
+  fresh_list "$WORK/list.before"
+  write_held "$WORK/list.before" "the list of the paths the damaged-file list names" listed_lines "$list"
+  sort -u "$WORK/list.before" "$WORK/ahead.folders" >"$WORK/list.new" || die_io "could not write the damaged-file list with the folders to give tar" "$WORK/list.new"
   unseal "$1"
   write_damaged_list "$1" "$U_NAME" "$U_UUID" "$U_VER" "$WORK/list.new"
 }

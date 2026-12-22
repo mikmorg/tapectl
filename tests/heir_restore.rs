@@ -2237,7 +2237,7 @@ fn a_damaged_file_list_the_destination_cannot_take_names_the_destination() {
         "Is a directory".to_string(),
         format!("The destination {} cannot take it", dest.display()),
         "Nothing on the tape is wrong".to_string(),
-        "run the same command again".to_string(),
+        "run the same command again with --overwrite.".to_string(),
     ] {
         assert!(o.stderr.contains(&needle), "{needle:?}\n{}", o.all());
     }
@@ -13638,7 +13638,7 @@ fn the_damaged_listing_prints_forty_paths_and_counts_the_rest() {
         let script = format!(
             "set -euo pipefail\nexport LC_ALL=C\n{parts}\n\
              say() {{ printf '%s\\n' \"$*\"; }}\n\
-             DEST_FULL=\"\" NOT_MADE_N=0\n\
+             DEST_FULL=\"\" NOT_MADE_N=0 UNSET_N=0\n\
              print_damaged {p} {n} LIST\n",
             p = paths.display()
         );
