@@ -1166,3 +1166,72 @@ fn a_member_path_that_could_leave_the_destination_is_refused_before_the_disk() {
         assert!(!Path::new("/tmp/tapectl-c2-absolute.txt").exists());
     }
 }
+
+/// The stream is in byte order, so `z.txt` stands between the folder `z` and
+/// `z/h`. GNU tar without `--delay-directory-restore` gives `z` its recorded
+/// mode and time at `z.txt`: an ordinary user then cannot make `z/h` in a
+/// folder recorded 0555, from a sound tape, and any user loses the folder's
+/// time (here `w`, recorded writable). Both ways of taking old files.
+#[test]
+fn a_folder_with_a_sibling_sorted_before_its_contents_restores_whole() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Undo(Vec<std::path::PathBuf>);
+    impl Drop for Undo {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    let mut h = Home::new("64K", None, 1);
+    let mut items = Vec::new();
+    for d in ["w", "z"] {
+        items.push(Item::file(
+            format!("{d}.txt").as_str(),
+            b"beside\n".to_vec(),
+        ));
+        items.push(Item::file(format!("{d}/h").as_str(), b"inside\n".to_vec()));
+    }
+    h.unit(TENANT, "beta", &items);
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let mut undo = Undo(Vec::new());
+    for (d, mode) in [("w", 0o755), ("z", 0o555)] {
+        let dir = h.source("beta").join(d);
+        undo.0.push(dir.clone());
+        fs::File::open(&dir).unwrap().set_modified(old).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    h.stage("beta");
+    let order: Vec<String> = h.rows("beta").into_iter().map(|r| r.path).collect();
+    let at = |p: &str| order.iter().position(|x| x == p).unwrap();
+    assert!(
+        at("z") < at("z.txt") && at("z.txt") < at("z/h"),
+        "control: the sibling is between them: {order:?}"
+    );
+    h.volume("RDR-A");
+    h.write("RDR-A");
+    for overwrite in [false, true] {
+        let options = RestoreOptions {
+            overwrite,
+            ..RestoreOptions::default()
+        };
+        let mut bay = h.bay("RDR-A", &[]);
+        let (r, dest) = h.restore("beta", What::Unit, "RDR-A", &options, &mut bay);
+        undo.0.push(dest.path().join("z"));
+        r.unwrap_or_else(|e| panic!("overwrite {overwrite}: {e}"));
+        assert_restored(&h, "beta", dest.path(), &[]);
+        for (d, mode) in [("w", 0o755), ("z", 0o555)] {
+            let m = fs::metadata(dest.path().join(d)).unwrap();
+            assert_eq!(
+                m.permissions().mode() & 0o7777,
+                mode,
+                "{d}, overwrite {overwrite}: the recorded mode"
+            );
+            assert_eq!(
+                m.modified().unwrap(),
+                old,
+                "{d}, overwrite {overwrite}: the recorded time"
+            );
+        }
+    }
+}

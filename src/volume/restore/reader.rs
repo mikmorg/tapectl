@@ -1006,8 +1006,13 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Option<JoinHandle<Vec<u8>
 impl TarRun {
     /// tar's command line for an extract (§7.1, determined): the numeric
     /// owners, the permissions, the extended attributes and ACLs as the
-    /// stream has them, and old files kept (or overwritten when the restore
-    /// was given `--overwrite`). Never `--ignore-zeros`, never
+    /// stream has them, each folder's mode and time set as tar ends, and old
+    /// files kept (or overwritten when the restore was given `--overwrite`).
+    /// The stream is in byte order, so a sibling can stand between a folder
+    /// and what is in it (`z`, `z.txt`, `z/h`): without
+    /// `--delay-directory-restore` GNU tar is done with `z` at `z.txt`, and
+    /// `z/h` then moves its time, or cannot be made in it (a folder recorded
+    /// without owner write, an ordinary user). Never `--ignore-zeros`, never
     /// `--absolute-names`.
     fn args(dest: &Path, overwrite: bool) -> Vec<String> {
         vec![
@@ -1018,6 +1023,7 @@ impl TarRun {
             "--preserve-permissions".into(),
             "--xattrs".into(),
             "--acls".into(),
+            "--delay-directory-restore".into(),
             if overwrite {
                 "--overwrite".into()
             } else {
