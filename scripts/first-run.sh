@@ -3170,13 +3170,34 @@ else
 try: print(len(json.load(sys.stdin)))
 except Exception: print(-1)')"
   if [ "$OWING14" = 0 ]; then
+    # Review 16 CSD-1: step 13 is NOT named here. It snapshots and stages
+    # EVERY unit, and 'stage create' refuses the whole batch for a unit that
+    # has nothing new, which is every unit already copied and released: the
+    # command printed here before could not reach the write.
+    NO_TAPE_OWED=1
     NEXT_STEP="   • Every staged unit has its copies: no tape is owed now. New or changed units (${OP_CMD} status names them)
-     go onto a new tape the same way, with the next label and the place it goes:"
+     go onto a new tape by hand, not through step 13 (it stages every unit, and refuses one with nothing new):"
   else
     NEXT_STEP="   • The next copy: load a blank cartridge and run step 13 again, with the next label and the place the tape goes:"
   fi
 fi
 NEXT_PLACE="${LOCATIONS[1]:-}"; NEXT_PLACE="${NEXT_PLACE%%|*}"; NEXT_PLACE="${NEXT_PLACE:-<another place>}"
+if [ "${NO_TAPE_OWED:-0}" = 1 ]; then
+  NEXT_HOW="       ${OP_CMD} snapshot create <unit> && ${OP_CMD} stage create <unit>      (each new or changed unit)
+       ${OP_CMD} volume write ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}
+     The write goes onto a blank cartridge, takes everything staged, reads every file back and records the
+     tape at that place. For each further copy the units' floor asks for: another blank cartridge and the
+     same write, with the label after that one and the place that copy goes.
+     With a collection configured, one command snapshots, stages and writes its pending units:
+       ${OP_CMD} collection run <collection> --label ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}"
+else
+  NEXT_HOW="       $FR_CMD --from 13 --label ${NEXT_LABEL} --location ${NEXT_PLACE}
+     It is the same loop: the write takes the units still owed a copy from staging, reads every file back,
+     records the tape at that place, and releases each unit's staging once it has its copy floor.
+     By hand, the same in one command: ${OP_CMD} volume write ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}
+     (Only if a unit's staging was released before its copies were all made: load tape 1 first and
+     \`${OP_CMD} volume read-slices <unit> --from ${LABEL:-<label>}\` per unit.)"
+fi
 cat <<EOF
    • Where things stand, any time: ${OP_CMD} status (what is running, the units by state, what to do next).
    • Every tapectl command from now on: ${OP_CMD} <command>$( [ "$WRAPPER_INSTALLED" = 1 ] || printf '   (alias it)' ). Its home: $EFFECTIVE_HOME
@@ -3185,12 +3206,7 @@ cat <<EOF
      Write the volume's label on the cartridge's sticker: volume init gave the cartridge that label as its
      barcode (ADR-0012 item 219; the chip serial stays its identity).
 ${NEXT_STEP}
-       $FR_CMD --from 13 --label ${NEXT_LABEL} --location ${NEXT_PLACE}
-     It is the same loop: the write takes the units still owed a copy from staging, reads every file back,
-     records the tape at that place, and releases each unit's staging once it has its copy floor.
-     By hand, the same in one command: ${OP_CMD} volume write ${NEXT_LABEL} --init --full-confirm --move-to ${NEXT_PLACE}
-     (Only if a unit's staging was released before its copies were all made: load tape 1 first and
-     \`${OP_CMD} volume read-slices <unit> --from ${LABEL:-<label>}\` per unit.)
+${NEXT_HOW}
    • \`tapectl audit\` runs weekly and the catalog is copied daily to ${BACKUP_DIR:-$BACKUP_DIR_DEFAULT} (systemctl list-timers 'tapectl-*');
      after each session: sudo systemctl start tapectl-backup.service, and regenerate the heir kit (step 9).
    • The private keys: neither the daily copy nor the heir kit holds one. Copy them off this machine now,

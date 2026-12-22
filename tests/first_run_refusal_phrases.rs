@@ -239,3 +239,70 @@ fn step_13_routes_this_catalogs_own_sealed_volume_to_eject_on_the_refusals_words
         );
     }
 }
+
+/// A `tapectl ...` command line the script prints, with the script's
+/// variables filled in, parsed by the CLI.
+fn assert_printed_command_parses(line: &str) {
+    use clap::Parser;
+    let filled = line
+        .replace("${OP_CMD}", "tapectl")
+        .replace("${NEXT_LABEL}", "L6-0003")
+        .replace("${NEXT_PLACE}", "offsite")
+        .replace("<unit>", "photos/2019")
+        .replace("<collection>", "photos")
+        .replace("<LABEL>", "L6-0001")
+        .replace("<place>", "home");
+    for command in filled.split("&&") {
+        let argv: Vec<&str> = command.split_whitespace().collect();
+        assert_eq!(argv.first(), Some(&"tapectl"), "{command:?} in {line:?}");
+        tapectl::cli::Cli::try_parse_from(&argv)
+            .unwrap_or_else(|e| panic!("{command:?} is not a command the CLI accepts: {e}"));
+    }
+}
+
+/// Review 16 CSD-1: when no tape is owed, step 14 does not send the operator
+/// to step 13 for new or changed units. Step 13 snapshots and stages EVERY
+/// unit, and `stage create` refuses the whole batch for a unit with nothing
+/// new (one already copied and released), so that command never reached the
+/// write. The branch names what works, and each command it prints parses.
+#[test]
+fn step_14_names_no_step_13_run_when_no_tape_is_owed() {
+    let script = read("scripts/first-run.sh");
+    let start = script
+        .find("if [ \"${NO_TAPE_OWED:-0}\" = 1 ]; then")
+        .expect("step 14 words the no-tape-owed case on its own");
+    let branch = &script[start..];
+    let branch = &branch[..branch.find("\nelse\n").expect("the branch ends")];
+    assert!(
+        !branch.contains("--from 13"),
+        "no step-13 command where no tape is owed:\n{branch}"
+    );
+    let commands: Vec<&str> = branch
+        .lines()
+        // The first is on the assignment's own line.
+        .map(|l| l.trim().trim_start_matches("NEXT_HOW=\"").trim())
+        .filter(|l| l.starts_with("${OP_CMD} "))
+        .map(|l| l.split("   ").next().unwrap().trim_end_matches('"'))
+        .collect();
+    assert_eq!(commands.len(), 3, "{commands:?}");
+    assert!(commands[0].contains("snapshot create") && commands[0].contains("stage create"));
+    assert!(commands[1].contains("volume write ${NEXT_LABEL} --init --full-confirm"));
+    assert!(commands[2].contains("collection run <collection> --label ${NEXT_LABEL} --init"));
+    for command in commands {
+        assert_printed_command_parses(command);
+    }
+    // The words the re-entry harness reads (first-run-reentry-mhvtl.sh, E1)
+    // stay, and the branch that prints them sets the flag read above.
+    let said = script
+        .find("no tape is owed now")
+        .expect("the harness's words");
+    let flag = script.find("NO_TAPE_OWED=1").expect("the flag is set");
+    assert!(
+        flag < said && said - flag < 200,
+        "set beside the words it goes with"
+    );
+    // Positive control: while a copy is owed, step 13 is still the next step.
+    let rest = &script[start + branch.len()..];
+    let owed = &rest[..rest.find("\nfi\n").expect("the other branch ends")];
+    assert!(owed.contains("--from 13 --label ${NEXT_LABEL}"), "{owed}");
+}

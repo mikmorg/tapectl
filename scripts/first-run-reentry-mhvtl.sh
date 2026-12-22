@@ -1031,7 +1031,19 @@ step_e1_no_copy_owed() {
     fi
     grep -F "no tape is owed now" "$RUN/phase-E1.out" >/dev/null \
         || { echo "step 14 did not say no tape is owed"; return 1; }
-    echo "step 14 after copy 1 asks for the next copy; after copy 2, says none is owed"
+    # With no tape owed, what follows those words names the write by hand for a
+    # new or changed unit, never a step-13 run: step 13 stages every unit, and
+    # `stage create` refuses a unit with nothing new (review 16 CSD-1).
+    local after
+    after="$(sed -n '/no tape is owed now/,$p' "$RUN/phase-E1.out")"
+    case "$after" in
+        *"--from 13"*) echo "step 14 named a step-13 run with no tape owed"; return 1 ;;
+    esac
+    case "$after" in
+        *" volume write "*" --init --full-confirm --move-to "*) ;;
+        *) echo "step 14 named no write by hand for a new or changed unit"; return 1 ;;
+    esac
+    echo "step 14 after copy 1 asks for the next copy; after copy 2, says none is owed and names the write by hand"
 }
 check copy2_step14_asks_for_no_third_copy step_e1_no_copy_owed
 check priority_phase_e1 assert_prio E1 "cartridge erase" "volume init" "volume write"
