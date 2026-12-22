@@ -182,9 +182,13 @@ pub struct Shape {
     /// source is made writable again once it is staged.
     pub root_mode: u32,
     /// Add to each BIG unit the links GNU tar makes only as it ends
-    /// ([`LATE_LINKS`]), and a second name (a hard link) of the first.
+    /// ([`LATE_LINKS`]), and a second name (a hard link) of the first; and a
+    /// FIFO ([`LATE_PIPE`]).
     pub late_links: bool,
 }
+
+/// The FIFO a `late_links` shape adds.
+pub const LATE_PIPE: &str = "inner/zz-pipe";
 
 /// The links a `late_links` shape adds, each with its target: one holding
 /// `..`, its second name, and an absolute one no host has.
@@ -474,6 +478,8 @@ fn make_unit(
             std::os::unix::fs::symlink(target, dir.join(path)).unwrap();
         }
         fs::hard_link(dir.join(first.0), dir.join(again.0)).unwrap();
+        let made = Command::new("mkfifo").arg(dir.join(LATE_PIPE)).status();
+        assert!(made.unwrap().success(), "mkfifo");
     }
     std::os::unix::fs::symlink(format!("{name}-small.txt"), dir.join("a-symlink")).unwrap();
     fs::hard_link(

@@ -5996,6 +5996,12 @@ fn a_tar_killed_in_a_first_run_leaves_its_folders_on_the_list() {
             "run the same command again without --no-file-check: it gives tar"
         };
         assert!(one.stdout.contains(way), "{check}: {}", one.all());
+        assert_eq!(
+            one.stdout.contains("With --no-file-check nothing says which files are whole: the command below, without it, does. To set them:"),
+            !check,
+            "{check}: {}",
+            one.all()
+        );
     }
 }
 
@@ -6159,8 +6165,8 @@ fn gnu_tar_finishes_folders_and_some_links_as_it_ends() {
 
 /// r29-8: a link is there when it is a link, whether its target is or not. The
 /// unit's links restored whole and then judged again: a run that goes on from
-/// a list feeds none of them, a missing one is fed alone, an empty file in the
-/// place of one is replaced without --overwrite, and --path gives each back.
+/// a list feeds those it names, there or not, an empty file in the place of
+/// one is replaced without --overwrite, and --path gives each back.
 #[test]
 fn a_link_is_present_when_it_is_a_link_whatever_its_target() {
     let t = sealed_root_late_links();
@@ -6194,15 +6200,15 @@ fn a_link_is_present_when_it_is_a_link_whatever_its_target() {
         set_mode(dest, 0o755);
         std::fs::write(&list, format!("{head}\n{named}")).unwrap();
     };
-    // Every one is a link: nothing is fed, the dangling one included.
+    // Every one is a link, and the list names it: whose link it is nothing
+    // says, so each is fed again (r30-5) and is present after it, the
+    // dangling one included.
     give(&dest);
     let o = h.run(&args);
     assert_eq!(o.code, 0, "{}", o.all());
-    assert!(
-        o.stdout.contains("nothing is left to restore"),
-        "{}",
-        o.all()
-    );
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+    assert_links_whole(&dest);
+    assert!(!list.exists());
     // Empty files in their places are replaced; so are links that are gone.
     for gone in [false, true] {
         give(&dest);
@@ -6250,6 +6256,52 @@ fn a_link_is_present_when_it_is_a_link_whatever_its_target() {
             );
         }
     }
+}
+
+/// r30-3, r30-5: a unit restored with --overwrite over another version, whose
+/// link of the same name has another target, by a tar that is killed before it
+/// came to that link and to a FIFO. Both are NOT SET, never NOT MADE (it is no
+/// matter of the file system), and the next run does not take the old link for
+/// the recorded one.
+#[test]
+fn another_versions_link_is_replaced_after_a_tar_that_was_killed() {
+    use std::os::unix::fs::FileTypeExt;
+    let h = Heir::of(sealed_root_late_links());
+    let kb = key(&h, Who::TenantB);
+    let dest = h.dest("over");
+    let _w = Writable(dest.clone());
+    let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    set_mode(&dest, 0o755);
+    let (up, pipe) = (dest.join("inner/up"), dest.join(heir::LATE_PIPE));
+    std::fs::remove_file(&up).unwrap();
+    std::os::unix::fs::symlink("../another", &up).unwrap();
+    std::fs::remove_file(&pipe).unwrap();
+    // The rest of the unit fits in tar's pipe: the script gives it all, and
+    // only tar knows that it did not come to the link and the FIFO.
+    tar_killed_once(&h, &dest, "head -c 300000");
+    let one = h.run(&[&args[..], &["--overwrite"]].concat());
+    assert!(h.fired("tar-killed") > 0, "{}", one.all());
+    assert_eq!(one.code, 1, "{}", one.all());
+    let old = std::fs::read_link(&up).unwrap();
+    assert_eq!(old, std::path::Path::new("../another"), "control");
+    assert!(!pipe.exists(), "control");
+    let two = h.run(&args);
+    let mut bad = Vec::new();
+    if one.all().contains("NOT MADE") {
+        bad.push(format!("the FIFO is said NOT MADE: {}", one.all()));
+    }
+    let now = std::fs::read_link(&up).unwrap();
+    if now != std::path::Path::new("../notes.txt") {
+        bad.push(format!("the link is still {now:?}: {}", two.all()));
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert_eq!(two.code, 0, "{}", two.all());
+    assert!(two.stdout.contains("RESTORE COMPLETE"), "{}", two.all());
+    assert_links_whole(&dest);
+    let m = std::fs::symlink_metadata(&pipe).unwrap();
+    assert!(m.file_type().is_fifo(), "{m:?}");
 }
 
 /// r30-6: the second name of a symbolic link, named alone, cannot be made: tar
