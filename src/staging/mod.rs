@@ -942,6 +942,10 @@ pub(crate) fn stage_create_admitting(
     // (after `cleanup_failed_stage_set` has already run on the error path
     // below).
     let lock_holder: std::cell::Cell<Option<lock::StageLock>> = std::cell::Cell::new(None);
+    // The files that already wore this stage set's name when it took its id,
+    // before it created anything: not this run's, and never removed by its
+    // cleanup (review 16 CP-1; see `NotThisRuns`).
+    let not_this_runs: std::cell::RefCell<NotThisRuns> = Default::default();
     match stage_create_inner(
         conn,
         paths,
@@ -952,6 +956,7 @@ pub(crate) fn stage_create_admitting(
         view,
         &stage_set_id_holder,
         &lock_holder,
+        &not_this_runs,
         notices,
     ) {
         Ok(id) => Ok(id),
@@ -964,7 +969,7 @@ pub(crate) fn stage_create_admitting(
                     "stage create",
                     crate::db::phase_timings::Subject::StageSet(stage_set_id),
                 );
-                after_failed_stage(conn, config, stage_set_id, &e);
+                after_failed_stage(conn, config, stage_set_id, &e, &not_this_runs.borrow());
             }
             // Issue #404: a stop is a clean end, and says what to run next.
             // Staging resumes by starting the unit over; everything this
@@ -1000,7 +1005,13 @@ pub(crate) fn stage_create_admitting(
 ///   returns), and `stage clean` reclaims it.
 /// - A set that reached `staged` before the error is complete: its slices
 ///   are the stage, never garbage.
-fn after_failed_stage(conn: &Connection, config: &Config, stage_set_id: i64, e: &TapectlError) {
+fn after_failed_stage(
+    conn: &Connection,
+    config: &Config,
+    stage_set_id: i64,
+    e: &TapectlError,
+    not_this_runs: &NotThisRuns,
+) {
     let staged = conn
         .query_row(
             "SELECT status = 'staged' FROM stage_sets WHERE id = ?1",
@@ -1018,7 +1029,46 @@ fn after_failed_stage(conn: &Connection, config: &Config, stage_set_id: i64, e: 
             "stage_create stopped; its staging files were left in place"
         );
     } else {
-        cleanup_failed_stage_set(conn, config, stage_set_id);
+        cleanup_failed_stage_set(conn, config, stage_set_id, not_this_runs);
+    }
+}
+
+/// The staged files that wore a stage set's name BEFORE that stage set
+/// created anything (review 16 CP-1, the CTO's ruling of 2026-12-22), by file
+/// name: read from the staging directory once, when the stage set has taken
+/// its id and its lock and before its first slice is made.
+///
+/// This is how a failed stage's cleanup knows which files are its own. A
+/// stage set's files all carry its dot-terminated prefix
+/// ([`archive_base_prefix`]: unit, version and stage set id), and only the
+/// run that holds that stage set's lock makes files under it. So every file
+/// under the prefix is this run's, a half-written slice with no row yet
+/// included, EXCEPT one that was already there when the run began. Such a
+/// file exists only when an id is used again: a catalog put back from an
+/// older backup (`db import`) lowers `stage_set_id_high_water` and the
+/// version numbers, and the staging directory still holds the slices of
+/// stage sets that catalog does not know. Each slice is made with
+/// `create_new`, so this run never writes into one of them either: it fails
+/// with `File exists`, and the file stays as it was.
+#[derive(Debug, Default)]
+pub(crate) struct NotThisRuns(std::collections::BTreeSet<std::ffi::OsString>);
+
+impl NotThisRuns {
+    /// The files in `staging_dir` whose name begins with `prefix`, now.
+    fn read(staging_dir: &Path, prefix: &str) -> Self {
+        let mut names = std::collections::BTreeSet::new();
+        if let Ok(entries) = fs::read_dir(staging_dir) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(prefix) {
+                    names.insert(entry.file_name());
+                }
+            }
+        }
+        NotThisRuns(names)
+    }
+
+    fn holds(&self, path: &Path) -> bool {
+        path.file_name().is_some_and(|name| self.0.contains(name))
     }
 }
 
@@ -1033,6 +1083,7 @@ fn stage_create_inner(
     view: Option<&view::SourceView>,
     stage_set_id_holder: &std::cell::Cell<Option<i64>>,
     lock_holder: &std::cell::Cell<Option<lock::StageLock>>,
+    not_this_runs: &std::cell::RefCell<NotThisRuns>,
     notices: &mut dyn Write,
 ) -> Result<i64> {
     // ADR-0005 / issue #115. First thing, before the `stage_sets` INSERT and
@@ -1271,6 +1322,12 @@ fn stage_create_inner(
         insert_tx.commit()?;
         Ok((stage_set_id, stage_lock))
     })?;
+    // Before the holder is set, so the cleanup never runs without it: what
+    // already wears this stage set's name is not this run's (`NotThisRuns`).
+    *not_this_runs.borrow_mut() = NotThisRuns::read(
+        Path::new(&config.staging.directory),
+        &archive_base_prefix(&unit.uuid, snapshot.version, stage_set_id),
+    );
     stage_set_id_holder.set(Some(stage_set_id));
     lock_holder.set(Some(stage_lock));
     // The stage set is committed and locked: the next stage to be admitted
@@ -1928,12 +1985,21 @@ fn write_left_out(
 /// - **By DB row (`stage_slices.staging_path`).** Every recorded `.age`,
 ///   whatever its name — precise, and independent of the prefix rule.
 ///
+/// Neither removes a file that was there before this run created anything
+/// (`not_this_runs`, [`NotThisRuns`]: review 16 CP-1): cleanup removes only
+/// what its run made.
+///
 /// The `stage_sets` row itself is deliberately left alone — not deleted,
 /// not re-statused. Leaving it `status='staging'` is exactly what lets
 /// `recover_orphaned_sessions` (`src/db/mod.rs`) mark it `'failed'` on the
 /// next `db::open()`, which is the operator's only signal that this stage
 /// attempt didn't complete.
-fn cleanup_failed_stage_set(conn: &Connection, config: &Config, stage_set_id: i64) {
+fn cleanup_failed_stage_set(
+    conn: &Connection,
+    config: &Config,
+    stage_set_id: i64,
+    not_this_runs: &NotThisRuns,
+) {
     let staging_dir = Path::new(&config.staging.directory);
 
     // Resolve this stage set's archive_base prefix via the SAME
@@ -1970,6 +2036,7 @@ fn cleanup_failed_stage_set(conn: &Connection, config: &Config, stage_set_id: i6
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with(&prefix)
                 && name.ends_with(files::SLICE_SUFFIX)
+                && !not_this_runs.holds(&entry.path())
                 && fs::remove_file(entry.path()).is_ok()
             {
                 removed += 1;
@@ -1992,7 +2059,7 @@ fn cleanup_failed_stage_set(conn: &Connection, config: &Config, stage_set_id: i6
         }
     };
     for p in &age_paths {
-        if fs::remove_file(p).is_ok() {
+        if !not_this_runs.holds(Path::new(p)) && fs::remove_file(p).is_ok() {
             removed += 1;
         }
     }
@@ -4489,7 +4556,7 @@ mod tests {
             fs::write(f, b"x").unwrap();
         }
 
-        cleanup_failed_stage_set(&conn, &config, failed_set);
+        cleanup_failed_stage_set(&conn, &config, failed_set, &NotThisRuns::default());
 
         assert!(
             !failed_slice.exists(),
@@ -4601,7 +4668,13 @@ mod tests {
         record_encrypted_slice(&conn, QUICK, stage_set_id, 1, false, &age, &slice_info()).unwrap();
 
         let busy_err = TapectlError::CatalogBusy("the stage set's finalization".into());
-        after_failed_stage(&conn, &config, stage_set_id, &busy_err);
+        after_failed_stage(
+            &conn,
+            &config,
+            stage_set_id,
+            &busy_err,
+            &NotThisRuns::default(),
+        );
         assert!(
             age.exists(),
             "a busy catalog must not discard encrypted slices"
@@ -4613,9 +4686,148 @@ mod tests {
             &config,
             stage_set_id,
             &TapectlError::Other("tar failed".into()),
+            &NotThisRuns::default(),
         );
         assert!(!age.exists(), "any other failure still cleans up");
         assert_eq!(slice_rows(&conn), 0);
+    }
+
+    /// Review 16 CP-1 (its second half; the CTO's ruling of 2026-12-22): a
+    /// catalog put back from an older backup uses stage set ids and version
+    /// numbers again, so the staging directory can hold a staged slice whose
+    /// name the new stage set's first slice takes. `stage create` then fails
+    /// with `File exists`, and its cleanup removes only what this run made:
+    /// the file that was there, which may be the only staged copy of other
+    /// content, stays as it was.
+    #[test]
+    fn a_failed_stage_does_not_delete_a_staged_file_it_did_not_create() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        fs::write(src.join("f.txt"), b"content").unwrap();
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let (uuid, version): (String, i64) = conn
+            .query_row(
+                "SELECT u.uuid, s.version FROM snapshots s JOIN units u ON u.id = s.unit_id
+                 WHERE s.id = ?1",
+                params![snap_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        // Whatever id the new stage set takes, its first slice's name is held.
+        let theirs: Vec<PathBuf> = (1..=4)
+            .map(|id| {
+                Path::new(&config.staging.directory).join(files::slice_file_name(
+                    &archive_base_name(&uuid, version, id),
+                    1,
+                ))
+            })
+            .collect();
+        for f in &theirs {
+            fs::write(f, b"another timeline's staged slice").unwrap();
+        }
+
+        let err = stage_create(&conn, &paths, &config, snap_id, false).unwrap_err();
+        assert!(
+            err.to_string().contains("File exists"),
+            "positive control: the stage failed on the name that was held: {err}"
+        );
+        let failed_set: i64 = conn
+            .query_row("SELECT MAX(id) FROM stage_sets", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            (1..=4).contains(&failed_set),
+            "positive control: the failed set's id is one whose name was held: {failed_set}"
+        );
+        for f in &theirs {
+            assert_eq!(
+                fs::read(f).ok().as_deref(),
+                Some(&b"another timeline's staged slice"[..]),
+                "{} was not this run's to remove",
+                f.display()
+            );
+        }
+    }
+
+    /// The other half of the same rule: what this run DID make goes, as
+    /// before. The held name is the second slice's, so the run makes its
+    /// first slice itself and then fails; its cleanup removes that slice,
+    /// and still leaves the file that was there.
+    #[test]
+    fn a_failed_stage_removes_its_own_slices_beside_one_it_did_not_create() {
+        let tmp = TempDir::new().unwrap();
+        let (conn, paths, mut config, src) = setup_unit_with_excludes(&tmp, vec![]);
+        config.defaults.slice_size = "64K".to_string();
+        fs::write(src.join("noise.bin"), noise(200 * 1024)).unwrap();
+        let snap_id = snapshot_create(&conn, "unit1", &Config::default()).unwrap();
+        let (uuid, version): (String, i64) = conn
+            .query_row(
+                "SELECT u.uuid, s.version FROM snapshots s JOIN units u ON u.id = s.unit_id
+                 WHERE s.id = ?1",
+                params![snap_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let staging = Path::new(&config.staging.directory);
+        let slice = |id: i64, n: u64| {
+            staging.join(files::slice_file_name(
+                &archive_base_name(&uuid, version, id),
+                n,
+            ))
+        };
+        for id in 1..=4 {
+            fs::write(slice(id, 2), b"another timeline's staged slice").unwrap();
+        }
+
+        let err = stage_create(&conn, &paths, &config, snap_id, false).unwrap_err();
+        assert!(
+            err.to_string().contains("File exists"),
+            "positive control: the stage failed on the name that was held: {err}"
+        );
+        let failed_set: i64 = conn
+            .query_row("SELECT MAX(id) FROM stage_sets", [], |r| r.get(0))
+            .unwrap();
+        assert!((1..=4).contains(&failed_set), "{failed_set}");
+        // The slices are opened in order, so a stage that failed on its
+        // second slice's name had made its first.
+        let second = slice(failed_set, 2);
+        assert!(
+            err.to_string()
+                .contains(&*second.file_name().unwrap().to_string_lossy()),
+            "positive control: it failed on the second slice's name, the first made: {err}"
+        );
+        let mut left: Vec<String> = fs::read_dir(staging)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let mut held: Vec<String> = (1..=4)
+            .map(|id| {
+                slice(id, 2)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        held.sort();
+        assert_eq!(
+            left, held,
+            "only the files that were there are left: this run's first slice is gone"
+        );
+        for id in 1..=4 {
+            assert_eq!(
+                fs::read(slice(id, 2)).unwrap(),
+                b"another timeline's staged slice"
+            );
+        }
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM stage_slices WHERE stage_set_id = ?1",
+                params![failed_set],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "and no slice row of the failed set is left");
     }
 
     // ── issue #49: exclusions end-to-end (dotfile+global -> walk, list, validation) ──
