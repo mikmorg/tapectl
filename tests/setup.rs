@@ -756,8 +756,16 @@ fn a_collection_sync_that_fails_fails_setup_and_names_the_fix() {
         "{all}"
     );
     assert!(all.contains(".tapectl-unit.toml"), "{all}");
-    assert!(all.contains("tapectl tenant add"), "{all}");
-    assert!(all.contains("tapectl collection sync"), "{all}");
+    // The home was named by --home, so the commands of the fix carry it
+    // (review 16 CSD-4 nit): bare, they would go to another home.
+    let home = w.home().display().to_string();
+    for fix in ["tenant add NAME", "collection sync", "collection status"] {
+        assert!(
+            stderr.contains(&format!("`tapectl --home {home} {fix}`")),
+            "{fix:?} for this home: {stderr}"
+        );
+    }
+    assert!(!stderr.contains("`tapectl collection sync`"), "{stderr}");
     // Review 15 #22 (G5-1): run again with nothing fixed, setup syncs again
     // and fails the same way, never "already done" with exit 0.
     let again = w.setup(&["--operator", "other"]);
@@ -824,8 +832,11 @@ fn a_bad_config_on_a_made_home_is_never_to_be_moved_aside() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("`tapectl config check` names each problem"),
-        "{stderr}"
+        stderr.contains(&format!(
+            "`tapectl --home {} config check` names each problem",
+            w.home().display()
+        )),
+        "the check, for the home --home named: {stderr}"
     );
     assert!(!stderr.contains("mv "), "{stderr}");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), text_of);
