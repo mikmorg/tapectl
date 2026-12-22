@@ -3260,17 +3260,18 @@ Only the listed paths are restored (and overwritten). A tape of another version 
 never a source. A unit continued on another cartridge asks for the next cartridge at
 its own prompt, where `done` goes on with what the cartridges so far hold.
 
-### RESTORE.sh: `NOT SET: tar was killed before it gave … folder(s) …`
+### RESTORE.sh: `NOT SET: tar was killed before it finished … folder(s) or link(s) …`
 
 ```text
-RESTORE INCOMPLETE: <n> folder(s) may not have the mode, owner and time the archive records: tar was killed before it set them (NOT SET, above). The tape is not at fault for them, and another copy will not help. To set them:
-  run the same command again: it gives tar those folders again.
+RESTORE INCOMPLETE: <n> folder(s) or link(s) may not be as the archive records them: tar was killed before it finished them (NOT SET, above). The tape is not at fault for them, and another copy will not help. To set them:
+  run the same command again: it gives tar those again.
 ```
 
 `tar` makes a folder at mode 0700 and sets its mode, owner and time as `tar` itself ends.
-A `tar` that was killed (by the system when memory ran out, or by hand) sets none. Their files may be
-whole. The folders are on the damaged-file list, so run what the script prints: it gives
-`tar` those folders again. After a restore of several units it prints the command for the
+A symbolic link whose target begins with `/` or holds `..` is an empty file until then. A
+`tar` that was killed (by the system when memory ran out, or by hand) does neither. The
+files may be whole. The folders and links are on the damaged-file list, so run what the
+script prints: it gives `tar` those again. After a restore of several units it prints the command for the
 unit concerned.
 
 ### RESTORE.sh: `NOTE: this cartridge is a tapectl volume of Layout 2`

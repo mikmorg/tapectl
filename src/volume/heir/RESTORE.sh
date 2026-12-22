@@ -147,7 +147,7 @@ DEST_FULL=""     # the destination tar said is full, once it has (HEIR-3)
 DEST_FULL_TEXT="" # tar's words for it
 NOT_MADE_N=0     # of them, the unit's being restored
 NOT_MADE_TOTAL=0 # folders, links and special files read whole and not in the destination (HEIR-10)
-UNSET_N=0        # folders tar was given and killed before it set (not_set), of the unit being restored
+UNSET_N=0        # folders and links tar was given and killed before it finished (not_set), of the unit being restored
 UNSET_TOTAL=0    # and of every unit
 UNSET_UNIT_LIST=() # the units of them
 FULL_SAID=0      # 1 once a full (or unwritable) work directory or destination has been named
@@ -162,7 +162,7 @@ CUR_UNIT=""      # the name of the one it began last
 # again at its end when a later unit stopped it (item 363, Q2).
 DONE_DAMAGED=0        # paths damaged or left out
 DONE_NOT_MADE=0       # of them, read whole and not made in the destination
-DONE_UNSET=0          # of them, folders tar was killed before it set
+DONE_UNSET=0          # of them, folders and links tar was killed before it finished
 DONE_UNSET_UNIT_LIST=()
 DONE_OTHER_UNITS=""   # the units that left them, of the paths a decompressor did not
 DONE_TAR_FAILED=""    # the units tar ended non-zero for under --no-file-check
@@ -292,18 +292,18 @@ tar_set_modes() {
       fi
       unset "SEALED[$i]" "SEALED_MODE[$i]"
     done
-  done < <(fed_folders "$to" || true)
+  done < <(fed_rows '^d$' "$to" || true)
   return 0
 }
 
-# The folders of the table that the tar run just ended was fed (from the byte
-# TAR_FROM, in a slice it was given), each with 1 when its last byte is one of
-# the first $1, else 0.
-fed_folders() { # <byte>
+# The rows of the table, of the kinds $1 matches, that the tar run just ended
+# was fed (from the byte TAR_FROM, in a slice it was given): each path, with 1
+# before it when its last byte is one of the first $2, else 0.
+fed_rows() { # <kinds> <byte>
   local IFS=' '
-  awk -F'\t' -v from="$TAR_FROM" -v to="$1" -v sent="${!SENT_K[*]}" '
+  awk -F'\t' -v kinds="$1" -v from="$TAR_FROM" -v to="$2" -v sent="${!SENT_K[*]}" '
     BEGIN { ns = split(sent, s, " "); for (i = 1; i <= ns; i++) given[s[i] + 0] = 1 }
-    $1 == "d" && $3 + 0 >= from + 0 && (($2 + 0) in given) { print ($4 + 0 <= to + 0) "\t" $7 }
+    $1 ~ kinds && $3 + 0 >= from + 0 && (($2 + 0) in given) { print ($4 + 0 <= to + 0) "\t" $7 }
   ' "$INFLIGHT_TABLE"
 }
 
@@ -318,15 +318,16 @@ tar_ended() {
 
 # After each tar run of a unit: a run that did not end by itself leaves the
 # folders it was fed at the mode tar makes them with (0700), and nothing later
-# would see it, since a folder is judged by being there. They are kept in
-# unset.paths, for the damaged-file list (not_set): the next run gives them to
+# would see it, since a folder is judged by being there. A symbolic link whose
+# target begins with / or holds .. is an empty file until GNU tar ends, and a
+# link then. Both are kept in unset.paths, for the damaged-file list (not_set): the next run gives them to
 # tar again (r29-2).
 tar_unset() {
   [ ${#SENT_K[@]} -gt 0 ] && is_uint "$TAR_FROM" && ! tar_ended || return 0
-  write_held "$WORK/unset.run" "the list of the folders tar did not set" unset_folders
-  cat "$WORK/unset.run" >>"$WORK/unset.paths" || die_io "could not write the list of the folders tar did not set" "$WORK/unset.paths"
+  write_held "$WORK/unset.run" "the list of the folders and links tar did not finish" unset_rows
+  cat "$WORK/unset.run" >>"$WORK/unset.paths" || die_io "could not write the list of the folders and links tar did not finish" "$WORK/unset.paths"
 }
-unset_folders() { fed_folders 0 | cut -f2-; }
+unset_rows() { fed_rows '^[dl]$' 0 | cut -f2-; }
 
 # A run that ends with a status other than 0 having said no verdict and named
 # no full disk ended where a write failed: under set -e, a write into the work
@@ -3978,7 +3979,7 @@ print_damaged() { # <file of paths> <count> <list path>
   if [ -n "$DEST_FULL" ]; then
     say "NOT RESTORED: $2 path(s) were not written whole, the destination being full, or failed the check. They are listed in $3:"
   elif [ "$UNSET_N" -ge "$2" ]; then
-    say "NOT RESTORED WHOLE: $2 folder(s) may not have their mode, owner and time (NOT SET, above). They are listed in $3:"
+    say "NOT RESTORED WHOLE: $2 folder(s) or link(s) may not be as the archive records them (NOT SET, above). They are listed in $3:"
   elif [ "$NOT_MADE_N" -ge "$2" ]; then
     say "NOT RESTORED: $2 path(s) were not made in the destination (NOT MADE, above). They are listed in $3:"
   else
@@ -4271,13 +4272,14 @@ restore_one() { # <chosen row> <destination>
     else
       say "File check: $CHECK_FAILED of $CHECK_ROWS regular file(s) are missing or differ from the file table."
     fi
+    not_set "$WORK/failed.paths" "$dest"
     others_missing "$table" "$dest" "$WORK/other.missing"
     not_made "$WORK/other.missing" "$WORK/left.out" "$WORK/failed.paths" "$dest"
   else
     note "--no-file-check: the restored files were not checked against the file table."
+    not_set "$WORK/failed.paths" "$dest"
   fi
   INFLIGHT_TABLE=""
-  not_set "$WORK/failed.paths" "$dest"
   sort -u "$WORK/left.out" "$WORK/failed.paths" >"$WORK/damaged.paths"
   local ndam
   ndam=$(wc -l <"$WORK/damaged.paths" | tr -d ' ')
@@ -4301,28 +4303,30 @@ restore_one() { # <chosen row> <destination>
 # The folders, links and special files of table $1 that are not in $2, as
 # their escaped paths, to $3. The per-file check hashes regular files alone;
 # these are judged by being there (HEIR-10: a file system that holds no
-# symbolic link drops one without a word from the check).
+# symbolic link drops one without a word from the check), a link by being a
+# link: a tar that was killed leaves an empty file for some (tar_unset).
 others_missing() { # <table> <destination> <out> [named: the rows are the named paths']
-  local esc
+  local esc kind
   if [ "${4:-}" = named ]; then
     write_held "$WORK/other.rows" "the list of the folders, links and special files named" \
-      awk -F'\t' '$1 !~ /^[fh]$/ { print $7 }' "$1"
+      awk -F'\t' '$1 !~ /^[fh]$/ { print $1 "\t" $7 }' "$1"
   else
     write_held "$WORK/other.rows" "the list of the unit's folders, links and special files" \
-      awk -F'\t' '!/^#/ && $1 != "f" && $1 != "h" { print $7 }' "$1"
+      awk -F'\t' '!/^#/ && $1 != "f" && $1 != "h" { print $1 "\t" $7 }' "$1"
   fi
   fresh_list "$3"
   : >"$3" || die_io "could not write the list of the folders, links and special files not made" "$3"
-  while IFS= read -r esc; do
+  while IFS=$'\t' read -r kind esc; do
     unesc "$esc"
-    if [ ! -e "$2/$REPLY" ] && [ ! -L "$2/$REPLY" ]; then
+    if [ ! -L "$2/$REPLY" ] && { [ "$kind" = l ] || [ ! -e "$2/$REPLY" ]; }; then
       printf '%s\n' "$esc" >>"$3" || die_io "could not write the list of the folders, links and special files not made" "$3"
     fi
   done <"$WORK/other.rows"
 }
 
 # Of the paths in $1 (others_missing's), those not in $2 (the paths of slices
-# left out, or not on this tape) were read whole and tar did not make them:
+# left out, or not on this tape), nor among those a killed tar did not finish
+# (not_set), were read whole and tar did not make them:
 # said as NOT MADE, never as damage on the tape, and added to $3 (the paths
 # that fail the check). With the destination full they are its doing, and
 # said as that.
@@ -4330,7 +4334,7 @@ not_made() { # <others missing> <paths not read> <failed paths> <destination>
   local n
   fresh_list "$WORK/notmade.paths"
   write_held "$WORK/notmade.paths" "the list of the folders, links and special files not made" \
-    awk 'FILENAME == ARGV[1] { left[$0 ""] = 1; next } !(($0 "") in left)' "$2" "$1"
+    awk 'FILENAME == ARGV[1] || FILENAME == ARGV[2] { left[$0 ""] = 1; next } !(($0 "") in left)' "$2" "$WORK/notset.paths" "$1"
   cat "$1" >>"$3" || die_io "the per-file check could not write its list of the files that fail it" "$3"
   [ -z "$DEST_FULL" ] || return 0
   n=$(wc -l <"$WORK/notmade.paths" | tr -d ' ')
@@ -4342,22 +4346,25 @@ not_made() { # <others missing> <paths not read> <failed paths> <destination>
   if [ "$n" -gt 10 ]; then say "  ... and $((n - 10)) more, in the damaged-file list."; fi
 }
 
-# The folders tar was given and killed before it set (unset.paths), but for
+# The folders and links tar was given and killed before it finished
+# (unset.paths), but for
 # those listed already ($WORK/left.out, and $1): said as NOT SET, never as
 # damage on the tape, and added to $1 (the paths that fail the check), so that
 # they are on the damaged-file list and the run is not complete.
 not_set() { # <failed paths> <destination>
   UNSET_N=0
+  fresh_list "$WORK/notset.paths"
+  : >"$WORK/notset.paths"
   [ -s "$WORK/unset.paths" ] || return 0
   sort -u "$WORK/left.out" "$1" >"$WORK/listed.already" || die_io "could not write the list of the paths left out" "$WORK/listed.already"
-  write_held "$WORK/notset.paths" "the list of the folders tar did not set" \
+  write_held "$WORK/notset.paths" "the list of the folders and links tar did not finish" \
     awk 'FILENAME == ARGV[1] { no[$0 ""] = 1; next } !(($0 "") in no)' "$WORK/listed.already" "$WORK/unset.paths"
   UNSET_N=$(wc -l <"$WORK/notset.paths" | tr -d ' ')
   [ "$UNSET_N" -gt 0 ] || return 0
-  cat "$WORK/notset.paths" >>"$1" || die_io "could not write the list of the folders tar did not set" "$1"
+  cat "$WORK/notset.paths" >>"$1" || die_io "could not write the list of the folders and links tar did not finish" "$1"
   UNSET_TOTAL=$((UNSET_TOTAL + UNSET_N))
   UNSET_UNIT_LIST+=("$U_NAME")
-  say "NOT SET: tar was killed before it gave $UNSET_N folder(s) in $(safe_str "$2") the mode, owner and time the archive records (it sets them as it ends):"
+  say "NOT SET: tar was killed before it finished $UNSET_N folder(s) or link(s) in $(safe_str "$2") (as it ends it gives each folder its mode, owner and time, and makes the links whose target begins with / or holds ..):"
   awk "$AWK_INDEX_COMMON"' NR <= 10 { print "  " vis($0) }' "$WORK/notset.paths"
   if [ "$UNSET_N" -gt 10 ]; then say "  ... and $((UNSET_N - 10)) more, in the damaged-file list."; fi
 }
@@ -4857,10 +4864,12 @@ restore_paths() { # <destination> <how>
       say "File check: $CHECK_FAILED of $CHECK_ROWS regular file(s) named are missing or differ from the file table."
     fi
     sort -u "$WORK/left.out" >"$WORK/notread.early"
+    not_set "$WORK/failed.paths" "$dest"
     others_missing "$WORK/wanted.rows" "$dest" "$WORK/other.missing" named
     not_made "$WORK/other.missing" "$WORK/notread.early" "$WORK/failed.paths" "$dest"
   else
     note "--no-file-check: the restored files were not checked against the file table."
+    not_set "$WORK/failed.paths" "$dest"
     # A hard-linked name whose first name is not here is neither made nor
     # checked: nothing else would list it.
     local hk hp
@@ -4871,7 +4880,6 @@ restore_paths() { # <destination> <how>
     done <"$WORK/wanted.rows"
   fi
   INFLIGHT_TABLE=""
-  not_set "$WORK/failed.paths" "$dest"
   # A name made from its first name is whole if the check passed it (a name it
   # failed is in failed.paths and stays).
   sort -u "$WORK/left.out" >"$WORK/notread.paths"
@@ -5314,7 +5322,7 @@ damage_verdicts() { # <verdict|finished|fatal> <damaged> <not made> <decompresso
     units=(${DONE_UNSET_UNIT_LIST[@]+"${DONE_UNSET_UNIT_LIST[@]}"})
   fi
   if [ "$uns" -gt 0 ]; then
-    damage_line "$how" "$uns folder(s)$when may not have the mode, owner and time the archive records: tar was killed before it set them (NOT SET, above). The tape is not at fault for them, and another copy will not help. To set them:"
+    damage_line "$how" "$uns folder(s) or link(s)$when may not be as the archive records them: tar was killed before it finished them (NOT SET, above). The tape is not at fault for them, and another copy will not help. To set them:"
     if [ "$how" = fatal ]; then unset_lines "       " "${units[@]}" >&2; else unset_lines "  " "${units[@]}"; fi
     other="other "
   fi
@@ -5329,8 +5337,8 @@ damage_verdicts() { # <verdict|finished|fatal> <damaged> <not made> <decompresso
   damage_line "$how" "$others ${other}path(s)$of are damaged or left out; restore them from another copy ($repair: give it to --paths-from on a tape that holds the same version).$made_too"
 }
 
-# The command that gives tar again the folders of units $2... it was killed
-# before it set: they are on the damaged-file list of each, which a run goes on
+# The command that gives tar again the folders and links of units $2... it was killed
+# before it finished: they are on the damaged-file list of each, which a run goes on
 # from. It is given with the file check: only that takes a path off the list.
 unset_lines() { # <indent> <unit>...
   local ind=$1 nocheck=$NO_FILE_CHECK with=""
@@ -5342,7 +5350,7 @@ unset_lines() { # <indent> <unit>...
   fi
   if [ "$nocheck" = 1 ]; then with=" without --no-file-check"; fi
   if [ ${#PATHS[@]} -gt 0 ]; then with="${with:+$with and} with --overwrite"; fi
-  printf '%srun the same command again%s: it gives tar those folders again.\n' "$ind" "$with"
+  printf '%srun the same command again%s: it gives tar those again.\n' "$ind" "$with"
 }
 
 # One verdict of damage_verdicts: a RESTORE INCOMPLETE line, or a FATAL's

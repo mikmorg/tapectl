@@ -3832,6 +3832,17 @@ fn sealed_root() -> &'static Tape {
     })
 }
 
+/// [`sealed_root`] with the links GNU tar makes only as it ends.
+fn sealed_root_late_links() -> &'static Tape {
+    static T: OnceLock<Tape> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut shape = Shape::two();
+        shape.root_mode = 0o555;
+        shape.late_links = true;
+        Tape::build(&shape)
+    })
+}
+
 fn running_as_root() -> bool {
     std::process::Command::new("id")
         .arg("-u")
@@ -5799,7 +5810,8 @@ fn a_read_only_parent_of_several_units_is_not_opened_by_overwrite() {
 
 /// A tar whose first run into `dest` is given what `feed` passes of its input
 /// (`cat`: all of it) and is then killed, as the kernel's out-of-memory killer
-/// does: it has made the folders and set none. Every other run is the real tar.
+/// does: it has made the folders and set none, and each link of
+/// [`heir::LATE_LINKS`] is an empty file yet. Every other run is the real tar.
 fn tar_killed_once(h: &Heir, dest: &std::path::Path, feed: &str) {
     let tool = |n: &str| heir::host_tool(n).unwrap().display().to_string();
     h.put_tool(
@@ -5869,14 +5881,17 @@ fn restored_short(
 /// that run is not complete and says why, and the same command again sets them.
 #[test]
 fn a_tar_killed_in_a_continuing_run_leaves_its_folders_on_the_list() {
-    let t = sealed_root();
-    for feed in ["cat", "head -c 204800"] {
+    let t = sealed_root_late_links();
+    for feed in ["head -c 320000", "cat"] {
         let h = Heir::of(t);
         let kb = key(&h, Who::TenantB);
         let dest = h.dest("continued");
         let _w = (Writable(dest.clone()), Writable(h.dest("clean")));
         let (want, _) = restored_short(t, &h, &dest);
         let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+        // A file recorded after the links, so one is short when tar is killed
+        // with the links made and not all of its input read.
+        std::fs::remove_file(dest.join("notes.txt")).unwrap();
         tar_killed_once(&h, &dest, feed);
         let two = h.run(&args);
         assert!(h.fired("tar-killed") > 0, "{feed}: {}", two.all());
@@ -5885,6 +5900,13 @@ fn a_tar_killed_in_a_continuing_run_leaves_its_folders_on_the_list() {
             0o700,
             "{feed}, control: tar set nothing"
         );
+        assert_links_not_made(&dest);
+        if feed == "cat" {
+            let list = damaged_list(&dest);
+            for (path, _) in heir::LATE_LINKS {
+                assert!(list.iter().any(|p| p == path), "{path}: {list:?}");
+            }
+        }
         let three = h.run(&args);
         assert_eq!(three.code, 0, "{feed}: {}", three.all());
         assert!(
@@ -5892,13 +5914,14 @@ fn a_tar_killed_in_a_continuing_run_leaves_its_folders_on_the_list() {
             "{feed}: {}",
             three.all()
         );
+        assert_links_whole(&dest);
         assert_eq!(folders_of(&dest), want, "{feed}: {}", three.all());
         assert!(!dest.join(".tapectl-damaged-files.txt").exists());
         assert_restored_files(t, &dest);
         assert_eq!(two.code, 1, "{feed}: {}", two.all());
         for words in [
-            "NOT SET: tar was killed before it gave ",
-            "another copy will not help. To set them:\n  run the same command again: it gives tar those folders again.",
+            "NOT SET: tar was killed before it finished ",
+            "another copy will not help. To set them:\n  run the same command again: it gives tar those again.",
         ] {
             assert!(two.stdout.contains(words), "{feed}: {words}\n{}", two.all());
         }
@@ -5911,7 +5934,30 @@ fn a_tar_killed_in_a_continuing_run_leaves_its_folders_on_the_list() {
     }
 }
 
+/// Each link of the unit is a link with its recorded target, there or not.
+fn assert_links_whole(at: &std::path::Path) {
+    let plain = ("a-symlink", "bravo-unit-small.txt");
+    for (path, target) in heir::LATE_LINKS.into_iter().chain([plain]) {
+        let got = std::fs::read_link(at.join(path)).unwrap_or_else(|e| {
+            panic!(
+                "{path} is not a link ({e}): {:?}",
+                std::fs::symlink_metadata(at.join(path))
+            )
+        });
+        assert_eq!(got, std::path::Path::new(target), "{path}");
+    }
+}
+
+/// Control: a killed tar left an empty file where each late link belongs.
+fn assert_links_not_made(at: &std::path::Path) {
+    for (path, _) in heir::LATE_LINKS {
+        let m = std::fs::symlink_metadata(at.join(path)).unwrap();
+        assert!(m.is_file() && m.len() == 0, "{path}, control: {m:?}");
+    }
+}
+
 fn assert_restored_files(t: &Tape, at: &std::path::Path) {
+    assert_links_whole(at);
     let got = heir::tree(at);
     for (path, bytes) in unit_files(t, heir::UNIT_B) {
         assert_eq!(got.get(path), Some(bytes), "{path}");
@@ -5922,7 +5968,7 @@ fn assert_restored_files(t: &Tape, at: &std::path::Path) {
 /// it (the command given then is the one with the check).
 #[test]
 fn a_tar_killed_in_a_first_run_leaves_its_folders_on_the_list() {
-    let t = sealed_root();
+    let t = sealed_root_late_links();
     for check in [true, false] {
         let h = Heir::of(t);
         let kb = key(&h, Who::TenantB);
@@ -5932,12 +5978,13 @@ fn a_tar_killed_in_a_first_run_leaves_its_folders_on_the_list() {
         let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&clean)]);
         assert_eq!(o.code, 0, "{}", o.all());
         let want = folders_of(&clean);
-        tar_killed_once(&h, &dest, "head -c 204800");
+        tar_killed_once(&h, &dest, "head -c 320000");
         let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
         let more: &[&str] = if check { &[] } else { &["--no-file-check"] };
         let one = h.run(&[&args[..], more].concat());
         assert!(h.fired("tar-killed") > 0, "{check}: {}", one.all());
         assert_eq!(mode_of(&dest.join("inner")), 0o700, "{check}, control");
+        assert_links_not_made(&dest);
         let two = h.run(&args);
         assert_eq!(two.code, 0, "{check}: {}", two.all());
         assert_eq!(folders_of(&dest), want, "{check}: {}", two.all());
@@ -5956,7 +6003,7 @@ fn a_tar_killed_in_a_first_run_leaves_its_folders_on_the_list() {
 /// was killed is that unit's own, and sets its folders.
 #[test]
 fn a_tar_killed_in_one_unit_of_several_gives_that_units_command() {
-    let t = sealed_root();
+    let t = sealed_root_late_links();
     let h = Heir::of(t);
     let ko = key(&h, Who::Operator);
     let dest = h.dest("several");
@@ -5965,7 +6012,7 @@ fn a_tar_killed_in_one_unit_of_several_gives_that_units_command() {
     let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&clean)]);
     assert_eq!(o.code, 0, "{}", o.all());
     let at = dest.join(heir::UNIT_B);
-    tar_killed_once(&h, &at, "head -c 204800");
+    tar_killed_once(&h, &at, "head -c 320000");
     let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
     assert!(h.fired("tar-killed") > 0, "{}", o.all());
     assert_eq!(o.code, 1, "{}", o.all());
@@ -6010,7 +6057,7 @@ fn continued_and_stopped(t: &Tape, h: &Heir, dest: &std::path::Path, sig: &str) 
 /// the next run is complete with every folder as recorded.
 #[test]
 fn a_continuing_run_that_is_stopped_loses_no_folders_mode() {
-    let t = sealed_root();
+    let t = sealed_root_late_links();
     for sig in ["INT", "HUP", "TERM", "KILL"] {
         let h = Heir::of(t);
         let kb = key(&h, Who::TenantB);
@@ -6065,5 +6112,142 @@ fn a_to_that_cannot_be_made_names_the_folder_that_is_read_only() {
         );
         assert_eq!(h.dd_reads(), Vec::<usize>::new(), "{}", o.all());
         assert_eq!(mode_of(&tv), 0o555);
+    }
+}
+
+/// What tar_unset says of GNU tar, of the host's: with its input still open, a
+/// folder is at 0700 and a link whose target holds `..` or begins with `/` is
+/// an empty file; when the input ends, both are as recorded.
+#[test]
+fn gnu_tar_finishes_folders_and_some_links_as_it_ends() {
+    let tar = heir::host_tool("tar").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let o = std::process::Command::new("bash")
+        .args([
+            "-euc",
+            "mkdir -p s/d o; chmod 755 s/d; echo x >s/d/f; ln -s ../f s/d/up; ln -s /f s/d/abs; ln -s f s/d/in; echo z >s/last\n\
+             \"$1\" -C s --format=pax --no-recursion -b1 -cf a.tar ./d ./d/f ./d/up ./d/abs ./d/in ./last\n\
+             mkfifo p; \"$1\" -x -f - -b1 -C o -p --delay-directory-restore <p & t=$!\n\
+             exec 4>p; head -c -1024 a.tar >&4\n\
+             n=0; until [ -s o/last ] || [ $n -ge 300 ]; do sleep 0.1; n=$((n + 1)); done\n\
+             look() { stat -c '%F %a' o/d; for l in up abs in; do stat -c '%F' o/d/$l; done; }\n\
+             look; exec 4>&-; wait $t; look",
+            "bash",
+        ])
+        .arg(&tar)
+        .current_dir(dir.path())
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "directory 700",
+            "regular empty file",
+            "regular empty file",
+            "symbolic link",
+            "directory 755",
+            "symbolic link",
+            "symbolic link",
+            "symbolic link",
+        ]
+    );
+}
+
+/// r29-8: a link is there when it is a link, whether its target is or not. The
+/// unit's links restored whole and then judged again: a run that goes on from
+/// a list feeds none of them, a missing one is fed alone, an empty file in the
+/// place of one is replaced without --overwrite, and --path gives each back.
+#[test]
+fn a_link_is_present_when_it_is_a_link_whatever_its_target() {
+    let t = sealed_root_late_links();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let dest = h.dest("links");
+    let _w = Writable(dest.clone());
+    let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_links_whole(&dest);
+    let list = dest.join(".tapectl-damaged-files.txt");
+    let head = {
+        // The list's own first line, from a run that leaves one.
+        let other = h.dest("short");
+        let _w = Writable(other.clone());
+        let of = |name: &str| t.units.iter().find(|u| u.name == name).unwrap().slices;
+        let last = t.slice_positions()[of(heir::UNIT_A) + of(heir::UNIT_B) - 1];
+        h.flip(last, 4000);
+        let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&other)]);
+        assert_eq!(o.code, 1, "{}", o.all());
+        h.flip(last, 4000);
+        let text = std::fs::read_to_string(other.join(".tapectl-damaged-files.txt")).unwrap();
+        text.lines().next().unwrap().to_string()
+    };
+    let named: String = heir::LATE_LINKS
+        .iter()
+        .map(|l| format!("{}\n", l.0))
+        .collect();
+    let give = |dest: &std::path::Path| {
+        set_mode(dest, 0o755);
+        std::fs::write(&list, format!("{head}\n{named}")).unwrap();
+    };
+    // Every one is a link: nothing is fed, the dangling one included.
+    give(&dest);
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout.contains("nothing is left to restore"),
+        "{}",
+        o.all()
+    );
+    // Empty files in their places are replaced; so are links that are gone.
+    for gone in [false, true] {
+        give(&dest);
+        for (path, _) in heir::LATE_LINKS {
+            std::fs::remove_file(dest.join(path)).unwrap();
+            if !gone {
+                std::fs::write(dest.join(path), b"").unwrap();
+            }
+        }
+        let o = h.run(&args);
+        assert_eq!(o.code, 0, "{gone}: {}", o.all());
+        assert!(o.stdout.contains("RESTORE COMPLETE"), "{gone}: {}", o.all());
+        assert_links_whole(&dest);
+        assert!(!list.exists(), "{gone}");
+    }
+    // Named, over what is there.
+    let one = h.dest("named");
+    for over in [false, true] {
+        let mut args = vec![
+            "--restore",
+            "--key",
+            &kb,
+            "--to",
+            dstr(&one),
+            "--unit",
+            heir::UNIT_B,
+        ];
+        for (path, _) in heir::LATE_LINKS {
+            args.extend(["--path", path]);
+        }
+        if over {
+            for (path, _) in heir::LATE_LINKS {
+                std::fs::remove_file(one.join(path)).unwrap();
+                std::fs::write(one.join(path), b"").unwrap();
+            }
+            args.push("--overwrite");
+        }
+        let o = h.run(&args);
+        assert_eq!(o.code, 0, "{over}: {}", o.all());
+        for (path, target) in heir::LATE_LINKS {
+            assert_eq!(
+                std::fs::read_link(one.join(path)).unwrap(),
+                std::path::Path::new(target),
+                "{over}: {path}"
+            );
+        }
     }
 }
