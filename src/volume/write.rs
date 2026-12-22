@@ -3810,8 +3810,9 @@ pub fn abort_done_message(label: &str, outcome: &AbortOutcome) -> String {
         ),
         AbortSeal::Unsealed => format!(
             "volume \"{label}\" write session aborted — the session can no longer be \
-             resumed. The cartridge is unsealed and unharmed: `tapectl volume write {label}` \
-             writes this volume again from the beginning, replacing the aborted attempt. The \
+             resumed. As far as the catalog knows the cartridge is unsealed, and it is \
+             unharmed: `tapectl volume write {label}` writes this volume again from the \
+             beginning, replacing the aborted attempt. The \
              staged slices stay pinned until that write or {force}."
         ),
     }
@@ -3867,8 +3868,9 @@ pub(crate) fn abort_consent_facts(
             not_writable_way_on(label, held_as)
         ),
         AbortSeal::Unsealed => format!(
-            "The cartridge is NOT touched: it is left unsealed and physically unharmed. \
-             `tapectl volume write {label}` writes this volume again from the beginning and \
+            "The cartridge is NOT touched: as far as the catalog knows it is left unsealed, \
+             and it is physically unharmed. `tapectl volume write {label}` writes this volume \
+             again from the beginning and \
              replaces the aborted attempt. Erasing it in the drive and `cartridge \
              mark-erased` is the way to give the cartridge up instead. Never degauss an LTO \
              cartridge: that destroys its servo tracks."
@@ -3904,13 +3906,30 @@ pub(crate) fn abort_consent_facts(
         ),
     };
 
-    vec![
-        format!(
-            "volume \"{label}\": {} unfinished write session row(s) ({}), covering {slice_count} \
-             planned slice position(s).",
-            statuses.len(),
-            statuses.join(", ")
-        ),
+    // ATOMIC-4 (#633): a write that died between its seal and the catalog's
+    // record of it left a good sealed tape, which `volume resume` finds and
+    // an aborted session cannot be brought back to. Only an `interrupted`
+    // session is one a resume takes, and only on a write target.
+    let resume_first = (matches!(seal, AbortSeal::Unsealed) && statuses.contains(&"interrupted"))
+        .then(|| {
+            format!(
+                "Try `tapectl volume resume {label}` first, with this volume's cartridge loaded, \
+                 unless a resume has already refused this session for a cause you know to be \
+                 permanent. It continues the write; and since the catalog records no seal, it \
+                 also looks on the tape for one that the write put there just before it stopped, \
+                 and then only reads the tape back. Once this session is given up, a tape sealed \
+                 that way counts as no copy, and only an erase makes the cartridge usable again."
+            )
+        });
+
+    let mut facts = vec![format!(
+        "volume \"{label}\": {} unfinished write session row(s) ({}), covering {slice_count} \
+         planned slice position(s).",
+        statuses.len(),
+        statuses.join(", ")
+    )];
+    facts.extend(resume_first);
+    facts.extend([
         "The session becomes ABORTED. `tapectl volume resume` will not pick it up again unless \
          its seal is recorded AND a clean full verify of this volume is recorded after this \
          abort (ADR-0012, 2026-09-23) — then resume re-enters confirm and never writes. A \
@@ -3918,7 +3937,8 @@ pub(crate) fn abort_consent_facts(
             .to_string(),
         cartridge_fact,
         staging_fact,
-    ]
+    ]);
+    facts
 }
 
 /// An `in_progress` row seen by a command that HOLDS the volume's session
@@ -21305,6 +21325,48 @@ mod tests {
                 assert!(!text.contains("volume write"), "{seal:?}: {text}");
             }
         }
+    }
+
+    /// ATOMIC-4 (#633): a write that stopped between its seal and the
+    /// catalog's record of it leaves a good sealed tape the catalog holds as
+    /// unsealed. `volume resume` finds that seal and only reads the tape back
+    /// (`session::tests::resume_still_seals_when_the_seal_was_never_recorded`);
+    /// after the abort nothing does. So the question names the resume before
+    /// it is answered, for an `interrupted` session, the only one a resume
+    /// takes, and the text printed after the abort names none.
+    #[test]
+    fn abort_consent_with_no_recorded_seal_names_the_resume_to_try_first() {
+        let facts = |statuses: &[&str], seal: &AbortSeal| {
+            abort_consent_facts("L6-0001", statuses, 3, seal, &pinned()).join("\n")
+        };
+        let said = facts(&["interrupted"], &AbortSeal::Unsealed);
+        crate::cli::remedy_commands::assert_names_parsing_commands(
+            &said,
+            &[],
+            &["tapectl volume resume L6-0001"],
+        );
+        let first = said.find("`tapectl volume resume L6-0001`").unwrap();
+        assert!(first < said.find("ABORTED").unwrap(), "{said}");
+        assert!(first < said.find("tapectl volume write").unwrap(), "{said}");
+        // What the catalog does not know it does not state as a fact.
+        assert!(said.contains("the catalog records no seal"), "{said}");
+
+        // A `planned` session wrote nothing and `volume resume` sends it back
+        // here; a volume that is not a write target is refused by it.
+        let planned = facts(&["planned"], &AbortSeal::Unsealed);
+        assert!(
+            !planned.contains("tapectl volume resume L6-0001"),
+            "{planned}"
+        );
+        for held_as in ["retired", "erased", "quarantined"] {
+            let seal = AbortSeal::UnsealedNotWritable {
+                held_as: held_as.into(),
+            };
+            let said = facts(&["interrupted"], &seal);
+            assert!(!said.contains("tapectl volume resume L6-0001"), "{said}");
+        }
+        let done = abort_done_message("L6-0001", &outcome(&AbortSeal::Unsealed));
+        assert!(!done.contains("tapectl volume resume"), "{done}");
     }
 
     /// Review round 9 W2 (ADR-0012 item 359): an unsealed volume the catalog
