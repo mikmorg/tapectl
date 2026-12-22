@@ -2822,7 +2822,11 @@ destination is full" below): the units after it are reported `not attempted
 (the destination filled at unit "<name>")`. So does "stop" at a cartridge
 prompt, or a signal (Ctrl-C, a hangup): the units after it are reported `not
 attempted (the restore was stopped at unit "<name>")`; continue with the command
-printed under the unit that stopped, adding the units after it.
+printed under the unit that stopped, adding the units after it. A signal that
+comes before the first unit is begun (while the drive loads, or the tape's first
+file is read) stops the pass there: every unit is reported `not attempted (the
+restore was stopped before any unit was begun)`, nothing is written and no
+`restores` row is recorded; run the same command again.
 
 A unit that cannot be planned at all (see the sections above) is known before the
 drive is opened. It is listed `FAILED` with its reason, first in the report, and
@@ -3187,8 +3191,9 @@ of the three ends, and `quit` at a cartridge prompt, print instead the command t
 on: the unit the run stopped in and the units after it, which it did not begin, as
 `--unit NAME --unit NEXT … --to DIR` (`--unit NAME --to DIR/NAME` when no unit is left
 after it), with the options of the run (`--version`, `--work`, `--no-space-check`,
-`--any-filesystem`, `--no-file-check`) and with `--overwrite` only when the unit's
-directory holds no damaged-file list. It is quoted for the shell, so a `--to` with a space
+`--any-filesystem`, `--no-file-check`), with `TAPE_DEVICE=…` in front when the run's
+device is not `/dev/nst0`, and with `--overwrite` only when the unit's directory holds
+no damaged-file list. It is quoted for the shell, so a `--to` with a space
 pastes as it is; a path that holds a control byte is not printed, and the script says so.
 Run it as printed, with your key for `KEY`. A unit the run finished whose files were
 damaged on the tape is named again after it, with `--paths-from`, so a later full disk
@@ -3206,7 +3211,7 @@ follow the command the verdict prints for the units that did not come out whole.
 ```text
 FATAL: <dir> is not empty and holds no damaged-file list, so it is not an earlier run of this unit that stopped short. Restore into an empty or new directory, or give --overwrite to replace files that are there.
        The unit(s) left to restore here: <unit> (its directory holds a damaged-file list), <unit> (not begun). To go on with them:
-       ./RESTORE.sh --restore --key KEY --unit <unit> --unit <unit> --to <dir>
+       bash ./RESTORE.sh --restore --key KEY --unit <unit> --unit <unit> --to <dir>
 FATAL: <dir> is not empty, and the damaged-file list in it is not this unit's and version's. Restore into an empty or new directory, or give --overwrite to replace files that are there.
 ```
 
@@ -3255,6 +3260,21 @@ Only the listed paths are restored (and overwritten). A tape of another version 
 never a source. A unit continued on another cartridge asks for the next cartridge at
 its own prompt, where `done` goes on with what the cartridges so far hold.
 
+### RESTORE.sh: `NOT SET: tar was killed before it finished … folder(s), link(s) or special file(s) …`
+
+```text
+RESTORE INCOMPLETE: <n> folder(s), link(s) or special file(s) may not be as the archive records them: tar was killed before it finished them (NOT SET, above). The tape is not at fault for them, and another copy will not help. To set them:
+  run the same command again: it gives tar those again.
+```
+
+`tar` makes a folder at mode 0700 and sets its mode, owner and time as `tar` itself ends.
+A symbolic link whose target begins with `/` or holds `..` is an empty file until then. A
+`tar` that was killed (by the system when memory ran out, or by hand) does neither. The
+files may be whole. The folders, links and special files are on the damaged-file list, so
+run what the script prints: it gives `tar` those again. After a restore of several units it
+prints the command for the unit concerned. After a run with `--no-file-check` it also says
+that nothing told which files are whole: the command without that flag does.
+
 ### RESTORE.sh: `NOTE: this cartridge is a tapectl volume of Layout 2`
 
 ```text
@@ -3279,6 +3299,22 @@ printed last. The check after the restore (every file hashed on disk
 against the file table) fails the run as `INCOMPLETE` and names any file that is still
 wrong. The repair, `--paths-from LIST`, refuses a directory whose damaged-file list is
 not that unit's and version's.
+
+### RESTORE.sh: `cannot make a work directory in …: the folder is not writable by this user`
+
+```text
+FATAL: cannot make a work directory in /restore: the folder is not writable by this user, so give another --to, or make it writable first (chmod u+wx, by its owner).
+```
+
+Said before anything is read from the tape, when `--to` is a folder you may not write
+(with `--work DIR`, only when it is another user's: `cannot restore into …`; one of
+your own then ends a restore of several units at the first, `cannot create DIR/NAME in
+DIR: the folder is not writable by this user`). Give another `--to`, or make it
+writable; a folder of the unit ends at the mode the archive records all the same. Without
+`--work`, the one `--to` without owner write that the script opens itself is the root of
+a unit it restored short, with the damaged-file list still in it. With `--work`
+elsewhere it opens one of your own for a restore of one unit too. Either way it gives
+the folder its mode back at the end, or the one the archive records.
 
 ### RESTORE.sh: `--path`: `… is already in <dest>`
 
@@ -3329,7 +3365,8 @@ it). The script checks that it may read the device before it runs `mt`, so the
 same words come whichever `mt` is installed (GNU cpio's refuses `setblk` before it
 opens the device, and would otherwise end in "nothing can be read"). Add the user to it (`sudo usermod -aG tape $USER`, then log out and in
 again), or run the script under sudo with your `PATH` kept:
-`sudo env PATH="$PATH" TAPE_DEVICE=/dev/nst0 ./RESTORE.sh …`. sudo replaces
+`sudo env PATH="$PATH" TAPE_DEVICE=/dev/nst0 bash RESTORE.sh …` (with `bash`, as
+the script prints it: a RESTORE.sh read off the tape has no execute bit). sudo replaces
 `PATH` with the system's, which drops a newer `age` put first on it (the Heir
 Kit's); every refusal about `age` under sudo says so.
 

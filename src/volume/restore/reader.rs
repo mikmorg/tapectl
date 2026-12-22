@@ -58,6 +58,12 @@ use crate::volume::restore_record::TarReport;
 /// A tar block.
 const BLOCK: u64 = 512;
 
+/// Why a folder is lost though it is there: tar sets a folder's mode, owner
+/// and time as it ends (`--delay-directory-restore`), and this run of it was
+/// killed. [`super::fill`] knows the reason by these words.
+pub(super) const FOLDER_NOT_SET: &str =
+    "tar was killed before it set the folder's mode, owner and time";
+
 /// What one read of members is given.
 pub(super) struct Job<'a> {
     pub unit_name: &'a str,
@@ -143,6 +149,9 @@ struct Reading<'j, 'a> {
     fed: Vec<usize>,
     /// Reports of tar runs that ended, the last being the one recorded.
     runs: Vec<TarReport>,
+    /// How many of `fed` came before the tar run in progress: the rest are
+    /// what that run was given.
+    run_from: usize,
     /// Which of `runs` (by index) tapectl closed itself at a damaged slice,
     /// in the middle of a member ([`Self::abort_run`]): the cut ends tar's
     /// run without its end blocks, so tar says "Unexpected EOF" and exits
@@ -342,6 +351,7 @@ impl<'j, 'a> Reading<'j, 'a> {
                 self.opened.open_tree(self.job.dest);
             }
             self.tar = Some(TarRun::spawn(self.job)?);
+            self.run_from = self.fed.len();
         }
         let tar = self.tar.as_mut().expect("just started");
         match tar.stdin.as_mut().map(|s| s.write_all(bytes)) {
@@ -351,7 +361,7 @@ impl<'j, 'a> Reading<'j, 'a> {
                 // destination. Its own words say why.
                 let report = self.tar.take().expect("open").close(false);
                 let said = String::from_utf8_lossy(&report.stderr).trim().to_string();
-                self.runs.push(report);
+                self.ended(report);
                 self.deaths += 1;
                 if self.deaths >= 3 {
                     return Err(TapectlError::Other(format!(
@@ -369,6 +379,22 @@ impl<'j, 'a> Reading<'j, 'a> {
         }
     }
 
+    /// Record a tar run that ended. One that was killed set no folder it was
+    /// given (tar does that as it ends, and not before): each is lost, or
+    /// the check on disk, which can only see that it is a folder, would let
+    /// the restore succeed over folders left at 0700.
+    fn ended(&mut self, report: TarReport) {
+        if was_killed(&report) {
+            for k in self.run_from..self.fed.len() {
+                let m = self.members()[self.fed[k]];
+                if m.kind == Kind::Folder {
+                    self.lose(m, FOLDER_NOT_SET);
+                }
+            }
+        }
+        self.runs.push(report);
+    }
+
     /// End the tar run in progress with its two end-of-archive blocks.
     fn end_run(&mut self) {
         if let Some(mut t) = self.tar.take() {
@@ -376,7 +402,8 @@ impl<'j, 'a> Reading<'j, 'a> {
                 .stdin
                 .as_mut()
                 .map(|s| s.write_all(&[0u8; 2 * BLOCK as usize]));
-            self.runs.push(t.close(true));
+            let report = t.close(true);
+            self.ended(report);
         }
     }
 
@@ -385,7 +412,8 @@ impl<'j, 'a> Reading<'j, 'a> {
     fn abort_run(&mut self, m: &Row) {
         if let Some(t) = self.tar.take() {
             self.cut_runs.push(self.runs.len());
-            self.runs.push(t.close(false));
+            let report = t.close(false);
+            self.ended(report);
         }
         // Never anything outside the destination (#606 C-2): a path the writer
         // never makes is left alone (the catalog read refuses one before a
@@ -664,6 +692,7 @@ pub(super) fn run(
         next: 0,
         fed: Vec::new(),
         runs: Vec::new(),
+        run_from: 0,
         unavailable: BTreeMap::new(),
         deaths: 0,
         cut_runs: Vec::new(),
@@ -822,6 +851,12 @@ pub(super) fn run(
         root,
         skipped: !reading.unavailable.is_empty() || !job.unheld.is_empty(),
     })
+}
+
+/// Whether tar did not end by itself: on a signal, or with the status above
+/// 128 a wrapper in tar's place reports one with (GNU tar's own are 0 to 2).
+fn was_killed(report: &TarReport) -> bool {
+    report.exit_code.is_none_or(|c| c > 128)
 }
 
 /// Whether a run tapectl cut ended as the cut alone ends it: exit status 2
@@ -1006,8 +1041,13 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Option<JoinHandle<Vec<u8>
 impl TarRun {
     /// tar's command line for an extract (§7.1, determined): the numeric
     /// owners, the permissions, the extended attributes and ACLs as the
-    /// stream has them, and old files kept (or overwritten when the restore
-    /// was given `--overwrite`). Never `--ignore-zeros`, never
+    /// stream has them, each folder's mode and time set as tar ends, and old
+    /// files kept (or overwritten when the restore was given `--overwrite`).
+    /// The stream is in byte order, so a sibling can stand between a folder
+    /// and what is in it (`z`, `z.txt`, `z/h`): without
+    /// `--delay-directory-restore` GNU tar is done with `z` at `z.txt`, and
+    /// `z/h` then moves its time, or cannot be made in it (a folder recorded
+    /// without owner write, an ordinary user). Never `--ignore-zeros`, never
     /// `--absolute-names`.
     fn args(dest: &Path, overwrite: bool) -> Vec<String> {
         vec![
@@ -1018,6 +1058,7 @@ impl TarRun {
             "--preserve-permissions".into(),
             "--xattrs".into(),
             "--acls".into(),
+            "--delay-directory-restore".into(),
             if overwrite {
                 "--overwrite".into()
             } else {

@@ -793,6 +793,24 @@ fn incomplete(
             notes.filled.len()
         ));
     }
+    let not_set = lost
+        .values()
+        .filter(|why| why.starts_with(super::reader::FOLDER_NOT_SET))
+        .count();
+    if not_set > 0 {
+        lines.push(match &ex.placed_in {
+            Some(_) => "  Run the same command again.".to_string(),
+            None => format!(
+                "  {not_set} folder(s) are there without their recorded mode, owner and time: \
+                 run the same command again{} and they are set.",
+                if ex.overwrite {
+                    ""
+                } else {
+                    " with --overwrite"
+                }
+            ),
+        });
+    }
     let what_stays = match &ex.placed_in {
         Some(dir) => format!(
             "Nothing was placed in {}: the file did not pass, and the scratch directory it was \

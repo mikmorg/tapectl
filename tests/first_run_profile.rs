@@ -1693,7 +1693,7 @@ fn step_11_a_failing_unit_discover_prints_its_note_on_a_from_11_run() {
     );
     assert!(
         out.contains(&format!(
-            "(unit discover found nothing — check watch_roots in {}/config.toml)",
+            "(unit discover did not adopt every folder: its error lines above say which and why; it scans watch_roots in {}/config.toml)",
             home.display()
         )),
         "the note names the config: {out}"

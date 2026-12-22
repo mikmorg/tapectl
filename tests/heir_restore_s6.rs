@@ -3832,6 +3832,17 @@ fn sealed_root() -> &'static Tape {
     })
 }
 
+/// [`sealed_root`] with the links GNU tar makes only as it ends.
+fn sealed_root_late_links() -> &'static Tape {
+    static T: OnceLock<Tape> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut shape = Shape::two();
+        shape.root_mode = 0o555;
+        shape.late_links = true;
+        Tape::build(&shape)
+    })
+}
+
 fn running_as_root() -> bool {
     std::process::Command::new("id")
         .arg("-u")
@@ -4164,6 +4175,7 @@ fn under_sudo_the_age_refusals_say_how_to_keep_path() {
     let o = h.run_with(&args, &[("SUDO_USER", "heir")]);
     assert_eq!(o.code, 1, "{}", o.all());
     assert!(o.stderr.contains("sudo env PATH=\"$PATH\""), "{}", o.stderr);
+    assert_sudo_runs_bash(&o.stderr);
     // Without sudo, no word of it.
     let o = h.run(&args);
     assert!(!o.stderr.contains("sudo env PATH"), "{}", o.stderr);
@@ -4254,24 +4266,33 @@ fn zstd_failing_after(h: &Heir, pass: usize) {
     );
 }
 
-/// The words of the command a verdict prints after `--restore`, with KEY
-/// given as `key`.
-fn printed_command(line: &str, key: &str) -> Vec<String> {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    let at = words
-        .iter()
-        .position(|w| *w == "--restore")
-        .unwrap_or_else(|| panic!("no command in {line:?}"));
-    words[at..]
-        .iter()
-        .map(|w| {
-            if *w == "KEY" {
-                key.to_string()
-            } else {
-                w.to_string()
-            }
-        })
-        .collect()
+/// Run a command RESTORE.sh printed as an heir pastes it, in the folder the
+/// script is in: the line exactly as printed, read by a shell, with `KEY` the
+/// key file and nothing else changed or added (r27-delta heir-verdict-3: a
+/// helper that put `bash` in front hid that the script did not).
+fn run_printed(h: &Heir, line: &str, key: &str) -> heir::Out {
+    std::fs::create_dir_all(h.root.path().join("tmp")).unwrap();
+    let line = line
+        .trim()
+        .replacen(" --key KEY", &format!(" --key {key}"), 1);
+    let o = std::process::Command::new("timeout")
+        .args(["240", "bash", "-c", &line])
+        .current_dir(h.root.path())
+        .env_clear()
+        .env("PATH", h.bin())
+        .env("HOME", h.root.path())
+        .env("TMPDIR", h.root.path().join("tmp"))
+        .env("FAKE_TAPE", h.root.path().join("state"))
+        .env("FAKE_FILES", h.root.path().join("files"))
+        .env("TAPE_DEVICE", "/dev/nst0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    heir::Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    }
 }
 
 /// r24-delta heir-sh-1: a restore of several units (`--all`) whose second
@@ -4324,9 +4345,7 @@ fn a_decompressor_verdict_in_a_restore_of_several_names_the_unit_and_its_way_on(
     );
     // The command it printed, with a zstd that works.
     h.link_tool("zstd", &heir::host_tool("zstd").unwrap());
-    let args = printed_command(command, &ko);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let o = h.run(&args);
+    let o = run_printed(&h, command, &ko);
     assert_eq!(o.code, 0, "the printed command: {}", o.all());
     assert!(
         !dest
@@ -4382,7 +4401,9 @@ fn a_decompressor_verdict_counts_only_its_own_paths() {
     );
 }
 
-/// The UX4-3 text: the user's access, never the tape.
+/// The UX4-3 text: the user's access, never the tape. Its sudo line runs the
+/// script with `bash`, so it works when the script was started as `bash
+/// RESTORE.sh` (r25-delta heir-res-2).
 fn assert_tape_group_text(o: &heir::Out) {
     assert!(
         o.stderr.contains("group")
@@ -4391,6 +4412,7 @@ fn assert_tape_group_text(o: &heir::Out) {
         "{}",
         o.stderr
     );
+    assert_sudo_runs_bash(&o.stderr);
     assert!(
         !o.stderr.contains("both ends of the tape are damaged")
             && !o.stderr.contains("the device is the problem"),
@@ -4660,4 +4682,1705 @@ fn an_age_that_may_not_run_names_the_execute_bit() {
         o.stderr
     );
     assert!(!o.stderr.contains("DAMAGED"), "{}", o.stderr);
+}
+
+/// r25-delta heir-res-2: every `sudo env PATH="$PATH" ...` the script prints
+/// runs it as `bash SCRIPT`, which works however the script was started (as
+/// `bash RESTORE.sh`, with no execute bit, `sudo ... RESTORE.sh` is not found).
+fn assert_sudo_runs_bash(stderr: &str) {
+    let hints: Vec<&str> = stderr
+        .match_indices("sudo env PATH=")
+        .map(|(at, _)| stderr[at..].lines().next().unwrap())
+        .collect();
+    assert!(!hints.is_empty(), "{stderr}");
+    for hint in hints {
+        let after = hint
+            .split_once("TAPE_DEVICE=")
+            .map(|(_, rest)| rest)
+            .unwrap_or_else(|| panic!("{hint}"));
+        let words: Vec<&str> = after.split_whitespace().collect();
+        assert!(
+            words.len() > 2 && words[1] == "bash" && words[2].ends_with("RESTORE.sh"),
+            "{hint}"
+        );
+    }
+}
+
+/// A permission-denied mt (UX4-3) under the heir's usual start, `bash
+/// RESTORE.sh` from the script's own folder: the sudo line names `bash
+/// RESTORE.sh` (r25-delta heir-res-2).
+#[test]
+fn the_tape_group_hint_runs_the_script_with_bash() {
+    let t = two();
+    let h = Heir::of(t);
+    h.put_tool(
+        "mt",
+        "#!/bin/sh\ncase \"$*\" in *--version*) echo 'mt-st v. 1.7'; exit 0 ;; esac\necho '/dev/nst0: Permission denied' >&2\nexit 1\n",
+    );
+    let o = h.run(&["--info"]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_tape_group_text(&o);
+}
+
+// ---- review 15 r25-delta: the heir fixes (ADR-0012 item 367) ----
+
+/// A zstd that fails as one missing its library does for its first `fail`
+/// runs, and is the host's after.
+fn zstd_failing_first(h: &Heir, fail: usize) {
+    let real = heir::host_tool("zstd").expect("zstd is needed");
+    let count = h.root.path().join("zstd.count");
+    h.put_tool(
+        "zstd",
+        &format!(
+            "#!/bin/sh\nn=0\n[ -f '{c}' ] && read n <'{c}'\necho $((n + 1)) >'{c}'\n\
+             if [ \"$n\" -ge {fail} ]; then exec '{r}' \"$@\"; fi\n\
+             echo 'zstd: error while loading shared libraries: libzstd.so.1' >&2\nexit 127\n",
+            c = count.display(),
+            r = real.display(),
+        ),
+    );
+}
+
+fn slices_of(t: &Tape, unit: &str) -> usize {
+    t.units.iter().find(|u| u.name == unit).unwrap().slices
+}
+
+/// What a stopped restore of several says of unit A, whose every slice the
+/// decompressor failed on here, when A finished and B stopped the run: the
+/// decompressor's verdict (named, A's paths counted, never "another copy"),
+/// and the command that goes on with A alone. `text` is where the stop's
+/// verdicts are (stdout for a full destination, stderr for a FATAL).
+fn assert_finished_decompressor_verdict(text: &str, dest: &std::path::Path, all: &str) -> String {
+    let a_paths = damaged_list(&dest.join(heir::UNIT_A)).len();
+    assert!(a_paths > 0, "control: {} left a list: {all}", heir::UNIT_A);
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| {
+            l.contains(&format!(
+                "{a_paths} path(s) of unit(s) {}, which this run finished before it stopped, \
+                 are left out because the decompressor (zstd) failed on this computer",
+                heir::UNIT_A
+            ))
+        })
+        .unwrap_or_else(|| panic!("no decompressor verdict for {}: {all}", heir::UNIT_A));
+    assert!(
+        lines[at].contains("another copy will not help"),
+        "{}",
+        lines[at]
+    );
+    for l in &lines {
+        assert!(
+            !(l.contains(heir::UNIT_A) && l.contains("restore them from another copy")),
+            "{} is not the tape's: {l}\n{all}",
+            heir::UNIT_A
+        );
+    }
+    let command = lines[at + 1].trim().to_string();
+    let want = format!(
+        " --restore --key KEY --unit {} --to {}",
+        heir::UNIT_A,
+        dest.join(heir::UNIT_A).display()
+    );
+    assert!(command.ends_with(&want), "{want}\n{command}\n{all}");
+    command
+}
+
+/// r25-delta heir-sh-1: a restore of several (`--all`) whose first unit's
+/// decompressor fails here, stopped by a full destination in the second: the
+/// end still gives the first unit the decompressor's verdict and the command
+/// that goes on with it (never "restore them from another copy", which fails
+/// the same way), and that command, with a zstd that works and room, finishes
+/// it.
+#[test]
+fn a_full_destination_after_a_decompressor_unit_keeps_its_verdict_and_way_on() {
+    let t = two_zstd();
+    let h = Heir::of(t);
+    zstd_failing_first(&h, slices_of(t, heir::UNIT_A));
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("full-after");
+    let fault = faults::destination_full(&dest.join(heir::UNIT_B));
+    h.inject(&fault);
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    h.assert_fired(&fault, "the destination fills in the second unit");
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stdout.contains(&format!(
+            "RESTORE INCOMPLETE: the destination {} is full",
+            dest.join(heir::UNIT_B).display()
+        )),
+        "{}",
+        o.all()
+    );
+    let command = assert_finished_decompressor_verdict(&o.stdout, &dest, &o.all());
+    h.link_tool("zstd", &heir::host_tool("zstd").unwrap());
+    h.link_tool("tar", &heir::host_tool("tar").unwrap());
+    let o = run_printed(&h, &command, &ko);
+    assert_eq!(o.code, 0, "the printed command: {}", o.all());
+    assert!(
+        !dest
+            .join(heir::UNIT_A)
+            .join(".tapectl-damaged-files.txt")
+            .exists(),
+        "{}",
+        o.all()
+    );
+}
+
+/// r25-delta heir-sh-1: the same when a FATAL stops the second unit (the work
+/// directory, on the destination's disk, cannot take a slice): the FATAL's
+/// "Also:" line gives the first unit the decompressor's verdict and the
+/// command that goes on with it.
+#[test]
+fn a_fatal_after_a_decompressor_unit_keeps_its_verdict_and_way_on() {
+    let t = two_zstd();
+    let h = Heir::of(t);
+    zstd_failing_first(&h, slices_of(t, heir::UNIT_A));
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("fatal-after");
+    let real = heir::host_tool("tee").unwrap();
+    h.put_tool(
+        "tee",
+        &format!(
+            "#!/bin/bash\ncase \"$1\" in\n  *{plain})\n    if [ -d {b} ]; then\n      echo x >>\"$FAKE_TAPE/fired.r25-tee\"\n      cat >/dev/null\n      echo \"tee: $1: No space left on device\" >&2\n      exit 1\n    fi ;;\nesac\nexec {real} \"$@\"\n",
+            plain = faults::work::PLAIN_CUT,
+            b = dest.join(heir::UNIT_B).display(),
+            real = real.display()
+        ),
+    );
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    assert!(h.fired("r25-tee") > 0, "the fault never acted: {}", o.all());
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(o.stderr.contains("FATAL: "), "{}", o.all());
+    let at = o
+        .stderr
+        .find("       Also: ")
+        .unwrap_or_else(|| panic!("no Also: line: {}", o.all()));
+    assert_finished_decompressor_verdict(&o.stderr[at..], &dest, &o.all());
+}
+
+/// Unit B with a folder of hard links (names about 220 bytes long, so that
+/// some lie in a later slice than their first name), compressed with zstd.
+fn links_zstd() -> &'static Tape {
+    static T: OnceLock<Tape> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut shape = Shape::two();
+        shape.compression = "zstd";
+        shape.links = 60;
+        Tape::build(&shape)
+    })
+}
+
+/// r25-delta heir-sh-2: `--path` of a hard-linked name and its first name,
+/// the first name's slice failing in the decompressor here and the link's
+/// slice whole: tar cannot make the link either, and the path run counts it
+/// as the decompressor's, as a whole-unit run does, never as "restore them
+/// from another copy".
+#[test]
+fn a_hard_link_whose_first_name_the_decompressor_lost_is_counted_as_its() {
+    let t = links_zstd();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let o = h.run(&["--list", "--key", &kb, "--unit", heir::UNIT_B]);
+    let slice_of = |needle: &str| -> Vec<(usize, String)> {
+        o.stdout
+            .lines()
+            .filter(|l| l.contains(needle))
+            .map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                let path = w.iter().find(|x| x.contains(needle)).unwrap().to_string();
+                (w[1].parse().unwrap(), path)
+            })
+            .collect()
+    };
+    let (first_slice, first) = slice_of("zz-links/0-first-")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("{}", o.all()));
+    let (link_slice, link) = slice_of("zz-links/link-")
+        .pop()
+        .unwrap_or_else(|| panic!("{}", o.all()));
+    assert!(
+        link_slice > first_slice,
+        "control: a link lies in a later slice ({link_slice}) than its first name ({first_slice})"
+    );
+    zstd_failing_first(&h, 1);
+    let dest = h.dest("links");
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &kb,
+        "--unit",
+        heir::UNIT_B,
+        "--path",
+        &first,
+        "--path",
+        &link,
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let listed = damaged_list(&dest);
+    assert!(
+        listed.contains(&first) && listed.contains(&link),
+        "control: both are on the list: {listed:?}\n{}",
+        o.all()
+    );
+    let verdicts: Vec<&str> = o
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with("RESTORE INCOMPLETE"))
+        .collect();
+    assert!(
+        verdicts.iter().any(|v| v.starts_with(&format!(
+            "RESTORE INCOMPLETE: 2 path(s) of unit(s) {} are left out because the decompressor (zstd)",
+            heir::UNIT_B
+        ))),
+        "{verdicts:#?}\n{}",
+        o.all()
+    );
+    assert!(
+        !verdicts
+            .iter()
+            .any(|v| v.contains("restore them from another copy")),
+        "{verdicts:#?}"
+    );
+}
+
+/// r25-delta heir-res-1: as a user who is not root, a run that continues a
+/// unit restored into --to itself, whose root is recorded read-only (0555,
+/// given back by the first run), makes its work directory there, continues
+/// from the damaged-file list, and leaves the root at its recorded mode.
+#[test]
+fn a_rerun_into_a_root_recorded_read_only_continues_and_reseals() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = sealed_root();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let run = large_run(t, &h, &kb);
+    h.flip(run[1], 4000);
+    let dest = h.dest("sealed-rerun");
+    let _w = Writable(dest.clone());
+    let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+    let o = h.run(&args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    let mode = || std::fs::metadata(&dest).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(), 0o555, "control: the root is sealed: {}", o.all());
+    assert!(!damaged_list(&dest).is_empty(), "{}", o.all());
+    // The slice whole again (the flip undone), the same command.
+    h.flip(run[1], 4000);
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+    let large = format!("{}-large.bin", heir::UNIT_B);
+    let (_, bytes) = unit_files(t, heir::UNIT_B)
+        .iter()
+        .find(|(p, _)| *p == large)
+        .unwrap();
+    assert_eq!(heir::tree(&dest).get(&large), Some(bytes), "{}", o.all());
+    assert!(
+        !dest.join(".tapectl-damaged-files.txt").exists(),
+        "{}",
+        o.all()
+    );
+    assert_eq!(mode(), 0o555, "the root ends at its recorded mode");
+    let left: Vec<_> = std::fs::read_dir(&dest)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tapectl-work"))
+        .collect();
+    assert!(left.is_empty(), "no work directory is left: {}", o.all());
+}
+
+// ---- review 15 r27-delta: the last heir fixes before 2.5.0 ----
+
+fn mode_of(p: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+}
+
+fn set_mode(p: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// r27-delta heir-verdict-1: a `--to` this user cannot write, which no earlier
+/// run of a unit left, is refused before anything is read from the tape and is
+/// not opened: empty, or holding files and given `--overwrite`. (It was
+/// opened, and the first unit's end closed it on the second.)
+#[test]
+fn a_to_this_user_cannot_write_is_refused_before_the_tape_is_read() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = two();
+    for (name, held) in [("ro-empty", false), ("ro-held", true)] {
+        let h = Heir::of(t);
+        let ko = key(&h, Who::Operator);
+        let dest = h.dest(name);
+        let _w = Writable(dest.clone());
+        let mut args = vec!["--restore", "--key", &ko, "--all", "--to", dstr(&dest)];
+        if held {
+            std::fs::write(dest.join("mine.txt"), "mine").unwrap();
+            args.push("--overwrite");
+        }
+        set_mode(&dest, 0o555);
+        let o = h.run(&args);
+        assert_eq!(o.code, 1, "{name}: {}", o.all());
+        assert!(
+            o.stderr.contains(&format!(
+                "FATAL: cannot make a work directory in {}: the folder is not writable by this user",
+                dest.display()
+            )),
+            "{name}: {}",
+            o.all()
+        );
+        assert_eq!(h.dd_reads(), Vec::<usize>::new(), "{name}: {}", o.all());
+        assert_eq!(mode_of(&dest), 0o555, "{name}: not opened");
+        let left = std::fs::read_dir(&dest).unwrap().count();
+        assert_eq!(left, usize::from(held), "{name}: nothing is made in it");
+    }
+}
+
+/// r27-delta heir-verdict-1: the damaged-file list of a unit restored short
+/// into a read-only root is evidence for that folder as the parent of several
+/// units too. It is opened for each of them, and ends at the mode it had.
+#[test]
+fn several_units_into_a_read_only_root_with_a_list_are_all_restored() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = sealed_root();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let run = large_run(t, &h, &kb);
+    h.flip(run[1], 4000);
+    let dest = h.dest("sealed-parent");
+    let _w = Writable(dest.clone());
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&dest)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_eq!(mode_of(&dest), 0o555, "control: the root is sealed");
+    assert!(!damaged_list(&dest).is_empty(), "control: a list is in it");
+    h.flip(run[1], 4000);
+    let ko = key(&h, Who::Operator);
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE: 2 unit(s)"),
+        "{}",
+        o.all()
+    );
+    for unit in [heir::UNIT_A, heir::UNIT_B] {
+        let got = heir::tree(&dest.join(unit));
+        for (path, bytes) in unit_files(t, unit) {
+            assert_eq!(got.get(path), Some(bytes), "{unit}/{path}: {}", o.all());
+        }
+        assert_eq!(mode_of(&dest.join(unit)), 0o555, "{unit}'s recorded mode");
+    }
+    assert_eq!(mode_of(&dest), 0o555, "the parent ends at the mode it had");
+}
+
+/// r27-delta heir-perm-2: `--overwrite` of another unit version (its root
+/// recorded writable) over one restored short with a read-only root: the root
+/// ends at the mode tar just set, the recorded one, never at the mode it had
+/// before the run.
+#[test]
+fn a_root_mode_tar_has_set_is_not_laid_over_by_the_one_before_the_run() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let old = sealed_root();
+    let h = Heir::of(old);
+    let kb = key(&h, Who::TenantB);
+    let run = large_run(old, &h, &kb);
+    h.flip(run[1], 4000);
+    let dest = h.dest("overwritten");
+    let _w = Writable(dest.clone());
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&dest)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_eq!(mode_of(&dest), 0o555, "control: the root is sealed");
+    assert!(!damaged_list(&dest).is_empty(), "control: a list is in it");
+    let new = Heir::of(two());
+    let o = new.run(&[
+        "--restore",
+        "--key",
+        &key(&new, Who::TenantB),
+        "--overwrite",
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+    assert_eq!(mode_of(&dest), heir::ROOT_MODE, "{}", o.all());
+}
+
+/// r27-delta heir-perm-2, the older sibling: with `--work` on another
+/// directory and `--overwrite`, the root and a folder of the unit that were
+/// read-only before the run end at their recorded modes; a folder the unit
+/// does not hold keeps the one it had.
+#[test]
+fn folders_tar_was_given_end_at_their_recorded_modes_and_others_keep_theirs() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = two();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let dest = h.dest("over");
+    let work = h.dest("over-work");
+    let _w = Writable(dest.clone());
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&dest)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let inner = dest.join("inner");
+    let recorded = mode_of(&inner);
+    assert_ne!(recorded, 0o555, "control: the folder is recorded writable");
+    let mine = dest.join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    for p in [&mine, &inner, &dest] {
+        set_mode(p, 0o555);
+    }
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &kb,
+        "--overwrite",
+        "--work",
+        dstr(&work),
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+    assert_eq!(mode_of(&dest), heir::ROOT_MODE, "the root");
+    assert_eq!(mode_of(&inner), recorded, "a folder of the unit");
+    assert_eq!(mode_of(&mine), 0o555, "a folder that is not the unit's");
+}
+
+/// r27-delta heir-verdict-3: started as `bash RESTORE.sh` in its own folder
+/// (no execute bit, the folder not on PATH), every command the script prints
+/// for the heir starts `bash RESTORE.sh`, and one pasted as printed runs.
+#[test]
+fn a_script_started_by_its_bare_name_prints_commands_that_run() {
+    let t = two();
+    let h = Heir::of(t);
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("bare");
+    let bare = |args: &str| run_printed(&h, &format!("bash RESTORE.sh {args}"), &ko);
+    let o = bare("--find-envelope --key KEY");
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout
+            .contains("run: bash RESTORE.sh --restore --key KEY --to DIR"),
+        "{}",
+        o.all()
+    );
+    // The paths are in the tenants' envelopes alone.
+    let kb = key(&h, Who::TenantB);
+    let o = run_printed(&h, "bash RESTORE.sh --find notes --key KEY", &kb);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout
+            .contains("  bash RESTORE.sh --restore --key KEY --unit UNIT --path PATH"),
+        "{}",
+        o.all()
+    );
+    let o = bare("--no-such-option");
+    assert_eq!(o.code, 2, "{}", o.all());
+    let help = o
+        .stderr
+        .lines()
+        .find_map(|l| l.split_once("run: "))
+        .unwrap_or_else(|| panic!("no command is printed: {}", o.all()))
+        .1;
+    let o = run_printed(&h, help, &ko);
+    assert_eq!(o.code, 0, "{help}: {}", o.all());
+    assert!(o.stdout.contains("Usage:"), "{help}: {}", o.all());
+    // A run of several stopped by a full destination, and its way on.
+    let fault = faults::destination_full(&dest.join(heir::UNIT_B));
+    h.inject(&fault);
+    let o = bare(&format!("--restore --key KEY --all --to {}", dstr(&dest)));
+    h.assert_fired(&fault, "the destination fills in the second unit");
+    assert_eq!(o.code, 1, "{}", o.all());
+    let line = o
+        .stdout
+        .lines()
+        .find(|l| l.contains(" --restore --key KEY "))
+        .unwrap_or_else(|| panic!("no command is printed: {}", o.all()));
+    assert!(
+        line.trim().starts_with("bash RESTORE.sh --restore "),
+        "{line}"
+    );
+    h.link_tool("tar", &heir::host_tool("tar").unwrap());
+    let o = run_printed(&h, line, &ko);
+    assert_eq!(o.code, 0, "{line}\n{}", o.all());
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+}
+
+/// r27-delta, the same refusal later: with `--work` elsewhere, a `--to` of the
+/// user's own that cannot be written ends a restore of several at its first
+/// unit in the words of the refusal, not a bare "cannot create".
+#[test]
+fn several_units_with_work_elsewhere_name_a_to_that_cannot_be_written() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let h = Heir::of(two());
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("ro-several");
+    let work = h.dest("ro-several-work");
+    let _w = Writable(dest.clone());
+    set_mode(&dest, 0o555);
+    let o = h.run(&[
+        "--restore",
+        "--key",
+        &ko,
+        "--all",
+        "--work",
+        dstr(&work),
+        "--to",
+        dstr(&dest),
+    ]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert!(
+        o.stderr.contains(&format!(
+            "FATAL: cannot create {} in {}: the folder is not writable by this user",
+            dest.join(heir::UNIT_A).display(),
+            dest.display()
+        )),
+        "{}",
+        o.all()
+    );
+    assert_eq!(mode_of(&dest), 0o555, "not opened");
+}
+
+/// r27-delta: an exit before the main part (`--help`, a usage error, a
+/// missing tool) prints its own words alone, never those of a cleanup whose
+/// functions are not there yet, and its status is what it was.
+#[test]
+fn an_early_exit_prints_nothing_of_the_cleanups() {
+    let h = Heir::of(two());
+    let kb = key(&h, Who::TenantB);
+    let quiet = |o: &heir::Out, code: i32, what: &str| {
+        assert_eq!(o.code, code, "{what}: {}", o.all());
+        assert!(
+            !o.stderr.contains("command not found") && !o.stderr.contains("line "),
+            "{what}: {}",
+            o.stderr
+        );
+    };
+    let o = h.run(&["--help"]);
+    quiet(&o, 0, "--help");
+    assert_eq!(o.stderr, "", "--help");
+    let o = h.run(&["--no-such-option"]);
+    quiet(&o, 2, "a usage error");
+    assert_eq!(o.stderr.lines().count(), 2, "{}", o.stderr);
+    h.remove_tool("age");
+    let o = h.run(&["--list", "--key", &kb]);
+    quiet(&o, 1, "a missing tool");
+    assert!(
+        o.stderr.contains("FATAL: missing required tool(s): age"),
+        "{}",
+        o.stderr
+    );
+}
+
+/// r27-delta: a command printed by a run whose device is not the default one
+/// carries `TAPE_DEVICE`, quoted, once, in front; pasted with nothing set, it
+/// reads that device. The sudo lines have it already, and `--help` needs none.
+/// With the default device the lines have none.
+#[test]
+fn a_printed_command_carries_the_device_of_the_run() {
+    let t = two();
+    let h = Heir::of(t);
+    let ko = key(&h, Who::Operator);
+    let device = "/dev/my tape";
+    let env = [("TAPE_DEVICE", device)];
+    // The stand-in mt, noting the device it is given.
+    let mt = std::fs::read_to_string(h.bin().join("mt")).unwrap();
+    h.put_tool("mt-inner", &mt);
+    h.put_tool(
+        "mt",
+        "#!/bin/sh\n[ \"$1\" != -f ] || printf '%s\\n' \"$2\" >>\"$FAKE_TAPE/devices\"\nexec mt-inner \"$@\"\n",
+    );
+    let front = "TAPE_DEVICE='/dev/my tape' bash ";
+    let o = h.run_with(&["--find-envelope", "--key", &ko], &env);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(o.stdout.contains(&format!("run: {front}")), "{}", o.all());
+    let dest = h.dest("device");
+    let fault = faults::destination_full(&dest.join(heir::UNIT_B));
+    h.inject(&fault);
+    let o = h.run_with(
+        &["--restore", "--key", &ko, "--all", "--to", dstr(&dest)],
+        &env,
+    );
+    h.assert_fired(&fault, "the destination fills in the second unit");
+    assert_eq!(o.code, 1, "{}", o.all());
+    let line = o
+        .stdout
+        .lines()
+        .find(|l| l.contains(" --restore --key KEY "))
+        .unwrap_or_else(|| panic!("no command is printed: {}", o.all()));
+    assert!(line.trim().starts_with(front), "{line}");
+    assert_eq!(line.matches("TAPE_DEVICE").count(), 1, "{line}");
+    h.link_tool("tar", &heir::host_tool("tar").unwrap());
+    let devices = h.root.path().join("state/devices");
+    std::fs::write(&devices, "").unwrap();
+    // run_printed sets TAPE_DEVICE to the default: the line's own wins.
+    let o = run_printed(&h, line, &ko);
+    assert_eq!(o.code, 0, "{line}\n{}", o.all());
+    let read = std::fs::read_to_string(&devices).unwrap();
+    assert!(!read.is_empty(), "control: mt was run");
+    assert!(read.lines().all(|l| l == device), "{read}");
+    // --help reads no tape, and the sudo line names the device once.
+    let o = h.run_with(&["--no-such-option"], &env);
+    assert!(!o.stderr.contains("TAPE_DEVICE"), "{}", o.stderr);
+    h.remove_tool("age");
+    let o = h.run_with(
+        &["--list", "--key", &ko],
+        &[("TAPE_DEVICE", device), ("SUDO_USER", "heir")],
+    );
+    assert_eq!(
+        o.stderr.matches("TAPE_DEVICE").count(),
+        1,
+        "the sudo line: {}",
+        o.stderr
+    );
+    assert!(o.stderr.contains(front), "{}", o.stderr);
+    // The default device: nothing in front.
+    let h = Heir::of(t);
+    let o = h.run(&["--find-envelope", "--key", &key(&h, Who::Operator)]);
+    assert!(!o.stdout.contains("TAPE_DEVICE"), "{}", o.stdout);
+}
+
+fn tv_and_season(u: &mut tapectl::volume::build::BuildUnit) {
+    u.unit_name = match u.unit_name.as_str() {
+        heir::UNIT_A => "tv",
+        _ => "tv/s01",
+    }
+    .to_string();
+}
+
+/// r27-delta: a unit named under another (tv, then tv/s01), the first one's
+/// root recorded read-only: the second's folder is made in it all the same,
+/// and both roots end at their recorded mode.
+#[test]
+fn a_unit_named_under_one_with_a_read_only_root_is_restored() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let mut shape = Shape::two();
+    shape.root_mode = 0o555;
+    shape.unit_edit = Some(tv_and_season);
+    let t = Tape::build(&shape);
+    let h = Heir::of(&t);
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("named-under");
+    let _w = Writable(dest.clone());
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(
+        o.stdout.contains("RESTORE COMPLETE: 2 unit(s)"),
+        "{}",
+        o.all()
+    );
+    for (unit, at) in [(heir::UNIT_A, "tv"), (heir::UNIT_B, "tv/s01")] {
+        let dir = dest.join(at);
+        assert_eq!(mode_of(&dir), 0o555, "{at}: its recorded mode");
+        let got = heir::tree(&dir);
+        for (path, bytes) in unit_files(&t, unit) {
+            assert_eq!(got.get(path), Some(bytes), "{at}/{path}: {}", o.all());
+        }
+    }
+}
+
+/// r27-delta: what the script (and File 1) say a BusyBox tar does as an
+/// ordinary user, of the host's BusyBox: a new file or folder gets its
+/// recorded permission bits less the umask, no setuid; a folder that is there
+/// keeps its mode; and it stops at a file in a folder recorded read-only.
+#[test]
+fn busybox_tar_does_what_the_script_says_of_it() {
+    if running_as_root() {
+        eprintln!("SKIPPED: this measures an ordinary user's tar");
+        return;
+    }
+    let Some(bb) = heir::host_tool("busybox") else {
+        eprintln!("SKIPPED: no busybox on this host");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let _w = Writable(dir.path().to_path_buf());
+    let sh = |script: &str| {
+        let o = std::process::Command::new("bash")
+            .args(["-euc", script, "bash"])
+            .arg(&bb)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{}",
+            String::from_utf8_lossy(&o.stderr).into_owned()
+        );
+    };
+    sh(
+        "mkdir -p src/full; echo x >src/full/f; touch -d '2001-06-01 01:02:03' src/full\n\
+        mkdir -p src/new src/there out/there; echo x >src/wide; echo x >src/set\n\
+        chmod 666 src/wide; chmod 4711 src/set; chmod 777 src/new; chmod 700 src/there\n\
+        touch -d '2001-06-01 01:02:03' src/new\n\
+        tar -C src --format=pax -cf a.tar ./; chmod 755 out/there\n\
+        umask 027; \"$1\" tar -x -f - -C out <a.tar",
+    );
+    let out = dir.path().join("out");
+    assert_eq!(mode_of(&out.join("wide")), 0o640, "a new file");
+    assert_eq!(mode_of(&out.join("set")), 0o710, "no setuid");
+    assert_eq!(mode_of(&out.join("new")), 0o750, "a new folder");
+    assert_eq!(mode_of(&out.join("there")), 0o755, "a folder that is there");
+    let year = |p: &str| {
+        let t = std::fs::metadata(out.join(p)).unwrap().modified().unwrap();
+        t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 31_557_600 + 1970
+    };
+    assert_eq!(year("new"), 2001, "an empty folder keeps its time");
+    assert!(year("full") > 2001, "one with a file put in it does not");
+    sh(
+        "mkdir -p ro/shut ro-out; echo x >ro/shut/in; chmod 555 ro/shut\n\
+        tar -C ro -cf ro.tar ./; ! \"$1\" tar -x -f - -C ro-out <ro.tar 2>/dev/null",
+    );
+    assert!(!dir.path().join("ro-out/shut/in").exists());
+}
+
+// ---- r28-delta: a mode is dropped only when tar has set it ----
+
+/// Unit B of [`sealed_root`] restored whole into `dest` (its root ends at the
+/// recorded 0555), and the arguments that restore it again over that, the work
+/// directory elsewhere.
+fn restored_sealed(h: &Heir, name: &str) -> (std::path::PathBuf, Vec<String>) {
+    let kb = key(h, Who::TenantB);
+    let dest = h.dest(name);
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&dest)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_eq!(mode_of(&dest), 0o555, "control: the root is sealed");
+    let work = h.dest(&format!("{name}-work"));
+    let args = [
+        "--restore",
+        "--key",
+        &kb,
+        "--overwrite",
+        "--work",
+        dstr(&work),
+        "--to",
+        dstr(&dest),
+    ];
+    (dest.clone(), args.iter().map(|a| a.to_string()).collect())
+}
+
+/// r28-delta modes-1, traps-1: a run stopped while tar is inside a member
+/// (Ctrl-C, a closed terminal or a TERM to the whole group, which kill tar
+/// before it sets the root's mode; a TERM to the script alone) leaves a root
+/// that was, and is recorded, read-only at that mode, never opened.
+#[test]
+fn a_signal_in_a_restore_over_a_read_only_root_leaves_it_read_only() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let t = sealed_root();
+    for (sig, group, status) in [
+        ("INT", true, 130),
+        ("HUP", true, 129),
+        ("TERM", true, 143),
+        ("TERM", false, 143),
+    ] {
+        let what = format!("{sig}, group {group}");
+        let h = Heir::of(t);
+        let (dest, args) = restored_sealed(&h, "signalled");
+        let _w = Writable(dest.clone());
+        let kb = key(&h, Who::TenantB);
+        let run = large_run(t, &h, &kb);
+        h.reset_ops();
+        let large = dest.join(format!("{}-large.bin", heir::UNIT_B));
+        set_mode(&dest, 0o755);
+        std::fs::remove_file(&large).unwrap();
+        set_mode(&dest, 0o555);
+        let held = faults::held_read(run[1]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut r = h.spawn_group(&args, &held.env());
+        held.wait(&h, &mut r);
+        // tar has the root's member and has begun the long one.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !large.exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "{what}: tar began nothing: {}",
+                r.text()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(mode_of(&dest), 0o755, "{what}, control: opened for the run");
+        r.send(sig, group);
+        held.release(&h);
+        let o = r.finish();
+        assert_eq!(o.code, status, "{what}: {}", o.all());
+        assert_eq!(mode_of(&dest), 0o555, "{what}: {}", o.all());
+    }
+}
+
+/// r28-delta modes-1: the same when tar alone dies (killed for memory) and the
+/// run goes on to its verdict: the unit's later look at the folders finds the
+/// root open, and the mode kept for it is not lost.
+#[test]
+fn a_tar_that_dies_over_a_read_only_root_leaves_it_read_only() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let h = Heir::of(sealed_root());
+    let (dest, args) = restored_sealed(&h, "tar-died");
+    let _w = Writable(dest.clone());
+    h.reset_ops();
+    let real = heir::host_tool("tar").unwrap();
+    h.put_tool(
+        "tar",
+        &format!(
+            "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to} \"*)\n    head -c 40000 >/dev/null\n    echo x >>\"$FAKE_TAPE/fired.tar-died\"\n    kill -KILL $$ ;;\nesac\nexec {real} \"$@\"\n",
+            to = dest.display(),
+            real = real.display()
+        ),
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = h.run(&args);
+    assert!(
+        h.fired("tar-died") > 0,
+        "the fault never acted: {}",
+        o.all()
+    );
+    assert_eq!(mode_of(&dest), 0o555, "{}", o.all());
+}
+
+// ---- r29: the commands the script prints, over a root recorded read-only ----
+
+/// A tar that extracts all it is given into `dest` or below and then fails as
+/// it does on a full disk (or with `words` of another failure).
+fn tar_failing_in(h: &Heir, dest: &std::path::Path, words: &str) {
+    let real = heir::host_tool("tar").unwrap();
+    h.put_tool(
+        "tar",
+        &format!(
+            "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to}/.tapectl\"*) ;;\n  *\"-C {to}\"*)\n    {real} \"$@\"\n    echo x >>\"$FAKE_TAPE/fired.tar-failing\"\n    echo '{words}' >&2\n    exit 2 ;;\nesac\nexec {real} \"$@\"\n",
+            to = dest.display(),
+            real = real.display()
+        ),
+    );
+}
+
+/// The command a run printed on a line of its own.
+fn printed_command(o: &heir::Out) -> String {
+    o.all()
+        .lines()
+        .map(str::trim)
+        .find(|l| l.contains("RESTORE.sh --restore --key KEY"))
+        .unwrap_or_else(|| panic!("no command is printed: {}", o.all()))
+        .to_string()
+}
+
+/// r29-1: a unit root recorded 0555 that holds no damaged-file list. Every
+/// command the script prints, or says to give again, for such a unit is run
+/// as it says, as an ordinary user with no --work: it restores, and the root
+/// ends at 0555. (Each was refused: "cannot make a work directory".)
+#[test]
+fn each_command_the_script_gives_runs_over_a_read_only_root_with_no_list() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    const FULL: &str = "tar: big: Cannot write: No space left on device";
+    const OTHER: &str = "tar: Exiting with failure status due to previous errors";
+    let t = sealed_root();
+    let real = heir::host_tool("tar").unwrap();
+    let large = format!("{}-large.bin", heir::UNIT_B);
+    // The unit is whole at `at`, its root 0555 and no list in it.
+    let sealed = |what: &str, at: &std::path::Path| {
+        assert_eq!(mode_of(at), 0o555, "{what}, control: the root is sealed");
+        assert!(
+            !at.join(".tapectl-damaged-files.txt").exists(),
+            "{what}, control: no list"
+        );
+    };
+    let done = |what: &str, at: &std::path::Path, o: &heir::Out| {
+        assert_eq!(o.code, 0, "{what}: {}", o.all());
+        assert!(o.stdout.contains("RESTORE COMPLETE"), "{what}: {}", o.all());
+        let got = heir::tree(at);
+        for (path, bytes) in unit_files(t, heir::UNIT_B) {
+            assert_eq!(got.get(path), Some(bytes), "{what}: {path}");
+        }
+        assert_eq!(mode_of(at), 0o555, "{what}: the root's recorded mode");
+    };
+
+    // The destination fills in the last unit of --all --no-file-check: the
+    // command printed is that unit's own, with --overwrite.
+    {
+        let what = "the last unit of several";
+        let h = Heir::of(t);
+        let ko = key(&h, Who::Operator);
+        let dest = h.dest("several");
+        let _w = Writable(dest.clone());
+        let at = dest.join(heir::UNIT_B);
+        tar_failing_in(&h, &at, FULL);
+        let o = h.run(&[
+            "--restore",
+            "--key",
+            &ko,
+            "--all",
+            "--no-file-check",
+            "--to",
+            dstr(&dest),
+        ]);
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        assert!(h.fired("tar-failing") > 0, "{what}: {}", o.all());
+        sealed(what, &at);
+        let cmd = printed_command(&o);
+        assert!(
+            cmd.contains("--no-file-check --overwrite") && cmd.contains(dstr(&at)),
+            "{what}: {cmd}"
+        );
+        h.link_tool("tar", &real);
+        done(what, &at, &run_printed(&h, &cmd, &ko));
+    }
+
+    // One unit: what the first run is given, the words it answers with, and
+    // the arguments they ask for, all with --to.
+    struct Row<'a> {
+        what: &'a str,
+        first: Vec<&'a str>,
+        fails: Option<&'a str>,
+        says: &'a str,
+        again: Vec<&'a str>,
+    }
+    let b = ["--unit", heir::UNIT_B];
+    let rows = [
+        Row {
+            what: "a finished unit, refused without --overwrite",
+            first: b.to_vec(),
+            fails: None,
+            says: "of one unit, run the same command with --overwrite;",
+            again: [&b[..], &["--overwrite"]].concat(),
+        },
+        Row {
+            what: "the destination is full, no check",
+            first: [&b[..], &["--no-file-check"]].concat(),
+            fails: Some(FULL),
+            says: "run the same command again with --overwrite: the unit is restored again",
+            again: [&b[..], &["--no-file-check", "--overwrite"]].concat(),
+        },
+        Row {
+            what: "the only unit of the key, with no --unit",
+            first: vec!["--no-file-check"],
+            fails: Some(FULL),
+            says: "run the same command again with --overwrite: the unit is restored again",
+            again: vec!["--no-file-check", "--overwrite"],
+        },
+        Row {
+            what: "the only unit of the key, with --all",
+            first: vec!["--all", "--no-file-check"],
+            fails: Some(FULL),
+            says: "again with --overwrite, and with --unit NAME in place of --all:",
+            again: [&b[..], &["--no-file-check", "--overwrite"]].concat(),
+        },
+        Row {
+            what: "tar failed, no check",
+            first: [&b[..], &["--no-file-check"]].concat(),
+            fails: Some(OTHER),
+            says:
+                "Run the same command again without --no-file-check and with --overwrite to learn",
+            again: [&b[..], &["--overwrite"]].concat(),
+        },
+        Row {
+            what: "a named path that is there",
+            first: [&b[..], &["--path", &large]].concat(),
+            fails: None,
+            says: "Give --overwrite to replace the named files",
+            again: [&b[..], &["--path", &large, "--overwrite"]].concat(),
+        },
+    ];
+    for row in &rows {
+        let what = row.what;
+        let h = Heir::of(t);
+        let kb = key(&h, Who::TenantB);
+        let dest = h.dest("one");
+        let _w = Writable(dest.clone());
+        let base = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+        if let Some(words) = row.fails {
+            tar_failing_in(&h, &dest, words);
+        } else {
+            let o = h.run(&[&base[..], &b[..]].concat());
+            assert_eq!(o.code, 0, "{what}: {}", o.all());
+            sealed(what, &dest);
+        }
+        let o = h.run(&[&base[..], &row.first[..]].concat());
+        assert_eq!(o.code, 1, "{what}: {}", o.all());
+        assert!(o.all().contains(row.says), "{what}: {}", o.all());
+        sealed(what, &dest);
+        h.link_tool("tar", &real);
+        let o = h.run(&[&base[..], &row.again[..]].concat());
+        done(what, &dest, &o);
+    }
+
+    // A named path that is gone, and the repair with its list kept elsewhere.
+    for repair in [false, true] {
+        let what = if repair { "--paths-from" } else { "--path" };
+        let h = Heir::of(t);
+        let kb = key(&h, Who::TenantB);
+        let dest = h.dest("repaired");
+        let _w = Writable(dest.clone());
+        let run = large_run(t, &h, &kb);
+        let base = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+        let list = h.dest("kept").join("list.txt");
+        if repair {
+            h.flip(run[1], 4000);
+            let o = h.run(&base);
+            assert_eq!(o.code, 1, "{what}: {}", o.all());
+            h.flip(run[1], 4000);
+            set_mode(&dest, 0o755);
+            std::fs::rename(dest.join(".tapectl-damaged-files.txt"), &list).unwrap();
+            set_mode(&dest, 0o555);
+        } else {
+            let o = h.run(&base);
+            assert_eq!(o.code, 0, "{what}: {}", o.all());
+            set_mode(&dest, 0o755);
+            std::fs::remove_file(dest.join(&large)).unwrap();
+            set_mode(&dest, 0o555);
+        }
+        sealed(what, &dest);
+        let list = dstr(&list).to_string();
+        let more = if repair {
+            vec!["--paths-from", &list]
+        } else {
+            [&b[..], &["--path", &large]].concat()
+        };
+        let o = h.run(&[&base[..], &more[..]].concat());
+        done(what, &dest, &o);
+    }
+}
+
+/// r29-1, the other side: the parent of several units, or an --all into it, is
+/// not opened by --overwrite: it is a folder of the heir's own.
+#[test]
+fn a_read_only_parent_of_several_units_is_not_opened_by_overwrite() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let h = Heir::of(two());
+    let ko = key(&h, Who::Operator);
+    let several = ["--unit", heir::UNIT_A, "--unit", heir::UNIT_B];
+    for choice in [&["--all"][..], &several[..]] {
+        let dest = h.dest("parent");
+        let _w = Writable(dest.clone());
+        set_mode(&dest, 0o555);
+        let base = [
+            "--restore",
+            "--key",
+            &ko,
+            "--overwrite",
+            "--to",
+            dstr(&dest),
+        ];
+        let o = h.run(&[&base[..], choice].concat());
+        assert_eq!(o.code, 1, "{choice:?}: {}", o.all());
+        assert!(
+            o.stderr.contains("FATAL: cannot make a work directory in"),
+            "{choice:?}: {}",
+            o.all()
+        );
+        assert_eq!(mode_of(&dest), 0o555, "{choice:?}");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0, "{choice:?}");
+    }
+}
+
+// ---- r29: a tar that is killed before it sets the folders ----
+
+/// A tar whose first run into `dest` is given what `feed` passes of its input
+/// (`cat`: all of it) and is then killed, as the kernel's out-of-memory killer
+/// does: it has made the folders and set none, and each link of
+/// [`heir::LATE_LINKS`] is an empty file yet. Every other run is the real tar.
+fn tar_killed_once(h: &Heir, dest: &std::path::Path, feed: &str) {
+    let tool = |n: &str| heir::host_tool(n).unwrap().display().to_string();
+    h.put_tool(
+        "tar",
+        &format!(
+            "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to} \"*)\n    if [ ! -e \"$FAKE_TAPE/fired.tar-killed\" ]; then\n      echo x >\"$FAKE_TAPE/fired.tar-killed\"\n      {mkfifo} \"$FAKE_TAPE/tar.fifo\"\n      {tar} \"$@\" -b1 <\"$FAKE_TAPE/tar.fifo\" &\n      p=$!\n      exec 3>\"$FAKE_TAPE/tar.fifo\"\n      {feed} >&3\n      {sleep} 1\n      kill -KILL $p\n      wait $p 2>/dev/null\n      kill -KILL $$\n    fi ;;\nesac\nexec {tar} \"$@\"\n",
+            to = dest.display(),
+            mkfifo = tool("mkfifo"),
+            tar = tool("tar"),
+            sleep = tool("sleep"),
+        ),
+    );
+}
+
+/// The mode of every folder of a restored unit, its root (`.`) among them, and
+/// the time of each but the root, which a list written in it moves.
+fn folders_of(at: &std::path::Path) -> std::collections::BTreeMap<String, (u32, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    [".", "inner", "dir\\one"]
+        .into_iter()
+        .filter(|d| at.join(d).is_dir())
+        .map(|d| {
+            let time = std::fs::metadata(at.join(d)).unwrap().mtime();
+            (
+                d.to_string(),
+                (mode_of(&at.join(d)), if d == "." { 0 } else { time }),
+            )
+        })
+        .collect()
+}
+
+/// Unit B of [`sealed_root`] in `dest`, restored from a tape whose slices of it
+/// are bad but for the last: its folders are not made, and the list names them.
+/// The tape is right again after it. Returns what a clean restore gives the
+/// folders, and the positions of the unit's slices.
+fn restored_short(
+    t: &Tape,
+    h: &Heir,
+    dest: &std::path::Path,
+) -> (std::collections::BTreeMap<String, (u32, i64)>, Vec<usize>) {
+    let kb = key(h, Who::TenantB);
+    let clean = h.dest("clean");
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&clean)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let want = folders_of(&clean);
+    assert_eq!(want["."].0, 0o555, "control: a root recorded read-only");
+    assert_eq!(want.len(), 3, "control: {want:?}");
+    set_mode(&clean, 0o755);
+    let of = |name: &str| t.units.iter().find(|u| u.name == name).unwrap().slices;
+    let slices = t.slice_positions()[of(heir::UNIT_A)..][..of(heir::UNIT_B)].to_vec();
+    let bad = &slices[..slices.len() - 1];
+    bad.iter().for_each(|p| h.flip(*p, 4000));
+    let o = h.run(&["--restore", "--key", &kb, "--to", dstr(dest)]);
+    assert_eq!(o.code, 1, "{}", o.all());
+    bad.iter().for_each(|p| h.flip(*p, 4000));
+    assert!(!dest.join("inner").exists(), "control: {}", o.all());
+    assert!(
+        damaged_list(dest).iter().any(|p| p == "inner"),
+        "control: the list names the folder"
+    );
+    (want, slices)
+}
+
+/// r29-2: a run that goes on from the damaged-file list, whose tar is killed
+/// when it has written every file. The folders it made are at 0700, and the
+/// next run found them there and said RESTORE COMPLETE. They go on the list:
+/// that run is not complete and says why, and the same command again sets them.
+#[test]
+fn a_tar_killed_in_a_continuing_run_leaves_its_folders_on_the_list() {
+    let t = sealed_root_late_links();
+    for feed in ["head -c 320000", "cat"] {
+        let h = Heir::of(t);
+        let kb = key(&h, Who::TenantB);
+        let dest = h.dest("continued");
+        let _w = (Writable(dest.clone()), Writable(h.dest("clean")));
+        let (want, _) = restored_short(t, &h, &dest);
+        let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+        // A file recorded after the links, so one is short when tar is killed
+        // with the links made and not all of its input read.
+        std::fs::remove_file(dest.join("notes.txt")).unwrap();
+        tar_killed_once(&h, &dest, feed);
+        let two = h.run(&args);
+        assert!(h.fired("tar-killed") > 0, "{feed}: {}", two.all());
+        assert_eq!(
+            mode_of(&dest.join("inner")),
+            0o700,
+            "{feed}, control: tar set nothing"
+        );
+        assert_links_not_made(&dest);
+        if feed == "cat" {
+            let list = damaged_list(&dest);
+            for (path, _) in heir::LATE_LINKS {
+                assert!(list.iter().any(|p| p == path), "{path}: {list:?}");
+            }
+        }
+        let three = h.run(&args);
+        assert_eq!(three.code, 0, "{feed}: {}", three.all());
+        assert!(
+            three.stdout.contains("RESTORE COMPLETE"),
+            "{feed}: {}",
+            three.all()
+        );
+        assert_links_whole(&dest);
+        assert_eq!(folders_of(&dest), want, "{feed}: {}", three.all());
+        assert!(!dest.join(".tapectl-damaged-files.txt").exists());
+        assert_restored_files(t, &dest);
+        assert_eq!(two.code, 1, "{feed}: {}", two.all());
+        for words in [
+            "NOT SET: tar was killed before it finished ",
+            "another copy will not help. To set them:\n  run the same command again: it gives tar those again.",
+        ] {
+            assert!(two.stdout.contains(words), "{feed}: {words}\n{}", two.all());
+        }
+        assert_eq!(
+            two.stdout.contains("restore them from another copy"),
+            feed != "cat",
+            "{feed}: nothing else is short when tar had it all: {}",
+            two.all()
+        );
+    }
+}
+
+/// Each link of the unit is a link with its recorded target, there or not.
+fn assert_links_whole(at: &std::path::Path) {
+    let plain = ("a-symlink", "bravo-unit-small.txt");
+    for (path, target) in heir::LATE_LINKS.into_iter().chain([plain]) {
+        let got = std::fs::read_link(at.join(path)).unwrap_or_else(|e| {
+            panic!(
+                "{path} is not a link ({e}): {:?}",
+                std::fs::symlink_metadata(at.join(path))
+            )
+        });
+        assert_eq!(got, std::path::Path::new(target), "{path}");
+    }
+}
+
+/// Control: a killed tar left an empty file where each late link belongs.
+fn assert_links_not_made(at: &std::path::Path) {
+    for (path, _) in heir::LATE_LINKS {
+        let m = std::fs::symlink_metadata(at.join(path)).unwrap();
+        assert!(m.is_file() && m.len() == 0, "{path}, control: {m:?}");
+    }
+}
+
+fn assert_restored_files(t: &Tape, at: &std::path::Path) {
+    assert_links_whole(at);
+    let got = heir::tree(at);
+    for (path, bytes) in unit_files(t, heir::UNIT_B) {
+        assert_eq!(got.get(path), Some(bytes), "{path}");
+    }
+}
+
+/// r29-2: the same in the first run of a unit, with the file check and without
+/// it (the command given then is the one with the check).
+#[test]
+fn a_tar_killed_in_a_first_run_leaves_its_folders_on_the_list() {
+    let t = sealed_root_late_links();
+    for check in [true, false] {
+        let h = Heir::of(t);
+        let kb = key(&h, Who::TenantB);
+        let clean = h.dest("clean");
+        let dest = h.dest("first");
+        let _w = (Writable(dest.clone()), Writable(clean.clone()));
+        let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&clean)]);
+        assert_eq!(o.code, 0, "{}", o.all());
+        let want = folders_of(&clean);
+        tar_killed_once(&h, &dest, "head -c 320000");
+        let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+        let more: &[&str] = if check { &[] } else { &["--no-file-check"] };
+        let one = h.run(&[&args[..], more].concat());
+        assert!(h.fired("tar-killed") > 0, "{check}: {}", one.all());
+        assert_eq!(mode_of(&dest.join("inner")), 0o700, "{check}, control");
+        assert_links_not_made(&dest);
+        let two = h.run(&args);
+        assert_eq!(two.code, 0, "{check}: {}", two.all());
+        assert_eq!(folders_of(&dest), want, "{check}: {}", two.all());
+        assert_restored_files(t, &dest);
+        assert_eq!(one.code, 1, "{check}: {}", one.all());
+        let way = if check {
+            "run the same command again: it gives tar"
+        } else {
+            "run the same command again without --no-file-check: it gives tar"
+        };
+        assert!(one.stdout.contains(way), "{check}: {}", one.all());
+        assert_eq!(
+            one.stdout.contains("With --no-file-check nothing says which files are whole: the command below, without it, does. To set them:"),
+            !check,
+            "{check}: {}",
+            one.all()
+        );
+    }
+}
+
+/// r29-2: in a restore of several, the command printed for the unit whose tar
+/// was killed is that unit's own, and sets its folders.
+#[test]
+fn a_tar_killed_in_one_unit_of_several_gives_that_units_command() {
+    let t = sealed_root_late_links();
+    let h = Heir::of(t);
+    let ko = key(&h, Who::Operator);
+    let dest = h.dest("several");
+    let clean = h.dest("clean");
+    let _w = (Writable(dest.clone()), Writable(clean.clone()));
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&clean)]);
+    assert_eq!(o.code, 0, "{}", o.all());
+    let at = dest.join(heir::UNIT_B);
+    tar_killed_once(&h, &at, "head -c 320000");
+    let o = h.run(&["--restore", "--key", &ko, "--all", "--to", dstr(&dest)]);
+    assert!(h.fired("tar-killed") > 0, "{}", o.all());
+    assert_eq!(o.code, 1, "{}", o.all());
+    assert_eq!(mode_of(&at.join("inner")), 0o700, "control");
+    let cmd = printed_command(&o);
+    let o = run_printed(&h, &cmd, &ko);
+    assert_eq!(o.code, 0, "{cmd}: {}", o.all());
+    assert_eq!(folders_of(&at), folders_of(&clean.join(heir::UNIT_B)));
+    assert_restored_files(t, &at);
+}
+
+/// Start a run that goes on from the list, and stop it by `sig` to its whole
+/// group while it reads a later slice, the folder made and files in it.
+/// Returns the folder's mode as the run left it.
+fn continued_and_stopped(t: &Tape, h: &Heir, dest: &std::path::Path, sig: &str) -> u32 {
+    let kb = key(h, Who::TenantB);
+    let (_, slices) = restored_short(t, h, dest);
+    let held = faults::held_read(slices[slices.len() - 2]);
+    let args = ["--restore", "--key", &kb, "--to", dstr(dest)];
+    let mut r = h.spawn_group(&args, &held.env());
+    held.wait(h, &mut r);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !dest.join("inner/mid-0.dat").exists() {
+        assert!(std::time::Instant::now() < until, "{sig}: {}", r.text());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(mode_of(&dest.join("inner")), 0o700, "{sig}, control");
+    if sig == "KILL" {
+        r.signal_group(sig);
+    } else {
+        r.send(sig, true);
+    }
+    held.release(h);
+    r.finish();
+    mode_of(&dest.join("inner"))
+}
+
+/// r29-2, r29-3: a run that goes on from the list, stopped by Ctrl-C, a
+/// hang-up or a TERM to the whole group: tar is not killed by it, and sets the
+/// folders it was given as its input ends. Killed whole (KILL to the group: no
+/// way out runs), it leaves the folder at 0700, but on the list. Either way
+/// the next run is complete with every folder as recorded.
+#[test]
+fn a_continuing_run_that_is_stopped_loses_no_folders_mode() {
+    let t = sealed_root_late_links();
+    for sig in ["INT", "HUP", "TERM", "KILL"] {
+        let h = Heir::of(t);
+        let kb = key(&h, Who::TenantB);
+        let dest = h.dest("stopped");
+        let _w = (Writable(dest.clone()), Writable(h.dest("clean")));
+        let left = continued_and_stopped(t, &h, &dest, sig);
+        let want = folders_of(&h.dest("clean"));
+        let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&dest)]);
+        assert_eq!(o.code, 0, "{sig}: {}", o.all());
+        assert!(o.stdout.contains("RESTORE COMPLETE"), "{sig}: {}", o.all());
+        let got = folders_of(&dest);
+        for d in ["inner", "dir\\one"] {
+            assert_eq!(got[d], want[d], "{sig}: {d}: {}", o.all());
+        }
+        assert_eq!(got["."].0, 0o555, "{sig}: the root");
+        assert_restored_files(t, &dest);
+        let set = if sig == "KILL" {
+            0o700
+        } else {
+            want["inner"].0
+        };
+        assert_eq!(left, set, "{sig}: as the stopped run left it");
+    }
+}
+
+/// r29-5: one unit restored alone into its place under a unit whose root is
+/// recorded read-only (tv/s01 under tv): the folder that cannot be written is
+/// named, with the way out.
+#[test]
+fn a_to_that_cannot_be_made_names_the_folder_that_is_read_only() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    let h = Heir::of(two());
+    let kb = key(&h, Who::TenantB);
+    let tv = h.dest("tv");
+    let _w = Writable(tv.clone());
+    set_mode(&tv, 0o555);
+    for below in ["s01", "s01/disc1"] {
+        let to = tv.join(below);
+        let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&to)]);
+        assert_eq!(o.code, 1, "{}", o.all());
+        assert!(
+            o.stderr.contains(&format!(
+                "FATAL: cannot create --to {} in {}: the folder is not writable by this user, so give another --to, or make it writable first (chmod u+wx, by its owner).",
+                to.display(),
+                tv.display()
+            )),
+            "{}",
+            o.all()
+        );
+        assert_eq!(h.dd_reads(), Vec::<usize>::new(), "{}", o.all());
+        assert_eq!(mode_of(&tv), 0o555);
+    }
+}
+
+/// What tar_unset says of GNU tar, of the host's: with its input still open, a
+/// folder is at 0700 and a link whose target holds `..` or begins with `/` is
+/// an empty file; when the input ends, both are as recorded.
+#[test]
+fn gnu_tar_finishes_folders_and_some_links_as_it_ends() {
+    let tar = heir::host_tool("tar").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let o = std::process::Command::new("bash")
+        .args([
+            "-euc",
+            "mkdir -p s/d o; chmod 755 s/d; echo x >s/d/f; ln -s ../f s/d/up; ln -s /f s/d/abs; ln -s f s/d/in; echo z >s/last\n\
+             \"$1\" -C s --format=pax --no-recursion -b1 -cf a.tar ./d ./d/f ./d/up ./d/abs ./d/in ./last\n\
+             mkfifo p; \"$1\" -x -f - -b1 -C o -p --delay-directory-restore <p & t=$!\n\
+             exec 4>p; head -c -1024 a.tar >&4\n\
+             n=0; until [ -s o/last ] || [ $n -ge 300 ]; do sleep 0.1; n=$((n + 1)); done\n\
+             look() { stat -c '%F %a' o/d; for l in up abs in; do stat -c '%F' o/d/$l; done; }\n\
+             look; exec 4>&-; wait $t; look",
+            "bash",
+        ])
+        .arg(&tar)
+        .current_dir(dir.path())
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "directory 700",
+            "regular empty file",
+            "regular empty file",
+            "symbolic link",
+            "directory 755",
+            "symbolic link",
+            "symbolic link",
+            "symbolic link",
+        ]
+    );
+}
+
+/// r29-8: a link is there when it is a link, whether its target is or not. The
+/// unit's links restored whole and then judged again: a run that goes on from
+/// a list feeds those it names, there or not, an empty file in the place of
+/// one is replaced without --overwrite, and --path gives each back.
+#[test]
+fn a_link_is_present_when_it_is_a_link_whatever_its_target() {
+    let t = sealed_root_late_links();
+    let h = Heir::of(t);
+    let kb = key(&h, Who::TenantB);
+    let dest = h.dest("links");
+    let _w = Writable(dest.clone());
+    let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert_links_whole(&dest);
+    let list = dest.join(".tapectl-damaged-files.txt");
+    let head = {
+        // The list's own first line, from a run that leaves one.
+        let other = h.dest("short");
+        let _w = Writable(other.clone());
+        let of = |name: &str| t.units.iter().find(|u| u.name == name).unwrap().slices;
+        let last = t.slice_positions()[of(heir::UNIT_A) + of(heir::UNIT_B) - 1];
+        h.flip(last, 4000);
+        let o = h.run(&["--restore", "--key", &kb, "--to", dstr(&other)]);
+        assert_eq!(o.code, 1, "{}", o.all());
+        h.flip(last, 4000);
+        let text = std::fs::read_to_string(other.join(".tapectl-damaged-files.txt")).unwrap();
+        text.lines().next().unwrap().to_string()
+    };
+    let named: String = heir::LATE_LINKS
+        .iter()
+        .map(|l| format!("{}\n", l.0))
+        .collect();
+    let give = |dest: &std::path::Path| {
+        set_mode(dest, 0o755);
+        std::fs::write(&list, format!("{head}\n{named}")).unwrap();
+    };
+    // Every one is a link, and the list names it: whose link it is nothing
+    // says, so each is fed again (r30-5) and is present after it, the
+    // dangling one included.
+    give(&dest);
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    assert!(o.stdout.contains("RESTORE COMPLETE"), "{}", o.all());
+    assert_links_whole(&dest);
+    assert!(!list.exists());
+    // Empty files in their places are replaced; so are links that are gone.
+    for gone in [false, true] {
+        give(&dest);
+        for (path, _) in heir::LATE_LINKS {
+            std::fs::remove_file(dest.join(path)).unwrap();
+            if !gone {
+                std::fs::write(dest.join(path), b"").unwrap();
+            }
+        }
+        let o = h.run(&args);
+        assert_eq!(o.code, 0, "{gone}: {}", o.all());
+        assert!(o.stdout.contains("RESTORE COMPLETE"), "{gone}: {}", o.all());
+        assert_links_whole(&dest);
+        assert!(!list.exists(), "{gone}");
+    }
+    // Named, over what is there.
+    let one = h.dest("named");
+    for over in [false, true] {
+        let mut args = vec![
+            "--restore",
+            "--key",
+            &kb,
+            "--to",
+            dstr(&one),
+            "--unit",
+            heir::UNIT_B,
+        ];
+        for (path, _) in heir::LATE_LINKS {
+            args.extend(["--path", path]);
+        }
+        if over {
+            for (path, _) in heir::LATE_LINKS {
+                std::fs::remove_file(one.join(path)).unwrap();
+                std::fs::write(one.join(path), b"").unwrap();
+            }
+            args.push("--overwrite");
+        }
+        let o = h.run(&args);
+        assert_eq!(o.code, 0, "{over}: {}", o.all());
+        for (path, target) in heir::LATE_LINKS {
+            assert_eq!(
+                std::fs::read_link(one.join(path)).unwrap(),
+                std::path::Path::new(target),
+                "{over}: {path}"
+            );
+        }
+    }
+}
+
+/// r30-3, r30-5: a unit restored with --overwrite over another version, whose
+/// link of the same name has another target, by a tar that is killed before it
+/// came to that link and to a FIFO. Both are NOT SET, never NOT MADE (it is no
+/// matter of the file system), and the next run does not take the old link for
+/// the recorded one.
+#[test]
+fn another_versions_link_is_replaced_after_a_tar_that_was_killed() {
+    use std::os::unix::fs::FileTypeExt;
+    let h = Heir::of(sealed_root_late_links());
+    let kb = key(&h, Who::TenantB);
+    let dest = h.dest("over");
+    let _w = Writable(dest.clone());
+    let args = ["--restore", "--key", &kb, "--to", dstr(&dest)];
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    set_mode(&dest, 0o755);
+    let (up, pipe) = (dest.join("inner/up"), dest.join(heir::LATE_PIPE));
+    std::fs::remove_file(&up).unwrap();
+    std::os::unix::fs::symlink("../another", &up).unwrap();
+    std::fs::remove_file(&pipe).unwrap();
+    // The rest of the unit fits in tar's pipe: the script gives it all, and
+    // only tar knows that it did not come to the link and the FIFO.
+    tar_killed_once(&h, &dest, "head -c 300000");
+    let one = h.run(&[&args[..], &["--overwrite"]].concat());
+    assert!(h.fired("tar-killed") > 0, "{}", one.all());
+    assert_eq!(one.code, 1, "{}", one.all());
+    let old = std::fs::read_link(&up).unwrap();
+    assert_eq!(old, std::path::Path::new("../another"), "control");
+    assert!(!pipe.exists(), "control");
+    let two = h.run(&args);
+    let mut bad = Vec::new();
+    if one.all().contains("NOT MADE") {
+        bad.push(format!("the FIFO is said NOT MADE: {}", one.all()));
+    }
+    let now = std::fs::read_link(&up).unwrap();
+    if now != std::path::Path::new("../notes.txt") {
+        bad.push(format!("the link is still {now:?}: {}", two.all()));
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert_eq!(two.code, 0, "{}", two.all());
+    assert!(two.stdout.contains("RESTORE COMPLETE"), "{}", two.all());
+    assert_links_whole(&dest);
+    let m = std::fs::symlink_metadata(&pipe).unwrap();
+    assert!(m.file_type().is_fifo(), "{m:?}");
+}
+
+/// r30-6: the second name of a symbolic link, named alone, cannot be made: tar
+/// names the first, and the script says to give that too, which works.
+#[test]
+fn a_second_name_of_a_link_named_alone_says_to_name_the_first() {
+    let h = Heir::of(sealed_root_late_links());
+    let kb = key(&h, Who::TenantB);
+    let dest = h.dest("second");
+    let [first, again, _] = heir::LATE_LINKS;
+    let mut args = vec!["--restore", "--key", &kb, "--to", dstr(&dest)];
+    args.extend(["--unit", heir::UNIT_B, "--path", again.0]);
+    let o = h.run(&args);
+    assert_eq!(o.code, 1, "{}", o.all());
+    for words in [
+        "inner/up'",
+        "A second name of a symbolic link cannot be made alone while its first name is not here: tar's words name the first, so give that with --path too.",
+    ] {
+        assert!(o.all().contains(words), "{words}\n{}", o.all());
+    }
+    args.extend(["--path", first.0, "--overwrite"]);
+    let o = h.run(&args);
+    assert_eq!(o.code, 0, "{}", o.all());
+    for (path, target) in [first, again] {
+        let got = std::fs::read_link(dest.join(path)).unwrap();
+        assert_eq!(got, std::path::Path::new(target), "{path}");
+    }
+}
+
+/// r30-1: a signal that comes while the script already waits for a slow tar to
+/// end: the way out waits for it too. The tar here is given most of its input
+/// two seconds after the signal was sent (the test says so in `tar.signalled`,
+/// however long it takes to send it on a loaded host); until then the work
+/// directory is there and the root is open, and the folders and files end as
+/// recorded.
+#[test]
+fn a_signal_while_tar_is_waited_for_does_not_run_the_way_out_before_it() {
+    if running_as_root() {
+        eprintln!("SKIPPED: root writes into any folder; this needs a user who is not root");
+        return;
+    }
+    for (sig, group, status) in [("TERM", false, 143), ("INT", true, 130)] {
+        let h = Heir::of(sealed_root());
+        let (dest, args) = restored_sealed(&h, "waited");
+        let _w = Writable(dest.clone());
+        let (want, files) = (folders_of(&dest), heir::tree(&dest));
+        h.reset_ops();
+        let tool = |n: &str| heir::host_tool(n).unwrap().display().to_string();
+        h.put_tool(
+            "tar",
+            &format!(
+                "#!/bin/bash\ncase \"$*\" in\n  *\"-C {to} \"*)\n    {{\n      {head} -c 100000\n      {cat} >\"$FAKE_TAPE/tar.rest\"\n      echo x >\"$FAKE_TAPE/tar.input-ended\"\n      n=0; until [ -e \"$FAKE_TAPE/tar.signalled\" ] || [ $n -ge 600 ]; do {sleep} 0.1; n=$((n + 1)); done\n      {sleep} 2\n      for w in \"{to}-work\"/.tapectl-work.*; do [ ! -d \"$w\" ] || {stat} -c %a \"{to}\" >\"$FAKE_TAPE/tar.saw\"; done\n      {cat} \"$FAKE_TAPE/tar.rest\"\n    }} | {tar} \"$@\"\n    exit ;;\nesac\nexec {tar} \"$@\"\n",
+                to = dest.display(),
+                cat = tool("cat"),
+                sleep = tool("sleep"),
+                stat = tool("stat"),
+                head = tool("head"),
+                tar = tool("tar"),
+            ),
+        );
+        let state = h.root.path().join("state");
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut r = h.spawn_group(&args, &[]);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !state.join("tar.input-ended").exists() {
+            assert!(std::time::Instant::now() < until, "{sig}: {}", r.text());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        r.send(sig, group);
+        std::fs::write(state.join("tar.signalled"), "").unwrap();
+        let o = r.finish();
+        assert_eq!(o.code, status, "{sig}: {}", o.all());
+        let saw = std::fs::read_to_string(state.join("tar.saw")).unwrap_or_default();
+        assert_eq!(
+            (saw.trim(), folders_of(&dest)),
+            ("755", want),
+            "{sig}: the work directory there and the root open until tar ended: {}",
+            o.all()
+        );
+        assert!(heir::tree(&dest) == files, "{sig}: the files are whole");
+    }
 }

@@ -1164,10 +1164,13 @@ begin_step 4a reinit "$LABEL1 given up by re-initialising the cartridge as $LABE
 held_alive || fail "the held RESTORE.sh run ended before step 4 ($HELD_OUT)"
 # The 1.6.0 doors are closed, as item 139 says. Retire: item 128's floor, tape 1 the only
 # holder of slices 1..K1 of a version not yet current.
-run retire-dry 0 tctl --json --dry-run volume retire "$LABEL1"
+# The dry run refuses at that floor as the real run does: exit 2, with the report still on
+# stdout ("consent": "refused").
+run retire-dry 2 tctl --json --dry-run volume retire "$LABEL1"
 LAST="$(python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
+assert d.get("consent") == "refused", d.get("consent")
 print(" ".join(str(v) for u in d["affected_units"] if u["unit"] == sys.argv[2] for v in u["last_copy_versions"]) or "none")' \
     "$STEP_DIR/retire-dry.out" "$UNIT_S" 2>/dev/null || echo error)"
 [ "$LAST" = 1 ] || fail "the dry run of retiring $LABEL1 says '$LAST' of $UNIT_S's versions lose their last copy, want 1 (item 128)"

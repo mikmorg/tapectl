@@ -64,7 +64,7 @@ fn a_whole_unit_restores_as_it_was() {
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::repair_tests::tests::Reply;
+use super::repair_tests::tests::{two_stagings_of, Reply};
 use super::{plan_units, restore_units_from_bay, unit_requests};
 
 /// The paths an INCOMPLETE restore lists as damaged or missing.
@@ -1165,4 +1165,242 @@ fn a_member_path_that_could_leave_the_destination_is_refused_before_the_disk() {
             .exists());
         assert!(!Path::new("/tmp/tapectl-c2-absolute.txt").exists());
     }
+}
+
+/// The stream is in byte order, so `z.txt` stands between the folder `z` and
+/// `z/h`. GNU tar without `--delay-directory-restore` gives `z` its recorded
+/// mode and time at `z.txt`: an ordinary user then cannot make `z/h` in a
+/// folder recorded 0555, from a sound tape, and any user loses the folder's
+/// time (here `w`, recorded writable). Both ways of taking old files.
+#[test]
+fn a_folder_with_a_sibling_sorted_before_its_contents_restores_whole() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Undo(Vec<std::path::PathBuf>);
+    impl Drop for Undo {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    let mut h = Home::new("64K", None, 1);
+    let mut items = Vec::new();
+    for d in ["w", "z"] {
+        items.push(Item::file(
+            format!("{d}.txt").as_str(),
+            b"beside\n".to_vec(),
+        ));
+        items.push(Item::file(format!("{d}/h").as_str(), b"inside\n".to_vec()));
+    }
+    h.unit(TENANT, "beta", &items);
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let mut undo = Undo(Vec::new());
+    for (d, mode) in [("w", 0o755), ("z", 0o555)] {
+        let dir = h.source("beta").join(d);
+        undo.0.push(dir.clone());
+        fs::File::open(&dir).unwrap().set_modified(old).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    h.stage("beta");
+    let order: Vec<String> = h.rows("beta").into_iter().map(|r| r.path).collect();
+    let at = |p: &str| order.iter().position(|x| x == p).unwrap();
+    assert!(
+        at("z") < at("z.txt") && at("z.txt") < at("z/h"),
+        "control: the sibling is between them: {order:?}"
+    );
+    h.volume("RDR-A");
+    h.write("RDR-A");
+    for overwrite in [false, true] {
+        let options = RestoreOptions {
+            overwrite,
+            ..RestoreOptions::default()
+        };
+        let mut bay = h.bay("RDR-A", &[]);
+        let (r, dest) = h.restore("beta", What::Unit, "RDR-A", &options, &mut bay);
+        undo.0.push(dest.path().join("z"));
+        r.unwrap_or_else(|e| panic!("overwrite {overwrite}: {e}"));
+        assert_restored(&h, "beta", dest.path(), &[]);
+        for (d, mode) in [("w", 0o755), ("z", 0o555)] {
+            let m = fs::metadata(dest.path().join(d)).unwrap();
+            assert_eq!(
+                m.permissions().mode() & 0o7777,
+                mode,
+                "{d}, overwrite {overwrite}: the recorded mode"
+            );
+            assert_eq!(
+                m.modified().unwrap(),
+                old,
+                "{d}, overwrite {overwrite}: the recorded time"
+            );
+        }
+    }
+}
+
+/// The folder `d` recorded 0755 with an old time, a file in it, and one file
+/// after both.
+fn home_with_a_dated_folder() -> Home {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Home::new("64K", None, 1);
+    h.unit(
+        TENANT,
+        "beta",
+        &[
+            Item::file("d/one", b"inside\n".to_vec()),
+            Item::file("e.txt", b"last\n".to_vec()),
+        ],
+    );
+    let d = h.source("beta").join("d");
+    fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::File::open(&d)
+        .unwrap()
+        .set_modified(old_time())
+        .unwrap();
+    h.stage("beta");
+    h.volume("RDR-A");
+    h.write("RDR-A");
+    h
+}
+
+/// Give `h` a tar that is given `bytes` (what `head -c` takes) of its first
+/// extract and is then killed, as the kernel's out-of-memory killer does.
+/// Every later run of it is the real tar. `killed` in the directory returned
+/// says that it was killed.
+fn kill_tar_once(h: &mut Home, bytes: &str) -> tempfile::TempDir {
+    let dir = tempfile::TempDir::new().unwrap();
+    let tar = crate::tar::stand_in(
+        dir.path(),
+        "killed-tar",
+        &format!(
+            "x=; for a in \"$@\"; do [ \"$a\" != --extract ] || x=1; done\n\
+             if [ -z \"$x\" ] || [ -e '{m}' ]; then exec {real} \"$@\"; fi\n\
+             : >'{m}'\nmkfifo '{m}.f'\n{real} \"$@\" -b1 <'{m}.f' &\np=$!\nexec 3>'{m}.f'\n\
+             head -c {bytes} >&3\nsleep 1\nkill -9 $p\nwait $p\nkill -9 $$",
+            real = h.config.tar.binary,
+            m = dir.path().join("killed").display()
+        ),
+    );
+    h.config.tar.binary = tar.to_string_lossy().into_owned();
+    dir
+}
+
+fn old_time() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000)
+}
+
+fn mode_and_time(at: &Path) -> (u32, std::time::SystemTime) {
+    use std::os::unix::fs::PermissionsExt;
+    let m = fs::metadata(at).unwrap();
+    (m.permissions().mode() & 0o7777, m.modified().unwrap())
+}
+
+/// tar sets a folder's mode, owner and time as it ends. Killed when it has
+/// written every file, it leaves the folders as it made them, and every file
+/// is right: the restore is INCOMPLETE, names them, and gives the way out,
+/// which works. (It succeeded, with the folder at 0700.) So too with no check
+/// on disk.
+#[test]
+fn a_tar_killed_before_it_set_the_folders_is_an_incomplete_restore() {
+    for no_file_check in [false, true] {
+        let mut h = home_with_a_dated_folder();
+        let tools = kill_tar_once(&mut h, "-1024");
+        let dest = tempfile::TempDir::new().unwrap();
+        let to = dest.path().to_string_lossy().into_owned();
+        let options = RestoreOptions {
+            no_file_check,
+            ..RestoreOptions::default()
+        };
+        let mut bay = h.bay("RDR-A", &[]);
+        let r = h.restore_into("beta", What::Unit, "RDR-A", &options, &mut bay, &to);
+        assert!(tools.path().join("killed").exists(), "tar was never killed");
+        assert_eq!(
+            fs::read(dest.path().join("e.txt")).unwrap(),
+            b"last\n",
+            "control: every file was written"
+        );
+        let err = r.expect_err("folders tar never set").to_string();
+        assert!(err.contains("INCOMPLETE"), "{err}");
+        assert_eq!(
+            lost_paths(&err),
+            BTreeSet::from([".".to_string(), "d".to_string()]),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "2 folder(s) are there without their recorded mode, owner and time: run the \
+                 same command again with --overwrite and they are set."
+            ),
+            "{err}"
+        );
+        let options = RestoreOptions {
+            overwrite: true,
+            ..options
+        };
+        let mut bay = h.bay("RDR-A", &[]);
+        h.restore_into("beta", What::Unit, "RDR-A", &options, &mut bay, &to)
+            .unwrap_or_else(|e| panic!("the command it names: {e}"));
+        assert_restored(&h, "beta", dest.path(), &[]);
+        assert_eq!(mode_and_time(&dest.path().join("d")), (0o755, old_time()));
+        assert_eq!(
+            mode_and_time(dest.path()),
+            mode_and_time(&h.source("beta")),
+            "the unit's root"
+        );
+    }
+}
+
+/// tar killed in the middle of a long file, with a second staging of the
+/// version to repair from: the folders of that run are repaired with the
+/// file, or the restore is not whole. (The file was filled and the restore
+/// succeeded, with the folder at 0700.)
+#[test]
+fn a_repair_gives_the_folders_of_a_killed_tar_their_metadata() {
+    let (mut h, _, _) = two_stagings_of(&[
+        Item::file("d/one", b"inside\n".to_vec()),
+        Item::file("e.bin", noise_bytes(900_000, 2)),
+    ]);
+    let tools = kill_tar_once(&mut h, "300000");
+    let mut bay = h.bay("RPR-A", &[Reply::Load("RPR-B")]);
+    let (r, dest) = h.restore(
+        "alpha",
+        What::Unit,
+        "RPR-A",
+        &RestoreOptions::default(),
+        &mut bay,
+    );
+    assert!(tools.path().join("killed").exists(), "tar was never killed");
+    let report = r.expect("the second copy holds it all");
+    assert_restored(&h, "alpha", dest.path(), &[]);
+    let filled: BTreeSet<&str> = report.filled.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(
+        filled,
+        BTreeSet::from([".", "d", "e.bin"]),
+        "the file, and the folders that run was given"
+    );
+    for at in ["d", "."] {
+        assert_eq!(
+            mode_and_time(&dest.path().join(at)),
+            mode_and_time(&h.source("alpha").join(at)),
+            "{at}: the recorded mode and time"
+        );
+    }
+}
+
+/// The other side: the same unit through a tar that ends by itself is whole,
+/// and nothing is said of its folders.
+#[test]
+fn a_tar_that_ends_by_itself_leaves_no_folder_named() {
+    let mut h = home_with_a_dated_folder();
+    let tools = kill_tar_once(&mut h, "-1024");
+    fs::write(tools.path().join("killed"), "").unwrap();
+    let mut bay = h.bay("RDR-A", &[]);
+    let (r, dest) = h.restore(
+        "beta",
+        What::Unit,
+        "RDR-A",
+        &RestoreOptions::default(),
+        &mut bay,
+    );
+    let report = r.expect("a clean restore");
+    assert!(report.filled.is_empty());
+    assert_eq!(mode_and_time(&dest.path().join("d")), (0o755, old_time()));
 }

@@ -999,7 +999,10 @@ is the same procedure for a service-user host.
    at a time, in any order, with one exception: a unit's name and owner are
    the first tape's, so a later tape written before or after a `unit rename` or
    `tenant reassign` that disagrees is reported (`disagrees:`, `--json`
-   `units_disagreeing`) and the rebuild exits 1, the catalog left as it is.
+   `units_disagreeing`) and the rebuild exits 1, the catalog left as it is
+   (done, with warnings: under `--json` it prints its report, with no `error`
+   key, as every exit-1 command does; a refused unit's exit 2 is the error
+   document).
    Settle each by hand, by the newer tape. `--label` is a wrong-tape guard:
    ```bash
    tapectl catalog rebuild --from-volume --key escrow.key --device "$TAPE" --label L8-0002
@@ -1410,7 +1413,7 @@ tapectl, needs to know this:
   `Permission denied` on the device is this user's access, not the drive: add the
   user to the device's group (usually `tape`, `sudo usermod -aG tape $USER`, then log
   in again), or run it under sudo with `sudo env PATH="$PATH" TAPE_DEVICE=/dev/nst0
-  ./RESTORE.sh …`: sudo replaces `PATH` with the system's, which drops a newer `age`
+  bash RESTORE.sh …`: sudo replaces `PATH` with the system's, which drops a newer `age`
   put first on it (the Heir Kit's).
 - **Every read fails with an I/O error?** If tapectl crashed or was killed on that machine just
   before, it can leave the drive's Logical Block Protection check on (1.7.2 and later): switch

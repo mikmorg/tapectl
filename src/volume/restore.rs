@@ -1987,6 +1987,9 @@ pub struct UnitsReport {
     pub volume_label: String,
     pub dry_run: bool,
     pub units: Vec<UnitOutcome>,
+    /// A signal came before any unit was begun (r25-delta heir-other-1):
+    /// every unit is not attempted, and no unit is the one it stopped at.
+    pub stopped_before_any: bool,
 }
 
 impl UnitsReport {
@@ -2046,6 +2049,7 @@ pub fn restore_units(
             volume_label: volume_label.to_string(),
             dry_run: true,
             units: planned.iter().map(|p| p.outcome(None, false)).collect(),
+            stopped_before_any: false,
         });
     }
     // The drive, as [`restore`] reaches it: both MAM reads, then the store,
@@ -2447,6 +2451,7 @@ fn restore_units_in_contact(
     let corroborated = supply.corroborate_first(volume_label);
     let mut units = Vec::with_capacity(planned.len());
     let mut stopped = false;
+    let mut stopped_before_any = false;
     for (i, p) in planned.iter().enumerate() {
         if stopped {
             units.push(p.outcome(None, false));
@@ -2455,15 +2460,20 @@ fn restore_units_in_contact(
         // r24-delta heir-rust-1 (review 15 Q10): a signal that came after the
         // last unit's last check (tar ending, the disk check, the root's
         // metadata) let that unit finish; the set stops here, before this
-        // unit is begun, and the report names the unit it stopped at. (A
-        // signal before the first unit is that unit's to report.)
+        // unit is begun, and the report names the unit it stopped at. A
+        // signal before ANY unit was begun (while the drive loaded, or the
+        // corroboration read File 0) stops it too, before the first, which
+        // is not attempted either (r25-delta heir-other-1): it would only fail
+        // at its first check, an empty directory and a failed row named a
+        // partial restore.
         if crate::signal::is_interrupted() {
-            if let Some(last) = units.iter_mut().rev().find(|u| u.attempted) {
-                last.halted = true;
-                stopped = true;
-                units.push(p.outcome(None, false));
-                continue;
+            match units.iter_mut().rev().find(|u| u.attempted) {
+                Some(last) => last.halted = true,
+                None => stopped_before_any = true,
             }
+            stopped = true;
+            units.push(p.outcome(None, false));
+            continue;
         }
         // Planned to a refusal (#573): listed, never read.
         if p.refusal.is_some() {
@@ -2578,6 +2588,7 @@ fn restore_units_in_contact(
         volume_label: volume_label.to_string(),
         dry_run: false,
         units,
+        stopped_before_any,
     })
 }
 
