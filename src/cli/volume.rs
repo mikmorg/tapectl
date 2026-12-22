@@ -457,7 +457,7 @@ pub enum VolumeCommands {
     /// files the volume's latest readback (this command's or a write's
     /// `--full-confirm`) already read back clean are not read again, as
     /// long as the front index on the tape is the one they were checked
-    /// against.
+    /// against and no `cartridge erase` has begun on the cartridge since.
     ///
     /// A full verify that passes also records the volume's write figures
     /// (bytes written, data files, write dates) when the write that sealed
