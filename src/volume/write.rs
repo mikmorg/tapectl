@@ -1215,8 +1215,8 @@ pub fn volume_write<'c>(
     req: WriteRequest<'_>,
     drive: WriteDrive<'c, '_>,
 ) -> Result<()> {
-    // ONE contact for the whole write, and the one `volume compact-write`,
-    // `collection run` and `quick-archive` inherit — all three reach the
+    // ONE contact for the whole write, and the one `volume compact-write`
+    // and `collection run` inherit — both reach the
     // drive only through this function, so a guard of their own would
     // record one physical contact twice. See [`ContactSlot`] for why it
     // cannot simply be opened here; the contact runner opens and closes it.
@@ -1305,7 +1305,7 @@ fn volume_write_contacted<'c>(
     //
     // The target guard (the comment above) and the two catalog-only refusals
     // (this one and the recorded seal) are the one [`write_catalog_guard`], which `collection
-    // plan` and `quick-archive` ask too (#475, item 355 Q72), so every entry
+    // plan` asks too (#475, item 355 Q72), so every entry
     // point refuses one fact in one text.
     write_catalog_guard(conn, label, volume_id, &volume_status, &observed_condition)?;
 
@@ -1330,7 +1330,7 @@ fn volume_write_contacted<'c>(
     // `--move-to Y`) has its location half judged where it goes, and the
     // warning says it is moved there (#493): the copies at its present shelf
     // are not where it will be.
-    // Every write path inherits it — `collection run`, `quick-archive` and
+    // Every write path inherits it — `collection run` and
     // `volume compact-write` reach the tape only through here.
     //
     // The stage sets this write will put on tape, taken straight from
@@ -5256,9 +5256,8 @@ pub(crate) fn record_write_bookkeeping(
 /// status and condition (`is_write_target`, the two halves refused
 /// distinguishably, ADR-0012 issue #242), then a completed write (#199).
 /// Read-only. The one copy: `volume write` runs it before it touches
-/// anything, `collection plan` (#224) and `quick-archive`'s step 0 (ADR-0012
-/// item 354, Q66) before they stage a single unit, so none can reject a
-/// label another would accept.
+/// anything, `collection plan` (#224) before it stages a single unit, so
+/// neither can reject a label the other would accept.
 ///
 /// ADR-0012 (issue #161): the catalog's own statement that a volume is
 /// finished, gone, or untrusted is a fact, not a risk judgement, so it is
@@ -5327,8 +5326,8 @@ pub(crate) fn write_target_guard(
 /// The whole catalog-only guard a volume passes before anything is staged or
 /// touched: [`write_target_guard`], then [`precontact_refusal`] (an
 /// unresolved write session, a recorded seal), each in its own words. The one
-/// call `volume write`, `collection plan` (#224, #475) and `quick-archive`'s
-/// step 0 (item 354 Q66, item 355 Q72) make, so none can take half of it.
+/// call `volume write` and `collection plan` (#224, #475) make, so neither
+/// can take half of it.
 pub(crate) fn write_catalog_guard(
     conn: &Connection,
     label: &str,
@@ -7508,7 +7507,7 @@ mod tests {
     /// is not first asked about the host) and BEFORE the first touch of the
     /// drive (a "no" leaves no contact behind). Pinned by position in the
     /// one function every write path reaches — `volume write`, `compact-
-    /// write`, `collection run` and `quick-archive` all go through it.
+    /// write` and `collection run` all go through it.
     #[test]
     fn the_host_preflight_sits_between_the_fact_checks_and_the_drive() {
         const SRC: &str = include_str!("write.rs");
@@ -13470,17 +13469,11 @@ mod tests {
             assert_eq!(only_contact(&conn).0, "volume write");
         }
 
-        /// `quick-archive` is the third inheritor the `Operation::VolumeWrite`
-        /// doc names, and it reaches `volume_write` from `cli::quick_archive`
-        /// (`cli::operations` until A6). Same claim, same proof.
+        /// The commands `cli::operations` held until A6 open no contact of
+        /// their own. (`quick-archive`, the third inheritor this test once
+        /// also read, was removed by ADR-0012 item 365 Q23.)
         #[test]
-        fn quick_archive_inherits_exactly_one_contact_from_volume_write() {
-            const SRC: &str = include_str!("../cli/quick_archive.rs");
-            assert!(
-                SRC.contains("crate::volume::write::volume_write("),
-                "positive control: quick-archive must still reach the drive through \
-                 volume_write, or this test proves nothing"
-            );
+        fn the_commands_moved_out_of_cli_operations_open_no_contact() {
             // What was left of `cli::operations` after A6, its tests, read in
             // the test-support module they moved to when the file went.
             const OPERATIONS: &str = include_str!("../cli/test_support.rs");
@@ -13523,7 +13516,7 @@ mod tests {
                     "positive control: the scan must read the moved {control}..)"
                 );
             }
-            for src in [SRC, OPERATIONS, MAINTENANCE]
+            for src in [OPERATIONS, MAINTENANCE]
                 .into_iter()
                 .chain(moved.iter().map(|(src, _)| *src))
             {

@@ -5,8 +5,8 @@
 //! asks them first (the late refusal issue #224 removed).
 //!
 //! The predicate and its texts live in one place,
-//! [`crate::volume::write::precontact_refusal`], and `collection plan` and
-//! `quick-archive` reach it through [`crate::volume::write::write_catalog_guard`].
+//! [`crate::volume::write::precontact_refusal`], and `collection plan`
+//! reaches it through [`crate::volume::write::write_catalog_guard`].
 //! This module holds no code of its own, only the tests that drive both
 //! entry points over one catalog so they cannot drift apart.
 

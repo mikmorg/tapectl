@@ -126,7 +126,7 @@ The `contrib/` timer wrappers log 75 as "catalog busy" and do not ping
 
 ### The write family: 0, 2, 3, 4, 5, 6 or 75
 
-`volume write`, `volume resume`, `collection run`, `quick-archive`, `volume
+`volume write`, `volume resume`, `collection run`, `volume
 compact-write`, `volume compact` and `volume rewrite` (its resume below the table) share one exit table (ADR-0012, the
 2026-10-07 amendment, item 20). The code says what the tape and the session
 are left as, so a script knows what to do next without parsing the message:
@@ -134,7 +134,7 @@ are left as, so a script knows what to do next without parsing the message:
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | **sealed and confirmed** | nothing (`collection run` exits 1 instead when it also refused a unit, [above](#exit-codes)) |
-| 2 | an error, **the medium untouched**: refused before anything was written, or a usage error. That covers an unknown label or one that is not a write target, the wrong cartridge (the File 0 check), an empty drive, a drive that cannot write the medium, a layout over the fill ceiling, the quiet-host pre-flight, `--dry-run`, a resume whose revalidation failed or whose File 0 would not read, a stage that failed before the write (`collection run`, `quick-archive`), and a signal before the tape moved (`--prewrite-hash`'s full hash, a stage). A session that existed before the command is left as it was. With `volume write --init`, a refusal only the tape contact can raise (the capacity gate, the quiet-host question) exits 2 although the cartridge was initialised: stderr says the volume stays initialized, and `--json` carries `"initialized": true` and `"volume_status": "initialized"`; run `tapectl volume write L` without `--init` and with the write's other flags (`--full-confirm`, `--move-to X`, …), as stderr names it. A refusal the catalog alone can raise (nothing staged, a staged slice missing, a tenant without a key, no escrow) comes before the cartridge is touched and leaves no volume (#445) | read the `error:` line, fix it, run the command again |
+| 2 | an error, **the medium untouched**: refused before anything was written, or a usage error. That covers an unknown label or one that is not a write target, the wrong cartridge (the File 0 check), an empty drive, a drive that cannot write the medium, a layout over the fill ceiling, the quiet-host pre-flight, `--dry-run`, a resume whose revalidation failed or whose File 0 would not read, a stage that failed before the write (`collection run`), and a signal before the tape moved (`--prewrite-hash`'s full hash, a stage). A session that existed before the command is left as it was. With `volume write --init`, a refusal only the tape contact can raise (the capacity gate, the quiet-host question) exits 2 although the cartridge was initialised: stderr says the volume stays initialized, and `--json` carries `"initialized": true` and `"volume_status": "initialized"`; run `tapectl volume write L` without `--init` and with the write's other flags (`--full-confirm`, `--move-to X`, …), as stderr names it. A refusal the catalog alone can raise (nothing staged, a staged slice missing, a tenant without a key, no escrow) comes before the cartridge is touched and leaves no volume (#445) | read the `error:` line, fix it, run the command again |
 | 3 | **confirm inconclusive**: the seal is on the tape and recorded, and the readback after it reached no verdict (a read or transport failure, as `volume verify`'s 3) | check the drive, reload the same cartridge, `tapectl volume resume <label>` re-enters the confirm. The message names a different next step in three cases (#531, #544): after a write the drive refused under Logical Block Protection, a tape file that could not be read back may be torn, and if it fails again the tape is retired and its units written to another cartridge; a session aborted under the confirm names `volume verify` then `volume resume`; a volume retired under it names no resume |
 | 4 | **interrupted**: a signal, or a drive, staging-disk or catalog error, stopped the session part-way (writing, sealing, or a full confirm stopped by a signal). The tape is left as the session left it | fix the cause, reload the same cartridge, `tapectl volume resume <label>`: from 1.9.0 it keeps what the write asked for (`--full-confirm`, `--move-to`, `--keep-staging`, …) and says so |
 | 5 | **aborted**: the session cannot resume — the medium ran out (end of tape) or a staged slice changed while it was written. The tape is left unsealed | a staged slice that changed: once it is right again, write the label again with the write's own flags (`tapectl volume write <label> --full-confirm --move-to <location>`). The medium's end: that cartridge cannot take this write (written again it plans the same files and meets the same end); the units are still staged, so load another cartridge and write them as a new copy (`tapectl volume write <NEW-LABEL> --init --full-confirm --move-to <location>`) |
@@ -361,7 +361,7 @@ answers a prompt.
 | Command | Tier-2 prompt answered by |
 |---|---|
 | `volume write`, `volume resume`, `volume rewrite` (quiet-host pre-flight) | `--yes` |
-| `stage create`, `collection run`, `quick-archive` (a staging directory that may be too small) | `--yes` |
+| `stage create`, `collection run` (a staging directory that may be too small) | `--yes` |
 | `volume retire`, `volume abort` | `--yes` |
 | `volume compact-finish`, and step 3 of `volume compact` | `--yes` or `--force` |
 | `cartridge edit --serial`, `db import` | `--yes` |
@@ -1043,7 +1043,7 @@ error: cannot create staging directory <directory>: Permission denied (os error 
 error: cannot write to staging directory <directory>: Permission denied (os error 13)
 ```
 
-`stage create` (and `collection run` and `quick-archive`, which stage through
+`stage create` (and `collection run`, which stages through
 it) checks `[staging] directory` before it reads the source. It creates the
 directory if it is missing, then proves it can write there by creating and
 removing a probe file (`.tapectl-stage-probe-<pid>`). `tapectl config check`
@@ -1412,8 +1412,8 @@ Every command that touches the tape asks the drive first whether a cartridge
 is in place, and refuses within a second when none is: `volume init`,
 `write`, `resume`, `verify`, `identify`, `read-slices`, `compact-read`,
 `compact`, `compact-write`, `restore unit`, `restore file`,
-`restore raw-volume` and `catalog rebuild --from-volume`. `collection run` and
-`quick-archive` meet the same check when they reach their write, after
+`restore raw-volume` and `catalog rebuild --from-volume`. `collection run`
+meets the same check when it reaches its write, after
 staging. This holds on a rebuilt machine with no backend configured as well.
 
 Nothing is recorded for the refusal, and `--force` does not reach it, because

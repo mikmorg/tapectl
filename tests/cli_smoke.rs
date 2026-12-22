@@ -63,11 +63,9 @@ fn every_write_planned_afresh_takes_fill_ceiling() {
         ],
         vec![
             "tapectl",
-            "quick-archive",
-            "/src",
-            "--tenant",
-            "t",
-            "--volume",
+            "collection",
+            "run",
+            "--label",
             "L",
             "--fill-ceiling",
             "99%",
@@ -79,6 +77,31 @@ fn every_write_planned_afresh_takes_fill_ceiling() {
         Cli::try_parse_from(["tapectl", "volume", "resume", "L", "--fill-ceiling", "99%"]).is_err(),
         "a resume's plan is frozen"
     );
+}
+
+/// ADR-0012 item 365 (Q23): `quick-archive` is removed, and its spelling
+/// is an ordinary clap error (item 258(d)): no named refusal. The positive
+/// control: the same parser takes `volume write`.
+#[test]
+fn quick_archive_is_not_a_command() {
+    let Err(err) = Cli::try_parse_from([
+        "tapectl",
+        "quick-archive",
+        "/src",
+        "--tenant",
+        "t",
+        "--volume",
+        "L",
+    ]) else {
+        panic!("quick-archive must not parse");
+    };
+    assert_eq!(
+        err.kind(),
+        clap::error::ErrorKind::InvalidSubcommand,
+        "{err}"
+    );
+    Cli::try_parse_from(["tapectl", "volume", "write", "L"])
+        .expect("positive control: volume write parses");
 }
 
 #[test]

@@ -1111,8 +1111,8 @@ pub fn compact_write<'c>(
     // The normal volume_write picks up all staged data. `force` is not
     // exposed here (out of scope for #27, which is narrowly about
     // `VolumeCommands::Init`/`Write`) — a compaction destination that fails
-    // contact discipline hard-refuses, same as `quick-archive` and
-    // `collection run`, which pass `force: false` too.
+    // contact discipline hard-refuses, same as `collection run`, which
+    // passes `force: false` too.
     volume_write(
         conn,
         paths,

@@ -65,7 +65,6 @@ case "$first" in
       poll | eject) tape=1 ;;
     esac
     ;;
-  quick-archive) tape=1 ;;
 esac
 
 # The command the service user runs. Set only after the scan above, which reads

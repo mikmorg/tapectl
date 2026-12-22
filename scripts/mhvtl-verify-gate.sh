@@ -2601,7 +2601,10 @@ step_erase_then_init_no_force() {
             || { echo "home $h: init/drive add/config set failed"; return 1; }
     done
     "$BIN" --home "$w/p" volume init EP-0001 --device "$TAPE_DEV" >"$w/p-init.out" 2>&1 \
-        && "$BIN" --home "$w/p" quick-archive "$w/src/u1" --tenant gate-p --volume EP-0001 --device "$TAPE_DEV" --yes >"$w/p-write.out" 2>&1 \
+        && { "$BIN" --home "$w/p" unit init "$w/src/u1" --tenant gate-p --name u1 \
+            && "$BIN" --home "$w/p" snapshot create u1 \
+            && "$BIN" --home "$w/p" --yes stage create u1 \
+            && "$BIN" --home "$w/p" volume write EP-0001 --device "$TAPE_DEV" --yes; } >"$w/p-write.out" 2>&1 \
         || { echo "home P could not write and seal EP-0001:"; tail -n 20 "$w/p-init.out" "$w/p-write.out"; return 1; }
     # The dry run names what is on the tape; its JSON carries the consent word.
     out="$("$BIN" --home "$w/c" cartridge erase --device "$TAPE_DEV" --dry-run --json 2>"$w/c-dry.err")"; rc=$?
@@ -3226,11 +3229,23 @@ sp_a_status() { # sp_a_status <label>
     sp_q "$SP/a/home/tapectl.db" "SELECT status FROM volumes WHERE label = ?" "$1"
 }
 sp_a_last_copy() { # sp_a_last_copy <label>
-    SPA --json --dry-run volume retire "$1" >"$SP/a/retire/$1.dry.json" 2>&1 || { echo error; return 0; }
-    python3 - "$SP/a/retire/$1.dry.json" <<'PY' || echo error
+    # The dry run asks the Tier-3 floor as the real run does (ADR-0012 items 365-367, #754): where
+    # it would leave a version with no copy it refuses, exit 2, with the same report under --json
+    # ("consent": "refused" and the error); otherwise it exits 0. Either way the report is read.
+    local rc
+    SPA --json --dry-run volume retire "$1" >"$SP/a/retire/$1.dry.json" 2>"$SP/a/retire/$1.dry.err"
+    rc=$?
+    python3 - "$SP/a/retire/$1.dry.json" "$rc" "$1" <<'PY' || echo error
 import json, sys
-d = json.load(open(sys.argv[1]))
-print(" ".join(str(v) for u in d["affected_units"] if u["unit"] == "sb-span" for v in u["last_copy_versions"]) or "none")
+d = json.load(open(sys.argv[1])); rc = int(sys.argv[2]); t = sys.argv[3]
+v = " ".join(str(v) for u in d["affected_units"] if u["unit"] == "sb-span" for v in u["last_copy_versions"]) or "none"
+last = any(u["last_copy_versions"] for u in d["affected_units"])
+if last:
+    assert rc == 2 and d.get("consent") == "refused" and d.get("error", "").startswith(f'cannot retire volume "{t}"'), \
+        f"a dry run that would leave a last copy exits {rc}, consent {d.get('consent')!r}: want 2, refused"
+else:
+    assert rc == 0 and "error" not in d, f"a dry run with no last copy exits {rc}: {d.get('error')}"
+print(v)
 PY
 }
 
@@ -3757,12 +3772,17 @@ st = q("SELECT status FROM snapshots")[0][0]
 assert st == "staged", f"sf-span is {st}: a span in progress is not current (item 128)"
 print(f"sf-span: slices 1-{k1} on SPF-0001 only, released from staging; {len(kept)} still staged; the version staged")
 PY
-    SPF --json --dry-run volume retire SPF-0001 >"$SP/f/retire-dry.json" \
-        && python3 -c '
+    # The dry run refuses at the Tier-3 floor as the real run does (exit 2, the report under --json).
+    SPF --json --dry-run volume retire SPF-0001 >"$SP/f/retire-dry.json" 2>"$SP/f/retire-dry.err"
+    rc=$?
+    python3 -c '
 import json, sys
-d = json.load(open(sys.argv[1]))
+d = json.load(open(sys.argv[1])); rc = int(sys.argv[2])
 v = [u["last_copy_versions"] for u in d["affected_units"] if u["unit"] == "sf-span"]
-assert v == [[1]], f"the dry run reads {d} -- want sf-span v1 as a last copy"' "$SP/f/retire-dry.json" || return 1
+assert v == [[1]], f"the dry run reads {d} -- want sf-span v1 as a last copy"
+c = d.get("consent")
+assert rc == 2 and c == "refused", f"the dry run exits {rc}, consent {c!r}: want 2, refused"
+assert "Finish the span first" in d.get("error", ""), "the dry run does not say to finish the span first"' "$SP/f/retire-dry.json" "$rc" || return 1
     SPF --yes volume retire SPF-0001 >"$SP/f/retire.out" 2>&1
     rc=$?
     cat "$SP/f/retire.out"

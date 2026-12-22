@@ -76,7 +76,7 @@ pub const EXIT_AUDIT_ERROR: i32 = 70;
 
 /// The write family's exit table (ADR-0012, the 2026-10-07 amendment, item
 /// 20; issue #408): `volume write`, `volume resume`, `collection run`,
-/// `quick-archive`, `volume compact-write` and `volume compact` all exit
+/// `volume compact-write` and `volume compact` all exit
 ///
 /// - 0 sealed and confirmed;
 /// - 2 an error with the medium untouched — refused before anything was
@@ -181,7 +181,7 @@ pub const EXIT_CODE_TABLE: &[ExitCodeRow] = &[
         EXIT_ERROR,
         "refused, the medium untouched",
         "the commands that write a tape (`volume write`, `volume resume`, `volume rewrite`, \
-         `volume compact-write`, `volume compact`, `collection run`, `quick-archive`) and \
+         `volume compact-write`, `volume compact`, `collection run`) and \
          `cartridge erase`",
     ),
     exit_row(
@@ -1494,7 +1494,7 @@ mod tests {
         assert_eq!(code(TapectlError::CatalogBusy("plan".into())), 75);
 
         let wrapped =
-            anyhow::Error::from(TapectlError::WriteAborted("a".into())).context("quick-archive");
+            anyhow::Error::from(TapectlError::WriteAborted("a".into())).context("collection run");
         assert_eq!(ErrorContract::Write.exit_code(&wrapped), 5);
         assert_eq!(ErrorContract::Write.usage_error_code(), None, "clap's 2");
         assert_eq!(

@@ -100,8 +100,7 @@ pub(crate) fn creation_checksum_mode(
 /// Initialize a single unit at the given directory path, resolving its
 /// checksum mode against BUILT-IN defaults (`Config::default()`).
 ///
-/// Kept for callers that hold no operator config (tests, and
-/// `quick-archive` until it moves over). A command that has the operator's
+/// Kept for callers that hold no operator config (tests). A command that has the operator's
 /// `Config` must call `init_unit_with_config`, or `[defaults] checksum_mode`
 /// is silently ignored for the unit it creates (issue #347).
 pub fn init_unit(

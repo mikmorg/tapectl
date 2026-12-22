@@ -65,7 +65,6 @@ the journal of everything done).
 | `db-loss` | db backup/import, DB-less raw-volume + `volume import`, the pure heir path, `catalog rebuild` from tape |
 | `escrow-ordering` | issue #115 regression: stage-before-escrow refusal, then a working escrow restore |
 | `restore-file-and-catalog` | catalog vs. `find`, single-file restore (unicode/empty/symlink), integrity checks |
-| `quick-archive` | The one-shot create+stage+write flow |
 | `collection` | Folder-per-unit sync/status/plan/run, rename resolved by dotfile uuid |
 | `permute` | Seeded random walk over the whole command surface (`--seed`/`--steps`) |
 | `stale-catalog-sealed-tape` | issue #208: a catalog restored from a backup taken before the write still calls the volume `initialized`; `volume write` must be refused by the tape-side seal check (the refusal cites ADR-0003), not by the catalog |
