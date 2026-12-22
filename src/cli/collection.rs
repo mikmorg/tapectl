@@ -1944,6 +1944,25 @@ fn no_such_batch(
     ))
 }
 
+/// The keys a destination's document in `collection run --json` takes from
+/// `volume write --json`, under the same names and with the same meaning:
+/// how the tape ended (`ending`, `ended_after`, `range_units`,
+/// `deferred_units`, `keep_together`; review 16 WP-9, additive) and
+/// `--move-to`'s. The catalog keeps the ending; one that cannot answer gives
+/// the empty answer, never a failed run: the copy stands.
+pub(crate) fn insert_write_keys(
+    conn: &Connection,
+    destination: &str,
+    moved: &crate::staging::post_seal::MoveAfterWrite,
+    doc: &mut serde_json::Value,
+) {
+    crate::cli::volume::insert_ending_json(
+        doc,
+        &crate::volume::recorded::recorded_ending(conn, destination).unwrap_or_default(),
+    );
+    crate::cli::volume::insert_move_json(doc, moved);
+}
+
 /// Whether a stage set is staged with a slice on disk: what `volume write`
 /// would write now, whatever collection it came from.
 fn anything_staged(conn: &Connection) -> Result<bool> {
@@ -2364,8 +2383,7 @@ fn run_batch(
                 "initialized": initialized.is_some(),
                 "medium": initialized.map(|i| i.medium.to_json()),
         });
-        // `--move-to`'s keys, `volume write --json`'s own.
-        crate::cli::volume::insert_move_json(&mut doc, &report.moved);
+        insert_write_keys(conn, destination, &report.moved, &mut doc);
         crate::render::print_json(&doc);
     } else {
         println!(

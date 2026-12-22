@@ -2456,6 +2456,18 @@ source is retired or its cartridge erased, a stop exits 4 and `tapectl volume
 rewrite --resume <NEW>` finishes it
 ([Troubleshooting](troubleshooting.md#the-write-family-0-2-3-4-5-6-or-75)).
 
+Exit 0 says the tape is sealed and confirmed, not that it took everything
+staged: a tape that reached the drive's early warning seals short, and the
+units it could not finish continue on the next cartridge. Under `--json` the
+document says which, in the same keys from `volume write`, `volume resume`
+and each tape of `collection run`: `ending` (`"full"` or `"short"`),
+`ended_after` (the last tape file of a short one, else null), `range_units`
+(the units this tape holds a run of slices of, with the slices),
+`deferred_units` (staged units it took nothing of: they wait for the next
+tape) and `keep_together` (the tapes that make one whole copy between them).
+`volume write` and `volume resume` also give `summary` (what the volume
+holds) and `next_command` (the next copy's command, or null).
+
 `volume rewrite --json` has `status` `"completed"` when the new volume was
 written and read back. A `--resume` that found nothing left to write (every
 staged slice already has a copy read back in full elsewhere, or the staging
